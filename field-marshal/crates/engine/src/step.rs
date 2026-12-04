@@ -361,7 +361,7 @@ fn push(rules: &Rules, map: &MapData, s: &mut State, rec: &mut Rec, attacker: us
         s.fighters[t].pos = next;
         // engine 0.24.0: the victim takes each stocked pad it is pushed onto, at once, unless
         // the hit already brought it to 0 hp.
-        if s.fighters[t].hp > 0 {
+        if s.fighters[t].hp > 0 && !rules.legacy_pickups {
             if let Some(pi) = stocked_pad(rules, map, s, next) {
                 take_pad(rules, map, s, rec, pi, t, tick, Some(&mut *later));
             }
@@ -502,7 +502,9 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     }
 
     // engine 0.24.0: a pad that restocked under a fighter is theirs whether they stay, step or dash off it.
-    take_pads_underfoot(rules, map, s, rec, tick);
+    if !rules.legacy_pickups {
+        take_pads_underfoot(rules, map, s, rec, tick);
+    }
 
     // ---------------------------------------------------------------- phase 2: dashes
     if v[0].dash.is_some() || v[1].dash.is_some() {
@@ -540,7 +542,7 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
                     if ok[i] {
                         s.fighters[i].pos = dest;
                         // engine 0.24.0: a dash takes every stocked pad it enters; spoken for at once.
-                        if let Some(pi) = stocked_pad(rules, map, s, dest) {
+                        if let Some(pi) = stocked_pad(rules, map, s, dest).filter(|_| !rules.legacy_pickups) {
                             s.pads[pi].available = false;
                             claims.push((pi, i));
                         }

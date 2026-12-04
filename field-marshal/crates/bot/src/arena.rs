@@ -36,6 +36,11 @@ pub fn play(engine: &Engine, seed: i64, books: [&Playbook; 2]) -> GameResult {
 pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> GameResult {
     let mut s = engine.new_match(seed);
     let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
+    for i in 0..2 {
+        if books[i].map(|b| b.engine_023).unwrap_or(false) {
+            trackers[i].engine.rules.legacy_pickups = true;
+        }
+    }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
     let mut out = GameResult::default();

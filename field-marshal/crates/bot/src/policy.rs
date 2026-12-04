@@ -337,6 +337,9 @@ pub struct Playbook {
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
     /// every time from the same seed.
     pub tree_iters: u32,
+    /// Gate only: this bot's own simulation (tracker and search) uses engine 0.23.0's pickups
+    /// (`Rules::legacy_pickups`), as every release before the 0.24.0 port did.
+    pub engine_023: bool,
     /// Opening book (part 5): per "<map>/<seat>", the turn to play at a tick when we stand on
     /// the book's tile then (written by `openbook`); off the line, the search decides.
     pub book: std::collections::HashMap<String, Vec<(i32, P, Value)>>,
@@ -538,6 +541,7 @@ impl Default for Playbook {
             tree_pv_plan_maps: Vec::new(),
             tree_pv_nodes: 400_000,
             tree_iters: 0,
+            engine_023: false,
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
             tree_quiet: 6,
@@ -696,6 +700,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_iters").and_then(Value::as_u64) {
             p.tree_iters = x as u32;
+        }
+        if let Some(x) = v.get("engine_023").and_then(Value::as_bool) {
+            p.engine_023 = x;
         }
         if let Some(x) = v.get("tree_raw_dir").and_then(Value::as_str) {
             p.tree_raw_dir = x.to_string();
