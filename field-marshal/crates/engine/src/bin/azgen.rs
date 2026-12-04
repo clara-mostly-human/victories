@@ -78,7 +78,9 @@
 //! shares are saved empty); the value learns every game's result as ever. That trains an
 //! exploiter: a network that learns to beat one frozen opponent (the live network) rather than
 //! itself, and, with the roles turned round, a main network that learns to stop losing to the
-//! exploiters (league training).
+//! exploiters (league training). With --model 1 the learner's search also takes the fixed
+//! side's turn shares from the fixed network (`Search::model_opponent`): it knows how the
+//! opponent it is learning to beat chooses, as an exploiter of a frozen bot may.
 //!
 //! With --net the search is `pvsearch` led by that network. Without it the search is the
 //! flagship's (`mcts`, the live playbook's settings): the first generation learns from the
@@ -114,6 +116,7 @@ fn main() {
     let net_path: String = arg(&args, "--net", String::new());
     let opp_path: String = arg(&args, "--opp", String::new());
     let opp_iters: u32 = arg(&args, "--opp-iters", iters);
+    let model: u32 = arg(&args, "--model", 0);
     let from_path: String = arg(&args, "--from", String::new());
     let from_share: f64 = arg(&args, "--from-share", 0.5);
     let from_tick: usize = arg(&args, "--from-tick", 0);
@@ -199,6 +202,11 @@ fn main() {
                         // --opp: the learner's seat and the fixed opponent's own search
                         let me = g % 2;
                         let mut po = opp.as_ref().map(|n| pvsearch::Search::new(&e, n, PvConfig { even_root: wide, lead_at: lead, max_nodes: nodes, ..Default::default() }));
+                        if model > 0 {
+                            if let (Some(p), Some(o)) = (pv.as_mut(), opp.as_ref()) {
+                                p.model_opponent(o, 1 - me);
+                            }
+                        }
                         while s.result.is_none() {
                             let free = |x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle;
                             if !free(0) && !free(1) {
