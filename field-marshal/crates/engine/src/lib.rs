@@ -1,4 +1,4 @@
-//! An exact native port of the Victris Arena game engine (official engine 0.23.0).
+//! An exact native port of the Victris Arena game engine (official engine 0.24.0).
 //!
 //! The official engine is about 2,000 lines of TypeScript with integer-only math. This
 //! crate reproduces its match state tick for tick: the conformance tool in this workspace
@@ -48,7 +48,7 @@ use state::*;
 use std::fmt::Write;
 
 /// The engine version this port reproduces. Replays and `hello` report the server's.
-pub const ENGINE_VERSION: &str = "0.23.0";
+pub const ENGINE_VERSION: &str = "0.24.0";
 
 /// The shipped rules table and maps (ladder release 0.82.2), for tests and benchmarks.
 /// A live bot uses the rules and map from `hello` instead.

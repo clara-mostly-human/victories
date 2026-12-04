@@ -71,6 +71,15 @@
 //! ever, so the ticks after a deep one are played from what it found. --nodes is the most
 //! positions a game's tree holds (a live bot's `tree_pv_nodes`).
 //!
+//! With --opp NET.json (the network-led search only) the games are not self-play: one fighter,
+//! the learner, is searched with --net and the other with a second network held fixed, --opp
+//! (--opp-iters lines, --iters unless given), each with its own tree. The learner takes seat 0
+//! in even games and seat 1 in odd ones. Only the learner's turns are taught (the fixed side's
+//! shares are saved empty); the value learns every game's result as ever. That trains an
+//! exploiter: a network that learns to beat one frozen opponent (the live network) rather than
+//! itself, and, with the roles turned round, a main network that learns to stop losing to the
+//! exploiters (league training).
+//!
 //! With --net the search is `pvsearch` led by that network. Without it the search is the
 //! flagship's (`mcts`, the live playbook's settings): the first generation learns from the
 //! search we already have, the following ones from their own play.
@@ -103,6 +112,8 @@ fn main() {
     let mix: u32 = arg(&args, "--mix", 0);
     let lead: u32 = arg(&args, "--lead", 0);
     let net_path: String = arg(&args, "--net", String::new());
+    let opp_path: String = arg(&args, "--opp", String::new());
+    let opp_iters: u32 = arg(&args, "--opp-iters", iters);
     let from_path: String = arg(&args, "--from", String::new());
     let from_share: f64 = arg(&args, "--from-share", 0.5);
     let from_tick: usize = arg(&args, "--from-tick", 0);
@@ -125,17 +136,19 @@ fn main() {
     let hunt_reach: i32 = arg(&args, "--hunt-reach", 3);
     let from: Vec<GameLog> = if from_path.is_empty() { Vec::new() } else { GameLog::read_all(&std::fs::read(&from_path).expect("cannot read the --from games")) };
     let net = if net_path.is_empty() { None } else { Some(PvNet::load(std::path::Path::new(&net_path)).expect("cannot read the network")) };
+    let opp = if opp_path.is_empty() { None } else { Some(PvNet::load(std::path::Path::new(&opp_path)).expect("cannot read the --opp network")) };
+    assert!(opp.is_none() || net.is_some(), "--opp needs --net");
     let e = Engine::shipped(&map);
     let flag = mcts::Config { value_weight: 1.0, value_gen: 13, buff_value: 0.0, dash_burst: true, slam_prior: 0.228, ..Default::default() };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let started = std::time::Instant::now();
-    let parts: Vec<(Vec<u8>, [u64; 32])> = std::thread::scope(|sc| {
+    let parts: Vec<(Vec<u8>, [u64; 40])> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 sc.spawn(|| {
                     let mut bytes: Vec<u8> = Vec::new();
                     // games, positions, ticks, fighter 0 wins, fighter 1 wins, search lines, games from a saved position
-                    let mut st = [0u64; 32];
+                    let mut st = [0u64; 40];
                     loop {
                         let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if g >= games {
@@ -183,6 +196,9 @@ fn main() {
                         let mut hunt_first = [0u8; 2];
                         let mut hunt_lead = [0i32; 2];
                         let mut pv = net.as_ref().map(|n| pvsearch::Search::new(&e, n, PvConfig { even_root: wide, lead_at: lead, max_nodes: nodes, ..Default::default() }));
+                        // --opp: the learner's seat and the fixed opponent's own search
+                        let me = g % 2;
+                        let mut po = opp.as_ref().map(|n| pvsearch::Search::new(&e, n, PvConfig { even_root: wide, lead_at: lead, max_nodes: nodes, ..Default::default() }));
                         while s.result.is_none() {
                             let free = |x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle;
                             if !free(0) && !free(1) {
@@ -190,6 +206,9 @@ fn main() {
                                 log.ticks.push(TickLog { turns: [RawTurn::IDLE, RawTurn::IDLE], q: None, pol: None });
                                 if let Some(p) = pv.as_mut() {
                                     p.advance(&RawTurn::IDLE, &RawTurn::IDLE);
+                                }
+                                if let Some(o) = po.as_mut() {
+                                    o.advance(&RawTurn::IDLE, &RawTurn::IDLE);
                                 }
                                 continue;
                             }
@@ -231,6 +250,14 @@ fn main() {
                                 Some(d) => [pick(&d[0], 1.0, &mut rng), pick(&d[1], 1.0, &mut rng)],
                                 None => [pick(&visits[0], w, &mut rng), pick(&visits[1], w, &mut rng)],
                             };
+                            if let Some(o) = po.as_mut() {
+                                // --opp: the fixed side plays its own search's turn, picked the same way
+                                o.iterate(&s, opp_iters);
+                                let r = o.root();
+                                let theirs: Vec<(RawTurn, u32)> = r[1 - me].iter().map(|a| (a.0, a.1)).collect();
+                                pair[1 - me] = pick(&theirs, w, &mut rng);
+                                st[33] += opp_iters as u64;
+                            }
                             if read > 0.0 && visits[0].len() > 1 && visits[1].len() > 1 && rng.unit() < read {
                                 // one fighter is told the other's turn and answers it
                                 let reader = rng.below(2);
@@ -353,7 +380,12 @@ fn main() {
                                 // not searched deep: the result and the value are its lesson, not the moves
                                 pol = Some([[0; CLASSES]; 2]);
                             }
-                            log.ticks.push(TickLog { turns: pair, q, pol: Some(pol.unwrap_or_else(|| [shares(&visits[0]), shares(&visits[1])])) });
+                            let mut lesson = pol.unwrap_or_else(|| [shares(&visits[0]), shares(&visits[1])]);
+                            if po.is_some() {
+                                // --opp: the fixed side's turns are not the learner's to learn
+                                lesson[1 - me] = [0; CLASSES];
+                            }
+                            log.ticks.push(TickLog { turns: pair, q, pol: Some(lesson) });
                             let had = [s.fighters[0].power_until >= s.tick, s.fighters[1].power_until >= s.tick];
                             e.step(&mut s, &pair);
                             for x in 0..2 {
@@ -364,6 +396,9 @@ fn main() {
                             if let Some(p) = pv.as_mut() {
                                 p.advance(&pair[0], &pair[1]);
                             }
+                            if let Some(o) = po.as_mut() {
+                                o.advance(&pair[0], &pair[1]);
+                            }
                         }
                         let z = outcome(&s).unwrap_or(0.0) as i8;
                         st[0] += 1;
@@ -371,6 +406,11 @@ fn main() {
                         st[2] += s.tick.max(0) as u64;
                         st[3] += (z > 0) as u64;
                         st[4] += (z < 0) as u64;
+                        if po.is_some() {
+                            let lz = if me == 0 { z } else { -z };
+                            st[31] += (lz > 0) as u64;
+                            st[32] += (lz < 0) as u64;
+                        }
                         // --chase: by how each fighter's first moment with a pad lying went: games, wins (st[11..15]), pads reached walking
                         for x in 0..2 {
                             let won = (x == 0 && z > 0) || (x == 1 && z < 0);
@@ -401,10 +441,10 @@ fn main() {
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out).expect("cannot write the output"));
-    let mut st = [0u64; 32];
+    let mut st = [0u64; 40];
     for (bytes, s) in &parts {
         file.write_all(bytes).unwrap();
-        for i in 0..32 {
+        for i in 0..40 {
             st[i] += s[i];
         }
     }
@@ -428,6 +468,19 @@ fn main() {
         st[0] as f64 / secs * 60.0,
         st[5] as f64 / secs / threads as f64
     );
+    if opp.is_some() {
+        let n = st[0].max(1) as f64;
+        println!(
+            "opp {}: the learner won {} / lost {} / drew {} of {} games ({:.1}% scored), the fixed side searched {} lines a tick",
+            opp_path,
+            st[31],
+            st[32],
+            st[0] - st[31] - st[32],
+            st[0],
+            100.0 * (st[31] as f64 + 0.5 * (st[0] - st[31] - st[32]) as f64) / n,
+            opp_iters
+        );
+    }
     if deep > 0 {
         println!("deep {}: {} of the {} positions searched {} lines and teaching the moves, the rest {} lines", deep_share, st[20], st[1], deep, iters);
     }

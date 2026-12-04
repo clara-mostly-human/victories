@@ -271,10 +271,70 @@ fn target_problem(rules: &Rules, map: &MapData, pos: P, atk: &Attack, target: P)
     None
 }
 
+/// Fighter `i` takes pad `pi` (engine 0.24.0). A power buff can be deferred through `later`
+/// (pads a repulsor push crosses: granted once every repulsor has landed).
+fn take_pad(rules: &Rules, map: &MapData, s: &mut State, rec: &mut Rec, pi: usize, i: usize, tick: i32, later: Option<&mut Vec<(usize, i32)>>) {
+    let pr = rules.pickups.as_ref().expect("pickups on");
+    let def = &map.pads[pi];
+    s.pads[pi].available = false;
+    rec.emit(|| Event::Pickup { fighter: (i + 1) as u8, pad: (pi + 1) as u8, kind: def.kind, pos: def.pos });
+    match def.kind {
+        PadKind::Health => {
+            let h = pr.health.expect("map places a health pickup the rules don't define");
+            s.pads[pi].respawn_tick = tick + h.respawn;
+            let f = &mut s.fighters[i];
+            f.hp = rules.max_hp.min(f.hp + h.amount);
+        }
+        PadKind::Power => {
+            let p = pr.power.expect("map places a power pickup the rules don't define");
+            s.pads[pi].respawn_tick = tick + p.respawn;
+            let until = tick + p.duration - 1;
+            match later {
+                Some(l) => l.push((i, until)),
+                None => grant_power(s, i, until),
+            }
+        }
+    }
+}
+
+/// Taking a buff you already have refreshes it; it never shortens it.
+fn grant_power(s: &mut State, i: usize, until: i32) {
+    let f = &mut s.fighters[i];
+    let cur = if f.power_until == NO_BUFF { -1 } else { f.power_until };
+    f.power_until = cur.max(until);
+}
+
+/// The stocked pad on `pos`, if pickups are on and there is one.
+fn stocked_pad(rules: &Rules, map: &MapData, s: &State, pos: P) -> Option<usize> {
+    rules.pickups.as_ref()?;
+    map.pads.iter().enumerate().position(|(pi, d)| s.pads[pi].available && d.pos == pos)
+}
+
+/// Anyone standing on a stocked pad takes it (as the tick begins, and again after movement).
+fn take_pads_underfoot(rules: &Rules, map: &MapData, s: &mut State, rec: &mut Rec, tick: i32) {
+    if rules.pickups.is_none() {
+        return;
+    }
+    for pi in 0..map.pads.len() {
+        if !s.pads[pi].available {
+            continue;
+        }
+        let pos = map.pads[pi].pos;
+        let i = if s.fighters[0].alive && s.fighters[0].pos == pos {
+            0
+        } else if s.fighters[1].alive && s.fighters[1].pos == pos {
+            1
+        } else {
+            continue;
+        };
+        take_pad(rules, map, s, rec, pi, i, tick, None);
+    }
+}
+
 /// Shoves fighter `t` up to `tiles` steps in `dir`, one at a time. A wall (or a corner it
 /// can't cut past) stops it with a slam: damage and a stun. Another fighter stops it
 /// with a collision that hurts both.
-fn push(rules: &Rules, map: &MapData, s: &mut State, rec: &mut Rec, attacker: usize, t: usize, dir: u8, tiles: i32, tick: i32) {
+fn push(rules: &Rules, map: &MapData, s: &mut State, rec: &mut Rec, attacker: usize, t: usize, dir: u8, tiles: i32, tick: i32, later: &mut Vec<(usize, i32)>) {
     let from = s.fighters[t].pos;
     let (a_id, t_id) = ((attacker + 1) as u8, (t + 1) as u8);
     for _ in 0..tiles {
@@ -299,6 +359,13 @@ fn push(rules: &Rules, map: &MapData, s: &mut State, rec: &mut Rec, attacker: us
             break;
         }
         s.fighters[t].pos = next;
+        // engine 0.24.0: the victim takes each stocked pad it is pushed onto, at once, unless
+        // the hit already brought it to 0 hp.
+        if s.fighters[t].hp > 0 {
+            if let Some(pi) = stocked_pad(rules, map, s, next) {
+                take_pad(rules, map, s, rec, pi, t, tick, Some(&mut *later));
+            }
+        }
     }
     let to = s.fighters[t].pos;
     if from != to {
@@ -434,8 +501,12 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
         }
     }
 
+    // engine 0.24.0: a pad that restocked under a fighter is theirs whether they stay, step or dash off it.
+    take_pads_underfoot(rules, map, s, rec, tick);
+
     // ---------------------------------------------------------------- phase 2: dashes
     if v[0].dash.is_some() || v[1].dash.is_some() {
+        let mut claims: Vec<(usize, usize)> = Vec::new();
         let dashers = [v[0].dash.is_some(), v[1].dash.is_some()];
         let start = [s.fighters[0].pos, s.fighters[1].pos];
         let mut active = dashers;
@@ -468,6 +539,11 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
                 if let Some(dest) = to[i] {
                     if ok[i] {
                         s.fighters[i].pos = dest;
+                        // engine 0.24.0: a dash takes every stocked pad it enters; spoken for at once.
+                        if let Some(pi) = stocked_pad(rules, map, s, dest) {
+                            s.pads[pi].available = false;
+                            claims.push((pi, i));
+                        }
                     } else {
                         active[i] = false;
                     }
@@ -479,6 +555,9 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
             if dashers[i] {
                 rec.emit(|| Event::Dash { fighter: (i + 1) as u8, from: start[i], to: s.fighters[i].pos });
             }
+        }
+        for (pi, i) in claims {
+            take_pad(rules, map, s, rec, pi, i, tick, None);
         }
     }
 
@@ -502,38 +581,7 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     }
 
     // ---------------------------------------------------------------- phase 4: pickups
-    if let Some(pr) = rules.pickups.as_ref() {
-        for (pi, def) in map.pads.iter().enumerate() {
-            if !s.pads[pi].available {
-                continue;
-            }
-            let i = if s.fighters[0].pos == def.pos {
-                0
-            } else if s.fighters[1].pos == def.pos {
-                1
-            } else {
-                continue;
-            };
-            s.pads[pi].available = false;
-            rec.emit(|| Event::Pickup { fighter: (i + 1) as u8, pad: (pi + 1) as u8, kind: def.kind, pos: def.pos });
-            match def.kind {
-                PadKind::Health => {
-                    let h = pr.health.expect("map places a health pickup the rules don't define");
-                    s.pads[pi].respawn_tick = tick + h.respawn;
-                    let f = &mut s.fighters[i];
-                    f.hp = rules.max_hp.min(f.hp + h.amount);
-                }
-                PadKind::Power => {
-                    let p = pr.power.expect("map places a power pickup the rules don't define");
-                    s.pads[pi].respawn_tick = tick + p.respawn;
-                    // Taking a buff you already have refreshes it; it never shortens it.
-                    let f = &mut s.fighters[i];
-                    let cur = if f.power_until == NO_BUFF { -1 } else { f.power_until };
-                    f.power_until = cur.max(tick + p.duration - 1);
-                }
-            }
-        }
-    }
+    take_pads_underfoot(rules, map, s, rec, tick);
 
     // ---------------------------------------------------------------- phase 5: attacks
     let mut fired: [Option<Fired>; 2] = [None, None];
@@ -561,6 +609,7 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     if n_fired > 0 {
         // Every repulsor's ring is fixed before any push moves anyone.
         let mut hits = [false; 2];
+        let mut later: Vec<(usize, i32)> = Vec::new();
         for (k, fr) in fired.iter().enumerate() {
             if let Some(fr) = fr {
                 if rules.attacks[fr.attack as usize].is_burst() {
@@ -583,11 +632,14 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
                         let dealt = damage(rules, s, rec, t, hit_damage(atk.damage, rules.armor), Some(fr.f));
                         rec.emit(|| Event::Hit { attacker: (fr.f + 1) as u8, target: (t + 1) as u8, attack: fr.attack, damage: dealt, ricochet: false });
                         if let Some(dir) = octant(s.fighters[fr.f].pos, s.fighters[t].pos) {
-                            push(rules, map, s, rec, fr.f, t, dir, push_tiles, tick);
+                            push(rules, map, s, rec, fr.f, t, dir, push_tiles, tick, &mut later);
                         }
                     }
                 }
             }
+        }
+        for (i, until) in later.drain(..) {
+            grant_power(s, i, until);
         }
         for fr in fired.iter().flatten() {
             let atk = &rules.attacks[fr.attack as usize];

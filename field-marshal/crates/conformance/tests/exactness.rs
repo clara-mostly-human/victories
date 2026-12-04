@@ -1,8 +1,9 @@
 //! `cargo test` proof that the port matches the official engine.
 //!
-//! * `official_engine_fixture` always runs: 60 games played by the official engine with
-//!   random legal and malformed turns, random maps and varied rules (written by
-//!   tools/fuzz-oracle.mjs), checked hash by hash.
+//! * `official_engine_fixture` always runs: 60 ladder games played by the official engine
+//!   0.24.0 (20 per map, Dec 3-4 2026), checked hash by hash. The 0.23.0 fuzz fixture
+//!   (tools/fuzz-oracle.mjs: random and malformed turns, varied rules) was retired with the
+//!   0.24.0 pickup rules; regenerate it against engine 0.24.0 to get that coverage back.
 //! * `ladder_replay_corpus` runs when replays are on disk (the corpus is not in git):
 //!   every tick hash of every ladder replay must match. Set VICTRIS_REPLAYS to point
 //!   somewhere other than <repo>/replays/corpus.
@@ -29,7 +30,7 @@ fn check(label: &str, text: &str) -> (usize, usize) {
 
 #[test]
 fn official_engine_fixture() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/official-engine-60-games.jsonl.gz");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/official-engine-024-60-ladder-games.jsonl.gz");
     let text = gunzip(&path);
     let mut games = Vec::new();
     let mut start = None;
@@ -49,7 +50,7 @@ fn official_engine_fixture() {
     for (i, g) in games.iter().enumerate() {
         hashes += check(&format!("fixture game {i}"), g).1;
     }
-    assert!(hashes > 5000, "only {hashes} hashes checked");
+    assert!(hashes > 10000, "only {hashes} hashes checked");
 }
 
 #[test]
