@@ -111,6 +111,11 @@ pub struct Rules {
     pub cooldown_keys: Vec<(String, CdSlot)>,
     /// cyrb53 of the canonical JSON of the table, as `hello` and replay headers report it
     pub hash: String,
+    /// Not part of the table: simulate engine 0.23.0's pickups (only the tile a fighter stands
+    /// on after movement; no dash, push or restock-underfoot pickups). Only for gating a bot
+    /// that still thinks by the old rules against one that thinks by the new; the game itself
+    /// is always refereed by 0.24.0.
+    pub legacy_pickups: bool,
 }
 
 fn int(v: Option<&Value>, path: &str) -> Result<i32, String> {
@@ -296,6 +301,7 @@ impl Rules {
             zone,
             pickups,
             shout,
+            legacy_pickups: false,
             limits: Limits {
                 startup_ms: g("limits", "startup_ms")?,
                 tick_ms: g("limits", "tick_ms")?,
