@@ -3011,6 +3011,35 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
     }
     let (mut turn, _, mut q) = pooled.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).copied()?;
+    if pb.tree_pv_blind_shots {
+        // With blind attacks a move's lines are spread over its variants (no attack, a shot at
+        // each guess's tile, a burst), and a shot at one guess's tile is a different turn from
+        // the same shot at another's: the single most visited turn can then be a move few lines
+        // chose. So the move comes first, by the lines on all its variants; then the attack
+        // kind, by the lines on all its targets; then that kind's most visited target.
+        use victris_engine::turn::AttackIn;
+        let kind = |a: &AttackIn| match a {
+            AttackIn::Named { attack, .. } => 1 + *attack as i32,
+            _ => 0,
+        };
+        let same_move = |a: &RawTurn, b: &RawTurn| a.mv == b.mv && a.dash == b.dash;
+        let best_move = pooled
+            .iter()
+            .map(|a| (a.0, pooled.iter().filter(|b| same_move(&a.0, &b.0)).map(|b| b.1).sum::<f32>()))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|a| a.0)?;
+        let of_move: Vec<&(RawTurn, f32, f32)> = pooled.iter().filter(|b| same_move(&best_move, &b.0)).collect();
+        let best_kind = of_move
+            .iter()
+            .map(|a| (kind(&a.0.attack), of_move.iter().filter(|b| kind(&b.0.attack) == kind(&a.0.attack)).map(|b| b.1).sum::<f32>()))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|a| a.0)?;
+        let pick = of_move
+            .iter()
+            .filter(|b| kind(&b.0.attack) == best_kind)
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+        (turn, q) = (pick.0, pick.2);
+    }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
