@@ -44,12 +44,13 @@ pub struct PvConfig {
     /// Shots and frost bursts at a fighter out of sight are on offer too (`pvnet::turns_with`):
     /// either side may fire at where the other stands though it cannot see it, as the engine
     /// allows. Off: an attack is offered only with the target in sight at the start of the tick.
-    pub blind: bool,
+    /// Indexed by fighter, so a search may give the blind attack to one side only.
+    pub blind: [bool; 2],
 }
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: false }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2] }
     }
 }
 
@@ -228,7 +229,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, x: &mut Inputs, pa
 
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
 /// each fighter's turns with the network's shares (`even` of them spread evenly).
-fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, blind: bool, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
+fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, blind: [bool; 2], rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
     let h2 = net.h2;
     let mut acts: [Vec<Act>; 2] = [Vec::new(), Vec::new()];
     for f in 0..2 {
@@ -242,7 +243,7 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, blind: 
                 net.numbers(pass);
             }
         }
-        turns_with(e, s, f, blind, buf);
+        turns_with(e, s, f, blind[f], buf);
         let logits = &pass.logits;
         let mut top = f32::MIN;
         let mut list: Vec<Act> = Vec::with_capacity(buf.len());
@@ -331,7 +332,7 @@ struct Flight {
 }
 
 /// What a thread that does not own the tree does with a `Job`.
-fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, blind: bool, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
+fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, blind: [bool; 2], job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
     let mut s = match &job.base {
         Some(state) => **state,
         None => *root,
