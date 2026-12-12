@@ -338,6 +338,13 @@ pub fn class_of(t: &RawTurn) -> usize {
 /// blocked, every dash, each ready attack at the opponent, the repulsor also after a dash from
 /// farther away), without any guess at which is good.
 pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
+    turns_with(e, s, x, false, out)
+}
+
+/// `turns`, and with `blind` the shot and the frost burst are on offer at the other fighter
+/// also when it is out of sight (the engine takes an attack at any tile; shots fly on and
+/// bounce, so a shot at where a hidden fighter stands, or will step out, can land).
+pub fn turns_with(e: &Engine, s: &State, x: usize, blind: bool, out: &mut Vec<RawTurn>) {
     out.clear();
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
@@ -345,7 +352,7 @@ pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
         return;
     }
     let d = chebyshev(f.pos, o.pos);
-    let seen = can_see(&e.rules, &e.map, f.pos, o.pos);
+    let seen = blind || can_see(&e.rules, &e.map, f.pos, o.pos);
     let ready = |want: u8| {
         e.rules.attacks.iter().enumerate().find(|(i, a)| {
             f.cd_attack[*i] == 0

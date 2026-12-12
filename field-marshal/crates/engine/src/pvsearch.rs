@@ -10,7 +10,7 @@
 //! visit counts and results; each fighter picks by its own list (as `mcts` does), and the pair
 //! of picks leads to the next position.
 
-use crate::pvnet::{class_of, encode, turns, Inputs, Pass, PvNet};
+use crate::pvnet::{class_of, encode, turns_with, Inputs, Pass, PvNet};
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
@@ -41,11 +41,15 @@ pub struct PvConfig {
     pub lead_at: u32,
     /// how many of a fighter's shots get the copies
     pub lead_turns: usize,
+    /// Shots and frost bursts at a fighter out of sight are on offer too (`pvnet::turns_with`):
+    /// either side may fire at where the other stands though it cannot see it, as the engine
+    /// allows. Off: an attack is offered only with the target in sight at the start of the tick.
+    pub blind: bool,
 }
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3 }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: false }
     }
 }
 
@@ -224,7 +228,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, x: &mut Inputs, pa
 
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
 /// each fighter's turns with the network's shares (`even` of them spread evenly).
-fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
+fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, blind: bool, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
     let h2 = net.h2;
     let mut acts: [Vec<Act>; 2] = [Vec::new(), Vec::new()];
     for f in 0..2 {
@@ -238,7 +242,7 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, rest: &
                 net.numbers(pass);
             }
         }
-        turns(e, s, f, buf);
+        turns_with(e, s, f, blind, buf);
         let logits = &pass.logits;
         let mut top = f32::MIN;
         let mut list: Vec<Act> = Vec::with_capacity(buf.len());
@@ -327,7 +331,7 @@ struct Flight {
 }
 
 /// What a thread that does not own the tree does with a `Job`.
-fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
+fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, blind: bool, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
     let mut s = match &job.base {
         Some(state) => **state,
         None => *root,
@@ -345,7 +349,7 @@ fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, job: Job
             // tree's owner is the one that must not be kept
             let mut child = sight_at(e, net, model, &s, x, pass);
             if let Some(rest) = child.rest.take() {
-                child.acts = lists_at(e, net, model, &s, even, &rest, pass, buf);
+                child.acts = lists_at(e, net, model, &s, even, blind, &rest, pass, buf);
             }
             (child.v, Some(child))
         }
@@ -456,7 +460,7 @@ impl<'a> Search<'a> {
     /// Makes the turn lists of position `node`, which stands at `s`.
     fn lists(&mut self, node: usize, s: &State, even: f32) {
         if let Some(rest) = self.nodes[node].rest.take() {
-            self.nodes[node].acts = lists_at(self.e, self.net, self.model, s, even, &rest, &mut self.pass, &mut self.buf);
+            self.nodes[node].acts = lists_at(self.e, self.net, self.model, s, even, self.cfg.blind, &rest, &mut self.pass, &mut self.buf);
         }
     }
 
@@ -962,7 +966,7 @@ impl<'a> Search<'a> {
         // results, so the tree stays in one core's cache and needs no lock. What it hands
         // out is the part of a line that does not touch the tree: playing the last turns on
         // the engine and reading the new position with the network.
-        let (e, net, even, model) = (self.e, self.net, self.cfg.even, self.model);
+        let (e, net, even, model, blind) = (self.e, self.net, self.cfg.even, self.model, self.cfg.blind);
         let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
         let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
         let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
@@ -988,7 +992,7 @@ impl<'a> Search<'a> {
                         };
                         asked.fetch_sub(1, Ordering::Relaxed);
                         idle = 0;
-                        let seen = work(e, net, model, root, even, job, &mut x, &mut pass, &mut buf);
+                        let seen = work(e, net, model, root, even, blind, job, &mut x, &mut pass, &mut buf);
                         grab(&outs).push(seen);
                         answered.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1047,7 +1051,7 @@ impl<'a> Search<'a> {
                     match job {
                         Some(job) => {
                             asked.fetch_sub(1, Ordering::Relaxed);
-                            let seen = work(e, net, model, root, even, job, &mut self.x, &mut self.pass, &mut self.buf);
+                            let seen = work(e, net, model, root, even, blind, job, &mut self.x, &mut self.pass, &mut self.buf);
                             done += self.land(root, seen, &mut fl);
                         }
                         None => std::hint::spin_loop(),

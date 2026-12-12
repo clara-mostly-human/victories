@@ -307,6 +307,11 @@ pub struct Playbook {
     /// other fighter could be on after its move, for us to fire and for the opponent to fire
     /// at us. 0 (the default): every shot is aimed at the tile the other stands on.
     pub tree_pv_lead: u32,
+    /// The learned search offers shots and frost bursts at a fighter out of sight too
+    /// (`pvsearch::PvConfig::blind`), for us and for the opponent: it may fire at where a
+    /// hidden opponent stands or steps out, and it sees the opponent may do the same to us
+    /// behind a wall. Off (the default): an attack only at an opponent in sight.
+    pub tree_pv_blind_shots: bool,
     /// With `tree_pv_dir`: on a tick with the opponent out of sight that the learned search does
     /// not decide over its guesses (`tree_pv_fog_ticks` has run out, or the opponent has not
     /// been seen yet and `tree_pv_open` is off), walks are tried instead of the hand-written
@@ -536,6 +541,7 @@ impl Default for Playbook {
             tree_pv_trust: 1.0,
             tree_pv_threads: 1,
             tree_pv_lead: 0,
+            tree_pv_blind_shots: false,
             tree_pv_plan: 0,
             tree_pv_plan_places: 6,
             tree_pv_plan_maps: Vec::new(),
@@ -745,6 +751,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_lead").and_then(Value::as_u64) {
             p.tree_pv_lead = x as u32;
+        }
+        if let Some(x) = v.get("tree_pv_blind_shots").and_then(Value::as_bool) {
+            p.tree_pv_blind_shots = x;
         }
         if let Some(x) = v.get("tree_pv_plan").and_then(Value::as_u64) {
             p.tree_pv_plan = x as u32;
@@ -1895,7 +1904,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             }
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
-            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, ..Default::default() });
+            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, blind: pb.tree_pv_blind_shots, ..Default::default() });
             let mut reused = 0u32;
             if let Some(k) = kept {
                 if k.tick + 1 == s.tick {
@@ -2877,7 +2886,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         _ => {
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
-                    let mut search = Search::new(e, net, PvConfig::default());
+                    let mut search = Search::new(e, net, PvConfig { blind: pb.tree_pv_blind_shots, ..PvConfig::default() });
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
                     sources.push((k.root, 1.0, theirs, k.ours));
@@ -2957,7 +2966,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let mut search = Search::new(e, net, PvConfig::default());
+        let mut search = Search::new(e, net, PvConfig { blind: pb.tree_pv_blind_shots, ..PvConfig::default() });
         let mut lines = 0u32;
         loop {
             let chunk = if share > 0 { (share - lines).min(500) } else { 500 };
@@ -3019,7 +3028,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) else { return 0 };
     let key = (t.seed, t.me);
     let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) else { return 0 };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, ..Default::default() });
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, blind: pb.tree_pv_blind_shots, ..Default::default() });
     search.start_from(k.tree);
     let mut done = 0u32;
     if pb.tree_pv_threads > 1 {
