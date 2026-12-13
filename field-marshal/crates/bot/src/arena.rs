@@ -79,6 +79,9 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
     // frozen bot (B, say the live one) rather than itself.
     let az = std::env::var_os("ARENA_AZ");
     let teach = std::env::var("ARENA_AZ_TEACH").ok();
+    // ARENA_AZ_NOTES=pv,pv-guess: only decisions with one of these notes teach (pv: opponent in
+    // sight; pv-guess: over guesses at a hidden one; pv-fog, pv-plan). Every "pv" note if unset.
+    let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     while s.result.is_none() {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
@@ -110,7 +113,9 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(&trackers[i], &view, book);
-            if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true) {
+            if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
+                && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
+            {
                 crate::policy::LAST_ROOT.with(|l| {
                     if let Some(r) = l.borrow().as_ref() {
                         let visits: Vec<(RawTurn, u32)> = r.acts[i].iter().map(|a| (a.0, a.1)).collect();
