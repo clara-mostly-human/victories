@@ -79,6 +79,7 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
     // frozen bot (B, say the live one) rather than itself.
     let az = std::env::var_os("ARENA_AZ");
     let teach = std::env::var("ARENA_AZ_TEACH").ok();
+    let raw = std::env::var_os("ARENA_AZ_RAW").is_some();
     // ARENA_AZ_NOTES=pv,pv-guess: only decisions with one of these notes teach (pv: opponent in
     // sight; pv-guess: over guesses at a hidden one; pv-fog, pv-plan). Every "pv" note if unset.
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
@@ -120,7 +121,14 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
                     if let Some(r) = l.borrow().as_ref() {
                         let visits: Vec<(RawTurn, u32)> = r.acts[i].iter().map(|a| (a.0, a.1)).collect();
                         if visits.iter().any(|v| v.1 > 0) {
-                            pol[i] = victris_engine::azdata::shares(&visits);
+                            // The lesson is the visits each turn earned, as azgen's are
+                            // (`Search::root_earned`); ARENA_AZ_RAW=1: every visit, as these
+                            // lessons were until Dec 13 2026.
+                            pol[i] = if !raw && r.earned[i].iter().any(|v| v.1 >= 0.5) {
+                                victris_engine::azdata::shares_earned(&r.earned[i])
+                            } else {
+                                victris_engine::azdata::shares(&visits)
+                            };
                             values.push(r.value as f32);
                         }
                     }
