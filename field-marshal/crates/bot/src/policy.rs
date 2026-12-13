@@ -215,6 +215,12 @@ pub struct Playbook {
     /// is in sight: the network's win chance at the end of every line, its move shares to choose
     /// where to look, no play-out and no hp sum. Empty (the default): off.
     pub tree_pv_dir: String,
+    /// With `tree_pv_dir`: a directory of networks (`<map>.json`) of an opponent whose network
+    /// is known; the learned search takes the opponent's turn shares from that network and
+    /// keeps its own for our turns and for the values (`Search::model_opponent`). For an
+    /// exploiter learning to beat one frozen bot (tools/exploit.sh): as its own network
+    /// learns from its own turns, it stops being a picture of how the frozen bot chooses.
+    pub tree_pv_model_dir: String,
     /// With `tree_pv_dir`: the learned search also decides while the opponent is out of sight
     /// (about half of all ticks on columns-21 and pillars-21 in ladder games), searching from
     /// the tracker's guess at where it stands; with `tree_fog_samples` over 1, one search for
@@ -537,6 +543,7 @@ impl Default for Playbook {
             tree_turn_model: String::new(),
             tree_raw_dir: String::new(),
             tree_pv_dir: String::new(),
+            tree_pv_model_dir: String::new(),
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
@@ -733,6 +740,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_dir").and_then(Value::as_str) {
             p.tree_pv_dir = x.to_string();
+        }
+        if let Some(x) = v.get("tree_pv_model_dir").and_then(Value::as_str) {
+            p.tree_pv_model_dir = x.to_string();
         }
         if let Some(x) = v.get("tree_pv_fog").and_then(Value::as_bool) {
             p.tree_pv_fog = x;
@@ -1895,6 +1905,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 for (j, root) in starts.iter().enumerate() {
                     let until = begun + deadline.saturating_sub(begun) * (j as u64 + 1) / n as u64;
                     let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig::default());
+                    pv_model(&mut search, pb, &e.map.name, me);
                     let mut mine = 0u32;
                     loop {
                         let chunk = if share > 0 { (share - mine).min(500) } else { 500 };
@@ -1932,6 +1943,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(me), ..Default::default() });
+            pv_model(&mut search, pb, &e.map.name, me);
             let mut reused = 0u32;
             if let Some(k) = kept {
                 if k.tick + 1 == s.tick {
@@ -2737,6 +2749,15 @@ fn pv_net(path: &str) -> Option<&'static victris_engine::pvnet::PvNet> {
 
 /// `tree_pv_wander`: on a tick where the turn is to be drawn, which of the turns with these
 /// shares of the visits; `None` on every other tick and always when the switch is off.
+/// `tree_pv_model_dir`: the opponent's turn shares from its own network.
+fn pv_model(search: &mut victris_engine::pvsearch::Search<'_>, pb: &Playbook, map: &str, me: usize) {
+    if !pb.tree_pv_model_dir.is_empty() {
+        if let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_model_dir, map)) {
+            search.model_opponent(net, 1 - me);
+        }
+    }
+}
+
 fn pv_wander(t: &Tracker, pb: &Playbook, tick: i32, shares: &[f32]) -> Option<usize> {
     if pb.tree_pv_wander <= 0.0 {
         return None;
@@ -2914,6 +2935,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
                     let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), ..PvConfig::default() });
+                    pv_model(&mut search, pb, &e.map.name, me);
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
                     sources.push((k.root, 1.0, theirs, k.ours));
@@ -3002,6 +3024,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), blind_tiles, ..PvConfig::default() });
+        pv_model(&mut search, pb, &e.map.name, me);
         let mut lines = 0u32;
         loop {
             let chunk = if share > 0 { (share - lines).min(500) } else { 500 };
@@ -3081,6 +3104,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let key = (t.seed, t.me);
     let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) else { return 0 };
     let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(t.me), ..Default::default() });
+    pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;
     if pb.tree_pv_threads > 1 {
