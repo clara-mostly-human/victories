@@ -72,7 +72,13 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
     // one), where that fighter's own search put its lines among its turns, and the mean of the
     // fighters' own values of the position. Each fighter decides from what it can know, so
     // these are games under the game's real fog, which azgen's are not.
+    //
+    // ARENA_AZ_TEACH=name (A or B, as ARENA_ORACLE names them): only that playbook's fighter
+    // teaches: the other's shares are saved empty and its value is left out, as `azgen --opp`
+    // saves a fixed side. That trains an exploiter under fog: a network that learns to beat one
+    // frozen bot (B, say the live one) rather than itself.
     let az = std::env::var_os("ARENA_AZ");
+    let teach = std::env::var("ARENA_AZ_TEACH").ok();
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     while s.result.is_none() {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
@@ -104,7 +110,7 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(&trackers[i], &view, book);
-            if az.is_some() && d.note.starts_with("pv") {
+            if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true) {
                 crate::policy::LAST_ROOT.with(|l| {
                     if let Some(r) = l.borrow().as_ref() {
                         let visits: Vec<(RawTurn, u32)> = r.acts[i].iter().map(|a| (a.0, a.1)).collect();
