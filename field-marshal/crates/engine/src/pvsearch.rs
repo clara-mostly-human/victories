@@ -267,8 +267,15 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: [A
         let logits = &pass.logits;
         let mut top = f32::MIN;
         let mut list: Vec<Act> = Vec::with_capacity(buf.len());
+        // Turns of one kind (`class_of`) that differ only in their aim (blind attacks at more
+        // than one tile) share that kind's share, rather than each getting all of it.
+        let mut same = [0u16; 256];
         for t in buf.iter() {
-            let number = logits[class_of(t)];
+            same[class_of(t) & 255] += 1;
+        }
+        for t in buf.iter() {
+            let c = class_of(t);
+            let number = logits[c] - (same[c & 255].max(1) as f32).ln();
             let Some(act) = Act::new(t, number) else { continue };
             top = top.max(number);
             list.push(act);
