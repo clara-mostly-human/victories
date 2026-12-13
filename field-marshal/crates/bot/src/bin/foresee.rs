@@ -435,7 +435,7 @@ fn stretch(e: &Engine, seed: i64, x: usize, states: &[State], evs: &[Vec<Event>]
         if let (Some((n, every)), true) = (SETTLE.get().copied(), view.enemy.is_some() && s.tick % SETTLE.get().map(|v| v.1).unwrap_or(1).max(1) == 0) {
             let _ = every;
             if let Some(net) = victris_engine::pvnet::PvNet::load(std::path::Path::new(&format!("{}/{}.json", book.tree_pv_dir, e.map.name))) {
-                let mut search = victris_engine::pvsearch::Search::new(e, &net, victris_engine::pvsearch::PvConfig { lead_at: book.tree_pv_lead, max_nodes: book.tree_pv_nodes as usize, ..Default::default() });
+                let mut search = victris_engine::pvsearch::Search::new(e, &net, victris_engine::pvsearch::PvConfig { lead_at: book.tree_pv_lead, max_nodes: book.tree_pv_nodes as usize, blind: [book.tree_pv_blind_shots; 2], ..Default::default() });
                 let mut firsts: Vec<RawTurn> = Vec::new();
                 let mut done = 0u32;
                 for k in 0..7u32 {
@@ -522,7 +522,7 @@ fn stretch(e: &Engine, seed: i64, x: usize, states: &[State], evs: &[Vec<Event>]
                 sum.opp[kind][slot + 1] += 1.0;
                 if let (Some((n, m)), Some(net), true) = (regret, net.as_ref(), view.enemy.is_some()) {
                     // a fresh search from the real position, then X's answers to the real turn
-                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: book.tree_pv_lead, max_nodes: book.tree_pv_nodes as usize, ..Default::default() });
+                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: book.tree_pv_lead, max_nodes: book.tree_pv_nodes as usize, blind: [book.tree_pv_blind_shots; 2], ..Default::default() });
                     search.iterate(s, n);
                     let listed_real = search.root()[o].iter().map(|t| t.0).find(|t| phys(play(s, turns[k][x], *t).0) == want);
                     let got = listed_real.and_then(|t| search.answers(s, o, &t, m));
