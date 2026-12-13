@@ -338,14 +338,14 @@ pub fn class_of(t: &RawTurn) -> usize {
 /// blocked, every dash, each ready attack at the opponent, the repulsor also after a dash from
 /// farther away), without any guess at which is good.
 pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
-    turns_with(e, s, x, None, out)
+    turns_with(e, s, x, &[None; 3], out)
 }
 
 /// `turns`, and with `aim` the shot and the frost burst are on offer also when the other fighter
 /// is out of sight, aimed at `aim`: the tile the fighter last knew the other on (the search's
 /// root), not where the other really stands, since it cannot see that. The engine takes an
 /// attack at any tile, and shots fly on and bounce, so such a shot can land.
-pub fn turns_with(e: &Engine, s: &State, x: usize, aim: Option<P>, out: &mut Vec<RawTurn>) {
+pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut Vec<RawTurn>) {
     out.clear();
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
@@ -353,19 +353,28 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: Option<P>, out: &mut Vec
         return;
     }
     let in_sight = can_see(&e.rules, &e.map, f.pos, o.pos);
-    let (seen, target) = match (in_sight, aim) {
-        (true, _) => (true, o.pos),
-        (false, Some(p)) if p != f.pos => (true, p),
-        _ => (false, o.pos),
-    };
+    // the tiles an attack may be aimed at: the other fighter when in sight, else the blind aims
+    let mut targets: [Option<P>; 3] = [None; 3];
+    if in_sight {
+        targets[0] = Some(o.pos);
+    } else {
+        let mut k = 0;
+        for p in aim.iter().flatten() {
+            if *p != f.pos && !targets[..k].contains(&Some(*p)) && k < 3 {
+                targets[k] = Some(*p);
+                k += 1;
+            }
+        }
+    }
+    let seen = targets[0].is_some();
     let d = chebyshev(f.pos, o.pos);
-    let d_aim = chebyshev(f.pos, target);
+    let area_range = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Area { range, .. } => Some(range), _ => None }).unwrap_or(0);
     let ready = |want: u8| {
         e.rules.attacks.iter().enumerate().find(|(i, a)| {
             f.cd_attack[*i] == 0
                 && match (&a.kind, want) {
                     (AttackKind::Projectile { .. }, 0) => seen,
-                    (AttackKind::Area { range, .. }, 1) => seen && d_aim <= *range,
+                    (AttackKind::Area { .. }, 1) => seen,
                     (AttackKind::Burst { .. }, 2) => d <= 3,
                     _ => false,
                 }
@@ -380,7 +389,9 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: Option<P>, out: &mut Vec
     let with_attacks = |mv: RawTurn, dash: bool, out: &mut Vec<RawTurn>| {
         out.push(mv);
         if let Some(a) = shot {
-            out.push(mv.with_attack(a, target));
+            for t in targets.iter().flatten() {
+                out.push(mv.with_attack(a, *t));
+            }
         }
         if let Some(a) = burst {
             out.push(mv.with_burst(a));
@@ -388,7 +399,11 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: Option<P>, out: &mut Vec
             out.push(mv.with_burst(a));
         }
         if let Some(a) = frost {
-            out.push(mv.with_attack(a, target));
+            for t in targets.iter().flatten() {
+                if chebyshev(f.pos, *t) <= area_range {
+                    out.push(mv.with_attack(a, *t));
+                }
+            }
         }
     };
     with_attacks(RawTurn::IDLE, false, out);

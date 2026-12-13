@@ -74,6 +74,8 @@ fn main() {
     let mut fshots = [[0u64; 6]; 2];
     // [moved twice running, same step both times, stood still, ticks] while the other sees them
     let mut persist = [[0u64; 4]; 2];
+    // unseen shots by how far the aim was from where the target really stood (9 = 9+)
+    let mut aim_err = [[0u64; 10]; 2];
     let mut fhits = [[0u64; 6]; 2];
     for path in &files {
         let mut text = String::new();
@@ -155,6 +157,11 @@ fn main() {
                     if *attack == ranged {
                         let x = *fighter as usize - 1;
                         led[x] = *target != opp_pos[x];
+                        if !saw[x] {
+                            let k = if x == us { 0 } else { 1 };
+                            let err = chebyshev(*target, opp_pos[x]).min(9) as usize;
+                            aim_err[k][err] += 1;
+                        }
                     }
                 }
             }
@@ -252,6 +259,11 @@ fn main() {
         println!("{name:<14}{:>6.1} {:>4.0}% | {:>6.1} {:>4.0}%", cshots[0][c] as f64 / g, 100.0 * chits[0][c] as f64 / cshots[0][c].max(1) as f64, cshots[1][c] as f64 / g, 100.0 * chits[1][c] as f64 / cshots[1][c].max(1) as f64);
     }
     println!("in the other's sight: same step as last tick {:.0}% | {:.0}%;  standing still {:.0}% | {:.0}%", 100.0 * persist[0][1] as f64 / persist[0][0].max(1) as f64, 100.0 * persist[1][1] as f64 / persist[1][0].max(1) as f64, 100.0 * persist[0][2] as f64 / persist[0][3].max(1) as f64, 100.0 * persist[1][2] as f64 / persist[1][3].max(1) as f64);
+    for k in 0..2 {
+        let tot: u64 = aim_err[k].iter().sum();
+        let pc: Vec<String> = aim_err[k].iter().map(|&v| format!("{:.0}", 100.0 * v as f64 / tot.max(1) as f64)).collect();
+        println!("unseen shots' aim off by 0..9+ tiles ({}): {}%", ["us", "them"][k], pc.join(" "));
+    }
     println!("free in-sight shots at distance 3+: aimed at / led, by the target's move cooldown");
     for c in 0..6 {
         let name = format!("{} steps{}", if c >= 3 { "led   " } else { "direct" }, ["cd0", "cd1", "cd2"][c % 3]);

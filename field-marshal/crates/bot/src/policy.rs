@@ -315,6 +315,9 @@ pub struct Playbook {
     /// Whether the learned search expects the opponent to fire at us out of sight; unset: the
     /// same as `tree_pv_blind_shots`. For measuring the two halves apart.
     pub tree_pv_blind_theirs: Option<bool>,
+    /// with blind shots on, the searches over guesses at a hidden opponent offer shots at every
+    /// guess's tile (up to three), not only their own guess's, so their shares pool
+    pub tree_pv_blind_spread: bool,
     /// With `tree_pv_dir`: on a tick with the opponent out of sight that the learned search does
     /// not decide over its guesses (`tree_pv_fog_ticks` has run out, or the opponent has not
     /// been seen yet and `tree_pv_open` is off), walks are tried instead of the hand-written
@@ -546,6 +549,7 @@ impl Default for Playbook {
             tree_pv_lead: 0,
             tree_pv_blind_shots: false,
             tree_pv_blind_theirs: None,
+            tree_pv_blind_spread: false,
             tree_pv_plan: 0,
             tree_pv_plan_places: 6,
             tree_pv_plan_maps: Vec::new(),
@@ -768,6 +772,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_blind_theirs").and_then(Value::as_bool) {
             p.tree_pv_blind_theirs = Some(x);
+        }
+        if let Some(x) = v.get("tree_pv_blind_spread").and_then(Value::as_bool) {
+            p.tree_pv_blind_spread = x;
         }
         if let Some(x) = v.get("tree_pv_plan").and_then(Value::as_u64) {
             p.tree_pv_plan = x as u32;
@@ -2971,6 +2978,14 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     let (mut done, mut spent) = (0u32, 0.0f32);
     // the searches' values of their roots for fighter 0, weighted by their guesses
     let mut value_sum = 0.0f32;
+    // with tree_pv_blind_spread every guess's search may aim our blind attacks at any guess's
+    // tile, so the same shots are on offer in all of them and their shares pool
+    let mut blind_tiles: [victris_engine::pvsearch::Aim; 2] = [[None; 3]; 2];
+    if pb.tree_pv_blind_spread {
+        for (i, p) in places.iter().take(3).enumerate() {
+            blind_tiles[me][i] = Some(p.0.pos);
+        }
+    }
     for (o, w) in places.iter() {
         let weight = w / sum;
         let mut root = *s;
@@ -2980,7 +2995,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), ..PvConfig::default() });
+        let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), blind_tiles, ..PvConfig::default() });
         let mut lines = 0u32;
         loop {
             let chunk = if share > 0 { (share - lines).min(500) } else { 500 };
