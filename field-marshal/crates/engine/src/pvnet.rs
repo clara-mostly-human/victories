@@ -346,6 +346,16 @@ pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
 /// root), not where the other really stands, since it cannot see that. The engine takes an
 /// attack at any tile, and shots fly on and bounce, so such a shot can land.
 pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut Vec<RawTurn>) {
+    turns_full(e, s, x, aim, false, out)
+}
+
+/// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
+/// but within the sight radius of the tile the shooter fires from (its own, or the one a step
+/// takes it to: the aim is set after the move), when some ray from there reaches the other's
+/// tile (`MapData::shot_aim`): the centre line where the step opens it, else a ray off the
+/// centre that passes the corner in between. These are shots the rules allow and sight does
+/// not show; a list without them can neither take them nor know where they can land.
+pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: bool, out: &mut Vec<RawTurn>) {
     out.clear();
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
@@ -381,17 +391,35 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
         }).map(|(i, _)| i as u8)
     };
     let (shot, frost, burst) = (ready(0), ready(1), ready(2));
+    // the gun, when it is loaded, whether or not the other is in sight
+    let gun = if corner {
+        e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Projectile { .. })).map(|(i, _)| i as u8)
+    } else {
+        None
+    };
+    // the shot past a corner from `from`: not when the other is in sight from the tile the
+    // fighter starts the tick on (the shot at its tile is on offer then), nor a second copy
+    // of a blind aim
+    let past_corner = |from: P| -> Option<P> {
+        if in_sight || chebyshev(from, o.pos) > e.rules.sight_radius {
+            return None;
+        }
+        e.map.shot_aim(from, o.pos).filter(|a| !targets.contains(&Some(*a)))
+    };
     let burst_far = if burst.is_none() && f.cd_dash == 0 && d <= 3 + e.rules.dash_distance {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })).map(|(i, _)| i as u8)
     } else {
         None
     };
-    let with_attacks = |mv: RawTurn, dash: bool, out: &mut Vec<RawTurn>| {
+    let with_attacks = |mv: RawTurn, dash: bool, from: Option<P>, out: &mut Vec<RawTurn>| {
         out.push(mv);
         if let Some(a) = shot {
             for t in targets.iter().flatten() {
                 out.push(mv.with_attack(a, *t));
             }
+        }
+        if let (Some(a), Some(t)) = (gun, from.and_then(|p| past_corner(p))) {
+            out.push(mv.with_attack(a, t));
         }
         if let Some(a) = burst {
             out.push(mv.with_burst(a));
@@ -406,19 +434,19 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
             }
         }
     };
-    with_attacks(RawTurn::IDLE, false, out);
+    with_attacks(RawTurn::IDLE, false, Some(f.pos), out);
     if f.cd_move == 0 {
         for dir in 0..8u8 {
             let dest = add(f.pos, DIR_VEC[dir as usize]);
             if e.map.step_blocked(f.pos, dir) || dest == o.pos {
                 continue;
             }
-            with_attacks(RawTurn::step(dir), false, out);
+            with_attacks(RawTurn::step(dir), false, Some(dest), out);
         }
     }
     if f.cd_dash == 0 {
         for dir in 0..8u8 {
-            with_attacks(RawTurn::dash(dir), true, out);
+            with_attacks(RawTurn::dash(dir), true, None, out);
         }
     }
 }

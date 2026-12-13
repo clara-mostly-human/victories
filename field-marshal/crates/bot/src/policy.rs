@@ -323,6 +323,13 @@ pub struct Playbook {
     /// Whether the learned search expects the opponent to fire at us out of sight; unset: the
     /// same as `tree_pv_blind_shots`. For measuring the two halves apart.
     pub tree_pv_blind_theirs: Option<bool>,
+    /// The learned search offers the shot at a fighter that is out of sight but that a ray
+    /// can reach past a corner (`pvnet::turns_full`): sight runs between tile centres, a shot
+    /// hits any tile it passes through. `tree_pv_corner_shots` gives them to our own fighter,
+    /// `tree_pv_corner_theirs` to the opponent in the tree (the same unless set), so the
+    /// search also knows where it can be hit. Off (the live setting until gated).
+    pub tree_pv_corner_shots: bool,
+    pub tree_pv_corner_theirs: Option<bool>,
     /// with blind shots on, the searches over guesses at a hidden opponent offer shots at every
     /// guess's tile (up to three), not only their own guess's, so their shares pool
     pub tree_pv_blind_spread: bool,
@@ -559,6 +566,8 @@ impl Default for Playbook {
             tree_pv_lead: 0,
             tree_pv_blind_shots: false,
             tree_pv_blind_theirs: None,
+            tree_pv_corner_shots: false,
+            tree_pv_corner_theirs: None,
             tree_pv_blind_spread: false,
             tree_pv_plan: 0,
             tree_pv_plan_places: 6,
@@ -591,6 +600,13 @@ impl Default for Playbook {
 
 impl Playbook {
     /// `PvConfig::blind` for a search where we are fighter `me`.
+    /// Who has the shots past a corner in a search for fighter `me`.
+    pub fn corner_for(&self, me: usize) -> [bool; 2] {
+        let mut b = [self.tree_pv_corner_theirs.unwrap_or(self.tree_pv_corner_shots); 2];
+        b[me] = self.tree_pv_corner_shots;
+        b
+    }
+
     pub fn blind_for(&self, me: usize) -> [bool; 2] {
         let mut b = [self.tree_pv_blind_theirs.unwrap_or(self.tree_pv_blind_shots); 2];
         b[me] = self.tree_pv_blind_shots;
@@ -785,6 +801,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_blind_shots").and_then(Value::as_bool) {
             p.tree_pv_blind_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_corner_shots").and_then(Value::as_bool) {
+            p.tree_pv_corner_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_corner_theirs").and_then(Value::as_bool) {
+            p.tree_pv_corner_theirs = Some(x);
         }
         if let Some(x) = v.get("tree_pv_blind_theirs").and_then(Value::as_bool) {
             p.tree_pv_blind_theirs = Some(x);
@@ -1947,7 +1969,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             }
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
-            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(me), ..Default::default() });
+            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me), ..Default::default() });
             pv_model(&mut search, pb, &e.map.name, me);
             let mut reused = 0u32;
             if let Some(k) = kept {
@@ -2940,7 +2962,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         _ => {
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
-                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), ..PvConfig::default() });
+                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me), ..PvConfig::default() });
                     pv_model(&mut search, pb, &e.map.name, me);
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
@@ -3030,7 +3052,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), blind_tiles, ..PvConfig::default() });
+        let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me), blind_tiles, ..PvConfig::default() });
         pv_model(&mut search, pb, &e.map.name, me);
         let mut lines = 0u32;
         loop {
@@ -3119,7 +3141,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) else { return 0 };
     let key = (t.seed, t.me);
     let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) else { return 0 };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(t.me), ..Default::default() });
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me), ..Default::default() });
     pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;

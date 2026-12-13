@@ -11,7 +11,7 @@
 //! of picks leads to the next position.
 
 use crate::geom::P;
-use crate::pvnet::{class_of, encode, turns_with, Inputs, Pass, PvNet};
+use crate::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet};
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
@@ -51,6 +51,18 @@ pub struct PvConfig {
     /// a hidden opponent gets every guess's tile, so the searches over the guesses offer the same
     /// shots and their shares add up). None in all three: the tile the other stood on at the root.
     pub blind_tiles: [Aim; 2],
+    /// Shots at a fighter out of sight that a ray can still reach are on offer
+    /// (`pvnet::turns_full`). Indexed by fighter: the searching side's own to take them, the
+    /// other side's so the search knows where it can be hit.
+    pub corner: [bool; 2],
+}
+
+/// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
+/// past a corner.
+#[derive(Clone, Copy)]
+struct Aims {
+    tiles: [Aim; 2],
+    corner: [bool; 2],
 }
 
 /// Tiles an attack at a fighter out of sight may be aimed at.
@@ -58,7 +70,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2] }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [false; 2] }
     }
 }
 
@@ -136,7 +148,7 @@ pub struct Search<'a> {
     net: &'a PvNet,
     pub cfg: PvConfig,
     /// `aims` at the root of the latest call
-    aim: [Aim; 2],
+    aim: Aims,
     nodes: Vec<Node>,
     index: Index,
     path: Vec<(u32, u16, u16)>,
@@ -239,17 +251,18 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, x: &mut Inputs, pa
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
 /// other stood on at the search's root, the last a fighter can be taken to know of it.
-fn aims(cfg: &PvConfig, root: &State) -> [Aim; 2] {
-    [0, 1].map(|f| match (cfg.blind[f], cfg.blind_tiles[f].iter().any(Option::is_some)) {
+fn aims(cfg: &PvConfig, root: &State) -> Aims {
+    let tiles = [0, 1].map(|f| match (cfg.blind[f], cfg.blind_tiles[f].iter().any(Option::is_some)) {
         (false, _) => [None; 3],
         (true, true) => cfg.blind_tiles[f],
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
-    })
+    });
+    Aims { tiles, corner: cfg.corner }
 }
 
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
 /// each fighter's turns with the network's shares (`even` of them spread evenly).
-fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: [Aim; 2], rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
+fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Aims, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
     let h2 = net.h2;
     let mut acts: [Vec<Act>; 2] = [Vec::new(), Vec::new()];
     for f in 0..2 {
@@ -263,7 +276,7 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: [A
                 net.numbers(pass);
             }
         }
-        turns_with(e, s, f, &aim[f], buf);
+        turns_full(e, s, f, &aim.tiles[f], aim.corner[f], buf);
         let logits = &pass.logits;
         let mut top = f32::MIN;
         let mut list: Vec<Act> = Vec::with_capacity(buf.len());
@@ -359,7 +372,7 @@ struct Flight {
 }
 
 /// What a thread that does not own the tree does with a `Job`.
-fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: [Aim; 2], job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
+fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aims, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
     let mut s = match &job.base {
         Some(state) => **state,
         None => *root,
@@ -441,7 +454,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: [[None; 3]; 2], nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [false; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose

@@ -1,0 +1,64 @@
+//! cornershots: on a map, how often can a shot reach a tile that cannot be seen?
+//!
+//! Sight is the segment between two tile centres. A shot is a ray from the shooter's tile
+//! centre toward any point, and it hits a fighter whose tile's interior it passes through. So a
+//! ray aimed off the target's centre can pass a wall corner that blocks the centre line: the
+//! target is out of sight and can still be hit. This counts, for every ordered pair of open
+//! tiles by distance, the pairs in sight, and the pairs out of sight that some ray (aim points
+//! up to --reach tiles off the shooter, 30 unless given) reaches without crossing a wall.
+//!
+//!   cornershots [--map columns-21] [--reach 30]
+
+use victris_engine::geom::{chebyshev, ray_tiles, Ray, RayBuf, SUB};
+
+fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let map: String = arg(&args, "--map", String::from("columns-21"));
+    let reach: i32 = arg(&args, "--reach", 30);
+    let e = victris_engine::Engine::shipped(&map);
+    let m = &e.map;
+    let open: Vec<[i32; 2]> = (0..m.h).flat_map(|y| (0..m.w).map(move |x| [x, y])).filter(|p| !m.is_wall(*p)).collect();
+    let span = (m.w.max(m.h)) as i64;
+    // by distance: pairs, in sight, out of sight but reached by a ray, of those within the sight radius
+    let mut rows = vec![[0u64; 3]; 64];
+    let mut buf: Box<RayBuf<192>> = Box::new(RayBuf::new());
+    for a in open.iter() {
+        // every open tile some ray from `a` reaches before a wall
+        let mut hit = vec![false; (m.w * m.h) as usize];
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let ray = Ray::new(*a, [a[0] + dx, a[1] + dy]);
+                ray_tiles(&ray, 0, span * SUB, &mut buf);
+                for rt in buf.as_slice() {
+                    if rt.tile == *a {
+                        continue;
+                    }
+                    if m.is_wall(rt.tile) {
+                        break;
+                    }
+                    hit[(rt.tile[1] * m.w + rt.tile[0]) as usize] = true;
+                }
+            }
+        }
+        for b in open.iter().filter(|b| *b != a) {
+            let d = chebyshev(*a, *b) as usize;
+            let seen = m.has_line_of_sight(*a, *b);
+            rows[d][0] += 1;
+            rows[d][1] += seen as u64;
+            rows[d][2] += (!seen && hit[(b[1] * m.w + b[0]) as usize]) as u64;
+        }
+    }
+    println!("{map}: {} open tiles, aim points up to {reach} tiles off the shooter", open.len());
+    println!("  dist   pairs  centre line clear  blocked but a ray reaches it  (share of the blocked)");
+    for (d, r) in rows.iter().enumerate().filter(|(_, r)| r[0] > 0) {
+        let blocked = r[0] - r[1];
+        println!("  {d:>4} {:>7} {:>8} ({:>3.0}%) {:>10} ({:>3.0}%)", r[0], r[1], 100.0 * r[1] as f64 / r[0] as f64, r[2], 100.0 * r[2] as f64 / blocked.max(1) as f64);
+    }
+}

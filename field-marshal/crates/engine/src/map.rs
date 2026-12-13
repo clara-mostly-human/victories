@@ -8,6 +8,7 @@
 use crate::geom::{add, chebyshev, ray_tiles, Ray, SightBuf, DIR_VEC, P, SUB};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 /// Most pickup pads a map may hold (shipped maps have four).
 pub const MAX_PADS: usize = 8;
@@ -15,6 +16,8 @@ pub const MAX_PADS: usize = 8;
 /// Line of sight is remembered for pairs of tiles at most this far apart (Chebyshev),
 /// which covers the sight radius and every blast. Farther pairs are traced each time.
 pub const LOS_RADIUS: i32 = 8;
+/// How far off the shooter the aim points of `MapData::shot_aim` go, a side.
+pub const SHOT_REACH: i32 = 30;
 const LOS_SPAN: usize = (2 * LOS_RADIUS + 1) as usize;
 /// How far out `MapData::walls_near` looks: a 7 x 7 block is 49 tiles, one bit each.
 pub const NEAR: i32 = 3;
@@ -54,6 +57,10 @@ pub struct MapData {
     /// 2 clear. Filled on first use, like the official engine's cache; atomics keep the
     /// map shareable between search threads (a race only repeats a trace).
     los: Vec<AtomicU8>,
+    /// per tile, for every tile of the map, the aim (an offset from the shooter) of the ray
+    /// from it that reaches that tile before any wall, passing nearest that tile's centre;
+    /// [0, 0] where no ray does (`shot_aim`). Filled for a tile on first use.
+    reach: Vec<OnceLock<Box<[[i8; 2]]>>>,
     /// per tile, the walls among the 7 x 7 tiles around it (`walls_near`)
     near: Vec<u64>,
     pub center: P,
@@ -120,6 +127,7 @@ impl MapData {
             pads,
             blocked: Vec::new(),
             los: Vec::new(),
+            reach: Vec::new(),
             near: Vec::new(),
             center: [(w - 1) >> 1, (h - 1) >> 1],
         };
@@ -164,6 +172,7 @@ impl MapData {
         self.blocked = blocked;
 
         self.los = (0..n * LOS_SPAN * LOS_SPAN).map(|_| AtomicU8::new(0)).collect();
+        self.reach = (0..n).map(|_| OnceLock::new()).collect();
 
         self.near = (0..n as i32).map(|i| self.walls_near_slow([i % self.w, i / self.w])).collect();
     }
@@ -242,6 +251,72 @@ impl MapData {
         true
     }
 
+    /// Where a shooter on `from` must aim for its shot to reach the tile `to` before any wall,
+    /// if it can at all. Sight runs between two tiles' centres (`trace_sight`), but a shot is
+    /// a ray from the shooter's centre toward any point and hits a fighter whose tile's
+    /// interior it passes through. So a ray aimed off the target's centre can pass a wall
+    /// corner that blocks the centre line: a fighter out of sight can still be hit. The aim
+    /// returned is `to` itself when the centre line is clear, else a point whose ray passes
+    /// nearest `to`'s centre among the rays that reach it (aim points up to `SHOT_REACH`
+    /// tiles off the shooter are tried; the engine takes an aim off the map).
+    pub fn shot_aim(&self, from: P, to: P) -> Option<P> {
+        if from == to || !self.in_bounds(from) || !self.in_bounds(to) {
+            return None;
+        }
+        let table = self.reach[(from[1] * self.w + from[0]) as usize].get_or_init(|| self.reach_from(from));
+        match table[(to[1] * self.w + to[0]) as usize] {
+            [0, 0] => None,
+            [dx, dy] => {
+                let (dx, dy) = (dx as i32, dy as i32);
+                // a ray through the centre: the target's own tile is the aim
+                if dx * (to[1] - from[1]) == dy * (to[0] - from[0]) {
+                    Some(to)
+                } else {
+                    Some([from[0] + dx, from[1] + dy])
+                }
+            }
+        }
+    }
+
+    fn reach_from(&self, from: P) -> Box<[[i8; 2]]> {
+        let n = (self.w * self.h) as usize;
+        let mut aim = vec![[0i8; 2]; n];
+        // how far off the tile's centre the kept ray passes, squared, as a fraction (num, den)
+        let mut off = vec![(i64::MAX, 1i64); n];
+        let mut buf = SightBuf::new();
+        let span = self.w.max(self.h) as i64;
+        for dy in -SHOT_REACH..=SHOT_REACH {
+            for dx in -SHOT_REACH..=SHOT_REACH {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let ray = Ray::new(from, [from[0] + dx, from[1] + dy]);
+                ray_tiles(&ray, 0, span * SUB, &mut buf);
+                for rt in buf.as_slice() {
+                    if rt.tile == from {
+                        continue;
+                    }
+                    if self.is_wall(rt.tile) {
+                        break;
+                    }
+                    let i = (rt.tile[1] * self.w + rt.tile[0]) as usize;
+                    let cross = (dx * (rt.tile[1] - from[1]) - dy * (rt.tile[0] - from[0])) as i64;
+                    let (num, den) = (cross * cross, (dx * dx + dy * dy) as i64);
+                    // nearer the centre wins; at the same distance the shorter aim
+                    let (bn, bd) = off[i];
+                    let nearer = bn == i64::MAX || num * bd < bn * den;
+                    let same = bn != i64::MAX && num * bd == bn * den;
+                    let shorter = (dx.abs() + dy.abs()) < (aim[i][0] as i32).abs() + (aim[i][1] as i32).abs();
+                    if nearer || (same && shorter) {
+                        off[i] = (num, den);
+                        aim[i] = [dx as i8, dy as i8];
+                    }
+                }
+            }
+        }
+        aim.into_boxed_slice()
+    }
+
     pub fn has_line_of_sight(&self, a: P, b: P) -> bool {
         if a == b {
             return true;
@@ -283,6 +358,7 @@ impl Clone for MapData {
             pads: self.pads.clone(),
             blocked: self.blocked.clone(),
             los: self.los.iter().map(|x| AtomicU8::new(x.load(Ordering::Relaxed))).collect(),
+            reach: self.reach.iter().map(|x| x.get().cloned().map(OnceLock::from).unwrap_or_default()).collect(),
             near: self.near.clone(),
             center: self.center,
         }
