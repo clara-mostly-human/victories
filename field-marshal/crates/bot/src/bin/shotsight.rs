@@ -1,6 +1,6 @@
 //! shotsight: what the other fighter's own shots tell about where it hides, in real games.
 //!
-//!   shotsight --list FILES.txt --who NAME [--vs NAME*] [--map M] [--frost] > OUT.jsonl
+//!   shotsight --list FILES.txt --who NAME [--vs NAME*] [--map M] [--frost] [--fire] [--counter] > OUT.jsonl
 //!
 //! A shot in view carries the tile it was fired from (`origin`, until it bounces). For every tick
 //! of fighter X (--who) on which the other is out of sight, one JSON line: how long it has been
@@ -11,6 +11,13 @@
 //! --frost adds a line for each such shot when first seen: whether a frost burst could be aimed
 //! at or beside its firing tile, and whether the other stood in that blast 5, 6 and 7 ticks on
 //! (it does when left alone; bursts in real play are walked out of).
+//! --fire adds a line for a shot at the ghost's tile on every reload while the other hides within
+//! 8 tiles (X's real move kept): the hp it deals against the other's real turns.
+//! --counter adds a line while a firing tile is fresh (at most 4 ticks old) and X's gun is loaded:
+//! standing or stepping to a tile with a line to the firing tile and firing at it, against the
+//! other's real turns. The other does not react to these shots in a replay, so the share that
+//! lands is far above play (in real games a shot from 3-4 tiles lands about 20%, from 5-8 5%):
+//! count the chances by distance and price them with real hit rates.
 //! No search is run. Nothing here is a result of a game.
 
 use marshal::tracker::Tracker;
@@ -75,6 +82,8 @@ fn main() {
             let mut tracker = Tracker::for_engine(e.clone(), x, r.seed);
             let mut prev: Option<RawTurn> = None;
             let mut hidden = 0i32;
+            let mut last_fire = -99i32;
+            let mut last_counter = -99i32;
             let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             // the newest unbounced shot seen while hidden: origin, first tick in view, tick fired
             let mut fix: Option<([i32; 2], i32, i32)> = None;
@@ -138,6 +147,94 @@ fn main() {
                         "hit": [at(5), at(6), at(7)], "sb_hp": st.fighters[o].hp,
                     });
                     println!("{line}");
+                }
+                if args.iter().any(|a| a == "--fire") {
+                    // a shot at the ghost's tile on every reload while the other hides within 8 tiles:
+                    // X's real turn with that shot added, then X's real turns without attacks, the
+                    // other's real turns throughout; the other's hp three ticks on, against the same
+                    // without the shot
+                    let me = st.fighters[x];
+                    let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, victris_engine::rules::AttackKind::Projectile { .. })).unwrap();
+                    let ghost = tracker.belief.as_ref().map(|b| b.fighters[o].pos).unwrap_or(st.fighters[o].pos);
+                    let none = matches!(turns[k][x].attack, victris_engine::turn::AttackIn::None);
+                    if me.state == victris_engine::state::FState::Idle && me.cd_attack[gun] == 0 && none && ghost != me.pos && st.tick - last_fire >= 6
+                        && chebyshev(me.pos, st.fighters[o].pos) <= 8 && k + 4 < n
+                    {
+                        last_fire = st.tick;
+                        let run = |first: RawTurn| -> i32 {
+                            let mut s2 = *st;
+                            let mut ev = Vec::new();
+                            for j in 0..4 {
+                                if s2.result.is_some() {
+                                    break;
+                                }
+                                let mut both = [RawTurn::IDLE; 2];
+                                both[o] = turns[k + j][o];
+                                both[x] = if j == 0 { first } else { RawTurn { attack: victris_engine::turn::AttackIn::None, ..turns[k + j][x] } };
+                                e.step_events(&mut s2, &both, &mut ev);
+                            }
+                            s2.fighters[o].hp.max(0)
+                        };
+                        let with = run(turns[k][x].with_attack(gun as u8, ghost));
+                        let without = run(turns[k][x]);
+                        let line = json!({"fire": true, "g": stem, "map": e.map.name, "t": st.tick, "hidden": hidden, "dealt": without - with,
+                            "ghost_d": chebyshev(ghost, st.fighters[o].pos), "d": chebyshev(me.pos, st.fighters[o].pos), "fixed": fix.map(|f| st.tick - f.2)});
+                        println!("{line}");
+                    }
+                }
+                if args.iter().any(|a| a == "--counter") {
+                    // the answer to a seen shot: while its firing tile is fresh (fired at most 4 ticks
+                    // ago) and our gun is loaded, stand or step to a tile with a line to the firing
+                    // tile and fire at it in the same tick. The other's real turns throughout; X idles
+                    // after. Against X idling all four ticks from the same position.
+                    let me = st.fighters[x];
+                    let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, victris_engine::rules::AttackKind::Projectile { .. })).unwrap();
+                    if let Some((origin, _, fired)) = fix {
+                        if st.tick - fired <= 4 && me.state == victris_engine::state::FState::Idle && me.cd_attack[gun] == 0 && st.tick - last_counter >= 6 && k + 4 < n && origin != me.pos {
+                            let run = |first: RawTurn| -> (i32, i32) {
+                                let mut s2 = *st;
+                                let mut ev = Vec::new();
+                                for j in 0..4 {
+                                    if s2.result.is_some() {
+                                        break;
+                                    }
+                                    let mut both = [RawTurn::IDLE; 2];
+                                    both[o] = turns[k + j][o];
+                                    if j == 0 {
+                                        both[x] = first;
+                                    }
+                                    e.step_events(&mut s2, &both, &mut ev);
+                                }
+                                (s2.fighters[o].hp.max(0), s2.fighters[x].hp.max(0))
+                            };
+                            let base = run(RawTurn::IDLE);
+                            // (tiles to the firing tile after the move, hp dealt, hp it costs us)
+                            let mut opts: Vec<(i32, i32, i32)> = Vec::new();
+                            let mut moves: Vec<(RawTurn, [i32; 2])> = vec![(RawTurn::IDLE, me.pos)];
+                            if me.cd_move == 0 {
+                                for dir in 0..8u8 {
+                                    let dest = victris_engine::geom::add(me.pos, victris_engine::geom::DIR_VEC[dir as usize]);
+                                    if !e.map.step_blocked(me.pos, dir) {
+                                        moves.push((RawTurn::step(dir), dest));
+                                    }
+                                }
+                            }
+                            for (mv, dest) in moves {
+                                if dest != origin && victris_engine::observe::can_see(&e.rules, &e.map, dest, origin) {
+                                    let got = run(mv.with_attack(gun as u8, origin));
+                                    opts.push((chebyshev(dest, origin), base.0 - got.0, base.1 - got.1));
+                                }
+                            }
+                            if !opts.is_empty() {
+                                last_counter = st.tick;
+                            }
+                            let near = opts.iter().min_by_key(|a| a.0).copied();
+                            let best = opts.iter().max_by_key(|a| a.1).copied();
+                            let line = json!({"counter": true, "g": stem, "map": e.map.name, "t": st.tick, "age": st.tick - fired, "d": chebyshev(me.pos, origin),
+                                "lines": opts.len(), "near": near, "best": best, "can_move": me.cd_move == 0});
+                            println!("{line}");
+                        }
+                    }
                 }
                 let truth = st.fighters[o].pos;
                 let ghost = tracker.belief.as_ref().map(|b| b.fighters[o].pos);
