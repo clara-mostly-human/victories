@@ -433,7 +433,10 @@ impl Session {
                 None => base,
             };
             let tracker = match Tracker::new(msg) {
-                Ok(t) => Some(t),
+                Ok(mut t) => {
+                    t.shot_origin |= playbook.track_shot_origin;
+                    Some(t)
+                }
                 Err(e) => {
                     // Rules or a map this build cannot load: play safe (idle) and say so loudly.
                     self.note("safe_mode", json!({ "match": id, "why": e }));

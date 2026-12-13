@@ -40,6 +40,9 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
         if books[i].map(|b| b.engine_023).unwrap_or(false) {
             trackers[i].engine.rules.legacy_pickups = true;
         }
+        if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
+            trackers[i].shot_origin = true;
+        }
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();

@@ -250,6 +250,8 @@ pub struct Playbook {
     /// true hidden state instead (`ARENA_ORACLE=A`) the same bot scores 35-5-0, so better
     /// guesses are worth more still.
     pub tree_pv_fog_ticks: u32,
+    /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
+    pub track_shot_origin: bool,
     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
@@ -526,6 +528,7 @@ impl Default for Playbook {
             tree_pv_dir: String::new(),
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
+            track_shot_origin: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
             tree_pv_open: false,
@@ -715,6 +718,9 @@ impl Playbook {
         }
         if let Some(a) = v.get("tree_pv_fog_maps").and_then(Value::as_array) {
             p.tree_pv_fog_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        }
+        if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
+            p.track_shot_origin = x;
         }
         if let Some(x) = v.get("tree_pv_fog_ticks").and_then(Value::as_u64) {
             p.tree_pv_fog_ticks = x as u32;
