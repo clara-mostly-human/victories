@@ -3251,6 +3251,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
 pub fn pv_forget() {
     PV_KEPT.with(|k| k.borrow_mut().clear());
     PV_GUESSES.with(|g| g.borrow_mut().clear());
+    PV_SEEN.with(|m| m.borrow_mut().clear());
 }
 
 /// How many matches' trees and guesses the learned search holds on this thread (for tests).

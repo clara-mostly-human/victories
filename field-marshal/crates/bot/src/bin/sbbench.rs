@@ -186,6 +186,8 @@ fn main() {
                             let view = View::from_state(e, st, x);
                             let told: Vec<Value> = visible_events(e, st, x, &evs[k]).iter().map(|ev| ev.to_json(e)).collect();
                             tracker.observe(&view, &told, prev);
+                            // a tick not decided here still counts for what the bot keeps (the last sighting)
+                            marshal::policy::watch(&tracker, &view, book);
                             prev = Some(turns[k][x]);
                             if !warm(k) {
                                 continue;
