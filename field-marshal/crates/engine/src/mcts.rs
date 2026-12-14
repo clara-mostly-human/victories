@@ -94,6 +94,10 @@ pub struct Config {
     /// Whose plan the leaves score: 0 or 1 for that fighter only (the opponent is left to the
     /// search's tactics, as the bot cannot know its real plan), 2 for both sides.
     pub strategy_side: u8,
+    /// not 0: fighter `strategy_side` (0 or 1) plays this mode all game, 1 to 5 in
+    /// `strategy::MODE_NAMES` order (`strategy::forced`), whatever the position says: a bot
+    /// forced to one style (slam, pads, hide), as an opponent to train against
+    pub force_mode: u8,
     /// a fighter standing still may aim its shot at a tile the opponent could step to
     pub lead: bool,
     /// fighters (bit 0 = fighter 0, bit 1 = fighter 1) whose standing shots may lead, in
@@ -157,7 +161,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { iterations: 20_000, depth: 12, c: 1.5, quiet: 6, buff_value: 0.3, even: 0.25, value_weight: 0.0, value_gen: 0, net_weight: 0.0, net_hp: 0.0, net_value: 0.0, net_cap: 0.0, plans: false, plan_playout: false, win_shape: 0.0, slam_value: 0.0, loaded_value: 0.0, heal_value: 0.0, phase_gens: [0; crate::valuefeat::PHASES], strategy: 0.0, strategy_side: 2, lead: false, lead_mask: 0, quiet_slam: false, own_priors: false, dash_burst: false, expand_at: 0, max_nodes: 0, noise_seed: 0, forcing_depth: 0, slam_prior: 0.0, strategy_w: [0.0; 5], strategy_prior: 0.0, calib: false, deadline_k: 0, deadline_ext: 0, turn_w: [None, None], habit: 0.0, habit_side: 1, raw_net: None }
+        Config { iterations: 20_000, depth: 12, c: 1.5, quiet: 6, buff_value: 0.3, even: 0.25, value_weight: 0.0, value_gen: 0, net_weight: 0.0, net_hp: 0.0, net_value: 0.0, net_cap: 0.0, plans: false, plan_playout: false, win_shape: 0.0, slam_value: 0.0, loaded_value: 0.0, heal_value: 0.0, phase_gens: [0; crate::valuefeat::PHASES], strategy: 0.0, strategy_side: 2, force_mode: 0, lead: false, lead_mask: 0, quiet_slam: false, own_priors: false, dash_burst: false, expand_at: 0, max_nodes: 0, noise_seed: 0, forcing_depth: 0, slam_prior: 0.0, strategy_w: [0.0; 5], strategy_prior: 0.0, calib: false, deadline_k: 0, deadline_ext: 0, turn_w: [None, None], habit: 0.0, habit_side: 1, raw_net: None }
     }
 }
 
@@ -1141,7 +1145,16 @@ impl<'a> Search<'a> {
         // the root for the whole search lost 12-23-1 against the flagship).
         let leaf_cfg = self.cfg;
         // the strategy layer: both sides' modes from the position at the root
-        let modes = if self.cfg.strategy != 0.0 || self.cfg.strategy_prior > 0.0 { Some([crate::strategy::choose(self.e, root, 0), crate::strategy::choose(self.e, root, 1)]) } else { None };
+        let modes = if self.cfg.strategy != 0.0 || self.cfg.strategy_prior > 0.0 {
+            let mut m = [crate::strategy::choose(self.e, root, 0), crate::strategy::choose(self.e, root, 1)];
+            let x = self.cfg.strategy_side as usize;
+            if self.cfg.force_mode > 0 && x < 2 {
+                m[x] = crate::strategy::forced(self.e, root, x, self.cfg.force_mode);
+            }
+            Some(m)
+        } else {
+            None
+        };
         let mut total = 0.0;
         for _ in 0..count {
             let mut s = *root;

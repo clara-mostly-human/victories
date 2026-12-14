@@ -78,6 +78,32 @@ pub fn path(e: &Engine, to: P, from: P) -> i32 {
     })
 }
 
+/// A forced mode (`mcts::Config::force_mode`, 1 to 5 in `MODE_NAMES` order): a bot made to play
+/// one style all game, as a training opponent. Forced to the power pad mode it goes for the
+/// nearest pad of either kind that is up or back within 40 ticks (engage when there is none);
+/// every other mode is played as named, whatever the position says.
+pub fn forced(e: &Engine, s: &State, x: usize, force: u8) -> Mode {
+    match force {
+        1 => {
+            let me = s.fighters[x].pos;
+            e.map
+                .pads
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| s.pads[*i].available || s.pads[*i].respawn_tick - s.tick <= 40)
+                .map(|(_, d)| d.pos)
+                .min_by_key(|p| path(e, *p, me))
+                .map(Mode::Pad)
+                .unwrap_or(Mode::Engage)
+        }
+        2 => Mode::Press,
+        3 => Mode::Engage,
+        4 => Mode::Disengage,
+        5 => Mode::Kite,
+        _ => choose(e, s, x),
+    }
+}
+
 /// The mode fighter `x` plays in this position.
 pub fn choose(e: &Engine, s: &State, x: usize) -> Mode {
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
