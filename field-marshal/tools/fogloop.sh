@@ -43,7 +43,11 @@
 # different draw for each fighter, so that two copies of one bot do not play one game over and
 # that the network meets positions it would not choose. The score is taken without them, on
 # the same seeds every generation (900000), against the live setup with the live network:
-# games compare seed for seed, and always start as a ladder game does.
+# games compare seed for seed, and always start as a ladder game does. In the scoring games
+# the learner's first 12 turns are still drawn from its search's shares (tree_pv_wander one in
+# a million: the opening draw without the later random turns). Without that draw two
+# deterministic bots play a handful of openings over and over: generation 7 of the first run
+# "won" 25 of 200 with one 107-tick game played on 25 seeds, and 1 of 200 with the draw.
 main() {
 H=${AZ:-/Users/clara/Projects/victris/data/az/scratch}
 PAUSE=${PAUSE:-/Users/clara/Projects/victris/data/run/batch.pause}
@@ -115,7 +119,7 @@ generation() {
   mkdir -p d$p; cp n$p.json d$p/$map.json
   # the number: the network as it stands, without random turns, against the live setup
   if [ $p -ge 1 ] && [ $spairs -ge 1 ] && [ ! -s eval$p.txt ] && [ -s $LIVE/$map.json ]; then
-    book learner $D/d$p $lines 0 > d$p/e.json
+    book learner $D/d$p $lines 0.000001 > d$p/e.json
     book live $LIVE $lines > live.json
     step "env ARENA_MAPS=$map ARENA_CLOCK=20 $B/arena --pairs $spairs --seed 900000 --threads $T --a d$p/e.json --b live.json > eval$p.tmp 2>&1"
     grep -q "A scores" eval$p.tmp || { echo "n$p: the scoring games failed" >> score.txt; return 1; }
