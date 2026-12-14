@@ -7,7 +7,11 @@
 //! tiles by distance, the pairs in sight, and the pairs out of sight that some ray (aim points
 //! up to --reach tiles off the shooter, 30 unless given) reaches without crossing a wall.
 //!
-//!   cornershots [--map columns-21] [--reach 30]
+//!   cornershots [--map columns-21] [--reach 30] [--dump FILE]
+//!
+//! --dump FILE writes one line a tile (row by row), one letter for every tile of the map as
+//! the target: # wall, S in sight (centre line clear, within the sight radius), R out of
+//! sight but reached by a ray within the sight radius, . neither.
 
 use victris_engine::geom::{chebyshev, ray_tiles, Ray, RayBuf, SUB};
 
@@ -54,6 +58,31 @@ fn main() {
             rows[d][1] += seen as u64;
             rows[d][2] += (!seen && hit[(b[1] * m.w + b[0]) as usize]) as u64;
         }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--dump") {
+        let mut text = String::new();
+        for y in 0..m.h {
+            for x in 0..m.w {
+                let a = [x, y];
+                for by in 0..m.h {
+                    for bx in 0..m.w {
+                        let b = [bx, by];
+                        let near = chebyshev(a, b) <= e.rules.sight_radius;
+                        text.push(if m.is_wall(a) || m.is_wall(b) {
+                            '#'
+                        } else if a != b && near && m.has_line_of_sight(a, b) {
+                            'S'
+                        } else if a != b && near && m.shot_aim(a, b).is_some() {
+                            'R'
+                        } else {
+                            '.'
+                        });
+                    }
+                }
+                text.push('\n');
+            }
+        }
+        std::fs::write(&args[i + 1], text).expect("cannot write --dump");
     }
     println!("{map}: {} open tiles, aim points up to {reach} tiles off the shooter", open.len());
     println!("  dist   pairs  centre line clear  blocked but a ray reaches it  (share of the blocked)");
