@@ -200,6 +200,11 @@ pub struct Playbook {
     pub tree_strategy_w: Vec<f64>,
     /// Share of the prior steered toward each side's mode goal near the root (`mcts::Config::strategy_prior`; 0: off).
     pub tree_strategy_prior: f64,
+    /// A training opponent's style: our own mode all game, one of `strategy::MODE_NAMES`
+    /// ("power pad", "press", "engage", "disengage", "kite"); empty (the default): the mode the
+    /// position calls for. Needs `tree_strategy` (or `tree_strategy_w`) and `tree_strategy_own`.
+    /// Never set on the ladder bot: it is for bots that play one style on purpose.
+    pub tree_strategy_force: String,
     /// Correct move lists by the class table fitted on 2400+ ladder bots (`mcts::Config::calib`).
     pub tree_calib: bool,
     /// Read the power-pad spawn fight move by move (`mcts::Config::deadline_k`; 0: off).
@@ -555,6 +560,7 @@ impl Default for Playbook {
             tree_slam_prior: 0.0,
             tree_strategy_w: Vec::new(),
             tree_strategy_prior: 0.0,
+            tree_strategy_force: String::new(),
             tree_calib: false,
             tree_deadline_k: 0,
             tree_deadline_ext: 0,
@@ -692,6 +698,9 @@ impl Playbook {
         f("tree_strategy", &mut p.tree_strategy);
         f("tree_slam_prior", &mut p.tree_slam_prior);
         f("tree_strategy_prior", &mut p.tree_strategy_prior);
+        if let Some(m) = v.get("tree_strategy_force").and_then(Value::as_str) {
+            p.tree_strategy_force = m.to_string();
+        }
         if let Some(a) = v.get("tree_strategy_w").and_then(Value::as_array) {
             p.tree_strategy_w = a.iter().filter_map(Value::as_f64).collect();
         }
@@ -1908,6 +1917,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             cfg.strategy_w[k] = *w;
         }
         cfg.strategy_side = if pb.tree_strategy_own { me as u8 } else { 2 };
+        cfg.force_mode = victris_engine::strategy::MODE_NAMES.iter().position(|n| *n == pb.tree_strategy_force).map(|i| i as u8 + 1).unwrap_or(0);
         for (k, g) in pb.tree_phase_gens.iter().take(victris_engine::valuefeat::PHASES).enumerate() {
             cfg.phase_gens[k] = *g;
         }
@@ -2139,10 +2149,15 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let until = begun + (deadline.saturating_sub(begun)) * (j as u64 + 1) / per_thread as u64;
                 let mut search = victris_engine::mcts::Search::new(e, cfg);
                 search.start();
+                // sized by lines (`tree_iters`), each guess on each thread gets its share of them,
+                // as the search in sight does; else it runs until its share of the time is up
+                let share = if pb.tree_iters > 0 { (pb.tree_iters / (per_thread as u32 * pb.tree_threads.max(1))).max(1000) } else { u32::MAX };
+                let mut mine = 0u32;
                 loop {
                     search.iterate(&root, [None, None], 1000);
                     done += 1000;
-                    if started.elapsed().as_millis() as u64 >= until {
+                    mine += 1000;
+                    if mine >= share || started.elapsed().as_millis() as u64 >= until {
                         break;
                     }
                 }
