@@ -23,6 +23,11 @@
 #              GENS the last generation to make, SCORE_PAIRS (default 100) the pairs of scoring
 #              games against the live setup (0: none); read again before every generation
 #   threads    the number of threads (default 4), read before every generation
+#   setup      optional, one line: FILE [SHARE]. A share of the lesson games (0.5 unless given)
+#              start from a position out of FILE (the arena's ARENA_SETUP, made by `traps`: real
+#              games replayed to just before a slam or a hit from out of sight, each tracker
+#              watching; the replayed ticks teach nothing). {map} in FILE is replaced by the
+#              map. Read before every generation, so it can be added to a running loop.
 #   bin/       arena and aztrain (BIN=dir for another place); this script does not build
 #   live/      the live networks, <map>.json (LIVE=dir for another place)
 #   <name>/    n<g>.json the network after generation g, g<g>.az its lessons, gen<g>.txt the
@@ -38,7 +43,7 @@
 # different draw for each fighter, so that two copies of one bot do not play one game over and
 # that the network meets positions it would not choose. The score is taken without them, on
 # the same seeds every generation (900000), against the live setup with the live network:
-# games compare seed for seed. SETUP: see the arena's ARENA_SETUP.
+# games compare seed for seed, and always start as a ladder game does.
 main() {
 H=${AZ:-/Users/clara/Projects/victris/data/az/scratch}
 PAUSE=${PAUSE:-/Users/clara/Projects/victris/data/run/batch.pause}
@@ -97,6 +102,11 @@ generation() {
   T=4
   [ -s $H/threads ] && T=$(head -1 $H/threads | tr -cd 0-9)
   [ -n "$T" ] && [ "$T" -ge 1 ] || T=4
+  setup=""
+  if [ -s $H/setup ]; then
+    set -- $(head -1 $H/setup)
+    [ -n "$1" ] && setup="ARENA_SETUP=$1 ARENA_SETUP_SHARE=${2:-0.5}"
+  fi
   [ -s n0.json ] || step "$B/aztrain --blank --map $map --out $D/n0.json --seed ${SEED:-1} > blank.txt 2>&1"
   [ -s n0.json ] || { echo "no generation 0" >> score.txt; return 1; }
   p=$(ls n*.json 2>/dev/null | sed 's/^n//; s/\.json$//' | grep -E '^[0-9]+$' | sort -n | tail -1)
@@ -117,7 +127,7 @@ generation() {
     book learner $D/d$p $lines ${WANDER:-0.05} 1 > d$p/a.json
     book learner $D/d$p $lines ${WANDER:-0.05} 2 > d$p/b.json
     rm -f g$g.tmp
-    step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ${SETUP:+ARENA_SETUP=$SETUP} $B/arena --pairs $pairs --seed $((7000+1000*g)) --threads $T --a d$p/a.json --b d$p/b.json > gen$g.txt 2>&1"
+    step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp $setup $B/arena --pairs $pairs --seed $((7000+1000*g)) --threads $T --a d$p/a.json --b d$p/b.json > gen$g.txt 2>&1"
     [ -s g$g.tmp ] || { echo "generation $g: the games failed" >> score.txt; return 1; }
     # more lesson games against fixed opponents, where the run has a list of them
     if [ -s opponents.txt ]; then
@@ -127,7 +137,7 @@ generation() {
         case "$op" in ''|'#'*) continue ;; esac
         [ -s "$book_file" ] || continue
         sed "s/@LINES@/$lines/g" "$book_file" > d$p/o$k.json
-        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A ${SETUP:+ARENA_SETUP=$SETUP} $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
+        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $setup $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
       done < opponents.txt
     fi
     mv g$g.tmp g$g.az
@@ -143,7 +153,7 @@ generation() {
   [ -s n$g.tmp ] || { echo "generation $g: training failed" >> score.txt; return 1; }
   mv n$g.tmp n$g.json
   t2=$(date +%s)
-  echo "   generation $g: $((2*pairs)) lesson games ($((t1-t0)) s, training $((t2-t1)) s): $(sed -n 1p gen$g.txt | cut -c1-90)" >> score.txt
+  echo "   generation $g: $((2*pairs)) lesson games${setup:+ ($setup)} ($((t1-t0)) s, training $((t2-t1)) s): $(sed -n 1p gen$g.txt | cut -c1-90)" >> score.txt
   echo "$(date -u +%H:%M:%SZ) $name generation $g done"
 }
 
