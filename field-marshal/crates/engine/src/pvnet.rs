@@ -27,7 +27,7 @@ use crate::geom::{add, chebyshev, DIR_VEC, P, SUB};
 use crate::map::PadKind;
 use crate::observe::can_see;
 use crate::rules::AttackKind;
-use crate::state::{FState, State, NO_BUFF};
+use crate::state::{FState, Fighter, State, NO_BUFF};
 use crate::turn::{AttackIn, DirIn, RawTurn};
 use crate::Engine;
 
@@ -257,8 +257,81 @@ fn ring_walls(near: u64) -> u32 {
     bits | ((near >> 42) as u32 & 127) << 17
 }
 
+/// What the two fighters know of each other in a position: each as it was on the last tick they
+/// saw each other, and how many ticks ago that was (0: they see each other now, and `seen` is
+/// the fighters as they are). Sight runs both ways, so one age serves both. Before they have met,
+/// `seen` is where they started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Known {
+    pub seen: [Fighter; 2],
+    pub age: u16,
+}
+
+impl Known {
+    /// For a position with no history: in sight, or as if sight was lost this tick.
+    pub fn start(e: &Engine, s: &State) -> Known {
+        let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
+        Known { seen: s.fighters, age: if sees { 0 } else { 1 } }
+    }
+
+    /// What they know one tick on, in the position `next` the game moved to.
+    pub fn next(&self, e: &Engine, next: &State) -> Known {
+        if can_see(&e.rules, &e.map, next.fighters[0].pos, next.fighters[1].pos) {
+            Known { seen: next.fighters, age: 0 }
+        } else {
+            Known { seen: self.seen, age: self.age.saturating_add(1) }
+        }
+    }
+}
+
+/// The board as fighter `x` knows it (`Known`). In sight this is `encode`. Out of sight the other
+/// fighter is read as it was when last seen (its cooldowns run down by the ticks since, which is
+/// the least they can be), its shots and bursts that `x` does not see are left out, and the
+/// in-sight input carries the ticks since instead: below zero, 1/20 a tick, down to -2. Nothing
+/// of where the other really is now reaches the inputs. (The pads' state is still the true one:
+/// a pad taken out of sight shows as taken.)
+pub fn encode_known(e: &Engine, s: &State, x: usize, k: &Known, out: &mut Inputs) {
+    if k.age == 0 {
+        return encode(e, s, x, out);
+    }
+    let mut v = *s;
+    let age = k.age as i32;
+    let mut o = k.seen[1 - x];
+    o.cd_move = (o.cd_move - age).max(0);
+    o.cd_dash = (o.cd_dash - age).max(0);
+    for cd in o.cd_attack.iter_mut() {
+        *cd = (*cd - age).max(0);
+    }
+    v.fighters[1 - x] = o;
+    let from = s.fighters[x].pos;
+    let mut n = 0;
+    for i in 0..s.n_projectiles as usize {
+        let p = s.projectiles[i];
+        if p.owner as usize == x || can_see(&e.rules, &e.map, from, p.pos) {
+            v.projectiles[n] = p;
+            n += 1;
+        }
+    }
+    v.n_projectiles = n as u8;
+    let mut n = 0;
+    for i in 0..s.n_areas as usize {
+        let a = s.areas[i];
+        if a.owner as usize == x || can_see(&e.rules, &e.map, from, a.pos) {
+            v.areas[n] = a;
+            n += 1;
+        }
+    }
+    v.n_areas = n as u8;
+    encode_as(e, &v, x, Some(-(k.age.min(40) as f32) / 20.0), out);
+}
+
 /// The board as fighter `x` stands in it.
 pub fn encode(e: &Engine, s: &State, x: usize, out: &mut Inputs) {
+    encode_as(e, s, x, None, out);
+}
+
+/// `encode`, with the in-sight input given (`encode_known`) or read off the position.
+fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs) {
     out.n = 0;
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     fighter_inputs(e, s, x, 0, out);
@@ -273,7 +346,7 @@ pub fn encode(e: &Engine, s: &State, x: usize, out: &mut Inputs) {
     if d >= 1 {
         out.on(B_DIST + (d.min(13) - 1) as usize);
     }
-    out.put(B_SEE, can_see(&e.rules, &e.map, f.pos, o.pos) as u8 as f32);
+    out.put(B_SEE, see.unwrap_or_else(|| can_see(&e.rules, &e.map, f.pos, o.pos) as u8 as f32));
     out.on(B_SIDE + (dx.signum() + 1) as usize);
     out.on(B_SIDE + 3 + (dy.signum() + 1) as usize);
     out.on(B_SIDE + 6 + ((dx.abs() - dy.abs()).signum() + 1) as usize);
@@ -746,6 +819,18 @@ impl PvNet {
         Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
     }
 
+    /// `eval` with each fighter reading only what it knows (`encode_known`).
+    pub fn eval_known(&self, e: &Engine, s: &State, k: &Known) -> Eval {
+        let mut x = Inputs::default();
+        let mut p = Pass::default();
+        encode_known(e, s, 0, k, &mut x);
+        self.forward(&x, &mut p);
+        let (g0, l0) = (p.g, p.logits);
+        encode_known(e, s, 1, k, &mut x);
+        self.forward(&x, &mut p);
+        Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
+    }
+
     pub fn save(&self, path: &std::path::Path, note: &serde_json::Value) -> std::io::Result<()> {
         let json = serde_json::json!({ "kind": "pvnet", "map": self.map, "h1": self.h1, "h2": self.h2, "in": self.n_in, "classes": CLASSES, "note": note, "w": self.w });
         std::fs::write(path, serde_json::to_string(&json).unwrap_or_default())
@@ -779,6 +864,9 @@ pub struct Sample {
     pub has_q: bool,
     /// 1 fighter 0 won, -1 fighter 1 won, 0 a draw
     pub z: i8,
+    /// What the fighters knew of each other here, when each is to be taught on that alone
+    /// (`GameLog::samples_known`); None: both are taught on the position as it was.
+    pub known: Option<Known>,
 }
 
 /// Working room for `loss_grad`.
@@ -820,8 +908,16 @@ pub fn value_target(r: &Sample, lambda: f32) -> f32 {
 /// cross-entropy of the chance to win against `value_target`, plus `pw` times the cross-entropy
 /// of each fighter's turn shares against the search's visit shares.
 pub fn loss_grad(net: &PvNet, e: &Engine, r: &Sample, lambda: f32, pw: f32, sc: &mut Scratch, grad: Option<&mut [f32]>) -> Loss {
-    encode(e, &r.s, 0, &mut sc.xa);
-    encode(e, &r.s, 1, &mut sc.xb);
+    match &r.known {
+        Some(k) => {
+            encode_known(e, &r.s, 0, k, &mut sc.xa);
+            encode_known(e, &r.s, 1, k, &mut sc.xb);
+        }
+        None => {
+            encode(e, &r.s, 0, &mut sc.xa);
+            encode(e, &r.s, 1, &mut sc.xb);
+        }
+    }
     net.forward(&sc.xa, &mut sc.pa);
     net.forward(&sc.xb, &mut sc.pb);
     let d = sc.pa.g - sc.pb.g;
@@ -994,7 +1090,13 @@ impl Sym {
 
     /// The saved position `r` in image `k`.
     pub fn image(&self, k: usize, r: &Sample) -> Sample {
-        let mut out = Sample { s: self.state(k, &r.s), pol: [[0; CLASSES]; 2], q: r.q, has_q: r.has_q, z: r.z };
+        // the fighters as last seen are mirrored as the position is
+        let known = r.known.map(|kn| {
+            let mut t = r.s;
+            t.fighters = kn.seen;
+            Known { seen: self.state(k, &t).fighters, age: kn.age }
+        });
+        let mut out = Sample { s: self.state(k, &r.s), pol: [[0; CLASSES]; 2], q: r.q, has_q: r.has_q, z: r.z, known };
         for f in 0..2 {
             for c in 0..CLASSES {
                 out.pol[f][self.class(k, c)] = r.pol[f][c];

@@ -88,6 +88,18 @@ fn main() {
     let seed: u64 = arg(&args, "--seed", 1);
     let map: String = arg(&args, "--map", String::from("columns-21"));
     let mirror: u32 = arg(&args, "--mirror", 1);
+    // --known 1: each fighter is taught on what it knew (`GameLog::samples_known`), for games
+    // played under fog; the network then reads a hidden opponent as last seen, and must be
+    // searched with `PvConfig::known` (playbook `tree_pv_known`).
+    let known: u32 = arg(&args, "--known", 0);
+    // --blank: write an untaught network for --map to --out and stop (generation 0 of a loop
+    // that plays its lesson games through the arena, which needs a file).
+    if args.iter().any(|a| a == "--blank") {
+        let net = PvNet::blank(&map, h1, h2, seed);
+        net.save(std::path::Path::new(&out), &serde_json::json!({ "blank": true, "seed": seed })).expect("cannot write --out");
+        println!("blank network for {map} written to {out}");
+        return;
+    }
     let e = victris_engine::Engine::shipped(&map);
     let sym = Sym::of(&e);
     let images: Vec<usize> = (0..4).filter(|k| *k == 0 || (mirror != 0 && sym.ok[*k])).collect();
@@ -108,7 +120,8 @@ fn main() {
         let first = data.len();
         for g in GameLog::read_all(&b) {
             let at = data.len();
-            if g.samples(&e, &mut data) {
+            let replayed = if known != 0 { g.samples_known(&e, &mut data) } else { g.samples(&e, &mut data) };
+            if replayed {
                 game_start.push(at);
             } else {
                 bad += 1;

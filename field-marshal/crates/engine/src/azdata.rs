@@ -3,7 +3,7 @@
 //! the position was worth. The trainer replays the game on the engine to get the positions
 //! back, so what the network is shown of a position can change without playing the games again.
 
-use crate::pvnet::{class_of, Sample, CLASSES};
+use crate::pvnet::{class_of, Known, Sample, CLASSES};
 use crate::turn::{AttackIn, DirIn, TargetIn};
 use crate::{Engine, RawTurn};
 
@@ -166,9 +166,35 @@ impl GameLog {
                 break;
             }
             if let Some(pol) = &t.pol {
-                out.push(Sample { s, pol: *pol, q: t.q.unwrap_or(0.0), has_q: t.q.is_some(), z: self.z });
+                out.push(Sample { s, pol: *pol, q: t.q.unwrap_or(0.0), has_q: t.q.is_some(), z: self.z, known: None });
             }
             e.step(&mut s, &t.turns);
+        }
+        let z = crate::pvsearch::outcome(&s).map(|v| v as i8);
+        if z != Some(self.z) {
+            out.truncate(start);
+            return false;
+        }
+        true
+    }
+
+    /// As `samples`, with each position marked by what the fighters knew of each other in it
+    /// (`pvnet::Known`: the other as it was on the last tick the two were in sight, and the
+    /// ticks since), so that each fighter is taught on what it could know and never on where
+    /// a hidden opponent was. For games played under the game's fog (the arena's ARENA_AZ).
+    pub fn samples_known(&self, e: &Engine, out: &mut Vec<Sample>) -> bool {
+        let mut s = e.new_match(self.seed);
+        let start = out.len();
+        let mut known = Known::start(e, &s);
+        for t in &self.ticks {
+            if s.result.is_some() {
+                break;
+            }
+            if let Some(pol) = &t.pol {
+                out.push(Sample { s, pol: *pol, q: t.q.unwrap_or(0.0), has_q: t.q.is_some(), z: self.z, known: Some(known) });
+            }
+            e.step(&mut s, &t.turns);
+            known = known.next(e, &s);
         }
         let z = crate::pvsearch::outcome(&s).map(|v| v as i8);
         if z != Some(self.z) {

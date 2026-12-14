@@ -11,7 +11,7 @@
 //! of picks leads to the next position.
 
 use crate::geom::P;
-use crate::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet};
+use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pass, PvNet};
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
@@ -55,6 +55,11 @@ pub struct PvConfig {
     /// (`pvnet::turns_full`). Indexed by fighter: the searching side's own to take them, the
     /// other side's so the search knows where it can be hit.
     pub corner: [u8; 2],
+    /// Every position is read by the network as each fighter knows it (`pvnet::encode_known`):
+    /// out of sight a fighter's value and turn shares come from the other as it last saw it and
+    /// the ticks since, never from where the other is in the line. For a network taught that
+    /// way (`GameLog::samples_known`). What is known at the root is `Search::root_known`.
+    pub known: bool,
 }
 
 /// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
@@ -70,7 +75,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2] }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false }
     }
 }
 
@@ -141,6 +146,8 @@ struct Node {
     /// its lists are read the first time a line is played on from it, and about half the
     /// positions of a tree never see that line.
     rest: Option<Box<[f32]>>,
+    /// with `PvConfig::known`: what the fighters know of each other here
+    known: Option<Box<Known>>,
 }
 
 pub struct Search<'a> {
@@ -161,6 +168,10 @@ pub struct Search<'a> {
     led: u32,
     /// `model_opponent`: the seat whose turn shares come from a second network
     model: Model<'a>,
+    /// With `PvConfig::known`: what the fighters know of each other at the root, set by the
+    /// caller before a search from a new root (None: `Known::start`). A root kept from an
+    /// earlier search keeps what was known along the line that led to it.
+    pub root_known: Option<Known>,
 }
 
 /// A second network and the seat it gives the turn shares for.
@@ -231,13 +242,16 @@ pub fn outcome(s: &State) -> Option<f32> {
 /// turn lists later (`lists_at`).
 /// With `model` (a second network and a seat) that seat's turn shares will come from the
 /// second network (`Search::model_opponent`): its second hidden layer is kept after the two.
-fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, x: &mut Inputs, pass: &mut Pass) -> Node {
+fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Known>, x: &mut Inputs, pass: &mut Pass) -> Node {
     let h2 = net.h2;
     let mut g = [0.0f32; 2];
     let extra = model.map(|(m, _)| m.h2).unwrap_or(0);
     let mut rest = vec![0.0f32; 2 * h2 + extra].into_boxed_slice();
     for f in 0..2 {
-        encode(e, s, f, x);
+        match &known {
+            Some(k) => encode_known(e, s, f, k, x),
+            None => encode(e, s, f, x),
+        }
         net.hidden(x, pass);
         g[f] = pass.g;
         rest[f * h2..(f + 1) * h2].copy_from_slice(&pass.a2[..h2]);
@@ -246,7 +260,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, x: &mut Inputs, pa
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest) }
+    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
 }
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
@@ -348,6 +362,8 @@ struct Job {
     base: Option<std::sync::Arc<State>>,
     pairs: [[RawTurn; 2]; 2],
     steps: u8,
+    /// what the fighters know in the position the last pair is played from (`PvConfig::known`)
+    known: Option<Known>,
 }
 
 /// A `Job` done: the line's result, the new position (with its turn lists) unless the pair
@@ -388,7 +404,7 @@ fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aim
         None => {
             // the turn lists too, at once: this thread has the position and the time, and the
             // tree's owner is the one that must not be kept
-            let mut child = sight_at(e, net, model, &s, x, pass);
+            let mut child = sight_at(e, net, model, &s, job.known.map(|k| k.next(e, &s)), x, pass);
             if let Some(rest) = child.rest.take() {
                 child.acts = lists_at(e, net, model, &s, even, aim, &rest, pass, buf);
             }
@@ -454,7 +470,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -494,8 +510,8 @@ impl<'a> Search<'a> {
         self.nodes.len()
     }
 
-    fn sight(&mut self, s: &State) -> Node {
-        sight_at(self.e, self.net, self.model, s, &mut self.x, &mut self.pass)
+    fn sight(&mut self, s: &State, known: Option<Known>) -> Node {
+        sight_at(self.e, self.net, self.model, s, known, &mut self.x, &mut self.pass)
     }
 
     /// Makes the turn lists of position `node`, which stands at `s`.
@@ -509,7 +525,8 @@ impl<'a> Search<'a> {
     /// lists made when the tree moved to a position no line had been played on from.
     fn ready(&mut self, root: &State) {
         if self.nodes.is_empty() {
-            let nd = self.sight(root);
+            let known = self.cfg.known.then(|| self.root_known.unwrap_or_else(|| Known::start(self.e, root)));
+            let nd = self.sight(root, known);
             self.nodes.push(nd);
             self.lists(0, root, self.cfg.even_root);
         } else if self.nodes[0].rest.is_some() {
@@ -1172,10 +1189,11 @@ impl<'a> Search<'a> {
                         fl.waiting.insert(key, Vec::new());
                         let nd = &self.nodes[node];
                         let last = [nd.acts[0][i0].turn(), nd.acts[1][i1].turn()];
+                        let known = nd.known.as_deref().copied();
                         // from this position's kept state; when it has none yet, from the one
                         // above with both pairs (the state between comes back to be kept)
                         let job = if node == 0 || nd.state.is_some() {
-                            Job { line, key, base: nd.state.clone().filter(|_| node > 0), pairs: [last, last], steps: 1 }
+                            Job { line, key, base: nd.state.clone().filter(|_| node > 0), pairs: [last, last], steps: 1, known }
                         } else {
                             let (above, j0, j1) = path[path.len() - 2];
                             let up = &self.nodes[above as usize];
@@ -1183,10 +1201,10 @@ impl<'a> Search<'a> {
                                 let s = self.state_at(root, &path[..path.len() - 1]);
                                 let state = std::sync::Arc::new(s);
                                 self.nodes[node].state = Some(state.clone());
-                                Job { line, key, base: Some(state), pairs: [last, last], steps: 1 }
+                                Job { line, key, base: Some(state), pairs: [last, last], steps: 1, known }
                             } else {
                                 let before = [up.acts[0][j0 as usize].turn(), up.acts[1][j1 as usize].turn()];
-                                Job { line, key, base: up.state.clone().filter(|_| above > 0), pairs: [before, last], steps: 2 }
+                                Job { line, key, base: up.state.clone().filter(|_| above > 0), pairs: [before, last], steps: 2, known }
                             }
                         };
                         fl.out.push(job);
@@ -1332,7 +1350,8 @@ impl<'a> Search<'a> {
                 match outcome(&s) {
                     Some(v) => v,
                     None => {
-                        let child = self.sight(&s);
+                        let known = self.nodes[self.path.last().unwrap().0 as usize].known.as_deref().map(|k| k.next(self.e, &s));
+                        let child = self.sight(&s, known);
                         let v = child.v;
                         if self.nodes.len() < self.cfg.max_nodes {
                             let (n, i0, i1) = *self.path.last().unwrap();
