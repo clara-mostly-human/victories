@@ -8,7 +8,7 @@
 use crate::geom::{add, chebyshev, ray_tiles, Ray, SightBuf, DIR_VEC, P, SUB};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Most pickup pads a map may hold (shipped maps have four).
 pub const MAX_PADS: usize = 8;
@@ -59,8 +59,10 @@ pub struct MapData {
     los: Vec<AtomicU8>,
     /// per tile, for every tile of the map, the aim (an offset from the shooter) of the ray
     /// from it that reaches that tile before any wall, passing nearest that tile's centre;
-    /// [0, 0] where no ray does (`shot_aim`). Filled for a tile on first use.
-    reach: Vec<OnceLock<Box<[[i8; 2]]>>>,
+    /// [0, 0] where no ray does (`shot_aim`). Filled for a tile on first use, and shared by
+    /// every map of the process with the same walls (each tracker builds its own map from the
+    /// server's description), so a tile's rays are worked out once a process.
+    reach: Arc<Vec<OnceLock<Box<[[i8; 2]]>>>>,
     /// per tile, the walls among the 7 x 7 tiles around it (`walls_near`)
     near: Vec<u64>,
     pub center: P,
@@ -127,7 +129,7 @@ impl MapData {
             pads,
             blocked: Vec::new(),
             los: Vec::new(),
-            reach: Vec::new(),
+            reach: Arc::new(Vec::new()),
             near: Vec::new(),
             center: [(w - 1) >> 1, (h - 1) >> 1],
         };
@@ -172,7 +174,7 @@ impl MapData {
         self.blocked = blocked;
 
         self.los = (0..n * LOS_SPAN * LOS_SPAN).map(|_| AtomicU8::new(0)).collect();
-        self.reach = (0..n).map(|_| OnceLock::new()).collect();
+        self.reach = reach_tables(self.w, self.h, &self.walls);
 
         self.near = (0..n as i32).map(|i| self.walls_near_slow([i % self.w, i / self.w])).collect();
     }
@@ -347,6 +349,23 @@ impl MapData {
     }
 }
 
+/// The `reach` tables of a map with these walls: one set a process (`MapData::reach`).
+fn reach_tables<W: std::hash::Hash>(w: i32, h: i32, walls: &W) -> Arc<Vec<OnceLock<Box<[[i8; 2]]>>>> {
+    use std::hash::{Hash, Hasher};
+    static KEPT: std::sync::Mutex<Vec<(u64, Arc<Vec<OnceLock<Box<[[i8; 2]]>>>>)>> = std::sync::Mutex::new(Vec::new());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (w, h).hash(&mut hasher);
+    walls.hash(&mut hasher);
+    let key = hasher.finish();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = kept.iter().find(|t| t.0 == key) {
+        return t.1.clone();
+    }
+    let tables: Arc<Vec<OnceLock<Box<[[i8; 2]]>>>> = Arc::new((0..(w * h).max(0) as usize).map(|_| OnceLock::new()).collect());
+    kept.push((key, tables.clone()));
+    tables
+}
+
 impl Clone for MapData {
     fn clone(&self) -> MapData {
         MapData {
@@ -358,7 +377,7 @@ impl Clone for MapData {
             pads: self.pads.clone(),
             blocked: self.blocked.clone(),
             los: self.los.iter().map(|x| AtomicU8::new(x.load(Ordering::Relaxed))).collect(),
-            reach: self.reach.iter().map(|x| x.get().cloned().map(OnceLock::from).unwrap_or_default()).collect(),
+            reach: self.reach.clone(),
             near: self.near.clone(),
             center: self.center,
         }
