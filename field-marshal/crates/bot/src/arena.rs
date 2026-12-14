@@ -153,6 +153,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             // file's: ARENA_ORACLE=A.
             if let Some(forced) = prefix.get(s.tick as usize) {
                 // the saved game's turn: the tracker has seen the tick, the playbook does not decide
+                crate::policy::watch(&trackers[i], &view, book);
                 turns[i] = forced[i];
                 prev[i] = Some(forced[i]);
                 continue;

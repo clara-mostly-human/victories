@@ -1755,8 +1755,19 @@ thread_local! {
     static PV_SEEN: std::cell::RefCell<std::collections::HashMap<(i64, usize), (i32, [victris_engine::state::Fighter; 2])>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// A tick the playbook does not decide (the arena's replayed start of a game, `play_from`): what
+/// `decide` would have kept of it for later ticks. Today that is the last sighting of the
+/// opponent, for `tree_pv_known`.
+pub fn watch(t: &Tracker, view: &View, pb: &Playbook) {
+    if pb.tree_pv_known {
+        if let Some(s) = t.belief {
+            pv_seen_note(t, &s, view.enemy.is_some());
+        }
+    }
+}
+
 /// `tree_pv_known`: keeps the last sighting up to date. Called on every decision, before any
-/// of them can return.
+/// of them can return (and by `watch` on a tick that is not decided).
 fn pv_seen_note(t: &Tracker, s: &State, visible: bool) {
     let key = (t.seed, t.me);
     PV_SEEN.with(|m| {
@@ -1773,7 +1784,7 @@ fn pv_seen_note(t: &Tracker, s: &State, visible: bool) {
 /// `tree_pv_known`: what the fighters know of each other at a root where the opponent is out of
 /// sight (in sight the search works it out itself): both as they were when they last saw each
 /// other, and the ticks since. Before they have met, as they started.
-fn pv_known(t: &Tracker, pb: &Playbook, s: &State) -> Option<victris_engine::pvnet::Known> {
+pub fn pv_known(t: &Tracker, pb: &Playbook, s: &State) -> Option<victris_engine::pvnet::Known> {
     if !pb.tree_pv_known {
         return None;
     }
