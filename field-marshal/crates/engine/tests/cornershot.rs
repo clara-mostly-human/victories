@@ -56,6 +56,45 @@ fn the_aim_past_a_corner_hits_in_the_engine() {
     }
 }
 
+/// Every aim `shot_aim_off_wall` gives lands, in the engine itself, on a fighter standing on a
+/// tile no straight shot reaches.
+#[test]
+fn the_aim_off_a_wall_hits_in_the_engine() {
+    for map in ["columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap() as u8;
+        let open = open_tiles(&e);
+        let (mut off_wall, mut hit) = (0, 0);
+        for a in open.iter() {
+            for b in open.iter().filter(|b| *b != a && chebyshev(*a, **b) <= e.rules.sight_radius) {
+                if e.map.shot_aim(*a, *b).is_some() {
+                    continue;
+                }
+                let Some(aim) = e.map.shot_aim_off_wall(*a, *b, 2) else { continue };
+                off_wall += 1;
+                // every 11th pair is played out in the engine
+                if off_wall % 11 != 0 {
+                    continue;
+                }
+                let mut s = e.new_match(1);
+                s.fighters[0].pos = *a;
+                s.fighters[1].pos = *b;
+                let before = s.fighters[1].hp;
+                e.step(&mut s, &[RawTurn::IDLE.with_attack(gun, aim), RawTurn::IDLE]);
+                for _ in 0..40 {
+                    if s.fighters[1].hp < before || s.result.is_some() {
+                        break;
+                    }
+                    e.step(&mut s, &[RawTurn::IDLE; 2]);
+                }
+                assert!(s.fighters[1].hp < before, "{map}: the shot from {a:?} aimed at {aim:?} did not come off a wall onto the fighter on {b:?}");
+                hit += 1;
+            }
+        }
+        assert!(off_wall > 1000 && hit > 100, "{map}: {off_wall} pairs off a wall, {hit} played");
+    }
+}
+
 /// The turn list offers the shot past a corner only when asked to, standing or after a step,
 /// and never without a ray that reaches.
 #[test]
@@ -65,7 +104,7 @@ fn the_turn_list_offers_it_only_when_asked() {
     let (mut buf, mut plain) = (Vec::new(), Vec::new());
     // aimed attacks (the repulsor after a dash, which has no aim, is on offer from farther off)
     let shots = |list: &Vec<RawTurn>| list.iter().filter(|t| matches!(t.attack, AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(_), .. })).count();
-    let (mut offered, mut stepped) = (0, 0);
+    let (mut offered, mut stepped, mut walled) = (0, 0, 0);
     for a in open.iter().step_by(3) {
         for b in open.iter().filter(|b| *b != a && chebyshev(*a, **b) <= e.rules.sight_radius) {
             if can_see(&e.rules, &e.map, *a, *b) {
@@ -76,7 +115,7 @@ fn the_turn_list_offers_it_only_when_asked() {
             s.fighters[1].pos = *b;
             turns_with(&e, &s, 0, &[None; 3], &mut plain);
             assert_eq!(shots(&plain), 0, "out of sight: no aimed attack without the switch");
-            turns_full(&e, &s, 0, &[None; 3], true, &mut buf);
+            turns_full(&e, &s, 0, &[None; 3], 1, &mut buf);
             for t in buf.iter() {
                 let AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(aim), .. } = t.attack else { continue };
                 // the tile the shot is fired from: the fighter's own, or the one its step reaches
@@ -87,10 +126,21 @@ fn the_turn_list_offers_it_only_when_asked() {
                 offered += 1;
                 stepped += (from != *a) as u32;
             }
+            let standing = |list: &Vec<RawTurn>| list.iter().find_map(|t| match t.attack {
+                AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(aim), .. } if t.mv == RawTurn::IDLE.mv && t.dash == RawTurn::IDLE.dash => Some(aim),
+                _ => None,
+            });
             if e.map.shot_aim(*a, *b).is_some() {
-                assert!(buf.iter().any(|t| t.mv == RawTurn::IDLE.mv && t.dash == RawTurn::IDLE.dash && matches!(t.attack, AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(_), .. })), "a standing shot from {a:?} at {b:?}");
+                assert!(standing(&buf).is_some(), "a standing shot from {a:?} at {b:?}");
+            } else {
+                // no straight ray: the standing shot comes only with the shots off a wall, and is that aim
+                assert_eq!(standing(&buf), None, "no straight ray from {a:?} to {b:?}");
+                turns_full(&e, &s, 0, &[None; 3], 2, &mut buf);
+                let aim = e.map.shot_aim_off_wall(*a, *b, 2);
+                assert_eq!(standing(&buf), aim, "the shot off a wall from {a:?} at {b:?}");
+                walled += aim.is_some() as u32;
             }
         }
     }
-    assert!(offered > 500 && stepped > 100, "{offered} shots offered, {stepped} after a step");
+    assert!(offered > 500 && stepped > 100 && walled > 100, "{offered} shots offered, {stepped} after a step, {walled} off a wall");
 }

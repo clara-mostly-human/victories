@@ -330,6 +330,11 @@ pub struct Playbook {
     /// search also knows where it can be hit. Off (the live setting until gated).
     pub tree_pv_corner_shots: bool,
     pub tree_pv_corner_theirs: Option<bool>,
+    /// With the shots past a corner: where no straight ray reaches the hidden opponent's tile,
+    /// the shot that gets there off one wall is on offer too (`MapData::shot_aim_off_wall`), for
+    /// whoever has the shots past a corner. On columns-21 and pillars-21 that covers most of the
+    /// tiles within sight radius that no straight ray reaches.
+    pub tree_pv_wall_shots: bool,
     /// with blind shots on, the searches over guesses at a hidden opponent offer shots at every
     /// guess's tile (up to three), not only their own guess's, so their shares pool
     pub tree_pv_blind_spread: bool,
@@ -568,6 +573,7 @@ impl Default for Playbook {
             tree_pv_blind_theirs: None,
             tree_pv_corner_shots: false,
             tree_pv_corner_theirs: None,
+            tree_pv_wall_shots: false,
             tree_pv_blind_spread: false,
             tree_pv_plan: 0,
             tree_pv_plan_places: 6,
@@ -601,9 +607,10 @@ impl Default for Playbook {
 impl Playbook {
     /// `PvConfig::blind` for a search where we are fighter `me`.
     /// Who has the shots past a corner in a search for fighter `me`.
-    pub fn corner_for(&self, me: usize) -> [bool; 2] {
-        let mut b = [self.tree_pv_corner_theirs.unwrap_or(self.tree_pv_corner_shots); 2];
-        b[me] = self.tree_pv_corner_shots;
+    pub fn corner_for(&self, me: usize) -> [u8; 2] {
+        let level = |on: bool| if on { 1 + self.tree_pv_wall_shots as u8 } else { 0 };
+        let mut b = [level(self.tree_pv_corner_theirs.unwrap_or(self.tree_pv_corner_shots)); 2];
+        b[me] = level(self.tree_pv_corner_shots);
         b
     }
 
@@ -807,6 +814,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_corner_theirs").and_then(Value::as_bool) {
             p.tree_pv_corner_theirs = Some(x);
+        }
+        if let Some(x) = v.get("tree_pv_wall_shots").and_then(Value::as_bool) {
+            p.tree_pv_wall_shots = x;
         }
         if let Some(x) = v.get("tree_pv_blind_theirs").and_then(Value::as_bool) {
             p.tree_pv_blind_theirs = Some(x);

@@ -54,7 +54,7 @@ pub struct PvConfig {
     /// Shots at a fighter out of sight that a ray can still reach are on offer
     /// (`pvnet::turns_full`). Indexed by fighter: the searching side's own to take them, the
     /// other side's so the search knows where it can be hit.
-    pub corner: [bool; 2],
+    pub corner: [u8; 2],
 }
 
 /// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
@@ -62,7 +62,7 @@ pub struct PvConfig {
 #[derive(Clone, Copy)]
 struct Aims {
     tiles: [Aim; 2],
-    corner: [bool; 2],
+    corner: [u8; 2],
 }
 
 /// Tiles an attack at a fighter out of sight may be aimed at.
@@ -70,7 +70,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [false; 2] }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2] }
     }
 }
 
@@ -454,7 +454,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [false; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose

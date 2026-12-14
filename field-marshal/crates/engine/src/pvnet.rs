@@ -346,7 +346,7 @@ pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
 /// root), not where the other really stands, since it cannot see that. The engine takes an
 /// attack at any tile, and shots fly on and bounce, so such a shot can land.
 pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut Vec<RawTurn>) {
-    turns_full(e, s, x, aim, false, out)
+    turns_full(e, s, x, aim, 0, out)
 }
 
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
@@ -355,7 +355,10 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
 /// tile (`MapData::shot_aim`): the centre line where the step opens it, else a ray off the
 /// centre that passes the corner in between. These are shots the rules allow and sight does
 /// not show; a list without them can neither take them nor know where they can land.
-pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: bool, out: &mut Vec<RawTurn>) {
+///
+/// `corner` 2 adds the shot off one wall (`MapData::shot_aim_off_wall`) where no straight ray
+/// reaches the other's tile: the same shot on offer, on more tiles.
+pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
@@ -392,7 +395,7 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: bo
     };
     let (shot, frost, burst) = (ready(0), ready(1), ready(2));
     // the gun, when it is loaded, whether or not the other is in sight
-    let gun = if corner {
+    let gun = if corner > 0 {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Projectile { .. })).map(|(i, _)| i as u8)
     } else {
         None
@@ -404,7 +407,14 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: bo
         if in_sight || chebyshev(from, o.pos) > e.rules.sight_radius {
             return None;
         }
-        e.map.shot_aim(from, o.pos).filter(|a| !targets.contains(&Some(*a)))
+        let off_wall = || {
+            let speed = gun.and_then(|g| match e.rules.attacks[g as usize].kind {
+                AttackKind::Projectile { speed, bounces, .. } if bounces > 0 => Some(speed),
+                _ => None,
+            })?;
+            e.map.shot_aim_off_wall(from, o.pos, speed)
+        };
+        e.map.shot_aim(from, o.pos).or_else(|| if corner > 1 { off_wall() } else { None }).filter(|a| !targets.contains(&Some(*a)))
     };
     let burst_far = if burst.is_none() && f.cd_dash == 0 && d <= 3 + e.rules.dash_distance {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })).map(|(i, _)| i as u8)
