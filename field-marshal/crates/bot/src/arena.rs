@@ -34,6 +34,45 @@ pub fn play(engine: &Engine, seed: i64, books: [&Playbook; 2]) -> GameResult {
 /// Plays one game; a seat with no playbook is taken by the clone of the ladder's strong
 /// bots (`victris_engine::clone`), which sees the true state and samples its turns.
 pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> GameResult {
+    play_from(engine, seed, books, None)
+}
+
+/// Starting positions for training games (`traps`): ARENA_SETUP=file in azgen's format, the
+/// text {map} in it replaced by the game's map (traps-{map}.az), read once per map. A share of
+/// the games, ARENA_SETUP_SHARE (0.5 unless given), drawn by seed, start from one of its
+/// positions, also drawn by seed; the others start as ever. No file for a map: every game
+/// there starts as ever.
+fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::GameLog>>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<HashMap<String, Arc<Vec<victris_engine::azdata::GameLog>>>>> = Mutex::new(None);
+    let path = std::env::var("ARENA_SETUP").ok()?.replace("{map}", &engine.map.name);
+    let mut c = CACHE.lock().ok()?;
+    let map = c.get_or_insert_with(HashMap::new);
+    let key = format!("{path}|{}", engine.map.name);
+    if let Some(v) = map.get(&key) {
+        return Some(v.clone());
+    }
+    let v = Arc::new(victris_engine::azdata::GameLog::read_all(&std::fs::read(&path).ok()?));
+    map.insert(key, v.clone());
+    Some(v)
+}
+
+/// As `play_with`, from a position: with `from` (a saved game's seed and turns, or with
+/// ARENA_SETUP set, a position drawn by `seed` out of that file) the game is the saved one up to its last
+/// turn, both fighters' trackers watching it as they would on the ladder, and the playbooks
+/// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
+/// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
+pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+    let pool = if from.is_none() { starts(engine) } else { None };
+    let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
+    let h = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29).wrapping_mul(0xbf58476d1ce4e5b9);
+    let from = from.or_else(|| {
+        pool.as_ref().filter(|p| !p.is_empty() && ((h >> 11) as f64 / (1u64 << 53) as f64) < share).map(|p| &p[((h >> 3) % p.len() as u64) as usize])
+    });
+    let prefix: Vec<[RawTurn; 2]> = from.map(|g| g.ticks.iter().map(|t| t.turns).collect()).unwrap_or_default();
+    let seed = from.map(|g| g.seed).unwrap_or(seed);
     let mut s = engine.new_match(seed);
     let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
     for i in 0..2 {
@@ -92,7 +131,10 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
         let mut turns = [RawTurn::IDLE; 2];
         for i in 0..2 {
             let Some(book) = books[i] else {
-                turns[i] = victris_engine::clone::clone_turn(engine, &s, i, &mut rng);
+                turns[i] = match prefix.get(s.tick as usize) {
+                    Some(forced) => forced[i],
+                    None => victris_engine::clone::clone_turn(engine, &s, i, &mut rng),
+                };
                 continue;
             };
             let view = View::from_state(engine, &s, i);
@@ -109,6 +151,12 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
             // the opponent is out of sight (an experiment: the worth of a perfect guess). The
             // name is the playbook's own, which the arena binary sets to A or B, not the
             // file's: ARENA_ORACLE=A.
+            if let Some(forced) = prefix.get(s.tick as usize) {
+                // the saved game's turn: the tracker has seen the tick, the playbook does not decide
+                turns[i] = forced[i];
+                prev[i] = Some(forced[i]);
+                continue;
+            }
             let oracle = std::env::var("ARENA_ORACLE").map(|n| n == book.name).unwrap_or(false);
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = if oracle { Some(s) } else { None });
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
