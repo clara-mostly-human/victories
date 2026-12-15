@@ -13,7 +13,9 @@
 #   - both fighters may fire past a corner and off a wall at a fighter they cannot see
 #     (tree_pv_corner_shots, tree_pv_wall_shots): a shot the game allows must be in the lesson
 #     games for the network to learn what standing in its path costs;
-#   - generation 0 is an untaught network (aztrain --blank).
+#   - generation 0 is an untaught network (aztrain --blank), unless <name>/n0.json is put
+#     there first: the loop then goes on from that network (say the live one, to teach it the
+#     hidden game on top of what it knows; in sight the two readings are the same).
 #
 #   nice -n 15 sh tools/fogloop.sh > data/az/scratch/run.log 2>&1 &
 #
@@ -118,7 +120,7 @@ generation() {
   t0=$(date +%s)
   mkdir -p d$p; cp n$p.json d$p/$map.json
   # the number: the network as it stands, without random turns, against the live setup
-  if [ $p -ge 1 ] && [ $spairs -ge 1 ] && [ ! -s eval$p.txt ] && [ -s $LIVE/$map.json ]; then
+  if { [ $p -ge 1 ] || [ ! -e blank.txt ]; } && [ $spairs -ge 1 ] && [ ! -s eval$p.txt ] && [ -s $LIVE/$map.json ]; then
     book learner $D/d$p $lines 0.000001 > d$p/e.json
     book live $LIVE $lines > live.json
     step "env ARENA_MAPS=$map ARENA_CLOCK=20 $B/arena --pairs $spairs --seed 900000 --threads $T --a d$p/e.json --b live.json > eval$p.tmp 2>&1"
@@ -152,7 +154,7 @@ generation() {
   # the first generation is taught from nothing (aztrain then starts every kind of turn at
   # its share of the visits); the later ones go on from the one before
   init="--init n$p.json"
-  [ $p -eq 0 ] && init="--seed ${SEED:-1}"
+  [ $p -eq 0 ] && [ -e blank.txt ] && init="--seed ${SEED:-1}"
   step "$B/aztrain --known 1 --map $map $init --out n$g.tmp --data $files --epochs 3 --batch 256 --lr 0.001 --eps 0.0001 --threads $T > train$g.txt 2>&1"
   [ -s n$g.tmp ] || { echo "generation $g: training failed" >> score.txt; return 1; }
   mv n$g.tmp n$g.json
