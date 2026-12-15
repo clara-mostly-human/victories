@@ -33,7 +33,9 @@
 #   bin/       arena and aztrain (BIN=dir for another place); this script does not build
 #   live/      the live networks, <map>.json (LIVE=dir for another place)
 #   <name>/    n<g>.json the network after generation g, g<g>.az its lessons, gen<g>.txt the
-#              lesson games' summary, train<g>.txt, eval<g>.txt the scoring games, score.txt
+#              lesson games' summary, train<g>.txt, eval<g>.txt the scoring games against the
+#              live setup, base<g>.txt the same seeds against generation 0 under the learner's
+#              own playbook (NOBASE=1: left out), score.txt
 #   <name>/learner  optional, one line: the learner's playbook members in place of the default
 #              ("tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600,
 #              "tree_pv_corner_shots": true, "tree_pv_wall_shots": true). With
@@ -137,6 +139,18 @@ generation() {
     grep -q "A scores" eval$p.tmp || { echo "n$p: the scoring games failed" >> score.txt; return 1; }
     mv eval$p.tmp eval$p.txt
     echo "n$p v live at $lines lines, $(date -u +%Y-%m-%dT%H:%M:%SZ): $(sed -n 1p eval$p.txt | cut -c1-90)" >> score.txt
+  fi
+  # the second number: against generation 0 under the learner's own playbook, same seeds. The
+  # live setup does not fire from out of sight; this opponent does whatever the learner does.
+  if [ $p -ge 1 ] && [ $spairs -ge 1 ] && [ ! -s base$p.txt ] && [ -z "$NOBASE" ]; then
+    mkdir -p d0; [ -s d0/$map.json ] || cp n0.json d0/$map.json
+    book learner $D/d$p $lines 0.000001 > d$p/e.json
+    book learner $D/d0 $lines 0.000001 2 > d0/base.json
+    step "env ARENA_MAPS=$map ARENA_CLOCK=20 $B/arena --pairs $spairs --seed 900000 --threads $T --a d$p/e.json --b d0/base.json > base$p.tmp 2>&1"
+    if grep -q "A scores" base$p.tmp; then
+      mv base$p.tmp base$p.txt
+      echo "n$p v n0, both as the learner plays, $(date -u +%Y-%m-%dT%H:%M:%SZ): $(sed -n 1p base$p.txt | cut -c1-90)" >> score.txt
+    fi
   fi
   [ $g -le $gens ] || return 1
   if [ ! -s g$g.az ]; then
