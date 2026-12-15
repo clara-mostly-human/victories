@@ -294,7 +294,8 @@ pub struct Playbook {
     /// For lesson games only: the chance, on a tick with the opponent out of sight, that the
     /// fighter sets out on a walk it would not choose: to a pad's tile or to where it believes
     /// the opponent stands, for up to 30 ticks (until it arrives or the opponent comes in
-    /// sight). On those ticks it sends, of the turns its search offered, the most visited one
+    /// sight). A fighter that is powered always walks at the opponent, and one that arrives on
+    /// a pad powered goes on to the opponent: a power-up pays only when it is used. On those ticks it sends, of the turns its search offered, the most visited one
     /// whose step brings it nearest the goal. The search's own shares are still what the lesson
     /// saves, so the walk teaches no turns: it only takes the game to positions a learner that
     /// stands still out of sight never reaches, whose results then teach the value. 0 = off.
@@ -1764,9 +1765,9 @@ thread_local! {
     /// (it changes no decision).
     pub static PV_TRUTH: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
     /// `tree_pv_known`: the tick the two fighters last saw each other, and both as they were then.
-    /// `tree_pv_roam`: the walk a fighter is on: the tick it last stepped on it, its goal and the
-    /// ticks it has left.
-    static PV_ROAM: std::cell::RefCell<std::collections::HashMap<(i64, usize), (i32, victris_engine::P, i32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// `tree_pv_roam`: the walk a fighter is on: the tick it last stepped on it, its goal, the
+    /// ticks it has left, and whether the goal is the opponent (it then follows the belief).
+    static PV_ROAM: std::cell::RefCell<std::collections::HashMap<(i64, usize), (i32, victris_engine::P, i32, bool)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static PV_SEEN: std::cell::RefCell<std::collections::HashMap<(i64, usize), (i32, [victris_engine::state::Fighter; 2])>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -2901,17 +2902,25 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, o
         (x >> 11) as f64 / (1u64 << 53) as f64
     };
     next();
-    let on = PV_ROAM.with(|r| r.borrow().get(&key).copied()).filter(|w| w.0 + 1 == s.tick && w.2 > 0 && w.1 != pos);
-    let (goal, left) = match on {
-        Some(w) => (w.1, w.2),
-        None => {
+    let powered = s.fighters[me].power_until != victris_engine::state::NO_BUFF && s.fighters[me].power_until > s.tick;
+    let was = PV_ROAM.with(|r| r.borrow().get(&key).copied()).filter(|w| w.0 + 1 == s.tick);
+    let (goal, left, hunt) = match was {
+        // on a walk at the opponent: to where it is believed to stand now
+        Some(w) if w.3 && w.2 > 0 && believed != pos => (believed, w.2, true),
+        Some(w) if !w.3 && w.2 > 0 && w.1 != pos => (w.1, w.2, false),
+        // arrived on a pad and powered: on to the opponent
+        Some(w) if !w.3 && w.1 == pos && powered && believed != pos => (believed, 30, true),
+        _ => {
             PV_ROAM.with(|r| r.borrow_mut().remove(&key));
             if s.tick < 12 || next() >= pb.tree_pv_roam {
                 return None;
             }
             let pads = &e.map.pads;
-            let goal = if pads.is_empty() || next() < 0.5 { believed } else { pads[((next() * pads.len() as f64) as usize).min(pads.len() - 1)].pos };
-            (goal, 30)
+            if powered || pads.is_empty() || next() < 0.5 {
+                (believed, 30, true)
+            } else {
+                (pads[((next() * pads.len() as f64) as usize).min(pads.len() - 1)].pos, 30, false)
+            }
         }
     };
     // where each offered turn's step ends (a dash is left to the search: not part of a walk)
@@ -2929,10 +2938,10 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, o
             da.cmp(&db).then(b.1 .1.partial_cmp(&a.1 .1).unwrap_or(std::cmp::Ordering::Equal))
         })
         .map(|(i, _)| i)?;
-    PV_ROAM.with(|r| r.borrow_mut().insert(key, (s.tick, goal, left - 1)));
+    PV_ROAM.with(|r| r.borrow_mut().insert(key, (s.tick, goal, left - 1, hunt)));
     // ARENA_ROAM=1: a line for every tick of a walk, to see what the walks do
     if std::env::var_os("ARENA_ROAM").is_some() {
-        eprintln!("roam seed {} tick {} fighter {} at {:?} goal {:?} left {} steps to go {} -> {} of {} turns offered", t.seed, s.tick, me, pos, goal, left, victris_engine::strategy::path(e, goal, pos), victris_engine::strategy::path(e, goal, after(&offered[pick].0)), offered.len());
+        eprintln!("roam seed {} tick {} fighter {} at {:?} goal {:?}{} left {} steps to go {} -> {} of {} turns offered", t.seed, s.tick, me, pos, goal, if hunt { " (the other)" } else if powered { " powered" } else { "" }, left, victris_engine::strategy::path(e, goal, pos), victris_engine::strategy::path(e, goal, after(&offered[pick].0)), offered.len());
     }
     Some(pick)
 }
