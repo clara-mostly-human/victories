@@ -34,6 +34,12 @@
 #   live/      the live networks, <map>.json (LIVE=dir for another place)
 #   <name>/    n<g>.json the network after generation g, g<g>.az its lessons, gen<g>.txt the
 #              lesson games' summary, train<g>.txt, eval<g>.txt the scoring games, score.txt
+#   <name>/learner  optional, one line: the learner's playbook members in place of the default
+#              ("tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600,
+#              "tree_pv_corner_shots": true, "tree_pv_wall_shots": true). With
+#              "tree_pv_fog_ticks": 10 and no tree_pv_open the learner is the live setup read on
+#              what it knows: the hand-written rule plays the long hidden stretches, as on the
+#              ladder, and only the ticks the learned search decides teach.
 #   <name>/opponents.txt  optional, one line each: PAIRS PLAYBOOK.json. That many more pairs of
 #              lesson games a generation with the learner as fighter A against that playbook as
 #              fighter B (a bot forced to one style, say); only the learner's turns teach.
@@ -94,7 +100,9 @@ book() {
   kind=$1; dir=$2; lines=$3; wander=${4:-0}; seed=${5:-1}
   live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_weigh": 0.0, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"]'
   if [ $kind = learner ]; then
-    more='"tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true, "tree_pv_wander": '$wander', "tree_pv_wander_seed": '$seed
+    own='"tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true'
+    [ -s "$D/learner" ] && own=$(head -1 "$D/learner")
+    more=$own', "tree_pv_wander": '$wander', "tree_pv_wander_seed": '$seed
   else
     more='"tree_pv_fog_ticks": 10'
   fi
