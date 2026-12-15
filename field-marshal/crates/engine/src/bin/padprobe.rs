@@ -11,6 +11,9 @@
 //!   the pad taken (X on its tile, powered, the pad gone)
 //! and the mean change of each is printed, with how many positions it was tried on. A network
 //! that has learned pads shows a rise for the step nearer and a larger one for the pad taken.
+//! Then, on the hidden positions where X is powered and the other is not: one step nearer the
+//! other fighter (still out of its sight) and one step further, which a network that has
+//! learned to use the power-up tells apart.
 //! Nothing here is used by a bot: it is a way to look.
 
 use victris_engine::azdata::GameLog;
@@ -40,6 +43,7 @@ fn main() {
     let names = ["+30 hp", "powered for 50 ticks", "one step nearer a lying power pad", "one step further from it", "the pad taken"];
     let mut sum = [0.0f64; 5];
     let mut n = [0usize; 5];
+    let (mut hunt, mut hunt_n) = ([0.0f64; 2], [0usize; 2]);
     let (mut base, mut base_n) = (0.0f64, 0usize);
     for g in games.iter().take(max) {
         let mut s = e.new_match(g.seed);
@@ -52,6 +56,35 @@ fn main() {
                 for x in 0..2 {
                     let f = s.fighters[x];
                     if f.power_until != NO_BUFF && f.power_until > s.tick {
+                        let o = s.fighters[1 - x];
+                        if o.power_until != NO_BUFF && o.power_until > s.tick {
+                            continue;
+                        }
+                        let v = value(&net, &e, &s, &known, x);
+                        let d = chebyshev(o.pos, f.pos);
+                        for (k, want) in [(0usize, -1), (1usize, 1)] {
+                            let mut to = None;
+                            for dx in -1..=1 {
+                                for dy in -1..=1 {
+                                    let p = [f.pos[0] + dx, f.pos[1] + dy];
+                                    if (dx, dy) == (0, 0) || !e.map.in_bounds(p) || e.map.is_wall(p) || p == o.pos {
+                                        continue;
+                                    }
+                                    if victris_engine::observe::can_see(&e.rules, &e.map, p, o.pos) {
+                                        continue;
+                                    }
+                                    if chebyshev(o.pos, p) - d == want {
+                                        to = Some(p);
+                                    }
+                                }
+                            }
+                            if let Some(p) = to {
+                                let mut c = s;
+                                c.fighters[x].pos = p;
+                                hunt[k] += value(&net, &e, &c, &known, x) - v;
+                                hunt_n[k] += 1;
+                            }
+                        }
                         continue;
                     }
                     let v = value(&net, &e, &s, &known, x);
@@ -115,5 +148,8 @@ fn main() {
     println!("padprobe {map}: {base_n} hidden unpowered positions, mean value {:+.3}", base / base_n.max(1) as f64);
     for k in 0..5 {
         println!("  {:<36} {:+.4}   ({} positions)", names[k], sum[k] / n[k].max(1) as f64, n[k]);
+    }
+    for (k, name) in ["powered: one step nearer the other", "powered: one step further from it"].iter().enumerate() {
+        println!("  {:<36} {:+.4}   ({} positions)", name, hunt[k] / hunt_n[k].max(1) as f64, hunt_n[k]);
     }
 }
