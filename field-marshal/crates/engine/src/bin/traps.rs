@@ -1,12 +1,14 @@
 //! traps: positions out of real games just before a fighter was slammed into a wall or hit by a
-//! shot from out of its sight, as starting points for training games (`arena`, ARENA_SETUP).
+//! shot from out of its sight (or, asked for with --kinds pad, before the other fighter took a
+//! pad), as starting points for training games (`arena`, ARENA_SETUP).
 //!
 //!   traps --map columns-21 --list FILES.txt --out TRAPS.az [--back 3,6,10] [--kinds slam,hidden]
 //!         [--attacker NAME] [--victim NAME] [--gap 20] [--max N]
 //!
 //! FILES.txt names replays in the ladder's format, one a line (.jsonl, or .jsonl.gz read through
 //! `gzip -dc`). Each replay of that map is played on the engine; at every wall slam, and every
-//! hit by a projectile whose shooter the victim could not see when it landed, the game is cut
+//! hit by a projectile whose shooter the victim could not see when it landed (and, with kind
+//! `pad`, every pickup, the fighter who did not get it counting as the victim), the game is cut
 //! --back ticks before (each of the numbers given), and the turns up to there are saved in
 //! azgen's format (`azdata::GameLog`: the seed and every tick's turns, no lessons, result 0).
 //! The arena replays those turns with both bots' trackers watching, then lets the bots play on
@@ -45,14 +47,14 @@ fn main() {
     let out = arg(&args, "--out").expect("--out TRAPS.az");
     let backs: Vec<i32> = arg(&args, "--back").unwrap_or_else(|| "3,6,10".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let kinds = arg(&args, "--kinds").unwrap_or_else(|| "slam,hidden".into());
-    let (want_slam, want_hidden) = (kinds.contains("slam"), kinds.contains("hidden"));
+    let (want_slam, want_hidden, want_pad) = (kinds.contains("slam"), kinds.contains("hidden"), kinds.contains("pad"));
     let attacker = arg(&args, "--attacker");
     let victim = arg(&args, "--victim");
     let gap: i32 = arg(&args, "--gap").and_then(|v| v.parse().ok()).unwrap_or(20);
     let max: usize = arg(&args, "--max").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let files: Vec<String> = std::fs::read_to_string(&list).expect("--list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
 
-    let (mut read_n, mut of_map, mut slams, mut hidden) = (0usize, 0usize, 0usize, 0usize);
+    let (mut read_n, mut of_map, mut slams, mut hidden, mut pads) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut bytes = Vec::new();
     let mut written = 0usize;
     'files: for f in &files {
@@ -86,6 +88,7 @@ fn main() {
                     {
                         (*attacker as usize - 1, *target as usize - 1, 1)
                     }
+                    Event::Pickup { fighter, .. } if want_pad && (1..=2).contains(fighter) => (*fighter as usize - 1, 2 - *fighter as usize, 2),
                     _ => continue,
                 };
                 if by > 1 || on > 1 || by == on {
@@ -98,7 +101,11 @@ fn main() {
                     continue;
                 }
                 last[on] = tick;
-                if kind == 0 { slams += 1 } else { hidden += 1 }
+                match kind {
+                    0 => slams += 1,
+                    1 => hidden += 1,
+                    _ => pads += 1,
+                }
                 for b in &backs {
                     let start = tick - b;
                     if start < 1 {
@@ -115,5 +122,5 @@ fn main() {
         }
     }
     std::fs::write(&out, &bytes).expect("--out");
-    eprintln!("traps {map}: {read_n} replays read, {of_map} of this map; {slams} wall slams, {hidden} hidden hits; {written} positions in {out}");
+    eprintln!("traps {map}: {read_n} replays read, {of_map} of this map; {slams} wall slams, {hidden} hidden hits, {pads} pads taken; {written} positions in {out}");
 }
