@@ -104,7 +104,7 @@ fn main() {
                     if start < 1 {
                         continue;
                     }
-                    let ticks: Vec<TickLog> = turns[..start as usize].iter().map(|t| TickLog { turns: *t, q: None, pol: None }).collect();
+                    let ticks: Vec<TickLog> = turns[..start as usize].iter().map(|t| TickLog { turns: *t, q: None, pol: None, guess: [None; 2] }).collect();
                     GameLog { seed: r.seed, z: 0, ticks }.write(&mut bytes);
                     written += 1;
                     if written >= max {

@@ -40,6 +40,8 @@
 #              "tree_pv_fog_ticks": 10 and no tree_pv_open the learner is the live setup read on
 #              what it knows: the hand-written rule plays the long hidden stretches, as on the
 #              ladder, and only the ticks the learned search decides teach.
+#   <name>/known  optional, one line: aztrain's --known (1 unless given). 2 with a learner that
+#              plays without tree_pv_known: its lessons are given on the positions it believed.
 #   <name>/opponents.txt  optional, one line each: PAIRS PLAYBOOK.json. That many more pairs of
 #              lesson games a generation with the learner as fighter A against that playbook as
 #              fighter B (a bot forced to one style, say); only the learner's turns teach.
@@ -163,7 +165,9 @@ generation() {
   # its share of the visits); the later ones go on from the one before
   init="--init n$p.json"
   [ $p -eq 0 ] && [ -e blank.txt ] && init="--seed ${SEED:-1}"
-  step "$B/aztrain --known 1 --map $map $init --out n$g.tmp --data $files --epochs 3 --batch 256 --lr 0.001 --eps 0.0001 --threads $T > train$g.txt 2>&1"
+  known=1
+  [ -s known ] && known=$(head -1 known | tr -cd 0-9)
+  step "$B/aztrain --known ${known:-1} --map $map $init --out n$g.tmp --data $files --epochs 3 --batch 256 --lr 0.001 --eps 0.0001 --threads $T > train$g.txt 2>&1"
   [ -s n$g.tmp ] || { echo "generation $g: training failed" >> score.txt; return 1; }
   mv n$g.tmp n$g.json
   t2=$(date +%s)

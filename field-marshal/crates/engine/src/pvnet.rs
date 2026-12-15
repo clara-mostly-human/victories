@@ -261,25 +261,31 @@ fn ring_walls(near: u64) -> u32 {
 /// saw each other, and how many ticks ago that was (0: they see each other now, and `seen` is
 /// the fighters as they are). Sight runs both ways, so one age serves both. Before they have met,
 /// `seen` is where they started.
+///
+/// `believed`: `seen[i]` stands where the other fighter's search guessed `i` to be (the guesses
+/// the arena saves with its lessons), and the board is read as the bot reads such a guess in
+/// play without `PvConfig::known`: as a position, with nothing saying how old the belief is.
+/// For lessons only (`GameLog::samples_believed`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Known {
     pub seen: [Fighter; 2],
     pub age: u16,
+    pub believed: bool,
 }
 
 impl Known {
     /// For a position with no history: in sight, or as if sight was lost this tick.
     pub fn start(e: &Engine, s: &State) -> Known {
         let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
-        Known { seen: s.fighters, age: if sees { 0 } else { 1 } }
+        Known { seen: s.fighters, age: if sees { 0 } else { 1 }, believed: false }
     }
 
     /// What they know one tick on, in the position `next` the game moved to.
     pub fn next(&self, e: &Engine, next: &State) -> Known {
         if can_see(&e.rules, &e.map, next.fighters[0].pos, next.fighters[1].pos) {
-            Known { seen: next.fighters, age: 0 }
+            Known { seen: next.fighters, age: 0, believed: self.believed }
         } else {
-            Known { seen: self.seen, age: self.age.saturating_add(1) }
+            Known { seen: self.seen, age: self.age.saturating_add(1), believed: self.believed }
         }
     }
 }
@@ -322,7 +328,7 @@ pub fn encode_known(e: &Engine, s: &State, x: usize, k: &Known, out: &mut Inputs
         }
     }
     v.n_areas = n as u8;
-    encode_as(e, &v, x, Some(-(k.age.min(40) as f32) / 20.0), out);
+    encode_as(e, &v, x, if k.believed { None } else { Some(-(k.age.min(40) as f32) / 20.0) }, out);
 }
 
 /// The board as fighter `x` stands in it.
@@ -1094,7 +1100,7 @@ impl Sym {
         let known = r.known.map(|kn| {
             let mut t = r.s;
             t.fighters = kn.seen;
-            Known { seen: self.state(k, &t).fighters, age: kn.age }
+            Known { seen: self.state(k, &t).fighters, age: kn.age, believed: kn.believed }
         });
         let mut out = Sample { s: self.state(k, &r.s), pol: [[0; CLASSES]; 2], q: r.q, has_q: r.has_q, z: r.z, known };
         for f in 0..2 {

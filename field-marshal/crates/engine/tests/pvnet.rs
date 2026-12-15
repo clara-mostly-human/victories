@@ -31,12 +31,12 @@ fn random_game(e: &Engine, seed: u64, max_ticks: i32) -> GameLog {
             visits[x] = buf.iter().map(|t| (*t, 1 + rng.below(40) as u32)).collect();
             pair[x] = pick(&visits[x], 1.0, &mut rng);
         }
-        log.ticks.push(TickLog { turns: pair, q: Some(rng.unit() as f32 - 0.5), pol: Some([shares(&visits[0]), shares(&visits[1])]) });
+        log.ticks.push(TickLog { turns: pair, q: Some(rng.unit() as f32 - 0.5), pol: Some([shares(&visits[0]), shares(&visits[1])]), guess: [None; 2] });
         e.step(&mut s, &pair);
     }
     // play on with idle turns to the end, as unsearched ticks
     while s.result.is_none() {
-        log.ticks.push(TickLog { turns: [RawTurn::IDLE; 2], q: None, pol: None });
+        log.ticks.push(TickLog { turns: [RawTurn::IDLE; 2], q: None, pol: None, guess: [None; 2] });
         e.step(&mut s, &[RawTurn::IDLE; 2]);
     }
     log.z = victris_engine::pvsearch::outcome(&s).unwrap() as i8;

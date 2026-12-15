@@ -1790,9 +1790,9 @@ pub fn pv_known(t: &Tracker, pb: &Playbook, s: &State) -> Option<victris_engine:
     }
     use victris_engine::pvnet::Known;
     match PV_SEEN.with(|m| m.borrow().get(&(t.seed, t.me)).copied()) {
-        Some((tick, seen)) if tick < s.tick => Some(Known { seen, age: (s.tick - tick).clamp(1, u16::MAX as i32) as u16 }),
-        _ if t.from_spawn => Some(Known { seen: t.engine.new_match(t.seed).fighters, age: (s.tick + 1).clamp(1, u16::MAX as i32) as u16 }),
-        _ => Some(Known { seen: s.fighters, age: 1 }),
+        Some((tick, seen)) if tick < s.tick => Some(Known { seen, age: (s.tick - tick).clamp(1, u16::MAX as i32) as u16, believed: false }),
+        _ if t.from_spawn => Some(Known { seen: t.engine.new_match(t.seed).fighters, age: (s.tick + 1).clamp(1, u16::MAX as i32) as u16, believed: false }),
+        _ => Some(Known { seen: s.fighters, age: 1, believed: false }),
     }
 }
 

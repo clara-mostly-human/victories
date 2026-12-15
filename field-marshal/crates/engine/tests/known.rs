@@ -51,7 +51,7 @@ fn a_hidden_opponent_changes_nothing() {
         assert!(hidden.len() > 50);
         let mut seen = start.fighters;
         seen[1].pos = hidden[7];
-        let k = Known { seen, age: 5 };
+        let k = Known { seen, age: 5, believed: false };
         let mut first = Inputs::default();
         let (mut tried, mut shots) = (0, 0);
         for (n, b) in hidden.iter().enumerate().step_by(9) {
@@ -83,11 +83,11 @@ fn a_hidden_opponent_changes_nothing() {
         let mut s = start;
         s.fighters[1].pos = hidden[0];
         let mut other = Inputs::default();
-        encode_known(&e, &s, 0, &Known { seen, age: 9 }, &mut other);
+        encode_known(&e, &s, 0, &Known { seen, age: 9, believed: false }, &mut other);
         assert!(!same(&first, &other), "{map}: the ticks since the last sighting are an input");
         let mut moved = seen;
         moved[1].pos = hidden[40];
-        encode_known(&e, &s, 0, &Known { seen: moved, age: 5 }, &mut other);
+        encode_known(&e, &s, 0, &Known { seen: moved, age: 5, believed: false }, &mut other);
         assert!(!same(&first, &other), "{map}: where the opponent was last seen is an input");
     }
 }
@@ -100,7 +100,7 @@ fn lessons_carry_what_was_known() {
     let mut s = e.new_match(11);
     let mut ticks = Vec::new();
     while s.result.is_none() {
-        ticks.push(TickLog { turns: [RawTurn::IDLE; 2], q: None, pol: Some([[1u8; CLASSES]; 2]) });
+        ticks.push(TickLog { turns: [RawTurn::IDLE; 2], q: None, pol: Some([[1u8; CLASSES]; 2]), guess: [None; 2] });
         e.step(&mut s, &[RawTurn::IDLE; 2]);
     }
     let z = outcome(&s).unwrap() as i8;
@@ -141,7 +141,48 @@ fn the_search_runs_on_what_is_known() {
     again.iterate(&s, 300);
     assert_eq!(plain.root(), again.root());
     let mut known = Search::new(&e, &net, PvConfig { known: true, ..PvConfig::default() });
-    known.root_known = Some(Known { seen: s.fighters, age: 3 });
+    known.root_known = Some(Known { seen: s.fighters, age: 3, believed: false });
     known.iterate(&s, 300);
     assert_eq!(known.root()[0].iter().map(|a| a.1).sum::<u32>(), 300);
+}
+
+/// A fighter's guess at the hidden other is kept in the lesson file, and the lessons on what
+/// was believed put the other there, read as a position; the lessons on what was known do not.
+#[test]
+fn lessons_on_what_was_believed_stand_the_other_on_the_guess() {
+    let e = Engine::shipped("columns-21");
+    let mut s = e.new_match(11);
+    let open = open_tiles(&e);
+    let mut ticks = Vec::new();
+    while s.result.is_none() {
+        // fighter 0 guesses a tile it cannot see; fighter 1 has no guess
+        let a = s.fighters[0].pos;
+        let sees = can_see(&e.rules, &e.map, a, s.fighters[1].pos);
+        let guess = if sees { None } else { open.iter().copied().find(|b| *b != a && !can_see(&e.rules, &e.map, a, *b)) };
+        ticks.push(TickLog { turns: [RawTurn::IDLE; 2], q: None, pol: Some([[1u8; CLASSES]; 2]), guess: [guess, None] });
+        e.step(&mut s, &[RawTurn::IDLE; 2]);
+    }
+    let log = GameLog { seed: 11, z: outcome(&s).unwrap() as i8, ticks };
+    let mut bytes = Vec::new();
+    log.write(&mut bytes);
+    let back = GameLog::read_all(&bytes);
+    assert_eq!(back.len(), 1);
+    assert!(back[0].ticks.iter().zip(log.ticks.iter()).all(|(a, b)| a.guess == b.guess && a.turns == b.turns));
+    assert!(log.ticks.iter().any(|t| t.guess[0].is_some()));
+    let (mut believed, mut known) = (Vec::new(), Vec::new());
+    assert!(back[0].samples_believed(&e, &mut believed));
+    assert!(back[0].samples_known(&e, &mut known));
+    let mut checked = 0;
+    for ((b, k), t) in believed.iter().zip(known.iter()).zip(log.ticks.iter()) {
+        let (b, k) = (b.known.unwrap(), k.known.unwrap());
+        assert!(!k.believed);
+        assert_eq!(b.age, k.age);
+        if let Some(p) = t.guess[0] {
+            assert!(b.believed);
+            assert_eq!(b.seen[1].pos, p);
+            assert_eq!(b.seen[0].pos, k.seen[0].pos);
+            checked += 1;
+        }
+    }
+    assert!(checked > 20);
 }

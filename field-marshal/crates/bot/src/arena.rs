@@ -125,6 +125,8 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     while s.result.is_none() {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
+        // where each teaching fighter's search put the other when it could not see it
+        let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
         let mut values: Vec<f32> = Vec::new();
         let before = (s.fighters[0].hp, s.fighters[1].hp);
         let feats = if dumping { Some(victris_engine::valuefeat::diff(engine, &s, 0)) } else { None };
@@ -179,6 +181,9 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
                                 victris_engine::azdata::shares(&visits)
                             };
                             values.push(r.value as f32);
+                            if view.enemy.is_none() {
+                                guess[i] = Some(r.root.fighters[1 - i].pos);
+                            }
                         }
                     }
                 });
@@ -233,7 +238,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         }
         if az.is_some() {
             let q = if values.is_empty() { None } else { Some(values.iter().sum::<f32>() / values.len() as f32) };
-            lessons.push(victris_engine::azdata::TickLog { turns, q, pol: if values.is_empty() { None } else { Some(pol) } });
+            lessons.push(victris_engine::azdata::TickLog { turns, q, pol: if values.is_empty() { None } else { Some(pol) }, guess });
         }
         engine.step_events(&mut s, &turns, &mut events);
         if let Some(f) = feats {
