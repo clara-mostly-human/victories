@@ -48,6 +48,12 @@
 #   <name>/roam           optional: the chance a tick (say 0.02) that a fighter out of sight sets
 #                         out on a forced walk to a pad or to where it believes the other is
 #                         (playbook tree_pv_roam), in the lesson games only
+#   <name>/wide           optional: the even share at the root of the lesson games' searches
+#                         (playbook tree_pv_wide; azgen, the earlier self-play, used 0.25).
+#                         Without it the bot's play setting, 0.05: a turn the network was
+#                         never shown is then hardly ever tried, so it is never learned
+#   <name>/wander         optional: the share of drawn turns in the lesson games (WANDER,
+#                         0.05 unless given; azgen used 0.25)
 #   <name>/opponents.txt  optional, one line each: PAIRS PLAYBOOK.json. That many more pairs of
 #              lesson games a generation with the learner as fighter A against that playbook as
 #              fighter B (a bot forced to one style, say); only the learner's turns teach.
@@ -105,12 +111,12 @@ step() {
 #            lines: the share of random turns and their seed
 #   live     as the bot plays on the ladder
 book() {
-  kind=$1; dir=$2; lines=$3; wander=${4:-0}; seed=${5:-1}; roam=${6:-0}
+  kind=$1; dir=$2; lines=$3; wander=${4:-0}; seed=${5:-1}; roam=${6:-0}; wide=${7:-0}
   live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_weigh": 0.0, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"]'
   if [ $kind = learner ]; then
     own='"tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true'
     [ -s "$D/learner" ] && own=$(head -1 "$D/learner")
-    more=$own', "tree_pv_wander": '$wander', "tree_pv_wander_seed": '$seed', "tree_pv_roam": '$roam
+    more=$own', "tree_pv_wander": '$wander', "tree_pv_wander_seed": '$seed', "tree_pv_roam": '$roam', "tree_pv_wide": '$wide
   else
     more='"tree_pv_fog_ticks": 10'
   fi
@@ -170,8 +176,11 @@ generation() {
   if [ ! -s g$g.az ]; then
     roam=0
     [ -s roam ] && roam=$(head -1 roam | tr -cd 0-9.)
-    book learner $D/d$p $lines ${WANDER:-0.05} 1 ${roam:-0} > d$p/a.json
-    book learner $D/d$p $lines ${WANDER:-0.05} 2 ${roam:-0} > d$p/b.json
+    wide=0; wander=${WANDER:-0.05}
+    [ -s wide ] && wide=$(head -1 wide | tr -cd 0-9.)
+    [ -s wander ] && wander=$(head -1 wander | tr -cd 0-9.)
+    book learner $D/d$p $lines $wander 1 ${roam:-0} ${wide:-0} > d$p/a.json
+    book learner $D/d$p $lines $wander 2 ${roam:-0} ${wide:-0} > d$p/b.json
     rm -f g$g.tmp
     step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp $setup $B/arena --pairs $pairs --seed $((7000+1000*g)) --threads $T --a d$p/a.json --b d$p/b.json > gen$g.txt 2>&1"
     [ -s g$g.tmp ] || { echo "generation $g: the games failed" >> score.txt; return 1; }
