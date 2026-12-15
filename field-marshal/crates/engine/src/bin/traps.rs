@@ -3,7 +3,7 @@
 //! pad), as starting points for training games (`arena`, ARENA_SETUP).
 //!
 //!   traps --map columns-21 --list FILES.txt --out TRAPS.az [--back 3,6,10] [--kinds slam,hidden]
-//!         [--attacker NAME] [--victim NAME] [--gap 20] [--max N]
+//!         [--attacker NAME] [--victim NAME] [--gap 20] [--max N] [--every 25]
 //!
 //! FILES.txt names replays in the ladder's format, one a line (.jsonl, or .jsonl.gz read through
 //! `gzip -dc`). Each replay of that map is played on the engine; at every wall slam, and every
@@ -13,6 +13,10 @@
 //! azgen's format (`azdata::GameLog`: the seed and every tick's turns, no lessons, result 0).
 //! The arena replays those turns with both bots' trackers watching, then lets the bots play on
 //! from there: the training game starts in the trap, with each side knowing what it would know.
+//!
+//! With kind `tick` the game is also cut every --every ticks (from a tick that differs from
+//! game to game), whatever is happening: positions real games reach, of every sort, so that
+//! training games do not all begin from the two spawns and visit only what the learner does.
 //!
 //! --attacker / --victim keep only incidents by / against a bot of that name (as the replay's
 //! header names it); --gap keeps at most one incident per fighter in that many ticks (the
@@ -48,6 +52,8 @@ fn main() {
     let backs: Vec<i32> = arg(&args, "--back").unwrap_or_else(|| "3,6,10".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let kinds = arg(&args, "--kinds").unwrap_or_else(|| "slam,hidden".into());
     let (want_slam, want_hidden, want_pad) = (kinds.contains("slam"), kinds.contains("hidden"), kinds.contains("pad"));
+    let want_tick = kinds.contains("tick");
+    let every: i32 = arg(&args, "--every").and_then(|v| v.parse().ok()).unwrap_or(25).max(1);
     let attacker = arg(&args, "--attacker");
     let victim = arg(&args, "--victim");
     let gap: i32 = arg(&args, "--gap").and_then(|v| v.parse().ok()).unwrap_or(20);
@@ -55,6 +61,7 @@ fn main() {
     let files: Vec<String> = std::fs::read_to_string(&list).expect("--list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
 
     let (mut read_n, mut of_map, mut slams, mut hidden, mut pads) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut cuts = 0usize;
     let mut bytes = Vec::new();
     let mut written = 0usize;
     'files: for f in &files {
@@ -76,6 +83,15 @@ fn main() {
                 break;
             }
             let tick = s.tick;
+            if want_tick && tick >= 10 && (tick as i64 + r.seed.rem_euclid(every as i64)) % every as i64 == 0 {
+                let ticks: Vec<TickLog> = turns.iter().map(|t| TickLog { turns: *t, q: None, pol: None, guess: [None; 2] }).collect();
+                GameLog { seed: r.seed, z: 0, ticks }.write(&mut bytes);
+                cuts += 1;
+                written += 1;
+                if written >= max {
+                    break 'files;
+                }
+            }
             turns.push(t.turns);
             e.step_events(&mut s, &t.turns, &mut events);
             for ev in &events {
@@ -122,5 +138,5 @@ fn main() {
         }
     }
     std::fs::write(&out, &bytes).expect("--out");
-    eprintln!("traps {map}: {read_n} replays read, {of_map} of this map; {slams} wall slams, {hidden} hidden hits, {pads} pads taken; {written} positions in {out}");
+    eprintln!("traps {map}: {read_n} replays read, {of_map} of this map; {slams} wall slams, {hidden} hidden hits, {pads} pads taken, {cuts} cuts by the clock; {written} positions in {out}");
 }
