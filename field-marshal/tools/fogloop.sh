@@ -47,7 +47,10 @@
 #              plays without tree_pv_known: its lessons are given on the positions it believed.
 #   <name>/roam           optional: the chance a tick (say 0.02) that a fighter out of sight sets
 #                         out on a forced walk to a pad or to where it believes the other is
-#                         (playbook tree_pv_roam), in the lesson games only
+#                         (playbook tree_pv_roam), in the lesson games only. With
+#                         "tree_pv_roam_seen": true in <name>/learner the walks to a pad are
+#                         also made in sight (for the open map, where the fighters are in
+#                         sight nine ticks in ten)
 #   <name>/wide           optional: the even share at the root of the lesson games' searches
 #                         (playbook tree_pv_wide; azgen, the earlier self-play, used 0.25).
 #                         Without it the bot's play setting, 0.05: a turn the network was

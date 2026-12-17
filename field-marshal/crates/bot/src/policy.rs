@@ -305,6 +305,13 @@ pub struct Playbook {
     /// saves, so the walk teaches no turns: it only takes the game to positions a learner that
     /// stands still out of sight never reaches, whose results then teach the value. 0 = off.
     pub tree_pv_roam: f64,
+    /// For lesson games only: the walks of `tree_pv_roam` to a pad are also set out on, and gone
+    /// on with, while the opponent is in sight (the walks at the opponent stay as they were: out
+    /// of sight only). On the open map (arena-21) the opponent is in sight on
+    /// nine ticks in ten, so without this the walks hardly ever happen there: the learner then
+    /// never sees what a walk to a pad lying 6 to 8 tiles away is worth, and never makes one
+    /// (2026-12-16: songbirdx_com heals 67 hp a game on that map against our 48, hits level).
+    pub tree_pv_roam_seen: bool,
     /// For the arena only: after each decision of the learned search, this many more lines
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
@@ -596,6 +603,7 @@ impl Default for Playbook {
             tree_pv_wander_seed: 0,
             tree_pv_wide: 0.0,
             tree_pv_roam: 0.0,
+            tree_pv_roam_seen: false,
             tree_pv_ponder: 0,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
@@ -843,6 +851,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_roam").and_then(Value::as_f64) {
             p.tree_pv_roam = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_roam_seen").and_then(Value::as_bool) {
+            p.tree_pv_roam_seen = x;
         }
         if let Some(x) = v.get("tree_pv_wander_seed").and_then(Value::as_u64) {
             p.tree_pv_wander_seed = x;
@@ -2127,6 +2138,14 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
                 (turn, q) = (root[me][i].0, root[me][i].2);
             }
+            // `tree_pv_roam_seen`: a lesson game's forced walk, in sight too (the opponent's own tile
+            // stands in for the believed one)
+            if pb.tree_pv_roam_seen {
+                let offered: Vec<(RawTurn, f32, f32)> = root[me].iter().map(|a| (a.0, a.1 as f32, a.2)).collect();
+                if let Some(i) = pv_roam(t, pb, &s, s.fighters[1 - me].pos, true, &offered) {
+                    (turn, q) = (root[me][i].0, root[me][i].2);
+                }
+            }
             let value = search.value() as f64;
             let mut weighed: Vec<victris_engine::pvsearch::WeighedTurn> = Vec::new();
             if hold > 0.0 {
@@ -2914,17 +2933,29 @@ fn pv_model(search: &mut victris_engine::pvsearch::Search<'_>, pb: &Playbook, ma
     }
 }
 
-/// `tree_pv_roam`: on a tick with the opponent out of sight, which of the offered turns the
-/// fighter sends for the walk it is on (or sets out on this tick); `None` when it is on none.
+/// What tells one fighter's draws (`tree_pv_wander`, `tree_pv_roam`) from the other's in a game
+/// between two playbooks: a number no other pairing of draw seed and seat gives. It used to be
+/// seed + seat, so with the seeds 1 and 2 that the lesson and scoring games use, the two
+/// fighters of every game with the seats swapped (half of all games) drew from one stream:
+/// they drew their turns on the same ticks and set out on their walks together, for the same
+/// pad (found 2026-12-17 in the walk log: both fighters starting for [10, 12] at tick 77).
+fn pv_draw_key(pb: &Playbook, me: usize) -> u64 {
+    pb.tree_pv_wander_seed.wrapping_mul(2).wrapping_add(me as u64 + 1)
+}
+
+/// `tree_pv_roam`: on a tick with the opponent out of sight (with `tree_pv_roam_seen`: on any
+/// tick the learned search decides; `seen` says the opponent is in sight), which of the
+/// offered turns the fighter sends for the walk it is on (or sets out on this tick); `None`
+/// when it is on none.
 /// `believed` is the tile it takes the opponent to stand on.
-fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, offered: &[(RawTurn, f32, f32)]) -> Option<usize> {
+fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, seen: bool, offered: &[(RawTurn, f32, f32)]) -> Option<usize> {
     if pb.tree_pv_roam <= 0.0 || offered.is_empty() {
         return None;
     }
     let e = &t.engine;
     let (me, key) = (t.me, (t.seed, t.me));
     let pos = s.fighters[me].pos;
-    let mut x = (t.seed as u64 ^ 0x6a09_e667_f3bc_c909).wrapping_mul(2 * s.tick as u64 + 1) ^ (pb.tree_pv_wander_seed.wrapping_add(me as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut x = (t.seed as u64 ^ 0x6a09_e667_f3bc_c909).wrapping_mul(2 * s.tick as u64 + 1) ^ pv_draw_key(pb, me).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = || {
         x ^= x << 13;
         x ^= x >> 7;
@@ -2935,11 +2966,15 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, o
     let powered = s.fighters[me].power_until != victris_engine::state::NO_BUFF && s.fighters[me].power_until > s.tick;
     let was = PV_ROAM.with(|r| r.borrow().get(&key).copied()).filter(|w| w.0 + 1 == s.tick);
     let (goal, left, hunt) = match was {
-        // on a walk at the opponent: to where it is believed to stand now
-        Some(w) if w.3 && w.2 > 0 && believed != pos => (believed, w.2, true),
+        // on a walk at the opponent: to where it is believed to stand now. Such a walk is for
+        // finding an opponent that is out of sight: it ends when the opponent is seen, and none
+        // is set out on in sight (there the search has the fight in front of it; forced walks at
+        // a seen opponent cut arena-21 lesson games from about 345 ticks to 150, 8 to 12 games
+        // each way, so most never reached the pads' second round at tick 220).
+        Some(w) if w.3 && w.2 > 0 && believed != pos && !seen => (believed, w.2, true),
         Some(w) if !w.3 && w.2 > 0 && w.1 != pos => (w.1, w.2, false),
         // arrived on a pad and powered: on to the opponent
-        Some(w) if !w.3 && w.1 == pos && powered && believed != pos => (believed, 30, true),
+        Some(w) if !w.3 && w.1 == pos && powered && believed != pos && !seen => (believed, 30, true),
         _ => {
             PV_ROAM.with(|r| r.borrow_mut().remove(&key));
             if s.tick < 12 || next() >= pb.tree_pv_roam {
@@ -2947,6 +2982,9 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, o
             }
             let pads = &e.map.pads;
             if powered || pads.is_empty() || next() < 0.5 {
+                if seen {
+                    return None;
+                }
                 (believed, 30, true)
             } else {
                 (pads[((next() * pads.len() as f64) as usize).min(pads.len() - 1)].pos, 30, false)
@@ -2980,7 +3018,7 @@ fn pv_wander(t: &Tracker, pb: &Playbook, tick: i32, shares: &[f32]) -> Option<us
     if pb.tree_pv_wander <= 0.0 {
         return None;
     }
-    let mut x = (t.seed as u64 ^ 0x2545_f491_4f6c_dd1d).wrapping_mul(2 * tick as u64 + 1) ^ (pb.tree_pv_wander_seed.wrapping_add(t.me as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut x = (t.seed as u64 ^ 0x2545_f491_4f6c_dd1d).wrapping_mul(2 * tick as u64 + 1) ^ pv_draw_key(pb, t.me).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = || {
         x ^= x << 13;
         x ^= x >> 7;
@@ -3302,7 +3340,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
-    if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), &pooled) {
+    if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), false, &pooled) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some((root, mut acts, _)) = first {
