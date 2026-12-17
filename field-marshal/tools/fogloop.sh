@@ -45,6 +45,11 @@
 #              ladder, and only the ticks the learned search decides teach.
 #   <name>/known  optional, one line: aztrain's --known (1 unless given). 2 with a learner that
 #              plays without tree_pv_known: its lessons are given on the positions it believed.
+#   <name>/widen  optional, any content: the network is given every input there is now before
+#              it is taught (aztrain --widen), for a run that starts from an older network
+#              (<name>/n0.json). The live arena-21 network has 635 inputs: a pad's countdown
+#              over 200 ticks, but not the two sharp ramps over its last 10 and 40 ticks. A
+#              network from blank has them all anyway
 #   <name>/roam           optional: the chance a tick (say 0.02) that a fighter out of sight sets
 #                         out on a forced walk to a pad or to where it believes the other is
 #                         (playbook tree_pv_roam), in the lesson games only. With
@@ -209,7 +214,9 @@ generation() {
   [ $p -eq 0 ] && [ -e blank.txt ] && init="--seed ${SEED:-1}"
   known=1
   [ -s known ] && known=$(head -1 known | tr -cd 0-9)
-  step "$B/aztrain --known ${known:-1} --map $map $init --out n$g.tmp --data $files --epochs 3 --batch 256 --lr 0.001 --eps 0.0001 --threads $T > train$g.txt 2>&1"
+  widen=""
+  [ -e widen ] && widen="--widen"
+  step "$B/aztrain --known ${known:-1} --map $map $init $widen --out n$g.tmp --data $files --epochs 3 --batch 256 --lr 0.001 --eps 0.0001 --threads $T > train$g.txt 2>&1"
   [ -s n$g.tmp ] || { echo "generation $g: training failed" >> score.txt; return 1; }
   mv n$g.tmp n$g.json
   t2=$(date +%s)
