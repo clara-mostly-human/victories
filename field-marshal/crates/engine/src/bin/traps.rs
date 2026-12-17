@@ -3,7 +3,7 @@
 //! pad), as starting points for training games (`arena`, ARENA_SETUP).
 //!
 //!   traps --map columns-21 --list FILES.txt --out TRAPS.az [--back 3,6,10] [--kinds slam,hidden]
-//!         [--attacker NAME] [--victim NAME] [--gap 20] [--max N] [--every 25]
+//!         [--attacker NAME] [--victim NAME] [--gap 20] [--max N] [--every 25] [--pads health]
 //!
 //! FILES.txt names replays in the ladder's format, one a line (.jsonl, or .jsonl.gz read through
 //! `gzip -dc`). Each replay of that map is played on the engine; at every wall slam, and every
@@ -17,6 +17,11 @@
 //! With kind `tick` the game is also cut every --every ticks (from a tick that differs from
 //! game to game), whatever is happening: positions real games reach, of every sort, so that
 //! training games do not all begin from the two spawns and visit only what the learner does.
+//!
+//! --pads health (or power) keeps, of the pickups, only those of that kind of pad. A start cut
+//! shortly before a pickup is mostly a race already decided: in songbirdx_com's arena-21 games
+//! of Dec 9-16 the other fighter was the nearer one 6 to 22% of the time at 6 to 20 ticks
+//! before the pickup.
 //!
 //! --attacker / --victim keep only incidents by / against a bot of that name (as the replay's
 //! header names it); --gap keeps at most one incident per fighter in that many ticks (the
@@ -56,6 +61,8 @@ fn main() {
     let every: i32 = arg(&args, "--every").and_then(|v| v.parse().ok()).unwrap_or(25).max(1);
     let attacker = arg(&args, "--attacker");
     let victim = arg(&args, "--victim");
+    // with kind `pad`: only pickups of this kind of pad ("health" or "power"); not given: both
+    let pads_of = arg(&args, "--pads");
     let gap: i32 = arg(&args, "--gap").and_then(|v| v.parse().ok()).unwrap_or(20);
     let max: usize = arg(&args, "--max").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let files: Vec<String> = std::fs::read_to_string(&list).expect("--list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -104,7 +111,9 @@ fn main() {
                     {
                         (*attacker as usize - 1, *target as usize - 1, 1)
                     }
-                    Event::Pickup { fighter, .. } if want_pad && (1..=2).contains(fighter) => (*fighter as usize - 1, 2 - *fighter as usize, 2),
+                    Event::Pickup { fighter, kind: pad, .. } if want_pad && (1..=2).contains(fighter) && pads_of.as_deref().is_none_or(|p| p == pad.name()) => {
+                        (*fighter as usize - 1, 2 - *fighter as usize, 2)
+                    }
                     _ => continue,
                 };
                 if by > 1 || on > 1 || by == on {
