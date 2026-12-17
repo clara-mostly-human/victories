@@ -4,6 +4,7 @@
 //!
 //!   traps --map columns-21 --list FILES.txt --out TRAPS.az [--back 3,6,10] [--kinds slam,hidden]
 //!         [--attacker NAME] [--victim NAME] [--gap 20] [--max N] [--every 25] [--pads health]
+//!         [--fresh 2]
 //!
 //! FILES.txt names replays in the ladder's format, one a line (.jsonl, or .jsonl.gz read through
 //! `gzip -dc`). Each replay of that map is played on the engine; at every wall slam, and every
@@ -22,6 +23,12 @@
 //! shortly before a pickup is mostly a race already decided: in songbirdx_com's arena-21 games
 //! of Dec 9-16 the other fighter was the nearer one 6 to 22% of the time at 6 to 20 ticks
 //! before the pickup.
+//!
+//! --fresh N keeps, of the pickups, only those of a pad that had been out for at most N ticks
+//! (0: taken on the tick it appeared): the fighter was standing by when the pad came back.
+//! That is where songbirdx_com's lead in health pads on arena-21 lies. In its 143 games against
+//! our two bots there (Dec 9-12 and Dec 15-16) it took 0.66 health pads a game within 2 ticks of
+//! their appearing and we 0.22; pads that had been out longer both took alike (1.72 and 1.73).
 //!
 //! --attacker / --victim keep only incidents by / against a bot of that name (as the replay's
 //! header names it); --gap keeps at most one incident per fighter in that many ticks (the
@@ -63,6 +70,8 @@ fn main() {
     let victim = arg(&args, "--victim");
     // with kind `pad`: only pickups of this kind of pad ("health" or "power"); not given: both
     let pads_of = arg(&args, "--pads");
+    // with kind `pad`: only pickups of a pad that had been out at most this many ticks
+    let fresh: Option<i32> = arg(&args, "--fresh").and_then(|v| v.parse().ok());
     let gap: i32 = arg(&args, "--gap").and_then(|v| v.parse().ok()).unwrap_or(20);
     let max: usize = arg(&args, "--max").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let files: Vec<String> = std::fs::read_to_string(&list).expect("--list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -84,6 +93,8 @@ fn main() {
         let mut s = e.new_match(r.seed);
         let mut events = Vec::new();
         let mut last = [i32::MIN / 2; 2];
+        // the tick each pad last appeared on
+        let mut appeared = [i32::MIN / 2; victris_engine::map::MAX_PADS];
         let mut turns: Vec<[victris_engine::RawTurn; 2]> = Vec::new();
         for t in &r.ticks {
             if s.result.is_some() {
@@ -102,6 +113,11 @@ fn main() {
             turns.push(t.turns);
             e.step_events(&mut s, &t.turns, &mut events);
             for ev in &events {
+                if let Event::PickupSpawn { pad, .. } = ev {
+                    if let Some(a) = appeared.get_mut(*pad as usize) {
+                        *a = tick;
+                    }
+                }
                 let (by, on, kind) = match ev {
                     Event::WallSlam { attacker, target, .. } if want_slam => (*attacker as usize - 1, *target as usize - 1, 0),
                     Event::Hit { attacker, target, attack, .. }
@@ -111,7 +127,10 @@ fn main() {
                     {
                         (*attacker as usize - 1, *target as usize - 1, 1)
                     }
-                    Event::Pickup { fighter, kind: pad, .. } if want_pad && (1..=2).contains(fighter) && pads_of.as_deref().is_none_or(|p| p == pad.name()) => {
+                    Event::Pickup { fighter, pad: which, kind: pad, .. } if want_pad && (1..=2).contains(fighter) && pads_of.as_deref().is_none_or(|p| p == pad.name()) => {
+                        if fresh.is_some_and(|n| tick - appeared.get(*which as usize).copied().unwrap_or(i32::MIN / 2) > n) {
+                            continue;
+                        }
                         (*fighter as usize - 1, 2 - *fighter as usize, 2)
                     }
                     _ => continue,
