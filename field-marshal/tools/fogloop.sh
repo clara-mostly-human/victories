@@ -50,6 +50,11 @@
 #              (<name>/n0.json). The live arena-21 network has 635 inputs: a pad's countdown
 #              over 200 ticks, but not the two sharp ramps over its last 10 and 40 ticks. A
 #              network from blank has them all anyway
+#   <name>/deep   optional, one line: TICKS,LINES (say 24,20000). In the lesson games begun from a
+#              setup position each search thinks LINES lines a decision for the first TICKS ticks
+#              after the start, and the plan's size after (ARENA_SETUP_DEEP): the start was cut
+#              for what happens in those ticks, so their lessons come from a search big enough
+#              to find it. Needs an arena built with ARENA_SETUP_DEEP
 #   <name>/roam           optional: the chance a tick (say 0.02) that a fighter out of sight sets
 #                         out on a forced walk to a pad or to where it believes the other is
 #                         (playbook tree_pv_roam), in the lesson games only. With
@@ -143,6 +148,8 @@ generation() {
     set -- $(head -1 $H/setup)
     [ -n "$1" ] && setup="ARENA_SETUP=$1 ARENA_SETUP_SHARE=${2:-0.5}"
   fi
+  deep=""
+  [ -s deep ] && [ -n "$setup" ] && deep="ARENA_SETUP_DEEP=$(head -1 deep | tr -cd '0-9,')"
   [ -s n0.json ] || step "$B/aztrain --blank --map $map --out $D/n0.json --seed ${SEED:-1} > blank.txt 2>&1"
   [ -s n0.json ] || { echo "no generation 0" >> score.txt; return 1; }
   p=$(ls n*.json 2>/dev/null | sed 's/^n//; s/\.json$//' | grep -E '^[0-9]+$' | sort -n | tail -1)
@@ -190,7 +197,7 @@ generation() {
     book learner $D/d$p $lines $wander 1 ${roam:-0} ${wide:-0} > d$p/a.json
     book learner $D/d$p $lines $wander 2 ${roam:-0} ${wide:-0} > d$p/b.json
     rm -f g$g.tmp
-    step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp $setup $B/arena --pairs $pairs --seed $((7000+1000*g)) --threads $T --a d$p/a.json --b d$p/b.json > gen$g.txt 2>&1"
+    step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp $setup $deep $B/arena --pairs $pairs --seed $((7000+1000*g)) --threads $T --a d$p/a.json --b d$p/b.json > gen$g.txt 2>&1"
     [ -s g$g.tmp ] || { echo "generation $g: the games failed" >> score.txt; return 1; }
     # more lesson games against fixed opponents, where the run has a list of them
     if [ -s opponents.txt ]; then
@@ -200,7 +207,7 @@ generation() {
         case "$op" in ''|'#'*) continue ;; esac
         [ -s "$book_file" ] || continue
         sed "s/@LINES@/$lines/g" "$book_file" > d$p/o$k.json
-        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $setup $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
+        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $setup $deep $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
       done < opponents.txt
     fi
     mv g$g.tmp g$g.az
@@ -220,7 +227,7 @@ generation() {
   [ -s n$g.tmp ] || { echo "generation $g: training failed" >> score.txt; return 1; }
   mv n$g.tmp n$g.json
   t2=$(date +%s)
-  echo "   generation $g: $((2*pairs)) lesson games${setup:+ ($setup)} ($((t1-t0)) s, training $((t2-t1)) s): $(sed -n 1p gen$g.txt | cut -c1-90)" >> score.txt
+  echo "   generation $g: $((2*pairs)) lesson games${setup:+ ($setup${deep:+ $deep})} ($((t1-t0)) s, training $((t2-t1)) s): $(sed -n 1p gen$g.txt | cut -c1-90)" >> score.txt
   echo "$(date -u +%H:%M:%SZ) $name generation $g done"
 }
 

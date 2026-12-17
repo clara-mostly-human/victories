@@ -73,6 +73,22 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     });
     let prefix: Vec<[RawTurn; 2]> = from.map(|g| g.ticks.iter().map(|t| t.turns).collect()).unwrap_or_default();
     let seed = from.map(|g| g.seed).unwrap_or(seed);
+    // ARENA_SETUP_DEEP=TICKS,LINES: in a game started from a saved position, every playbook's search
+    // thinks LINES lines a decision for the first TICKS ticks after the start and its own size after.
+    // The start was cut for what happens in those ticks (a pad about to come back, a slam about to
+    // land), so their lessons should come from a search big enough to find it; the rest of the game
+    // only has to be played out. Unset: every tick at the playbook's own size.
+    let deep: Option<(usize, u32)> = if from.is_some() {
+        std::env::var("ARENA_SETUP_DEEP").ok().and_then(|v| {
+            let (t, l) = v.split_once(',')?;
+            Some((prefix.len() + t.trim().parse::<usize>().ok()?, l.trim().parse::<u32>().ok()?))
+        })
+    } else {
+        None
+    };
+    let deep_books: [Option<Playbook>; 2] = [0, 1].map(|i| {
+        deep.and_then(|(_, lines)| books[i].map(|b| Playbook { tree_iters: lines, ..b.clone() }))
+    });
     let mut s = engine.new_match(seed);
     let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
     for i in 0..2 {
@@ -160,6 +176,10 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
                 prev[i] = Some(forced[i]);
                 continue;
             }
+            let book = match (&deep, &deep_books[i]) {
+                (Some((until, _)), Some(d)) if (s.tick as usize) < *until => d,
+                _ => book,
+            };
             let oracle = std::env::var("ARENA_ORACLE").map(|n| n == book.name).unwrap_or(false);
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = if oracle { Some(s) } else { None });
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
