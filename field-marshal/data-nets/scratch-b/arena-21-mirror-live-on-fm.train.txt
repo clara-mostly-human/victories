@@ -1,0 +1,9 @@
+aztrain: 449305 positions (18210 held out) from 2000 games in 5 files, network 64x32 (45573 weights), 3 epochs, 4 mirror images
+  before: held out: value loss 0.5699, picks the winner 66.6%; moves loss 1.7360 (the search's own spread 1.4160), same first choice as the search 76.8%
+  epoch 1 (6 s): training: value loss 0.5552, picks the winner 71.6%; moves loss 1.6757 (the search's own spread 1.3979), same first choice as the search 76.9%
+      held out: value loss 0.5692, picks the winner 67.4%; moves loss 1.6761 (the search's own spread 1.4160), same first choice as the search 77.7%
+  epoch 2 (11 s): training: value loss 0.5544, picks the winner 71.7%; moves loss 1.6678 (the search's own spread 1.3979), same first choice as the search 77.2%
+      held out: value loss 0.5694, picks the winner 67.3%; moves loss 1.6756 (the search's own spread 1.4160), same first choice as the search 77.3%
+  epoch 3 (16 s): training: value loss 0.5539, picks the winner 71.8%; moves loss 1.6629 (the search's own spread 1.3979), same first choice as the search 77.4%
+      held out: value loss 0.5697, picks the winner 67.0%; moves loss 1.6697 (the search's own spread 1.4160), same first choice as the search 77.6%
+aztrain: wrote /private/tmp/claude-501/s/741101453098/scratchpad/mirror/mirror-live-on-fm.json
