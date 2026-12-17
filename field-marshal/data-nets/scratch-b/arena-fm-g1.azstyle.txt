@@ -1,0 +1,207 @@
+azstyle: X = anyone against anyone: 800 games (self 800). A game: X, then the other fighter in the same games
+  games                                                                 1.00      0.00
+  won                                                                   0.47      0.47
+  lost                                                                  0.47      0.47
+  ticks                                                               337.61    337.61
+  hp at the end                                                        15.79     15.79
+  ticks the other is in sight                                         312.25    312.25
+  ticks free and sent nothing                                         193.65    193.65
+  ticks free to step and stood still                                  117.61    117.61
+  meets the other again after 1-10 ticks out of sight, neither or both powered      3.15      3.15
+    in sight at 7+ tiles                                               28.85     28.85
+  in sight: own dash and push both ready                              174.35    174.35
+  in sight: own shot ready                                            158.48    158.48
+  in sight: own frost ready                                           180.22    180.22
+  shots fired                                                          33.14     33.14
+    shots fired from 7+ tiles or out of sight                           6.59      6.59
+    in sight at 5-6 tiles                                              60.10     60.10
+  ticks slowed in the other's frost                                    42.44     42.44
+    in sight at 3-4 tiles                                             184.16    184.16
+  dashes                                                               11.90     11.90
+    dashes that close in                                                5.20      5.20
+    dashes out of the other's frost                                     6.13      6.13
+  pushes used                                                           6.95      6.95
+    pushes with a dash the same tick                                    2.85      2.85
+  damage dealt                                                        177.16    177.16
+    damage by pushes                                                   25.66     25.66
+    pushes that hit                                                     4.79      4.79
+  ticks on or next to a pad's tile                                    117.25    117.25
+  ticks within 1 column of the middle column                          194.66    194.66
+  ticks 12-21: pushed away                                              0.32      0.32
+  ticks 12-21: frost cast                                               0.27      0.27
+  frost cast                                                           10.88     10.88
+    frost cast over the other's tile                                   10.88     10.88
+    frost cast with the other in sight                                 10.88     10.88
+    distance when frost was cast (sum)                                 44.91     44.91
+  ticks 12-21: shots fired                                              1.24      1.24
+    shots fired from 3-4 tiles                                         13.35     13.35
+    shots fired at a target that could not step                        18.08     18.08
+    shots fired at a target slowed in own frost                         4.42      4.42
+    damage by shots                                                   143.58    143.58
+  shots landed                                                         11.05     11.05
+    shots landed from 3-4 tiles                                         5.51      5.51
+    shots landed on a target that could not step when fired             8.62      8.62
+    shots landed on a target slowed in own frost when fired             2.60      2.60
+    in sight at 1-2 tiles                                              39.14     39.14
+    shots landed from 7+ tiles or out of sight                          0.17      0.17
+  health pad appears                                                    5.19      5.19
+    health pad appears: nearer to it than the other                     2.33      2.33
+  power pad appears                                                     4.13      4.13
+    power pad appears: nearer to it than the other                      1.80      1.80
+  first power pads appear: distance to the nearer one (sum)             1.46      1.46
+  first power pads appear: within 2 tiles of both                       0.08      0.08
+  neither powered, a power pad lying: ticks                            14.47     14.47
+    neither powered, a power pad lying: tiles to it (sum)              51.48     51.48
+    neither powered, a power pad lying: ended the tick nearer it        2.58      2.58
+    hp gained on the other in the 15 ticks after: 1-10 ticks, neither or both powered      0.00      0.00
+  the other powered alone: ticks                                       37.02     37.02
+  unpowered, the other powered, a power pad lying: ticks               13.02     13.02
+    unpowered, the other powered, a power pad lying: tiles to it (sum)     72.16     72.16
+    unpowered, the other powered, a power pad lying: ended the tick nearer it      2.76      2.76
+    unpowered, the other powered, a power pad lying: took it            0.49      0.49
+    the other powered alone: ended the tick further from it             5.78      5.78
+    power pads taken within 3 ticks of appearing                        1.04      1.04
+  power pads taken                                                      1.92      1.92
+  power pads taken in ticks 0-149                                       0.99      0.99
+  ticks powered                                                        80.48     80.48
+    shots fired from 5-6 tiles                                          7.64      7.64
+    shots aimed off the target's tile                                   7.32      7.32
+    damage dealt while powered                                         43.91     43.91
+  health pads taken                                                     2.27      2.27
+    hp gained from health pads                                         64.89     64.89
+  powered alone: ticks                                                 37.02     37.02
+    powered alone: distance to the other (sum)                        167.84    167.84
+    powered alone: the other in sight                                  34.52     34.52
+    powered alone: the other in sight within 4 tiles                   23.50     23.50
+    powered alone: ended the tick further from the other                4.18      4.18
+    shots fired from 1-2 tiles                                          5.57      5.57
+    shots landed from 1-2 tiles                                         4.39      4.39
+    dashes that open up                                                 4.67      4.67
+    health pad appears: on it or next to it                             0.50      0.50
+    health pads taken within 3 ticks of appearing                       0.61      0.61
+    neither powered, a power pad lying: took it                         1.17      1.17
+  power pads taken in ticks 150-299                                     0.79      0.79
+    powered alone: ended the tick nearer the other                      6.77      6.77
+    powered alone: shots fired                                          3.59      3.59
+    powered alone: stood still when free to step                       10.18     10.18
+    powered alone: shots landed                                         1.07      1.07
+  hp lead at tick 40                                                    0.00      0.00
+  games that reach tick 40                                              1.00      0.00
+  hp lead at tick 100                                                   0.00      0.00
+  games that reach tick 100                                             1.00      0.00
+  hp lead at tick 200                                                   0.00      0.00
+  games that reach tick 200                                             0.94      0.00
+  power pads taken before tick 60                                       0.94      0.94
+    one of the first two power pads                                     0.70      0.70
+  games with one of the first two pads                                  0.70      0.34
+    shots fired with the other out of sight                             0.84      0.84
+  ticks 12-21: dashes                                                   0.31      0.31
+  ticks 12-21: pushes used                                              0.50      0.50
+    power pad appears: on it or next to it                              1.09      1.09
+  first power pads appear: stands on one                                0.23      0.23
+  first power pads appear: within 1 tile of one                         0.62      0.62
+    the game's first power pad                                          0.50      0.50
+    tick of the game's first power pad (sum, own)                      11.35     11.35
+    the other powered alone: ended the tick nearer it                   5.18      5.18
+    shots landed that were aimed off the target's tile                  1.18      1.18
+    shots landed from 5-6 tiles                                         0.97      0.97
+    unpowered, the other powered, a power pad lying: ended the tick further from it      1.38      1.38
+  game length (ticks)                                                 337.61      0.00
+  ticks stunned                                                         0.63      0.63
+    neither powered, a power pad lying: ended the tick further from it      1.22      1.22
+    pushes with the other beyond 4 tiles or unseen                      0.38      0.38
+  hp lead at tick 300                                                   0.00      0.00
+  games that reach tick 300                                             0.62      0.00
+  wall slams                                                            0.23      0.23
+    damage by wall slams                                                2.41      2.41
+    powered alone: frost cast                                           1.18      1.18
+  damage taken from the zone                                            3.59      3.59
+    damage by frost blasts                                              5.50      5.50
+  frost blasts that hit                                                 0.38      0.38
+    none of the first two power pads                                    0.18      0.18
+  games with none of the first two pads                                 0.18      0.07
+    powered alone: pushes used                                          0.73      0.73
+    both of the first two power pads                                    0.12      0.12
+  games with both of the first two pads                                 0.12      0.06
+  meets the other again after 1-10 ticks out of sight, the other powered alone      0.40      0.40
+    hp gained on the other in the 15 ticks after: 1-10 ticks, the other powered alone     -1.54     -1.54
+    powered alone: the other out of sight 1-10 ticks                    1.86      1.86
+    powered alone: tiles to the other, out of sight 1-10 ticks (sum)     19.25     19.25
+    powered alone: ended the tick further, out of sight 1-10 ticks      0.41      0.41
+    powered alone: ended the tick nearer, out of sight 1-10 ticks       0.47      0.47
+  meets the other again after 1-10 ticks out of sight, powered alone      0.40      0.40
+    hp gained on the other in the 15 ticks after: 1-10 ticks, powered alone      1.54      1.54
+  hp lead at tick 400                                                   0.00      0.00
+  games that reach tick 400                                             0.30      0.00
+  meets the other again after 11+ ticks out of sight, neither or both powered      0.63      0.63
+    hp gained on the other in the 15 ticks after: 11+ ticks, neither or both powered      0.00      0.00
+    powered alone: the other out of sight 11+ ticks                     0.63      0.63
+    powered alone: tiles to the other, out of sight 11+ ticks (sum)      6.69      6.69
+    powered alone: ended the tick nearer, out of sight 11+ ticks        0.22      0.22
+    powered alone: ended the tick further, out of sight 11+ ticks       0.06      0.06
+  meets the other again after 11+ ticks out of sight, powered alone      0.10      0.10
+    hp gained on the other in the 15 ticks after: 11+ ticks, powered alone      0.16      0.16
+  meets the other again after 11+ ticks out of sight, the other powered alone      0.10      0.10
+    hp gained on the other in the 15 ticks after: 11+ ticks, the other powered alone     -0.16     -0.16
+  power pads taken in ticks 300-449                                     0.13      0.13
+  power pads taken in ticks 450 on                                      0.01      0.01
+rates:
+  X won  38.0% of its 142 games with none of the first two pads
+  X won  48.8% of its 564 games with one of the first two pads
+  X won  51.1% of its 94 games with both of the first two pads
+  shots landed of fired                                                33.3%     33.3%
+  landed of fired, from 1-2 tiles                                      78.9%     78.9%
+  landed of fired, from 3-4 tiles                                      41.3%     41.3%
+  landed of fired, from 5-6 tiles                                      12.6%     12.6%
+  landed of fired, from 7+ tiles or out of sight                        2.6%      2.6%
+  landed of fired at a target that could not step                      47.6%     47.6%
+  landed of fired at a target slowed in own frost                      58.9%     58.9%
+  landed of those aimed off the target's tile                          16.1%     16.1%
+  frost blasts that hit, of frost cast                                  3.5%      3.5%
+  wall slams of pushes used                                             3.3%      3.3%
+  pushes that hit, of pushes used                                      69.0%     69.0%
+  the other in sight, of ticks                                         92.5%     92.5%
+  dash and push both ready, of ticks in sight                          55.8%     55.8%
+  shot ready, of ticks in sight                                        50.8%     50.8%
+  frost ready, of ticks in sight                                       57.7%     57.7%
+  damage dealt while powered, of damage dealt                          24.8%     24.8%
+  hp gained on the other in the 15 ticks after: 1-10 ticks, powered alone (x100)    382.9%    382.9%
+  hp gained on the other in the 15 ticks after: 1-10 ticks, the other powered alone (x100)   -382.9%   -382.9%
+  hp gained on the other in the 15 ticks after: 1-10 ticks, neither or both powered (x100)      0.0%      0.0%
+  hp gained on the other in the 15 ticks after: 11+ ticks, powered alone (x100)    156.2%    156.2%
+  hp gained on the other in the 15 ticks after: 11+ ticks, the other powered alone (x100)   -156.2%   -156.2%
+  hp gained on the other in the 15 ticks after: 11+ ticks, neither or both powered (x100)      0.0%      0.0%
+  unpowered, the other powered, a power pad lying: tiles to it (sum) (x100)    554.2%    554.2%
+  unpowered, the other powered, a power pad lying: ended the tick nearer it, of those ticks     21.2%     21.2%
+  unpowered, the other powered, a power pad lying: ended the tick further from it, of those ticks     10.6%     10.6%
+  neither powered, a power pad lying: tiles to it (sum) (x100)        355.6%    355.6%
+  neither powered, a power pad lying: ended the tick nearer it, of those ticks     17.8%     17.8%
+  neither powered, a power pad lying: ended the tick further from it, of those ticks      8.4%      8.4%
+  powered alone: the other in sight, of those ticks                    93.3%     93.3%
+  powered alone: out of sight 1-10 ticks, of those ticks                5.0%      5.0%
+  powered alone: out of sight 11+ ticks, of those ticks                 1.7%      1.7%
+  powered alone, out of sight 1-10 ticks: tiles to the other (x100)   1032.9%   1032.9%
+  powered alone, out of sight 11+ ticks: tiles to the other (x100)   1059.4%   1059.4%
+  powered alone, out of sight 1-10 ticks: ended the tick nearer        25.2%     25.2%
+  powered alone, out of sight 1-10 ticks: ended the tick further       22.2%     22.2%
+  powered alone, out of sight 11+ ticks: ended the tick nearer         35.0%     35.0%
+  powered alone, out of sight 11+ ticks: ended the tick further         9.5%      9.5%
+  powered alone: in sight within 4 tiles, of those ticks               63.5%     63.5%
+  powered alone: ended the tick nearer the other, of those ticks       18.3%     18.3%
+  powered alone: ended the tick further away, of those ticks           11.3%     11.3%
+  powered alone: stood still when free to step, of those ticks         27.5%     27.5%
+  powered alone: shots fired a 100 ticks                                9.7%      9.7%
+  powered alone: shots landed a 100 ticks                               2.9%      2.9%
+  powered alone: shots landed of fired                                 29.7%     29.7%
+  powered alone: frost cast a 100 ticks                                 3.2%      3.2%
+  powered alone: pushes used a 100 ticks                                2.0%      2.0%
+  powered alone: tiles to the other (x100)                            453.4%    453.4%
+  the other powered alone: ended the tick further from it              15.6%     15.6%
+  the other powered alone: ended the tick nearer it                    14.0%     14.0%
+  power pad appears: nearer to it than the other                       43.5%     43.5%
+  power pad appears: on it or next to it                               26.4%     26.4%
+  health pad appears: nearer to it than the other                      44.9%     44.9%
+  health pad appears: on it or next to it                               9.7%      9.7%
+  on or next to a pad's tile, of ticks                                 34.7%     34.7%
+  within 1 column of the middle column, of ticks                       57.7%     57.7%
+  stood still when free to step, of ticks                              34.8%     34.8%
