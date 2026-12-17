@@ -2933,14 +2933,44 @@ fn pv_model(search: &mut victris_engine::pvsearch::Search<'_>, pb: &Playbook, ma
     }
 }
 
-/// What tells one fighter's draws (`tree_pv_wander`, `tree_pv_roam`) from the other's in a game
-/// between two playbooks: a number no other pairing of draw seed and seat gives. It used to be
-/// seed + seat, so with the seeds 1 and 2 that the lesson and scoring games use, the two
-/// fighters of every game with the seats swapped (half of all games) drew from one stream:
-/// they drew their turns on the same ticks and set out on their walks together, for the same
-/// pad (found 2026-12-17 in the walk log: both fighters starting for [10, 12] at tick 77).
-fn pv_draw_key(pb: &Playbook, me: usize) -> u64 {
-    pb.tree_pv_wander_seed.wrapping_mul(2).wrapping_add(me as u64 + 1)
+/// The dice of one fighter for one tick's draws (`tree_pv_wander`, `tree_pv_roam`): numbers from
+/// 0 to 1 that depend on the game's seed, the tick, the playbook's draw seed, the fighter's seat
+/// and `salt` (one for each use), and on nothing else, so a game replays exactly.
+///
+/// Every part is stirred in through a full 64-bit mix, so two fighters' dice have nothing to do
+/// with each other. They used to: the state was seed * (2 tick + 1) ^ (draw seed + seat) * K
+/// and two xorshift steps, which leaves the dice of two keys as far apart as one bit still
+/// tied together. Measured over 200 games' first 12 ticks with the draw seeds 1 and 2 that the
+/// lesson and scoring games use: the two fighters' draws correlated +0.59 with the seats as
+/// given and were the very same numbers with the seats swapped (draw seed + seat is 3 for
+/// both), so in half of all games both fighters drew their turns on the same ticks and set
+/// out on their walks together, for the same pad (found 2026-12-17 in the walk log: both
+/// starting for [10, 12] at tick 77). Keying by seed * 2 + seat alone turned that into -0.90
+/// and -0.53.
+///
+/// The tie did not move scores: the same 200 games (columns-21, 3,200 lines, a from-blank net
+/// against the live net) gave 66.0% on the old dice, 65.2% keyed by seed * 2 + seat, 63.7% on
+/// these and 66.0% with no draws at all.
+struct PvDice(u64);
+
+impl PvDice {
+    fn new(seed: i64, tick: i32, pb: &Playbook, me: usize, salt: u64) -> PvDice {
+        let mix = |z: u64| PvDice(z).roll();
+        PvDice(mix(mix(mix(seed as u64 ^ salt) ^ tick as u64) ^ pb.tree_pv_wander_seed) ^ me as u64)
+    }
+
+    /// splitmix64
+    fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn next(&mut self) -> f64 {
+        (self.roll() >> 11) as f64 / (1u64 << 53) as f64
+    }
 }
 
 /// `tree_pv_roam`: on a tick with the opponent out of sight (with `tree_pv_roam_seen`: on any
@@ -2955,14 +2985,8 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, s
     let e = &t.engine;
     let (me, key) = (t.me, (t.seed, t.me));
     let pos = s.fighters[me].pos;
-    let mut x = (t.seed as u64 ^ 0x6a09_e667_f3bc_c909).wrapping_mul(2 * s.tick as u64 + 1) ^ pv_draw_key(pb, me).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        (x >> 11) as f64 / (1u64 << 53) as f64
-    };
-    next();
+    let mut dice = PvDice::new(t.seed, s.tick, pb, me, 0x6a09_e667_f3bc_c909);
+    let mut next = || dice.next();
     let powered = s.fighters[me].power_until != victris_engine::state::NO_BUFF && s.fighters[me].power_until > s.tick;
     let was = PV_ROAM.with(|r| r.borrow().get(&key).copied()).filter(|w| w.0 + 1 == s.tick);
     let (goal, left, hunt) = match was {
@@ -3018,14 +3042,8 @@ fn pv_wander(t: &Tracker, pb: &Playbook, tick: i32, shares: &[f32]) -> Option<us
     if pb.tree_pv_wander <= 0.0 {
         return None;
     }
-    let mut x = (t.seed as u64 ^ 0x2545_f491_4f6c_dd1d).wrapping_mul(2 * tick as u64 + 1) ^ pv_draw_key(pb, t.me).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        (x >> 11) as f64 / (1u64 << 53) as f64
-    };
-    next();
+    let mut dice = PvDice::new(t.seed, tick, pb, t.me, 0x2545_f491_4f6c_dd1d);
+    let mut next = || dice.next();
     if tick >= 12 && next() >= pb.tree_pv_wander {
         return None;
     }
@@ -3417,5 +3435,46 @@ fn dump_root(e: &victris_engine::Engine, s: &State, value0: f64) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {:.3}", e.state_hash(s), value0);
+    }
+}
+
+
+#[cfg(test)]
+mod dice_tests {
+    use super::*;
+
+    /// The two fighters' draws, and one fighter's draws on successive ticks, must have nothing
+    /// to do with each other, for the draw seeds the lesson and scoring games use (1 and 2) and
+    /// both ways round of the seats.
+    #[test]
+    fn two_fighters_dice_are_not_tied_together() {
+        let book = |seed: u64| Playbook { tree_pv_wander_seed: seed, ..Playbook::default() };
+        let corr = |a: &[f64], b: &[f64]| {
+            let n = a.len() as f64;
+            let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
+            let cov: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum::<f64>() / n;
+            let sd = |v: &[f64], m: f64| (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n).sqrt();
+            cov / (sd(a, ma) * sd(b, mb))
+        };
+        let draws = |seed: u64, me: usize, salt: u64, shift: i32| -> Vec<f64> {
+            let pb = book(seed);
+            (900_000..900_400i64).flat_map(|game| (0..12).map(move |tick| (game, tick))).map(|(game, tick)| PvDice::new(game, tick + shift, &pb, me, salt).next()).collect()
+        };
+        for salt in [0x6a09_e667_f3bc_c909u64, 0x2545_f491_4f6c_dd1d] {
+            // seats as given (book 1 is fighter 0, book 2 fighter 1) and swapped
+            for (first, second) in [(1u64, 2u64), (2, 1)] {
+                let (a, b) = (draws(first, 0, salt, 0), draws(second, 1, salt, 0));
+                let c = corr(&a, &b);
+                assert!(c.abs() < 0.06, "the two fighters' draws correlate {c:.3} (draw seeds {first} and {second})");
+                let mean = a.iter().sum::<f64>() / a.len() as f64;
+                assert!((mean - 0.5).abs() < 0.02, "the draws average {mean:.3}");
+            }
+            // one fighter, this tick and the next
+            let c = corr(&draws(1, 0, salt, 0), &draws(1, 0, salt, 1));
+            assert!(c.abs() < 0.06, "a fighter's draws on successive ticks correlate {c:.3}");
+        }
+        // the same fighter under the two uses (drawn turns and walks)
+        let c = corr(&draws(1, 0, 0x6a09_e667_f3bc_c909, 0), &draws(1, 0, 0x2545_f491_4f6c_dd1d, 0));
+        assert!(c.abs() < 0.06, "the draws of the two uses correlate {c:.3}");
     }
 }
