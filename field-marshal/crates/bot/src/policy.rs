@@ -312,6 +312,32 @@ pub struct Playbook {
     /// never sees what a walk to a pad lying 6 to 8 tiles away is worth, and never makes one
     /// (2026-12-16: songbirdx_com heals 67 hp a game on that map against our 48, hits level).
     pub tree_pv_roam_seen: bool,
+    /// For lesson games only, a bot forced to one style (the pad-taker): the walks of
+    /// `tree_pv_roam` are not set out on at random any more. The fighter sets out for a pad that
+    /// is about to come back, so as to stand on it as it appears: the one it can have soonest
+    /// of those not out yet, inside the zone, at most 6 steps away (a health pad only when it is
+    /// short of 20 hp or more, a power pad only when it is not powered; `tree_pv_roam_pads`
+    /// "health" or "power" keeps it to one kind; `tree_pv_roam_reach` for another distance),
+    /// once the pad comes back within the ticks the walk takes plus 2 (`tree_pv_roam_early`);
+    /// and it waits on the tile until the pad is there. A pad that is lying
+    /// out is left to the search (those songbirdx_com takes no more often than we do).
+    /// `tree_pv_roam` is then the chance that it sets out on a tick it could (1 = every time).
+    /// No walks at the opponent. Why: songbirdx_com's lead in pads
+    /// is pads taken as they appear (2026-12-17, per game against our two bots: health pads
+    /// 0.58 to 0.61 on every map against our 0.17 to 0.34, power pads on pillars-21 1.43
+    /// against 0.36), while a fighter walking to pads at random times loses (the live bot with
+    /// `tree_pv_roam` 0.02 in sight scored 19.2% of 200 games against itself without).
+    pub tree_pv_roam_timed: bool,
+    /// With `tree_pv_roam_timed`: "health" or "power" keeps the walks to pads of that kind.
+    pub tree_pv_roam_pads: Option<PadKind>,
+    /// With `tree_pv_roam_timed`: the most steps away a pad may be for the fighter to set out
+    /// for it (6 unless given), and how many ticks before it must it sets out (2 unless
+    /// given; 0: it arrives on the tick the pad appears and never stands waiting).
+    /// songbirdx_com does not wait on the tile: in 83 health pads it took as they appeared on
+    /// arena-21 it stood 3.0, 2.5, 1.7, 1.4 and 0.9 tiles off at 6, 4, 2, 1 and 0 ticks before,
+    /// and was on the tile a tick early in 12% of them.
+    pub tree_pv_roam_reach: i32,
+    pub tree_pv_roam_early: i32,
     /// For the arena only: after each decision of the learned search, this many more lines
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
@@ -604,6 +630,10 @@ impl Default for Playbook {
             tree_pv_wide: 0.0,
             tree_pv_roam: 0.0,
             tree_pv_roam_seen: false,
+            tree_pv_roam_timed: false,
+            tree_pv_roam_pads: None,
+            tree_pv_roam_reach: 6,
+            tree_pv_roam_early: 2,
             tree_pv_ponder: 0,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
@@ -854,6 +884,22 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_roam_seen").and_then(Value::as_bool) {
             p.tree_pv_roam_seen = x;
+        }
+        if let Some(x) = v.get("tree_pv_roam_timed").and_then(Value::as_bool) {
+            p.tree_pv_roam_timed = x;
+        }
+        if let Some(x) = v.get("tree_pv_roam_reach").and_then(Value::as_i64) {
+            p.tree_pv_roam_reach = x.clamp(1, 40) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_roam_early").and_then(Value::as_i64) {
+            p.tree_pv_roam_early = x.clamp(0, 40) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_roam_pads").and_then(Value::as_str) {
+            p.tree_pv_roam_pads = match x {
+                "health" => Some(PadKind::Health),
+                "power" => Some(PadKind::Power),
+                _ => None,
+            };
         }
         if let Some(x) = v.get("tree_pv_wander_seed").and_then(Value::as_u64) {
             p.tree_pv_wander_seed = x;
@@ -2989,6 +3035,13 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, s
     let mut next = || dice.next();
     let powered = s.fighters[me].power_until != victris_engine::state::NO_BUFF && s.fighters[me].power_until > s.tick;
     let was = PV_ROAM.with(|r| r.borrow().get(&key).copied()).filter(|w| w.0 + 1 == s.tick);
+    let timed = pb.tree_pv_roam_timed;
+    // `tree_pv_roam_timed`: standing on the pad's tile before the pad is there, it waits
+    let waits = |goal: victris_engine::P| timed && e.map.pads.iter().position(|pd| pd.pos == goal).is_some_and(|i| !s.pads[i].available);
+    // powered, or standing on a power pad that is out (it has it this tick): no more power pads
+    let has_power = powered || e.map.pads.iter().enumerate().any(|(i, pd)| pd.kind == PadKind::Power && pd.pos == pos && s.pads[i].available);
+    // `tree_pv_roam_timed`: a walk to a power pad ends once the fighter has the power
+    let wanted = |goal: victris_engine::P| !(timed && has_power && e.map.pads.iter().any(|pd| pd.kind == PadKind::Power && pd.pos == goal));
     let (goal, left, hunt) = match was {
         // on a walk at the opponent: to where it is believed to stand now. Such a walk is for
         // finding an opponent that is out of sight: it ends when the opponent is seen, and none
@@ -2996,9 +3049,36 @@ fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, s
         // a seen opponent cut arena-21 lesson games from about 345 ticks to 150, 8 to 12 games
         // each way, so most never reached the pads' second round at tick 220).
         Some(w) if w.3 && w.2 > 0 && believed != pos && !seen => (believed, w.2, true),
-        Some(w) if !w.3 && w.2 > 0 && w.1 != pos => (w.1, w.2, false),
+        Some(w) if !w.3 && w.2 > 0 && (w.1 != pos || waits(w.1)) && wanted(w.1) => (w.1, w.2, false),
         // arrived on a pad and powered: on to the opponent
-        Some(w) if !w.3 && w.1 == pos && powered && believed != pos && !seen => (believed, 30, true),
+        Some(w) if !timed && !w.3 && w.1 == pos && powered && believed != pos && !seen => (believed, 30, true),
+        _ if timed => {
+            PV_ROAM.with(|r| r.borrow_mut().remove(&key));
+            let hurt = e.rules.max_hp - s.fighters[me].hp >= 20;
+            let step = e.rules.move_cooldown.max(1);
+            // the pad it can have soonest (the nearer of two as soon), of those not out yet and
+            // inside the zone: (ticks until it can have it, steps to it, its tile, ticks until
+            // the pad is back)
+            let soonest = e
+                .map
+                .pads
+                .iter()
+                .enumerate()
+                .filter(|(i, pd)| !s.pads[*i].available && pb.tree_pv_roam_pads.is_none_or(|k| k == pd.kind) && chebyshev(pd.pos, e.map.center) <= s.zone_radius)
+                .filter(|(_, pd)| if pd.kind == PadKind::Health { hurt } else { !has_power })
+                .filter_map(|(i, pd)| {
+                    let steps = victris_engine::strategy::path(e, pd.pos, pos);
+                    let back = (s.pads[i].respawn_tick - s.tick).max(0);
+                    (steps <= pb.tree_pv_roam_reach).then_some((back.max(step * steps), steps, pd.pos, back))
+                })
+                .min_by_key(|c| (c.0, c.1));
+            let Some((ticks, steps, goal, back)) = soonest else { return None };
+            // not yet time to set out: it would only stand there waiting
+            if back > step * steps + pb.tree_pv_roam_early || next() >= pb.tree_pv_roam {
+                return None;
+            }
+            (goal, ticks + 4, false)
+        }
         _ => {
             PV_ROAM.with(|r| r.borrow_mut().remove(&key));
             if s.tick < 12 || next() >= pb.tree_pv_roam {
