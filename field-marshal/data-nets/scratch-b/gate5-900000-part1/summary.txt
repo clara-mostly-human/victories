@@ -1,0 +1,1 @@
+gate 5 set 900000, first 60 finished games at 21:39:37Z: A 22 - B 30 - draws 8 of 60 games (A = live playbook with the cloud net fw5, B = live bot)
