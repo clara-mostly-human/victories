@@ -338,6 +338,14 @@ pub struct Playbook {
     /// and was on the tile a tick early in 12% of them.
     pub tree_pv_roam_reach: i32,
     pub tree_pv_roam_early: i32,
+    /// For lesson and yardstick games only, a forced style (as `tree_pv_roam_timed` is one for
+    /// the pads): the dash shot songbirdx_com makes its whole open-map damage lead with (a dash
+    /// of 3 tiles and a ranged shot in the same tick lands in that tick from 4 or 5 tiles, and
+    /// a fighter whose move is on cooldown cannot step out of it). On a tick where the opponent
+    /// cannot step, stands 3 to 6 tiles off and this fighter's dash and ranged attack are both
+    /// ready, it sends the dash with a shot at the opponent's tile that takes hp off an opponent
+    /// standing still, with this chance (1 = every time; 0 = off). See `pv_snipe`.
+    pub tree_pv_snipe: f64,
     /// For the arena only: after each decision of the learned search, this many more lines
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
@@ -634,6 +642,7 @@ impl Default for Playbook {
             tree_pv_roam_pads: None,
             tree_pv_roam_reach: 6,
             tree_pv_roam_early: 2,
+            tree_pv_snipe: 0.0,
             tree_pv_ponder: 0,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
@@ -890,6 +899,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_roam_reach").and_then(Value::as_i64) {
             p.tree_pv_roam_reach = x.clamp(1, 40) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_snipe").and_then(Value::as_f64) {
+            p.tree_pv_snipe = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("tree_pv_roam_early").and_then(Value::as_i64) {
             p.tree_pv_roam_early = x.clamp(0, 40) as i32;
@@ -2192,6 +2204,13 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     (turn, q) = (root[me][i].0, root[me][i].2);
                 }
             }
+            // `tree_pv_snipe`: a lesson game's forced dash shot
+            if pb.tree_pv_snipe > 0.0 {
+                let offered: Vec<(RawTurn, f32, f32)> = root[me].iter().map(|a| (a.0, a.1 as f32, a.2)).collect();
+                if let Some(forced) = pv_snipe(t, pb, &s, &offered) {
+                    turn = forced;
+                }
+            }
             let value = search.value() as f64;
             let mut weighed: Vec<victris_engine::pvsearch::WeighedTurn> = Vec::new();
             if hold > 0.0 {
@@ -3017,6 +3036,45 @@ impl PvDice {
     fn next(&mut self) -> f64 {
         (self.roll() >> 11) as f64 / (1u64 << 53) as f64
     }
+}
+
+/// `tree_pv_snipe`: the forced dash shot of this tick, if there is one: the opponent cannot step
+/// (its move is on cooldown), stands 3 to 6 tiles off, this fighter's dash and ranged attack are
+/// ready, and a dash in one of the 8 directions with a ranged shot at the opponent's tile takes hp
+/// off an opponent that stands still, in this very tick. Of several such dashes: the one the
+/// search gave the most lines (the first when it offered none of them).
+fn pv_snipe(t: &Tracker, pb: &Playbook, s: &State, offered: &[(RawTurn, f32, f32)]) -> Option<RawTurn> {
+    let e = &t.engine;
+    let (me, ot) = (t.me, 1 - t.me);
+    let (f, o) = (&s.fighters[me], &s.fighters[ot]);
+    let shot = e.rules.attacks.iter().position(|k| matches!(k.kind, AttackKind::Projectile { .. }))?;
+    let far = chebyshev(f.pos, o.pos);
+    if o.cd_move <= 0 || f.cd_dash > 0 || f.cd_attack[shot] > 0 || !(3..=6).contains(&far) || f.hp <= 0 || o.hp <= 0 {
+        return None;
+    }
+    let mut dice = PvDice::new(t.seed, s.tick, pb, me, 0xbb67_ae85_84ca_a73b);
+    if dice.next() >= pb.tree_pv_snipe {
+        return None;
+    }
+    let mut ev = Vec::new();
+    let mut base = *s;
+    e.step_events(&mut base, &[RawTurn::IDLE; 2], &mut ev);
+    let mut best: Option<(RawTurn, f32)> = None;
+    for dir in 0..8u8 {
+        let turn = RawTurn::dash(dir).with_attack(shot as u8, o.pos);
+        let mut both = [RawTurn::IDLE; 2];
+        both[me] = turn;
+        let mut s1 = *s;
+        e.step_events(&mut s1, &both, &mut ev);
+        if s1.fighters[ot].hp >= base.fighters[ot].hp || s1.fighters[me].hp < base.fighters[me].hp {
+            continue;
+        }
+        let lines = offered.iter().find(|a| a.0 == turn).map(|a| a.1).unwrap_or(0.0);
+        if best.is_none_or(|b| lines > b.1) {
+            best = Some((turn, lines));
+        }
+    }
+    best.map(|b| b.0)
 }
 
 /// `tree_pv_roam`: on a tick with the opponent out of sight (with `tree_pv_roam_seen`: on any
