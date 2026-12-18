@@ -19,6 +19,12 @@
 //! game to game), whatever is happening: positions real games reach, of every sort, so that
 //! training games do not all begin from the two spawns and visit only what the learner does.
 //!
+//! With kind `dashshot` the incidents are the ranged hits that land in the very tick their
+//! shooter dashed and fired (a dash of 3 tiles and a shot from 4 or 5 tiles lands in the firing
+//! tick; a fighter whose move is on cooldown cannot step out of it); the hit fighter is the
+//! victim. songbirdx_com makes its open-map damage lead with these: 503 in 335 of its arena-21
+//! games (Dec 9-18).
+//!
 //! --pads health (or power) keeps, of the pickups, only those of that kind of pad. A start cut
 //! shortly before a pickup is mostly a race already decided: in songbirdx_com's arena-21 games
 //! of Dec 9-16 the other fighter was the nearer one 6 to 22% of the time at 6 to 20 ticks
@@ -65,6 +71,10 @@ fn main() {
     let kinds = arg(&args, "--kinds").unwrap_or_else(|| "slam,hidden".into());
     let (want_slam, want_hidden, want_pad) = (kinds.contains("slam"), kinds.contains("hidden"), kinds.contains("pad"));
     let want_tick = kinds.contains("tick");
+    // kind `dashshot`: a ranged hit in the very tick its shooter dashed and fired (the dash shot:
+    // a dash of 3 tiles and a shot from 4 or 5 tiles lands in the firing tick; a fighter whose
+    // move is on cooldown cannot step out of it). The hit fighter is the victim.
+    let want_dashshot = kinds.contains("dashshot");
     let every: i32 = arg(&args, "--every").and_then(|v| v.parse().ok()).unwrap_or(25).max(1);
     let attacker = arg(&args, "--attacker");
     let victim = arg(&args, "--victim");
@@ -77,6 +87,7 @@ fn main() {
     let files: Vec<String> = std::fs::read_to_string(&list).expect("--list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
 
     let (mut read_n, mut of_map, mut slams, mut hidden, mut pads) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut dashshots = 0usize;
     let mut cuts = 0usize;
     let mut bytes = Vec::new();
     let mut written = 0usize;
@@ -127,6 +138,14 @@ fn main() {
                     {
                         (*attacker as usize - 1, *target as usize - 1, 1)
                     }
+                    Event::Hit { attacker, target, attack, .. }
+                        if want_dashshot
+                            && matches!(e.rules.attacks[*attack as usize].kind, AttackKind::Projectile { .. })
+                            && events.iter().any(|x| matches!(x, Event::Dash { fighter, .. } if fighter == attacker))
+                            && events.iter().any(|x| matches!(x, Event::Attack { fighter, attack: fired, .. } if fighter == attacker && fired == attack)) =>
+                    {
+                        (*attacker as usize - 1, *target as usize - 1, 3)
+                    }
                     Event::Pickup { fighter, pad: which, kind: pad, .. } if want_pad && (1..=2).contains(fighter) && pads_of.as_deref().is_none_or(|p| p == pad.name()) => {
                         if fresh.is_some_and(|n| tick - appeared.get(*which as usize).copied().unwrap_or(i32::MIN / 2) > n) {
                             continue;
@@ -148,6 +167,7 @@ fn main() {
                 match kind {
                     0 => slams += 1,
                     1 => hidden += 1,
+                    3 => dashshots += 1,
                     _ => pads += 1,
                 }
                 for b in &backs {
@@ -166,5 +186,5 @@ fn main() {
         }
     }
     std::fs::write(&out, &bytes).expect("--out");
-    eprintln!("traps {map}: {read_n} replays read, {of_map} of this map; {slams} wall slams, {hidden} hidden hits, {pads} pads taken, {cuts} cuts by the clock; {written} positions in {out}");
+    eprintln!("traps {map}: {read_n} replays read, {of_map} of this map; {slams} wall slams, {hidden} hidden hits, {pads} pads taken, {dashshots} dash shots, {cuts} cuts by the clock; {written} positions in {out}");
 }

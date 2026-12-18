@@ -346,6 +346,11 @@ pub struct Playbook {
     /// ready, it sends the dash with a shot at the opponent's tile that takes hp off an opponent
     /// standing still, with this chance (1 = every time; 0 = off). See `pv_snipe`.
     pub tree_pv_snipe: f64,
+    /// With `tree_pv_snipe`: only dashes that end at least this many tiles from the opponent
+    /// (0 = any). The repulsor reaches 1 tile: a forced dash that ends beside the opponent is
+    /// paid back at once (always-sniper v the live bot at 3,200 lines: 3.8 hp a tick taken at
+    /// 0 to 1 tiles); songbirdx_com ends 2 tiles off in three of five of its dash shots that hit.
+    pub tree_pv_snipe_gap: i32,
     /// For the arena only: after each decision of the learned search, this many more lines
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
@@ -643,6 +648,7 @@ impl Default for Playbook {
             tree_pv_roam_reach: 6,
             tree_pv_roam_early: 2,
             tree_pv_snipe: 0.0,
+            tree_pv_snipe_gap: 0,
             tree_pv_ponder: 0,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
@@ -902,6 +908,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_snipe").and_then(Value::as_f64) {
             p.tree_pv_snipe = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_snipe_gap").and_then(Value::as_i64) {
+            p.tree_pv_snipe_gap = x.clamp(0, 8) as i32;
         }
         if let Some(x) = v.get("tree_pv_roam_early").and_then(Value::as_i64) {
             p.tree_pv_roam_early = x.clamp(0, 40) as i32;
@@ -3067,6 +3076,9 @@ fn pv_snipe(t: &Tracker, pb: &Playbook, s: &State, offered: &[(RawTurn, f32, f32
         let mut s1 = *s;
         e.step_events(&mut s1, &both, &mut ev);
         if s1.fighters[ot].hp >= base.fighters[ot].hp || s1.fighters[me].hp < base.fighters[me].hp {
+            continue;
+        }
+        if chebyshev(s1.fighters[me].pos, s1.fighters[ot].pos) < pb.tree_pv_snipe_gap {
             continue;
         }
         let lines = offered.iter().find(|a| a.0 == turn).map(|a| a.1).unwrap_or(0.0);
