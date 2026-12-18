@@ -67,6 +67,8 @@
 #                         never shown is then hardly ever tried, so it is never learned
 #   <name>/wander         optional: the share of drawn turns in the lesson games (WANDER,
 #                         0.05 unless given; azgen used 0.25)
+#   osetup     optional, one line: FILE [SHARE]: start positions (as `setup`) for the opponent
+#              pieces only (share 1.0 unless given); the self-play pieces keep `setup`
 #   <name>/opponents.txt  optional, one line each: PAIRS PLAYBOOK.json. That many more pairs of
 #              lesson games a generation with the learner as fighter A against that playbook as
 #              fighter B (a bot forced to one style, say); only the learner's turns teach.
@@ -148,6 +150,13 @@ generation() {
     set -- $(head -1 $H/setup)
     [ -n "$1" ] && setup="ARENA_SETUP=$1 ARENA_SETUP_SHARE=${2:-0.5}"
   fi
+  # $H/osetup = FILE [SHARE]: start positions for the opponent pieces only (SHARE 1.0 unless given);
+  # without it they start as the self-play pieces do (`setup`)
+  osetup="$setup"
+  if [ -s $H/osetup ]; then
+    set -- $(head -1 $H/osetup)
+    [ -n "$1" ] && osetup="ARENA_SETUP=$1 ARENA_SETUP_SHARE=${2:-1.0}"
+  fi
   deep=""
   [ -s deep ] && [ -n "$setup" ] && deep="ARENA_SETUP_DEEP=$(head -1 deep | tr -cd '0-9,')"
   [ -s n0.json ] || step "$B/aztrain --blank --map $map --out $D/n0.json --seed ${SEED:-1} > blank.txt 2>&1"
@@ -207,7 +216,7 @@ generation() {
         case "$op" in ''|'#'*) continue ;; esac
         [ -s "$book_file" ] || continue
         sed "s/@LINES@/$lines/g" "$book_file" > d$p/o$k.json
-        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $setup $deep $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
+        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $osetup $deep $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
       done < opponents.txt
     fi
     mv g$g.tmp g$g.az

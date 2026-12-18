@@ -351,6 +351,11 @@ pub struct Playbook {
     /// paid back at once (always-sniper v the live bot at 3,200 lines: 3.8 hp a tick taken at
     /// 0 to 1 tiles); songbirdx_com ends 2 tiles off in three of five of its dash shots that hit.
     pub tree_pv_snipe_gap: i32,
+    /// Lesson games from a saved position only (the arena's ARENA_SETUP): the forced dash shot
+    /// (`tree_pv_snipe` 1) is on for this many ticks after the start, and the playbook plays as
+    /// written after that. 0: off. The contrived start's "type of bot": it executes the dash shot
+    /// the position was cut for, then is the plain opponent again.
+    pub tree_pv_snipe_setup: i32,
     /// For the arena only: after each decision of the learned search, this many more lines
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
@@ -649,6 +654,7 @@ impl Default for Playbook {
             tree_pv_roam_early: 2,
             tree_pv_snipe: 0.0,
             tree_pv_snipe_gap: 0,
+            tree_pv_snipe_setup: 0,
             tree_pv_ponder: 0,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
@@ -911,6 +917,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_snipe_gap").and_then(Value::as_i64) {
             p.tree_pv_snipe_gap = x.clamp(0, 8) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_snipe_setup").and_then(Value::as_i64) {
+            p.tree_pv_snipe_setup = x.clamp(0, 400) as i32;
         }
         if let Some(x) = v.get("tree_pv_roam_early").and_then(Value::as_i64) {
             p.tree_pv_roam_early = x.clamp(0, 40) as i32;

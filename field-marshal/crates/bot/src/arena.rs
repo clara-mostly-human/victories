@@ -89,6 +89,11 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let deep_books: [Option<Playbook>; 2] = [0, 1].map(|i| {
         deep.and_then(|(_, lines)| books[i].map(|b| Playbook { tree_iters: lines, ..b.clone() }))
     });
+    // `tree_pv_snipe_setup`: in a game from a saved position, that playbook with the forced dash shot on
+    // for its first ticks after the start
+    let snipe_books: [Option<(usize, Playbook)>; 2] = [0, 1].map(|i| {
+        books[i].filter(|b| from.is_some() && b.tree_pv_snipe_setup > 0).map(|b| (prefix.len() + b.tree_pv_snipe_setup as usize, Playbook { tree_pv_snipe: 1.0, ..b.clone() }))
+    });
     let mut s = engine.new_match(seed);
     let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
     for i in 0..2 {
@@ -178,6 +183,10 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
             let book = match (&deep, &deep_books[i]) {
                 (Some((until, _)), Some(d)) if (s.tick as usize) < *until => d,
+                _ => book,
+            };
+            let book = match &snipe_books[i] {
+                Some((until, b)) if (s.tick as usize) < *until => b,
                 _ => book,
             };
             let oracle = std::env::var("ARENA_ORACLE").map(|n| n == book.name).unwrap_or(false);
