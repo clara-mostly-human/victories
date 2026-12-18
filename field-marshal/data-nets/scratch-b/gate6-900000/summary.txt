@@ -1,0 +1,4 @@
+A 56 - B 43 - draws 21 of 120 games | A scores 55.4% (95% interval 47.3% to 63.5%)
+avg 435 ticks a game | 0 games/s on 2 threads (4 bot decisions/s, 0.8M engine ticks/s inside decisions) | tracker mismatches 0
+A a game: dealt ranged 134, frost 6, repulsor 24, slam 2; zone taken 8; bursts thrown 10.6, dashes 12.2, shots 30.2, power pads 1.77, health pads 1.58
+B a game: dealt ranged 128, frost 5, repulsor 26, slam 2; zone taken 8; bursts thrown 10.8, dashes 11.5, shots 30.1, power pads 2.84, health pads 1.70
