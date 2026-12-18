@@ -1,0 +1,73 @@
+diff --git a/field-marshal/crates/bot/src/arena.rs b/field-marshal/crates/bot/src/arena.rs
+index a7a643213..d801258f2 100644
+--- a/field-marshal/crates/bot/src/arena.rs
++++ b/field-marshal/crates/bot/src/arena.rs
+@@ -68,11 +68,33 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
+     let h = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29).wrapping_mul(0xbf58476d1ce4e5b9);
++    let mut start_index: Option<usize> = None;
+     let from = from.or_else(|| {
+-        pool.as_ref().filter(|p| !p.is_empty() && ((h >> 11) as f64 / (1u64 << 53) as f64) < share).map(|p| &p[((h >> 3) % p.len() as u64) as usize])
++        pool.as_ref().filter(|p| !p.is_empty() && ((h >> 11) as f64 / (1u64 << 53) as f64) < share).map(|p| {
++            let k = ((h >> 3) % p.len() as u64) as usize;
++            start_index = Some(k);
++            &p[k]
++        })
+     });
+     let prefix: Vec<[RawTurn; 2]> = from.map(|g| g.ticks.iter().map(|t| t.turns).collect()).unwrap_or_default();
++    let game_seed = seed;
+     let seed = from.map(|g| g.seed).unwrap_or(seed);
++    // ARENA_SETUP_LOG=1: one line on stderr for every game started from a saved position:
++    // "setup seed S prefix P start K game G", S the saved game's seed (also the replay's), P the
++    // saved ticks the game was replayed through, K the position's index in the ARENA_SETUP file
++    // (- when given by the caller), G the arena's own seed for the game.
++    if from.is_some() && std::env::var_os("ARENA_SETUP_LOG").is_some() {
++        let k = start_index.map(|k| k.to_string()).unwrap_or_else(|| "-".to_string());
++        eprintln!("setup seed {seed} prefix {} start {k} game {game_seed}", prefix.len());
++    }
++    // ARENA_SETUP_STOP=N: a game started from a saved position ends N ticks after the saved ones
++    // (a draw by the clock, reason "setup_stop" in the replay), for measuring what the bots make of
++    // the next N ticks from real positions. Unset: games are played to their end.
++    let stop_at: Option<i32> = if from.is_some() {
++        std::env::var("ARENA_SETUP_STOP").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|n| prefix.len() as i32 + n)
++    } else {
++        None
++    };
+     // ARENA_SETUP_DEEP=TICKS,LINES: in a game started from a saved position, every playbook's search
+     // thinks LINES lines a decision for the first TICKS ticks after the start and its own size after.
+     // The start was cut for what happens in those ticks (a pad about to come back, a slam about to
+@@ -140,6 +162,9 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
+     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
+     while s.result.is_none() {
++        if stop_at.map(|t| s.tick >= t).unwrap_or(false) {
++            break;
++        }
+         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
+         // where each teaching fighter's search put the other when it could not see it
+         let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
+@@ -313,7 +338,13 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+             }
+         }
+     }
+-    let r = s.result.unwrap();
++    // stopped by ARENA_SETUP_STOP: no result of the engine's; a draw at the last tick played
++    let stopped = s.result.is_none();
++    let r = s.result.unwrap_or(victris_engine::state::MatchResult {
++        winner: None,
++        reason: victris_engine::state::EndReason::TimeoutDraw,
++        final_tick: s.tick - 1,
++    });
+     if let Some(path) = az {
+         // saved only when the saved game replays to the same end (the format must carry every turn exactly)
+         if let Some(z) = victris_engine::pvsearch::outcome(&s) {
+@@ -344,7 +375,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     if let (Some(mut text), Some(dir)) = (replay, std::env::var_os("ARENA_REPLAYS")) {
+         static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+         let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-        text.push_str(&format!("{}\n", serde_json::json!({ "type": "result", "winner": r.winner, "reason": format!("{:?}", r.reason).to_lowercase(), "final_tick": r.final_tick })));
++        text.push_str(&format!("{}\n", serde_json::json!({ "type": "result", "winner": r.winner, "reason": if stopped { "setup_stop".to_string() } else { format!("{:?}", r.reason).to_lowercase() }, "final_tick": r.final_tick })));
+         let path = std::path::Path::new(&dir).join(format!("{}-{:04}-{}-{}.jsonl", std::process::id(), n, engine.map.name, seed));
+         let _ = std::fs::create_dir_all(&dir);
+         let _ = std::fs::write(path, text);
