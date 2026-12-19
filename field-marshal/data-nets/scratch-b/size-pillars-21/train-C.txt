@@ -1,0 +1,9 @@
+aztrain: 4151843 positions (85632 held out) from 13600 games in 34 files, network 64x32 (45061 weights), 3 epochs, 4 mirror images
+  before: held out: value loss 0.5932, picks the winner 66.1%; moves loss 1.8836 (the search's own spread 1.6518), same first choice as the search 63.8%
+  epoch 1 (37 s): training: value loss 0.5950, picks the winner 66.1%; moves loss 1.8445 (the search's own spread 1.6549), same first choice as the search 68.4%
+      held out: value loss 0.5925, picks the winner 66.2%; moves loss 1.8344 (the search's own spread 1.6518), same first choice as the search 69.7%
+  epoch 2 (67 s): training: value loss 0.5949, picks the winner 66.1%; moves loss 1.8348 (the search's own spread 1.6549), same first choice as the search 69.5%
+      held out: value loss 0.5923, picks the winner 66.1%; moves loss 1.8302 (the search's own spread 1.6518), same first choice as the search 70.1%
+  epoch 3 (106 s): training: value loss 0.5945, picks the winner 66.2%; moves loss 1.8287 (the search's own spread 1.6549), same first choice as the search 70.2%
+      held out: value loss 0.5920, picks the winner 66.1%; moves loss 1.8248 (the search's own spread 1.6518), same first choice as the search 70.8%
+aztrain: wrote /Volumes/Projects/victris/data/az/scratch-sizecp/pillars-21/C/pillars-21.json
