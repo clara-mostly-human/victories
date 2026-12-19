@@ -1,0 +1,4 @@
+pairs 0-24 (seeds 902000-902024): A 23 - B 21 - draws 6 of 50 = 52.0%
+pairs 25-49 (seeds 902025-902049): A 18 - B 22 - draws 10 of 50 = 46.0%
+pairs 50-74 (seeds 902050-902074): A 12 - B 8 - draws 0 of 20 = 60.0%
+all: A 53 - B 51 - draws 16 of 120 = 50.8%

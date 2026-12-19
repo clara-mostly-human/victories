@@ -1,0 +1,5 @@
+pairs 0-14 (seeds 902000-902014): A 15 - B 10 - draws 5 of 30 = 58.3%
+pairs 15-29 (seeds 902015-902029): A 9 - B 17 - draws 4 of 30 = 36.7%
+pairs 30-44 (seeds 902030-902044): A 13 - B 13 - draws 4 of 30 = 50.0%
+pairs 45-59 (seeds 902045-902059): A 16 - B 11 - draws 3 of 30 = 58.3%
+all: A 53 - B 51 - draws 16 of 120 = 50.8%
