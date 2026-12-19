@@ -1,0 +1,48 @@
+diff --git a/field-marshal/crates/engine/src/bin/traps.rs b/field-marshal/crates/engine/src/bin/traps.rs
+index b9a51ddde..ba6573371 100644
+--- a/field-marshal/crates/engine/src/bin/traps.rs
++++ b/field-marshal/crates/engine/src/bin/traps.rs
+@@ -19,6 +19,9 @@
+ //! game to game), whatever is happening: positions real games reach, of every sort, so that
+ //! training games do not all begin from the two spawns and visit only what the learner does.
+ //!
++//! With kind `every` the game is cut at fixed ticks: --from (15), then every --every ticks, up to
++//! --tail (10) ticks before the game's last tick. The nightly loop's starts from the day's lost games.
++//!
+ //! --pads health (or power) keeps, of the pickups, only those of that kind of pad. A start cut
+ //! shortly before a pickup is mostly a race already decided: in songbirdx_com's arena-21 games
+ //! of Dec 9-16 the other fighter was the nearer one 6 to 22% of the time at 6 to 20 ticks
+@@ -65,6 +68,9 @@ fn main() {
+     let kinds = arg(&args, "--kinds").unwrap_or_else(|| "slam,hidden".into());
+     let (want_slam, want_hidden, want_pad) = (kinds.contains("slam"), kinds.contains("hidden"), kinds.contains("pad"));
+     let want_tick = kinds.contains("tick");
++    let want_every = kinds.contains("every");
++    let from: i32 = arg(&args, "--from").and_then(|v| v.parse().ok()).unwrap_or(15);
++    let tail: i32 = arg(&args, "--tail").and_then(|v| v.parse().ok()).unwrap_or(10);
+     let every: i32 = arg(&args, "--every").and_then(|v| v.parse().ok()).unwrap_or(25).max(1);
+     let attacker = arg(&args, "--attacker");
+     let victim = arg(&args, "--victim");
+@@ -96,6 +102,7 @@ fn main() {
+         // the tick each pad last appeared on
+         let mut appeared = [i32::MIN / 2; victris_engine::map::MAX_PADS];
+         let mut turns: Vec<[victris_engine::RawTurn; 2]> = Vec::new();
++        let last_tick = r.ticks.len() as i32;
+         for t in &r.ticks {
+             if s.result.is_some() {
+                 break;
+@@ -110,6 +117,15 @@ fn main() {
+                     break 'files;
+                 }
+             }
++            if want_every && tick >= from && (tick - from) % every == 0 && tick <= last_tick - tail {
++                let ticks: Vec<TickLog> = turns.iter().map(|t| TickLog { turns: *t, q: None, pol: None, guess: [None; 2] }).collect();
++                GameLog { seed: r.seed, z: 0, ticks }.write(&mut bytes);
++                cuts += 1;
++                written += 1;
++                if written >= max {
++                    break 'files;
++                }
++            }
+             turns.push(t.turns);
+             e.step_events(&mut s, &t.turns, &mut events);
+             for ev in &events {
