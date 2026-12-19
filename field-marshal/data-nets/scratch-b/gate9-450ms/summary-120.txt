@@ -1,0 +1,1 @@
+gate 9 (w128 v the live bot, arena-21, 450 ms live playbook), first 120 finished games: A 53 - B 51 - draws 16 of 120 games | 53-51-16 of 120 = 50.8%; hp margin +3.1 +- 2.1 (standard error) a game | pads (A / B): power 2.06 / 2.87;health 2.02 / 2.00
