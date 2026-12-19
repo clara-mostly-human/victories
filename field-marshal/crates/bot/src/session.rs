@@ -294,6 +294,11 @@ impl Session {
         let Some(m) = self.cur.as_mut() else { return 0 };
         let Some(tracker) = m.tracker.as_ref() else { return 0 };
         let playbook = &m.playbook;
+        // A playbook with a fixed line count (`tree_iters`, such as the 32-line scout) searches
+        // exactly that many lines a tick: no pondering between ticks, which is by time.
+        if playbook.tree_iters > 0 {
+            return 0;
+        }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::policy::pv_ponder(tracker, playbook, lines, until))) {
             Ok(n) => {
                 m.pondered += n as u64;
