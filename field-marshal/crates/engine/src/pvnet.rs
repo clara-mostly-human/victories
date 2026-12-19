@@ -23,11 +23,11 @@
 //! play exactly as they did; `PvNet::widened` gives such a network the new inputs with
 //! weights of zero, so it starts from everything it knows and learns the ring on top.
 
-use crate::geom::{add, chebyshev, DIR_VEC, SUB};
+use crate::geom::{add, chebyshev, DIR_VEC, P, SUB};
 use crate::map::PadKind;
 use crate::observe::can_see;
 use crate::rules::AttackKind;
-use crate::state::{FState, State, NO_BUFF};
+use crate::state::{FState, Fighter, State, NO_BUFF};
 use crate::turn::{AttackIn, DirIn, RawTurn};
 use crate::Engine;
 
@@ -257,8 +257,87 @@ fn ring_walls(near: u64) -> u32 {
     bits | ((near >> 42) as u32 & 127) << 17
 }
 
+/// What the two fighters know of each other in a position: each as it was on the last tick they
+/// saw each other, and how many ticks ago that was (0: they see each other now, and `seen` is
+/// the fighters as they are). Sight runs both ways, so one age serves both. Before they have met,
+/// `seen` is where they started.
+///
+/// `believed`: `seen[i]` stands where the other fighter's search guessed `i` to be (the guesses
+/// the arena saves with its lessons), and the board is read as the bot reads such a guess in
+/// play without `PvConfig::known`: as a position, with nothing saying how old the belief is.
+/// For lessons only (`GameLog::samples_believed`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Known {
+    pub seen: [Fighter; 2],
+    pub age: u16,
+    pub believed: bool,
+}
+
+impl Known {
+    /// For a position with no history: in sight, or as if sight was lost this tick.
+    pub fn start(e: &Engine, s: &State) -> Known {
+        let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
+        Known { seen: s.fighters, age: if sees { 0 } else { 1 }, believed: false }
+    }
+
+    /// What they know one tick on, in the position `next` the game moved to.
+    pub fn next(&self, e: &Engine, next: &State) -> Known {
+        if can_see(&e.rules, &e.map, next.fighters[0].pos, next.fighters[1].pos) {
+            Known { seen: next.fighters, age: 0, believed: self.believed }
+        } else {
+            Known { seen: self.seen, age: self.age.saturating_add(1), believed: self.believed }
+        }
+    }
+}
+
+/// The board as fighter `x` knows it (`Known`). In sight this is `encode`. Out of sight the other
+/// fighter is read as it was when last seen (its cooldowns run down by the ticks since, which is
+/// the least they can be), its shots and bursts that `x` does not see are left out, and the
+/// in-sight input carries the ticks since instead: below zero, 1/20 a tick, down to -2. Nothing
+/// of where the other really is now reaches the inputs. (The pads' state is still the true one:
+/// a pad taken out of sight shows as taken.)
+pub fn encode_known(e: &Engine, s: &State, x: usize, k: &Known, out: &mut Inputs) {
+    if k.age == 0 {
+        return encode(e, s, x, out);
+    }
+    let mut v = *s;
+    let age = k.age as i32;
+    let mut o = k.seen[1 - x];
+    o.cd_move = (o.cd_move - age).max(0);
+    o.cd_dash = (o.cd_dash - age).max(0);
+    for cd in o.cd_attack.iter_mut() {
+        *cd = (*cd - age).max(0);
+    }
+    v.fighters[1 - x] = o;
+    let from = s.fighters[x].pos;
+    let mut n = 0;
+    for i in 0..s.n_projectiles as usize {
+        let p = s.projectiles[i];
+        if p.owner as usize == x || can_see(&e.rules, &e.map, from, p.pos) {
+            v.projectiles[n] = p;
+            n += 1;
+        }
+    }
+    v.n_projectiles = n as u8;
+    let mut n = 0;
+    for i in 0..s.n_areas as usize {
+        let a = s.areas[i];
+        if a.owner as usize == x || can_see(&e.rules, &e.map, from, a.pos) {
+            v.areas[n] = a;
+            n += 1;
+        }
+    }
+    v.n_areas = n as u8;
+    encode_as(e, &v, x, if k.believed { None } else { Some(-(k.age.min(40) as f32) / 20.0) }, out);
+}
+
 /// The board as fighter `x` stands in it.
 pub fn encode(e: &Engine, s: &State, x: usize, out: &mut Inputs) {
+    encode_as(e, s, x, None, out);
+}
+
+/// `encode`, with the in-sight input given (`encode_known`) or read off the position.
+fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs) {
     out.n = 0;
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     fighter_inputs(e, s, x, 0, out);
@@ -273,7 +352,7 @@ pub fn encode(e: &Engine, s: &State, x: usize, out: &mut Inputs) {
     if d >= 1 {
         out.on(B_DIST + (d.min(13) - 1) as usize);
     }
-    out.put(B_SEE, can_see(&e.rules, &e.map, f.pos, o.pos) as u8 as f32);
+    out.put(B_SEE, see.unwrap_or_else(|| can_see(&e.rules, &e.map, f.pos, o.pos) as u8 as f32));
     out.on(B_SIDE + (dx.signum() + 1) as usize);
     out.on(B_SIDE + 3 + (dy.signum() + 1) as usize);
     out.on(B_SIDE + 6 + ((dx.abs() - dy.abs()).signum() + 1) as usize);
@@ -338,35 +417,98 @@ pub fn class_of(t: &RawTurn) -> usize {
 /// blocked, every dash, each ready attack at the opponent, the repulsor also after a dash from
 /// farther away), without any guess at which is good.
 pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
+    turns_with(e, s, x, &[None; 3], out)
+}
+
+/// `turns`, and with `aim` the shot and the frost burst are on offer also when the other fighter
+/// is out of sight, aimed at `aim`: the tile the fighter last knew the other on (the search's
+/// root), not where the other really stands, since it cannot see that. The engine takes an
+/// attack at any tile, and shots fly on and bounce, so such a shot can land.
+pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut Vec<RawTurn>) {
+    turns_full(e, s, x, aim, 0, out)
+}
+
+/// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
+/// but within the sight radius of the tile the shooter fires from (its own, or the one a step
+/// takes it to: the aim is set after the move), when some ray from there reaches the other's
+/// tile (`MapData::shot_aim`): the centre line where the step opens it, else a ray off the
+/// centre that passes the corner in between. These are shots the rules allow and sight does
+/// not show; a list without them can neither take them nor know where they can land.
+///
+/// `corner` 2 adds the shot off one wall (`MapData::shot_aim_off_wall`) where no straight ray
+/// reaches the other's tile: the same shot on offer, on more tiles.
+pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
         out.push(RawTurn::IDLE);
         return;
     }
+    let in_sight = can_see(&e.rules, &e.map, f.pos, o.pos);
+    // the tiles an attack may be aimed at: the other fighter when in sight, else the blind aims
+    let mut targets: [Option<P>; 3] = [None; 3];
+    if in_sight {
+        targets[0] = Some(o.pos);
+    } else {
+        let mut k = 0;
+        for p in aim.iter().flatten() {
+            if *p != f.pos && !targets[..k].contains(&Some(*p)) && k < 3 {
+                targets[k] = Some(*p);
+                k += 1;
+            }
+        }
+    }
+    let seen = targets[0].is_some();
     let d = chebyshev(f.pos, o.pos);
-    let seen = can_see(&e.rules, &e.map, f.pos, o.pos);
+    let area_range = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Area { range, .. } => Some(range), _ => None }).unwrap_or(0);
     let ready = |want: u8| {
         e.rules.attacks.iter().enumerate().find(|(i, a)| {
             f.cd_attack[*i] == 0
                 && match (&a.kind, want) {
                     (AttackKind::Projectile { .. }, 0) => seen,
-                    (AttackKind::Area { range, .. }, 1) => seen && d <= *range,
+                    (AttackKind::Area { .. }, 1) => seen,
                     (AttackKind::Burst { .. }, 2) => d <= 3,
                     _ => false,
                 }
         }).map(|(i, _)| i as u8)
     };
     let (shot, frost, burst) = (ready(0), ready(1), ready(2));
+    // the gun, when it is loaded, whether or not the other is in sight
+    let gun = if corner > 0 {
+        e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Projectile { .. })).map(|(i, _)| i as u8)
+    } else {
+        None
+    };
+    // the shot past a corner from `from`: not when the other is in sight from the tile the
+    // fighter starts the tick on (the shot at its tile is on offer then), nor a second copy
+    // of a blind aim
+    let past_corner = |from: P| -> Option<P> {
+        if in_sight || chebyshev(from, o.pos) > e.rules.sight_radius {
+            return None;
+        }
+        let off_wall = || {
+            let speed = gun.and_then(|g| match e.rules.attacks[g as usize].kind {
+                AttackKind::Projectile { speed, bounces, .. } if bounces > 0 => Some(speed),
+                _ => None,
+            })?;
+            e.map.shot_aim_off_wall(from, o.pos, speed)
+        };
+        e.map.shot_aim(from, o.pos).or_else(|| if corner > 1 { off_wall() } else { None }).filter(|a| !targets.contains(&Some(*a)))
+    };
     let burst_far = if burst.is_none() && f.cd_dash == 0 && d <= 3 + e.rules.dash_distance {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })).map(|(i, _)| i as u8)
     } else {
         None
     };
-    let with_attacks = |mv: RawTurn, dash: bool, out: &mut Vec<RawTurn>| {
+    let with_attacks = |mv: RawTurn, dash: bool, from: Option<P>, out: &mut Vec<RawTurn>| {
         out.push(mv);
         if let Some(a) = shot {
-            out.push(mv.with_attack(a, o.pos));
+            for t in targets.iter().flatten() {
+                out.push(mv.with_attack(a, *t));
+            }
+        }
+        if let (Some(a), Some(t)) = (gun, from.and_then(|p| past_corner(p))) {
+            out.push(mv.with_attack(a, t));
         }
         if let Some(a) = burst {
             out.push(mv.with_burst(a));
@@ -374,22 +516,26 @@ pub fn turns(e: &Engine, s: &State, x: usize, out: &mut Vec<RawTurn>) {
             out.push(mv.with_burst(a));
         }
         if let Some(a) = frost {
-            out.push(mv.with_attack(a, o.pos));
+            for t in targets.iter().flatten() {
+                if chebyshev(f.pos, *t) <= area_range {
+                    out.push(mv.with_attack(a, *t));
+                }
+            }
         }
     };
-    with_attacks(RawTurn::IDLE, false, out);
+    with_attacks(RawTurn::IDLE, false, Some(f.pos), out);
     if f.cd_move == 0 {
         for dir in 0..8u8 {
             let dest = add(f.pos, DIR_VEC[dir as usize]);
             if e.map.step_blocked(f.pos, dir) || dest == o.pos {
                 continue;
             }
-            with_attacks(RawTurn::step(dir), false, out);
+            with_attacks(RawTurn::step(dir), false, Some(dest), out);
         }
     }
     if f.cd_dash == 0 {
         for dir in 0..8u8 {
-            with_attacks(RawTurn::dash(dir), true, out);
+            with_attacks(RawTurn::dash(dir), true, None, out);
         }
     }
 }
@@ -679,6 +825,18 @@ impl PvNet {
         Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
     }
 
+    /// `eval` with each fighter reading only what it knows (`encode_known`).
+    pub fn eval_known(&self, e: &Engine, s: &State, k: &Known) -> Eval {
+        let mut x = Inputs::default();
+        let mut p = Pass::default();
+        encode_known(e, s, 0, k, &mut x);
+        self.forward(&x, &mut p);
+        let (g0, l0) = (p.g, p.logits);
+        encode_known(e, s, 1, k, &mut x);
+        self.forward(&x, &mut p);
+        Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
+    }
+
     pub fn save(&self, path: &std::path::Path, note: &serde_json::Value) -> std::io::Result<()> {
         let json = serde_json::json!({ "kind": "pvnet", "map": self.map, "h1": self.h1, "h2": self.h2, "in": self.n_in, "classes": CLASSES, "note": note, "w": self.w });
         std::fs::write(path, serde_json::to_string(&json).unwrap_or_default())
@@ -712,6 +870,9 @@ pub struct Sample {
     pub has_q: bool,
     /// 1 fighter 0 won, -1 fighter 1 won, 0 a draw
     pub z: i8,
+    /// What the fighters knew of each other here, when each is to be taught on that alone
+    /// (`GameLog::samples_known`); None: both are taught on the position as it was.
+    pub known: Option<Known>,
 }
 
 /// Working room for `loss_grad`.
@@ -753,8 +914,16 @@ pub fn value_target(r: &Sample, lambda: f32) -> f32 {
 /// cross-entropy of the chance to win against `value_target`, plus `pw` times the cross-entropy
 /// of each fighter's turn shares against the search's visit shares.
 pub fn loss_grad(net: &PvNet, e: &Engine, r: &Sample, lambda: f32, pw: f32, sc: &mut Scratch, grad: Option<&mut [f32]>) -> Loss {
-    encode(e, &r.s, 0, &mut sc.xa);
-    encode(e, &r.s, 1, &mut sc.xb);
+    match &r.known {
+        Some(k) => {
+            encode_known(e, &r.s, 0, k, &mut sc.xa);
+            encode_known(e, &r.s, 1, k, &mut sc.xb);
+        }
+        None => {
+            encode(e, &r.s, 0, &mut sc.xa);
+            encode(e, &r.s, 1, &mut sc.xb);
+        }
+    }
     net.forward(&sc.xa, &mut sc.pa);
     net.forward(&sc.xb, &mut sc.pb);
     let d = sc.pa.g - sc.pb.g;
@@ -927,7 +1096,13 @@ impl Sym {
 
     /// The saved position `r` in image `k`.
     pub fn image(&self, k: usize, r: &Sample) -> Sample {
-        let mut out = Sample { s: self.state(k, &r.s), pol: [[0; CLASSES]; 2], q: r.q, has_q: r.has_q, z: r.z };
+        // the fighters as last seen are mirrored as the position is
+        let known = r.known.map(|kn| {
+            let mut t = r.s;
+            t.fighters = kn.seen;
+            Known { seen: self.state(k, &t).fighters, age: kn.age, believed: kn.believed }
+        });
+        let mut out = Sample { s: self.state(k, &r.s), pol: [[0; CLASSES]; 2], q: r.q, has_q: r.has_q, z: r.z, known };
         for f in 0..2 {
             for c in 0..CLASSES {
                 out.pol[f][self.class(k, c)] = r.pol[f][c];

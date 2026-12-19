@@ -200,6 +200,11 @@ pub struct Playbook {
     pub tree_strategy_w: Vec<f64>,
     /// Share of the prior steered toward each side's mode goal near the root (`mcts::Config::strategy_prior`; 0: off).
     pub tree_strategy_prior: f64,
+    /// A training opponent's style: our own mode all game, one of `strategy::MODE_NAMES`
+    /// ("power pad", "press", "engage", "disengage", "kite"); empty (the default): the mode the
+    /// position calls for. Needs `tree_strategy` (or `tree_strategy_w`) and `tree_strategy_own`.
+    /// Never set on the ladder bot: it is for bots that play one style on purpose.
+    pub tree_strategy_force: String,
     /// Correct move lists by the class table fitted on 2400+ ladder bots (`mcts::Config::calib`).
     pub tree_calib: bool,
     /// Read the power-pad spawn fight move by move (`mcts::Config::deadline_k`; 0: off).
@@ -215,6 +220,12 @@ pub struct Playbook {
     /// is in sight: the network's win chance at the end of every line, its move shares to choose
     /// where to look, no play-out and no hp sum. Empty (the default): off.
     pub tree_pv_dir: String,
+    /// With `tree_pv_dir`: a directory of networks (`<map>.json`) of an opponent whose network
+    /// is known; the learned search takes the opponent's turn shares from that network and
+    /// keeps its own for our turns and for the values (`Search::model_opponent`). For an
+    /// exploiter learning to beat one frozen bot (tools/exploit.sh): as its own network
+    /// learns from its own turns, it stops being a picture of how the frozen bot chooses.
+    pub tree_pv_model_dir: String,
     /// With `tree_pv_dir`: the learned search also decides while the opponent is out of sight
     /// (about half of all ticks on columns-21 and pillars-21 in ladder games), searching from
     /// the tracker's guess at where it stands; with `tree_fog_samples` over 1, one search for
@@ -250,6 +261,8 @@ pub struct Playbook {
     /// true hidden state instead (`ARENA_ORACLE=A`) the same bot scores 35-5-0, so better
     /// guesses are worth more still.
     pub tree_pv_fog_ticks: u32,
+    /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
+    pub track_shot_origin: bool,
     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
@@ -278,6 +291,71 @@ pub struct Playbook {
     /// copies' draws apart.
     pub tree_pv_wander: f64,
     pub tree_pv_wander_seed: u64,
+    /// For lesson games only (0 = off, the live setting): the share of the root's turn weights
+    /// spread evenly over every turn on offer (`PvConfig::even_root`), as `azgen --wide`: the
+    /// search then tries turns the network thinks little of, so a network can be taught a
+    /// turn it has never been shown (a shot from cover, say). `azgen` plays with 0.25.
+    pub tree_pv_wide: f64,
+    /// For lesson games only: the chance, on a tick with the opponent out of sight, that the
+    /// fighter sets out on a walk it would not choose: to a pad's tile or to where it believes
+    /// the opponent stands, for up to 30 ticks (until it arrives or the opponent comes in
+    /// sight). A fighter that is powered always walks at the opponent, and one that arrives on
+    /// a pad powered goes on to the opponent: a power-up pays only when it is used. On those ticks it sends, of the turns its search offered, the most visited one
+    /// whose step brings it nearest the goal. The search's own shares are still what the lesson
+    /// saves, so the walk teaches no turns: it only takes the game to positions a learner that
+    /// stands still out of sight never reaches, whose results then teach the value. 0 = off.
+    pub tree_pv_roam: f64,
+    /// For lesson games only: the walks of `tree_pv_roam` to a pad are also set out on, and gone
+    /// on with, while the opponent is in sight (the walks at the opponent stay as they were: out
+    /// of sight only). On the open map (arena-21) the opponent is in sight on
+    /// nine ticks in ten, so without this the walks hardly ever happen there: the learner then
+    /// never sees what a walk to a pad lying 6 to 8 tiles away is worth, and never makes one
+    /// (2026-12-16: songbirdx_com heals 67 hp a game on that map against our 48, hits level).
+    pub tree_pv_roam_seen: bool,
+    /// For lesson games only, a bot forced to one style (the pad-taker): the walks of
+    /// `tree_pv_roam` are not set out on at random any more. The fighter sets out for a pad that
+    /// is about to come back, so as to stand on it as it appears: the one it can have soonest
+    /// of those not out yet, inside the zone, at most 6 steps away (a health pad only when it is
+    /// short of 20 hp or more, a power pad only when it is not powered; `tree_pv_roam_pads`
+    /// "health" or "power" keeps it to one kind; `tree_pv_roam_reach` for another distance),
+    /// once the pad comes back within the ticks the walk takes plus 2 (`tree_pv_roam_early`);
+    /// and it waits on the tile until the pad is there. A pad that is lying
+    /// out is left to the search (those songbirdx_com takes no more often than we do).
+    /// `tree_pv_roam` is then the chance that it sets out on a tick it could (1 = every time).
+    /// No walks at the opponent. Why: songbirdx_com's lead in pads
+    /// is pads taken as they appear (2026-12-17, per game against our two bots: health pads
+    /// 0.58 to 0.61 on every map against our 0.17 to 0.34, power pads on pillars-21 1.43
+    /// against 0.36), while a fighter walking to pads at random times loses (the live bot with
+    /// `tree_pv_roam` 0.02 in sight scored 19.2% of 200 games against itself without).
+    pub tree_pv_roam_timed: bool,
+    /// With `tree_pv_roam_timed`: "health" or "power" keeps the walks to pads of that kind.
+    pub tree_pv_roam_pads: Option<PadKind>,
+    /// With `tree_pv_roam_timed`: the most steps away a pad may be for the fighter to set out
+    /// for it (6 unless given), and how many ticks before it must it sets out (2 unless
+    /// given; 0: it arrives on the tick the pad appears and never stands waiting).
+    /// songbirdx_com does not wait on the tile: in 83 health pads it took as they appeared on
+    /// arena-21 it stood 3.0, 2.5, 1.7, 1.4 and 0.9 tiles off at 6, 4, 2, 1 and 0 ticks before,
+    /// and was on the tile a tick early in 12% of them.
+    pub tree_pv_roam_reach: i32,
+    pub tree_pv_roam_early: i32,
+    /// For lesson and yardstick games only, a forced style (as `tree_pv_roam_timed` is one for
+    /// the pads): the dash shot songbirdx_com makes its whole open-map damage lead with (a dash
+    /// of 3 tiles and a ranged shot in the same tick lands in that tick from 4 or 5 tiles, and
+    /// a fighter whose move is on cooldown cannot step out of it). On a tick where the opponent
+    /// cannot step, stands 3 to 6 tiles off and this fighter's dash and ranged attack are both
+    /// ready, it sends the dash with a shot at the opponent's tile that takes hp off an opponent
+    /// standing still, with this chance (1 = every time; 0 = off). See `pv_snipe`.
+    pub tree_pv_snipe: f64,
+    /// With `tree_pv_snipe`: only dashes that end at least this many tiles from the opponent
+    /// (0 = any). The repulsor reaches 1 tile: a forced dash that ends beside the opponent is
+    /// paid back at once (always-sniper v the live bot at 3,200 lines: 3.8 hp a tick taken at
+    /// 0 to 1 tiles); songbirdx_com ends 2 tiles off in three of five of its dash shots that hit.
+    pub tree_pv_snipe_gap: i32,
+    /// Lesson games from a saved position only (the arena's ARENA_SETUP): the forced dash shot
+    /// (`tree_pv_snipe` 1) is on for this many ticks after the start, and the playbook plays as
+    /// written after that. 0: off. The contrived start's "type of bot": it executes the dash shot
+    /// the position was cut for, then is the plain opponent again.
+    pub tree_pv_snipe_setup: i32,
     /// For the arena only: after each decision of the learned search, this many more lines
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
@@ -307,6 +385,39 @@ pub struct Playbook {
     /// other fighter could be on after its move, for us to fire and for the opponent to fire
     /// at us. 0 (the default): every shot is aimed at the tile the other stands on.
     pub tree_pv_lead: u32,
+    /// The learned search offers shots and frost bursts at a fighter out of sight too
+    /// (`pvsearch::PvConfig::blind`), for us and for the opponent: it may fire at where a
+    /// hidden opponent stands or steps out, and it sees the opponent may do the same to us
+    /// behind a wall. Off (the default): an attack only at an opponent in sight.
+    pub tree_pv_blind_shots: bool,
+    /// Whether the learned search expects the opponent to fire at us out of sight; unset: the
+    /// same as `tree_pv_blind_shots`. For measuring the two halves apart.
+    pub tree_pv_blind_theirs: Option<bool>,
+    /// The learned search offers the shot at a fighter that is out of sight but that a ray
+    /// can reach past a corner (`pvnet::turns_full`): sight runs between tile centres, a shot
+    /// hits any tile it passes through. `tree_pv_corner_shots` gives them to our own fighter,
+    /// `tree_pv_corner_theirs` to the opponent in the tree (the same unless set), so the
+    /// search also knows where it can be hit. Off (the live setting until gated).
+    pub tree_pv_corner_shots: bool,
+    pub tree_pv_corner_theirs: Option<bool>,
+    /// With the shots past a corner: where no straight ray reaches the hidden opponent's tile,
+    /// the shot that gets there off one wall is on offer too (`MapData::shot_aim_off_wall`), for
+    /// whoever has the shots past a corner. On columns-21 and pillars-21 that covers most of the
+    /// tiles within sight radius that no straight ray reaches.
+    pub tree_pv_wall_shots: bool,
+    /// The maps the shots past a corner and off a wall are played on; empty (the default): every
+    /// map. On a map left out both fighters in the tree attack only what they see, as with the
+    /// two switches off.
+    pub tree_pv_corner_maps: Vec<String>,
+    /// The learned search reads every position as each fighter knows it
+    /// (`pvsearch::PvConfig::known`): a hidden opponent as it was when last seen and the ticks
+    /// since, in our own reading and in the reading the tree's opponent has of us. For the
+    /// networks taught that way (`aztrain --known 1`); the networks before them read the
+    /// opponent's true tile and must be searched with this off.
+    pub tree_pv_known: bool,
+    /// with blind shots on, the searches over guesses at a hidden opponent offer shots at every
+    /// guess's tile (up to three), not only their own guess's, so their shares pool
+    pub tree_pv_blind_spread: bool,
     /// With `tree_pv_dir`: on a tick with the opponent out of sight that the learned search does
     /// not decide over its guesses (`tree_pv_fog_ticks` has run out, or the opponent has not
     /// been seen yet and `tree_pv_open` is off), walks are tried instead of the hand-written
@@ -518,24 +629,45 @@ impl Default for Playbook {
             tree_slam_prior: 0.0,
             tree_strategy_w: Vec::new(),
             tree_strategy_prior: 0.0,
+            tree_strategy_force: String::new(),
             tree_calib: false,
             tree_deadline_k: 0,
             tree_deadline_ext: 0,
             tree_turn_model: String::new(),
             tree_raw_dir: String::new(),
             tree_pv_dir: String::new(),
+            tree_pv_model_dir: String::new(),
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
+            track_shot_origin: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
             tree_pv_open: false,
             tree_pv_wander: 0.0,
             tree_pv_wander_seed: 0,
+            tree_pv_wide: 0.0,
+            tree_pv_roam: 0.0,
+            tree_pv_roam_seen: false,
+            tree_pv_roam_timed: false,
+            tree_pv_roam_pads: None,
+            tree_pv_roam_reach: 6,
+            tree_pv_roam_early: 2,
+            tree_pv_snipe: 0.0,
+            tree_pv_snipe_gap: 0,
+            tree_pv_snipe_setup: 0,
             tree_pv_ponder: 0,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
             tree_pv_threads: 1,
             tree_pv_lead: 0,
+            tree_pv_blind_shots: false,
+            tree_pv_blind_theirs: None,
+            tree_pv_corner_shots: false,
+            tree_pv_corner_theirs: None,
+            tree_pv_wall_shots: false,
+            tree_pv_corner_maps: Vec::new(),
+            tree_pv_known: false,
+            tree_pv_blind_spread: false,
             tree_pv_plan: 0,
             tree_pv_plan_places: 6,
             tree_pv_plan_maps: Vec::new(),
@@ -566,6 +698,34 @@ impl Default for Playbook {
 }
 
 impl Playbook {
+    /// `PvConfig::blind` for a search where we are fighter `me`.
+    /// Who has the shots past a corner in a search for fighter `me` on the map `map`.
+    pub fn corner_for(&self, me: usize, map: &str) -> [u8; 2] {
+        if !self.tree_pv_corner_maps.is_empty() && !self.tree_pv_corner_maps.iter().any(|m| m == map) {
+            return [0; 2];
+        }
+        let level = |on: bool| if on { 1 + self.tree_pv_wall_shots as u8 } else { 0 };
+        let mut b = [level(self.tree_pv_corner_theirs.unwrap_or(self.tree_pv_corner_shots)); 2];
+        b[me] = level(self.tree_pv_corner_shots);
+        b
+    }
+
+    /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
+    /// (the search's own default when the switch is off).
+    pub fn wide_root(&self) -> f32 {
+        if self.tree_pv_wide > 0.0 {
+            self.tree_pv_wide as f32
+        } else {
+            victris_engine::pvsearch::PvConfig::default().even_root
+        }
+    }
+
+    pub fn blind_for(&self, me: usize) -> [bool; 2] {
+        let mut b = [self.tree_pv_blind_theirs.unwrap_or(self.tree_pv_blind_shots); 2];
+        b[me] = self.tree_pv_blind_shots;
+        b
+    }
+
     /// The default playbook with any fields in `v` replaced.
     pub fn from_json(name: &str, v: &Value) -> Playbook {
         let mut p = Playbook { name: name.to_string(), ..Playbook::default() };
@@ -631,6 +791,9 @@ impl Playbook {
         f("tree_strategy", &mut p.tree_strategy);
         f("tree_slam_prior", &mut p.tree_slam_prior);
         f("tree_strategy_prior", &mut p.tree_strategy_prior);
+        if let Some(m) = v.get("tree_strategy_force").and_then(Value::as_str) {
+            p.tree_strategy_force = m.to_string();
+        }
         if let Some(a) = v.get("tree_strategy_w").and_then(Value::as_array) {
             p.tree_strategy_w = a.iter().filter_map(Value::as_f64).collect();
         }
@@ -710,11 +873,17 @@ impl Playbook {
         if let Some(x) = v.get("tree_pv_dir").and_then(Value::as_str) {
             p.tree_pv_dir = x.to_string();
         }
+        if let Some(x) = v.get("tree_pv_model_dir").and_then(Value::as_str) {
+            p.tree_pv_model_dir = x.to_string();
+        }
         if let Some(x) = v.get("tree_pv_fog").and_then(Value::as_bool) {
             p.tree_pv_fog = x;
         }
         if let Some(a) = v.get("tree_pv_fog_maps").and_then(Value::as_array) {
             p.tree_pv_fog_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        }
+        if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
+            p.track_shot_origin = x;
         }
         if let Some(x) = v.get("tree_pv_fog_ticks").and_then(Value::as_u64) {
             p.tree_pv_fog_ticks = x as u32;
@@ -727,6 +896,40 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_wander").and_then(Value::as_f64) {
             p.tree_pv_wander = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_wide").and_then(Value::as_f64) {
+            p.tree_pv_wide = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_roam").and_then(Value::as_f64) {
+            p.tree_pv_roam = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_roam_seen").and_then(Value::as_bool) {
+            p.tree_pv_roam_seen = x;
+        }
+        if let Some(x) = v.get("tree_pv_roam_timed").and_then(Value::as_bool) {
+            p.tree_pv_roam_timed = x;
+        }
+        if let Some(x) = v.get("tree_pv_roam_reach").and_then(Value::as_i64) {
+            p.tree_pv_roam_reach = x.clamp(1, 40) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_snipe").and_then(Value::as_f64) {
+            p.tree_pv_snipe = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_snipe_gap").and_then(Value::as_i64) {
+            p.tree_pv_snipe_gap = x.clamp(0, 8) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_snipe_setup").and_then(Value::as_i64) {
+            p.tree_pv_snipe_setup = x.clamp(0, 400) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_roam_early").and_then(Value::as_i64) {
+            p.tree_pv_roam_early = x.clamp(0, 40) as i32;
+        }
+        if let Some(x) = v.get("tree_pv_roam_pads").and_then(Value::as_str) {
+            p.tree_pv_roam_pads = match x {
+                "health" => Some(PadKind::Health),
+                "power" => Some(PadKind::Power),
+                _ => None,
+            };
         }
         if let Some(x) = v.get("tree_pv_wander_seed").and_then(Value::as_u64) {
             p.tree_pv_wander_seed = x;
@@ -745,6 +948,30 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_lead").and_then(Value::as_u64) {
             p.tree_pv_lead = x as u32;
+        }
+        if let Some(x) = v.get("tree_pv_blind_shots").and_then(Value::as_bool) {
+            p.tree_pv_blind_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_corner_shots").and_then(Value::as_bool) {
+            p.tree_pv_corner_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_corner_theirs").and_then(Value::as_bool) {
+            p.tree_pv_corner_theirs = Some(x);
+        }
+        if let Some(x) = v.get("tree_pv_wall_shots").and_then(Value::as_bool) {
+            p.tree_pv_wall_shots = x;
+        }
+        if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
+            p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        }
+        if let Some(x) = v.get("tree_pv_known").and_then(Value::as_bool) {
+            p.tree_pv_known = x;
+        }
+        if let Some(x) = v.get("tree_pv_blind_theirs").and_then(Value::as_bool) {
+            p.tree_pv_blind_theirs = Some(x);
+        }
+        if let Some(x) = v.get("tree_pv_blind_spread").and_then(Value::as_bool) {
+            p.tree_pv_blind_spread = x;
         }
         if let Some(x) = v.get("tree_pv_plan").and_then(Value::as_u64) {
             p.tree_pv_plan = x as u32;
@@ -1654,6 +1881,52 @@ thread_local! {
     /// For measuring only: the arena's true state, to score the guesses of `tree_pv_fog_ticks`
     /// (it changes no decision).
     pub static PV_TRUTH: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+    /// `tree_pv_known`: the tick the two fighters last saw each other, and both as they were then.
+    /// `tree_pv_roam`: the walk a fighter is on: the tick it last stepped on it, its goal, the
+    /// ticks it has left, and whether the goal is the opponent (it then follows the belief).
+    static PV_ROAM: std::cell::RefCell<std::collections::HashMap<(i64, usize), (i32, victris_engine::P, i32, bool)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static PV_SEEN: std::cell::RefCell<std::collections::HashMap<(i64, usize), (i32, [victris_engine::state::Fighter; 2])>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A tick the playbook does not decide (the arena's replayed start of a game, `play_from`): what
+/// `decide` would have kept of it for later ticks. Today that is the last sighting of the
+/// opponent, for `tree_pv_known`.
+pub fn watch(t: &Tracker, view: &View, pb: &Playbook) {
+    if pb.tree_pv_known {
+        if let Some(s) = t.belief {
+            pv_seen_note(t, &s, view.enemy.is_some());
+        }
+    }
+}
+
+/// `tree_pv_known`: keeps the last sighting up to date. Called on every decision, before any
+/// of them can return (and by `watch` on a tick that is not decided).
+fn pv_seen_note(t: &Tracker, s: &State, visible: bool) {
+    let key = (t.seed, t.me);
+    PV_SEEN.with(|m| {
+        let mut m = m.borrow_mut();
+        if visible {
+            m.insert(key, (s.tick, s.fighters));
+        } else if m.get(&key).map(|r| r.0 >= s.tick).unwrap_or(false) {
+            // a record from another match with this seed
+            m.remove(&key);
+        }
+    });
+}
+
+/// `tree_pv_known`: what the fighters know of each other at a root where the opponent is out of
+/// sight (in sight the search works it out itself): both as they were when they last saw each
+/// other, and the ticks since. Before they have met, as they started.
+pub fn pv_known(t: &Tracker, pb: &Playbook, s: &State) -> Option<victris_engine::pvnet::Known> {
+    if !pb.tree_pv_known {
+        return None;
+    }
+    use victris_engine::pvnet::Known;
+    match PV_SEEN.with(|m| m.borrow().get(&(t.seed, t.me)).copied()) {
+        Some((tick, seen)) if tick < s.tick => Some(Known { seen, age: (s.tick - tick).clamp(1, u16::MAX as i32) as u16, believed: false }),
+        _ if t.from_spawn => Some(Known { seen: t.engine.new_match(t.seed).fighters, age: (s.tick + 1).clamp(1, u16::MAX as i32) as u16, believed: false }),
+        _ => Some(Known { seen: s.fighters, age: 1, believed: false }),
+    }
 }
 
 /// How good the guesses at the hidden opponent were, summed over an arena run: hidden ticks
@@ -1679,6 +1952,11 @@ pub struct RootSeen {
     /// with `tree_pv_weigh`: our turns as `pvsearch::Search::weigh` left them, the one played
     /// first; empty otherwise
     pub weighed: Vec<victris_engine::pvsearch::WeighedTurn>,
+    /// The learned search's turns with the visits each one earned (`Search::root_earned`:
+    /// without the visits a turn got only for being tried), for the arena's lessons; over
+    /// guesses at a hidden opponent, our turns' earned visits pooled as the lines are. Empty
+    /// where the decision was not the learned search's.
+    pub earned: [Vec<(RawTurn, f32)>; 2],
 }
 
 thread_local! {
@@ -1714,6 +1992,9 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     let me = t.me;
     let my = s.fighters[me];
     let en = s.fighters[1 - me];
+    if pb.tree_pv_known {
+        pv_seen_note(t, &s, view.enemy.is_some());
+    }
     // standing in the opponent's frostburst before it goes off
     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
     if my.state != FState::Idle {
@@ -1780,6 +2061,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             cfg.strategy_w[k] = *w;
         }
         cfg.strategy_side = if pb.tree_strategy_own { me as u8 } else { 2 };
+        cfg.force_mode = victris_engine::strategy::MODE_NAMES.iter().position(|n| *n == pb.tree_strategy_force).map(|i| i as u8 + 1).unwrap_or(0);
         for (k, g) in pb.tree_phase_gens.iter().take(victris_engine::valuefeat::PHASES).enumerate() {
             cfg.phase_gens[k] = *g;
         }
@@ -1858,7 +2140,9 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let mut done = 0u32;
                 for (j, root) in starts.iter().enumerate() {
                     let until = begun + deadline.saturating_sub(begun) * (j as u64 + 1) / n as u64;
-                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig::default());
+                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+                    search.root_known = pv_known(t, pb, &s);
+                    pv_model(&mut search, pb, &e.map.name, me);
                     let mut mine = 0u32;
                     loop {
                         let chunk = if share > 0 { (share - mine).min(500) } else { 500 };
@@ -1889,13 +2173,14 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
                 let Some((turn, _, q)) = pooled.iter().max_by_key(|a| a.1).copied() else { return idle };
                 if let Some((acts, value)) = first {
-                    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts, value, sims: done, reused: 0, weighed: Vec::new() }));
+                    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts, value, sims: done, reused: 0, weighed: Vec::new(), earned: Default::default() }));
                 }
                 return Decision { turn, sims: done, score: q as f64, note: "pv-fog" };
             }
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
-            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, ..Default::default() });
+            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+            pv_model(&mut search, pb, &e.map.name, me);
             let mut reused = 0u32;
             if let Some(k) = kept {
                 if k.tick + 1 == s.tick {
@@ -1929,6 +2214,21 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
                 (turn, q) = (root[me][i].0, root[me][i].2);
             }
+            // `tree_pv_roam_seen`: a lesson game's forced walk, in sight too (the opponent's own tile
+            // stands in for the believed one)
+            if pb.tree_pv_roam_seen {
+                let offered: Vec<(RawTurn, f32, f32)> = root[me].iter().map(|a| (a.0, a.1 as f32, a.2)).collect();
+                if let Some(i) = pv_roam(t, pb, &s, s.fighters[1 - me].pos, true, &offered) {
+                    (turn, q) = (root[me][i].0, root[me][i].2);
+                }
+            }
+            // `tree_pv_snipe`: a lesson game's forced dash shot
+            if pb.tree_pv_snipe > 0.0 {
+                let offered: Vec<(RawTurn, f32, f32)> = root[me].iter().map(|a| (a.0, a.1 as f32, a.2)).collect();
+                if let Some(forced) = pv_snipe(t, pb, &s, &offered) {
+                    turn = forced;
+                }
+            }
             let value = search.value() as f64;
             let mut weighed: Vec<victris_engine::pvsearch::WeighedTurn> = Vec::new();
             if hold > 0.0 {
@@ -1941,7 +2241,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
             }
             let wide = |x: usize| root[x].iter().map(|a| (a.0, a.1, a.2 as f64)).collect::<Vec<_>>();
-            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: [wide(0), wide(1)], value, sims: done, reused, weighed }));
+            let earned = search.root_earned();
+            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: [wide(0), wide(1)], value, sims: done, reused, weighed, earned }));
             let tree = search.into_tree();
             PV_KEPT.with(|k| {
                 let mut k = k.borrow_mut();
@@ -1985,7 +2286,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             dump_visits(e, &s, me, &root.acts[me]);
             dump_root(e, &s, root.value);
             let Some((turn, _, q)) = root.acts[me].iter().max_by_key(|a| a.1).copied() else { return idle };
-            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused, weighed: Vec::new() }));
+            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused, weighed: Vec::new(), earned: Default::default() }));
             let tree = search.into_tree();
             KEPT.with(|k| {
                 let mut k = k.borrow_mut();
@@ -2007,10 +2308,15 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let until = begun + (deadline.saturating_sub(begun)) * (j as u64 + 1) / per_thread as u64;
                 let mut search = victris_engine::mcts::Search::new(e, cfg);
                 search.start();
+                // sized by lines (`tree_iters`), each guess on each thread gets its share of them,
+                // as the search in sight does; else it runs until its share of the time is up
+                let share = if pb.tree_iters > 0 { (pb.tree_iters / (per_thread as u32 * pb.tree_threads.max(1))).max(1000) } else { u32::MAX };
+                let mut mine = 0u32;
                 loop {
                     search.iterate(&root, [None, None], 1000);
                     done += 1000;
-                    if started.elapsed().as_millis() as u64 >= until {
+                    mine += 1000;
+                    if mine >= share || started.elapsed().as_millis() as u64 >= until {
                         break;
                     }
                 }
@@ -2056,7 +2362,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 best = Some(*a);
             }
         }
-        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused: 0, weighed: Vec::new() }));
+        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused: 0, weighed: Vec::new(), earned: Default::default() }));
         return match best {
             Some((turn, _, q)) => Decision { turn, sims: done, score: q, note: "tree" },
             None => idle,
@@ -2701,18 +3007,202 @@ fn pv_net(path: &str) -> Option<&'static victris_engine::pvnet::PvNet> {
 
 /// `tree_pv_wander`: on a tick where the turn is to be drawn, which of the turns with these
 /// shares of the visits; `None` on every other tick and always when the switch is off.
+/// `tree_pv_model_dir`: the opponent's turn shares from its own network.
+fn pv_model(search: &mut victris_engine::pvsearch::Search<'_>, pb: &Playbook, map: &str, me: usize) {
+    if !pb.tree_pv_model_dir.is_empty() {
+        if let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_model_dir, map)) {
+            search.model_opponent(net, 1 - me);
+        }
+    }
+}
+
+/// The dice of one fighter for one tick's draws (`tree_pv_wander`, `tree_pv_roam`): numbers from
+/// 0 to 1 that depend on the game's seed, the tick, the playbook's draw seed, the fighter's seat
+/// and `salt` (one for each use), and on nothing else, so a game replays exactly.
+///
+/// Every part is stirred in through a full 64-bit mix, so two fighters' dice have nothing to do
+/// with each other. They used to: the state was seed * (2 tick + 1) ^ (draw seed + seat) * K
+/// and two xorshift steps, which leaves the dice of two keys as far apart as one bit still
+/// tied together. Measured over 200 games' first 12 ticks with the draw seeds 1 and 2 that the
+/// lesson and scoring games use: the two fighters' draws correlated +0.59 with the seats as
+/// given and were the very same numbers with the seats swapped (draw seed + seat is 3 for
+/// both), so in half of all games both fighters drew their turns on the same ticks and set
+/// out on their walks together, for the same pad (found 2026-12-17 in the walk log: both
+/// starting for [10, 12] at tick 77). Keying by seed * 2 + seat alone turned that into -0.90
+/// and -0.53.
+///
+/// The tie did not move scores: the same 200 games (columns-21, 3,200 lines, a from-blank net
+/// against the live net) gave 66.0% on the old dice, 65.2% keyed by seed * 2 + seat, 63.7% on
+/// these and 66.0% with no draws at all.
+struct PvDice(u64);
+
+impl PvDice {
+    fn new(seed: i64, tick: i32, pb: &Playbook, me: usize, salt: u64) -> PvDice {
+        let mix = |z: u64| PvDice(z).roll();
+        PvDice(mix(mix(mix(seed as u64 ^ salt) ^ tick as u64) ^ pb.tree_pv_wander_seed) ^ me as u64)
+    }
+
+    /// splitmix64
+    fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn next(&mut self) -> f64 {
+        (self.roll() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// `tree_pv_snipe`: the forced dash shot of this tick, if there is one: the opponent cannot step
+/// (its move is on cooldown), stands 3 to 6 tiles off, this fighter's dash and ranged attack are
+/// ready, and a dash in one of the 8 directions with a ranged shot at the opponent's tile takes hp
+/// off an opponent that stands still, in this very tick. Of several such dashes: the one the
+/// search gave the most lines (the first when it offered none of them).
+fn pv_snipe(t: &Tracker, pb: &Playbook, s: &State, offered: &[(RawTurn, f32, f32)]) -> Option<RawTurn> {
+    let e = &t.engine;
+    let (me, ot) = (t.me, 1 - t.me);
+    let (f, o) = (&s.fighters[me], &s.fighters[ot]);
+    let shot = e.rules.attacks.iter().position(|k| matches!(k.kind, AttackKind::Projectile { .. }))?;
+    let far = chebyshev(f.pos, o.pos);
+    if o.cd_move <= 0 || f.cd_dash > 0 || f.cd_attack[shot] > 0 || !(3..=6).contains(&far) || f.hp <= 0 || o.hp <= 0 {
+        return None;
+    }
+    let mut dice = PvDice::new(t.seed, s.tick, pb, me, 0xbb67_ae85_84ca_a73b);
+    if dice.next() >= pb.tree_pv_snipe {
+        return None;
+    }
+    let mut ev = Vec::new();
+    let mut base = *s;
+    e.step_events(&mut base, &[RawTurn::IDLE; 2], &mut ev);
+    let mut best: Option<(RawTurn, f32)> = None;
+    for dir in 0..8u8 {
+        let turn = RawTurn::dash(dir).with_attack(shot as u8, o.pos);
+        let mut both = [RawTurn::IDLE; 2];
+        both[me] = turn;
+        let mut s1 = *s;
+        e.step_events(&mut s1, &both, &mut ev);
+        if s1.fighters[ot].hp >= base.fighters[ot].hp || s1.fighters[me].hp < base.fighters[me].hp {
+            continue;
+        }
+        if chebyshev(s1.fighters[me].pos, s1.fighters[ot].pos) < pb.tree_pv_snipe_gap {
+            continue;
+        }
+        let lines = offered.iter().find(|a| a.0 == turn).map(|a| a.1).unwrap_or(0.0);
+        if best.is_none_or(|b| lines > b.1) {
+            best = Some((turn, lines));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+/// `tree_pv_roam`: on a tick with the opponent out of sight (with `tree_pv_roam_seen`: on any
+/// tick the learned search decides; `seen` says the opponent is in sight), which of the
+/// offered turns the fighter sends for the walk it is on (or sets out on this tick); `None`
+/// when it is on none.
+/// `believed` is the tile it takes the opponent to stand on.
+fn pv_roam(t: &Tracker, pb: &Playbook, s: &State, believed: victris_engine::P, seen: bool, offered: &[(RawTurn, f32, f32)]) -> Option<usize> {
+    if pb.tree_pv_roam <= 0.0 || offered.is_empty() {
+        return None;
+    }
+    let e = &t.engine;
+    let (me, key) = (t.me, (t.seed, t.me));
+    let pos = s.fighters[me].pos;
+    let mut dice = PvDice::new(t.seed, s.tick, pb, me, 0x6a09_e667_f3bc_c909);
+    let mut next = || dice.next();
+    let powered = s.fighters[me].power_until != victris_engine::state::NO_BUFF && s.fighters[me].power_until > s.tick;
+    let was = PV_ROAM.with(|r| r.borrow().get(&key).copied()).filter(|w| w.0 + 1 == s.tick);
+    let timed = pb.tree_pv_roam_timed;
+    // `tree_pv_roam_timed`: standing on the pad's tile before the pad is there, it waits
+    let waits = |goal: victris_engine::P| timed && e.map.pads.iter().position(|pd| pd.pos == goal).is_some_and(|i| !s.pads[i].available);
+    // powered, or standing on a power pad that is out (it has it this tick): no more power pads
+    let has_power = powered || e.map.pads.iter().enumerate().any(|(i, pd)| pd.kind == PadKind::Power && pd.pos == pos && s.pads[i].available);
+    // `tree_pv_roam_timed`: a walk to a power pad ends once the fighter has the power
+    let wanted = |goal: victris_engine::P| !(timed && has_power && e.map.pads.iter().any(|pd| pd.kind == PadKind::Power && pd.pos == goal));
+    let (goal, left, hunt) = match was {
+        // on a walk at the opponent: to where it is believed to stand now. Such a walk is for
+        // finding an opponent that is out of sight: it ends when the opponent is seen, and none
+        // is set out on in sight (there the search has the fight in front of it; forced walks at
+        // a seen opponent cut arena-21 lesson games from about 345 ticks to 150, 8 to 12 games
+        // each way, so most never reached the pads' second round at tick 220).
+        Some(w) if w.3 && w.2 > 0 && believed != pos && !seen => (believed, w.2, true),
+        Some(w) if !w.3 && w.2 > 0 && (w.1 != pos || waits(w.1)) && wanted(w.1) => (w.1, w.2, false),
+        // arrived on a pad and powered: on to the opponent
+        Some(w) if !timed && !w.3 && w.1 == pos && powered && believed != pos && !seen => (believed, 30, true),
+        _ if timed => {
+            PV_ROAM.with(|r| r.borrow_mut().remove(&key));
+            let hurt = e.rules.max_hp - s.fighters[me].hp >= 20;
+            let step = e.rules.move_cooldown.max(1);
+            // the pad it can have soonest (the nearer of two as soon), of those not out yet and
+            // inside the zone: (ticks until it can have it, steps to it, its tile, ticks until
+            // the pad is back)
+            let soonest = e
+                .map
+                .pads
+                .iter()
+                .enumerate()
+                .filter(|(i, pd)| !s.pads[*i].available && pb.tree_pv_roam_pads.is_none_or(|k| k == pd.kind) && chebyshev(pd.pos, e.map.center) <= s.zone_radius)
+                .filter(|(_, pd)| if pd.kind == PadKind::Health { hurt } else { !has_power })
+                .filter_map(|(i, pd)| {
+                    let steps = victris_engine::strategy::path(e, pd.pos, pos);
+                    let back = (s.pads[i].respawn_tick - s.tick).max(0);
+                    (steps <= pb.tree_pv_roam_reach).then_some((back.max(step * steps), steps, pd.pos, back))
+                })
+                .min_by_key(|c| (c.0, c.1));
+            let Some((ticks, steps, goal, back)) = soonest else { return None };
+            // not yet time to set out: it would only stand there waiting
+            if back > step * steps + pb.tree_pv_roam_early || next() >= pb.tree_pv_roam {
+                return None;
+            }
+            (goal, ticks + 4, false)
+        }
+        _ => {
+            PV_ROAM.with(|r| r.borrow_mut().remove(&key));
+            if s.tick < 12 || next() >= pb.tree_pv_roam {
+                return None;
+            }
+            let pads = &e.map.pads;
+            if powered || pads.is_empty() || next() < 0.5 {
+                if seen {
+                    return None;
+                }
+                (believed, 30, true)
+            } else {
+                (pads[((next() * pads.len() as f64) as usize).min(pads.len() - 1)].pos, 30, false)
+            }
+        }
+    };
+    // where each offered turn's step ends (a dash is left to the search: not part of a walk)
+    let after = |turn: &RawTurn| match turn.mv {
+        victris_engine::turn::DirIn::Dir(d) if !e.map.step_blocked(pos, d) => victris_engine::geom::add(pos, victris_engine::geom::DIR_VEC[d as usize]),
+        _ => pos,
+    };
+    let plain = |turn: &RawTurn| matches!(turn.dash, victris_engine::turn::DirIn::None);
+    let pick = offered
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| plain(&a.0))
+        .min_by(|a, b| {
+            let (da, db) = (victris_engine::strategy::path(e, goal, after(&a.1 .0)), victris_engine::strategy::path(e, goal, after(&b.1 .0)));
+            da.cmp(&db).then(b.1 .1.partial_cmp(&a.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .map(|(i, _)| i)?;
+    PV_ROAM.with(|r| r.borrow_mut().insert(key, (s.tick, goal, left - 1, hunt)));
+    // ARENA_ROAM=1: a line for every tick of a walk, to see what the walks do
+    if std::env::var_os("ARENA_ROAM").is_some() {
+        eprintln!("roam seed {} tick {} fighter {} at {:?} goal {:?}{} left {} steps to go {} -> {} of {} turns offered", t.seed, s.tick, me, pos, goal, if hunt { " (the other)" } else if powered { " powered" } else { "" }, left, victris_engine::strategy::path(e, goal, pos), victris_engine::strategy::path(e, goal, after(&offered[pick].0)), offered.len());
+    }
+    Some(pick)
+}
+
 fn pv_wander(t: &Tracker, pb: &Playbook, tick: i32, shares: &[f32]) -> Option<usize> {
     if pb.tree_pv_wander <= 0.0 {
         return None;
     }
-    let mut x = (t.seed as u64 ^ 0x2545_f491_4f6c_dd1d).wrapping_mul(2 * tick as u64 + 1) ^ (pb.tree_pv_wander_seed.wrapping_add(t.me as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        (x >> 11) as f64 / (1u64 << 53) as f64
-    };
-    next();
+    let mut dice = PvDice::new(t.seed, tick, pb, t.me, 0x2545_f491_4f6c_dd1d);
+    let mut next = || dice.next();
     if tick >= 12 && next() >= pb.tree_pv_wander {
         return None;
     }
@@ -2843,7 +3333,7 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
     // with a share that falls off with how far its best walk is behind the best of all
     let mut acts: [Vec<(RawTurn, u32, f64)>; 2] = [Vec::new(), Vec::new()];
     acts[me] = by_first.iter().map(|b| (b.0, (1000.0 * ((b.1 - score) / 0.02).exp()).round() as u32, b.1 as f64)).collect();
-    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: *s, acts, value: if me == 0 { score as f64 } else { -score as f64 }, sims: tried, reused: 0, weighed: Vec::new() }));
+    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: *s, acts, value: if me == 0 { score as f64 } else { -score as f64 }, sims: tried, reused: 0, weighed: Vec::new(), earned: Default::default() }));
     Some(Decision { turn, sims: tried, score: score as f64, note: "pv-plan" })
 }
 
@@ -2877,7 +3367,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         _ => {
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
-                    let mut search = Search::new(e, net, PvConfig::default());
+                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() });
+                    pv_model(&mut search, pb, &e.map.name, me);
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
                     sources.push((k.root, 1.0, theirs, k.ours));
@@ -2943,11 +3434,20 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     }
     let begun = started.elapsed().as_millis() as u64;
     let mut pooled: Vec<(RawTurn, f32, f32)> = Vec::new();
+    let mut earned: Vec<(RawTurn, f32)> = Vec::new();
     let mut guesses: Vec<PvGuess> = Vec::new();
     let mut first: Option<(State, [Vec<(RawTurn, u32, f64)>; 2], f64)> = None;
     let (mut done, mut spent) = (0u32, 0.0f32);
     // the searches' values of their roots for fighter 0, weighted by their guesses
     let mut value_sum = 0.0f32;
+    // with tree_pv_blind_spread every guess's search may aim our blind attacks at any guess's
+    // tile, so the same shots are on offer in all of them and their shares pool
+    let mut blind_tiles: [victris_engine::pvsearch::Aim; 2] = [[None; 3]; 2];
+    if pb.tree_pv_blind_spread {
+        for (i, p) in places.iter().take(3).enumerate() {
+            blind_tiles[me][i] = Some(p.0.pos);
+        }
+    }
     for (o, w) in places.iter() {
         let weight = w / sum;
         let mut root = *s;
@@ -2957,7 +3457,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let mut search = Search::new(e, net, PvConfig::default());
+        let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() });
+        search.root_known = pv_known(t, pb, s);
+        pv_model(&mut search, pb, &e.map.name, me);
         let mut lines = 0u32;
         loop {
             let chunk = if share > 0 { (share - lines).min(500) } else { 500 };
@@ -2970,6 +3472,13 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         done += lines;
         let r = search.root();
         let visits: f32 = r[me].iter().map(|a| a.1 as f32).sum::<f32>().max(1.0);
+        for a in search.root_earned()[me].iter() {
+            let part = weight * a.1 / visits;
+            match earned.iter_mut().find(|b| b.0 == a.0) {
+                Some(b) => b.1 += part,
+                None => earned.push((a.0, part)),
+            }
+        }
         for a in r[me].iter() {
             let part = weight * a.1 as f32 / visits;
             match pooled.iter_mut().find(|b| b.0 == a.0) {
@@ -2988,14 +3497,36 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
     }
     let (mut turn, _, mut q) = pooled.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).copied()?;
+    if pb.tree_pv_blind_shots {
+        // With blind attacks a move's lines are spread over its variants (no attack, a shot at
+        // each guess's tile, a burst), so the single most visited turn can be a move few lines
+        // chose. So the move comes first, by the lines on all its variants, then its most
+        // visited variant (a shot at one guess's tile counts only the lines of that guess).
+        let same_move = |a: &RawTurn, b: &RawTurn| a.mv == b.mv && a.dash == b.dash;
+        let best_move = pooled
+            .iter()
+            .map(|a| (a.0, pooled.iter().filter(|b| same_move(&a.0, &b.0)).map(|b| b.1).sum::<f32>()))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|a| a.0)?;
+        let pick = pooled
+            .iter()
+            .filter(|b| same_move(&best_move, &b.0))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+        (turn, q) = (pick.0, pick.2);
+    }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
+        (turn, q) = (pooled[i].0, pooled[i].2);
+    }
+    if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), false, &pooled) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some((root, mut acts, _)) = first {
         // what is shown of this decision: the first guess's position, with our turns as pooled
         // over every guess (their shares of the lines, their mean results) and the pooled value
         acts[me] = pooled.iter().map(|a| (a.0, (a.1 * done as f32).round() as u32, a.2 as f64)).collect();
-        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root, acts, value: value_sum as f64, sims: done, reused: 0, weighed: Vec::new() }));
+        let mut kept: [Vec<(RawTurn, f32)>; 2] = Default::default();
+        kept[me] = earned.iter().map(|a| (a.0, a.1 * done as f32)).collect();
+        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root, acts, value: value_sum as f64, sims: done, reused: 0, weighed: Vec::new(), earned: kept }));
     }
     PV_GUESSES.with(|g| {
         let mut g = g.borrow_mut();
@@ -3019,7 +3550,8 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) else { return 0 };
     let key = (t.seed, t.me);
     let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) else { return 0 };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, ..Default::default() });
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+    pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;
     if pb.tree_pv_threads > 1 {
@@ -3045,6 +3577,8 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
 pub fn pv_forget() {
     PV_KEPT.with(|k| k.borrow_mut().clear());
     PV_GUESSES.with(|g| g.borrow_mut().clear());
+    PV_SEEN.with(|m| m.borrow_mut().clear());
+    PV_ROAM.with(|m| m.borrow_mut().clear());
 }
 
 /// How many matches' trees and guesses the learned search holds on this thread (for tests).
@@ -3060,5 +3594,46 @@ fn dump_root(e: &victris_engine::Engine, s: &State, value0: f64) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {:.3}", e.state_hash(s), value0);
+    }
+}
+
+
+#[cfg(test)]
+mod dice_tests {
+    use super::*;
+
+    /// The two fighters' draws, and one fighter's draws on successive ticks, must have nothing
+    /// to do with each other, for the draw seeds the lesson and scoring games use (1 and 2) and
+    /// both ways round of the seats.
+    #[test]
+    fn two_fighters_dice_are_not_tied_together() {
+        let book = |seed: u64| Playbook { tree_pv_wander_seed: seed, ..Playbook::default() };
+        let corr = |a: &[f64], b: &[f64]| {
+            let n = a.len() as f64;
+            let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
+            let cov: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum::<f64>() / n;
+            let sd = |v: &[f64], m: f64| (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n).sqrt();
+            cov / (sd(a, ma) * sd(b, mb))
+        };
+        let draws = |seed: u64, me: usize, salt: u64, shift: i32| -> Vec<f64> {
+            let pb = book(seed);
+            (900_000..900_400i64).flat_map(|game| (0..12).map(move |tick| (game, tick))).map(|(game, tick)| PvDice::new(game, tick + shift, &pb, me, salt).next()).collect()
+        };
+        for salt in [0x6a09_e667_f3bc_c909u64, 0x2545_f491_4f6c_dd1d] {
+            // seats as given (book 1 is fighter 0, book 2 fighter 1) and swapped
+            for (first, second) in [(1u64, 2u64), (2, 1)] {
+                let (a, b) = (draws(first, 0, salt, 0), draws(second, 1, salt, 0));
+                let c = corr(&a, &b);
+                assert!(c.abs() < 0.06, "the two fighters' draws correlate {c:.3} (draw seeds {first} and {second})");
+                let mean = a.iter().sum::<f64>() / a.len() as f64;
+                assert!((mean - 0.5).abs() < 0.02, "the draws average {mean:.3}");
+            }
+            // one fighter, this tick and the next
+            let c = corr(&draws(1, 0, salt, 0), &draws(1, 0, salt, 1));
+            assert!(c.abs() < 0.06, "a fighter's draws on successive ticks correlate {c:.3}");
+        }
+        // the same fighter under the two uses (drawn turns and walks)
+        let c = corr(&draws(1, 0, 0x6a09_e667_f3bc_c909, 0), &draws(1, 0, 0x2545_f491_4f6c_dd1d, 0));
+        assert!(c.abs() < 0.06, "the draws of the two uses correlate {c:.3}");
     }
 }

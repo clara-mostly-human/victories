@@ -3,7 +3,7 @@
 //! the position was worth. The trainer replays the game on the engine to get the positions
 //! back, so what the network is shown of a position can change without playing the games again.
 
-use crate::pvnet::{class_of, Sample, CLASSES};
+use crate::pvnet::{class_of, Known, Sample, CLASSES};
 use crate::turn::{AttackIn, DirIn, TargetIn};
 use crate::{Engine, RawTurn};
 
@@ -17,6 +17,10 @@ pub struct TickLog {
     /// per fighter, the share of visits on each kind of turn (out of 255); `None` when the tick
     /// was not searched (neither fighter could act)
     pub pol: Option<[[u8; CLASSES]; 2]>,
+    /// per fighter, the tile it believed the other stood on when it decided this tick with the
+    /// other out of sight (its search's likeliest guess); `None` in sight, or where the game
+    /// was not played under fog. Saved by the arena, read by `GameLog::samples_known`.
+    pub guess: [Option<[i32; 2]>; 2],
 }
 
 #[derive(Clone)]
@@ -93,7 +97,8 @@ impl GameLog {
         for t in &self.ticks {
             put_turn(&t.turns[0], out);
             put_turn(&t.turns[1], out);
-            out.push(t.pol.is_some() as u8 | (t.q.is_some() as u8) << 1);
+            let guessed = t.guess.iter().any(|g| g.is_some());
+            out.push(t.pol.is_some() as u8 | (t.q.is_some() as u8) << 1 | (guessed as u8) << 2);
             out.push((t.q.unwrap_or(0.0).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
             if let Some(pol) = &t.pol {
                 for f in 0..2 {
@@ -104,6 +109,14 @@ impl GameLog {
                             out.push(c as u8);
                             out.push(pol[f][c]);
                         }
+                    }
+                }
+            }
+            if guessed {
+                for g in &t.guess {
+                    match g {
+                        Some(p) => out.extend_from_slice(&[p[0] as i8 as u8, p[1] as i8 as u8]),
+                        None => out.extend_from_slice(&[128, 128]),
                     }
                 }
             }
@@ -149,7 +162,19 @@ impl GameLog {
                     }
                     pol = Some(p);
                 }
-                ticks.push(TickLog { turns, q: if flags & 2 != 0 { Some(q) } else { None }, pol });
+                let mut guess = [None; 2];
+                if flags & 4 != 0 {
+                    if at + 4 > b.len() {
+                        break 'games;
+                    }
+                    for f in 0..2 {
+                        if b[at + 2 * f] != 128 {
+                            guess[f] = Some([b[at + 2 * f] as i8 as i32, b[at + 2 * f + 1] as i8 as i32]);
+                        }
+                    }
+                    at += 4;
+                }
+                ticks.push(TickLog { turns, q: if flags & 2 != 0 { Some(q) } else { None }, pol, guess });
             }
             games.push(GameLog { seed, z, ticks });
         }
@@ -166,9 +191,58 @@ impl GameLog {
                 break;
             }
             if let Some(pol) = &t.pol {
-                out.push(Sample { s, pol: *pol, q: t.q.unwrap_or(0.0), has_q: t.q.is_some(), z: self.z });
+                out.push(Sample { s, pol: *pol, q: t.q.unwrap_or(0.0), has_q: t.q.is_some(), z: self.z, known: None });
             }
             e.step(&mut s, &t.turns);
+        }
+        let z = crate::pvsearch::outcome(&s).map(|v| v as i8);
+        if z != Some(self.z) {
+            out.truncate(start);
+            return false;
+        }
+        true
+    }
+
+    /// As `samples`, with each position marked by what the fighters knew of each other in it
+    /// (`pvnet::Known`: the other as it was on the last tick the two were in sight, and the
+    /// ticks since), so that each fighter is taught on what it could know and never on where
+    /// a hidden opponent was. For games played under the game's fog (the arena's ARENA_AZ).
+    pub fn samples_known(&self, e: &Engine, out: &mut Vec<Sample>) -> bool {
+        self.samples_fog(e, false, out)
+    }
+
+    /// As `samples`, with each fighter taught on the position it believed it was in: out of
+    /// sight the other stands where the fighter's own search guessed it to be (`TickLog::guess`,
+    /// saved by the arena; as last seen where there is no guess), its shots and bursts the
+    /// fighter did not see are left out, and the board is read as the bot reads its guess in
+    /// play (`Known::believed`). The lesson is then given on what the search was looking at when
+    /// it chose, not on the true position it could not see.
+    pub fn samples_believed(&self, e: &Engine, out: &mut Vec<Sample>) -> bool {
+        self.samples_fog(e, true, out)
+    }
+
+    fn samples_fog(&self, e: &Engine, believed: bool, out: &mut Vec<Sample>) -> bool {
+        let mut s = e.new_match(self.seed);
+        let start = out.len();
+        let mut known = Known::start(e, &s);
+        for t in &self.ticks {
+            if s.result.is_some() {
+                break;
+            }
+            if let Some(pol) = &t.pol {
+                let mut k = known;
+                if believed && k.age > 0 {
+                    k.believed = true;
+                    for x in 0..2 {
+                        if let Some(p) = t.guess[x] {
+                            k.seen[1 - x].pos = p;
+                        }
+                    }
+                }
+                out.push(Sample { s, pol: *pol, q: t.q.unwrap_or(0.0), has_q: t.q.is_some(), z: self.z, known: Some(k) });
+            }
+            e.step(&mut s, &t.turns);
+            known = known.next(e, &s);
         }
         let z = crate::pvsearch::outcome(&s).map(|v| v as i8);
         if z != Some(self.z) {

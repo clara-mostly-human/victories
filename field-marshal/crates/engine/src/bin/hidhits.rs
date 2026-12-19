@@ -6,7 +6,8 @@
 //! Every tick is put in one of five kinds by the state at its start: in sight; just out (in
 //! sight, and out of sight at some tick in the last five); hidden for 1-5 ticks, 6-10 ticks,
 //! 11 ticks or more. Per kind it prints the hp a game each side loses by what hit it, and the
-//! attacks a game each side starts.
+//! attacks a game each side starts, and what is not a hit: zone damage, health pads taken with
+//! the hp they gave back (a pad taken near full hp gives little), power pads taken.
 
 use std::path::{Path, PathBuf};
 use victris_engine::events::Event;
@@ -46,6 +47,8 @@ fn main() {
     // [kind of tick][side: 0 the named playbook, 1 its opponent][what: the rules' attacks, then slam, collision]
     let mut lost = [[[0f64; 8]; 2]; 5];
     let mut made = [[[0f64; 8]; 2]; 5];
+    // [kind of tick][side][zone damage, health pads, hp healed, power pads]
+    let mut other = [[[0f64; 4]; 2]; 5];
     let mut ticks = [0u64; 5];
     let mut names: Vec<String> = Vec::new();
     let mut games = 0u32;
@@ -88,6 +91,7 @@ fn main() {
                 4
             };
             ticks[kind] += 1;
+            let hp = [s.fighters[0].hp, s.fighters[1].hp];
             e.step_events(&mut s, &t.turns, &mut events);
             for ev in &events {
                 match ev {
@@ -98,6 +102,16 @@ fn main() {
                             lost[kind][side(*f)][n + 1] += *damage as f64;
                         }
                     }
+                    Event::ZoneDamage { fighter, damage } => other[kind][side(*fighter)][0] += *damage as f64,
+                    Event::Pickup { fighter, kind: pad, .. } => match pad {
+                        victris_engine::map::PadKind::Health => {
+                            let amount = e.rules.pickups.as_ref().and_then(|p| p.health.as_ref()).map(|h| h.amount).unwrap_or(0);
+                            let room = (e.rules.max_hp - hp[*fighter as usize - 1]).max(0);
+                            other[kind][side(*fighter)][1] += 1.0;
+                            other[kind][side(*fighter)][2] += amount.min(room) as f64;
+                        }
+                        victris_engine::map::PadKind::Power => other[kind][side(*fighter)][3] += 1.0,
+                    },
                     Event::Attack { fighter, attack, .. } => made[kind][side(*fighter)][(*attack as usize).min(n - 1)] += 1.0,
                     _ => {}
                 }
@@ -121,5 +135,10 @@ fn main() {
             line += &format!("{} {:.1} / {:.1}; ", name, made[k][0][i] / g, made[k][1][i] / g);
         }
         println!("{line}");
+        let o = &other[k];
+        println!(
+            "   other: zone damage {:.1} / {:.1}; health pads {:.2} / {:.2}; hp healed {:.1} / {:.1}; power pads {:.2} / {:.2}",
+            o[0][0] / g, o[1][0] / g, o[0][1] / g, o[1][1] / g, o[0][2] / g, o[1][2] / g, o[0][3] / g, o[1][3] / g
+        );
     }
 }

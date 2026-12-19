@@ -22,8 +22,8 @@ pub struct GameResult {
     pub mismatches: u32,
     pub sims: u64,
     /// per seat: damage dealt by ranged, area, burst, wall slam; zone damage taken;
-    /// bursts thrown (areas); dashes; shots fired; power pads taken
-    pub stats: [[u32; 9]; 2],
+    /// bursts thrown (areas); dashes; shots fired; power pads taken; health pads taken
+    pub stats: [[u32; 10]; 2],
 }
 
 /// Plays one game. `books[i]` is the playbook of fighter index `i`.
@@ -34,11 +34,74 @@ pub fn play(engine: &Engine, seed: i64, books: [&Playbook; 2]) -> GameResult {
 /// Plays one game; a seat with no playbook is taken by the clone of the ladder's strong
 /// bots (`victris_engine::clone`), which sees the true state and samples its turns.
 pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> GameResult {
+    play_from(engine, seed, books, None)
+}
+
+/// Starting positions for training games (`traps`): ARENA_SETUP=file in azgen's format, the
+/// text {map} in it replaced by the game's map (traps-{map}.az), read once per map. A share of
+/// the games, ARENA_SETUP_SHARE (0.5 unless given), drawn by seed, start from one of its
+/// positions, also drawn by seed; the others start as ever. No file for a map: every game
+/// there starts as ever.
+fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::GameLog>>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<HashMap<String, Arc<Vec<victris_engine::azdata::GameLog>>>>> = Mutex::new(None);
+    let path = std::env::var("ARENA_SETUP").ok()?.replace("{map}", &engine.map.name);
+    let mut c = CACHE.lock().ok()?;
+    let map = c.get_or_insert_with(HashMap::new);
+    let key = format!("{path}|{}", engine.map.name);
+    if let Some(v) = map.get(&key) {
+        return Some(v.clone());
+    }
+    let v = Arc::new(victris_engine::azdata::GameLog::read_all(&std::fs::read(&path).ok()?));
+    map.insert(key, v.clone());
+    Some(v)
+}
+
+/// As `play_with`, from a position: with `from` (a saved game's seed and turns, or with
+/// ARENA_SETUP set, a position drawn by `seed` out of that file) the game is the saved one up to its last
+/// turn, both fighters' trackers watching it as they would on the ladder, and the playbooks
+/// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
+/// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
+pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+    let pool = if from.is_none() { starts(engine) } else { None };
+    let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
+    let h = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29).wrapping_mul(0xbf58476d1ce4e5b9);
+    let from = from.or_else(|| {
+        pool.as_ref().filter(|p| !p.is_empty() && ((h >> 11) as f64 / (1u64 << 53) as f64) < share).map(|p| &p[((h >> 3) % p.len() as u64) as usize])
+    });
+    let prefix: Vec<[RawTurn; 2]> = from.map(|g| g.ticks.iter().map(|t| t.turns).collect()).unwrap_or_default();
+    let seed = from.map(|g| g.seed).unwrap_or(seed);
+    // ARENA_SETUP_DEEP=TICKS,LINES: in a game started from a saved position, every playbook's search
+    // thinks LINES lines a decision for the first TICKS ticks after the start and its own size after.
+    // The start was cut for what happens in those ticks (a pad about to come back, a slam about to
+    // land), so their lessons should come from a search big enough to find it; the rest of the game
+    // only has to be played out. Unset: every tick at the playbook's own size.
+    let deep: Option<(usize, u32)> = if from.is_some() {
+        std::env::var("ARENA_SETUP_DEEP").ok().and_then(|v| {
+            let (t, l) = v.split_once(',')?;
+            Some((prefix.len() + t.trim().parse::<usize>().ok()?, l.trim().parse::<u32>().ok()?))
+        })
+    } else {
+        None
+    };
+    let deep_books: [Option<Playbook>; 2] = [0, 1].map(|i| {
+        deep.and_then(|(_, lines)| books[i].map(|b| Playbook { tree_iters: lines, ..b.clone() }))
+    });
+    // `tree_pv_snipe_setup`: in a game from a saved position, that playbook with the forced dash shot on
+    // for its first ticks after the start
+    let snipe_books: [Option<(usize, Playbook)>; 2] = [0, 1].map(|i| {
+        books[i].filter(|b| from.is_some() && b.tree_pv_snipe_setup > 0).map(|b| (prefix.len() + b.tree_pv_snipe_setup as usize, Playbook { tree_pv_snipe: 1.0, ..b.clone() }))
+    });
     let mut s = engine.new_match(seed);
     let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
     for i in 0..2 {
         if books[i].map(|b| b.engine_023).unwrap_or(false) {
             trackers[i].engine.rules.legacy_pickups = true;
+        }
+        if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
+            trackers[i].shot_origin = true;
         }
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
@@ -69,17 +132,32 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
     // one), where that fighter's own search put its lines among its turns, and the mean of the
     // fighters' own values of the position. Each fighter decides from what it can know, so
     // these are games under the game's real fog, which azgen's are not.
+    //
+    // ARENA_AZ_TEACH=name (A or B, as ARENA_ORACLE names them): only that playbook's fighter
+    // teaches: the other's shares are saved empty and its value is left out, as `azgen --opp`
+    // saves a fixed side. That trains an exploiter under fog: a network that learns to beat one
+    // frozen bot (B, say the live one) rather than itself.
     let az = std::env::var_os("ARENA_AZ");
+    let teach = std::env::var("ARENA_AZ_TEACH").ok();
+    let raw = std::env::var_os("ARENA_AZ_RAW").is_some();
+    // ARENA_AZ_NOTES=pv,pv-guess: only decisions with one of these notes teach (pv: opponent in
+    // sight; pv-guess: over guesses at a hidden one; pv-fog, pv-plan). Every "pv" note if unset.
+    let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     while s.result.is_none() {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
+        // where each teaching fighter's search put the other when it could not see it
+        let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
         let mut values: Vec<f32> = Vec::new();
         let before = (s.fighters[0].hp, s.fighters[1].hp);
         let feats = if dumping { Some(victris_engine::valuefeat::diff(engine, &s, 0)) } else { None };
         let mut turns = [RawTurn::IDLE; 2];
         for i in 0..2 {
             let Some(book) = books[i] else {
-                turns[i] = victris_engine::clone::clone_turn(engine, &s, i, &mut rng);
+                turns[i] = match prefix.get(s.tick as usize) {
+                    Some(forced) => forced[i],
+                    None => victris_engine::clone::clone_turn(engine, &s, i, &mut rng),
+                };
                 continue;
             };
             let view = View::from_state(engine, &s, i);
@@ -96,18 +174,45 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
             // the opponent is out of sight (an experiment: the worth of a perfect guess). The
             // name is the playbook's own, which the arena binary sets to A or B, not the
             // file's: ARENA_ORACLE=A.
+            if let Some(forced) = prefix.get(s.tick as usize) {
+                // the saved game's turn: the tracker has seen the tick, the playbook does not decide
+                crate::policy::watch(&trackers[i], &view, book);
+                turns[i] = forced[i];
+                prev[i] = Some(forced[i]);
+                continue;
+            }
+            let book = match (&deep, &deep_books[i]) {
+                (Some((until, _)), Some(d)) if (s.tick as usize) < *until => d,
+                _ => book,
+            };
+            let book = match &snipe_books[i] {
+                Some((until, b)) if (s.tick as usize) < *until => b,
+                _ => book,
+            };
             let oracle = std::env::var("ARENA_ORACLE").map(|n| n == book.name).unwrap_or(false);
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = if oracle { Some(s) } else { None });
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(&trackers[i], &view, book);
-            if az.is_some() && d.note.starts_with("pv") {
+            if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
+                && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
+            {
                 crate::policy::LAST_ROOT.with(|l| {
                     if let Some(r) = l.borrow().as_ref() {
                         let visits: Vec<(RawTurn, u32)> = r.acts[i].iter().map(|a| (a.0, a.1)).collect();
                         if visits.iter().any(|v| v.1 > 0) {
-                            pol[i] = victris_engine::azdata::shares(&visits);
+                            // The lesson is the visits each turn earned, as azgen's are
+                            // (`Search::root_earned`); ARENA_AZ_RAW=1: every visit, as these
+                            // lessons were until Dec 13 2026.
+                            pol[i] = if !raw && r.earned[i].iter().any(|v| v.1 >= 0.5) {
+                                victris_engine::azdata::shares_earned(&r.earned[i])
+                            } else {
+                                victris_engine::azdata::shares(&visits)
+                            };
                             values.push(r.value as f32);
+                            if view.enemy.is_none() {
+                                guess[i] = Some(r.root.fighters[1 - i].pos);
+                            }
                         }
                     }
                 });
@@ -162,7 +267,7 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
         }
         if az.is_some() {
             let q = if values.is_empty() { None } else { Some(values.iter().sum::<f32>() / values.len() as f32) };
-            lessons.push(victris_engine::azdata::TickLog { turns, q, pol: if values.is_empty() { None } else { Some(pol) } });
+            lessons.push(victris_engine::azdata::TickLog { turns, q, pol: if values.is_empty() { None } else { Some(pol) }, guess });
         }
         engine.step_events(&mut s, &turns, &mut events);
         if let Some(f) = feats {
@@ -193,6 +298,7 @@ pub fn play_with(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2]) -> G
                 Event::Dash { fighter, .. } => out.stats[*fighter as usize - 1][6] += 1,
                 Event::ProjectileSpawn { owner, .. } => out.stats[*owner as usize - 1][7] += 1,
                 Event::Pickup { fighter, kind: victris_engine::map::PadKind::Power, .. } => out.stats[*fighter as usize - 1][8] += 1,
+                Event::Pickup { fighter, kind: victris_engine::map::PadKind::Health, .. } => out.stats[*fighter as usize - 1][9] += 1,
                 _ => {}
             }
         }
@@ -267,7 +373,7 @@ pub struct Tally {
     pub mismatches: u32,
     pub sims: u64,
     /// the game statistics of `GameResult::stats`, summed for A and for B
-    pub stats: [[u64; 9]; 2],
+    pub stats: [[u64; 10]; 2],
 }
 
 impl Tally {
@@ -280,7 +386,7 @@ impl Tally {
         self.mismatches += o.mismatches;
         self.sims += o.sims;
         for x in 0..2 {
-            for k in 0..9 {
+            for k in 0..10 {
                 self.stats[x][k] += o.stats[x][k];
             }
         }
@@ -337,7 +443,7 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
                         t.sims += g.sims;
                         for seat in 0..2 {
                             let side = if (seat == 0) != swapped { 0 } else { 1 };
-                            for k in 0..9 {
+                            for k in 0..10 {
                                 t.stats[side][k] += g.stats[seat][k] as u64;
                             }
                         }

@@ -103,6 +103,13 @@ pub struct Tracker {
     pub from_spawn: bool,
     /// tiles the opponent could be on, by tile index (`y * w + x`)
     pub possible: Vec<bool>,
+    /// ids of the opponent's shots that have been in view (see `shot_origin`)
+    shots_seen: Vec<u32>,
+    /// A shot of the opponent's that comes into view while it is out of sight carries the tile
+    /// it was fired from: hold the opponent to the tiles it can have stepped to since, and take
+    /// its gun as fired. Playbook `track_shot_origin` (off by default), or `VICTRIS_SHOT_FIX`
+    /// in the environment for the measuring tools.
+    pub shot_origin: bool,
     pub stats: TrackStats,
     /// which parts of the prediction were wrong at the last mismatch, for the log
     pub last_mismatch: Option<String>,
@@ -204,6 +211,12 @@ pub fn engine_from_hello(hello: &Value) -> Result<(Engine, bool), String> {
     Ok((Engine::new(rules, map)?, known))
 }
 
+/// `VICTRIS_SHOT_FIX` in the environment turns `Tracker::shot_origin` on for every tracker.
+fn shot_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTRIS_SHOT_FIX").is_ok())
+}
+
 impl Tracker {
     pub fn new(hello: &Value) -> Result<Tracker, String> {
         let (engine, spawns_known) = engine_from_hello(hello)?;
@@ -222,6 +235,8 @@ impl Tracker {
             enemy_last_seen: None,
             from_spawn: false,
             possible: vec![false; n],
+            shots_seen: Vec::new(),
+            shot_origin: shot_fix(),
             stats: TrackStats::default(),
             last_mismatch: None,
             dealt: [0, 0],
@@ -247,6 +262,8 @@ impl Tracker {
             enemy_last_seen: None,
             from_spawn: false,
             possible: vec![false; n],
+            shots_seen: Vec::new(),
+            shot_origin: shot_fix(),
             stats: TrackStats::default(),
             last_mismatch: None,
             dealt: [0, 0],
@@ -778,14 +795,49 @@ impl Tracker {
     fn update_possible(&mut self, view: &View, events: &[Value]) {
         let n = self.possible.len();
         let (w, h) = (self.engine.map.w, self.engine.map.h);
+        let enemy_no = (2 - self.me) as u8;
         if let Some(x) = &view.enemy {
             self.possible.iter_mut().for_each(|b| *b = false);
             let i = self.idx(x.pos);
             self.possible[i] = true;
+            for p in view.projectiles.iter().filter(|p| p.owner == enemy_no) {
+                if !self.shots_seen.contains(&p.id) {
+                    self.shots_seen.push(p.id);
+                }
+            }
             return;
         }
         let Some(mut s) = self.belief else { return };
         let me = self.me;
+        // A shot of the opponent's new in view (and not bounced yet) says where it was fired
+        // from and, by how far it has flown, when.
+        let mut fired: Option<(P, i32)> = None;
+        let full = self.engine.rules.attacks.iter().find_map(|a| match a.kind {
+            AttackKind::Projectile { bounces, .. } => Some(bounces),
+            _ => None,
+        }).unwrap_or(0);
+        for p in view.projectiles.iter().filter(|p| p.owner == enemy_no) {
+            if self.shots_seen.contains(&p.id) {
+                continue;
+            }
+            self.shots_seen.push(p.id);
+            if p.bounces_left != full || p.speed <= 0 {
+                continue;
+            }
+            let dx = (p.target[0] - p.origin[0]).abs();
+            let dy = (p.target[1] - p.origin[1]).abs();
+            let axis = if dx >= dy { 0 } else { 1 };
+            let traveled = (p.exact_pos[axis] - p.origin[axis] * 1000).abs();
+            // ticks played since the start of the tick it was fired on
+            let age = ((traveled + p.speed * 1000 - 1) / (p.speed * 1000)).max(1);
+            let hidden_for = self.enemy_last_seen.map(|(t, _)| view.tick - t).unwrap_or(i32::MAX);
+            if age <= hidden_for && fired.map(|f| age < f.1).unwrap_or(true) {
+                fired = Some((p.origin, age));
+            }
+        }
+        if !self.shot_origin {
+            fired = None;
+        }
         if !self.possible.iter().any(|b| *b) {
             // No history: anywhere we cannot see.
             for p in self.engine.map.floor_tiles().collect::<Vec<_>>() {
@@ -810,6 +862,57 @@ impl Tracker {
                     }
                 }
                 self.possible = next;
+            }
+        }
+        if let Some((origin, age)) = fired {
+            // the tiles it can have stepped to since it fired: one step a tick after the firing tick
+            let mut from = vec![false; n];
+            let oi = self.idx(origin);
+            from[oi] = true;
+            for _ in 1..age {
+                let mut next = from.clone();
+                for i in 0..n {
+                    if !from[i] {
+                        continue;
+                    }
+                    let p = [(i as i32) % w, (i as i32) / w];
+                    for d in 0..8u8 {
+                        if !self.engine.map.step_blocked(p, d) {
+                            let q = add(p, DIR_VEC[d as usize]);
+                            next[(q[1] * w + q[0]) as usize] = true;
+                        }
+                    }
+                }
+                from = next;
+            }
+            let keep: Vec<bool> = (0..n).map(|i| from[i] && {
+                let p = [(i as i32) % w, (i as i32) / w];
+                p != view.me.pos && !can_see(&self.engine.rules, &self.engine.map, view.me.pos, p)
+            }).collect();
+            if keep.iter().any(|b| *b) {
+                self.possible = keep;
+                // the ghost goes to the firing tile, or the nearest tile to it still possible
+                let mut best: Option<(i32, P)> = None;
+                for i in 0..n {
+                    if self.possible[i] {
+                        let p = [(i as i32) % w, (i as i32) / w];
+                        let d = chebyshev(p, origin);
+                        if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                            best = Some((d, p));
+                        }
+                    }
+                }
+                if let Some((_, p)) = best {
+                    s.fighters[1 - me].pos = p;
+                    // its gun was emptied on the firing tick
+                    if let Some((gi, cd)) = self.engine.rules.attacks.iter().enumerate().find_map(|(i, a)| match a.kind {
+                        AttackKind::Projectile { .. } => Some((i, a.cooldown)),
+                        _ => None,
+                    }) {
+                        s.fighters[1 - me].cd_attack[gi] = (cd - age).max(0) as _;
+                    }
+                    self.belief = Some(s);
+                }
             }
         }
         // A hit of ours that ended on a hidden opponent says where it stood.

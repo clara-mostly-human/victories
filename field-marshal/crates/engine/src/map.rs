@@ -5,9 +5,10 @@
 //! tiles. The tables are filled by the same ray code the engine uses, so they cannot drift
 //! from it.
 
-use crate::geom::{add, chebyshev, ray_tiles, Ray, SightBuf, DIR_VEC, P, SUB};
+use crate::geom::{add, chebyshev, ray_point, ray_tiles, sub_to_tile, Ray, SightBuf, DIR_VEC, P, SUB};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Most pickup pads a map may hold (shipped maps have four).
 pub const MAX_PADS: usize = 8;
@@ -15,6 +16,10 @@ pub const MAX_PADS: usize = 8;
 /// Line of sight is remembered for pairs of tiles at most this far apart (Chebyshev),
 /// which covers the sight radius and every blast. Farther pairs are traced each time.
 pub const LOS_RADIUS: i32 = 8;
+/// How far off the shooter the aim points of `MapData::shot_aim` go, a side.
+pub const SHOT_REACH: i32 = 30;
+/// The shot speed, in tiles a tick, the off-a-wall aims are worked out for (`shot_aim_off_wall`).
+pub const SHOT_SPEED: i32 = 2;
 const LOS_SPAN: usize = (2 * LOS_RADIUS + 1) as usize;
 /// How far out `MapData::walls_near` looks: a 7 x 7 block is 49 tiles, one bit each.
 pub const NEAR: i32 = 3;
@@ -54,6 +59,14 @@ pub struct MapData {
     /// 2 clear. Filled on first use, like the official engine's cache; atomics keep the
     /// map shareable between search threads (a race only repeats a trace).
     los: Vec<AtomicU8>,
+    /// per tile, for every tile of the map, the aim (an offset from the shooter) of the ray
+    /// from it that reaches that tile before any wall, passing nearest that tile's centre;
+    /// [0, 0] where no ray does (`shot_aim`). Filled for a tile on first use, and shared by
+    /// every map of the process with the same walls (each tracker builds its own map from the
+    /// server's description), so a tile's rays are worked out once a process.
+    reach: Arc<Vec<OnceLock<Box<[[i8; 2]]>>>>,
+    /// as `reach`, for the rays that get there off one wall (`shot_aim_off_wall`)
+    bounce: Arc<Vec<OnceLock<Box<[[i8; 2]]>>>>,
     /// per tile, the walls among the 7 x 7 tiles around it (`walls_near`)
     near: Vec<u64>,
     pub center: P,
@@ -120,6 +133,8 @@ impl MapData {
             pads,
             blocked: Vec::new(),
             los: Vec::new(),
+            reach: Arc::new(Vec::new()),
+            bounce: Arc::new(Vec::new()),
             near: Vec::new(),
             center: [(w - 1) >> 1, (h - 1) >> 1],
         };
@@ -164,6 +179,8 @@ impl MapData {
         self.blocked = blocked;
 
         self.los = (0..n * LOS_SPAN * LOS_SPAN).map(|_| AtomicU8::new(0)).collect();
+        self.reach = reach_tables(self.w, self.h, &self.walls, 0);
+        self.bounce = reach_tables(self.w, self.h, &self.walls, 1);
 
         self.near = (0..n as i32).map(|i| self.walls_near_slow([i % self.w, i / self.w])).collect();
     }
@@ -242,6 +259,151 @@ impl MapData {
         true
     }
 
+    /// Where a shooter on `from` must aim for its shot to reach the tile `to` before any wall,
+    /// if it can at all. Sight runs between two tiles' centres (`trace_sight`), but a shot is
+    /// a ray from the shooter's centre toward any point and hits a fighter whose tile's
+    /// interior it passes through. So a ray aimed off the target's centre can pass a wall
+    /// corner that blocks the centre line: a fighter out of sight can still be hit. The aim
+    /// returned is `to` itself when the centre line is clear, else a point whose ray passes
+    /// nearest `to`'s centre among the rays that reach it (aim points up to `SHOT_REACH`
+    /// tiles off the shooter are tried; the engine takes an aim off the map).
+    pub fn shot_aim(&self, from: P, to: P) -> Option<P> {
+        if from == to || !self.in_bounds(from) || !self.in_bounds(to) {
+            return None;
+        }
+        let table = self.reach[(from[1] * self.w + from[0]) as usize].get_or_init(|| self.reach_from(from));
+        match table[(to[1] * self.w + to[0]) as usize] {
+            [0, 0] => None,
+            [dx, dy] => {
+                let (dx, dy) = (dx as i32, dy as i32);
+                // a ray through the centre: the target's own tile is the aim
+                if dx * (to[1] - from[1]) == dy * (to[0] - from[0]) {
+                    Some(to)
+                } else {
+                    Some([from[0] + dx, from[1] + dy])
+                }
+            }
+        }
+    }
+
+    /// Where a shooter on `from` must aim for its shot to reach the tile `to` off one wall: the
+    /// ray runs into a wall it meets face on, comes back mirrored from the last open tile and
+    /// passes through `to` before any other wall. The table flies each shot tick by tick as
+    /// `step::advance_projectile` does (a shot whose tick ends on a wall's edge is kept on the
+    /// wall's tile and dies there without turning), at `SHOT_SPEED` tiles a tick: for a shot
+    /// rule of another `speed` the answer is None. Of the rays that reach `to`, the one that
+    /// gets there in the fewest ticks.
+    pub fn shot_aim_off_wall(&self, from: P, to: P, speed: i32) -> Option<P> {
+        if speed != SHOT_SPEED || from == to || !self.in_bounds(from) || !self.in_bounds(to) {
+            return None;
+        }
+        let table = self.bounce[(from[1] * self.w + from[0]) as usize].get_or_init(|| self.bounce_from(from));
+        match table[(to[1] * self.w + to[0]) as usize] {
+            [0, 0] => None,
+            [dx, dy] => Some([from[0] + dx as i32, from[1] + dy as i32]),
+        }
+    }
+
+    fn bounce_from(&self, from: P) -> Box<[[i8; 2]]> {
+        let n = (self.w * self.h) as usize;
+        let mut aim = vec![[0i8; 2]; n];
+        // ticks of flight, then the travel on the way back, of the kept ray
+        let mut flown = vec![(u32::MAX, i64::MAX); n];
+        let (mut leg, mut back) = (SightBuf::new(), SightBuf::new());
+        let span = self.w.max(self.h) as i64;
+        let per_tick = SHOT_SPEED as i64 * SUB;
+        for dy in -SHOT_REACH..=SHOT_REACH {
+            for dx in -SHOT_REACH..=SHOT_REACH {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                // out to the first wall, a tick's travel at a time: between ticks the shot is
+                // kept on the tile its end point rounds to, and a wall turns it only when it is
+                // entered from the tile beside it
+                let ray = Ray::new(from, [from[0] + dx, from[1] + dy]);
+                let (mut last, mut traveled, mut ticks, mut wall) = (from, 0i64, 0u32, None);
+                while wall.is_none() && traveled <= 2 * span * SUB {
+                    ticks += 1;
+                    ray_tiles(&ray, traveled, traveled + per_tick, &mut leg);
+                    for rt in leg.as_slice() {
+                        if self.is_wall(rt.tile) {
+                            wall = Some(rt.tile);
+                            break;
+                        }
+                        last = rt.tile;
+                    }
+                    if wall.is_none() {
+                        traveled += per_tick;
+                        let at = sub_to_tile(ray_point(&ray, traveled));
+                        last = [at[0] as i32, at[1] as i32];
+                    }
+                }
+                let Some(wall) = wall else { continue };
+                let (wx, wy) = (wall[0] - last[0], wall[1] - last[1]);
+                if wx.abs() + wy.abs() != 1 || self.is_wall(last) {
+                    continue;
+                }
+                let mirrored = [last[0] + if wx != 0 { -dx } else { dx }, last[1] + if wy != 0 { -dy } else { dy }];
+                ray_tiles(&Ray::new(last, mirrored), 0, span * SUB, &mut back);
+                for rt in back.as_slice() {
+                    if self.is_wall(rt.tile) {
+                        break;
+                    }
+                    if rt.tile == last || rt.tile == from {
+                        continue;
+                    }
+                    let entry = rt.entry.ceil();
+                    let took = (ticks + 1 + (entry / per_tick) as u32, entry);
+                    let i = (rt.tile[1] * self.w + rt.tile[0]) as usize;
+                    if took < flown[i] {
+                        flown[i] = took;
+                        aim[i] = [dx as i8, dy as i8];
+                    }
+                }
+            }
+        }
+        aim.into_boxed_slice()
+    }
+
+    fn reach_from(&self, from: P) -> Box<[[i8; 2]]> {
+        let n = (self.w * self.h) as usize;
+        let mut aim = vec![[0i8; 2]; n];
+        // how far off the tile's centre the kept ray passes, squared, as a fraction (num, den)
+        let mut off = vec![(i64::MAX, 1i64); n];
+        let mut buf = SightBuf::new();
+        let span = self.w.max(self.h) as i64;
+        for dy in -SHOT_REACH..=SHOT_REACH {
+            for dx in -SHOT_REACH..=SHOT_REACH {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let ray = Ray::new(from, [from[0] + dx, from[1] + dy]);
+                ray_tiles(&ray, 0, span * SUB, &mut buf);
+                for rt in buf.as_slice() {
+                    if rt.tile == from {
+                        continue;
+                    }
+                    if self.is_wall(rt.tile) {
+                        break;
+                    }
+                    let i = (rt.tile[1] * self.w + rt.tile[0]) as usize;
+                    let cross = (dx * (rt.tile[1] - from[1]) - dy * (rt.tile[0] - from[0])) as i64;
+                    let (num, den) = (cross * cross, (dx * dx + dy * dy) as i64);
+                    // nearer the centre wins; at the same distance the shorter aim
+                    let (bn, bd) = off[i];
+                    let nearer = bn == i64::MAX || num * bd < bn * den;
+                    let same = bn != i64::MAX && num * bd == bn * den;
+                    let shorter = (dx.abs() + dy.abs()) < (aim[i][0] as i32).abs() + (aim[i][1] as i32).abs();
+                    if nearer || (same && shorter) {
+                        off[i] = (num, den);
+                        aim[i] = [dx as i8, dy as i8];
+                    }
+                }
+            }
+        }
+        aim.into_boxed_slice()
+    }
+
     pub fn has_line_of_sight(&self, a: P, b: P) -> bool {
         if a == b {
             return true;
@@ -272,6 +434,24 @@ impl MapData {
     }
 }
 
+/// The `reach` tables of a map with these walls (`kind` 0) or its `bounce` tables (1): one set a
+/// process (`MapData::reach`).
+fn reach_tables<W: std::hash::Hash>(w: i32, h: i32, walls: &W, kind: u8) -> Arc<Vec<OnceLock<Box<[[i8; 2]]>>>> {
+    use std::hash::{Hash, Hasher};
+    static KEPT: std::sync::Mutex<Vec<(u64, Arc<Vec<OnceLock<Box<[[i8; 2]]>>>>)>> = std::sync::Mutex::new(Vec::new());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (w, h, kind).hash(&mut hasher);
+    walls.hash(&mut hasher);
+    let key = hasher.finish();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = kept.iter().find(|t| t.0 == key) {
+        return t.1.clone();
+    }
+    let tables: Arc<Vec<OnceLock<Box<[[i8; 2]]>>>> = Arc::new((0..(w * h).max(0) as usize).map(|_| OnceLock::new()).collect());
+    kept.push((key, tables.clone()));
+    tables
+}
+
 impl Clone for MapData {
     fn clone(&self) -> MapData {
         MapData {
@@ -283,6 +463,8 @@ impl Clone for MapData {
             pads: self.pads.clone(),
             blocked: self.blocked.clone(),
             los: self.los.iter().map(|x| AtomicU8::new(x.load(Ordering::Relaxed))).collect(),
+            reach: self.reach.clone(),
+            bounce: self.bounce.clone(),
             near: self.near.clone(),
             center: self.center,
         }

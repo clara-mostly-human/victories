@@ -180,7 +180,7 @@ fn main() {
                                     continue;
                                 }
                                 s = t;
-                                log = GameLog { seed: real.seed, z: 0, ticks: real.ticks[..at].iter().map(|k| TickLog { turns: k.turns, q: None, pol: None }).collect() };
+                                log = GameLog { seed: real.seed, z: 0, ticks: real.ticks[..at].iter().map(|k| TickLog { turns: k.turns, q: None, pol: None, guess: [None; 2] }).collect() };
                                 st[6] += 1;
                                 break;
                             }
@@ -211,7 +211,7 @@ fn main() {
                             let free = |x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle;
                             if !free(0) && !free(1) {
                                 e.step(&mut s, &[RawTurn::IDLE, RawTurn::IDLE]);
-                                log.ticks.push(TickLog { turns: [RawTurn::IDLE, RawTurn::IDLE], q: None, pol: None });
+                                log.ticks.push(TickLog { turns: [RawTurn::IDLE, RawTurn::IDLE], q: None, pol: None, guess: [None; 2] });
                                 if let Some(p) = pv.as_mut() {
                                     p.advance(&RawTurn::IDLE, &RawTurn::IDLE);
                                 }
@@ -393,7 +393,7 @@ fn main() {
                                 // --opp: the fixed side's turns are not the learner's to learn
                                 lesson[1 - me] = [0; CLASSES];
                             }
-                            log.ticks.push(TickLog { turns: pair, q, pol: Some(lesson) });
+                            log.ticks.push(TickLog { turns: pair, q, pol: Some(lesson), guess: [None; 2] });
                             let had = [s.fighters[0].power_until >= s.tick, s.fighters[1].power_until >= s.tick];
                             e.step(&mut s, &pair);
                             for x in 0..2 {
