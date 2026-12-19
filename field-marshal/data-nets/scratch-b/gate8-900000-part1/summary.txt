@@ -1,0 +1,1 @@
+gate 8 set 900000, first 60 finished games at 05:25:06Z: A 32 - B 20 - draws 8 of 60 games (A = live playbook with w128, B = live bot)
