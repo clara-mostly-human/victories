@@ -7,4 +7,5 @@ pub mod arena;
 pub mod fleet_hook;
 pub mod policy;
 pub mod session;
+pub mod store;
 pub mod tracker;

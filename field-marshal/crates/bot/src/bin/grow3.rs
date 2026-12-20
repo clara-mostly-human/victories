@@ -36,6 +36,7 @@ use victris_engine::rules::AttackKind;
 use victris_engine::geom::{DIR_VEC, SUB};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
+use marshal::store::{self, Answer, Store};
 
 struct Hsh(u64, u64);
 impl Hsh {
@@ -149,6 +150,14 @@ fn turns(e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>) {
     }
 }
 
+/// What the row mix `x` holds against every column, and the most the column mix `y` gives to
+/// any row: the game's worth lies between the two, and they meet when both mixes are right.
+fn holds_between(m: &[f64], nr: usize, nc: usize, x: &[f64], y: &[f64]) -> (f64, f64) {
+    let lo = (0..nc).map(|b| (0..nr).map(|a| x[a] * m[a * nc + b]).sum::<f64>()).fold(f64::INFINITY, f64::min);
+    let hi = (0..nr).map(|a| (0..nc).map(|b| y[b] * m[a * nc + b]).sum::<f64>()).fold(f64::NEG_INFINITY, f64::max);
+    (lo, hi)
+}
+
 /// The game with our worth `m[a * nc + b]` for our row `a` against their column `b`, neither
 /// seeing the other's choice: its worth, our best mix of rows and their best mix of columns.
 /// Solved exactly as a linear program (simplex on the column side, our mix from the duals).
@@ -199,6 +208,46 @@ fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
             return (lo, x, y);
         }
     }
+    // solved, then checked: our mix must hold the worth against every column and their mix must
+    // give no row more. A solve that fails the check is done again another way.
+    LP_COUNT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut best: Option<(f64, (f64, Vec<f64>, Vec<f64>))> = None;
+    for (way, (bland, nudge)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+        let (v, x, y) = simplex(m, nr, nc, bland, nudge);
+        let (lo, hi) = holds_between(m, nr, nc, &x, &y);
+        let gap = hi - lo;
+        if gap.is_finite() && gap <= 1e-7 && (v - lo).abs() <= 1e-6 {
+            if way > 0 {
+                LP_COUNT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return (v, x, y);
+        }
+        if gap.is_finite() && best.as_ref().map_or(true, |b| gap < b.0) {
+            best = Some((gap, ((lo + hi) / 2.0, x, y)));
+        }
+    }
+    LP_COUNT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match best {
+        Some((gap, out)) => {
+            let worst = LP_WORST.load(std::sync::atomic::Ordering::Relaxed);
+            if (gap * 1e6) as u64 > worst {
+                LP_WORST.store((gap * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            out
+        }
+        None => (0.0, vec![1.0 / nr as f64; nr], vec![1.0 / nc as f64; nc]),
+    }
+}
+
+/// Games solved by the simplex, those that needed a second way, those no way got right, and
+/// the largest gap left in one of those (millionths of an hp).
+static LP_COUNT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static LP_WORST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The simplex on the column side (our mix from the duals). `bland`: the first column that
+/// improves enters and ties leave by lowest index, which cannot go round in circles; `nudge`:
+/// each row's limit is moved by a tiny, different amount so that no two ties are exact.
+fn simplex(m: &[f64], nr: usize, nc: usize, bland: bool, nudge: bool) -> (f64, Vec<f64>, Vec<f64>) {
     let mn = m.iter().copied().fold(f64::INFINITY, f64::min);
     let shift = 1.0 - mn;
     let w = nc + nr + 1;
@@ -208,36 +257,36 @@ fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
             t[a * w + b] = m[a * nc + b] + shift;
         }
         t[a * w + nc + a] = 1.0;
-        t[a * w + w - 1] = 1.0;
+        t[a * w + w - 1] = if nudge { 1.0 + 1e-9 * (1.0 + ((a * 7919) % 1009) as f64 / 1009.0) } else { 1.0 };
     }
     for b in 0..nc {
         t[nr * w + b] = -1.0;
     }
     let mut basis: Vec<usize> = (0..nr).map(|a| nc + a).collect();
     let mut iters = 0usize;
+    let cap = 50 * (nr + nc) + 1000;
     loop {
-        // entering column: the most negative, or (after many steps, against cycling) the first
         let mut enter = None;
-        if iters < 2000 {
-            let mut best = -1e-11;
+        if bland {
+            enter = (0..w - 1).find(|j| t[nr * w + j] < -1e-9);
+        } else {
+            let mut best = -1e-9;
             for j in 0..w - 1 {
                 if t[nr * w + j] < best {
                     best = t[nr * w + j];
                     enter = Some(j);
                 }
             }
-        } else {
-            enter = (0..w - 1).find(|j| t[nr * w + j] < -1e-11);
         }
         let Some(en) = enter else { break };
         let mut leave: Option<usize> = None;
         let mut ratio = f64::INFINITY;
         for i in 0..nr {
             let v = t[i * w + en];
-            if v > 1e-12 {
-                let q = t[i * w + w - 1] / v;
-                if q < ratio - 1e-14 || (q <= ratio + 1e-14 && leave.map_or(true, |l| basis[i] < basis[l])) {
-                    ratio = q;
+            if v > 1e-9 {
+                let q = t[i * w + w - 1].max(0.0) / v;
+                if q < ratio - 1e-12 || (q <= ratio + 1e-12 && leave.map_or(true, |l| basis[i] < basis[l])) {
+                    ratio = ratio.min(q);
                     leave = Some(i);
                 }
             }
@@ -259,7 +308,7 @@ fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
         }
         basis[lv] = en;
         iters += 1;
-        if iters > 20_000 {
+        if iters > cap {
             break;
         }
     }
@@ -339,6 +388,11 @@ struct Ctx<'a> {
     budget: f64,
     max_entries: usize,
     stop: bool,
+    /// answers for the store: every solved situation at least `keep_min` ticks deep, once from
+    /// each fighter's side
+    keep: Option<Vec<(u128, Answer, u128, Digest, Option<Box<State>>)>>,
+    keep_states: bool,
+    keep_min: u32,
 }
 
 fn step(c: &mut Ctx, s: &State, ours: RawTurn, theirs: RawTurn) -> State {
@@ -355,6 +409,61 @@ fn step(c: &mut Ctx, s: &State, ours: RawTurn, theirs: RawTurn) -> State {
 }
 
 const INF: i32 = 1_000_000;
+
+/// A short description of a situation, to show two situations that share a fingerprint.
+type Digest = [i16; 58];
+fn digest(s: &State, seat: usize) -> Digest {
+    let mut d = [0i16; 58];
+    d[0] = s.tick as i16;
+    d[1] = s.zone_radius as i16;
+    d[57] = seat as i16;
+    for (i, f) in s.fighters.iter().enumerate() {
+        let power = if f.power_until == victris_engine::state::NO_BUFF { -1 } else { f.power_until - s.tick };
+        let v = [f.pos[0], f.pos[1], f.hp, f.state as i32, f.state_end - s.tick, f.cd_move, f.cd_dash, f.cd_attack[0], f.cd_attack[1], f.cd_attack[2], f.cd_attack[3], power];
+        for (j, x) in v.iter().enumerate() {
+            d[2 + i * 12 + j] = (*x).clamp(-999, 999) as i16;
+        }
+    }
+    d[26] = s.n_projectiles as i16;
+    for (i, p) in s.projectiles().iter().take(3).enumerate() {
+        let v = [p.owner as i32, p.pos[0], p.pos[1], p.target[0], p.target[1], p.traveled, p.bounces_left];
+        for (j, x) in v.iter().enumerate() {
+            d[27 + i * 7 + j] = *x as i16;
+        }
+    }
+    d[48] = s.n_areas as i16;
+    for (i, a) in s.areas().iter().take(2).enumerate() {
+        let v = [a.owner as i32, a.pos[0], a.pos[1], a.explodes_tick - s.tick];
+        for (j, x) in v.iter().enumerate() {
+            d[49 + i * 4 + j] = *x as i16;
+        }
+    }
+    d
+}
+fn digest_json(d: &Digest) -> serde_json::Value {
+    let f = |i: usize| json!({ "pos": [d[2 + i * 12], d[3 + i * 12]], "hp": d[4 + i * 12], "state": d[5 + i * 12], "state_left": d[6 + i * 12], "cd_move": d[7 + i * 12], "cd_dash": d[8 + i * 12], "cd_attack": [d[9 + i * 12], d[10 + i * 12], d[11 + i * 12], d[12 + i * 12]], "power": d[13 + i * 12] });
+    let shots: Vec<_> = (0..(d[26] as usize).min(3)).map(|i| json!({ "owner": d[27 + i * 7], "pos": [d[28 + i * 7], d[29 + i * 7]], "target": [d[30 + i * 7], d[31 + i * 7]], "traveled": d[32 + i * 7], "bounces": d[33 + i * 7] })).collect();
+    let areas: Vec<_> = (0..(d[48] as usize).min(2)).map(|i| json!({ "owner": d[49 + i * 4], "pos": [d[50 + i * 4], d[51 + i * 4]], "in": d[52 + i * 4] })).collect();
+    json!({ "tick": d[0], "zone": d[1], "seat": d[57], "f0": f(0), "f1": f(1), "n_shots": d[26], "shots": shots, "n_areas": d[48], "areas": areas })
+}
+
+/// How many turns the answers handed to the store had (16 = 16 or more).
+static MIX_SIZES: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
+
+/// Hands a solved situation to the store's list, from both fighters' sides.
+fn keep(c: &mut Ctx, s: &State, r: u32, v: f64, xs: &[(RawTurn, f32)], ys: &[(RawTurn, f32)]) {
+    if c.keep.is_none() || r < c.keep_min {
+        return;
+    }
+    for (seat, worth, mix) in [(c.x, v, xs), (1 - c.x, -v, ys)] {
+        MIX_SIZES[mix.len().min(16)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (k, sym) = store::pattern(c.e, s, seat, r);
+        if let Some(a) = Answer::of(r, worth, mix, s.fighters[seat].pos, sym) {
+            let full = if c.keep_states { Some(Box::new(*s)) } else { None };
+            c.keep.as_mut().unwrap().push((k, a, key(s, r), digest(s, seat), full));
+        }
+    }
+}
 
 /// `seat`'s turns, the likeliest best for it first (by its lead after the tick if the other
 /// idles), or the other's turns, the worst for `seat` first.
@@ -570,6 +679,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
             c.n.plain += 1;
             let xs = c.pure[c.x].get(&k).and_then(|e| e.best).map(|t| vec![(t, 1.0)]).unwrap_or_default();
             let ys = c.pure[1 - c.x].get(&k).and_then(|e| e.best).map(|t| vec![(t, 1.0)]).unwrap_or_default();
+            keep(c, s, r, lo as f64, &xs, &ys);
             c.memo.insert(k, Node { v: lo as f64, xs, ys });
             return lo as f64;
         }
@@ -784,8 +894,9 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     }
     c.n.rows_used += used_r.len() as u64;
     c.n.cols_used += used_c.len() as u64;
-    let xs = used_r.iter().zip(&x).filter(|k| *k.1 > 1e-9).map(|k| (ours[rows[*k.0]], *k.1 as f32)).collect();
-    let ys = used_c.iter().zip(&y).filter(|k| *k.1 > 1e-9).map(|k| (theirs[cols[*k.0]], *k.1 as f32)).collect();
+    let xs: Vec<(RawTurn, f32)> = used_r.iter().zip(&x).filter(|k| *k.1 > 1e-9).map(|k| (ours[rows[*k.0]], *k.1 as f32)).collect();
+    let ys: Vec<(RawTurn, f32)> = used_c.iter().zip(&y).filter(|k| *k.1 > 1e-9).map(|k| (theirs[cols[*k.0]], *k.1 as f32)).collect();
+    keep(c, s, r, v, &xs, &ys);
     c.memo.insert(k, Node { v, xs, ys });
     v
 }
@@ -928,7 +1039,7 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// and solved again. For each change: the new worth, and what the first position's answer
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
-    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false };
+    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -1042,6 +1153,25 @@ fn main() {
         return;
     }
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    // --lptest FILE: lines "MATRIX {nr, nc, m}" solved again, with what the answer really holds
+    if let Some(path) = opt("--lptest") {
+        for l in std::fs::read_to_string(&path).expect("cannot read --lptest").lines() {
+            let Some(rest) = l.strip_prefix("MATRIX ") else { continue };
+            let Ok(j) = serde_json::from_str::<serde_json::Value>(rest) else { continue };
+            let (nr, nc) = (j["nr"].as_u64().unwrap() as usize, j["nc"].as_u64().unwrap() as usize);
+            let m: Vec<f64> = j["m"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let (v, x, y) = lp_game(&m, nr, nc);
+            let (lo, hi) = holds_between(&m, nr, nc, &x, &y);
+            println!("{nr} x {nc}: worth {v:.6}, our mix holds {lo:.6}, their mix gives at most {hi:.6}, turns {} {}", x.iter().filter(|p| **p > 1e-9).count(), y.iter().filter(|p| **p > 1e-9).count());
+            for (bland, nudge) in [(false, false), (true, false), (false, true), (true, true)] {
+                let t0 = Instant::now();
+                let (v, x, y) = simplex(&m, nr, nc, bland, nudge);
+                let (lo, hi) = holds_between(&m, nr, nc, &x, &y);
+                println!("    bland {bland} nudge {nudge}: worth {v:.6}, gap {:.2e}, {:.1} ms", hi - lo, t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        return;
+    }
     let num = |name: &str, d: f64| opt(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
     let list = opt("--list").expect("--list FILES.txt");
     let ticks_path = opt("--ticks").expect("--ticks TICKS.txt");
@@ -1059,6 +1189,17 @@ fn main() {
     let (bound, plain) = (num("--bound", 0.0) > 0.0, num("--plain", 0.0) > 0.0);
     let vary_depth = num("--vary", 0.0) as u32;
     let vary_small = opt("--vary-set").map(|v| v == "small").unwrap_or(false);
+    // --store PATH: every solved situation at least --store-min ticks deep goes into the store.
+    // --lookup D with --store: nothing is added; each position is looked up (deepest answer of
+    // at most D ticks), solved afresh to that depth, and the stored answer is checked against it.
+    let store_min = num("--store-min", 2.0) as u32;
+    let lookup = num("--lookup", 0.0) as u32;
+    // fingerprint -> the first situation that had it and its worth: when a different situation
+    // comes with the same fingerprint, its worth is compared (same, other, sum of the gaps)
+    let pairs_full = args.iter().any(|a| a == "--pairs-full");
+    let first: std::sync::Mutex<HashMap<u128, (u128, f32, Digest, Option<Box<State>>)>> = std::sync::Mutex::new(HashMap::new());
+    let agree = std::sync::Mutex::new((0u64, 0u64, 0f64, 0f64));
+    let shelf = opt("--store").map(|p| std::sync::Mutex::new(Store::open(std::path::Path::new(&p)).expect("cannot open --store")));
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
     let mut order: Vec<(String, i32)> = Vec::new();
     for l in std::fs::read_to_string(&ticks_path).expect("cannot read --ticks").lines() {
@@ -1112,6 +1253,36 @@ fn main() {
                 if dist > maxdist {
                     continue;
                 }
+                if let (Some(shelf), true) = (&shelf, lookup > 0) {
+                    let hit = (1..=lookup).rev().find_map(|d| {
+                        let (k, sym) = store::pattern(e, &start, x, d);
+                        shelf.lock().unwrap().get(k).map(|a| (a, sym))
+                    });
+                    let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
+                    if let Some((a, sym)) = hit {
+                        let d = a.depth as u32;
+                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false };
+                        let v = value(&mut c, &start, d);
+                        let mix = a.mix(start.fighters[x].pos, sym);
+                        let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
+                        let now: Vec<(RawTurn, f32)> = c.memo.get(&key(&start, d)).map(|n| n.xs.clone()).unwrap_or_default();
+                        let show = |l: &Vec<(RawTurn, f32)>| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), (k.1 * 1000.0).round() / 1000.0])).collect::<Vec<_>>();
+                        line["found"] = json!(d);
+                        line["stopped"] = json!(c.stop);
+                        line["stored_worth"] = json!(a.worth);
+                        line["worth"] = json!((v * 1000.0).round() / 1000.0);
+                        line["legal"] = json!(held.is_some());
+                        line["loss"] = json!(held.map(|h| ((v - h) * 1000.0).round() / 1000.0));
+                        line["cut"] = json!(a.cut);
+                        line["stored"] = json!(show(&mix));
+                        line["solved"] = json!(show(&now));
+                        line["secs"] = json!(c.t0.elapsed().as_secs_f64());
+                    }
+                    let mut f = out.lock().unwrap();
+                    let _ = writeln!(f, "{line}");
+                    let _ = f.flush();
+                    continue;
+                }
                 if vary_depth > 0 {
                     let found = vary(e, x, &start, vary_depth, budget, max_entries, vary_small);
                     let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "shots": start.n_projectiles, "areas": start.n_areas, "vary": found });
@@ -1121,7 +1292,7 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
-                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false };
+                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full };
                     let mut rows = Vec::new();
                     let mut last = (0.0, Count::default());
                     for d in 1..=max {
@@ -1148,6 +1319,63 @@ fn main() {
                         }));
                         last = (now, c.n.clone());
                     }
+                    // what was solved goes into the store (a solve cut short adds only what it finished)
+                    if let (Some(shelf), Some(list)) = (&shelf, c.keep.take()) {
+                        let mut st = shelf.lock().unwrap();
+                        let (offered, mut added) = (list.len(), 0usize);
+                        let (mut same, mut other) = (0u64, 0u64);
+                        let mut seen = first.lock().unwrap();
+                        let mut tally = agree.lock().unwrap();
+                        for (k, a, exact, dg, whole_state) in &list {
+                            if st.put(*k, a).expect("cannot write the store") {
+                                added += 1;
+                            }
+                            match seen.get(k) {
+                                None => {
+                                    seen.insert(*k, (*exact, a.worth, *dg, whole_state.clone()));
+                                }
+                                Some((e0, w0, d0, s0)) if e0 != exact => {
+                                    let gap = (a.worth - w0).abs() as f64;
+                                    if gap < 0.011 {
+                                        same += 1;
+                                    } else {
+                                        other += 1;
+                                        if let (Some(a0), Some(b0), true) = (s0, whole_state, tally.1 + other <= 6) {
+                                            eprintln!("FIRST {:?}\nSECOND {:?}", a0, b0);
+                                            for st in [&**a0, &**b0] {
+                                                let x = dg[57] as usize;
+                                                let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+                                                turns(e, st, x, &mut ours);
+                                                turns(e, st, 1 - x, &mut theirs);
+                                                let mut m = Vec::new();
+                                                for o in &ours {
+                                                    for t in &theirs {
+                                                        let mut s1 = *st;
+                                                        let mut pair = [RawTurn::IDLE; 2];
+                                                        pair[x] = *o;
+                                                        pair[1 - x] = *t;
+                                                        e.step(&mut s1, &pair);
+                                                        m.push((lead(&s1, x) - lead(st, x)) as f64);
+                                                    }
+                                                }
+                                                let (v, _, _) = lp_game(&m, ours.len(), theirs.len());
+                                                eprintln!("MATRIX {}", json!({ "nr": ours.len(), "nc": theirs.len(), "v": v, "m": m }));
+                                            }
+                                        }
+                                        if tally.1 + other <= 60 {
+                                            eprintln!("{}", json!({ "pair": [digest_json(d0), digest_json(dg)], "worth": [w0, a.worth], "depth": a.depth, "g": stem }));
+                                        }
+                                        tally.2 += gap;
+                                        tally.3 = tally.3.max(gap);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        tally.0 += same;
+                        tally.1 += other;
+                        rows.push(json!({ "store": { "offered": offered, "added": added, "size": st.len(), "same_worth": same, "other_worth": other } }));
+                    }
                     rows
                 };
                 let rows = run(full, max);
@@ -1160,4 +1388,15 @@ fn main() {
         }
     });
     let _ = order;
+    eprintln!("games solved by the simplex {}, needed a second way {}, not right by any way {} (largest gap left {:.6} hp)", LP_COUNT[0].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[1].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[2].load(std::sync::atomic::Ordering::Relaxed), LP_WORST.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+    if let Some(shelf) = &shelf {
+        let mut st = shelf.lock().unwrap();
+        if lookup == 0 {
+            st.merge().expect("cannot merge the store");
+        }
+        eprintln!("store: {} records", st.len());
+        let t = agree.lock().unwrap();
+        eprintln!("different situations with one fingerprint: same worth {}, other worth {} (mean gap {:.2} hp, largest {:.1})", t.0, t.1, if t.1 > 0 { t.2 / t.1 as f64 } else { 0.0 }, t.3);
+        eprintln!("turns in an answer: {:?}", MIX_SIZES.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>());
+    }
 }
