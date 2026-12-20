@@ -86,6 +86,7 @@ impl TrackStats {
     }
 }
 
+#[derive(Clone)]
 pub struct Tracker {
     pub engine: Engine,
     /// our fighter index (0 or 1)
