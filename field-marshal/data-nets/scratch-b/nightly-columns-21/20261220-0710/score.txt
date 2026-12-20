@@ -1,0 +1,3 @@
+   generation 1: 400 lesson games (ARENA_SETUP=/Volumes/Projects/victris/data/az/nightly-columns-21/starts/20261220-0710.az ARENA_SETUP_SHARE=0.5) (4873 s, training 15 s): A 179 - B 186 - draws 35 of 400 games | A scores 49.1% (95% interval 44.4% to 53.8%)
+   generation 2: 400 lesson games (ARENA_SETUP=/Volumes/Projects/victris/data/az/nightly-columns-21/starts/20261220-0710.az ARENA_SETUP_SHARE=0.5) (4273 s, training 26 s): A 190 - B 187 - draws 23 of 400 games | A scores 50.4% (95% interval 45.6% to 55.1%)
+   generation 3: 400 lesson games (ARENA_SETUP=/Volumes/Projects/victris/data/az/nightly-columns-21/starts/20261220-0710.az ARENA_SETUP_SHARE=0.5) (4589 s, training 32 s): A 180 - B 191 - draws 29 of 400 games | A scores 48.6% (95% interval 43.9% to 53.3%)
