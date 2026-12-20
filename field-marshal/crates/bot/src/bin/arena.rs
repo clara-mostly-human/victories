@@ -36,6 +36,12 @@ fn main() {
         "A {} - B {} - draws {} of {} games | A scores {:.1}% (95% interval {:.1}% to {:.1}%)",
         t.a_wins, t.b_wins, t.draws, t.games, 100.0 * score, 100.0 * (score - half), 100.0 * (score + half)
     );
+    {
+        let n = marshal::arena::STEPINS.load(std::sync::atomic::Ordering::Relaxed);
+        if n > 0 {
+            println!("step-in shots sent by the test rule: {} ({:.1} a game)", n, n as f64 / t.games.max(1) as f64);
+        }
+    }
     println!(
         "avg {} ticks a game | {:.0} games/s on {threads} threads ({:.0} bot decisions/s, {:.1}M engine ticks/s inside decisions) | tracker mismatches {}",
         t.ticks / t.games.max(1) as u64,

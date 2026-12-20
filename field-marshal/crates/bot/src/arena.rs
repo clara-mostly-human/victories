@@ -26,6 +26,32 @@ pub struct GameResult {
     pub stats: [[u32; 10]; 2],
 }
 
+/// How many turns ARENA_STEPIN replaced (all games of the process).
+pub static STEPINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The shot at the other fighter's own tile that lands this tick if it stands still: fired from
+/// where fighter `i` stands, or after one step. None when there is none (gun not ready, too far).
+pub fn stepin_shot(e: &Engine, s: &victris_engine::State, i: usize) -> Option<RawTurn> {
+    use victris_engine::rules::AttackKind;
+    let o = 1 - i;
+    let ranged = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. }))? as u8;
+    let target = s.fighters[o].pos;
+    // what the tick does to them with nobody acting (zone, shots already in flight)
+    let mut base = *s;
+    e.step(&mut base, &[RawTurn::IDLE; 2]);
+    for mv in std::iter::once(RawTurn::IDLE).chain((0..8u8).map(RawTurn::step)) {
+        let t = mv.with_attack(ranged, target);
+        let mut st = *s;
+        let mut pair = [RawTurn::IDLE; 2];
+        pair[i] = t;
+        e.step(&mut st, &pair);
+        if st.fighters[o].hp < base.fighters[o].hp {
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Plays one game. `books[i]` is the playbook of fighter index `i`.
 pub fn play(engine: &Engine, seed: i64, books: [&Playbook; 2]) -> GameResult {
     play_with(engine, seed, [Some(books[0]), Some(books[1])])
@@ -193,7 +219,22 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = if oracle { Some(s) } else { None });
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
-            let d = decide(&trackers[i], &view, book);
+            let mut d = decide(&trackers[i], &view, book);
+            // ARENA_STEPIN=name: a TEST / training opponent, never a live bot. Whenever a shot at the
+            // tile the other fighter stands on would land THIS tick if it stood still (from where
+            // we stand, or after one step: movement resolves before attacks), that playbook sends
+            // it in place of its own turn. ARENA_STEPIN_P=0.5: only with that chance.
+            if view.enemy.is_some() && std::env::var("ARENA_STEPIN").map(|n| n == book.name).unwrap_or(false) {
+                if let Some(t) = stepin_shot(engine, &s, i) {
+                    let p: f64 = std::env::var("ARENA_STEPIN_P").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                    // a cheap draw that differs by game and tick
+                    let u = (((seed as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (s.tick as u64).wrapping_mul(0xBF58476D1CE4E5B9)) >> 11) as f64 / (1u64 << 53) as f64;
+                    if u < p {
+                        d.turn = t;
+                        STEPINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
                 && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
             {
