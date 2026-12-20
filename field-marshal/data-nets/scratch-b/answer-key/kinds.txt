@@ -1,0 +1,42 @@
+== arena-21: 320 games, 110630 ticks; 2260 moments with a lead drop of 10+ hp in the next 20 ticks (first of each 20-tick stretch); ticks with a drop of 4+: 31251
+ # moments mean drop   rate  kind (distance, sight, powered, guns ready us/them R=ready S=spent, nearest pad up or within 20 ticks)
+ 1      98      13.5   1.1%  d3-4 seen pw-none gun-RR pad-none
+ 2      81      13.4  13.5%  d0-2 seen pw-none gun-SR pad-none
+ 3      53      13.3   2.0%  d3-4 seen pw-none gun-SS pad-none
+ 4      48      23.1   2.5%  d3-4 seen pw-none gun-RR health-soon-them-nearer
+ 5      48      13.5   1.4%  d3-4 seen pw-none gun-SR pad-none
+ 6      47      15.8   0.9%  d3-4 seen pw-none gun-RR health-up-us-nearer
+ 7      39      18.5   1.9%  d3-4 seen pw-none gun-RR health-soon-us-nearer
+ 8      39      13.7   1.9%  d5-7 seen pw-none gun-SS pad-none
+ 9      33      13.5   2.4%  d0-2 seen pw-none gun-SS pad-none
+10      31      22.6   5.9%  d8+ hidden pw-both gun-RR health-up-them-nearer
+   rate = share of all ticks of that kind that start such a drop; top 10 cover 517 of 2260 moments, 408 kinds seen
+
+== columns-21: 325 games, 100693 ticks; 2319 moments with a lead drop of 10+ hp in the next 20 ticks (first of each 20-tick stretch); ticks with a drop of 4+: 33678
+ # moments mean drop   rate  kind (distance, sight, powered, guns ready us/them R=ready S=spent, nearest pad up or within 20 ticks)
+ 1      68      19.9   7.0%  d8+ hidden pw-none gun-RS health-soon-them-nearer
+ 2      36      14.9   3.1%  d8+ hidden pw-none gun-RS pad-none
+ 3      35      14.7   4.7%  d0-2 seen pw-none gun-SS pad-none
+ 4      35      13.8   1.7%  d5-7 hidden pw-none gun-RS pad-none
+ 5      32      14.6   2.0%  d3-4 hidden pw-none gun-RS pad-none
+ 6      30      19.5   2.4%  d5-7 hidden pw-none gun-RS health-up-them-nearer
+ 7      29      20.9   6.6%  d8+ hidden pw-none gun-RS health-soon-us-nearer
+ 8      27      12.3   2.0%  d3-4 seen pw-none gun-SS pad-none
+ 9      26      16.8   3.3%  d3-4 seen pw-none gun-SS health-up-them-nearer
+10      26      19.3   2.2%  d8+ hidden pw-none gun-RS health-up-them-nearer
+   rate = share of all ticks of that kind that start such a drop; top 10 cover 344 of 2319 moments, 536 kinds seen
+
+== pillars-21: 323 games, 119083 ticks; 2455 moments with a lead drop of 10+ hp in the next 20 ticks (first of each 20-tick stretch); ticks with a drop of 4+: 37266
+ # moments mean drop   rate  kind (distance, sight, powered, guns ready us/them R=ready S=spent, nearest pad up or within 20 ticks)
+ 1      42      18.4   2.1%  d8+ hidden pw-none gun-RS health-up-them-nearer
+ 2      34      14.8   2.4%  d3-4 seen pw-none gun-SS pad-none
+ 3      34      15.4   2.1%  d5-7 hidden pw-none gun-RS health-up-them-nearer
+ 4      32      22.0   4.4%  d8+ hidden pw-none gun-RS health-soon-them-nearer
+ 5      32      18.2   2.4%  d5-7 hidden pw-them gun-RS health-up-them-nearer
+ 6      31      19.1   6.7%  d0-2 seen pw-none gun-SS health-up-them-nearer
+ 7      30      14.0   4.5%  d0-2 seen pw-none gun-SS pad-none
+ 8      30      19.6   2.6%  d3-4 hidden pw-them gun-RS health-up-them-nearer
+ 9      30      17.2   2.1%  d3-4 hidden pw-none gun-RS health-up-them-nearer
+10      29      14.4   2.3%  d5-7 seen pw-none gun-SS pad-none
+   rate = share of all ticks of that kind that start such a drop; top 10 cover 324 of 2455 moments, 548 kinds seen
+
