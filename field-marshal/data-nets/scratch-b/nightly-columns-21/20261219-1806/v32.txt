@@ -1,0 +1,5 @@
+A 568 - B 417 - draws 15 of 1000 games | A scores 57.6% (95% interval 54.5% to 60.6%)
+avg 257 ticks a game | 9 games/s on 3 threads (4437 bot decisions/s, 0.2M engine ticks/s inside decisions) | tracker mismatches 8
+A a game: dealt ranged 99, frost 10, repulsor 20, slam 33; zone taken 1; bursts thrown 8.2, dashes 8.2, shots 32.4, power pads 1.60, health pads 1.80
+B a game: dealt ranged 88, frost 12, repulsor 19, slam 33; zone taken 2; bursts thrown 7.3, dashes 8.7, shots 31.8, power pads 1.29, health pads 1.83
+guesses at the hidden opponent: 167 ticks a game decided over them, 2.5 guesses a tick; weight on the tile it really stood on 48%; likeliest guess right 57%, within one tile 84%; the standing ghost right 25%, within one tile 68%
