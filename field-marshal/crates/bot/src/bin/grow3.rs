@@ -1361,6 +1361,34 @@ fn main() {
                                                 let (v, _, _) = lp_game(&m, ours.len(), theirs.len());
                                                 eprintln!("MATRIX {}", json!({ "nr": ours.len(), "nc": theirs.len(), "v": v, "m": m }));
                                             }
+                                            // the same pair of turns played in both (carried over through the
+                                            // fingerprint's mirror): where the tick's result differs
+                                            let seat = dg[57] as usize;
+                                            let (oa, ob) = (a0.fighters[seat].pos, b0.fighters[seat].pos);
+                                            let (sa, sb) = (store::pattern(e, a0, seat, a.depth as u32).1, store::pattern(e, b0, seat, a.depth as u32).1);
+                                            let over = |t: &RawTurn| store::pack(t, oa, sa).map(|w| store::unpack(w, ob, sb));
+                                            let (mut l0, mut l1) = (Vec::new(), Vec::new());
+                                            turns(e, a0, 0, &mut l0);
+                                            turns(e, a0, 1, &mut l1);
+                                            let (mut m0, mut m1) = (Vec::new(), Vec::new());
+                                            turns(e, b0, 0, &mut m0);
+                                            turns(e, b0, 1, &mut m1);
+                                            let missing = l0.iter().filter(|t| over(t).map(|u| !m0.contains(&u)).unwrap_or(true)).count() + l1.iter().filter(|t| over(t).map(|u| !m1.contains(&u)).unwrap_or(true)).count();
+                                            eprintln!("MIRROR {:?} {:?}: turns {} + {} v {} + {}, turns of the first with no twin in the second {}", sa, sb, l0.len(), l1.len(), m0.len(), m1.len(), missing);
+                                            let mut shown = 0;
+                                            for t0 in &l0 {
+                                                for t1 in &l1 {
+                                                    let (Some(u0), Some(u1)) = (over(t0), over(t1)) else { continue };
+                                                    let (mut s1, mut s2) = (**a0, **b0);
+                                                    e.step(&mut s1, &[*t0, *t1]);
+                                                    e.step(&mut s2, &[u0, u1]);
+                                                    let (ha, hb) = ([s1.fighters[0].hp, s1.fighters[1].hp], [s2.fighters[0].hp, s2.fighters[1].hp]);
+                                                    if ha != hb && shown < 6 {
+                                                        shown += 1;
+                                                        eprintln!("DIFF {} | {} -> hp {:?} at {:?} {:?}; twin {} | {} -> hp {:?} at {:?} {:?}", marshal::session::turn_json(a0.tick, t0, e), marshal::session::turn_json(a0.tick, t1, e), ha, s1.fighters[0].pos, s1.fighters[1].pos, marshal::session::turn_json(a0.tick, &u0, e), marshal::session::turn_json(a0.tick, &u1, e), hb, s2.fighters[0].pos, s2.fighters[1].pos);
+                                                    }
+                                                }
+                                            }
                                         }
                                         if tally.1 + other <= 60 {
                                             eprintln!("{}", json!({ "pair": [digest_json(d0), digest_json(dg)], "worth": [w0, a.worth], "depth": a.depth, "g": stem }));

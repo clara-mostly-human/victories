@@ -6,8 +6,9 @@
 //!   - walls, map edge, zone edge and pads within `NEAR` tiles of either fighter,
 //!   - each fighter's hits left (not its exact hp), state and timers (a timer that cannot
 //!     come ready within the solved ticks is one value),
-//!   - shots in the air that are within `SHOT_NEAR` tiles of the fighter they can hit and
-//!     flying at it (or can still bounce), and frost about to land near a fighter.
+//!   - shots in the air within `SHOT_NEAR` tiles of the fighter they can hit, and those flying
+//!     at it (or able to bounce) from as far as they travel in the solved ticks on top of that;
+//!     frost about to land near a fighter.
 //! Where the fight is on the map, exact hp, and shots flying away are left out. The four
 //! mirror images of a position (as it is, mirrored in x, in y, in both) share one fingerprint;
 //! `pattern` also returns the mirror that was used, and the answer's turns are kept in that
@@ -32,7 +33,7 @@ use victris_engine::{Engine, State};
 
 /// Tiles around each fighter whose walls, zone edge and pads are part of the fingerprint.
 pub const NEAR: i32 = 3;
-/// A shot in the air counts when it is this close to the fighter it can hit.
+/// A shot in the air counts when it is this close to the fighter it can hit (see `print`).
 pub const SHOT_NEAR: i32 = 4;
 /// hp one shot takes: hp is kept as hits left.
 pub const HIT: i32 = 12;
@@ -42,7 +43,7 @@ pub const PARTS: usize = 8;
 pub const RECORD: usize = 32;
 const MAGIC: &[u8; 8] = b"VSTORE01";
 /// Changes whenever `pattern` does, so an old file is never read with a new fingerprint.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// A mirror of the map about a fighter: the signs of x and y.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -158,9 +159,12 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
         let victim = s.fighters[1 - p.owner as usize].pos;
         let (dir, to) = (sub(p.target, p.origin), sub(victim, p.pos));
         let toward = dir[0] * to[0] + dir[1] * to[1] > 0;
-        // (a shot on or beside the fighter counts whichever way it flies)
+        // A shot within `SHOT_NEAR` counts whichever way it flies (a dash or a push can carry
+        // the fighter into it); one flying at the fighter, or with a bounce left, counts from as
+        // far as it can travel in the solved ticks on top of that.
         let near = cheb(p.pos, victim);
-        if near > SHOT_NEAR || (near > 1 && !(toward || p.bounces_left > 0)) {
+        let reach = SHOT_NEAR + p.speed.max(1) * di;
+        if near > reach || (near > SHOT_NEAR && !(toward || p.bounces_left > 0)) {
             continue;
         }
         let (a, b) = (t.v(sub(p.origin, o)), t.v(sub(p.target, o)));
