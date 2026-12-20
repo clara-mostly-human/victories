@@ -1,0 +1,1 @@
+traps columns-21: 118 replays read, 118 of this map; 0 wall slams, 0 hidden hits, 0 pads taken, 2726 cuts by the clock; 2726 positions in /Volumes/Projects/victris/data/az/nightly-columns-21/starts/20261220-0006.az
