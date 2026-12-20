@@ -1,0 +1,1 @@
+traps arena-21: 48 replays read, 48 of this map; 0 wall slams, 0 hidden hits, 0 pads taken, 919 cuts by the clock; 919 positions in /Volumes/Projects/victris/data/az/nightly-arena-21/starts/20261220-0338.az
