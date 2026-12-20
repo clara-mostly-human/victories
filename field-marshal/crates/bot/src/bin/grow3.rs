@@ -1,0 +1,1163 @@
+//! grow3: what a position is worth over the next ticks when NEITHER fighter knows the other's
+//! turn (each situation is a game between the two turn lists, solved with its true odds), the
+//! horizon grown one tick at a time.
+//!
+//!   grow3 --list FILES.txt --ticks TICKS.txt --vs NAME --out OUT.jsonl [--max 15] [--budget 100]
+//!         [--mode drop|full] [--merge 1] [--waste 1] [--check D] [--threads T] [--maxdist 99]
+//!
+//! Worth = the change in hp lead over the window, nothing after.
+//! --mode full: every pair of turns at every situation.
+//! --mode drop: moves that are certain never to be chosen are left out, three ways:
+//!   1. --merge: two turns of one fighter that lead to the same situation against every turn
+//!      of the other are one turn;
+//!   2. --waste: a turn that leads to the same situations as another, only with its own timers
+//!      no shorter, is left out (more of your own moves ready is never worse for you);
+//!   3. a situation is first solved with the turns each side used one tick shallower; then every
+//!      turn left out is tested against the answer, the best one that does better is put back
+//!      and it is solved again, until none does better. The answer is then that of every pair.
+//! A situation reached twice is looked up, not solved again.
+//! --check D: also solves with --mode full down to D ticks and reports the difference.
+//! --bound 1: a left-out turn is thrown out without solving it when, against the one turn the
+//!   other side answers with, its ceiling (we know their turns from there on) is not over the
+//!   answer; the same for their turns with the floor (they know ours).
+//! --plain 1: where floor and ceiling of a situation agree, that is its worth; no game is solved.
+//! --vary D [--vary-set small]: the pattern test. Each position is solved D ticks deep, then one
+//!   detail is changed at a time (the map's mirrors and turns, the whole fight shifted, hp, each
+//!   shot or frost in the air taken out) and it is solved again; reported per change: the new
+//!   worth and what the first answer, moved with the change, loses there (0 = still right).
+
+use serde_json::json;
+use std::collections::HashMap;
+use std::io::Write;
+use std::time::Instant;
+use victris_engine::pvnet::turns_full;
+use victris_engine::replay::parse_replay;
+use victris_engine::rules::AttackKind;
+use victris_engine::geom::{DIR_VEC, SUB};
+use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
+use victris_engine::{Engine, State};
+
+struct Hsh(u64, u64);
+impl Hsh {
+    #[inline]
+    fn add(&mut self, x: i64) {
+        let x = x as u64;
+        self.0 = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        self.1 = (self.1.rotate_left(31) ^ x.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x1656_67B1_9E37_79F9);
+    }
+    fn out(&self) -> u128 {
+        ((self.0 as u128) << 64) | self.1 as u128
+    }
+}
+
+const NCD: usize = 8;
+type Cds = [i16; NCD];
+
+/// Everything that decides what can still happen in `r` ticks, in two parts: all of it but
+/// the fighters' own timers (move, dash, shout, attacks), and those timers per fighter. A timer
+/// that runs past the horizon is one value (with `r` ticks to go it can never come ready).
+fn parts(s: &State, r: u32) -> (u128, [Cds; 2]) {
+    let mut h = Hsh(0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344);
+    let ri = r as i32;
+    h.add(r as i64);
+    h.add(s.tick as i64);
+    h.add(s.zone_radius as i64);
+    h.add(match s.result {
+        None => -1,
+        Some(m) => m.winner.map(|w| w as i64 + 1).unwrap_or(0),
+    });
+    let mut cds = [[0i16; NCD]; 2];
+    for (i, f) in s.fighters.iter().enumerate() {
+        let cd = |v: i32| v.clamp(0, ri) as i16;
+        let until = |v: i32| (v - s.tick).clamp(-1, ri + 1);
+        let power = if f.power_until == victris_engine::state::NO_BUFF { -2 } else { until(f.power_until) };
+        for v in [f.pos[0], f.pos[1], f.hp, f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32, f.alive as i32, power] {
+            h.add(v as i64);
+        }
+        cds[i][0] = cd(f.cd_move);
+        cds[i][1] = cd(f.cd_dash);
+        cds[i][2] = cd(f.cd_shout);
+        for (j, c) in f.cd_attack.iter().enumerate() {
+            cds[i][3 + j] = cd(*c);
+        }
+    }
+    h.add(s.n_projectiles as i64);
+    for p in s.projectiles() {
+        for v in [p.owner as i32, p.attack as i32, p.origin[0], p.origin[1], p.target[0], p.target[1], p.traveled, p.max_travel, p.exact_pos[0], p.exact_pos[1], p.speed, p.damage, p.bounces_left] {
+            h.add(v as i64);
+        }
+    }
+    h.add(s.n_areas as i64);
+    for a in s.areas() {
+        for v in [a.owner as i32, a.attack as i32, a.pos[0], a.pos[1], a.origin[0], a.origin[1], a.launched_tick, a.explodes_tick, a.radius, a.damage, a.slow] {
+            h.add(v as i64);
+        }
+    }
+    for p in &s.pads {
+        h.add(p.available as i64);
+        h.add(if p.available { 0 } else { (p.respawn_tick - s.tick).clamp(-1, ri + 2) as i64 });
+    }
+    (h.out(), cds)
+}
+
+fn whole(base: u128, cds: &[Cds; 2]) -> u128 {
+    let mut h = Hsh((base >> 64) as u64, base as u64);
+    for c in cds {
+        for v in c {
+            h.add(*v as i64);
+        }
+    }
+    h.out()
+}
+
+fn key(s: &State, r: u32) -> u128 {
+    let (b, c) = parts(s, r);
+    whole(b, &c)
+}
+
+fn lead(s: &State, x: usize) -> i32 {
+    s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0)
+}
+
+/// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
+/// step to this tick.
+fn turns(e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>) {
+    turns_full(e, s, seat, &[None; 3], 2, out);
+    let o = 1 - seat;
+    let at = s.fighters[o].pos;
+    let mut reach = Vec::new();
+    for d in 0..8u8 {
+        let mut s1 = *s;
+        let mut alone = [RawTurn::IDLE; 2];
+        alone[o] = RawTurn::step(d);
+        e.step(&mut s1, &alone);
+        let p = s1.fighters[o].pos;
+        if p != at && !reach.contains(&p) {
+            reach.push(p);
+        }
+    }
+    let n = out.len();
+    for i in 0..n {
+        let t = out[i];
+        if let AttackIn::Named { attack, target: TargetIn::Tile(p) } = t.attack {
+            if p == at && matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }) {
+                for q in &reach {
+                    out.push(RawTurn { attack: AttackIn::Named { attack, target: TargetIn::Tile(*q) }, ..t });
+                }
+            }
+        }
+    }
+}
+
+/// The game with our worth `m[a * nc + b]` for our row `a` against their column `b`, neither
+/// seeing the other's choice: its worth, our best mix of rows and their best mix of columns.
+/// Solved exactly as a linear program (simplex on the column side, our mix from the duals).
+fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
+    if nr == 1 {
+        let (mut b, mut v) = (0, f64::INFINITY);
+        for j in 0..nc {
+            if m[j] < v {
+                (b, v) = (j, m[j]);
+            }
+        }
+        let mut y = vec![0.0; nc];
+        y[b] = 1.0;
+        return (v, vec![1.0], y);
+    }
+    if nc == 1 {
+        let (mut a, mut v) = (0, f64::NEG_INFINITY);
+        for i in 0..nr {
+            if m[i] > v {
+                (a, v) = (i, m[i]);
+            }
+        }
+        let mut x = vec![0.0; nr];
+        x[a] = 1.0;
+        return (v, x, vec![1.0]);
+    }
+    // a row that holds its worth against every column, met by a column that gives no more to
+    // any row: the answer without mixing
+    {
+        let (mut lo, mut la) = (f64::NEG_INFINITY, 0);
+        for a in 0..nr {
+            let v = m[a * nc..(a + 1) * nc].iter().copied().fold(f64::INFINITY, f64::min);
+            if v > lo {
+                (lo, la) = (v, a);
+            }
+        }
+        let (mut hi, mut hb) = (f64::INFINITY, 0);
+        for b in 0..nc {
+            let v = (0..nr).map(|a| m[a * nc + b]).fold(f64::NEG_INFINITY, f64::max);
+            if v < hi {
+                (hi, hb) = (v, b);
+            }
+        }
+        if hi - lo <= 1e-12 {
+            let (mut x, mut y) = (vec![0.0; nr], vec![0.0; nc]);
+            x[la] = 1.0;
+            y[hb] = 1.0;
+            return (lo, x, y);
+        }
+    }
+    let mn = m.iter().copied().fold(f64::INFINITY, f64::min);
+    let shift = 1.0 - mn;
+    let w = nc + nr + 1;
+    let mut t = vec![0.0f64; (nr + 1) * w];
+    for a in 0..nr {
+        for b in 0..nc {
+            t[a * w + b] = m[a * nc + b] + shift;
+        }
+        t[a * w + nc + a] = 1.0;
+        t[a * w + w - 1] = 1.0;
+    }
+    for b in 0..nc {
+        t[nr * w + b] = -1.0;
+    }
+    let mut basis: Vec<usize> = (0..nr).map(|a| nc + a).collect();
+    let mut iters = 0usize;
+    loop {
+        // entering column: the most negative, or (after many steps, against cycling) the first
+        let mut enter = None;
+        if iters < 2000 {
+            let mut best = -1e-11;
+            for j in 0..w - 1 {
+                if t[nr * w + j] < best {
+                    best = t[nr * w + j];
+                    enter = Some(j);
+                }
+            }
+        } else {
+            enter = (0..w - 1).find(|j| t[nr * w + j] < -1e-11);
+        }
+        let Some(en) = enter else { break };
+        let mut leave: Option<usize> = None;
+        let mut ratio = f64::INFINITY;
+        for i in 0..nr {
+            let v = t[i * w + en];
+            if v > 1e-12 {
+                let q = t[i * w + w - 1] / v;
+                if q < ratio - 1e-14 || (q <= ratio + 1e-14 && leave.map_or(true, |l| basis[i] < basis[l])) {
+                    ratio = q;
+                    leave = Some(i);
+                }
+            }
+        }
+        let Some(lv) = leave else { break };
+        let p = t[lv * w + en];
+        for j in 0..w {
+            t[lv * w + j] /= p;
+        }
+        for i in 0..=nr {
+            if i != lv {
+                let f = t[i * w + en];
+                if f != 0.0 {
+                    for j in 0..w {
+                        t[i * w + j] -= f * t[lv * w + j];
+                    }
+                }
+            }
+        }
+        basis[lv] = en;
+        iters += 1;
+        if iters > 20_000 {
+            break;
+        }
+    }
+    let total = t[nr * w + w - 1];
+    let v = 1.0 / total;
+    let mut y = vec![0.0; nc];
+    for (i, b) in basis.iter().enumerate() {
+        if *b < nc {
+            y[*b] = (t[i * w + w - 1] * v).max(0.0);
+        }
+    }
+    let mut x: Vec<f64> = (0..nr).map(|a| (t[nr * w + nc + a] * v).max(0.0)).collect();
+    let (sx, sy): (f64, f64) = (x.iter().sum(), y.iter().sum());
+    x.iter_mut().for_each(|p| *p /= sx);
+    y.iter_mut().for_each(|p| *p /= sy);
+    (v - shift, x, y)
+}
+
+struct Node {
+    v: f64,
+    xs: Vec<(RawTurn, f32)>,
+    ys: Vec<(RawTurn, f32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Pair {
+    k: u128,
+    g: i32,
+    c: [Cds; 2],
+}
+
+#[derive(Default, Clone)]
+struct Count {
+    nodes: u64,
+    hits: u64,
+    steps: u64,
+    kids: u64,
+    lps: u64,
+    rows: u64,
+    cols: u64,
+    rows_merged: u64,
+    cols_merged: u64,
+    rows_used: u64,
+    cols_used: u64,
+    put_back: u64,
+    /// left-out turns thrown out by the floor or ceiling without solving them, and those solved
+    cut: u64,
+    tested: u64,
+    /// situations where floor and ceiling agree (no game to solve)
+    plain: u64,
+    pure_nodes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PEntry {
+    v: i32,
+    /// 0 exact, 1 at least v, 2 at most v
+    flag: u8,
+    best: Option<RawTurn>,
+}
+
+struct Ctx<'a> {
+    e: &'a Engine,
+    x: usize,
+    full: bool,
+    merge: bool,
+    waste: bool,
+    /// throw out left-out turns by the floor (they know our turn) and ceiling (we know theirs)
+    bound: bool,
+    /// where floor and ceiling agree, take that as the answer without solving the game
+    plain: bool,
+    /// per fighter: what it can guarantee when the other answers knowing its turn
+    pure: [HashMap<u128, PEntry>; 2],
+    memo: HashMap<u128, Node>,
+    n: Count,
+    t0: Instant,
+    budget: f64,
+    max_entries: usize,
+    stop: bool,
+}
+
+fn step(c: &mut Ctx, s: &State, ours: RawTurn, theirs: RawTurn) -> State {
+    let mut st = *s;
+    let mut pair = [RawTurn::IDLE; 2];
+    pair[c.x] = ours;
+    pair[1 - c.x] = theirs;
+    c.e.step(&mut st, &pair);
+    c.n.steps += 1;
+    if c.n.steps & 0x3FFF == 0 && (c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries) {
+        c.stop = true;
+    }
+    st
+}
+
+const INF: i32 = 1_000_000;
+
+/// `seat`'s turns, the likeliest best for it first (by its lead after the tick if the other
+/// idles), or the other's turns, the worst for `seat` first.
+fn ordered(c: &mut Ctx, s: &State, seat: usize, whose: usize) -> Vec<RawTurn> {
+    let mut v = Vec::new();
+    turns(c.e, s, whose, &mut v);
+    let mut scored: Vec<(i32, RawTurn)> = v
+        .into_iter()
+        .map(|t| {
+            let st = if whose == c.x { step(c, s, t, RawTurn::IDLE) } else { step(c, s, RawTurn::IDLE, t) };
+            (lead(&st, seat), t)
+        })
+        .collect();
+    if whose == seat {
+        scored.sort_by_key(|k| -k.0);
+    } else {
+        scored.sort_by_key(|k| k.0);
+    }
+    scored.into_iter().map(|k| k.1).collect()
+}
+
+/// The change in its hp lead `seat` can guarantee from `s` over `r` ticks when the other
+/// answers each tick knowing its turn. Every turn of both is tried; an answer is skipped only
+/// when it cannot change the result. Exact inside (alpha, beta); at or under alpha it says
+/// "no more than", at or over beta "at least". For us this is a floor under the true-odds
+/// worth; for them, with the sign turned, a ceiling over it.
+fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i32 {
+    if r == 0 || s.result.is_some() || c.stop {
+        return 0;
+    }
+    let k = key(s, r);
+    let mut hint = None;
+    if let Some(e) = c.pure[seat].get(&k) {
+        if e.flag == 0 || (e.flag == 1 && e.v >= beta) || (e.flag == 2 && e.v <= alpha) {
+            return e.v;
+        }
+        hint = e.best;
+    }
+    c.n.pure_nodes += 1;
+    let mut mine = ordered(c, s, seat, seat);
+    if let Some(h) = hint {
+        if let Some(i) = mine.iter().position(|m| *m == h) {
+            let m = mine.remove(i);
+            mine.insert(0, m);
+        }
+    }
+    let theirs = ordered(c, s, seat, 1 - seat);
+    let here = lead(s, seat);
+    let (mut best, mut best_turn, mut a) = (-INF, None, alpha);
+    let mut seen: std::collections::HashSet<u128> = std::collections::HashSet::new();
+    for m in mine {
+        let mut kids: Vec<State> = theirs.iter().map(|t| if seat == c.x { step(c, s, m, *t) } else { step(c, s, *t, m) }).collect();
+        kids.sort_by_key(|st| lead(st, seat));
+        let mut v = INF;
+        seen.clear();
+        for st in &kids {
+            let d = lead(st, seat) - here;
+            if r == 1 {
+                v = d;
+                break;
+            }
+            if !seen.insert(key(st, r - 1)) {
+                continue;
+            }
+            let val = d + pure(c, seat, st, r - 1, a - d, beta.min(v) - d);
+            v = v.min(val);
+            if v <= a || c.stop {
+                break;
+            }
+        }
+        if c.stop {
+            return 0;
+        }
+        if v > best {
+            best = v;
+            best_turn = Some(m);
+        }
+        a = a.max(best);
+        if a >= beta {
+            break;
+        }
+    }
+    let flag = if best >= beta { 1 } else if best <= alpha { 2 } else { 0 };
+    c.pure[seat].insert(k, PEntry { v: best, flag, best: best_turn });
+    best
+}
+
+/// The lines (rows, or columns) worth keeping: one of each set that lead to the same
+/// situations against everything across, and with `waste` none that leads to the same
+/// situations as another line only with the owner's timers no shorter. `own`: whose lines.
+/// Returns the kept lines and, for every line, the kept line that stands for it.
+fn reduce(lines: usize, across: &[usize], at: &dyn Fn(usize, usize) -> Pair, own: usize, merge: bool, waste: bool) -> (Vec<usize>, Vec<usize>) {
+    if !merge {
+        return ((0..lines).collect(), (0..lines).collect());
+    }
+    // group by everything but the owner's timers
+    let mut groups: HashMap<u128, Vec<usize>> = HashMap::new();
+    let mut order: Vec<u128> = Vec::new();
+    for i in 0..lines {
+        let mut h = Hsh(0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321);
+        for j in across {
+            let p = at(i, *j);
+            h.add((p.k >> 64) as i64);
+            h.add(p.k as i64);
+            h.add(p.g as i64);
+            for v in &p.c[1 - own] {
+                h.add(*v as i64);
+            }
+        }
+        let sig = h.out();
+        let g = groups.entry(sig).or_default();
+        if g.is_empty() {
+            order.push(sig);
+        }
+        g.push(i);
+    }
+    let mut stands = vec![usize::MAX; lines];
+    let mut kept = Vec::new();
+    // -1: i's timers are all no longer than j's (i at least as good), 1: the reverse, 0: the same, 2: mixed
+    let cmp = |i: usize, j: usize| -> i32 {
+        let (mut le, mut ge) = (true, true);
+        for a in across {
+            let (p, q) = (at(i, *a), at(j, *a));
+            for k in 0..NCD {
+                if p.c[own][k] < q.c[own][k] {
+                    ge = false;
+                }
+                if p.c[own][k] > q.c[own][k] {
+                    le = false;
+                }
+            }
+        }
+        match (le, ge) {
+            (true, true) => 0,
+            (true, false) => -1,
+            (false, true) => 1,
+            _ => 2,
+        }
+    };
+    for sig in &order {
+        let g = &groups[sig];
+        let mut local: Vec<usize> = Vec::new();
+        for &i in g {
+            let mut placed = false;
+            for slot in local.iter_mut() {
+                let r = cmp(i, *slot);
+                if r == 0 || (waste && r == 1) {
+                    // the same, or i is the wasteful one
+                    stands[i] = *slot;
+                    placed = true;
+                    break;
+                }
+                if waste && r == -1 {
+                    // i is at least as good: it takes the slot
+                    let old = *slot;
+                    *slot = i;
+                    for s in stands.iter_mut() {
+                        if *s == old {
+                            *s = i;
+                        }
+                    }
+                    stands[old] = i;
+                    stands[i] = i;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                stands[i] = i;
+                local.push(i);
+            }
+        }
+        // a line that took a slot may also beat other slots: one more pass
+        if waste && local.len() > 1 {
+            let mut keep: Vec<usize> = Vec::new();
+            for &i in &local {
+                if let Some(j) = keep.iter().copied().find(|&j| matches!(cmp(i, j), 0 | 1)) {
+                    for s in stands.iter_mut() {
+                        if *s == i {
+                            *s = j;
+                        }
+                    }
+                } else {
+                    keep.push(i);
+                }
+            }
+            local = keep;
+        }
+        kept.extend(local);
+    }
+    kept.sort_unstable();
+    (kept, stands)
+}
+
+/// What `s` is worth to us over `r` ticks when each tick both choose without seeing the other's turn.
+fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
+    if r == 0 || s.result.is_some() || c.stop {
+        return 0.0;
+    }
+    let k = key(s, r);
+    if let Some(n) = c.memo.get(&k) {
+        c.n.hits += 1;
+        return n.v;
+    }
+    if c.plain && !c.full {
+        // floor and ceiling: where they agree that is the worth, and each side has one right turn
+        let lo = pure(c, c.x, s, r, -INF, INF);
+        let hi = -pure(c, 1 - c.x, s, r, -INF, INF);
+        if c.stop {
+            return 0.0;
+        }
+        if lo == hi {
+            c.n.plain += 1;
+            let xs = c.pure[c.x].get(&k).and_then(|e| e.best).map(|t| vec![(t, 1.0)]).unwrap_or_default();
+            let ys = c.pure[1 - c.x].get(&k).and_then(|e| e.best).map(|t| vec![(t, 1.0)]).unwrap_or_default();
+            c.memo.insert(k, Node { v: lo as f64, xs, ys });
+            return lo as f64;
+        }
+    }
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    turns(c.e, s, c.x, &mut ours);
+    turns(c.e, s, 1 - c.x, &mut theirs);
+    let (nr, nc) = (ours.len(), theirs.len());
+    let here = lead(s, c.x);
+    let mut pairs: Vec<Pair> = Vec::with_capacity(nr * nc);
+    for o in &ours {
+        for t in &theirs {
+            let st = step(c, s, *o, *t);
+            let (kb, cds) = parts(&st, r - 1);
+            pairs.push(Pair { k: kb, g: lead(&st, c.x) - here, c: cds });
+        }
+    }
+    let all_cols: Vec<usize> = (0..nc).collect();
+    let (rows, row_of) = reduce(nr, &all_cols, &|a, b| pairs[a * nc + b], c.x, c.merge, c.waste);
+    let (cols, col_of) = reduce(nc, &rows, &|b, a| pairs[a * nc + b], 1 - c.x, c.merge, c.waste);
+    let (mr, mc) = (rows.len(), cols.len());
+    c.n.nodes += 1;
+    c.n.rows += nr as u64;
+    c.n.cols += nc as u64;
+    c.n.rows_merged += mr as u64;
+    c.n.cols_merged += mc as u64;
+    // a cell: the gain of the tick plus what the situation it leads to is worth
+    let mut cell = vec![f64::NAN; mr * mc];
+    macro_rules! at {
+        ($i:expr, $j:expr) => {{
+            let (i, j) = ($i, $j);
+            if cell[i * mc + j].is_nan() {
+                let p = pairs[rows[i] * nc + cols[j]];
+                let v = if r == 1 {
+                    p.g as f64
+                } else {
+                    let ck = whole(p.k, &p.c);
+                    let below = match c.memo.get(&ck) {
+                        Some(n) => {
+                            c.n.hits += 1;
+                            n.v
+                        }
+                        None => {
+                            let st = step(c, s, ours[rows[i]], theirs[cols[j]]);
+                            c.n.kids += 1;
+                            value(c, &st, r - 1)
+                        }
+                    };
+                    p.g as f64 + below
+                };
+                cell[i * mc + j] = v;
+            }
+            cell[i * mc + j]
+        }};
+    }
+    let (v, x, y, used_r, used_c): (f64, Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
+    if c.full || r == 1 || (mr <= 2 && mc <= 2) {
+        let mut m = vec![0.0; mr * mc];
+        for i in 0..mr {
+            for j in 0..mc {
+                m[i * mc + j] = at!(i, j);
+                if c.stop {
+                    return 0.0;
+                }
+            }
+        }
+        c.n.lps += 1;
+        let (gv, gx, gy) = lp_game(&m, mr, mc);
+        (v, x, y, used_r, used_c) = (gv, gx, gy, (0..mr).collect(), (0..mc).collect());
+    } else {
+        // start from the turns each side used one tick shallower (else from the one-tick game)
+        let pos_r = |a: usize| rows.iter().position(|q| *q == row_of[a]);
+        let pos_c = |b: usize| cols.iter().position(|q| *q == col_of[b]);
+        let (mut rr, mut cc): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        if let Some(n) = c.memo.get(&key(s, r - 1)) {
+            for (t, _) in &n.xs {
+                if let Some(i) = ours.iter().position(|q| q == t).and_then(pos_r) {
+                    if !rr.contains(&i) {
+                        rr.push(i);
+                    }
+                }
+            }
+            for (t, _) in &n.ys {
+                if let Some(j) = theirs.iter().position(|q| q == t).and_then(pos_c) {
+                    if !cc.contains(&j) {
+                        cc.push(j);
+                    }
+                }
+            }
+        }
+        if rr.is_empty() || cc.is_empty() {
+            let mut m = vec![0.0; mr * mc];
+            for i in 0..mr {
+                for j in 0..mc {
+                    m[i * mc + j] = pairs[rows[i] * nc + cols[j]].g as f64;
+                }
+            }
+            let (_, gx, gy) = lp_game(&m, mr, mc);
+            rr = (0..mr).filter(|i| gx[*i] > 1e-9).collect();
+            cc = (0..mc).filter(|j| gy[*j] > 1e-9).collect();
+            if rr.is_empty() {
+                rr.push(0);
+            }
+            if cc.is_empty() {
+                cc.push(0);
+            }
+        }
+        loop {
+            let mut m = vec![0.0; rr.len() * cc.len()];
+            for (a, i) in rr.iter().enumerate() {
+                for (b, j) in cc.iter().enumerate() {
+                    m[a * cc.len() + b] = at!(*i, *j);
+                    if c.stop {
+                        return 0.0;
+                    }
+                }
+            }
+            c.n.lps += 1;
+            let (gv, gx, gy) = lp_game(&m, rr.len(), cc.len());
+            // every turn left out, against the other side's mix: put back the best that does better
+            let (mut best_r, mut gain_r) = (None, gv + 1e-7);
+            for i in 0..mr {
+                if rr.contains(&i) {
+                    continue;
+                }
+                if c.bound {
+                    // against one turn of theirs: if even knowing their turns from here on we
+                    // could not do better than the answer, this turn of ours is out
+                    let supp: Vec<usize> = (0..cc.len()).filter(|b| gy[*b] > 1e-12).collect();
+                    if supp.len() == 1 && cell[i * mc + cc[supp[0]]].is_nan() {
+                        let p = pairs[rows[i] * nc + cols[cc[supp[0]]]];
+                        let t = (gv + 1e-7 - p.g as f64).floor() as i32;
+                        let st = step(c, s, ours[rows[i]], theirs[cols[cc[supp[0]]]]);
+                        // ceiling <= t  <=>  what they can guarantee >= -t
+                        let out = pure(c, 1 - c.x, &st, r - 1, -t - 1, -t) >= -t;
+                        if c.stop {
+                            return 0.0;
+                        }
+                        if out {
+                            c.n.cut += 1;
+                            continue;
+                        }
+                    }
+                    c.n.tested += 1;
+                }
+                let mut u = 0.0;
+                for (b, j) in cc.iter().enumerate() {
+                    if gy[b] > 1e-12 {
+                        u += gy[b] * at!(i, *j);
+                        if c.stop {
+                            return 0.0;
+                        }
+                    }
+                }
+                if u > gain_r {
+                    (best_r, gain_r) = (Some(i), u);
+                }
+            }
+            let (mut best_c, mut gain_c) = (None, gv - 1e-7);
+            for j in 0..mc {
+                if cc.contains(&j) {
+                    continue;
+                }
+                if c.bound {
+                    // against one turn of ours: if even with them knowing our turns from here on
+                    // we lose no more than the answer, this turn of theirs is out
+                    let supp: Vec<usize> = (0..rr.len()).filter(|a| gx[*a] > 1e-12).collect();
+                    if supp.len() == 1 && cell[rr[supp[0]] * mc + j].is_nan() {
+                        let p = pairs[rows[rr[supp[0]]] * nc + cols[j]];
+                        let t = (gv - 1e-7 - p.g as f64).ceil() as i32;
+                        let st = step(c, s, ours[rows[rr[supp[0]]]], theirs[cols[j]]);
+                        let out = pure(c, c.x, &st, r - 1, t - 1, t) >= t;
+                        if c.stop {
+                            return 0.0;
+                        }
+                        if out {
+                            c.n.cut += 1;
+                            continue;
+                        }
+                    }
+                    c.n.tested += 1;
+                }
+                let mut l = 0.0;
+                for (a, i) in rr.iter().enumerate() {
+                    if gx[a] > 1e-12 {
+                        l += gx[a] * at!(*i, j);
+                        if c.stop {
+                            return 0.0;
+                        }
+                    }
+                }
+                if l < gain_c {
+                    (best_c, gain_c) = (Some(j), l);
+                }
+            }
+            if best_r.is_none() && best_c.is_none() {
+                (v, x, y, used_r, used_c) = (gv, gx, gy, rr, cc);
+                break;
+            }
+            if let Some(i) = best_r {
+                rr.push(i);
+                c.n.put_back += 1;
+            }
+            if let Some(j) = best_c {
+                cc.push(j);
+                c.n.put_back += 1;
+            }
+        }
+    }
+    if c.stop {
+        return 0.0;
+    }
+    c.n.rows_used += used_r.len() as u64;
+    c.n.cols_used += used_c.len() as u64;
+    let xs = used_r.iter().zip(&x).filter(|k| *k.1 > 1e-9).map(|k| (ours[rows[*k.0]], *k.1 as f32)).collect();
+    let ys = used_c.iter().zip(&y).filter(|k| *k.1 > 1e-9).map(|k| (theirs[cols[*k.0]], *k.1 as f32)).collect();
+    c.memo.insert(k, Node { v, xs, ys });
+    v
+}
+
+/// What our mix `mix` holds at `s` over `r` ticks against every turn of theirs: the least of
+/// its worths against each. `None` when one of its turns cannot be played here.
+fn holds(c: &mut Ctx, s: &State, r: u32, mix: &[(RawTurn, f32)]) -> Option<f64> {
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    turns(c.e, s, c.x, &mut ours);
+    turns(c.e, s, 1 - c.x, &mut theirs);
+    if mix.is_empty() || mix.iter().any(|m| !ours.contains(&m.0)) {
+        return None;
+    }
+    let here = lead(s, c.x);
+    let total: f64 = mix.iter().map(|m| m.1 as f64).sum();
+    let mut worst = f64::INFINITY;
+    for t in &theirs {
+        let mut u = 0.0;
+        for (m, p) in mix {
+            let st = step(c, s, *m, *t);
+            u += (*p as f64 / total) * ((lead(&st, c.x) - here) as f64 + value(c, &st, r - 1));
+            if c.stop {
+                return None;
+            }
+        }
+        worst = worst.min(u);
+    }
+    Some(worst)
+}
+
+/// A way of moving a whole position about the map: a turn or mirror about the centre
+/// (`m` on the offsets from it) and then a shift.
+#[derive(Clone, Copy)]
+struct Move {
+    m: [i32; 4],
+    shift: P2,
+}
+type P2 = [i32; 2];
+
+impl Move {
+    fn tile(&self, c: P2, p: P2) -> P2 {
+        let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+        [c[0] + self.m[0] * dx + self.m[1] * dy + self.shift[0], c[1] + self.m[2] * dx + self.m[3] * dy + self.shift[1]]
+    }
+    fn sub(&self, c: P2, p: P2) -> P2 {
+        let k = SUB as i32;
+        let (dx, dy) = (p[0] - c[0] * k, p[1] - c[1] * k);
+        [c[0] * k + self.m[0] * dx + self.m[1] * dy + self.shift[0] * k, c[1] * k + self.m[2] * dx + self.m[3] * dy + self.shift[1] * k]
+    }
+    fn dir(&self, d: DirIn) -> DirIn {
+        match d {
+            DirIn::Dir(i) => {
+                let v = DIR_VEC[i as usize];
+                let w = [self.m[0] * v[0] + self.m[1] * v[1], self.m[2] * v[0] + self.m[3] * v[1]];
+                DirIn::Dir(DIR_VEC.iter().position(|q| *q == w).unwrap_or(i as usize) as u8)
+            }
+            o => o,
+        }
+    }
+    fn turn(&self, c: P2, t: RawTurn) -> RawTurn {
+        let attack = match t.attack {
+            AttackIn::Named { attack, target: TargetIn::Tile(p) } => AttackIn::Named { attack, target: TargetIn::Tile(self.tile(c, p)) },
+            o => o,
+        };
+        RawTurn { mv: self.dir(t.mv), dash: self.dir(t.dash), attack, shout: t.shout }
+    }
+    /// The position moved; `None` when the map is not the same there (walls, pads) or a
+    /// fighter would stand in a wall.
+    fn state(&self, e: &Engine, s: &State) -> Option<State> {
+        let c = e.map.center;
+        let mut o = *s;
+        if self.shift == [0, 0] {
+            for y in 0..e.map.h {
+                for x in 0..e.map.w {
+                    if e.map.is_wall([x, y]) != e.map.is_wall(self.tile(c, [x, y])) {
+                        return None;
+                    }
+                }
+            }
+            for (i, p) in e.map.pads.iter().enumerate() {
+                let q = self.tile(c, p.pos);
+                let j = e.map.pads.iter().position(|k| k.pos == q && k.kind == p.kind)?;
+                o.pads[j] = s.pads[i];
+            }
+        }
+        for f in o.fighters.iter_mut() {
+            f.pos = self.tile(c, f.pos);
+            if e.map.is_wall(f.pos) {
+                return None;
+            }
+        }
+        for i in 0..o.n_projectiles as usize {
+            let p = &mut o.projectiles[i];
+            p.origin = self.tile(c, p.origin);
+            p.target = self.tile(c, p.target);
+            p.pos = self.tile(c, p.pos);
+            p.exact_pos = self.sub(c, p.exact_pos);
+        }
+        for i in 0..o.n_areas as usize {
+            let a = &mut o.areas[i];
+            a.pos = self.tile(c, a.pos);
+            a.origin = self.tile(c, a.origin);
+        }
+        Some(o)
+    }
+}
+
+fn cheb(a: P2, b: P2) -> i32 {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
+}
+
+/// How far the nearer fighter is from the nearest wall or map edge, the nearest pad, and the
+/// zone's edge (tiles; walls looked for up to 9 away).
+fn clear(e: &Engine, s: &State) -> [i32; 3] {
+    let mut out = [9, 99, 99];
+    for f in &s.fighters {
+        for d in 1..9i32 {
+            let mut hit = false;
+            for y in -d..=d {
+                for x in -d..=d {
+                    if x.abs().max(y.abs()) == d && e.map.is_wall([f.pos[0] + x, f.pos[1] + y]) {
+                        hit = true;
+                    }
+                }
+            }
+            if hit {
+                out[0] = out[0].min(d);
+                break;
+            }
+        }
+        for p in &e.map.pads {
+            out[1] = out[1].min(cheb(p.pos, f.pos));
+        }
+        out[2] = out[2].min(s.zone_radius - cheb(f.pos, e.map.center));
+    }
+    out
+}
+
+/// The pattern test: the position solved `d` ticks deep, then one detail changed at a time
+/// and solved again. For each change: the new worth, and what the first position's answer
+/// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
+fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
+    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false };
+    let v0 = value(&mut c, start, d);
+    if c.stop {
+        return json!({ "stopped": true });
+    }
+    let mix: Vec<(RawTurn, f32)> = c.memo.get(&key(start, d)).map(|n| n.xs.clone()).unwrap_or_default();
+    let base_secs = c.t0.elapsed().as_secs_f64();
+    let same = Move { m: [1, 0, 0, 1], shift: [0, 0] };
+    let mut list: Vec<(&str, String, State, Move, serde_json::Value)> = Vec::new();
+    // 1. the 7 turns and mirrors of the map
+    for (name, m) in [("turn 90", [0, -1, 1, 0]), ("turn 180", [-1, 0, 0, -1]), ("turn 270", [0, 1, -1, 0]), ("mirror x", [-1, 0, 0, 1]), ("mirror y", [1, 0, 0, -1]), ("diagonal", [0, 1, 1, 0]), ("other diagonal", [0, -1, -1, 0])] {
+        if small && name != "turn 180" {
+            continue;
+        }
+        let mv = Move { m, shift: [0, 0] };
+        match mv.state(e, start) {
+            Some(st) => list.push(("mirror", name.to_string(), st, mv, json!(null))),
+            None => list.push(("mirror-none", name.to_string(), *start, same, json!(null))),
+        }
+    }
+    // 2. the whole fight shifted
+    let c0 = clear(e, start);
+    for shift in [[1i32, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [-2, 0], [0, 2], [0, -2], [1, 1], [-1, -1], [3, 0], [0, -3]] {
+        if small && (shift[0].abs() + shift[1].abs() > 2 || shift[0] * shift[1] != 0 || shift == [2, 0] || shift == [0, 2]) {
+            continue;
+        }
+        let mv = Move { m: [1, 0, 0, 1], shift };
+        if let Some(st) = mv.state(e, start) {
+            let c1 = clear(e, &st);
+            list.push(("shift", format!("{},{}", shift[0], shift[1]), st, mv, json!({ "wall": c0[0].min(c1[0]), "pad": c0[1].min(c1[1]), "zone": c0[2].min(c1[2]) })));
+        }
+    }
+    // 3. hp
+    for who in 0..2 {
+        for delta in [-1, -4, -8, -12, -24, -36] {
+            let hp = start.fighters[who].hp;
+            if hp + delta < 1 || (small && !matches!(delta, -4 | -12 | -36)) {
+                continue;
+            }
+            let mut st = *start;
+            st.fighters[who].hp = hp + delta;
+            let hits = |h: i32| (h + 11) / 12;
+            list.push(("hp", format!("{} {}", if who == x { "ours" } else { "theirs" }, delta), st, same, json!({ "same_hits": hits(hp) == hits(hp + delta), "hp": hp, "low": start.fighters[0].hp.min(start.fighters[1].hp) })));
+        }
+    }
+    // 4. each shot and each frost in the air taken out
+    for i in 0..start.n_projectiles as usize {
+        let p = start.projectiles[i];
+        let mut st = *start;
+        for j in i..st.n_projectiles as usize - 1 {
+            st.projectiles[j] = st.projectiles[j + 1];
+        }
+        st.n_projectiles -= 1;
+        st.projectiles[st.n_projectiles as usize] = victris_engine::state::EMPTY_PROJECTILE;
+        let victim = start.fighters[1 - p.owner as usize].pos;
+        let (dir, to) = ([p.target[0] - p.origin[0], p.target[1] - p.origin[1]], [victim[0] - p.pos[0], victim[1] - p.pos[1]]);
+        list.push(("shot", format!("{}", i), st, same, json!({ "ours": p.owner as usize == x, "dist": cheb(p.pos, victim), "left": p.max_travel - p.traveled, "toward": dir[0] * to[0] + dir[1] * to[1] > 0, "bounces": p.bounces_left })));
+    }
+    for i in 0..start.n_areas as usize {
+        let a = start.areas[i];
+        let mut st = *start;
+        for j in i..st.n_areas as usize - 1 {
+            st.areas[j] = st.areas[j + 1];
+        }
+        st.n_areas -= 1;
+        st.areas[st.n_areas as usize] = victris_engine::state::EMPTY_AREA;
+        let near = cheb(a.pos, start.fighters[0].pos).min(cheb(a.pos, start.fighters[1].pos));
+        list.push(("area", format!("{}", i), st, same, json!({ "ours": a.owner as usize == x, "dist": near, "in": a.explodes_tick - start.tick, "radius": a.radius })));
+    }
+    let mut rows = Vec::new();
+    for (kind, param, st, mv, info) in list {
+        if kind == "mirror-none" {
+            rows.push(json!({ "kind": kind, "param": param }));
+            continue;
+        }
+        let v = value(&mut c, &st, d);
+        if c.stop {
+            rows.push(json!({ "kind": kind, "param": param, "stopped": true }));
+            break;
+        }
+        let moved: Vec<(RawTurn, f32)> = mix.iter().map(|k| (mv.turn(e.map.center, k.0), k.1)).collect();
+        let held = holds(&mut c, &st, d, &moved);
+        if c.stop {
+            rows.push(json!({ "kind": kind, "param": param, "stopped": true }));
+            break;
+        }
+        rows.push(json!({ "kind": kind, "param": param, "worth": (v * 1000.0).round() / 1000.0, "legal": held.is_some(), "loss": held.map(|h| ((v - h) * 1000.0).round() / 1000.0), "info": info }));
+    }
+    json!({ "worth": (v0 * 1000.0).round() / 1000.0, "mix": mix.len(), "secs": base_secs, "all_secs": c.t0.elapsed().as_secs_f64(), "rows": rows, "ours": mix.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), k.1])).collect::<Vec<_>>() })
+}
+
+fn named(want: &Option<String>, name: &str) -> bool {
+    match want {
+        None => true,
+        Some(w) => match w.strip_suffix('*') {
+            Some(p) => name.starts_with(p),
+            None => name == w,
+        },
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--selftest") {
+        // rock, paper, scissors: worth 0, thirds; and a game with a plain answer
+        let (v, x, y) = lp_game(&[0.0, -1.0, 1.0, 1.0, 0.0, -1.0, -1.0, 1.0, 0.0], 3, 3);
+        println!("rps: {v:.6} {x:?} {y:?}");
+        let (v, x, y) = lp_game(&[3.0, -1.0, -2.0, 4.0], 2, 2);
+        println!("2x2 (worth 1.0, x .6 .4, y .5 .5): {v:.6} {x:?} {y:?}");
+        let (v, x, y) = lp_game(&[1.0, 2.0, 0.0, 3.0, 1.0, 5.0], 2, 3);
+        println!("2x3 (plain answer, worth 1): {v:.6} {x:?} {y:?}");
+        return;
+    }
+    let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let num = |name: &str, d: f64| opt(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
+    let list = opt("--list").expect("--list FILES.txt");
+    let ticks_path = opt("--ticks").expect("--ticks TICKS.txt");
+    let vs = opt("--vs");
+    let out_path = opt("--out").expect("--out OUT.jsonl");
+    let max = num("--max", 15.0) as u32;
+    let budget = num("--budget", 100.0);
+    let max_entries = num("--entries", 6_000_000.0) as usize;
+    let threads = num("--threads", 1.0) as usize;
+    let maxdist = num("--maxdist", 99.0) as i32;
+    let limit = num("--limit", 1e9) as usize;
+    let check = num("--check", 0.0) as u32;
+    let full = opt("--mode").map(|m| m == "full").unwrap_or(false);
+    let (merge, waste) = (num("--merge", 1.0) > 0.0, num("--waste", 1.0) > 0.0);
+    let (bound, plain) = (num("--bound", 0.0) > 0.0, num("--plain", 0.0) > 0.0);
+    let vary_depth = num("--vary", 0.0) as u32;
+    let vary_small = opt("--vary-set").map(|v| v == "small").unwrap_or(false);
+    let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
+    let mut order: Vec<(String, i32)> = Vec::new();
+    for l in std::fs::read_to_string(&ticks_path).expect("cannot read --ticks").lines() {
+        let mut it = l.split_whitespace();
+        if let (Some(g), Some(t)) = (it.next(), it.next().and_then(|t| t.parse().ok())) {
+            wanted.entry(g.to_string()).or_default().push(t);
+            order.push((g.to_string(), t));
+        }
+    }
+    let files: Vec<String> = std::fs::read_to_string(&list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let mut jobs: Vec<(String, i32)> = Vec::new();
+    for f in &files {
+        let stem = std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some(ts) = wanted.get(&stem) {
+            for t in ts {
+                jobs.push((f.clone(), *t));
+            }
+        }
+    }
+    jobs.truncate(limit);
+    let out = std::sync::Mutex::new(std::fs::File::create(&out_path).expect("cannot write --out"));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((path, tick)) = jobs.get(j) else { break };
+                let Ok(text) = std::fs::read_to_string(path) else { continue };
+                let Ok(r) = parse_replay(&text) else { continue };
+                if r.bots.len() < 2 {
+                    continue;
+                }
+                let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
+                let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let e = &r.engine;
+                let mut s = e.new_match(r.seed);
+                let mut found = None;
+                for t in r.ticks.iter() {
+                    if s.result.is_some() {
+                        break;
+                    }
+                    if s.tick == *tick {
+                        found = Some((s, t.turns[x]));
+                        break;
+                    }
+                    e.step(&mut s, &t.turns);
+                }
+                let Some((start, real)) = found else { continue };
+                let (pa, pb) = (start.fighters[x].pos, start.fighters[1 - x].pos);
+                let dist = (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs());
+                if dist > maxdist {
+                    continue;
+                }
+                if vary_depth > 0 {
+                    let found = vary(e, x, &start, vary_depth, budget, max_entries, vary_small);
+                    let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "shots": start.n_projectiles, "areas": start.n_areas, "vary": found });
+                    let mut f = out.lock().unwrap();
+                    let _ = writeln!(f, "{line}");
+                    let _ = f.flush();
+                    continue;
+                }
+                let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
+                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false };
+                    let mut rows = Vec::new();
+                    let mut last = (0.0, Count::default());
+                    for d in 1..=max {
+                        let v = value(&mut c, &start, d);
+                        let now = c.t0.elapsed().as_secs_f64();
+                        if c.stop {
+                            rows.push(json!({ "d": d, "stopped": true, "secs": now - last.0, "nodes": c.n.nodes - last.1.nodes, "steps": c.n.steps - last.1.steps }));
+                            break;
+                        }
+                        let n = &c.n;
+                        let p = &last.1;
+                        let nd = (n.nodes - p.nodes).max(1) as f64;
+                        let node = c.memo.get(&key(&start, d));
+                        let show = |l: &Vec<(RawTurn, f32)>| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), (k.1 * 1000.0).round() / 1000.0])).collect::<Vec<_>>();
+                        let played = node.map(|n| n.xs.iter().find(|k| k.0 == real).map(|k| k.1).unwrap_or(0.0));
+                        rows.push(json!({
+                            "d": d, "worth": (v * 1000.0).round() / 1000.0, "secs": now - last.0,
+                            "nodes": n.nodes - p.nodes, "hits": n.hits - p.hits, "steps": n.steps - p.steps, "kids": n.kids - p.kids, "lps": n.lps - p.lps,
+                            "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
+                            "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
+                            "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
+                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes,
+                            "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
+                        }));
+                        last = (now, c.n.clone());
+                    }
+                    rows
+                };
+                let rows = run(full, max);
+                let checked = if check > 0 && !full { Some(run(true, check)) } else { None };
+                let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked });
+                let mut f = out.lock().unwrap();
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            });
+        }
+    });
+    let _ = order;
+}
