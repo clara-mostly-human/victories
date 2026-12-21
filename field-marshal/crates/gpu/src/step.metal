@@ -1049,6 +1049,12 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
         if (c.flags == 0 && (mode & 2) == 0) step(c, t0, t1, mode);
         if (c.flags == 0) {
             o.g = lead(c.s, x) - before;
+            if ((q.meta >> 16) & 1) {
+                // lead only: no fingerprint, and only the gain and flags are written
+                outs[gid].g = o.g;
+                outs[gid].flags = c.flags;
+                return;
+            }
             if ((mode & 4) == 0) {
                 parts(c.s, r, o);
             } else {

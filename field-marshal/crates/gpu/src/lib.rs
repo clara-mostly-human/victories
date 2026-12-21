@@ -258,6 +258,10 @@ pub fn meta(r: u32, x: usize, world: u32) -> u32 {
     (r.min(255)) | ((x as u32 & 1) << 8) | ((world & 127) << 9)
 }
 
+/// A request whose answer is only the gain (`GOut::g`) and flags: no fingerprint is made and
+/// the rest of the `GOut` is left as it was. Only in `Mode::Pairs`.
+pub const LEAD_ONLY: u32 = 1 << 16;
+
 fn fstate(s: FState) -> i32 {
     s as i32
 }

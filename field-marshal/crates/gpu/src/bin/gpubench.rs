@@ -71,6 +71,7 @@ fn main() {
     let skip_cpu = args.iter().any(|a| a == "--no-cpu");
     let skip_gpu = args.iter().any(|a| a == "--no-gpu");
     let bits = num("--bits", 0.0) as u32;
+    let deep = num("--deep", 0.0) as usize;
 
     let mut gpu = Gpu::open(tg).unwrap_or_else(|e| panic!("GPU: {e}"));
     let files: Vec<String> = std::fs::read_to_string(&list).expect("cannot read --list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -101,9 +102,25 @@ fn main() {
             // the solver's positions: the fighters near each other, every few ticks
             let d = (s.fighters[0].pos[0] - s.fighters[1].pos[0]).abs().max((s.fighters[0].pos[1] - s.fighters[1].pos[1]).abs());
             if d <= 6 && rng.below(4) == 0 {
+                // --deep N: N ticks of a made-up fight first (both sides, shots and frosts
+                // favoured), for positions like those deep in a search
+                let mut s = s;
+                for _ in 0..deep {
+                    if s.result.is_some() {
+                        break;
+                    }
+                    let mut pair = [RawTurn::IDLE; 2];
+                    for seat in 0..2 {
+                        let mut l = Vec::new();
+                        solver_turns(e, &s, seat, &mut l);
+                        let armed: Vec<RawTurn> = l.iter().copied().filter(|t| t.attack != victris_engine::turn::AttackIn::None).collect();
+                        pair[seat] = if !armed.is_empty() && rng.below(10) < 6 { armed[rng.below(armed.len() as u64) as usize] } else { l[rng.below(l.len() as u64) as usize] };
+                    }
+                    e.step(&mut s, &pair);
+                }
                 let mut g = GState::default();
                 let mut fl = [GFlight::default(); GP];
-                if pack(e, &s, &mut g, &mut fl) {
+                if s.result.is_none() && pack(e, &s, &mut g, &mut fl) {
                     let x = rng.below(2) as usize;
                     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
                     solver_turns(e, &s, x, &mut ours);
@@ -117,6 +134,7 @@ fn main() {
         }
     }
     let pairs_total: usize = pos.iter().map(|p| p.ours.len() * p.theirs.len()).sum();
+    eprintln!("shots in the air {:.2} a position, frosts {:.2}", pos.iter().map(|p| p.s.n_projectiles as f64).sum::<f64>() / pos.len() as f64, pos.iter().map(|p| p.s.n_areas as f64).sum::<f64>() / pos.len() as f64);
     let mut sizes: Vec<usize> = pos.iter().map(|p| p.ours.len() * p.theirs.len()).collect();
     sizes.sort();
     eprintln!(
