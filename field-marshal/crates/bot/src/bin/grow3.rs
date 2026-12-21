@@ -360,6 +360,10 @@ struct Count {
     /// situations where floor and ceiling agree (no game to solve)
     plain: u64,
     pure_nodes: u64,
+    /// pairs played on the GPU, those it sent back to be played here, tables it could not take
+    gpu: u64,
+    gpu_flagged: u64,
+    gpu_unfit: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -401,6 +405,86 @@ struct Ctx<'a> {
     fold: bool,
     fresh: HashMap<u128, Answer>,
     fold_hits: u64,
+    /// --gpu 1: the move-pair tables played on the GPU
+    gpu: Option<GpuLink<'a>>,
+}
+
+/// The GPU's side of a solve: the pool every thread shares, this map's world on it, and the
+/// smallest table worth sending (a small one is quicker on the CPU than the trip there).
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+struct GpuLink<'a> {
+    pool: &'a victris_gpu::pool::Pool,
+    world: u32,
+    min: usize,
+}
+#[cfg(not(feature = "gpu"))]
+#[derive(Clone, Copy)]
+struct GpuLink<'a>(std::marker::PhantomData<&'a ()>);
+
+/// --gpu-check N: the first N tables the GPU plays are played on the CPU too and compared
+static GPU_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GPU_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GPU_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every pair of the table played on the GPU (false: not sent, play it here). A pair the GPU
+/// could not hold exactly comes back flagged and is played here.
+#[cfg(feature = "gpu")]
+fn gpu_pairs(c: &mut Ctx, s: &State, r: u32, ours: &[RawTurn], theirs: &[RawTurn], pairs: &mut Vec<Pair>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(l) = c.gpu else { return false };
+    let (nr, nc) = (ours.len(), theirs.len());
+    if nr * nc < l.min || r > 200 {
+        return false;
+    }
+    let mut out = Vec::new();
+    if !l.pool.pairs(c.e, l.world, s, c.x, r - 1, ours, theirs, &mut out) {
+        c.n.gpu_unfit += 1;
+        return false;
+    }
+    let here = lead(s, c.x);
+    for (q, o) in out.iter().enumerate() {
+        if o.flags != 0 {
+            let st = step(c, s, ours[q / nc], theirs[q % nc]);
+            let (kb, cds) = parts(&st, r - 1);
+            pairs.push(Pair { k: kb, g: lead(&st, c.x) - here, c: cds });
+            c.n.gpu_flagged += 1;
+        } else {
+            let mut cds = [[0i16; NCD]; 2];
+            cds[0].copy_from_slice(&o.c[..NCD]);
+            cds[1].copy_from_slice(&o.c[NCD..]);
+            pairs.push(Pair { k: ((o.k_hi as u128) << 64) | o.k_lo as u128, g: o.g, c: cds });
+        }
+    }
+    c.n.gpu += out.len() as u64;
+    c.n.steps += out.len() as u64;
+    if GPU_CHECK.load(Relaxed) > 0 && GPU_CHECK.fetch_sub(1, Relaxed) > 0 {
+        let mut bad = 0u64;
+        for (q, p) in pairs.iter().enumerate() {
+            let mut st = *s;
+            let mut pair = [RawTurn::IDLE; 2];
+            pair[c.x] = ours[q / nc];
+            pair[1 - c.x] = theirs[q % nc];
+            c.e.step(&mut st, &pair);
+            let (kb, cds) = parts(&st, r - 1);
+            if kb != p.k || cds != p.c || lead(&st, c.x) - here != p.g {
+                bad += 1;
+            }
+        }
+        GPU_CHECKED.fetch_add(pairs.len() as u64, Relaxed);
+        if bad > 0 && GPU_WRONG.fetch_add(bad, Relaxed) == 0 {
+            eprintln!("GPU WRONG: {bad} of {} pairs differ at tick {} r {r}: {:?}", pairs.len(), s.tick, s);
+        }
+    }
+    // the stop check the CPU's steps would have made
+    if c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries {
+        c.stop = true;
+    }
+    true
+}
+#[cfg(not(feature = "gpu"))]
+fn gpu_pairs(c: &mut Ctx, _s: &State, _r: u32, _ours: &[RawTurn], _theirs: &[RawTurn], _pairs: &mut Vec<Pair>) -> bool {
+    c.gpu.is_some() && false
 }
 
 fn step(c: &mut Ctx, s: &State, ours: RawTurn, theirs: RawTurn) -> State {
@@ -731,11 +815,13 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     let (nr, nc) = (ours.len(), theirs.len());
     let here = lead(s, c.x);
     let mut pairs: Vec<Pair> = Vec::with_capacity(nr * nc);
-    for o in &ours {
-        for t in &theirs {
-            let st = step(c, s, *o, *t);
-            let (kb, cds) = parts(&st, r - 1);
-            pairs.push(Pair { k: kb, g: lead(&st, c.x) - here, c: cds });
+    if !gpu_pairs(c, s, r, &ours, &theirs, &mut pairs) {
+        for o in &ours {
+            for t in &theirs {
+                let st = step(c, s, *o, *t);
+                let (kb, cds) = parts(&st, r - 1);
+                pairs.push(Pair { k: kb, g: lead(&st, c.x) - here, c: cds });
+            }
         }
     }
     let all_cols: Vec<usize> = (0..nc).collect();
@@ -1089,7 +1175,7 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// and solved again. For each change: the new worth, and what the first position's answer
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
-    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0 };
+    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -1384,6 +1470,23 @@ fn main() {
     let append = num("--append", 0.0) > 0.0;
     let fighters_spec = opt("--fighters");
     let pads_spec = opt("--pads");
+    // --gpu 1 (built with --features gpu): the move-pair tables are played on the GPU, one
+    // pool shared by every thread (give more --threads than cores: a thread waits while the
+    // GPU plays its table). --gpu-min N: tables of fewer pairs stay on the CPU. --gpu-batch N:
+    // the most pairs in one GPU batch. --gpu-check N: the first N tables are played on the
+    // CPU too and compared.
+    let gpu_min = num("--gpu-min", 256.0) as usize;
+    GPU_CHECK.store(num("--gpu-check", 0.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "gpu")]
+    let pool = if num("--gpu", 0.0) > 0.0 {
+        let p = victris_gpu::pool::Pool::start(num("--gpu-tg", 64.0) as u32, num("--gpu-batch", 1_000_000.0) as usize).expect("cannot open the GPU");
+        eprintln!("gpu: {}", p.name);
+        Some(p)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let pool: Option<()> = if num("--gpu", 0.0) > 0.0 { panic!("--gpu needs grow3 built with --features gpu") } else { None };
     let halt = std::sync::atomic::AtomicBool::new(false);
     let held_other = std::sync::atomic::AtomicU64::new(0);
     let shelf = opt("--store").map(|p| {
@@ -1430,6 +1533,19 @@ fn main() {
                 let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
                 let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let e = &r.engine;
+                #[cfg(feature = "gpu")]
+                let link = pool.as_ref().and_then(|p| match p.world(e) {
+                    Ok(world) => Some(GpuLink { pool: p, world, min: gpu_min }),
+                    Err(why) => {
+                        eprintln!("gpu: {stem} stays on the CPU: {why}");
+                        None
+                    }
+                });
+                #[cfg(not(feature = "gpu"))]
+                let link: Option<GpuLink> = {
+                    let _ = (&pool, gpu_min);
+                    None
+                };
                 let mut s = e.new_match(r.seed);
                 let apart = |s: &State| {
                     let (pa, pb) = (s.fighters[x].pos, s.fighters[1 - x].pos);
@@ -1503,7 +1619,7 @@ fn main() {
                     let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
                     if let Some((a, sym)) = hit {
                         let d = a.depth as u32;
-                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0 };
+                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None };
                         let v = value(&mut c, &start, d);
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
@@ -1534,7 +1650,7 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
-                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0 };
+                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link };
                     let mut rows = Vec::new();
                     let mut last = (0.0, Count::default());
                     for d in 1..=max {
@@ -1556,7 +1672,7 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "store_hits": c.store_hits, "fold_hits": c.fold_hits,
+                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit,
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
@@ -1736,6 +1852,14 @@ fn main() {
         }
     });
     let _ = order;
+    #[cfg(feature = "gpu")]
+    if let Some(p) = &pool {
+        let st = p.stats();
+        eprintln!("gpu: {} pairs in {} tables, {} batches ({:.0} pairs a batch), {:.2} s on the GPU, {} pairs sent back to the CPU", st.pairs, st.jobs, st.batches, st.pairs as f64 / st.batches.max(1) as f64, st.gpu_ms / 1e3, st.flagged);
+    }
+    if GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        eprintln!("gpu check: {} pairs played on both, {} differ", GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed), GPU_WRONG.load(std::sync::atomic::Ordering::Relaxed));
+    }
     eprintln!("games solved by the simplex {}, needed a second way {}, not right by any way {} (largest gap left {:.6} hp)", LP_COUNT[0].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[1].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[2].load(std::sync::atomic::Ordering::Relaxed), LP_WORST.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     if let Some(shelf) = &shelf {
         let mut st = shelf.write().unwrap();
