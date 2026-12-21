@@ -14,8 +14,9 @@
 //! `pattern` also returns the mirror that was used, and the answer's turns are kept in that
 //! mirrored frame (`pack` / `unpack`).
 //!
-//! On disk: `PATH` holds records sorted by fingerprint (found by bisection), `PATH.log` holds
-//! new records in arrival order; `merge` folds the log into the sorted file. A record is
+//! On disk: `PATH` holds records sorted by fingerprint and is read a block at a time, never
+//! loaded whole; `PATH.log` holds new records in arrival order; `merge` folds the log into
+//! the sorted file. A record is
 //! `RECORD` bytes: fingerprint, ticks solved, worth (f32, so that worths read back can be
 //! built on without rounding), and `MOVES` turns with their odds. Nearly
 //! every answer is one turn; an answer of more than `MOVES` turns goes on in further records
@@ -24,6 +25,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use victris_engine::geom::{DIR_VEC, P, SUB};
 use victris_engine::map::PadKind;
@@ -44,7 +46,7 @@ pub const PARTS: usize = 8;
 pub const RECORD: usize = 36;
 const MAGIC: &[u8; 8] = b"VSTORE01";
 /// Changes whenever `pattern` does, so an old file is never read with a new fingerprint.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// A mirror of the map about a fighter: the signs of x and y.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,8 +135,9 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
             }
         }
     }
-    // when the zone's edge is near: ticks until it next moves
-    let moves_in = if edge { (1..=di).find(|k| zone_radius_at(&e.rules, &e.map, s.tick + k) != s.zone_radius).unwrap_or(di + 1) } else { -1 };
+    // when the zone's edge is near: ticks until it next moves (0: at the end of this very
+    // tick, so whoever is outside the new edge is hurt from the next tick on)
+    let moves_in = if edge { (0..=di).find(|k| zone_radius_at(&e.rules, &e.map, s.tick + k) != s.zone_radius).unwrap_or(di + 1) } else { -1 };
     h.add(moves_in as i64);
     // pads near either fighter
     let mut pads: Vec<[i32; 5]> = Vec::new();
@@ -332,6 +335,11 @@ fn header() -> [u8; 16] {
     h
 }
 
+fn bad(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a store of this version", path.display()))
+}
+
+/// The whole of a small file of records (the log), without its header.
 fn load(path: &Path) -> io::Result<Vec<u8>> {
     let mut f = match File::open(path) {
         Ok(f) => f,
@@ -341,7 +349,7 @@ fn load(path: &Path) -> io::Result<Vec<u8>> {
     let mut all = Vec::new();
     f.read_to_end(&mut all)?;
     if all.len() < 16 || all[..16] != header() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a store of this version", path.display())));
+        return Err(bad(path));
     }
     all.drain(..16);
     // a record cut short by a crash is dropped
@@ -349,67 +357,263 @@ fn load(path: &Path) -> io::Result<Vec<u8>> {
     Ok(all)
 }
 
+/// Records between two entries of the in-memory index: a lookup reads one such block.
+const STRIDE: usize = 256;
+/// A sorted file is merged with the one after it once it is no more than this many times its
+/// size, so the files' sizes grow at least fourfold from the newest to the oldest: there are
+/// few of them, and a record is rewritten only a few times however large the store grows.
+const GROW: usize = 3;
+
+fn top(key: &[u8]) -> u64 {
+    u64::from_be_bytes(key[..8].try_into().unwrap())
+}
+
+/// One sorted file of records. It stays on disk; memory holds the first 8 bytes of every
+/// `STRIDE`-th fingerprint, so a lookup reads one block.
+struct Run {
+    path: PathBuf,
+    file: File,
+    count: usize,
+    index: Vec<u64>,
+}
+
+impl Run {
+    fn attach(path: &Path) -> io::Result<Option<Run>> {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len() as usize;
+        let mut h = [0u8; 16];
+        if len < 16 || file.read_at(&mut h, 0)? != 16 || h != header() {
+            return Err(bad(path));
+        }
+        let count = (len - 16) / RECORD;
+        let mut index = Vec::with_capacity(count / STRIDE + 1);
+        let mut k = [0u8; 8];
+        for i in (0..count).step_by(STRIDE) {
+            file.read_exact_at(&mut k, (16 + i * RECORD) as u64)?;
+            index.push(u64::from_be_bytes(k));
+        }
+        Ok(Some(Run { path: path.to_path_buf(), file, count, index }))
+    }
+
+    /// The record with this fingerprint in block `b`, and whether the block starts after it.
+    fn in_block(&self, b: usize, want: &[u8; 16]) -> io::Result<(Option<[u8; RECORD]>, bool)> {
+        let first = b * STRIDE;
+        let n = STRIDE.min(self.count - first);
+        let mut buf = [0u8; STRIDE * RECORD];
+        self.file.read_exact_at(&mut buf[..n * RECORD], (16 + first * RECORD) as u64)?;
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match buf[mid * RECORD..mid * RECORD + 16].cmp(&want[..]) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok((Some(buf[mid * RECORD..(mid + 1) * RECORD].try_into().unwrap()), false)),
+            }
+        }
+        Ok((None, buf[..16] > want[..]))
+    }
+
+    fn find(&self, want: &[u8; 16]) -> Option<[u8; RECORD]> {
+        if self.count == 0 {
+            return None;
+        }
+        // the last block whose first fingerprint does not come after this one (by its first 8
+        // bytes; where those tie, the block before is looked at too)
+        let b = self.index.partition_point(|k| *k <= top(want)).saturating_sub(1);
+        // a read that fails is a miss: the situation is then solved, never answered wrongly
+        match self.in_block(b, want) {
+            Ok((Some(r), _)) => Some(r),
+            Ok((None, true)) if b > 0 => self.in_block(b - 1, want).ok().and_then(|r| r.0),
+            _ => None,
+        }
+    }
+
+    /// Its records in order, read from the start.
+    fn records(&self) -> io::Result<Feed> {
+        let mut f = File::open(&self.path)?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h)?;
+        Ok(Feed { from: io::BufReader::with_capacity(1 << 20, f), left: self.count })
+    }
+}
+
+struct Feed {
+    from: io::BufReader<File>,
+    left: usize,
+}
+
+impl Feed {
+    fn next(&mut self) -> io::Result<Option<[u8; RECORD]>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let mut rec = [0u8; RECORD];
+        self.from.read_exact(&mut rec)?;
+        self.left -= 1;
+        Ok(Some(rec))
+    }
+}
+
+/// Writes the records of `runs` and `add` (sorted), in order, as one sorted file at `to`
+/// (written beside it, then moved into place). A fingerprint held twice is written once.
+fn write_sorted(runs: &[&Run], add: &[&[u8; RECORD]], to: &Path) -> io::Result<()> {
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut out = io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    out.write_all(&header())?;
+    let mut feeds = Vec::new();
+    let mut heads: Vec<Option<[u8; RECORD]>> = Vec::new();
+    for r in runs {
+        let mut f = r.records()?;
+        heads.push(f.next()?);
+        feeds.push(f);
+    }
+    let mut at = 0usize;
+    let mut last: Option<[u8; 16]> = None;
+    loop {
+        // the least fingerprint among the files' next records and the next new record
+        let mut best: Option<(usize, [u8; 16])> = None;
+        for (i, h) in heads.iter().enumerate() {
+            if let Some(h) = h {
+                let k: [u8; 16] = h[..16].try_into().unwrap();
+                if best.map(|b| k < b.1).unwrap_or(true) {
+                    best = Some((i, k));
+                }
+            }
+        }
+        if let Some(r) = add.get(at) {
+            let k: [u8; 16] = r[..16].try_into().unwrap();
+            if best.map(|b| k < b.1).unwrap_or(true) {
+                best = Some((usize::MAX, k));
+            }
+        }
+        let Some((i, k)) = best else { break };
+        let rec = if i == usize::MAX {
+            at += 1;
+            *add[at - 1]
+        } else {
+            let rec = heads[i].take().unwrap();
+            heads[i] = feeds[i].next()?;
+            rec
+        };
+        if last != Some(k) {
+            out.write_all(&rec)?;
+            last = Some(k);
+        }
+    }
+    let f = out.into_inner().map_err(|e| e.into_error())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, to)
+}
+
+/// The store. Its records are in a few sorted files that stay on disk (PATH, then PATH.r1,
+/// PATH.r2 ..., each newer and smaller than the one before), so it can be far larger than
+/// memory. New records wait in memory and in the log (PATH.log) until `flush` writes them as
+/// a sorted file of their own, which `put` does by itself once `merge_at` of them have
+/// gathered; a file that has grown close to the size of the one before it is merged with it.
 pub struct Store {
     path: PathBuf,
-    /// the sorted file's records
-    main: Vec<u8>,
-    /// records added since the last merge
+    /// oldest first
+    runs: Vec<Run>,
+    /// the number of the next sorted file
+    seq: u64,
+    /// records added since the last flush
     new: HashMap<u128, [u8; RECORD]>,
     log: Option<File>,
+    /// `put` flushes once this many new records wait (0: only when `flush` or `merge` is called)
+    pub merge_at: usize,
+    /// `put` adds nothing once the store holds this many records (0: no limit)
+    pub cap: usize,
 }
 
 impl Store {
-    fn log_path(path: &Path) -> PathBuf {
+    fn beside(path: &Path, tail: &str) -> PathBuf {
         let mut p = path.as_os_str().to_owned();
-        p.push(".log");
+        p.push(tail);
         PathBuf::from(p)
+    }
+
+    fn log_path(path: &Path) -> PathBuf {
+        Store::beside(path, ".log")
     }
 
     /// Opens the store at `path` (made on the first `put` when there is none yet).
     pub fn open(path: &Path) -> io::Result<Store> {
-        let main = load(path)?;
+        let mut runs: Vec<Run> = Run::attach(path)?.into_iter().collect();
+        // the newer sorted files, by their numbers
+        let mut later: Vec<u64> = Vec::new();
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if let Some(num) = n.strip_prefix(&format!("{name}.r")).and_then(|t| t.parse::<u64>().ok()) {
+                    later.push(num);
+                }
+            }
+        }
+        later.sort_unstable();
+        for n in &later {
+            runs.extend(Run::attach(&Store::beside(path, &format!(".r{n}")))?);
+        }
         let mut new = HashMap::new();
         for rec in load(&Store::log_path(path))?.chunks_exact(RECORD) {
             let key = u128::from_be_bytes(rec[..16].try_into().unwrap());
             new.entry(key).or_insert_with(|| rec.try_into().unwrap());
         }
-        Ok(Store { path: path.to_path_buf(), main, new, log: None })
+        Ok(Store { path: path.to_path_buf(), runs, seq: later.last().map(|n| n + 1).unwrap_or(1), new, log: None, merge_at: 0, cap: 0 })
     }
 
     /// Records held (an answer of more than `MOVES` turns is several).
     pub fn len(&self) -> usize {
-        self.main.len() / RECORD + self.new.len()
+        self.runs.iter().map(|r| r.count).sum::<usize>() + self.new.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn find(&self, key: u128) -> Option<&[u8]> {
+    /// Records waiting in memory for the next flush.
+    pub fn waiting(&self) -> usize {
+        self.new.len()
+    }
+
+    /// Sorted files on disk.
+    pub fn files(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// The store has reached its limit.
+    pub fn full(&self) -> bool {
+        self.cap > 0 && self.len() >= self.cap
+    }
+
+    fn find(&self, key: u128) -> Option<[u8; RECORD]> {
         if let Some(r) = self.new.get(&key) {
-            return Some(&r[..]);
+            return Some(*r);
         }
         let want = key.to_be_bytes();
-        let (mut lo, mut hi) = (0usize, self.main.len() / RECORD);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let at = &self.main[mid * RECORD..mid * RECORD + 16];
-            match at.cmp(&want[..]) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return Some(&self.main[mid * RECORD..(mid + 1) * RECORD]),
-            }
-        }
-        None
+        self.runs.iter().rev().find_map(|r| r.find(&want))
+    }
+
+    /// Whether this fingerprint has an answer.
+    pub fn has(&self, key: u128) -> bool {
+        self.find(key).is_some()
     }
 
     pub fn get(&self, key: u128) -> Option<Answer> {
-        let (mut a, mut more) = Answer::read(self.find(key)?);
+        let (mut a, mut more) = Answer::read(&self.find(key)?);
         let mut j = 1u128;
         while more {
             match self.find(key.wrapping_add(j)) {
                 Some(r) => {
-                    let (next, m) = Answer::read(r);
+                    let (next, m) = Answer::read(&r);
                     a.moves.extend(next.moves);
                     more = m;
                 }
@@ -423,9 +627,19 @@ impl Store {
         Some(a)
     }
 
-    /// Adds an answer unless the fingerprint already has one. `true` when it was added.
+    /// Adds an answer unless the fingerprint already has one (or the store is at its limit).
+    /// `true` when it was added.
     pub fn put(&mut self, key: u128, a: &Answer) -> io::Result<bool> {
         if self.find(key).is_some() {
+            return Ok(false);
+        }
+        self.add(key, a)
+    }
+
+    /// `put` for a fingerprint the caller has just seen is not in the store (`has`): only the
+    /// records waiting in memory are looked at again, not the files.
+    pub fn add(&mut self, key: u128, a: &Answer) -> io::Result<bool> {
+        if self.full() || self.new.contains_key(&key) {
             return Ok(false);
         }
         if self.log.is_none() {
@@ -441,45 +655,64 @@ impl Store {
             self.log.as_mut().unwrap().write_all(&rec)?;
             self.new.insert(k, rec);
         }
+        if self.merge_at > 0 && self.new.len() >= self.merge_at {
+            self.flush()?;
+        }
         Ok(true)
     }
 
-    /// Folds the new records into the sorted file (written beside it, then moved into place)
-    /// and empties the log.
-    pub fn merge(&mut self) -> io::Result<()> {
-        if self.new.is_empty() && self.path.exists() {
-            return Ok(());
-        }
-        let mut add: Vec<&[u8; RECORD]> = self.new.values().collect();
-        add.sort_unstable_by(|a, b| a[..16].cmp(&b[..16]));
-        let mut out = Vec::with_capacity(self.main.len() + add.len() * RECORD);
-        let (mut i, n) = (0usize, self.main.len() / RECORD);
-        for r in add {
-            while i < n && self.main[i * RECORD..i * RECORD + 16] < r[..16] {
-                out.extend_from_slice(&self.main[i * RECORD..(i + 1) * RECORD]);
-                i += 1;
-            }
-            out.extend_from_slice(&r[..]);
-        }
-        out.extend_from_slice(&self.main[i * RECORD..]);
-        let mut tmp = self.path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&header())?;
-            f.write_all(&out)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
+    fn forget_new(&mut self) -> io::Result<()> {
         self.log = None;
         let lp = Store::log_path(&self.path);
         if lp.exists() {
             std::fs::remove_file(&lp)?;
         }
-        self.main = out;
         self.new.clear();
+        self.new.shrink_to_fit();
         Ok(())
+    }
+
+    /// Writes the new records as a sorted file of their own and empties the log, then merges
+    /// files that have grown close in size. Memory used: the new records only.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if !self.new.is_empty() {
+            let mut add: Vec<&[u8; RECORD]> = self.new.values().collect();
+            add.sort_unstable_by(|a, b| a[..16].cmp(&b[..16]));
+            let to = Store::beside(&self.path, &format!(".r{}", self.seq));
+            write_sorted(&[], &add, &to)?;
+            self.seq += 1;
+            self.runs.extend(Run::attach(&to)?);
+            self.forget_new()?;
+        }
+        while self.runs.len() >= 2 && self.runs[self.runs.len() - 2].count <= GROW * self.runs[self.runs.len() - 1].count {
+            let n = self.runs.len();
+            let to = Store::beside(&self.path, &format!(".r{}", self.seq));
+            write_sorted(&[&self.runs[n - 2], &self.runs[n - 1]], &[], &to)?;
+            self.seq += 1;
+            for old in self.runs.drain(n - 2..) {
+                std::fs::remove_file(&old.path)?;
+            }
+            self.runs.extend(Run::attach(&to)?);
+        }
+        Ok(())
+    }
+
+    /// Everything into the one sorted file at PATH (needs as much free disk as the store's
+    /// own size while it runs).
+    pub fn merge(&mut self) -> io::Result<()> {
+        if self.new.is_empty() && self.runs.len() == 1 && self.runs[0].path == self.path {
+            return Ok(());
+        }
+        let mut add: Vec<&[u8; RECORD]> = self.new.values().collect();
+        add.sort_unstable_by(|a, b| a[..16].cmp(&b[..16]));
+        let whole = Store::beside(&self.path, ".whole");
+        write_sorted(&self.runs.iter().collect::<Vec<_>>(), &add, &whole)?;
+        for old in self.runs.drain(..) {
+            std::fs::remove_file(&old.path)?;
+        }
+        std::fs::rename(&whole, &self.path)?;
+        self.runs.extend(Run::attach(&self.path)?);
+        self.forget_new()
     }
 }
 
@@ -553,5 +786,51 @@ mod tests {
         assert_eq!(back.moves.iter().map(|m| m.0).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
         assert!((back.moves[4].1 - 0.1).abs() < 1e-4 && !back.cut);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_store_that_merges_by_itself_finds_everything() {
+        let dir = std::env::temp_dir().join(format!("vstore-test2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("m.store");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(Store::log_path(&path));
+        let key = |i: u32| (i as u128 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+        let ans = |i: u32| Answer { depth: 2, worth: i as f32 * 0.25, moves: (0..1 + i % 5).map(|j| (i * 8 + j, 1.0 / (1 + i % 5) as f32)).collect(), cut: false };
+        let mut s = Store::open(&path).unwrap();
+        s.merge_at = 700;
+        for i in 0..5000 {
+            assert!(s.put(key(i), &ans(i)).unwrap());
+        }
+        assert!(s.waiting() < 700 + PARTS);
+        // few files however many flushes there were
+        assert!(s.files() >= 2 && s.files() <= 4, "{} files", s.files());
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        for i in 0..5000 {
+            let a = s.get(key(i)).unwrap_or_else(|| panic!("record {i} lost"));
+            let want = ans(i);
+            assert_eq!((a.depth, a.worth, a.cut), (want.depth, want.worth, want.cut), "record {i}");
+            assert_eq!(a.moves.iter().map(|m| m.0).collect::<Vec<_>>(), want.moves.iter().map(|m| m.0).collect::<Vec<_>>(), "record {i}");
+            // odds are kept in 16 bits
+            assert!(a.moves.iter().zip(&want.moves).all(|(x, y)| (x.1 - y.1).abs() < 1e-4), "record {i}");
+            assert!(!s.put(key(i), &ans(i)).unwrap());
+        }
+        assert!(s.get(key(5000)).is_none());
+        // at its limit nothing more goes in
+        s.cap = s.len();
+        assert!(s.full() && !s.put(key(6000), &ans(1)).unwrap());
+        // and all of it in one file
+        s.cap = 0;
+        let n = s.len();
+        s.merge().unwrap();
+        assert_eq!((s.files(), s.len()), (1, n));
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!((s.files(), s.len()), (1, n));
+        for i in (0..5000).step_by(7) {
+            assert!(s.has(key(i)), "record {i} lost in the merge");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1224,7 +1224,7 @@ fn main() {
     }
     let num = |name: &str, d: f64| opt(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
     let list = opt("--list").expect("--list FILES.txt");
-    let ticks_path = opt("--ticks").expect("--ticks TICKS.txt");
+    let ticks_path = opt("--ticks").unwrap_or_default();
     let vs = opt("--vs");
     let out_path = opt("--out").expect("--out OUT.jsonl");
     let max = num("--max", 15.0) as u32;
@@ -1248,15 +1248,35 @@ fn main() {
     // comes with the same fingerprint, its worth is compared (same, other, sum of the gaps)
     let pairs_full = args.iter().any(|a| a == "--pairs-full");
     let first: std::sync::Mutex<HashMap<u128, (u128, f32, Digest, Option<Box<State>>)>> = std::sync::Mutex::new(HashMap::new());
-    let agree = std::sync::Mutex::new((0u64, 0u64, 0f64, 0f64));
+    let agree = std::sync::Mutex::new((0u64, 0u64, 0f64, 0f64, 0u64, 0u64));
     // --stack 1 (default): a situation the store already has is not solved again.
     let stack = num("--stack", 1.0) > 0.0;
     // --fold 1: inside one solve too, situations with one fingerprint are solved once.
     let fold = num("--fold", 0.0) > 0.0;
-    let shelf = opt("--store").map(|p| std::sync::RwLock::new(Store::open(std::path::Path::new(&p)).expect("cannot open --store")));
+    // --all-ticks STEP: no --ticks file; every STEP-th tick of each game in --list where the
+    // fighters are within --maxdist is solved, the game's last tick first (so a solve finds the
+    // ticks after it already in the store).
+    let all_ticks = num("--all-ticks", 0.0) as i32;
+    // --store-merge N: the store writes its new records to disk each time N have gathered
+    // (0: all at the end, into one file). --store-cap N: the run ends once it holds N records.
+    let store_merge = num("--store-merge", 0.0) as usize;
+    let store_cap = num("--store-cap", 0.0) as usize;
+    // --pairs 0: the table of every fingerprint's first situation is not kept in memory (it
+    // grows with the store); worths are then compared with the store's own records only.
+    let pairs = num("--pairs", if all_ticks > 0 { 0.0 } else { 1.0 }) > 0.0;
+    let append = num("--append", 0.0) > 0.0;
+    let halt = std::sync::atomic::AtomicBool::new(false);
+    let held_other = std::sync::atomic::AtomicU64::new(0);
+    let shelf = opt("--store").map(|p| {
+        let mut st = Store::open(std::path::Path::new(&p)).expect("cannot open --store");
+        st.merge_at = store_merge;
+        st.cap = store_cap;
+        std::sync::RwLock::new(st)
+    });
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
     let mut order: Vec<(String, i32)> = Vec::new();
-    for l in std::fs::read_to_string(&ticks_path).expect("cannot read --ticks").lines() {
+    let ticks_text = if all_ticks > 0 { String::new() } else { std::fs::read_to_string(&ticks_path).expect("cannot read --ticks (or give --all-ticks STEP)") };
+    for l in ticks_text.lines() {
         let mut it = l.split_whitespace();
         if let (Some(g), Some(t)) = (it.next(), it.next().and_then(|t| t.parse().ok())) {
             wanted.entry(g.to_string()).or_default().push(t);
@@ -1267,14 +1287,16 @@ fn main() {
     let mut jobs: Vec<(String, i32)> = Vec::new();
     for f in &files {
         let stem = std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        if let Some(ts) = wanted.get(&stem) {
+        if all_ticks > 0 {
+            jobs.push((f.clone(), -1));
+        } else if let Some(ts) = wanted.get(&stem) {
             for t in ts {
                 jobs.push((f.clone(), *t));
             }
         }
     }
     jobs.truncate(limit);
-    let out = std::sync::Mutex::new(std::fs::File::create(&out_path).expect("cannot write --out"));
+    let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&out_path).expect("cannot write --out"));
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -1290,20 +1312,31 @@ fn main() {
                 let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let e = &r.engine;
                 let mut s = e.new_match(r.seed);
-                let mut found = None;
+                let apart = |s: &State| {
+                    let (pa, pb) = (s.fighters[x].pos, s.fighters[1 - x].pos);
+                    (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs())
+                };
+                let mut found: Vec<(State, RawTurn)> = Vec::new();
                 for t in r.ticks.iter() {
                     if s.result.is_some() {
                         break;
                     }
-                    if s.tick == *tick {
-                        found = Some((s, t.turns[x]));
+                    if all_ticks > 0 {
+                        if s.tick % all_ticks == 0 && apart(&s) <= maxdist {
+                            found.push((s, t.turns[x]));
+                        }
+                    } else if s.tick == *tick {
+                        found.push((s, t.turns[x]));
                         break;
                     }
                     e.step(&mut s, &t.turns);
                 }
-                let Some((start, real)) = found else { continue };
-                let (pa, pb) = (start.fighters[x].pos, start.fighters[1 - x].pos);
-                let dist = (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs());
+                found.reverse();
+                for (start, real) in found {
+                if halt.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let dist = apart(&start);
                 if dist > maxdist {
                     continue;
                 }
@@ -1375,14 +1408,55 @@ fn main() {
                     }
                     // what was solved goes into the store (a solve cut short adds only what it finished)
                     if let (Some(shelf), Some(list)) = (&shelf, c.keep.take()) {
+                        // first what the store already has (read while the other threads go
+                        // on; its worth is compared), then the rest is added
+                        let (mut held_same, mut held_diff) = (0u64, 0u64);
+                        let lacks: Vec<bool> = {
+                            let st = shelf.read().unwrap();
+                            list.iter()
+                                .map(|(k, a, _, dg, _)| match st.get(*k) {
+                                    None => true,
+                                    Some(b) => {
+                                        if (b.worth - a.worth).abs() < 0.011 {
+                                            held_same += 1;
+                                        } else {
+                                            held_diff += 1;
+                                            if held_other.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                                                eprintln!("{}", json!({ "held": format!("{k:032x}"), "worth": [b.worth, a.worth], "depth": a.depth, "g": stem, "now": digest_json(dg) }));
+                                            }
+                                        }
+                                        false
+                                    }
+                                })
+                                .collect()
+                        };
                         let mut st = shelf.write().unwrap();
                         let (offered, mut added) = (list.len(), 0usize);
                         let (mut same, mut other) = (0u64, 0u64);
                         let mut seen = first.lock().unwrap();
                         let mut tally = agree.lock().unwrap();
-                        for (k, a, exact, dg, whole_state) in &list {
-                            if st.put(*k, a).expect("cannot write the store") {
-                                added += 1;
+                        let mut mine: HashMap<u128, f32> = HashMap::new();
+                        for ((k, a, exact, dg, whole_state), lack) in list.iter().zip(&lacks) {
+                            match mine.get(k) {
+                                None => {
+                                    mine.insert(*k, a.worth);
+                                    if *lack && st.add(*k, a).expect("cannot write the store") {
+                                        added += 1;
+                                    }
+                                }
+                                Some(w) if !pairs => {
+                                    if (w - a.worth).abs() < 0.011 {
+                                        same += 1;
+                                    } else {
+                                        other += 1;
+                                        tally.2 += (w - a.worth).abs() as f64;
+                                        tally.3 = tally.3.max((w - a.worth).abs() as f64);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if !pairs {
+                                continue;
                             }
                             match seen.get(k) {
                                 None => {
@@ -1456,7 +1530,12 @@ fn main() {
                         }
                         tally.0 += same;
                         tally.1 += other;
-                        rows.push(json!({ "store": { "offered": offered, "added": added, "size": st.len(), "same_worth": same, "other_worth": other } }));
+                        tally.4 += held_same;
+                        tally.5 += held_diff;
+                        if st.full() {
+                            halt.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        rows.push(json!({ "store": { "offered": offered, "added": added, "size": st.len(), "files": st.files(), "same_worth": same, "other_worth": other, "held_same": held_same, "held_other": held_diff } }));
                     }
                     rows
                 };
@@ -1466,6 +1545,7 @@ fn main() {
                 let mut f = out.lock().unwrap();
                 let _ = writeln!(f, "{line}");
                 let _ = f.flush();
+                }
             });
         }
     });
@@ -1474,11 +1554,12 @@ fn main() {
     if let Some(shelf) = &shelf {
         let mut st = shelf.write().unwrap();
         if lookup == 0 {
-            st.merge().expect("cannot merge the store");
+            if store_merge > 0 { st.flush() } else { st.merge() }.expect("cannot write the store");
         }
-        eprintln!("store: {} records", st.len());
+        eprintln!("store: {} records in {} files{}", st.len(), st.files(), if st.full() { " (at its limit: the run ended there)" } else { "" });
         let t = agree.lock().unwrap();
         eprintln!("different situations with one fingerprint: same worth {}, other worth {} (mean gap {:.2} hp, largest {:.1})", t.0, t.1, if t.1 > 0 { t.2 / t.1 as f64 } else { 0.0 }, t.3);
+        eprintln!("answers the store already had: same worth {}, other worth {}", t.4, t.5);
         eprintln!("turns in an answer: {:?}", MIX_SIZES.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>());
     }
 }
