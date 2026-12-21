@@ -1196,16 +1196,19 @@ fn replay_text(path: &str) -> Option<String> {
 /// and for all: positions, different fingerprints, how many positions stand alone, the
 /// different fingerprints after the first 10 / 25 / 50 / 75 / 100% of the games (list order),
 /// and of the positions in the last tenth of the games how many were already in the games
-/// before.
-fn count_prints(list: &str, d: u32, threads: usize, close: i32) {
+/// before. `specs` repeats the count with parts of the fingerprint left out (name, bits of
+/// `store::part`, tiles looked at around a fighter or -1): which part keeps positions apart.
+fn count_prints(list: &str, d: u32, threads: usize, close: i32, specs: &[(String, u32, i32)]) {
     let files: Vec<String> = std::fs::read_to_string(list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    assert!(files.len() < 1 << 20, "at most a million games");
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let all: std::sync::Mutex<[Vec<(u64, u32)>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+    // per spec, close and apart: fingerprint (top 44 bits) and game (20 bits) in one word
+    let all: std::sync::Mutex<Vec<[Vec<u64>; 2]>> = std::sync::Mutex::new(specs.iter().map(|_| [Vec::new(), Vec::new()]).collect());
     let read = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
-                let mut mine: [Vec<(u64, u32)>; 2] = [Vec::new(), Vec::new()];
+                let mut mine: Vec<[Vec<u64>; 2]> = specs.iter().map(|_| [Vec::new(), Vec::new()]).collect();
                 loop {
                     let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(path) = files.get(j) else { break };
@@ -1218,10 +1221,12 @@ fn count_prints(list: &str, d: u32, threads: usize, close: i32) {
                             break;
                         }
                         if s.fighters[0].alive && s.fighters[1].alive {
-                            let k = store::pattern(e, &s, 0, d).0.min(store::pattern(e, &s, 1, d).0);
                             let (pa, pb) = (s.fighters[0].pos, s.fighters[1].pos);
                             let far = (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs()) > close;
-                            mine[far as usize].push(((k >> 64) as u64, j as u32));
+                            for (n, (_, leave, near)) in specs.iter().enumerate() {
+                                let k = store::pattern_without(e, &s, 0, d, *leave, *near).0.min(store::pattern_without(e, &s, 1, d, *leave, *near).0);
+                                mine[n][far as usize].push(((k >> 84) as u64) << 20 | j as u64);
+                            }
                         }
                         e.step(&mut s, &t.turns);
                     }
@@ -1231,63 +1236,86 @@ fn count_prints(list: &str, d: u32, threads: usize, close: i32) {
                     }
                 }
                 let mut a = all.lock().unwrap();
-                for c in 0..2 {
-                    a[c].append(&mut mine[c]);
+                for (n, m) in mine.iter_mut().enumerate() {
+                    for c in 0..2 {
+                        a[n][c].append(&mut m[c]);
+                    }
                 }
             });
         }
     });
-    let mut a = all.into_inner().unwrap();
-    let games = files.len() as u32;
-    let cuts = [10u32, 25, 50, 75, 100];
-    let mut sum = (0u64, 0u64, 0u64, [0u64; 5], 0u64, 0u64);
-    for (c, name) in [(0usize, "close"), (1, "apart")] {
-        let v = &mut a[c];
-        v.sort_unstable();
-        let positions = v.len() as u64;
-        let (mut different, mut alone) = (0u64, 0u64);
-        let mut by_cut = [0u64; 5];
-        // of the positions in the last tenth of the games: all, and those whose fingerprint
-        // an earlier game (before that tenth) already had
-        let last = games - games / 10;
-        let (mut late, mut late_known) = (0u64, 0u64);
-        let mut i = 0;
-        while i < v.len() {
-            let mut k = i;
-            while k < v.len() && v[k].0 == v[i].0 {
-                k += 1;
-            }
-            different += 1;
-            if k - i == 1 {
-                alone += 1;
-            }
-            let first = v[i].1;
-            for (n, cut) in cuts.iter().enumerate() {
-                if (first as u64) < games as u64 * *cut as u64 / 100 {
-                    by_cut[n] += 1;
+    let mut every = all.into_inner().unwrap();
+    let games = files.len() as u64;
+    let cuts = [10u64, 25, 50, 75, 100];
+    for (n, (leave, _, _)) in specs.iter().enumerate() {
+        let a = &mut every[n];
+        let mut sum = (0u64, 0u64, 0u64, [0u64; 5], 0u64, 0u64);
+        for (c, name) in [(0usize, "close"), (1, "apart")] {
+            let v = &mut a[c];
+            v.sort_unstable();
+            let positions = v.len() as u64;
+            let (mut different, mut alone) = (0u64, 0u64);
+            let mut by_cut = [0u64; 5];
+            // of the positions in the last tenth of the games: all, and those whose fingerprint
+            // an earlier game (before that tenth) already had
+            let last = games - games / 10;
+            let (mut late, mut late_known) = (0u64, 0u64);
+            let mut i = 0;
+            while i < v.len() {
+                let mut k = i;
+                while k < v.len() && v[k] >> 20 == v[i] >> 20 {
+                    k += 1;
                 }
-            }
-            for x in &v[i..k] {
-                if x.1 >= last {
-                    late += 1;
-                    if first < last {
-                        late_known += 1;
+                different += 1;
+                if k - i == 1 {
+                    alone += 1;
+                }
+                let first = v[i] & 0xFFFFF;
+                for (n, cut) in cuts.iter().enumerate() {
+                    if first < games * *cut / 100 {
+                        by_cut[n] += 1;
                     }
                 }
+                for x in &v[i..k] {
+                    if x & 0xFFFFF >= last {
+                        late += 1;
+                        if first < last {
+                            late_known += 1;
+                        }
+                    }
+                }
+                i = k;
             }
-            i = k;
+            println!("{}", json!({ "leave": leave, "what": name, "within": close, "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": positions, "different": different, "standing_alone": alone, "different_after_10_25_50_75_100_pct_of_games": by_cut, "last_tenth_positions": late, "last_tenth_seen_before": late_known }));
+            sum.0 += positions;
+            sum.1 += different;
+            sum.2 += alone;
+            for n in 0..5 {
+                sum.3[n] += by_cut[n];
+            }
+            sum.4 += late;
+            sum.5 += late_known;
+            *v = Vec::new();
         }
-        println!("{}", json!({ "what": name, "within": close, "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": positions, "different": different, "standing_alone": alone, "different_after_10_25_50_75_100_pct_of_games": by_cut, "last_tenth_positions": late, "last_tenth_seen_before": late_known }));
-        sum.0 += positions;
-        sum.1 += different;
-        sum.2 += alone;
-        for n in 0..5 {
-            sum.3[n] += by_cut[n];
-        }
-        sum.4 += late;
-        sum.5 += late_known;
+        println!("{}", json!({ "leave": leave, "what": "all", "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": sum.0, "different": sum.1, "standing_alone": sum.2, "different_after_10_25_50_75_100_pct_of_games": sum.3, "last_tenth_positions": sum.4, "last_tenth_seen_before": sum.5 }));
     }
-    println!("{}", json!({ "what": "all", "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": sum.0, "different": sum.1, "standing_alone": sum.2, "different_after_10_25_50_75_100_pct_of_games": sum.3, "last_tenth_positions": sum.4, "last_tenth_seen_before": sum.5 }));
+}
+
+/// "none;tiles;shots+pads;near=3;near=3+shots": what each count leaves out of the fingerprint.
+fn leave_specs(text: &str) -> Vec<(String, u32, i32)> {
+    text.split(';').map(str::trim).filter(|t| !t.is_empty()).map(|t| {
+        let (mut bits, mut near) = (0u32, -1i32);
+        for w in t.split('+') {
+            if let Some(n) = w.strip_prefix("near=") {
+                near = n.parse().expect("near=N");
+            } else if w == "all" {
+                bits |= store::part::NAMES.iter().fold(0, |a, p| a | p.1);
+            } else if w != "none" {
+                bits |= store::part::NAMES.iter().find(|p| p.0 == w).unwrap_or_else(|| panic!("no part {w}")).1;
+            }
+        }
+        (t.to_string(), bits, near)
+    }).collect()
 }
 
 fn named(want: &Option<String>, name: &str) -> bool {
@@ -1337,7 +1365,9 @@ fn main() {
     // every game is given the store's fingerprint D ticks deep, and the different ones are
     // counted (see `count_prints`).
     if let Some(d) = opt("--count-prints").and_then(|v| v.parse::<u32>().ok()) {
-        count_prints(&opt("--list").expect("--list FILES.txt"), d, num("--threads", 1.0) as usize, num("--maxdist", 6.0) as i32);
+        // --leave "none;tiles;shots+pads;near=3": the count again with parts left out
+        let specs = leave_specs(&opt("--leave").unwrap_or("none".to_string()));
+        count_prints(&opt("--list").expect("--list FILES.txt"), d, num("--threads", 1.0) as usize, num("--maxdist", 6.0) as i32, &specs);
         return;
     }
     let list = opt("--list").expect("--list FILES.txt");

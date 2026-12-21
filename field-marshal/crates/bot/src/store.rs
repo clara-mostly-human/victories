@@ -112,8 +112,35 @@ pub fn reach(e: &Engine, s: &State, i: usize, d: i32) -> i32 {
     r
 }
 
+/// Parts of the fingerprint that `pattern_without` can leave out, to count how many positions
+/// each one keeps apart. Nothing that is stored is ever keyed with a part left out.
+pub mod part {
+    /// the tiles around each fighter (walls, map edge, zone edge)
+    pub const TILES: u32 = 1;
+    /// only the extra tiles looked at because a shot can be in the air
+    pub const WIDE: u32 = 2;
+    /// the zone: its edge among the tiles and the ticks until it moves
+    pub const ZONE: u32 = 4;
+    pub const PADS: u32 = 8;
+    pub const SHOTS: u32 = 16;
+    pub const FROST: u32 = 32;
+    /// every cooldown
+    pub const TIMERS: u32 = 64;
+    /// hits left
+    pub const HITS: u32 = 128;
+    pub const POWER: u32 = 256;
+    /// the game's last tick
+    pub const CLOCK: u32 = 512;
+    /// stunned / dashing and until when, ticks outside the zone, invulnerable
+    pub const STATE: u32 = 1024;
+    pub const NAMES: [(&str, u32); 11] = [("tiles", TILES), ("wide", WIDE), ("zone", ZONE), ("pads", PADS), ("shots", SHOTS), ("frost", FROST), ("timers", TIMERS), ("hits", HITS), ("power", POWER), ("clock", CLOCK), ("state", STATE)];
+}
+
 /// The fingerprint of `s` for the fighter in seat `x` with `d` ticks solved, under one mirror.
-fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
+/// `leave` (bits of `part`) and `near` (0 or more: look this many tiles around each fighter
+/// instead of as far as it can be moved) are for counting only; the store uses 0 and -1.
+fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym, leave: u32, near: i32) -> u128 {
+    let has = |p: u32| leave & p == 0;
     let mut h = Hsh(0x452821E638D01377, 0xBE5466CF34E90C6C);
     let di = d as i32;
     let o = s.fighters[x].pos;
@@ -121,11 +148,13 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
     h.add(VERSION as i64);
     h.add(d as i64);
     // the game's last tick, when it falls inside the solved ticks
-    h.add((e.rules.max_ticks - s.tick).clamp(0, di + 1) as i64);
+    if has(part::CLOCK) {
+        h.add((e.rules.max_ticks - s.tick).clamp(0, di + 1) as i64);
+    }
     let later = zone_radius_at(&e.rules, &e.map, s.tick + di);
     let mut edge = false;
     // how far each fighter can be moved in the solved ticks
-    let far_as = [reach(e, s, 0, di), reach(e, s, 1, di)];
+    let far_as = if near >= 0 { [near, near] } else { [reach(e, s, 0, di), reach(e, s, 1, di)] };
     // a shot can be in the air during them: one flies now, or a gun comes ready. A wall can
     // then matter from `di` tiles farther off (a shot covers twice that, there and back).
     let guns = s.n_projectiles > 0
@@ -136,19 +165,41 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
         let until = |v: i32| (v - s.tick).clamp(-1, di + 1);
         let power = if f.power_until == NO_BUFF { -2 } else { until(f.power_until) };
         let hits = (f.hp.max(0) + HIT - 1) / HIT;
-        for v in [rel[0], rel[1], hits, f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32, f.alive as i32, power] {
-            h.add(v as i64);
+        if leave == 0 {
+            for v in [rel[0], rel[1], hits, f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32, f.alive as i32, power] {
+                h.add(v as i64);
+            }
+        } else {
+            for v in [rel[0], rel[1], f.alive as i32] {
+                h.add(v as i64);
+            }
+            if has(part::HITS) {
+                h.add(hits as i64);
+            }
+            if has(part::STATE) {
+                for v in [f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32] {
+                    h.add(v as i64);
+                }
+            }
+            if has(part::POWER) {
+                h.add(power as i64);
+            }
         }
         let cd = |v: i32| v.clamp(0, di) as i64;
-        h.add(cd(f.cd_move));
-        h.add(cd(f.cd_dash));
-        h.add(cd(f.cd_shout));
-        for v in f.cd_attack.iter() {
-            h.add(cd(*v));
+        if has(part::TIMERS) {
+            h.add(cd(f.cd_move));
+            h.add(cd(f.cd_dash));
+            h.add(cd(f.cd_shout));
+            for v in f.cd_attack.iter() {
+                h.add(cd(*v));
+            }
+        }
+        if !has(part::TILES) {
+            continue;
         }
         // the tiles around it, as far as it can be moved (and a shot matter): wall or off the
         // map, outside the zone now, outside it by the end of the solved ticks, or free
-        let around = (far_as[i] + if guns { di } else { 0 }).min(e.map.w.max(e.map.h));
+        let around = (far_as[i] + if guns && near < 0 && has(part::WIDE) { di } else { 0 }).min(e.map.w.max(e.map.h));
         h.add(around as i64);
         for dy in -around..=around {
             for dx in -around..=around {
@@ -157,6 +208,8 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
                 let far = cheb(p, c);
                 let code = if e.map.is_wall(p) {
                     1
+                } else if !has(part::ZONE) {
+                    0
                 } else if far > s.zone_radius {
                     edge = true;
                     2
@@ -178,6 +231,9 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
     let mut pads: Vec<[i32; 5]> = Vec::new();
     for (i, p) in e.map.pads.iter().enumerate() {
         let st = s.pads[i];
+        if !has(part::PADS) {
+            break;
+        }
         if (0..2).all(|k| cheb(p.pos, s.fighters[k].pos) > far_as[k]) || (!st.available && st.respawn_tick - s.tick > di) {
             continue;
         }
@@ -198,6 +254,9 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
     let mut shots: Vec<[i32; 13]> = Vec::new();
     let mut walls_by_shot: Vec<(P, Vec<i64>)> = Vec::new();
     for p in s.projectiles() {
+        if !has(part::SHOTS) {
+            break;
+        }
         let v = 1 - p.owner as usize;
         let victim = s.fighters[v].pos;
         if cheb(p.pos, victim) > p.speed.max(1) * di + far_as[v] + 1 {
@@ -236,6 +295,9 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
     // frost a fighter can be in when it lands or while it slows
     let mut areas: Vec<[i32; 8]> = Vec::new();
     for a in s.areas() {
+        if !has(part::FROST) {
+            break;
+        }
         if (0..2).all(|k| cheb(a.pos, s.fighters[k].pos) > a.radius + far_as[k]) {
             continue;
         }
@@ -255,9 +317,15 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym) -> u128 {
 /// The fingerprint of `s` for the fighter in seat `x` with `d` ticks solved: the least of its
 /// four mirror images, and the mirror that gives it.
 pub fn pattern(e: &Engine, s: &State, x: usize, d: u32) -> (u128, Sym) {
+    pattern_without(e, s, x, d, 0, -1)
+}
+
+/// `pattern` with parts of the fingerprint left out (bits of `part`), and, with `near` 0 or
+/// more, looking that many tiles around each fighter. For counting, never for the store.
+pub fn pattern_without(e: &Engine, s: &State, x: usize, d: u32, leave: u32, near: i32) -> (u128, Sym) {
     let mut best = (u128::MAX, SYMS[0]);
     for t in SYMS {
-        let k = print(e, s, x, d, t);
+        let k = print(e, s, x, d, t, leave, near);
         if k < best.0 {
             best = (k, t);
         }
