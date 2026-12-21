@@ -1265,6 +1265,8 @@ fn main() {
     // grows with the store); worths are then compared with the store's own records only.
     let pairs = num("--pairs", if all_ticks > 0 { 0.0 } else { 1.0 }) > 0.0;
     let append = num("--append", 0.0) > 0.0;
+    let fighters_spec = opt("--fighters");
+    let pads_spec = opt("--pads");
     let halt = std::sync::atomic::AtomicBool::new(false);
     let held_other = std::sync::atomic::AtomicU64::new(0);
     let shelf = opt("--store").map(|p| {
@@ -1332,6 +1334,42 @@ fn main() {
                     e.step(&mut s, &t.turns);
                 }
                 found.reverse();
+                // --fighters "x,y,hp,cd_move,cd_dash,a0,a1,a2,a3,power;x,y,..." [| more]: for
+                // looking into one situation: the position is solved once per spec with both
+                // fighters set so (idle, nothing in the air; power = ticks left or -1)
+                if let (Some(spec), Some((base, real))) = (&fighters_spec, found.first().copied()) {
+                    found.clear();
+                    for one in spec.split('|') {
+                        let mut s = base;
+                        s.n_projectiles = 0;
+                        s.n_areas = 0;
+                        // --pads "1,0,1,1": which pads are there (in the map's order)
+                        if let Some(p) = &pads_spec {
+                            for (i, v) in p.split(',').enumerate() {
+                                if i < s.pads.len() {
+                                    s.pads[i].available = v.trim() == "1";
+                                    s.pads[i].respawn_tick = if v.trim() == "1" { 0 } else { s.tick + 500 };
+                                }
+                            }
+                        }
+                        for (i, f) in one.split(';').enumerate().take(2) {
+                            let v: Vec<i32> = f.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                            if v.len() < 10 {
+                                continue;
+                            }
+                            let g = &mut s.fighters[i];
+                            g.pos = [v[0], v[1]];
+                            g.hp = v[2];
+                            g.state = victris_engine::state::FState::Idle;
+                            g.state_end = 0;
+                            g.cd_move = v[3];
+                            g.cd_dash = v[4];
+                            g.cd_attack = [v[5], v[6], v[7], v[8]];
+                            g.power_until = if v[9] < 0 { victris_engine::state::NO_BUFF } else { s.tick + v[9] };
+                        }
+                        found.push((s, real));
+                    }
+                }
                 for (start, real) in found {
                 if halt.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -1514,6 +1552,37 @@ fn main() {
                                                     if ha != hb && shown < 6 {
                                                         shown += 1;
                                                         eprintln!("DIFF {} | {} -> hp {:?} at {:?} {:?}; twin {} | {} -> hp {:?} at {:?} {:?}", marshal::session::turn_json(a0.tick, t0, e), marshal::session::turn_json(a0.tick, t1, e), ha, s1.fighters[0].pos, s1.fighters[1].pos, marshal::session::turn_json(a0.tick, &u0, e), marshal::session::turn_json(a0.tick, &u1, e), hb, s2.fighters[0].pos, s2.fighters[1].pos);
+                                                    }
+                                                }
+                                            }
+                                            // the same over two ticks when the first tick shows nothing
+                                            if shown == 0 {
+                                                'two: for t0 in &l0 {
+                                                    for t1 in &l1 {
+                                                        let (Some(u0), Some(u1)) = (over(t0), over(t1)) else { continue };
+                                                        let (mut s1, mut s2) = (**a0, **b0);
+                                                        e.step(&mut s1, &[*t0, *t1]);
+                                                        e.step(&mut s2, &[u0, u1]);
+                                                        let (mut n0, mut n1) = (Vec::new(), Vec::new());
+                                                        turns(e, &s1, 0, &mut n0);
+                                                        turns(e, &s1, 1, &mut n1);
+                                                        for v0 in &n0 {
+                                                            for v1 in &n1 {
+                                                                let (Some(w0), Some(w1)) = (over(v0), over(v1)) else { continue };
+                                                                let (mut a2, mut b2) = (s1, s2);
+                                                                e.step(&mut a2, &[*v0, *v1]);
+                                                                e.step(&mut b2, &[w0, w1]);
+                                                                let (ha, hb) = ([a2.fighters[0].hp, a2.fighters[1].hp], [b2.fighters[0].hp, b2.fighters[1].hp]);
+                                                                if ha != hb {
+                                                                    shown += 1;
+                                                                    let tj = |t: &RawTurn| marshal::session::turn_json(a0.tick, t, e);
+                                                                    eprintln!("DIFF2 tick 1: {} | {} (twin {} | {}) -> at {:?} {:?} (twin {:?} {:?}), shots {:?} (twin {:?}); tick 2: {} | {} (twin {} | {}) -> hp {:?} at {:?} {:?}; twin hp {:?} at {:?} {:?}", tj(t0), tj(t1), tj(&u0), tj(&u1), s1.fighters[0].pos, s1.fighters[1].pos, s2.fighters[0].pos, s2.fighters[1].pos, s1.projectiles().iter().map(|p| (p.pos, p.exact_pos, p.target)).collect::<Vec<_>>(), s2.projectiles().iter().map(|p| (p.pos, p.exact_pos, p.target)).collect::<Vec<_>>(), tj(v0), tj(v1), tj(&w0), tj(&w1), ha, a2.fighters[0].pos, a2.fighters[1].pos, hb, b2.fighters[0].pos, b2.fighters[1].pos);
+                                                                    if shown >= 8 {
+                                                                        break 'two;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
