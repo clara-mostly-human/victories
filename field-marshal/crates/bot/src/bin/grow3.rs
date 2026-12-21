@@ -393,6 +393,14 @@ struct Ctx<'a> {
     keep: Option<Vec<(u128, Answer, u128, Digest, Option<Box<State>>)>>,
     keep_states: bool,
     keep_min: u32,
+    /// the store to look situations up in before solving them (at least `keep_min` ticks deep)
+    shelf: Option<&'a std::sync::RwLock<Store>>,
+    store_hits: u64,
+    /// fold: inside one solve too, a situation whose fingerprint was already solved is not
+    /// solved again (`fresh` holds this solve's answers by fingerprint)
+    fold: bool,
+    fresh: HashMap<u128, Answer>,
+    fold_hits: u64,
 }
 
 fn step(c: &mut Ctx, s: &State, ours: RawTurn, theirs: RawTurn) -> State {
@@ -409,6 +417,29 @@ fn step(c: &mut Ctx, s: &State, ours: RawTurn, theirs: RawTurn) -> State {
 }
 
 const INF: i32 = 1_000_000;
+
+/// The store's answer for this situation solved `r` ticks deep, when it has one: nothing is
+/// solved again. Our mix comes from our side's record, theirs from their side's (if stored).
+fn stored(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
+    if r < c.keep_min || (c.shelf.is_none() && !c.fold) {
+        return None;
+    }
+    let (k, sym) = store::pattern(c.e, s, c.x, r);
+    let (k2, sym2) = store::pattern(c.e, s, 1 - c.x, r);
+    let ok = |a: &Answer| a.depth as u32 == r && !a.cut;
+    if c.fold {
+        if let Some(a) = c.fresh.get(&k).filter(|a| ok(a)) {
+            let ys = c.fresh.get(&k2).filter(|b| ok(b)).map(|b| b.mix(s.fighters[1 - c.x].pos, sym2)).unwrap_or_default();
+            c.fold_hits += 1;
+            return Some(Node { v: a.worth as f64, xs: a.mix(s.fighters[c.x].pos, sym), ys });
+        }
+    }
+    let st = c.shelf?.read().unwrap();
+    let a = st.get(k).filter(|a| ok(a))?;
+    let ys = st.get(k2).filter(|b| ok(b)).map(|b| b.mix(s.fighters[1 - c.x].pos, sym2)).unwrap_or_default();
+    c.store_hits += 1;
+    Some(Node { v: a.worth as f64, xs: a.mix(s.fighters[c.x].pos, sym), ys })
+}
 
 /// A short description of a situation, to show two situations that share a fingerprint.
 type Digest = [i16; 58];
@@ -452,15 +483,20 @@ static MIX_SIZES: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomi
 
 /// Hands a solved situation to the store's list, from both fighters' sides.
 fn keep(c: &mut Ctx, s: &State, r: u32, v: f64, xs: &[(RawTurn, f32)], ys: &[(RawTurn, f32)]) {
-    if c.keep.is_none() || r < c.keep_min {
+    if (c.keep.is_none() && !c.fold) || r < c.keep_min {
         return;
     }
     for (seat, worth, mix) in [(c.x, v, xs), (1 - c.x, -v, ys)] {
         MIX_SIZES[mix.len().min(16)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (k, sym) = store::pattern(c.e, s, seat, r);
         if let Some(a) = Answer::of(r, worth, mix, s.fighters[seat].pos, sym) {
-            let full = if c.keep_states { Some(Box::new(*s)) } else { None };
-            c.keep.as_mut().unwrap().push((k, a, key(s, r), digest(s, seat), full));
+            if c.fold {
+                c.fresh.entry(k).or_insert_with(|| a.clone());
+            }
+            if c.keep.is_some() {
+                let full = if c.keep_states { Some(Box::new(*s)) } else { None };
+                c.keep.as_mut().unwrap().push((k, a, key(s, r), digest(s, seat), full));
+            }
         }
     }
 }
@@ -668,6 +704,11 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         c.n.hits += 1;
         return n.v;
     }
+    if let Some(n) = stored(c, s, r) {
+        let v = n.v;
+        c.memo.insert(k, n);
+        return v;
+    }
     if c.plain && !c.full {
         // floor and ceiling: where they agree that is the worth, and each side has one right turn
         let lo = pure(c, c.x, s, r, -INF, INF);
@@ -809,10 +850,14 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                     // against one turn of theirs: if even knowing their turns from here on we
                     // could not do better than the answer, this turn of ours is out
                     let supp: Vec<usize> = (0..cc.len()).filter(|b| gy[*b] > 1e-12).collect();
-                    if supp.len() == 1 && cell[i * mc + cc[supp[0]]].is_nan() {
+                    if supp.len() == 1 && cell[i * mc + cc[supp[0]]].is_nan() && !c.memo.contains_key(&whole(pairs[rows[i] * nc + cols[cc[supp[0]]]].k, &pairs[rows[i] * nc + cols[cc[supp[0]]]].c)) {
                         let p = pairs[rows[i] * nc + cols[cc[supp[0]]]];
                         let t = (gv + 1e-7 - p.g as f64).floor() as i32;
                         let st = step(c, s, ours[rows[i]], theirs[cols[cc[supp[0]]]]);
+                        if let Some(n) = stored(c, &st, r - 1) {
+                            // the store has this situation: no test needed, its worth is used below
+                            c.memo.insert(key(&st, r - 1), n);
+                        } else {
                         // ceiling <= t  <=>  what they can guarantee >= -t
                         let out = pure(c, 1 - c.x, &st, r - 1, -t - 1, -t) >= -t;
                         if c.stop {
@@ -821,6 +866,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                         if out {
                             c.n.cut += 1;
                             continue;
+                        }
                         }
                     }
                     c.n.tested += 1;
@@ -847,10 +893,13 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                     // against one turn of ours: if even with them knowing our turns from here on
                     // we lose no more than the answer, this turn of theirs is out
                     let supp: Vec<usize> = (0..rr.len()).filter(|a| gx[*a] > 1e-12).collect();
-                    if supp.len() == 1 && cell[rr[supp[0]] * mc + j].is_nan() {
+                    if supp.len() == 1 && cell[rr[supp[0]] * mc + j].is_nan() && !c.memo.contains_key(&whole(pairs[rows[rr[supp[0]]] * nc + cols[j]].k, &pairs[rows[rr[supp[0]]] * nc + cols[j]].c)) {
                         let p = pairs[rows[rr[supp[0]]] * nc + cols[j]];
                         let t = (gv - 1e-7 - p.g as f64).ceil() as i32;
                         let st = step(c, s, ours[rows[rr[supp[0]]]], theirs[cols[j]]);
+                        if let Some(n) = stored(c, &st, r - 1) {
+                            c.memo.insert(key(&st, r - 1), n);
+                        } else {
                         let out = pure(c, c.x, &st, r - 1, t - 1, t) >= t;
                         if c.stop {
                             return 0.0;
@@ -858,6 +907,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                         if out {
                             c.n.cut += 1;
                             continue;
+                        }
                         }
                     }
                     c.n.tested += 1;
@@ -1039,7 +1089,7 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// and solved again. For each change: the new worth, and what the first position's answer
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
-    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false };
+    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0 };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -1199,7 +1249,11 @@ fn main() {
     let pairs_full = args.iter().any(|a| a == "--pairs-full");
     let first: std::sync::Mutex<HashMap<u128, (u128, f32, Digest, Option<Box<State>>)>> = std::sync::Mutex::new(HashMap::new());
     let agree = std::sync::Mutex::new((0u64, 0u64, 0f64, 0f64));
-    let shelf = opt("--store").map(|p| std::sync::Mutex::new(Store::open(std::path::Path::new(&p)).expect("cannot open --store")));
+    // --stack 1 (default): a situation the store already has is not solved again.
+    let stack = num("--stack", 1.0) > 0.0;
+    // --fold 1: inside one solve too, situations with one fingerprint are solved once.
+    let fold = num("--fold", 0.0) > 0.0;
+    let shelf = opt("--store").map(|p| std::sync::RwLock::new(Store::open(std::path::Path::new(&p)).expect("cannot open --store")));
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
     let mut order: Vec<(String, i32)> = Vec::new();
     for l in std::fs::read_to_string(&ticks_path).expect("cannot read --ticks").lines() {
@@ -1256,12 +1310,12 @@ fn main() {
                 if let (Some(shelf), true) = (&shelf, lookup > 0) {
                     let hit = (1..=lookup).rev().find_map(|d| {
                         let (k, sym) = store::pattern(e, &start, x, d);
-                        shelf.lock().unwrap().get(k).map(|a| (a, sym))
+                        shelf.read().unwrap().get(k).map(|a| (a, sym))
                     });
                     let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
                     if let Some((a, sym)) = hit {
                         let d = a.depth as u32;
-                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false };
+                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0 };
                         let v = value(&mut c, &start, d);
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
@@ -1292,7 +1346,7 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
-                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full };
+                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0 };
                     let mut rows = Vec::new();
                     let mut last = (0.0, Count::default());
                     for d in 1..=max {
@@ -1314,14 +1368,14 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes,
+                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "store_hits": c.store_hits, "fold_hits": c.fold_hits,
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
                     }
                     // what was solved goes into the store (a solve cut short adds only what it finished)
                     if let (Some(shelf), Some(list)) = (&shelf, c.keep.take()) {
-                        let mut st = shelf.lock().unwrap();
+                        let mut st = shelf.write().unwrap();
                         let (offered, mut added) = (list.len(), 0usize);
                         let (mut same, mut other) = (0u64, 0u64);
                         let mut seen = first.lock().unwrap();
@@ -1418,7 +1472,7 @@ fn main() {
     let _ = order;
     eprintln!("games solved by the simplex {}, needed a second way {}, not right by any way {} (largest gap left {:.6} hp)", LP_COUNT[0].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[1].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[2].load(std::sync::atomic::Ordering::Relaxed), LP_WORST.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     if let Some(shelf) = &shelf {
-        let mut st = shelf.lock().unwrap();
+        let mut st = shelf.write().unwrap();
         if lookup == 0 {
             st.merge().expect("cannot merge the store");
         }

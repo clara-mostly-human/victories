@@ -16,7 +16,8 @@
 //!
 //! On disk: `PATH` holds records sorted by fingerprint (found by bisection), `PATH.log` holds
 //! new records in arrival order; `merge` folds the log into the sorted file. A record is
-//! `RECORD` bytes: fingerprint, ticks solved, worth, and `MOVES` turns with their odds. Nearly
+//! `RECORD` bytes: fingerprint, ticks solved, worth (f32, so that worths read back can be
+//! built on without rounding), and `MOVES` turns with their odds. Nearly
 //! every answer is one turn; an answer of more than `MOVES` turns goes on in further records
 //! under the fingerprint plus 1, plus 2, ... (up to `PARTS` records).
 
@@ -40,10 +41,10 @@ pub const HIT: i32 = 12;
 /// Turns in one record, and the most records one answer takes.
 pub const MOVES: usize = 2;
 pub const PARTS: usize = 8;
-pub const RECORD: usize = 32;
+pub const RECORD: usize = 36;
 const MAGIC: &[u8; 8] = b"VSTORE01";
 /// Changes whenever `pattern` does, so an old file is never read with a new fingerprint.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// A mirror of the map about a fighter: the signs of x and y.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -292,7 +293,6 @@ impl Answer {
     /// The answer's records: the first under `key`, the rest under the keys after it.
     fn records(&self, key: u128) -> Vec<(u128, [u8; RECORD])> {
         let parts = self.moves.len().div_ceil(MOVES).clamp(1, PARTS);
-        let w = (self.worth * 100.0).round().clamp(-32000.0, 32000.0) as i16;
         let mut all = Vec::with_capacity(parts);
         for j in 0..parts {
             let k = key.wrapping_add(j as u128);
@@ -301,9 +301,9 @@ impl Answer {
             out[..16].copy_from_slice(&k.to_be_bytes());
             out[16] = self.depth;
             out[17] = here.len() as u8 | if j + 1 < parts { 0x80 } else { 0 } | if self.cut { 0x40 } else { 0 };
-            out[18..20].copy_from_slice(&w.to_le_bytes());
+            out[20..24].copy_from_slice(&self.worth.to_le_bytes());
             for (i, (t, p)) in here.iter().enumerate() {
-                let at = 20 + i * 6;
+                let at = 24 + i * 6;
                 out[at..at + 4].copy_from_slice(&t.to_le_bytes());
                 out[at + 4..at + 6].copy_from_slice(&((p.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes());
             }
@@ -317,10 +317,10 @@ impl Answer {
         let n = (rec[17] & 0x3F) as usize;
         let mut moves = Vec::with_capacity(n);
         for i in 0..n.min(MOVES) {
-            let at = 20 + i * 6;
+            let at = 24 + i * 6;
             moves.push((u32::from_le_bytes(rec[at..at + 4].try_into().unwrap()), u16::from_le_bytes(rec[at + 4..at + 6].try_into().unwrap()) as f32 / 65535.0));
         }
-        (Answer { depth: rec[16], worth: i16::from_le_bytes(rec[18..20].try_into().unwrap()) as f32 / 100.0, moves, cut: rec[17] & 0x40 != 0 }, rec[17] & 0x80 != 0)
+        (Answer { depth: rec[16], worth: f32::from_le_bytes(rec[20..24].try_into().unwrap()), moves, cut: rec[17] & 0x40 != 0 }, rec[17] & 0x80 != 0)
     }
 }
 
