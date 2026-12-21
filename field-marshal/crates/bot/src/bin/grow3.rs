@@ -1180,6 +1180,116 @@ fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: u
     json!({ "worth": (v0 * 1000.0).round() / 1000.0, "mix": mix.len(), "secs": base_secs, "all_secs": c.t0.elapsed().as_secs_f64(), "rows": rows, "ours": mix.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), k.1])).collect::<Vec<_>>() })
 }
 
+/// A replay's text; a `.gz` file is unpacked by `gzip -dc`.
+fn replay_text(path: &str) -> Option<String> {
+    if path.ends_with(".gz") {
+        let out = std::process::Command::new("gzip").arg("-dc").arg(path).output().ok()?;
+        String::from_utf8(out.stdout).ok()
+    } else {
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+/// How many different positions the listed games hold, by the store's fingerprint `d` ticks
+/// deep (a position seen from either fighter is one position). Every tick with both fighters
+/// alive counts. Printed for the ticks with the fighters within `close` tiles, for the rest,
+/// and for all: positions, different fingerprints, how many positions stand alone, the
+/// different fingerprints after the first 10 / 25 / 50 / 75 / 100% of the games (list order),
+/// and of the positions in the last tenth of the games how many were already in the games
+/// before.
+fn count_prints(list: &str, d: u32, threads: usize, close: i32) {
+    let files: Vec<String> = std::fs::read_to_string(list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let all: std::sync::Mutex<[Vec<(u64, u32)>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            scope.spawn(|| {
+                let mut mine: [Vec<(u64, u32)>; 2] = [Vec::new(), Vec::new()];
+                loop {
+                    let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = files.get(j) else { break };
+                    let Some(text) = replay_text(path) else { continue };
+                    let Ok(r) = parse_replay(&text) else { continue };
+                    let e = &r.engine;
+                    let mut s = e.new_match(r.seed);
+                    for t in r.ticks.iter() {
+                        if s.result.is_some() {
+                            break;
+                        }
+                        if s.fighters[0].alive && s.fighters[1].alive {
+                            let k = store::pattern(e, &s, 0, d).0.min(store::pattern(e, &s, 1, d).0);
+                            let (pa, pb) = (s.fighters[0].pos, s.fighters[1].pos);
+                            let far = (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs()) > close;
+                            mine[far as usize].push(((k >> 64) as u64, j as u32));
+                        }
+                        e.step(&mut s, &t.turns);
+                    }
+                    let n = read.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % 2000 == 0 {
+                        eprintln!("{n} games read");
+                    }
+                }
+                let mut a = all.lock().unwrap();
+                for c in 0..2 {
+                    a[c].append(&mut mine[c]);
+                }
+            });
+        }
+    });
+    let mut a = all.into_inner().unwrap();
+    let games = files.len() as u32;
+    let cuts = [10u32, 25, 50, 75, 100];
+    let mut sum = (0u64, 0u64, 0u64, [0u64; 5], 0u64, 0u64);
+    for (c, name) in [(0usize, "close"), (1, "apart")] {
+        let v = &mut a[c];
+        v.sort_unstable();
+        let positions = v.len() as u64;
+        let (mut different, mut alone) = (0u64, 0u64);
+        let mut by_cut = [0u64; 5];
+        // of the positions in the last tenth of the games: all, and those whose fingerprint
+        // an earlier game (before that tenth) already had
+        let last = games - games / 10;
+        let (mut late, mut late_known) = (0u64, 0u64);
+        let mut i = 0;
+        while i < v.len() {
+            let mut k = i;
+            while k < v.len() && v[k].0 == v[i].0 {
+                k += 1;
+            }
+            different += 1;
+            if k - i == 1 {
+                alone += 1;
+            }
+            let first = v[i].1;
+            for (n, cut) in cuts.iter().enumerate() {
+                if (first as u64) < games as u64 * *cut as u64 / 100 {
+                    by_cut[n] += 1;
+                }
+            }
+            for x in &v[i..k] {
+                if x.1 >= last {
+                    late += 1;
+                    if first < last {
+                        late_known += 1;
+                    }
+                }
+            }
+            i = k;
+        }
+        println!("{}", json!({ "what": name, "within": close, "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": positions, "different": different, "standing_alone": alone, "different_after_10_25_50_75_100_pct_of_games": by_cut, "last_tenth_positions": late, "last_tenth_seen_before": late_known }));
+        sum.0 += positions;
+        sum.1 += different;
+        sum.2 += alone;
+        for n in 0..5 {
+            sum.3[n] += by_cut[n];
+        }
+        sum.4 += late;
+        sum.5 += late_known;
+    }
+    println!("{}", json!({ "what": "all", "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": sum.0, "different": sum.1, "standing_alone": sum.2, "different_after_10_25_50_75_100_pct_of_games": sum.3, "last_tenth_positions": sum.4, "last_tenth_seen_before": sum.5 }));
+}
+
 fn named(want: &Option<String>, name: &str) -> bool {
     match want {
         None => true,
@@ -1223,6 +1333,13 @@ fn main() {
         return;
     }
     let num = |name: &str, d: f64| opt(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
+    // --count-prints D --list FILES.txt [--threads T] [--maxdist 6]: no solving. Every tick of
+    // every game is given the store's fingerprint D ticks deep, and the different ones are
+    // counted (see `count_prints`).
+    if let Some(d) = opt("--count-prints").and_then(|v| v.parse::<u32>().ok()) {
+        count_prints(&opt("--list").expect("--list FILES.txt"), d, num("--threads", 1.0) as usize, num("--maxdist", 6.0) as i32);
+        return;
+    }
     let list = opt("--list").expect("--list FILES.txt");
     let ticks_path = opt("--ticks").unwrap_or_default();
     let vs = opt("--vs");
