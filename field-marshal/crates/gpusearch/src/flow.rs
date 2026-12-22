@@ -44,6 +44,9 @@ pub struct FlowHow {
     pub grow: f32,
     /// the part of a list's shares that all its turns get alike (`PvConfig::even`)
     pub even: f32,
+    /// boards whose numbers from the network the GPU keeps, so that one that looks the same again skips the network: a power
+    /// of two, 160 bytes of its memory each. 0: none. Only with batches one after another
+    pub known: u32,
 }
 
 impl FlowHow {
@@ -51,7 +54,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, together: 0, again: 0, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, grow: 0.0, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, together: 0, again: 0, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, grow: 0.0, even: d.even, known: 0 }
     }
 }
 
@@ -178,6 +181,17 @@ pub trait Chip {
     fn back(&mut self) -> bool;
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
+    /// Whether the answers have the positions' names, which `FlowHow::join` goes by.
+    fn names(&self) -> bool {
+        true
+    }
+    /// Whether boards that the network was asked about before skip it, where the chip was opened with room for them
+    /// (`FlowHow::known`).
+    fn look_up(&mut self, _on: bool) {}
+    /// The part of the boards since the last call that did.
+    fn spared(&mut self) -> f64 {
+        0.0
+    }
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -219,6 +233,15 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn stay_ready(&mut self) {
         (**self).stay_ready()
+    }
+    fn names(&self) -> bool {
+        (**self).names()
+    }
+    fn look_up(&mut self, on: bool) {
+        (**self).look_up(on)
+    }
+    fn spared(&mut self) -> f64 {
+        (**self).spared()
     }
 }
 
@@ -349,9 +372,10 @@ impl<C: Chip> Flow<C> {
         Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), stayed: 0, least: 0.0, few: 1 }
     }
 
-    /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on.
+    /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
+    /// opened without.)
     pub fn joining(&mut self, join: u32) {
-        unsafe { gs_flow_join(self.f, join) };
+        unsafe { gs_flow_join(self.f, if self.chip.names() { join } else { 0 }) };
     }
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {

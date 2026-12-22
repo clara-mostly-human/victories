@@ -10,9 +10,11 @@
 #define packed_float4 float4
 #define packed_half4 half4
 #define as_uint_ as_uint
+template <class T> inline T as_type(float v) { return (T)as_uint(v); }
 #define atomic_fetch_add_explicit(p, v, o) fake_add(p, v)
 inline uint fake_add(__global atomic_uint* p, uint v) { return 0; }
 inline float fake_add(__global atomic_float* p, float v) { return 0; }
+#define atomic_exchange_explicit(p, v, o) fake_add(p, v)
 #define atomic_fetch_max_explicit(p, v, o) fake_max(p, v)
 inline uint fake_max(__global atomic_uint* p, uint v) { return 0; }
 #define atomic_compare_exchange_weak_explicit(p, e, v, a, b) fake_cas(p, e, v)

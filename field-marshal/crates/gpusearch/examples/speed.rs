@@ -6,7 +6,8 @@
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `d` lines on their way down at once (6), `t` lines that go down together instead (0), `a` how often a line
 //! that was stopped goes on from there (0), `f` the least positions of a batch while the core has other lines
-//! to walk (1), `j` 1 or 2 for one place in the tree for all ways to a position (0, `FlowHow::join`). As in 2,3k3,2w2048f512t16,3j1.
+//! to walk (1), `j` 1 or 2 for one place in the tree for all ways to a position (0, `FlowHow::join`), `n` thousands (1,024) of
+//! boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all ways). As in 2,3k3,2w2048f512t16,3n512.
 //! In the environment, GPUSEARCH_SIDE=1: batches side by side on the GPU; GPUSEARCH_SPENT=1: where the core's time goes.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
@@ -34,22 +35,22 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 8])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 9])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0, 6.0, 1.0, 0.0, 0.0, 0.0];
+        let mut v = [1.0, 1024.0, 0.0, 6.0, 1.0, 0.0, 0.0, 0.0, 0.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwxdftaj".find(c));
+            what = p.chars().last().and_then(|c| "kwxdftajn".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
-    let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), walkers: ways.iter().fold(6, |m, w| m.max(w.2[3] as u32)), ..FlowHow::with_room(room) };
+    let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), walkers: ways.iter().fold(6, |m, w| m.max(w.2[3] as u32)), join: ways.iter().fold(0, |m, w| m.max(w.2[7] as u32)), known: ways.iter().fold(0, |m, w| m.max(w.2[8] as u32 * 1024)), ..FlowHow::with_room(room) };
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -71,6 +72,8 @@ fn main() {
         f.few = set[4] as u32;
         f.go_down(set[5] as u32, set[6] as u32);
         f.joining(set[7] as u32);
+        f.chip.look_up(set[8] > 0.0);
+        f.chip.spared();
         f.spent = std::env::var_os("GPUSEARCH_SPENT").map(|_| Spent::default());
         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
         let mut rng = Rng::new(9);
@@ -118,8 +121,8 @@ fn main() {
         }
         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
         println!(
-            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of them there before with j1, {:.0} places of the store taken, {:.2} walks and {:.2} turns picked a line, {:.0} cycles of the core and {:.0} instructions, and it waits {:.0}% of the time; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
-            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * sum[12] / sum[5].max(1.0), sum[13], sum[8] / sum[0].max(1.0), sum[9] / sum[0].max(1.0), sum[10] / sum[0].max(1.0), sum[11] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of them there before with j1, {:.0}% of their boards known to the network with n, {:.0} places of the store taken, {:.2} walks and {:.2} turns picked a line, {:.0} cycles of the core and {:.0} instructions, and it waits {:.0}% of the time; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * sum[12] / sum[5].max(1.0), 100.0 * f.chip.spared(), sum[13], sum[8] / sum[0].max(1.0), sum[9] / sum[0].max(1.0), sum[10] / sum[0].max(1.0), sum[11] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
         f.moved = (0, 0.0);
         if let Some(c) = f.spent {

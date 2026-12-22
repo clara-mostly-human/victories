@@ -48,6 +48,25 @@ const HANDED: usize = STEPS + 1;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
+/// How many views of a batch are new to the network and how many it knows, with the batch's number
+/// (0: every view goes through the network and nothing is kept). `GFresh` in `net.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct GFresh {
+    now: u32,
+    new: u32,
+    had: u32,
+    spare: u32,
+}
+/// A board the network was asked about. `GKnown` in `net.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct GKnown {
+    name: [u32; 2],
+    now: u32,
+    v: f32,
+}
+
 /// Seconds after which a batch counts as lost; one takes 0.3 ms, more when others use the GPU too.
 pub const PATIENCE: f64 = 0.06;
 /// The same for a batch that is not with the GPU yet, because its memory is still being made ready,
@@ -134,18 +153,19 @@ struct Map {
     // the directions past the table's own, which change with `Tables::pack`
     dirs: Buf<GDir>,
     sweeps: Buf<GSweep>,
+    fresh: Buf<GFresh>,
     /// the Neural Engine beside the GPU
     engine: Option<ane::Engine>,
 }
 
 impl Map {
-    fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize, side: bool) -> Result<Map, String> {
+    fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize, side: bool, number: usize) -> Result<Map, String> {
         let views = 2 * size;
         let net = net.widened();
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows())], side)?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize)], side)?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -157,6 +177,8 @@ impl Map {
         let aim = g.shared(9, 1)?;
         g.hold(10, &[GCfg { even: how.even, max_acts: how.max_acts }])?;
         let n_acts = g.shared(11, SLOTS)?;
+        let fresh = g.shared(12, SLOTS)?;
+        g.hidden(13, views * 16)?;
         let (asks, got) = (g.shared(18, size * SLOTS)?, g.shared(19, size * SLOTS)?);
         // the network's inputs, their values and how many, the layers between, the numbers that come out
         g.hidden(22, views * CAPIN * 2)?;
@@ -164,7 +186,8 @@ impl Map {
         g.hidden(24, views * 2)?;
         g.hidden(27, views * net.h1 * 2)?;
         g.hidden(28, views * net.h2 * 2)?;
-        g.hidden(29, views * OUT * 4)?;
+        // (and a tile's rows more: the known views' stand at the end)
+        g.hidden(29, (views + TILE as usize) * OUT * 4)?;
         // all weights in one buffer, the biases in another; the score and the kinds of turn side by side
         let (l, h1, h2) = (net.layout(), net.h1, net.h2);
         let mut last = vec![0.0f32; h2 * OUT];
@@ -180,7 +203,7 @@ impl Map {
         let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
         g.hold(25, &halves)?;
         g.hold(26, &bias)?;
-        Ok(Map { engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, t, g })
+        Ok(Map { engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
     }
 }
 
@@ -209,6 +232,15 @@ pub struct Metal {
     // (the first map's buffers, lent to the others)
     pos: Buf<GPos>,
     acts: Buf<GAct>,
+    /// what the network said before, None: that is not kept
+    known: Option<Buf<GKnown>>,
+    look_up: bool,
+    /// the answers have the positions' names
+    names: bool,
+    /// batches handed over
+    handed: u32,
+    /// views the network was spared, and all of them, since `spared` was last asked
+    spared: (u64, u64),
     /// when the last batch came back
     last: Instant,
     /// for tests: while it is set no batch comes back in time, though the GPU does the work
@@ -224,18 +256,23 @@ impl Metal {
     pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool) -> Result<Metal, String> {
         let (size, n) = (size.next_multiple_of(TILE as usize), how.max_nodes as usize);
         assert!(size * SLOTS < 1 << 16, "a batch's place has 16 bits");
-        let maps = maps.into_iter().map(|(net, t)| Map::open(net, t, how, size, side)).collect::<Result<Vec<_>, _>>()?;
+        let maps = maps.into_iter().enumerate().map(|(i, (net, t))| Map::open(net, t, how, size, side, i)).collect::<Result<Vec<_>, _>>()?;
         let first = maps.first().ok_or("no map")?;
         let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, how.max_acts as usize)?);
+        // (side by side one batch would read what the other writes)
+        let boards = if side { 0 } else { how.known as usize };
+        assert!(boards == 0 || boards.is_power_of_two(), "the number of boards that are kept must be a power of two");
+        let known: Buf<GKnown> = first.g.shared(16, boards.max(1))?;
+        let kept = first.g.buffer(17, boards.max(1) * OUT * 2, true)?;
         for m in &maps[1..] {
-            unsafe {
-                gm_lend(first.g.0, pos.id, m.g.0, 14);
-                gm_lend(first.g.0, acts.id, m.g.0, 15);
+            for (slot, id) in [(14, pos.id), (15, acts.id), (16, known.id), (17, kept)] {
+                unsafe { gm_lend(first.g.0, id, m.g.0, slot) };
             }
         }
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now(), silent: None };
+        let known = (boards > 0).then_some(known);
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, spared: (0, 0), maps, last: Instant::now(), silent: None };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
-        // here, and every kernel runs, on batches of no positions.
+        // here, and every kernel runs, on batches of one position, which is all zeros.
         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
         while good < READY.1 {
             let mut worst = 0f64;
@@ -243,7 +280,7 @@ impl Metal {
                 m.now = map;
                 unsafe { gm_ready(m.maps[map].g.0) };
                 let t = Instant::now();
-                m.hand_over(0, 0);
+                m.hand_over(0, 1);
                 if unsafe { gm_poll(m.maps[map].g.0, FIRST, FIRST) } != 1 {
                     return Err(format!("the GPU gave no first answer in {FIRST} s"));
                 }
@@ -287,6 +324,8 @@ impl Metal {
     }
     /// A batch of `n` positions goes to the GPU.
     fn hand_over(&mut self, slot: usize, n: usize) {
+        self.handed = self.handed.wrapping_add(1).max(1);
+        self.maps[self.now].fresh[slot] = GFresh { now: if self.known.is_some() && self.look_up { self.handed } else { 0 }, ..GFresh::default() };
         let c = self.steps(slot, n);
         unsafe { gm_go(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, slot as i32) }
     }
@@ -295,6 +334,7 @@ impl Metal {
     pub fn time(&mut self, which: std::ops::Range<usize>, n: usize, times: usize) -> Result<f64, Lost> {
         let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
         let g = self.maps[self.now].g.0;
+        self.maps[self.now].fresh[0] = GFresh::default();
         unsafe {
             gm_worked(g);
             gm_go(g, c.as_ptr(), c.len() as i32, 0);
@@ -305,6 +345,7 @@ impl Metal {
     /// `gm_trip` for what the six numbers of seconds are).
     pub fn trip(&mut self, n: usize, armed: bool) -> Result<[f64; 6], Lost> {
         let (c, mut t) = (self.steps(0, n), [0.0; 6]);
+        self.maps[self.now].fresh[0] = GFresh::default();
         let r = unsafe { gm_trip(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, armed as i32, t.as_mut_ptr()) };
         if r == 1 { Ok(t) } else { Err(Lost) }
     }
@@ -345,12 +386,15 @@ impl Chip for Metal {
         &mut self.maps[self.now].asks[slot * self.size..][..self.size]
     }
     fn start(&mut self, slot: usize, n: usize) {
-        if self.engine_next() && self.start_engine(slot, n) {
-            return;
+        if self.engine_next() {
+            self.maps[self.now].fresh[slot] = GFresh::default();
+            if self.start_engine(slot, n) {
+                return;
+            }
         }
         self.hand_over(slot, n);
     }
-    fn done(&mut self, _: usize, wait: f64) -> Result<bool, Lost> {
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
         let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         if self.is_silent() {
             return silence(wait, patience);
@@ -372,6 +416,9 @@ impl Chip for Metal {
             0 => Ok(false),
             _ => {
                 self.last = Instant::now();
+                let f = self.maps[self.now].fresh[slot];
+                self.spared.0 += f.had as u64;
+                self.spared.1 += (f.new + f.had) as u64;
                 Ok(true)
             }
         }
@@ -387,11 +434,26 @@ impl Chip for Metal {
             }
         }
     }
+    fn names(&self) -> bool {
+        self.names
+    }
+    fn look_up(&mut self, on: bool) {
+        self.look_up = on;
+    }
+    fn spared(&mut self) -> f64 {
+        let (had, all) = std::mem::take(&mut self.spared);
+        had as f64 / all.max(1) as f64
+    }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         let m = &self.maps[self.now];
         (&m.asks[slot * self.size..][..self.size], &m.got[slot * self.size..][..self.size])
     }
     fn back(&mut self) -> bool {
-        !self.is_silent() && unsafe { gm_out(self.maps[self.now].g.0) == 0 }
+        let all = !self.is_silent() && unsafe { gm_out(self.maps[self.now].g.0) == 0 };
+        if let Some(k) = self.known.as_mut().filter(|_| all) {
+            // (a batch that broke may have left a board half written)
+            k.fill(GKnown::default());
+        }
+        all
     }
 }

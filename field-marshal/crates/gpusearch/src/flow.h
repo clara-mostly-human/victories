@@ -64,6 +64,7 @@ struct FlowHow {
     uint max_nodes, max_acts;
     float grow;           // at a position with n lines the shares weigh c + grow * ln(1 + n / 500)
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
+    uint known;           // boards whose numbers from the network the chip keeps, a power of two; 0: none (`net.metal`)
 };
 struct FlowStep {
     uint at, pair;

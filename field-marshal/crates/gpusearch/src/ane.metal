@@ -1,9 +1,10 @@
 // The hand-over to the Neural Engine and back (`ane.m`): its memory holds a row of half floats a view, `row`: its length, in and out.
 // the network's own inputs, all of them, zeros too
-kernel void f_dense(TABLES, ASKS, NETIN, device const GPos* pos [[buffer(14)]], device half* x [[buffer(27)]], constant uint2& row [[buffer(21)]], uint v [[thread_position_in_grid]]) {
+kernel void f_dense(TABLES, ASKS, NETIN, device const GPos* pos [[buffer(14)]], device half* x [[buffer(27)]], constant uint2& row [[buffer(21)]], FRESH, uint v [[thread_position_in_grid]]) {
     device half* r = x + v * row.x;
     for (uint i = 0; i < NET_IN; i++) r[i] = 0.0h;
     if (v / 2 >= value >> 16) return;
+    seen[v].row = v;
     WORLD;
     c.sums = false;
     GPos s = pos[asks[(value & 0xffff) + v / 2].id];
