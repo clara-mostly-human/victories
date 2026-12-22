@@ -424,17 +424,17 @@ impl<'a> Window<'a> {
         if rel == [0, 0] {
             return (self.print(s, x, look, SYMS[0]).0, SYMS[0]);
         }
-        let mut best = (u128::MAX, SYMS[0]);
-        for t in SYMS {
+        let mut l = SYMS.into_iter().filter(|t| {
             let v = t.v(rel);
-            if v[0] >= v[1] && v[1] >= 0 {
-                let k = self.print(s, x, look, t).0;
-                if k < best.0 {
-                    best = (k, t);
-                }
+            v[0] >= v[1] && v[1] >= 0
+        });
+        match (l.next().unwrap(), l.next()) {
+            (t, None) => (self.print(s, x, look, t).0, t),
+            (t, Some(u)) => {
+                let k = self.prints(s, x, look, [t, u]).0;
+                if k[1] < k[0] { (k[1], u) } else { (k[0], t) }
             }
         }
-        best
     }
 
     /// Can a fighter lose all it has in the next `d` ticks? (Never no when one can.)
@@ -449,9 +449,15 @@ impl<'a> Window<'a> {
 
     /// The key in one picture, and whether a fighter can lose all it has in the time.
     fn print(&self, s: &State, x: usize, look: &Look, t: Sym) -> (u128, bool) {
+        let ([k], dies) = self.prints(s, x, look, [t]);
+        (k, dies)
+    }
+
+    /// `print` in several pictures at a time.
+    fn prints<const N: usize>(&self, s: &State, x: usize, look: &Look, ts: [Sym; N]) -> ([u128; N], bool) {
         let (d, sides) = (look.d, &look.sides);
         let (e, map, di) = (self.e, &self.e.map, d as i32);
-        let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
+        let mut h = [0; N].map(|_| Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5));
         // the zone's radius in each of the ticks (it moves at the end of a tick)
         let mut radius = [0i32; TICKS];
         for (k, r) in radius[..d].iter_mut().enumerate() {
@@ -459,7 +465,7 @@ impl<'a> Window<'a> {
         }
         let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|p| p.amount).unwrap_or(0);
         // the four distances (left, right, up, down) as the picture shows them
-        let shown = |q: [i32; 4]| -> [i32; 4] {
+        let shown = |t: Sym, q: [i32; 4]| -> [i32; 4] {
             let mut out = [0; 4];
             for (i, u) in [[-1, 0], [1, 0], [0, -1], [0, 1]].into_iter().enumerate() {
                 let v = t.v(u);
@@ -468,19 +474,19 @@ impl<'a> Window<'a> {
             out
         };
         /// what is around one fighter
-        struct Around {
-            sum: Sum,
+        struct Around<const N: usize> {
+            sum: [Sum; N],
             most: [i32; 2],
             hurt: bool,
             heals: i32,
             /// something can change its hp whatever the other does
             stir: bool,
         }
-        let gather = |i: usize| -> Around {
+        let gather = |i: usize| -> Around<N> {
             let (f, o) = (&s.fighters[i], 1 - i);
             let me = &sides[i];
             let (far, hit) = (&me.far, &me.hit);
-            let mut sum = Sum::default();
+            let mut sum = [Sum::default(); N];
             // the most hp it can lose, each hit counted as unpowered and as powered
             let mut most = [0i32; 2];
             let mut lose = |v: i32, times: i32| {
@@ -493,21 +499,25 @@ impl<'a> Window<'a> {
                 if cheb(p.pos, f.pos) > hit[d] + p.speed.max(1) * di + 1 {
                     continue;
                 }
-                let mut on = Sum::default();
+                let mut on = [Sum::default(); N];
                 let mut any = false;
                 flown(self.rays, map, p, di, |k, a| {
                     if cheb(a, f.pos) <= hit[k as usize + 1] {
                         // (in a single tick a shot is on every tile of its way at once: which
                         // shot a tile's damage comes from does not matter)
                         let to = if d == 1 { &mut sum } else { &mut on };
-                        to.at(SHOT, t.v([a[0] - f.pos[0], a[1] - f.pos[1]]), if d == 1 { p.damage as u64 & 0xFFFF } else { k as u64 });
+                        for (to, t) in to.iter_mut().zip(&ts) {
+                            to.at(SHOT, t.v([a[0] - f.pos[0], a[1] - f.pos[1]]), if d == 1 { p.damage as u64 & 0xFFFF } else { k as u64 });
+                        }
                         any = true;
                     }
                 });
                 if any {
                     // the tiles of one shot belong together: it hits once
                     if d > 1 {
-                        sum.put(GROUP << 56 ^ on.0 ^ on.1.rotate_left(23) ^ (p.damage as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        for (sum, on) in sum.iter_mut().zip(&on) {
+                            sum.put(GROUP << 56 ^ on.0 ^ on.1.rotate_left(23) ^ (p.damage as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        }
                     }
                     lose((p.damage - e.rules.armor).max(1), 1);
                     hurt = true;
@@ -525,7 +535,7 @@ impl<'a> Window<'a> {
                     continue;
                 }
                 let v = left.min(di) as u64 | (if blast { a.damage as u64 & 0xFF } else { 0 }) << 5 | (if slow { a.slow as u64 & 15 } else { 0 }) << 13 | (a.radius as u64 & 15) << 17;
-                sum.at(FROST, t.v([a.pos[0] - f.pos[0], a.pos[1] - f.pos[1]]), v);
+                sum.iter_mut().zip(&ts).for_each(|(sum, t)| sum.at(FROST, t.v([a.pos[0] - f.pos[0], a.pos[1] - f.pos[1]]), v));
                 if blast {
                     stir = true;
                     lose((a.damage - e.rules.armor).max(1), 1);
@@ -542,7 +552,7 @@ impl<'a> Window<'a> {
                 }
                 let first = (0..di).find(|k| far[*k as usize + 1] >= c).unwrap_or(di);
                 let health = matches!(pad.kind, PadKind::Health);
-                sum.at(PAD, t.v([pad.pos[0] - f.pos[0], pad.pos[1] - f.pos[1]]), (if wait <= first { 0 } else { wait as u64 }) | (health as u64) << 8);
+                sum.iter_mut().zip(&ts).for_each(|(sum, t)| sum.at(PAD, t.v([pad.pos[0] - f.pos[0], pad.pos[1] - f.pos[1]]), (if wait <= first { 0 } else { wait as u64 }) | (health as u64) << 8));
                 heals += health as i32;
                 stir = true;
             }
@@ -553,8 +563,9 @@ impl<'a> Window<'a> {
                 let (r, w) = (radius[k], far[k + 1]);
                 let q = [f.pos[0] - c[0] + r, c[0] + r - f.pos[0], f.pos[1] - c[1] + r, c[1] + r - f.pos[1]];
                 if q.iter().any(|v| *v < w) {
-                    let q = shown(q);
-                    sum.put(ZONE << 56 | (k as u64) << 48 | q.iter().fold(0u64, |a, v| a << 8 | ((*v).clamp(-w - 1, w) + 100) as u64));
+                    for (sum, t) in sum.iter_mut().zip(&ts) {
+                        sum.put(ZONE << 56 | (k as u64) << 48 | shown(*t, q).iter().fold(0u64, |a, v| a << 8 | ((*v).clamp(-w - 1, w) + 100) as u64));
+                    }
                     outside = true;
                 }
             }
@@ -563,7 +574,7 @@ impl<'a> Window<'a> {
                 let mut all = 0;
                 for k in 0..di {
                     let v = z.damage_base + z.damage_step * (f.ticks_outside + k).div_euclid(z.damage_step_ticks);
-                    sum.put(ZONE << 56 | 1 << 55 | (k as u64) << 32 | v as u64);
+                    sum.iter_mut().for_each(|sum| sum.put(ZONE << 56 | 1 << 55 | (k as u64) << 32 | v as u64));
                     all += v;
                 }
                 // (nobody's hit: never powered)
@@ -577,11 +588,13 @@ impl<'a> Window<'a> {
         // the ticks, and the game's last one when it is among them
         let any = look.act || both[0].stir || both[1].stir;
         let touch = any && (look.act || look.meet);
-        h.add(d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16);
-        if touch {
-            let (a, b) = (s.fighters[x].pos, s.fighters[1 - x].pos);
-            let v = t.v([b[0] - a[0], b[1] - a[1]]);
-            h.add(((v[0] + 512) as u64) << 16 | (v[1] + 512) as u64);
+        for (h, t) in h.iter_mut().zip(&ts) {
+            h.add(d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16);
+            if touch {
+                let (a, b) = (s.fighters[x].pos, s.fighters[1 - x].pos);
+                let v = t.v([b[0] - a[0], b[1] - a[1]]);
+                h.add(((v[0] + 512) as u64) << 16 | (v[1] + 512) as u64);
+            }
         }
         let mut dies = false;
         for (i, Around { mut sum, mut most, hurt, heals, stir }) in [x, 1 - x].into_iter().zip(both) {
@@ -590,7 +603,7 @@ impl<'a> Window<'a> {
             let far = &me.far;
             if !(touch || stir) {
                 // nothing can happen to it, and it can do nothing
-                h.add(1 << 63);
+                h.iter_mut().for_each(|h| h.add(1 << 63));
                 continue;
             }
             // the map's edge, as far as it can be moved, or a shot can come back from
@@ -601,13 +614,15 @@ impl<'a> Window<'a> {
                 if sides[0].frost || sides[1].frost {
                     wide = wide.max(far[d] + self.frost.far / 2 + 2);
                 }
-                let i = SYMS.iter().position(|q| *q == t).unwrap_or(0);
-                h.add(self.around[((i as i32 * map.h + f.pos[1]) * map.w + f.pos[0]) as usize * RADII + (wide as usize).min(RADII - 1)]);
+                for (h, t) in h.iter_mut().zip(&ts) {
+                    let i = SYMS.iter().position(|q| q == t).unwrap_or(0);
+                    h.add(self.around[((i as i32 * map.h + f.pos[1]) * map.w + f.pos[0]) as usize * RADII + (wide as usize).min(RADII - 1)]);
+                }
             } else {
                 let q = [f.pos[0] - self.lo[0], self.hi[0] - f.pos[0], f.pos[1] - self.lo[1], self.hi[1] - f.pos[1]];
                 wall = q.iter().any(|v| *v < far[d]);
                 if q.iter().any(|v| *v < wide) {
-                    sum.put(EDGE << 56 | shown(q).iter().fold(0u64, |a, v| a << 8 | (*v).min(wide) as u64));
+                    sum.iter_mut().zip(&ts).for_each(|(sum, t)| sum.put(EDGE << 56 | shown(*t, q).iter().fold(0u64, |a, v| a << 8 | (*v).min(wide) as u64)));
                 }
             }
             {
@@ -640,14 +655,17 @@ impl<'a> Window<'a> {
             let hp = if f.hp <= most || (heals > 0 && f.hp + heal * heals > e.rules.max_hp) { f.hp.max(0) as u64 + 1 } else { 0 };
             let w = &me.wait;
             let when = |on: bool, v: i32| (if on { v } else { di }) as u64;
-            h.add(w.step as u64 | (w.dash as u64) << 5 | when(me.gun, w.gun) << 10 | when(me.burst, w.burst) << 15 | when(me.frost, w.frost) << 20 | (runs as u64) << 25 | hp << 30 | (wide as u64) << 40 | (f.alive as u64) << 50 | (f.invulnerable as u64) << 51);
-            h.add(sum.0);
-            h.add(sum.1);
+            let own = w.step as u64 | (w.dash as u64) << 5 | when(me.gun, w.gun) << 10 | when(me.burst, w.burst) << 15 | when(me.frost, w.frost) << 20 | (runs as u64) << 25 | hp << 30 | (wide as u64) << 40 | (f.alive as u64) << 50 | (f.invulnerable as u64) << 51;
+            for (h, sum) in h.iter_mut().zip(&sum) {
+                h.add(own);
+                h.add(sum.0);
+                h.add(sum.1);
+            }
         }
         // (where nobody can die an answer is the same whatever a kill is worth)
         if dies && kill() != 0 {
-            h.add(KILLS << 56 | kill() as u32 as u64);
+            h.iter_mut().for_each(|h| h.add(KILLS << 56 | kill() as u32 as u64));
         }
-        (((h.0 as u128) << 64) | h.1 as u128, dies)
+        (h.map(|h| ((h.0 as u128) << 64) | h.1 as u128), dies)
     }
 }

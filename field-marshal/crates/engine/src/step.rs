@@ -924,6 +924,44 @@ pub fn fired(rules: &Rules, attack: usize, from: P, dir: P) -> Option<Projectile
     })
 }
 
+/// Adds to `s`, one tick played, the shot fighter `i` could also have fired in that tick, by
+/// `dir` from where it ended up: the same as the tick played with it. False, with `s` as it was:
+/// the shot hits in that very tick (it cannot when `safe`, the other having dashed) or is none.
+pub fn shot_after(rules: &Rules, map: &MapData, s: &mut State, i: usize, attack: u8, dir: P, safe: bool) -> bool {
+    let atk = &rules.attacks[attack as usize];
+    let AttackKind::Projectile { range, speed, bounces } = atk.kind else { return false };
+    let n = s.n_projectiles as usize;
+    if n >= MAX_PROJECTILES || s.result.is_some() || dir == [0, 0] {
+        return false;
+    }
+    let (pos, you) = (s.fighters[i].pos, s.fighters[1 - i].pos);
+    let mut p = Projectile {
+        id: s.next_projectile_id,
+        owner: i as u8,
+        attack,
+        origin: pos,
+        target: add(pos, dir),
+        traveled: 0,
+        max_travel: range.map_or(UNLIMITED_TRAVEL as i32, |r| r * SUB as i32),
+        pos,
+        exact_pos: [pos[0] * SUB as i32, pos[1] * SUB as i32],
+        speed,
+        damage: atk.damage,
+        bounces_left: bounces,
+    };
+    match advance_projectile(map, &mut p, &mut ShotBuf::new(), |t| !safe && t == you) {
+        Flight::Hit(_) => return false,
+        Flight::Flying | Flight::Bounce(_) => {
+            s.projectiles[n] = p;
+            s.n_projectiles += 1;
+        }
+        Flight::Wall(_) | Flight::Range => {}
+    }
+    s.next_projectile_id += 1;
+    s.fighters[i].cd_attack[attack as usize] = (atk.cooldown - 1).max(0);
+    true
+}
+
 /// `p` flies one tick with nobody in its way; `out`: the open tiles it crosses. False: its
 /// flight ended.
 pub fn fly_on(map: &MapData, p: &mut Projectile, out: &mut Vec<P>) -> bool {
