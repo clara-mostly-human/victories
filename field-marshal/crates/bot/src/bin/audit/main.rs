@@ -39,6 +39,7 @@
 //!   audit kept --list FILES.txt --r 8
 //!       the solver's lists as it keeps them by key, against the same made anew, with timers and tiles changed
 //!   audit what ...: the positions a run would take
+//!   audit die ...: whether someone can be killed within --r ticks if both play for it
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
 //!   --state FILE: the position printed in FILE by SLAB WRONG or FOLD WRONG (give the list of its map, --n 1)
@@ -57,6 +58,8 @@
 //!       ticks solved
 //!   --fuse N: frost thrown goes off after N ticks in place of the rules' 6, so that it does within
 //!       a 4-tick solve (from 4 ticks on: with fewer to go neither solver throws any)
+//!   --win W: a kill counts for W more than the hp it takes, a death against the one that dies the
+//!       same, both in one tick for neither
 //!   --volleys R: the solver rules shots out in groups from R ticks to go on (its default is 6),
 //!     and always tries to
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
@@ -432,6 +435,9 @@ fn main() {
     let end = num("--end", 0.0) as usize;
     let ice = num("--ice", 0.0) as usize;
     let fuse = num("--fuse", 0.0) as i32;
+    let win = num("--win", 0.0) as i32;
+    plain::WIN.store(win, Relaxed);
+    solver::audit_win(win);
     let pick = opt("--pick");
     let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
@@ -580,6 +586,8 @@ fn main() {
                         let mine = t.elapsed().as_secs_f64();
                         let (v, xs, ys) = solver::audit_value(&desk, &shelves, &q.s, 0, r);
                         count("positions", 1);
+                        count("  someone dies in some line", (p.deaths[0] > 0) as u64);
+                        count("  both die in one tick in some line", (p.deaths[1] > 0) as u64);
                         count("unproved", p.unproved);
                         count("unproved by more than 1/1000 hp", (p.worst > 1e-3) as u64);
                         for k in kinds(e, &q.s) {
@@ -918,12 +926,70 @@ fn main() {
                         if out.is_empty() {
                             count(&format!("{set}: proved"), 1);
                             if show_each {
-                                println!("proved r{r} {} {} {} ms: {}", q.at, e.map.name, t.elapsed().as_millis(), kinds(e, &q.s).join(", "));
+                                println!("proved r{r} {} {} worth {v:.4} {} ms: {}", q.at, e.map.name, t.elapsed().as_millis(), kinds(e, &q.s).join(", "));
                             }
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF proof r{r} {} {}: solver {v:.4}{out}\n  {}", q.at, e.map.name, describe(e, &q.s));
                         }
+                    }
+                    "die" => {
+                        // can either be killed within the ticks, or both in one, if both play for it? By
+                        // chance play that leans to it (so at least so often), against the solver's bound on
+                        // the harm (so at most so often)
+                        let [gun, ice, burst] = [p.arms.gun, p.arms.frost, p.arms.burst];
+                        let mut dies = [false; 2];
+                        let mut both = false;
+                        let bound = [0, 1].map(|i| solver::audit_harm(e, &q.s, 1 - i, r) >= q.s.fighters[i].hp);
+                        let can = solver::audit_can_die(&desk, &q.s, r);
+                        for k in 0..num("--tries", 1500.0) as usize {
+                            if both {
+                                break;
+                            }
+                            // 0, 1: that one is to die; 2: both
+                            let aim = k % 3;
+                            let mut s = q.s;
+                            for _ in 0..r {
+                                let t = [0, 1].map(|i| {
+                                    let l = p.moves(&s, i);
+                                    let m = if g.below(2) == 0 { RawTurn::IDLE } else { l[g.below(l.len())] };
+                                    if aim == i {
+                                        return m;
+                                    }
+                                    let you = s.fighters[1 - i].pos;
+                                    let off = if g.below(2) == 0 { [0, 0] } else { [g.below(3) as i32 - 1, g.below(3) as i32 - 1] };
+                                    let at = [you[0] + off[0], you[1] + off[1]];
+                                    let cd = &s.fighters[i].cd_attack;
+                                    if cd[burst] == 0 && cheb(s.fighters[i].pos, you) <= 1 && g.below(2) == 0 {
+                                        m.with_burst(burst as u8)
+                                    } else if cd[gun] == 0 && g.below(8) > 0 {
+                                        m.with_attack(gun as u8, at)
+                                    } else if cd[ice] == 0 && g.below(8) > 0 {
+                                        m.with_attack(ice as u8, at)
+                                    } else {
+                                        m
+                                    }
+                                });
+                                e.step(&mut s, &t);
+                                if s.result.is_some() {
+                                    break;
+                                }
+                            }
+                            let dead = [0, 1].map(|i| !s.fighters[i].alive);
+                            both |= dead[0] && dead[1];
+                            dies = [dies[0] || dead[0], dies[1] || dead[1]];
+                        }
+                        count("positions", 1);
+                        count("someone was killed", (dies[0] || dies[1]) as u64);
+                        count("both in one tick", both as u64);
+                        count("the key says someone can die", can.unwrap_or(false) as u64);
+                        if can == Some(false) && (dies[0] || dies[1]) || dies[0] && !bound[0] || dies[1] && !bound[1] {
+                            println!("DIFF die r{r} {} {}: killed {dies:?}, though the solver says it cannot be (key {can:?}, harm {bound:?})\n  {}", q.at, e.map.name, describe(e, &q.s));
+                        }
+                        if quiet {
+                            continue;
+                        }
+                        println!("DIE r{r} {} {} hp {} {} | seen {} {} both {} | at most {} {}", q.at, e.map.name, q.s.fighters[0].hp, q.s.fighters[1].hp, dies[0] as u8, dies[1] as u8, both as u8, bound[0] as u8, bound[1] as u8);
                     }
                     "say" => {
                         // only the solver's worth from both seats, to compare two builds on one draw

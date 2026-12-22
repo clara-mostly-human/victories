@@ -32,9 +32,18 @@ pub fn cheb(a: P, b: P) -> i32 {
     (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
 }
 
+/// Fighter 0's hp lead. With `WIN` a kill counts for that much more than the hp it takes, and a death against the one
+/// that dies the same way. Both in one tick is a draw by the rules: neither counts.
 pub fn lead(s: &State) -> i32 {
-    s.fighters[0].hp.max(0) - s.fighters[1].hp.max(0)
+    let [a, b] = [0, 1].map(|i| s.fighters[i].hp.max(0) + if s.fighters[i].alive { WIN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
+    a - b
 }
+
+/// --win W: what a kill counts for on top of the hp the other had left.
+pub static WIN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// More than any worth.
+const MOST: i32 = 1_000_000;
 
 fn mix(h: u64, x: u64) -> u64 {
     let h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -102,6 +111,8 @@ pub struct Plain<'a> {
     round: Vec<P>,
     pub nodes: u64,
     pub steps: u64,
+    /// turns played in which one died, and in which both did
+    pub deaths: [u64; 2],
     pub unproved: u64,
     /// the widest gap among those
     pub worst: f64,
@@ -129,7 +140,7 @@ impl<'a> Plain<'a> {
         let arms = Arms { gun: find(&|k| matches!(k, AttackKind::Projectile { .. })), burst, frost: find(&|k| matches!(k, AttackKind::Area { .. })), push };
         let mut round: Vec<P> = (-wide..=wide).flat_map(|y| (-wide..=wide).map(move |x| [x, y])).collect();
         round.sort_by_key(|t| (cheb(*t, [0, 0]), *t));
-        Plain { e, arms, wide, ticks: 4, near_only: true, flown: Default::default(), lists: Default::default(), memo: Default::default(), round, nodes: 0, steps: 0, unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
+        Plain { e, arms, wide, ticks: 4, near_only: true, flown: Default::default(), lists: Default::default(), memo: Default::default(), round, nodes: 0, steps: 0, deaths: [0; 2], unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
     }
 
     /// Forget the positions solved (the tables of flights and lists stay).
@@ -149,6 +160,10 @@ impl<'a> Plain<'a> {
         let mut t = *s;
         self.e.step(&mut t, &[a, b]);
         self.steps += 1;
+        match t.fighters[..2].iter().filter(|f| !f.alive).count() {
+            0 => {}
+            n => self.deaths[n - 1] += 1,
+        }
         t
     }
 
@@ -438,7 +453,7 @@ impl<'a> Plain<'a> {
             return 0;
         }
         let k = (r, self.whole(s, r));
-        let (lo, hi) = seen.get(&k).copied().unwrap_or((-1000, 1000));
+        let (lo, hi) = seen.get(&k).copied().unwrap_or((-MOST, MOST));
         if lo >= b || lo == hi {
             return lo;
         }
@@ -447,11 +462,11 @@ impl<'a> Plain<'a> {
         }
         let (mine, theirs) = (self.turns(s, i, r), self.turns(s, 1 - i, r));
         let here = lead(s);
-        let mut best = -1000;
+        let mut best = -MOST;
         let mut first = 0;
         let mut order: Vec<usize> = (0..theirs.len()).collect();
         for t in mine {
-            let mut v = 1000;
+            let mut v = MOST;
             // the answer that was worst last time first
             order.swap(0, first);
             for q in 0..order.len() {
@@ -472,7 +487,7 @@ impl<'a> Plain<'a> {
                 break;
             }
         }
-        let e = seen.entry(k).or_insert((-1000, 1000));
+        let e = seen.entry(k).or_insert((-MOST, MOST));
         if best > a {
             e.0 = e.0.max(best);
         }

@@ -110,3 +110,7 @@ pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], [
     }
     n
 }
+/// The solver's bound on what fighter `i` can take from the other in `r` ticks.
+pub fn audit_harm(e: &Engine, s: &State, i: usize, r: u32) -> i32 {
+    harm(e, s, i, r).1
+}

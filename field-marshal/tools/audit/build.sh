@@ -38,6 +38,17 @@ else
     echo 'pub fn audit_list_key(_: &Engine, _: &State, _: usize, _: u32) -> u128 { 0 }' >> target/audit/solver.rs
     echo 'pub fn audit_last(_: &Engine, _: &State, _: usize) -> Option<(Vec<RawTurn>, u64, i32, bool)> { None }' >> target/audit/solver.rs
 fi
+# (what a kill counts for on top of the hp left: nothing in a solver from before it could be set)
+if grep -q '^pub static KILL:' crates/bot/src/window.rs; then
+    echo 'pub fn audit_win(w: i32) { marshal::window::KILL.store(w, std::sync::atomic::Ordering::Relaxed); }' >> target/audit/solver.rs
+else
+    echo 'pub fn audit_win(w: i32) { if w != 0 { eprintln!("this solver takes a kill for the hp left only") } }' >> target/audit/solver.rs
+fi
+if grep -q 'pub fn can_die' crates/bot/src/window.rs; then
+    echo 'pub fn audit_can_die(k: &Desk, s: &State, r: u32) -> Option<bool> { Some(k.win.can_die(s, r)) }' >> target/audit/solver.rs
+else
+    echo 'pub fn audit_can_die(_: &Desk, _: &State, _: u32) -> Option<bool> { None }' >> target/audit/solver.rs
+fi
 if [ -n "$MINE" ]; then
     sed 's/^fn every_turn(/fn every_turn_own(/' target/audit/solver.rs > target/audit/t.rs && mv target/audit/t.rs target/audit/solver.rs
     cat >> target/audit/solver.rs <<'R'
