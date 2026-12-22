@@ -173,6 +173,27 @@ pub trait Reader: Sync {
     fn out(&self, slot: usize, view: usize, to: &mut [f32; 1 + crate::pvnet::CLASSES]);
 }
 
+/// A thread's place in the Mac's queue for the cores. A thread started by another gets the
+/// ordinary one, not its starter's: the bot's search would wait for helpers that anything else
+/// on the machine can push off their cores.
+#[derive(Clone, Copy)]
+struct Rank(u32);
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn qos_class_self() -> u32;
+    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+}
+impl Rank {
+    #[cfg(target_os = "macos")]
+    fn mine() -> Rank { Rank(unsafe { qos_class_self() }) }
+    #[cfg(target_os = "macos")]
+    fn take(self) { if self.0 != 0 { unsafe { pthread_set_qos_class_self_np(self.0, 0); } } }
+    #[cfg(not(target_os = "macos"))]
+    fn mine() -> Rank { Rank(0) }
+    #[cfg(not(target_os = "macos"))]
+    fn take(self) {}
+}
+
 /// Most chips a `Reader` reads on.
 pub const CHIPS: usize = 2;
 
@@ -201,7 +222,10 @@ struct Batches<'r> {
     left: Vec<std::sync::atomic::AtomicUsize>,
     /// 0 filling or free, 1 sent, 2 answers taken up
     phase: Vec<std::sync::atomic::AtomicUsize>,
-    /// batches out, by chip
+    /// when each slot's batch went to the reader, in nanoseconds from `born`
+    went: Vec<std::sync::atomic::AtomicU64>,
+    born: std::time::Instant,
+    /// batches closed and not back, by chip
     flying: [std::sync::atomic::AtomicUsize; CHIPS],
     spells: [std::sync::Mutex<Spell>; CHIPS],
     sent_to: [std::sync::atomic::AtomicUsize; CHIPS],
@@ -220,16 +244,19 @@ impl<'r> Batches<'r> {
             r, least: least.min(r.room()), deep, over: false.into(),
             fill: std::sync::Mutex::new(Fill { cur: None, n: 0, free: (0..k).collect(), back: Vec::new() }),
             items: (0..k).map(|_| (0..r.room()).map(|_| std::cell::UnsafeCell::new(None)).collect()).collect(),
-            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
+            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), went: (0..k).map(|_| Default::default()).collect(), born: std::time::Instant::now(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
         }
     }
     /// Whether any batch is out.
     fn any_out(&self) -> bool {
         self.flying.iter().any(|f| f.load(std::sync::atomic::Ordering::Relaxed) > 0)
     }
-    /// Since when some chip has had a batch out without a break (None: nothing is out).
+    /// When the oldest batch the reader has now went to it (None: it has none). A batch closed
+    /// but still waiting for a position from a thread that lost its core has not gone.
     fn out_since(&self) -> Option<std::time::Instant> {
-        self.spells.iter().filter_map(|s| grab(s).since).min()
+        use std::sync::atomic::Ordering::SeqCst;
+        let oldest = (0..self.phase.len()).filter(|&k| self.phase[k].load(SeqCst) == 1).map(|k| self.went[k].load(SeqCst)).min()?;
+        Some(self.born + std::time::Duration::from_nanos(oldest))
     }
     /// Batches out on `chip` before and after one more, or one fewer; keeps its spells.
     fn count(&self, chip: usize, up: bool) {
@@ -256,6 +283,7 @@ impl<'r> Batches<'r> {
             self.left[k].store(n, SeqCst);
             self.sent.fetch_add(1, SeqCst);
             self.sent_to[self.r.chip(k)].fetch_add(1, SeqCst);
+            self.went[k].store(self.born.elapsed().as_nanos() as u64, SeqCst);
             self.r.go(k, 2 * n);
             self.phase[k].store(1, SeqCst);
         }
@@ -1499,8 +1527,10 @@ impl<'a> Search<'a> {
         let mut waited = std::time::Duration::ZERO;
         std::thread::scope(|sc| {
             let (stop, b, jobs, outs, asked, answered, may) = (&stop, &b, &jobs, &outs, &asked, &answered, &may);
+            let rank = Rank::mine();
             let others: Vec<_> = (1..threads).map(|i| {
                 sc.spawn(move || {
+                    rank.take();
                     let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
                     let mut idle = 0u32;
                     while !stop.load(Ordering::Relaxed) {
