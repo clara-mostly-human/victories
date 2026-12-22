@@ -253,7 +253,7 @@ impl Room {
 }
 
 /// A turn as the lists have it: the body (0 none, 1-8 a step, 9-16 a dash), what is done (0 nothing, 1 a shot,
-/// 2 the repulsor, 3 frost) and the tile aimed at, plus 64. None: there is no number for it.
+/// 2 the repulsor, 3 frost, 4 `unaimed`) and the tile aimed at, plus 64. None: there is no number for it.
 pub fn code(e: &Engine, t: &RawTurn) -> Option<u32> {
     let body = match (t.mv, t.dash) {
         (DirIn::None, DirIn::None) => 0,
@@ -274,12 +274,26 @@ pub fn code(e: &Engine, t: &RawTurn) -> Option<u32> {
     // (a shot can be aimed past the edge of the map)
     Some(body | kind << 5 | (u8::try_from(at[0] + 64).ok()? as u32) << 8 | (u8::try_from(at[1] + 64).ok()? as u32) << 16)
 }
+/// The turn `t` (a body and a shot) as one that uses the gun but has no shot in the air.
+pub fn unaimed(t: u32) -> u32 {
+    t & 31 | 4 << 5
+}
+pub fn is_shot(t: u32) -> bool {
+    t >> 5 & 7 == 1
+}
+/// What `turn` cannot say of such a one: after the tick the gun has been used.
+pub fn used_gun(e: &Engine, s: &mut State, seat: usize, t: u32) {
+    if t >> 5 & 7 == 4 {
+        let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+        s.fighters[seat].cd_attack[gun] = (e.rules.attacks[gun].cooldown - 1).max(0);
+    }
+}
 /// And back.
 pub fn turn(e: &Engine, t: u32) -> RawTurn {
     let b = (t & 31) as u8;
     let find = |f: &dyn Fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap() as u8;
     let target = TargetIn::Tile([(t >> 8 & 255) as i32 - 64, (t >> 16 & 255) as i32 - 64]);
-    let attack = match t >> 5 & 3 {
+    let attack = match t >> 5 & 7 {
         1 => AttackIn::Named { attack: find(&|k| matches!(k, AttackKind::Projectile { .. })), target },
         2 => AttackIn::Named { attack: find(&|k| matches!(k, AttackKind::Burst { .. })), target: TargetIn::Missing },
         3 => AttackIn::Named { attack: find(&|k| matches!(k, AttackKind::Area { .. })), target },
@@ -437,6 +451,26 @@ impl LastGpu {
             std::fs::write(format!("{to}/b{k:02}.bin"), &self.buf_of::<u8>(0, k as i32, b[k] as usize)[..])?;
         }
         Ok(())
+    }
+    /// Everything the waves know, a file each as it lies there, for programs that study a solved game: n.txt has how many of
+    /// each. Last ticks are from the end of the room on, in lasts_*.bin the other way round (number `nmax - 1 - i`).
+    pub fn wave_tree(&self, to: &str, cells: usize) -> std::io::Result<()> {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        let (n, m, all, turns) = (h.nodes as usize, h.lasts as usize, h.nmax as usize, self.bytes()[V_TURNS as usize] as usize / 4);
+        fn bytes<T>(v: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        }
+        let put = |name: &str, v: &[u8]| std::fs::write(format!("{to}/{name}.bin"), v);
+        put("nodes", bytes(&self.buf_of::<Node>(0, V_NODES, n)[..n]))?;
+        put("states", bytes(&self.buf_of::<WvState>(0, V_STATES, all)[..n]))?;
+        put("bounds", bytes(&self.buf_of::<[f32; 2]>(0, V_BOUNDS, all)[..n]))?;
+        put("ests", bytes(&self.buf_of::<f32>(0, V_ESTS, all)[..n]))?;
+        put("lasts_states", bytes(&self.buf_of::<WvState>(0, V_STATES, all).iter().rev().take(m).copied().collect::<Vec<_>>()))?;
+        put("lasts_bounds", bytes(&self.buf_of::<[f32; 2]>(0, V_BOUNDS, all).iter().rev().take(m).copied().collect::<Vec<_>>()))?;
+        put("cells", bytes(&self.buf_of::<[u32; 2]>(0, V_CELLS, cells)[..cells]))?;
+        put("turns", bytes(&self.buf_of::<u32>(0, V_TURNS, turns)[..turns]))?;
+        std::fs::write(format!("{to}/n.txt"), format!("nodes {n} lasts {m} nmax {all} cells {cells} turns {turns} depth {} state {} node {}\n", h.depth, std::mem::size_of::<WvState>(), std::mem::size_of::<Node>()))?;
+        self.wave_worlds(to)
     }
     /// A position's lists of turns, ours and theirs: where they begin and how many there are.
     pub fn wave_lists(&mut self, i: u32, list: [u32; 2], nt: [u16; 2]) {

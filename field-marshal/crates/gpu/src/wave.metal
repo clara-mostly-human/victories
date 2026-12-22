@@ -258,13 +258,13 @@ inline void wv_save(thread Ctx& c, device WvState& s, uint world, uint x) {
 }
 
 // A turn as the lists have it: body (0 none, 1-8 a step, 9-16 a dash), what is done (0 nothing, 1 a shot, 2 the repulsor,
-// 3 frost) and the tile aimed at, plus 64.
+// 3 frost, 4 the gun is used but no shot is in the air: what all its shots have in common) and the tile aimed at, plus 64.
 inline Turn wv_turn(thread const Win& W, uint t) {
-    int b = (int)(t & 31), k = (int)((t >> 5) & 3);
+    int b = (int)(t & 31), k = (int)((t >> 5) & 7);
     Turn u;
     u.mv = b >= 1 && b <= 8 ? b - 1 : -1;
     u.dash = b >= 9 ? b - 9 : -1;
-    u.akind = k == 0 ? 0 : 4;
+    u.akind = k == 0 || k == 4 ? 0 : 4;
     u.aid = k == 1 ? W.w->gun_at : k == 2 ? W.w->burst_at : k == 3 ? W.w->frost_at : 0;
     u.tx = (int)((t >> 8) & 255) - 64;
     u.ty = (int)((t >> 16) & 255) - 64;
@@ -278,6 +278,9 @@ inline bool wv_tick(thread Ctx& c, thread const Win& W, device const WvState& s,
     u[x] = wv_turn(W, ours);
     u[1 - x] = wv_turn(W, theirs);
     step(c, u[0], u[1], 0);
+    for (int i = 0; i < 2; i++) {
+        if ((((i == x ? ours : theirs) >> 5) & 7) == 4) c.s.f[i].cd_attack[W.w->gun_at] = imax_(c.R->atk_cooldown[W.w->gun_at] - 1, 0);
+    }
     gain = lead(c, x) - before;
     return c.flags == 0;
 }
@@ -771,7 +774,7 @@ inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uin
 kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                      device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device const WvCell* cells [[buffer(12)]],
                      device uint* asked [[buffer(16)]], device const uint* act [[buffer(17)]], device const float* ests [[buffer(18)]],
-                     device float* mixes [[buffer(19)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                     device float* mixes [[buffer(19)]], device const uint* turns [[buffer(13)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float shared[WG + 1];
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
@@ -849,6 +852,19 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
                     if (v.y > need + less) wv_ask(asks, h, asked, cells, r, strip[i], k, need, need + 2 * less);
                 }
             }
+        }
+    }
+    // (what all shots of a body have in common is no turn of its own: a shot of that body in its place)
+    for (int z = 0; z < 2; z++) {
+        for (int i = 0; i < mix[z].replies; i++) {
+            device const uint* list = turns + q.list[1 - z];
+            uint t = list[mix[z].reply[i]];
+            if (((t >> 5) & 7) != 4) continue;
+            uint at = 0xFFFFFFFF;
+            for (uint k = lane; k < q.nt[1 - z] && at == 0xFFFFFFFF; k += 32) {
+                if ((list[k] & 255) == ((t & 31) | 1 << 5)) at = k;
+            }
+            mix[z].reply[i] = simd_min(at);
         }
     }
     if (lane != 0) return;

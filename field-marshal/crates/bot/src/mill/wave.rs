@@ -3,7 +3,7 @@
 
 use super::*;
 use std::sync::atomic::Ordering;
-use victris_gpu::wave::{code, turn, Room, WvState};
+use victris_gpu::wave::{code, is_shot, turn, unaimed, used_gun, Room, WvState};
 
 fn lead(s: &State, x: usize) -> i32 {
     counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp)
@@ -65,6 +65,13 @@ impl Lists {
                 None => {
                     let l: Option<Vec<u32>> = (by.turns)(i, s, seat, r).iter().map(|t| code(g.e, t)).collect();
                     let l = l.ok_or("a turn without a number")?;
+                    // (first those that aim no shot, and for each body that can shoot what all its shots have in common)
+                    let (shots, mut few): (Vec<u32>, Vec<u32>) = l.into_iter().partition(|t| is_shot(*t));
+                    let mut bodies: Vec<u32> = shots.iter().map(|t| unaimed(*t)).collect();
+                    bodies.sort_unstable();
+                    bodies.dedup();
+                    few.extend(bodies);
+                    let l: Vec<u32> = few.into_iter().chain(shots).collect();
                     if self.used as usize + l.len() > most || l.len() > 65535 {
                         return Err(format!("no room for the lists: {} turns", self.used));
                     }
@@ -125,6 +132,8 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     let mut seen: HashMap<u32, (usize, State)> = all.iter().enumerate().map(|(i, g)| (i as u32, (i, g.s))).collect();
     let mut first = true;
     let mut lasts: Vec<(usize, u128, f32)> = Vec::new();
+    let tree = std::env::var("WAVE_TREE").ok();
+    let mut ends: Vec<(u32, victris_gpu::GState, u32)> = Vec::new();
     let (dump, mut most_kept) = (std::env::var("WAVE_DUMP").ok(), 0);
     while went.waves < most {
         let l = gpu.wave_reset();
@@ -150,6 +159,8 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                     t[g.x] = turn(g.e, b.turns[0]);
                     t[1 - g.x] = turn(g.e, b.turns[1]);
                     g.e.step(&mut st, &t);
+                    used_gun(g.e, &mut st, g.x, b.turns[0]);
+                    used_gun(g.e, &mut st, 1 - g.x, b.turns[1]);
                     if by.check {
                         let mine = gpu.wave_state(b.node);
                         let gain = lead(&st, g.x) - lead(from, g.x);
@@ -168,6 +179,9 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                         if dump.is_some() {
                             kept.push(victris_gpu::to_g(&st).unwrap());
                             whose.push(there[i].0.world as u32 | (g.x as u32) << 8 | 1 << 9);
+                        }
+                        if tree.is_some() {
+                            ends.push((b.node, victris_gpu::to_g(&st).unwrap(), there[i].0.world as u32 | (g.x as u32) << 8 | 1 << 9));
                         }
                         let v = (by.last)(i, &st) as f32;
                         if dump.is_some() {
@@ -221,6 +235,15 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             let r = depth - (s.tick - all[*i].s.tick) as u32;
             hints.insert((*i, all[*i].win.key(s, all[*i].x, r).0), p);
         }
+    }
+    // (WAVE_TREE=FOLDER: the whole solved game of the last depth)
+    if let Some(to) = tree {
+        ends.sort_by_key(|e| std::cmp::Reverse(e.0));
+        let raw = |p: *const u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
+        let (s, w): (Vec<victris_gpu::GState>, Vec<u32>) = ends.iter().map(|e| (e.1, e.2)).unzip();
+        std::fs::write(format!("{to}/lasts_gstates.bin"), raw(s.as_ptr() as *const u8, std::mem::size_of_val(&s[..]))).unwrap();
+        std::fs::write(format!("{to}/lasts_world_x.bin"), raw(w.as_ptr() as *const u8, 4 * w.len())).unwrap();
+        gpu.wave_tree(&to, went.cells.iter().sum::<u64>() as usize).unwrap();
     }
     went.told = gpu.wave_told();
     went.secs = t0.elapsed().as_secs_f64();
