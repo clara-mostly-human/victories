@@ -678,11 +678,11 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
         const uint other = atomic_load_explicit(&t.more, memory_order_relaxed), its = other & (READY - 1);
         if (its != more && its != 0) continue;
         float2 v;
+        asked[id].at = at;
         if ((other & READY) != 0 && t.lo <= t.hi && told(t.lo, t.hi, shift, window[m], v)) {
             worth[id] = v;
             return;
         }
-        asked[id].at = at;
         late[atomic_fetch_add_explicit(&n.n_late, 1, memory_order_relaxed)] = id;
         return;
     }
@@ -1548,3 +1548,82 @@ kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
     needless(A, of[0], of[1], sum, k, lane, WGOES);
     rest_of(Rest<Laid>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane, T.on[0], T.on[1] PLAN_GIVE(w.game));
 }
+
+#ifdef PLANS
+// ---- where the plans behind it stand when the shots of the tick fly
+//
+// For each last tick and side: how likely at most, whatever the other does, the plan its floor (side 1: its ceiling) rests on is on
+// a tile. 15 x 15 around where that one stands before, in the picture `goes` asks for: 170 for sure, 255 for sure and hit by
+// one with power, rounded up. A shot more in the air takes at most its damage times the sum along its way.
+// goes: by state, picture (3 bits) and place in `rest`, 2 x REST bytes each.
+constant int REST = 228, REST_W = 15;
+kernel void wave_rest(constant GRules* worlds [[buffer(0)]],
+                      device const uint* whys [[buffer(5)]],
+                      device const GState* states [[buffer(4)]],
+                      device const uint* which [[buffer(7)]],
+                      device const uint* world_x [[buffer(8)]],
+                      device const uint2* ends [[buffer(10)]],
+                      device const GStand* stands [[buffer(11)]],
+                      device const Wave& n [[buffer(15)]],
+                      device const Asked* asked [[buffer(16)]],
+                      device const uint* plain [[buffer(17)]],
+                      device const uint* plain_at [[buffer(18)]],
+                      device const GPlan* plans [[buffer(23)]],
+                      device const uint* goes [[buffer(24)]],
+                      device uint* rest [[buffer(25)]],
+                      uint id [[thread_position_in_grid]]) {
+    if (id >= n.n) return;
+    const uint m = which[id], wx = world_x[m], x = (wx >> 8) & 1, pic = goes[m] & 7;
+    constant GRules& R = worlds[wx & 127];
+    const Asked a = asked[id];
+    device uint* to = rest + (ulong)(goes[m] >> 3) * (2 * REST / 4);
+    const bool fine = whys[id] == 0 && a.at != NONE32 && a.slot != NONE32;
+    const GStand p = fine ? stands[a.slot] : GStand{0, 0, 0, 0};
+    const uint nb[2] = {(uint)(p.a >> 32) & 255, (uint)(p.a >> 40) & 255};
+    device const uint2* e = ends + ((uint)p.a - 1);
+    ulong ok[2] = {0, 0};
+    if (fine) {
+        const Plain P{plain + plain_at[a.slot], nb[0], nb[1]};
+        uint why = 0;
+        for (uint z = 0; z < 2; z++) ok[z] = P.bodies(z, wave_can(R, states[m].f[z == 0 ? x : 1 - x], why) & P.has(z)) & (nb[z] < 64 ? (1ul << nb[z]) - 1 : ~0ul);
+    }
+    for (uint z = 0; z < 2; z++) {
+        uint sum[NEARS * NEARS];
+        for (int t = 0; t < NEARS * NEARS; t++) sum[t] = 0;
+        const uint k = fine ? plans[a.at].n[z] : 255;
+        const bool any = k == 0 || k > PLAN;             // (no plan at hand: wherever it can get to)
+        ulong rows = any ? ok[z] : 0;
+        for (uint i = 0; any ? rows != 0 : i < k; i++) {
+            const uint b = any ? ctz(rows) : plans[a.at].body[z][i], odds = any ? 255 : plans[a.at].odds[z][i];
+            rows &= rows - 1;
+            ulong on[2] = {0, 0}, hard[2] = {0, 0};
+            for (ulong q = ok[1 - z]; q != 0; q &= q - 1) {
+                const uint o = ctz(q);
+                const uint2 v = e[z == 0 ? b * nb[1] + o : o * nb[1] + b];
+                const uint own = z == 0 ? v.x : v.y, other = z == 0 ? v.y : v.x;
+                if ((own & E_DASH) != 0) continue;
+                const int2 w = went_to(own);
+                if (max(abs(w.x), abs(w.y)) > NEAR) continue;           // (`plain_put` gives none that gets further)
+                const uint t = (uint)((w.y + NEAR) * NEARS + w.x + NEAR);
+                on[t >> 6] |= 1ul << (t & 63);
+                if ((other & E_POWER) != 0) hard[t >> 6] |= 1ul << (t & 63);
+            }
+            for (uint h = 0; h < 2; h++) {
+                for (ulong q = on[h]; q != 0; q &= q - 1) {
+                    const uint t = ctz(q), more = (odds * (2 + (uint)((hard[h] >> t) & 1)) + 2) / 3;
+                    sum[h * 64 + t] = any ? max(sum[h * 64 + t], more) : min(sum[h * 64 + t] + more, 255u);
+                }
+            }
+        }
+        uint w[REST / 4];
+        for (int t = 0; t < REST / 4; t++) w[t] = fine ? 0 : 0xFFFFFFFF;
+        for (int t = 0; t < NEARS * NEARS; t++) {
+            if (sum[t] == 0) continue;
+            const int2 v = turned((int)pic, t % NEARS - NEAR, t / NEARS - NEAR);
+            const uint c = (uint)((v.y + REST_W / 2) * REST_W + v.x + REST_W / 2);
+            w[c >> 2] |= sum[t] << (8 * (c & 3));
+        }
+        for (int t = 0; t < REST / 4; t++) to[z * (REST / 4) + t] = w[t];
+    }
+}
+#endif

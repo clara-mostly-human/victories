@@ -33,3 +33,5 @@ wave_wide W+72 9=turns 10=stand_ends 14=known 15=wave 17=plain 19=wide 20=tiny 2
 wave_groups 1 15=wave
 wave_tiny W+164 14=known 15=wave 20=tiny 23=plans
 wave_later W+152 2=worth 5=whys 7=which 14=known 15=wave 16=waits 20=window 22=later
+# (with PLANS: where the plans behind them stand, for all shots at once)
+wave_rest W+36 0=rules 4=states 5=whys 7=which 8=world_x 10=stand_ends 11=stands 15=wave 16=waits 17=plain 18=plain_at 23=plans 24=goes 25=rest
