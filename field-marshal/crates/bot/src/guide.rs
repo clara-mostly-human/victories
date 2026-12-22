@@ -121,6 +121,9 @@ pub struct How {
     pub twice: bool,
     /// only our own turns are refused, never the opponent's: hp over a few ticks says nothing of a pad it walks to
     pub own: bool,
+    /// a turn of ours has to cost as much more to be refused as it leaves us better off in what the ticks do not count: who is sooner
+    /// at the pads, the power-up, the dash and the attacks to wait for (`ends::spared`)
+    pub ends: bool,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -167,6 +170,8 @@ pub fn start_round(e: &Engine, at: &[(State, f32)], me: usize, how: How) -> Vec<
 
 /// One of the positions of `start_round`.
 struct Place {
+    e: &'static Engine,
+    s: State,
     live: Live,
     /// its likelihood, all together 1
     odds: f64,
@@ -194,7 +199,7 @@ const STEPS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 
 fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>]) {
     let all: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
-    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
+    let new = |a: &(State, f32)| Place { e, s: a.0, live: Live::new(e, &a.0, me, left(how), None, false), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
     let mut places: Vec<Place> = at.iter().map(new).collect();
     // our turns in all the searches, in the order they came up
     let mut ours: Vec<RawTurn> = Vec::new();
@@ -210,7 +215,7 @@ fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Ar
         if let Some(i) = places.iter().position(due) {
             let p = &mut places[i];
             let asked = (ours.len(), p.lists[1].len(), p.depth);
-            if p.judge(&ours, how).is_none() {
+            if p.judge(&ours, how, me).is_none() {
                 break;
             }
             p.asked = asked;
@@ -238,7 +243,7 @@ fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Ar
 
 impl Place {
     /// What each turn gives up here over the ticks solved. None: not finished in time.
-    fn judge(&mut self, ours: &[RawTurn], how: &How) -> Option<()> {
+    fn judge(&mut self, ours: &[RawTurn], how: &How, me: usize) -> Option<()> {
         self.live.go_on(left(how));
         let (d, v) = (self.depth, self.worths[self.depth as usize - 1]);
         // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
@@ -262,9 +267,10 @@ impl Place {
             spare(&mut j[1], &self.lists[1], &self.out[1]);
         }
         self.cost = ours.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
-        for (i, low) in out.into_iter().zip(low) {
+        let less = if how.ends { crate::ends::spared(self.e, &self.s, me, &out.iter().map(|i| ours[*i]).collect::<Vec<_>>(), &best) } else { vec![0.0; out.len()] };
+        for ((i, low), less) in out.into_iter().zip(low).zip(less) {
             let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
-            self.cost[i] = [low, next];
+            self.cost[i] = [low, next].map(|c| (c - less).max(0.0));
         }
         self.judged = Some(j);
         Some(())
@@ -305,7 +311,7 @@ fn left(how: &How) -> f64 {
 
 fn work(e: &'static Engine, s: State, me: usize, by: (&'static PvNet, PvConfig), how: How, sh: &Shared, root: bool) {
     let new = |s: &State| Live::new(e, s, me, left(&how), None, false);
-    let mut top = root.then(|| Top::new(new(&s)));
+    let mut top = root.then(|| Top::new(e, s, new(&s)));
     let mut live = new(&s);
     while left(&how) > 0.001 {
         let mut moved = false;
@@ -330,6 +336,8 @@ fn work(e: &'static Engine, s: State, me: usize, by: (&'static PvNet, PvConfig),
 
 /// The root's part.
 struct Top {
+    e: &'static Engine,
+    s: State,
     live: Live,
     depth: u32,
     /// the worth by ticks, from one tick on
@@ -355,8 +363,8 @@ const ALL: u32 = 4;
 const SHARE: f32 = 0.04;
 
 impl Top {
-    fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, out: Default::default(), kept: Default::default(), over: false }
+    fn new(e: &'static Engine, s: State, live: Live) -> Top {
+        Top { e, s, live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, out: Default::default(), kept: Default::default(), over: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -409,6 +417,9 @@ impl Top {
         let v = self.worths[self.depth as usize - 1];
         let anew = (how.twice && self.before.is_some()).then(|| again(&self.kept));
         let Some(mut j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, anew.as_ref().or(self.before.as_ref())) else { return false };
+        if how.ends && !self.spare_ends(&mut j[0], &l[0], how, me, v) {
+            return false;
+        }
         if how.twice {
             if self.before.is_none() {
                 self.kept = [j[0].answers.clone(), j[1].answers.clone()];
@@ -425,6 +436,21 @@ impl Top {
         self.asked = [0, 1].map(|z| vec![self.depth; l[z].len()]);
         (self.seen, self.lists, self.before) = (n, l, Some(j));
         self.say(sh, how, me, true);
+        true
+    }
+
+    /// `How::ends`: lets those of our refused turns stand that do not cost that much more. False: not finished in time.
+    fn spare_ends(&mut self, j: &mut Judged, list: &[RawTurn], how: &How, me: usize, v: f64) -> bool {
+        let out: Vec<usize> = costly(j, list).iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
+        let Some(mixes) = self.live.best(self.depth).filter(|_| !out.is_empty()) else { return out.is_empty() };
+        let more = crate::ends::spared(self.e, &self.s, me, &out.iter().map(|i| list[*i]).collect::<Vec<_>>(), &mixes);
+        for (i, more) in out.into_iter().zip(more).filter(|(_, more)| *more > 0.0) {
+            let Some(low) = self.live.at_least(self.depth, v, &[list[i]], &[how.margin + more], how.ahead) else { return false };
+            if low[0] == 0.0 {
+                j.open[i] = true;
+                j.answers.retain(|a| *a != list[i]);
+            }
+        }
         true
     }
 

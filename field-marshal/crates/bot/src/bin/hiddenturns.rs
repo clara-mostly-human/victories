@@ -76,7 +76,7 @@ fn main() {
             for _ in 0..times {
                 let from = Instant::now();
                 let end = from + Duration::from_secs_f64(ms / 1e3);
-                let how = How { threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, among: None, shelf: None, started: from, end };
+                let how = How { threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: false, among: None, shelf: None, started: from, end };
                 let round = start_round(e, &at, me, how);
                 round.iter().zip(&lists).for_each(|(b, l)| b.guide.show(l.clone()));
                 let mut last = None;

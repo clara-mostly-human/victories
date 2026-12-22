@@ -7,6 +7,7 @@
 extern crate self as marshal;
 
 pub mod arena;
+pub mod ends;
 pub mod fleet_hook;
 pub mod flight;
 pub mod netsolve;

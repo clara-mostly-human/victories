@@ -599,6 +599,8 @@ pub struct Playbook {
     pub store_guide_twice: bool,
     /// refuse only our own turns, never the opponent's (`guide::How::own`)
     pub store_guide_own: bool,
+    /// a turn that leaves us better off in pads, power-up and spent moves has to cost as much more hp to be refused (`guide::How::ends`)
+    pub store_guide_ends: bool,
     /// the solver beside the search with the opponent in sight too; false: only while it is out of sight (`store_guide_hidden`)
     pub store_guide_seen: bool,
     /// where the solver's answers of a move and the positions the search spent most lines on are
@@ -885,6 +887,7 @@ impl Default for Playbook {
             store_guide_hidden: false,
             store_guide_twice: false,
             store_guide_own: false,
+            store_guide_ends: false,
             store_guide_seen: true,
             store_found: String::new(),
             store_busy: String::new(),
@@ -1118,7 +1121,7 @@ impl Playbook {
         if let Some(x) = v.get("store_guide_line").and_then(|x| x.as_u64().or(x.as_bool().map(u64::from))) {
             p.store_guide_line = x as u32;
         }
-        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice), ("store_guide_own", &mut p.store_guide_own), ("store_guide_seen", &mut p.store_guide_seen)] {
+        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice), ("store_guide_own", &mut p.store_guide_own), ("store_guide_ends", &mut p.store_guide_ends), ("store_guide_seen", &mut p.store_guide_seen)] {
             if let Some(x) = v.get(name).and_then(Value::as_bool) {
                 *to = x;
             }
@@ -3967,7 +3970,7 @@ fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool
 
 /// How the playbook wants the solver beside a search (`store_guide`).
 fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, started: Instant, end: Instant) -> crate::guide::How {
-    crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, shelf, started, end }
+    crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_ends, shelf, started, end }
 }
 
 /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
