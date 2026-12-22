@@ -676,6 +676,25 @@ fn distinct(g: &[i32], nr: usize, nc: usize) -> (Vec<f64>, Vec<usize>, Vec<usize
     (m, rows, cols)
 }
 
+/// The answer one tick from the end with both sides' mixes, from the last tick's table.
+fn last(c: &mut Ctx, l: &Last, s: &State) -> Node {
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    turns(c.e, s, c.x, 1, &mut ours);
+    turns(c.e, s, 1 - c.x, 1, &mut theirs);
+    c.n.nodes += 1;
+    c.n.rows += ours.len() as u64;
+    c.n.cols += theirs.len() as u64;
+    let t = l.rules.play(s, c.x, &mut ours, &mut theirs);
+    c.n.steps += t.steps;
+    let (m, rows, cols) = distinct(&t.gains(), ours.len(), theirs.len());
+    c.n.lps += 1;
+    let (v, x, y) = lp_game(&m, rows.len(), cols.len());
+    c.n.rows_used += rows.len() as u64;
+    c.n.cols_used += cols.len() as u64;
+    let mix = |at: &[usize], odds: &[f64], l: &[RawTurn]| at.iter().zip(odds).filter(|k| *k.1 > 1e-9).map(|k| (l[*k.0], *k.1 as f32)).collect();
+    Node { v, xs: mix(&rows, &x, &ours), ys: mix(&cols, &y, &theirs) }
+}
+
 /// The game of one tick from `s`, looked up, or worked out once. None when this solve does not
 /// look its last tick up.
 fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
@@ -1319,8 +1338,14 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
             return lo as f64;
         }
     }
-    if r > 1 && c.last.is_some() && c.gpu.is_none() {
-        let Some(n) = lean(c, s, r) else { return 0.0 };
+    if c.last.is_some() && (r == 1 && !c.full || r > 1 && c.gpu.is_none()) {
+        let n = match c.last.filter(|_| r == 1) {
+            Some(l) => last(c, &l, s),
+            None => match lean(c, s, r) {
+                Some(n) => n,
+                None => return 0.0,
+            },
+        };
         let v = n.v;
         keep(c, s, r, v, &n.xs, &n.ys);
         if let Some((near, wk)) = shared {
