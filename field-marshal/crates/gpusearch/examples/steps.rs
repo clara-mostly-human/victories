@@ -1,6 +1,6 @@
 //! Where a batch's time goes on this Mac's GPU, on positions of a real search:
 //!   steps NETS_FOLDER [MAP]
-//! Three quarters of a minute. The GPU is best otherwise idle.
+//! (GPUSEARCH_SIDE=1: batches side by side.) Three quarters of a minute. The GPU is best otherwise idle.
 
 #[cfg(not(gpusearch))]
 fn main() {

@@ -1,7 +1,10 @@
 // A thin layer over Metal: compiles the kernels from source, holds the buffers, and hands the GPU a list of steps in one
 // command buffer. Every kernel sees the same table of buffers, so a list needs them set once.
-// Metal is told not to look for hand-overs that touch the same buffers: two that are out at once then run side by side. That
-// they do not disturb each other is the caller's part: each has a place of its own in the buffers it writes.
+// Metal sees that all hand-overs touch the same buffers, and runs them one after another: with two out the second one is
+// there when the first ends, and the GPU never stands still. With GPUSEARCH_SIDE set Metal does not look, and two that are out
+// run side by side (that they do not disturb each other is the caller's part: each has a place of its own in the buffers it
+// writes). They then end together too, and the GPU stands still until the core has dealt with both: on an M1 Max that took more
+// than half of the lines with two out (236k a move v 656k), and nothing with three.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -99,7 +102,7 @@ void gm_close(void* p) {
 // a buffer of `len` bytes, all zero, that only the GPU sees when `hidden`; returns its number, -1 when there is no room
 int gm_buffer(void* p, size_t len, int hidden) {
     Search* g = (__bridge Search*)p;
-    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (getenv("GPUSEARCH_TRACKED") ? MTLResourceHazardTrackingModeTracked : MTLResourceHazardTrackingModeUntracked)];
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (getenv("GPUSEARCH_SIDE") ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked)];
     if (!b) return -1;
     [g->set addAllocation:b];
     [g->buffers addObject:b];
