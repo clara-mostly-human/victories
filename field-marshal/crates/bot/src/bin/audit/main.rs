@@ -52,6 +52,10 @@
 //!   --pick pads|power|zone|frost|blast|blast+shots|kill|touch|wall: only positions where that is close at hand
 //!       (blast: frost going off within 3 ticks with its victim close by)
 //!   --fire N: both fire for N ticks first, so that several shots of each are in the air
+//!   --wide W: this checker tries targets up to W tiles away (30). A move that can end on several
+//!     tiles needs one target that is right from all of them, which can be far: with 110 the same
+//!     positions take some 20 times as long
+//!   --high N: both fighters have lost 0 to N - 1 hp, so that a health pad heals them to the full
 //!   --low N: both fighters have 1 to N hp, so that either or both can die in any tick
 //!   --end N: the match ends on the clock within 1 to N ticks
 //!   --ice N: N frosts more lie on the ground close to who they can hurt, and go off within the
@@ -436,6 +440,7 @@ fn main() {
     let wilds = num("--wild", 0.0);
     let fire = num("--fire", 0.0) as usize;
     let low = num("--low", 0.0) as usize;
+    let high = num("--high", 0.0) as usize;
     let end = num("--end", 0.0) as usize;
     let ice = num("--ice", 0.0) as usize;
     let fuse = num("--fuse", 0.0) as i32;
@@ -461,7 +466,8 @@ fn main() {
     let files: Vec<String> = std::fs::read_to_string(opt("--list").expect("--list FILES.txt")).unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
     let only: Option<(String, i32)> = opt("--at").and_then(|v| v.split_once(':').map(|(a, b)| (a.to_string(), b.parse().unwrap())));
     let shelves = solver::audit_shelves(20);
-    // --job J: only draw J of this seed (with the same --wild, --each, --pick, --maxdist)
+    // --job J: only draw J of this seed (with the same --wild, --each, --pick, --maxdist); a
+    // worth that differs is then shown answer by answer, with the position for grow3 --situations
     let job = opt("--job").and_then(|v| v.parse::<usize>().ok());
     let n = job.map_or(n, |j| j + 1);
     let next = AtomicUsize::new(job.unwrap_or(0));
@@ -557,6 +563,12 @@ fn main() {
                     }
                     q.at += &format!(" (made up: low, seed {seed} job {j})");
                 }
+                if high > 0 {
+                    for f in &mut q.s.fighters {
+                        f.hp = e.rules.max_hp - g.below(high) as i32;
+                    }
+                    q.at += &format!(" (made up: high, seed {seed} job {j})");
+                }
                 if ice > 0 {
                     ice_some(e, &mut q.s, ice, r, &mut g);
                     q.at += &format!(" (made up: frost, seed {seed} job {j})");
@@ -627,6 +639,12 @@ fn main() {
                         }
                         // what the solver's mixes really give up against the whole lists
                         let mut out = format!("DIFF r{r} {} {}: solver {v:.4} (nothing remembered {fresh:.4}) plain {:.4}\n  {}\n", q.at, e.map.name, a.v, describe(e, &q.s));
+                        if job.is_some() {
+                            // (a line for the solver's --situations)
+                            let mut state = String::new();
+                            e.state_json(&q.s, &mut state);
+                            out += &format!("{{\"g\":\"seed{seed}job{j}\",\"map\":\"{}\",\"x\":0,\"state\":{state}}}\n", e.map.name);
+                        }
                         let here = lead(&q.s);
                         for (who, l, against) in [(0usize, &a.rows, &ys), (1, &a.cols, &xs)] {
                             let sum: f64 = against.iter().map(|k| k.1 as f64).sum();
@@ -644,7 +662,7 @@ fn main() {
                             }
                             if let Some((w, t)) = best {
                                 out += &format!("  fighter {} best v the solver's mix: {} gives {w:.4}; it can fire from {:?}\n", who + 1, show(e, &t), p.launches(&q.s, who, RawTurn { attack: AttackIn::None, ..t }));
-                                if opt("--at").is_some() {
+                                if opt("--at").is_some() || job.is_some() {
                                     // answer by answer, beside the solver's own turns of the same move
                                     let same: Vec<RawTurn> = solver::audit_turns(e, &q.s, who, r).into_iter().filter(|o| o.mv == t.mv && o.dash == t.dash).collect();
                                     for (o, pr) in against {
