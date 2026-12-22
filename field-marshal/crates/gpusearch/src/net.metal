@@ -88,10 +88,20 @@ kernel void first(device const ushort* idx [[buffer(22)]], device const float* v
         float4x4 z;
         for (int i = 0; i < 4; i++) z[i] = float4(((device const packed_float4*)(b + at))[i]);
         if (n <= COLD) {
-            for (uint k = 0; k < n; k++) {
-                device const packed_half4* p = (device const packed_half4*)(w + (uint)cold[q * COLD + k] * H1 + at);
-                float y = much[q * COLD + k];
-                for (int i = 0; i < 4; i++) z[i] += y * float4(p[i]);
+            // (four at a time: the reads of all four are on their way before the first is needed)
+            for (uint k = 0; k < n; k += 4) {
+                half4x4 r[4];
+                float y[4];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; j++) {
+                    bool is = k + j < n;
+                    y[j] = is ? (float)much[q * COLD + k + j] : 0.0f;
+                    device const packed_half4* p = (device const packed_half4*)(w + (is ? (uint)cold[q * COLD + k + j] : 0u) * H1 + at);
+                    for (int i = 0; i < 4; i++) r[j][i] = half4(p[i]);
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; j++)
+                    for (int i = 0; i < 4; i++) z[i] += y[j] * float4(r[j][i]);
             }
         } else {
             for (uint k = 0; k < (uint)cnt[v]; k++) {
