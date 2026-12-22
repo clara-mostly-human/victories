@@ -68,6 +68,9 @@ pub mod solver {
         // 32 bytes an entry; VICTRIS_STORE_BITS=22: 1 << 22 one-tick games, half as many of the others
         T.get_or_init(|| {
             let bits = std::env::var("VICTRIS_STORE_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(21u32).clamp(10, 26);
+            // (a bot lives beside others: with these a game takes 0.5 GB, not 1.9, and the solver gets as deep)
+            WHYS_KEPT.store(60_000, std::sync::atomic::Ordering::Relaxed);
+            LESS.store(3, std::sync::atomic::Ordering::Relaxed);
             Tables { games: Cache::new(bits), worths: Cache::new(bits - 1), bounds: Cache::new(bits - 1) }
         })
     }

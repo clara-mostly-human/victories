@@ -368,7 +368,7 @@ fn ground(e: &Engine, a: &Aim) -> std::rc::Rc<Ground> {
         let (on, steps) = treads(e, &a);
         let n = on.iter().flatten().map(|w| w.count_ones() as usize).sum();
         let g = std::rc::Rc::new(Ground { on, steps, n });
-        if k.len() >= 16384 {
+        if k.len() >= room(16384) {
             k.clear();
         }
         k.insert(a, g.clone());
@@ -561,7 +561,7 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
     let mine: Vec<Aim> = [Some(a), plain].into_iter().flatten().collect();
     let had = like.get(&same);
     if let (Some(v), false) = (&had, SLAB_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
-        shelf.put(&mine, v, 14_000);
+        shelf.put(&mine, v, room(14_000));
         return v.clone();
     }
     let mut all = vec![0u64; fans.len() * lines * words];
@@ -633,8 +633,8 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
             eprintln!("SHOTS WRONG from another place, at tick {}: {}", s.tick, short_state(s));
         }
     }
-    shelf.put(&mine, &v, 14_000);
-    like.put(&[same], &v, 14_000);
+    shelf.put(&mine, &v, room(14_000));
+    like.put(&[same], &v, room(14_000));
     v
 }
 
@@ -706,7 +706,7 @@ fn throws(e: &Engine, ice: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -
         kept = top;
     }
     let v: Vec<[i8; 2]> = kept.iter().map(|k| [(k.0[0] - a.from[0]) as i8, (k.0[1] - a.from[1]) as i8]).collect();
-    shelf.put(&[a], &v, 100_000);
+    shelf.put(&[a], &v, room(100_000));
     v
 }
 
@@ -724,7 +724,7 @@ fn leaves(e: &Engine, a: &Aim, s: &State, seat: usize, mv: RawTurn) -> std::rc::
     let a = Aim { step: a.step.min(1), dash: a.dash.min(1), burst: [0, a.burst[1].min(1)], r: 0, best: false, ..*a };
     KEPT.with(|k| {
         let mut k = k.borrow_mut();
-        if k.len() >= 65536 {
+        if k.len() >= room(65536) {
             k.clear();
         }
         k.entry(a).or_insert_with(|| std::rc::Rc::new(leaves_of(e, s, seat, mv, a.from))).clone()
@@ -1069,7 +1069,7 @@ fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
         }
         every_turn(e, s, seat, r, out);
         // (the shorter ones, near the end, are the many)
-        if l.len() >= [32768, 8192, 4096][(r as usize).clamp(1, 3) - 1] {
+        if l.len() >= room([32768, 8192, 4096][(r as usize).clamp(1, 3) - 1]) {
             l.clear();
         }
         l.insert(k, out.as_slice().into());
@@ -1123,7 +1123,7 @@ fn last_turns<T>(e: &Engine, s: &State, seat: usize, say: impl Fn(&LastTurns) ->
         if let Some(v) = l.get(&k) {
             return say(v);
         }
-        if l.len() >= 32768 {
+        if l.len() >= room(32768) {
             l.clear();
         }
         say(l.entry(k).or_insert(make()))
@@ -1146,7 +1146,7 @@ fn listed(e: &Engine, s: &State, seat: usize, r: u32) -> std::rc::Rc<Listed> {
             return v.clone();
         }
         every_turn(e, s, seat, r, &mut made);
-        if l.len() >= 8192 {
+        if l.len() >= room(8192) {
             l.clear();
         }
         let v = std::rc::Rc::new(Listed::new(e, made));
@@ -1706,6 +1706,13 @@ fn step_on(c: &mut Ctx, st: &mut State, ours: RawTurn, theirs: RawTurn) {
 static MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The least memory the program was seen to take since the last position was begun, in megabytes.
 static MEMORY_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// The lists that are kept to be looked up again (`Shelf`, `slab_of`, and those of every thread) hold a
+/// `1 << LESS`th of what they may: full, they come to about 2 GB, which a program that lives beside others does not have.
+static LESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn room(most: usize) -> usize {
+    most >> LESS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The megabytes of memory this program takes now; 0 where the system does not say.
 fn memory_now() -> u64 {
@@ -4731,7 +4738,7 @@ fn slab_of(c: &mut Ctx, s: &State, x: usize) -> std::sync::Arc<Slab> {
     c.n.slabs_new += 1;
     let v = std::sync::Arc::new(rules.slab(s, x, last_turns(c.e, s, x, |l| l.turns.to_vec()), last_turns(c.e, s, 1 - x, |l| l.turns.to_vec())));
     let mut all = shelf.write().unwrap();
-    if all.len() >= 4000 {
+    if all.len() >= room(4000) {
         all.clear();
     }
     all.insert(k, v.clone());
