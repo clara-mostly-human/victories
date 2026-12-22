@@ -46,9 +46,12 @@ struct GDuo {
     mix: [[u32; TURNS]; 2],
     odds: [[[f32; 2]; TURNS]; 2],
     chunk: [u32; 2],
-    pad: [u32; 2],
+    goal: u32,
+    pad: u32,
+    cap: [f32; 2],
+    pad2: [f32; 2],
 }
-const _: () = assert!(std::mem::size_of::<GDuo>() == 4176);
+const _: () = assert!(std::mem::size_of::<GDuo>() == 4192);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -57,9 +60,11 @@ pub struct Done {
     /// the turns played most, ours and theirs, as codes
     pub top: [u32; 2],
     /// why there is no worth: 1 a pair of turns was the CPU's, 2 no answer to a small game, 3
-    /// more turns in play than there is room for
+    /// more turns in play than there is room for; 4: it is between `lo` and `hi`
     pub why: u32,
     v: u64,
+    lo: u64,
+    hi: u64,
 }
 impl Done {
     pub fn node(&self) -> u32 {
@@ -68,6 +73,10 @@ impl Done {
     /// its worth; None: the caller has to work it out
     pub fn worth(&self) -> Option<f64> {
         (self.node >> 31 == 0).then(|| f64::from_bits(self.v))
+    }
+    /// what was asked is settled, its worth is not: at least, at most
+    pub fn bound(&self) -> Option<(f64, f64)> {
+        (self.why == 4).then(|| (f64::from_bits(self.lo), f64::from_bits(self.hi)))
     }
 }
 
@@ -148,11 +157,16 @@ impl LastGpu {
         self.buf_of::<u32>(0, D_NEXT, 16 + 2 * nodes)[0] = 0;
     }
 
-    /// The fingerprints the worth of node `n` is kept under.
-    pub fn put_duo(&mut self, n: u32, key: u128, other: u128) {
+    /// The fingerprints the worth of node `n` is kept under, the turns to start with, as codes,
+    /// and what is asked: its worth, or whether it is more than so much to a side.
+    pub fn put_duo(&mut self, n: u32, key: u128, other: u128, start: [u32; 2], cap: Option<(u8, f64)>) {
         let two = |k: u128| [(k >> 64) as u64, k as u64];
         let d = &mut self.buf_of::<GDuo>(0, D_DUOS, n as usize + 1)[n as usize];
         (d.key, d.other) = (two(key), two(other));
+        (d.on[0][0], d.on[1][0]) = (start[0], start[1]);
+        d.goal = cap.map_or(0, |c| 1 + c.0 as u32);
+        let t = cap.map_or(0.0, |c| c.1.clamp(-1e6, 1e6));
+        d.cap = [t as f32, (t - t as f32 as f64) as f32];
     }
 
     /// Plays `rounds` rounds of the games that are here, with those of `what` (nodes with `NEW`,
@@ -192,6 +206,9 @@ impl LastGpu {
         let ours = |now: i32, next: i32| {
             [(21, D_DUOS), (22, D_CELLS), (23, D_POOL), (24, now), (25, next), (6, D_DONE), (7, D_READY), (8, D_IN), (9, D_HELP), (11, D_HEAD), (13, D_AGAIN), (14, D_PARTS)].into_iter().flat_map(|(p, b)| [at_place(p), b as u32]).collect::<Vec<u32>>()
         };
+        // (with VLAST_PROF: how long a play takes up to some points of it)
+        static TRIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tries = *TRIES.get_or_init(|| std::env::var("VLAST_TRY").is_ok());
         let mut runs = ours(D_NOW, D_NEXT);
         runs.extend([kernel("duo_in"), what.len() as u32]);
         runs.extend([at_place(9), B_WAYS as u32, at_place(21), 21, at_place(24), 24, kernel("duo_ways"), what.len() as u32]);
@@ -203,9 +220,13 @@ impl LastGpu {
             runs.extend(&plain);
             #[rustfmt::skip]
             runs.extend([
-                at_place(8), B_WAYS as u32, kernel("line_bodies"), told(60), kernel("line_shots"), told(63), kernel("line_clear"), told(66),
-                kernel("line_same"), told(63), kernel("line_groups"), 1, kernel("play_lines"), as_told(8),
+                at_place(8), B_WAYS as u32, kernel("line_bodies@"), told(60), kernel("line_shots@"), told(63), kernel("line_clear"), told(66),
+                kernel("line_same"), told(63), kernel("line_groups"), 1,
             ]);
+            if tries {
+                (kernel("play_lines#1")..=kernel("play_lines#6")).for_each(|k| runs.extend([k, as_told(8)]));
+            }
+            runs.extend([kernel("play_lines@"), as_told(8)]);
             runs.extend(&chain);
             runs.extend(&plain);
             runs.extend(ours(now, next));

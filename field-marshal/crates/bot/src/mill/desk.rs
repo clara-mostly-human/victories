@@ -86,10 +86,10 @@ impl Desk {
             };
             p.doing += 1;
             drop(p);
-            let t0 = Instant::now();
+            let t0 = worked_ms();
             let m = run(h, j);
             p = self.pile.lock().unwrap();
-            p.busy_ms += t0.elapsed().as_secs_f64() * 1e3;
+            p.busy_ms += worked_ms() - t0;
             p.doing -= 1;
             p.done.push(m);
             self.list.notify_one();

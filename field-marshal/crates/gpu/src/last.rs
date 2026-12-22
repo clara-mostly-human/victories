@@ -103,13 +103,17 @@ const SHOTS: usize = 64;
 
 /// The kernels, in the order `commit` numbers them.
 #[rustfmt::skip]
-const KERNELS: [&str; 44] = [
+/// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
+/// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
+const KERNELS: [&str; 53] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
     "sides_need", "need_groups", "sides_bodies", "ones_make", "ends_groups", "sides_shots", "sides_put", "ones_turns", "turns_groups",
     "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
     "duo_in", "duo_ways", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
+    "play_lines@", "line_bodies@", "line_shots@",
+    "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());
@@ -323,7 +327,7 @@ impl Drop for LastGpu {
 impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
         let src = CString::new(SHADER2).unwrap();
-        let entries = CString::new(KERNELS.join(",")).unwrap();
+        let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots"].contains(&k) || k.contains(['@', '#']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
         let mut err = vec![0u8; 8192];
         let h = unsafe { vlast_open(src.as_ptr(), entries.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
         if h.is_null() {

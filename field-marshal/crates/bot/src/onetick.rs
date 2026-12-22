@@ -536,6 +536,12 @@ impl Cache {
         Cache { slots: Pages::new(n), mask: n - 1 }
     }
 
+    /// This key is about to be looked up.
+    #[inline]
+    pub fn soon(&self, key: u128) {
+        crate::mill::soon(&self.slots[(key >> 64) as usize & self.mask]);
+    }
+
     /// Where the slots are, the bytes there (whole pages), and the last slot's number.
     pub fn memory(&self) -> (*const u8, usize, u32) {
         (self.slots.at as *const u8, Pages::of(self.slots.n).size(), self.mask as u32)

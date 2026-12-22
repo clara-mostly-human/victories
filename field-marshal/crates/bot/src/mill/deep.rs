@@ -28,6 +28,8 @@ pub(super) struct Info {
     /// for every body, where its shots start and how many there are, and its groups
     shots: Vec<(u32, u32)>,
     groups: Vec<(u32, u32)>,
+    /// and those of its shots that are in no group: from, up to
+    alone: Vec<(u32, u32)>,
     body: Vec<u32>,
 }
 impl Info {
@@ -59,8 +61,9 @@ impl Info {
             body.push(b as u32);
         }
         let mut groups = vec![(0, 0); bodies as usize];
+        let mut alone: Vec<(u32, u32)> = shots.iter().map(|s| (s.0, s.0 + s.1)).collect();
         if most < 2 {
-            return Info { codes, bodies, shots, groups, body };
+            return Info { codes, bodies, shots, groups, alone, body };
         }
         let singles = codes.len();
         for b in 0..bodies as usize {
@@ -68,24 +71,33 @@ impl Info {
             if many < 2 {
                 continue;
             }
+            // (those aimed at a tile it may stand on by then come last, and are in no group)
+            let way = on_way(e, s.fighters[seat].pos, &l[b]);
+            let own = |t: &RawTurn| matches!(t.attack, victris_engine::turn::AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(at), .. } if way.contains(&[at[0] as i32, at[1] as i32]));
             let start = leaves(e, s.fighters[seat].pos, &l[b]);
             let angle = |t: &RawTurn| match t.attack {
                 victris_engine::turn::AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(target), .. } => ((target[1] - start[1]) as f64).atan2((target[0] - start[0]) as f64),
                 _ => 0.0,
             };
-            l[from..from + many].sort_by(|a, b| angle(a).total_cmp(&angle(b)).then(a.pack().cmp(&b.pack())));
+            l[from..from + many].sort_by(|a, b| own(a).cmp(&own(b)).then(angle(a).total_cmp(&angle(b))).then(a.pack().cmp(&b.pack())));
             for (c, t) in codes[from..from + many].iter_mut().zip(&l[from..]) {
                 *c = t.pack().unwrap();
             }
             groups[b].0 = codes.len() as u32;
-            for g in (0..many).step_by(most).filter(|g| many - g > 1) {
-                codes.push(group::code(codes[b], from + g, most.min(many - g)));
+            let mut in_one = from + many - l[from..from + many].iter().filter(|t| own(t)).count();
+            for g in (from..in_one).step_by(most) {
+                if in_one - g == 1 {
+                    in_one -= 1;
+                    break;
+                }
+                codes.push(group::code(codes[b], g, most.min(in_one - g)));
                 body.push(b as u32);
             }
+            alone[b].0 = in_one as u32;
             groups[b].1 = codes.len() as u32 - groups[b].0;
         }
         debug_assert!(codes[..singles].iter().all(|c| c & GROUP == 0));
-        Info { codes, bodies, shots, groups, body }
+        Info { codes, bodies, shots, groups, alone, body }
     }
     pub(super) fn bodies(&self) -> u32 {
         self.bodies
@@ -104,6 +116,17 @@ fn leaves(e: &Engine, at: [i32; 2], t: &RawTurn) -> [i32; 2] {
         (_, victris_engine::turn::DirIn::Dir(d)) => (0..e.rules.dash_distance).fold((at, true), |(p, on), _| if on && !e.map.step_blocked(p, d) { (go(p, d), true) } else { (p, false) }).0,
         (victris_engine::turn::DirIn::Dir(d), _) => go(at, d),
         _ => at,
+    }
+}
+
+/// Every tile a move can end on, whoever is in the way.
+fn on_way(e: &Engine, at: [i32; 2], t: &RawTurn) -> Vec<[i32; 2]> {
+    use victris_engine::geom::DIR_VEC;
+    let far = |d: u8, n: i32| (0..=n).map(|k| [at[0] + k * DIR_VEC[d as usize][0], at[1] + k * DIR_VEC[d as usize][1]]).collect();
+    match (t.mv, t.dash) {
+        (_, victris_engine::turn::DirIn::Dir(d)) => far(d, e.rules.dash_distance),
+        (victris_engine::turn::DirIn::Dir(d), _) => far(d, 1),
+        _ => vec![at],
     }
 }
 
@@ -201,6 +224,9 @@ pub(super) const KID: usize = std::mem::size_of::<Kid>() + std::mem::size_of::<W
 /// A position with its rules and map, the map's number with the GPU, and our seat.
 pub(super) type Seen = (&'static Engine, u32, usize, State);
 impl Kid {
+    pub(super) fn key(&self) -> u128 {
+        self.keys[0]
+    }
     fn new(keys: [u128; 2], d: u32, guess: u8) -> Kid {
         Kid { keys, d, from: (NONE, [0; 2]), node: NONE, queued: false, refs: 0, asks: Asks::default(), top: [NONE; 2], guess, wait: Vec::new() }
     }
@@ -259,6 +285,8 @@ pub(super) struct Deep {
     ask: usize,
     asleep: bool,
     root: Option<Ask>,
+    /// the turns that did best in the last game under it, for one of three ticks
+    under: [u32; 2],
 }
 
 enum Step {
@@ -365,7 +393,7 @@ impl<'a> Mill<'a> {
         if self.deeps.len() <= n as usize {
             self.deeps.resize_with(n as usize + 1, || None);
         }
-        self.deeps[n as usize] = Some(Box::new(Deep { e, w, x, d, st: *s, kid: k, info, worth, on, lines, since: 0, open: 0, ask: 0, asleep: false, root: None }));
+        self.deeps[n as usize] = Some(Box::new(Deep { e, w, x, d, st: *s, kid: k, info, worth, on, lines, since: 0, open: 0, ask: 0, asleep: false, root: None, under: self.best[2] }));
         self.kids[k as usize].node = n;
         self.alive += 1;
         self.n.led[(d as usize).min(7)] += 1;
@@ -376,14 +404,14 @@ impl<'a> Mill<'a> {
     /// The position the turns of `f` lead to.
     fn see(&self, f: From) -> Seen {
         let q = self.deeps[f.0 as usize].as_ref().expect("a game that waits");
-        (q.e, q.w, q.x, self.after(q, f.1))
+        (q.e, q.w, q.x, self.after(q, f.1).0)
     }
 
     /// Opens positions that wait for it, the shortest first, while there is not too much to do.
     pub(super) fn open_more(&mut self) {
         self.lists_in();
-        // (those whose lists were asked for)
-        for _ in 0..self.ahead[1].len() {
+        // (those whose lists were asked for, when some have come)
+        for _ in 0..if std::mem::take(&mut self.came[1]) { self.ahead[1].len() } else { 0 } {
             let (k, s) = self.ahead[1].pop_front().unwrap();
             if self.listed(&s, self.kids[k as usize].d) {
                 self.open_long(k, &s);
@@ -455,6 +483,7 @@ impl<'a> Mill<'a> {
         let Some(d) = self.desk else { return };
         for m in d.take() {
             self.asked.remove(&m.key);
+            self.came = [true; 2];
             if !self.lists.contains_key(&m.key) {
                 self.keep_list(m.key, m.e, &m.turns, m.info);
             }
@@ -465,8 +494,15 @@ impl<'a> Mill<'a> {
     pub(super) fn open_duos(&mut self, room: usize) {
         self.lists_in();
         let pages = 12 * self.p.duos;
-        for _ in 0..self.ahead[0].len() {
+        while self.to_duos_new < room && self.duo_pages < pages {
+            let Some(n) = self.later.pop() else { break };
+            self.duo_pages += LastGpu::duo_needs(&self.gpu.node_of(n).2);
+            self.begin_duo(n);
+            self.to_duos_new += 1;
+        }
+        for _ in 0..if std::mem::take(&mut self.came[0]) { self.ahead[0].len() } else { 0 } {
             if self.to_duos_new >= room || self.duo_pages >= pages {
+                self.came[0] = true;
                 break;
             }
             let (k, s) = self.ahead[0].pop_front().unwrap();
@@ -520,8 +556,7 @@ impl<'a> Mill<'a> {
             if small {
                 self.alive += 1;
                 self.duo_pages += LastGpu::duo_needs(&l);
-                self.gpu.put_duo(n, keys[0], keys[1]);
-                self.to_duos.push(n | NEW);
+                self.begin_duo(n);
                 self.to_duos_new += 1;
             } else {
                 self.hold(n, e, w, x, 2, keys, l);
@@ -529,6 +564,49 @@ impl<'a> Mill<'a> {
                 self.start(n, Default::default());
             }
         }
+    }
+    /// A game of two ticks goes with the next trip, for the most that is asked of it.
+    fn begin_duo(&mut self, n: u32) {
+        let q = &self.kids[self.duo_of[n as usize] as usize];
+        let mut top = q.top;
+        if top == [NONE; 2] {
+            top = self.deeps.get(q.from.0 as usize).and_then(|d| d.as_ref()).map_or(top, |d| d.under);
+        }
+        self.gpu.put_duo(n, q.keys[0], q.keys[1], top, match goal(&q.asks) {
+            Want::Exact => None,
+            Want::Cap(z, t) => Some((z, t)),
+        });
+        self.to_duos.push(n | NEW);
+    }
+    /// What was asked first of a game of two ticks is settled. If more is asked of it, it begins
+    /// again.
+    pub(super) fn duo_bound(&mut self, n: u32, lo: f64, hi: f64, near: f64, top: [u32; 2]) {
+        let k = self.duo_of[n as usize];
+        self.n.capped[0] += 1;
+        let w = &mut self.known[k as usize];
+        (w.lo, w.hi) = (w.lo.max(lo), w.hi.min(hi));
+        if w.lo > w.hi {
+            // (the last digits)
+            let v = (w.lo + w.hi) * 0.5;
+            (w.lo, w.hi) = (v, v);
+        }
+        w.near = near.clamp(w.lo, w.hi);
+        let (lo, hi) = (w.lo, w.hi);
+        let q = &mut self.kids[k as usize];
+        q.top = top;
+        let key = q.keys[0];
+        self.bounds[key as usize & (BOUNDS - 1)] = (key, lo, hi);
+        if self.tell_all(k) {
+            self.n.capped[1] += 1;
+            self.duos += 1;
+            self.begin_duo(n);
+            return;
+        }
+        self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(n).2);
+        self.free.push(n);
+        self.alive -= 1;
+        self.kids[k as usize].node = NONE;
+        self.let_go(k);
     }
     /// The games of two ticks have all pages and every one waits for more: some start again later.
     pub(super) fn some_back(&mut self) {
@@ -538,13 +616,7 @@ impl<'a> Mill<'a> {
         for n in l {
             self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(n).2);
             self.duos -= 1;
-            self.alive -= 1;
-            self.free.push(n);
-            let k = self.duo_of[n as usize];
-            let q = &mut self.kids[k as usize];
-            q.node = NONE;
-            q.queued = true;
-            self.duo_kids.push_back(k);
+            self.later.push(n);
         }
     }
     /// A game of two ticks the GPU gave back: its lines are asked for from here.
@@ -562,7 +634,11 @@ impl<'a> Mill<'a> {
     fn tell(&mut self, by: By, from: u32) {
         match by {
             By::Node(n) => {
+                let top = self.kids[from as usize].top;
                 let q = self.deeps[n as usize].as_mut().unwrap();
+                if self.kids[from as usize].d == 2 {
+                    q.under = top;
+                }
                 q.open -= 1;
                 if q.open == 0 {
                     self.ready.push(n);
@@ -604,13 +680,18 @@ impl<'a> Mill<'a> {
         q.node = NONE;
         q.top = top.unwrap_or(q.top);
         if let (2, Some(t)) = (q.d, top) {
-            if self.tops.len() > 1 << 18 {
-                self.tops.clear();
-            }
-            self.tops.insert(q.keys[0], t);
+            self.tops[q.keys[0] as usize & (TOPS - 1)] = ((q.keys[0] >> 64) as u64, t);
         }
         self.tell_all(k);
         self.let_go(k);
+    }
+
+    #[inline]
+    pub(super) fn soon_kid(&self, k: u32) {
+        let at = &self.kids[k as usize] as *const Kid as *const u8;
+        soon(at);
+        soon(at.wrapping_add(64));
+        soon(at.wrapping_add(128));
     }
 
     fn let_go(&mut self, k: u32) {
@@ -618,9 +699,7 @@ impl<'a> Mill<'a> {
         if q.refs > 0 || !q.asks.is_empty() {
             return;
         }
-        if self.by_key.get(&q.keys[0]) == Some(&k) {
-            self.by_key.remove(&q.keys[0]);
-        }
+        self.by_key.remove(q.keys[0], k);
         let n = q.node;
         if n != NONE {
             self.kids[k as usize].node = NONE;
@@ -631,7 +710,7 @@ impl<'a> Mill<'a> {
 
     /// What the positions held here take, in bytes, about.
     pub(super) fn held(&self) -> usize {
-        8 * self.cells + self.kids.len() * KID + self.by_key.capacity() * 36
+        8 * self.cells + self.kids.len() * KID + self.by_key.bytes()
     }
     /// When there is no more room, the positions that have slept longest go: what is known of
     /// their worth stays.
@@ -653,10 +732,17 @@ impl<'a> Mill<'a> {
         self.free.push(n);
         self.alive -= !q.asleep as usize;
         self.cells -= q.lines.iter().flatten().map(|l| l.len()).sum::<usize>();
-        for c in q.lines.iter().flatten().flatten().map(|c| c.get()).filter(|c| c.kid < ON_WAY) {
-            self.kids[c.kid as usize].refs -= 1;
-            if self.kids[c.kid as usize].refs == 0 {
-                self.let_go(c.kid);
+        let kids: Vec<u32> = q.lines.iter().flatten().flatten().map(|c| c.get().kid).filter(|k| *k < ON_WAY).collect();
+        for (i, k) in kids.iter().enumerate() {
+            if let Some(k) = kids.get(i + 16) {
+                self.soon_kid(*k);
+            }
+            if let Some(k) = kids.get(i + 8).map(|k| &self.kids[*k as usize]).filter(|k| k.refs == 1) {
+                self.by_key.soon(k.keys[0]);
+            }
+            self.kids[*k as usize].refs -= 1;
+            if self.kids[*k as usize].refs == 0 {
+                self.let_go(*k);
             }
         }
     }
@@ -708,12 +794,12 @@ impl<'a> Mill<'a> {
         let keys = [win.key_of(&s, x, &look).0, win.key_of(&s, 1 - x, &look).0];
         if let Some(v) = self.h.near.get(keys[0]) {
             self.known[k as usize].near = v.v;
-            q.top = self.tops.get(&keys[0]).copied().unwrap_or([NONE; 2]);
+            q.top = Some(self.tops[keys[0] as usize & (TOPS - 1)]).filter(|t| t.0 == (keys[0] >> 64) as u64).map_or([NONE; 2], |t| t.1);
             q.guess = 2;
             return false;
         }
-        let two = match self.by_key.get(&keys[0]) {
-            Some(t) => *t,
+        let two = match self.by_key.get(keys[0], |k| self.kids[k as usize].keys[0] == keys[0]) {
+            Some(t) => t,
             None => {
                 let t = self.new_kid(Kid::new(keys, 2, 2), Worthy::about(0.0));
                 self.by_key.insert(keys[0], t);
@@ -740,13 +826,15 @@ impl<'a> Mill<'a> {
     pub(super) fn place(&mut self, u: Up, keys: [u128; 2], near: impl FnOnce(&Self) -> f64) {
         let d = self.deeps[u.node as usize].as_ref().unwrap().d - 1;
         let mut c = Cel { v: f64::NAN, kid: NONE, g: u.g, tries: 0 };
-        if let Some(k) = self.by_key.get(&keys[0]) {
-            c.kid = *k;
+        if let Some(k) = self.by_key.get(keys[0], |k| self.kids[k as usize].keys[0] == keys[0]) {
+            c.kid = k;
         } else if let Some(v) = self.h.near.get(keys[0]) {
             c.v = u.g as f64 + v.v;
         } else {
             let near = near(self);
-            c.kid = self.new_kid(Kid::new(keys, d, if d > 2 { 0 } else { 2 }), Worthy::about(near));
+            let (key, lo, hi) = self.bounds[keys[0] as usize & (BOUNDS - 1)];
+            let w = if d == 2 && key == keys[0] { Worthy { lo, hi, near: near.clamp(lo, hi) } } else { Worthy::about(near) };
+            c.kid = self.new_kid(Kid::new(keys, d, if d > 2 { 0 } else { 2 }), w);
             self.by_key.insert(keys[0], c.kid);
         }
         if c.kid != NONE {
@@ -777,13 +865,11 @@ impl<'a> Mill<'a> {
     pub(super) fn pair_of(&self, u: &Up) -> (&'static Engine, u32, usize, u32, State, State, Option<f64>) {
         let q = self.deeps[u.node as usize].as_ref().unwrap();
         let pair = pair(q, u.side as usize, u.line as usize, u.at as usize);
-        let s = self.after(q, pair);
-        // (it says nothing of its shots then)
-        let much = pair.iter().any(|c| c & GROUP != 0) && s.n_projectiles as usize > group::ROOM;
-        (q.e, q.w, q.x, q.d - 1, q.st, s, much.then_some(if u.side == 1 { f64::INFINITY } else { f64::NEG_INFINITY }))
+        let (s, says) = self.after(q, pair);
+        (q.e, q.w, q.x, q.d - 1, q.st, s, (!says).then_some(if u.side == 1 { f64::INFINITY } else { f64::NEG_INFINITY }))
     }
     /// The position a pair of turns, by seat, leads to.
-    fn after(&self, q: &Deep, pair: [u32; 2]) -> State {
+    fn after(&self, q: &Deep, pair: [u32; 2]) -> (State, bool) {
         let win = &self.worlds.iter().find(|w| w.w == Some(q.w)).unwrap().win;
         let l = |i: usize| &q.info[(i != q.x) as usize].codes[..];
         group::after(q.e, win, &q.st, pair, [l(0), l(1)], q.d - 1)
@@ -905,10 +991,7 @@ impl<'a> Mill<'a> {
             return Step::Rest;
         }
         let k = &self.kids[q.kid as usize];
-        let mut goal = Want::Exact;
-        if !(0..).map_while(|i| k.asks.at(i)).any(|a| matches!(a.1, Want::Exact)) {
-            goal = k.asks.at(0).unwrap().1;
-        }
+        let goal = goal(&k.asks);
         let guess = self.known[q.kid as usize].near;
         let (a, b) = (q.on[0].len(), q.on[1].len());
         // the first time: the moves of the other side against the turns in play
@@ -1000,6 +1083,12 @@ impl<'a> Mill<'a> {
         if q.open > 0 {
             return Step::Wait;
         }
+        // (what is known of the positions they lead to is read ahead)
+        for s in &scans {
+            for (l, _) in &mix[1 - s.z] {
+                q.lines[1 - s.z][*l].iter().map(|c| c.get().kid).filter(|k| *k < ON_WAY).for_each(|k| soon(&self.known[k as usize]));
+            }
+        }
         // (how far over the limit it seems to come, side, turn, limit)
         let mut unsure: Vec<(f64, usize, u32, f64)> = Vec::new();
         let mut better = [(NONE, f64::NEG_INFINITY); 2];
@@ -1054,6 +1143,10 @@ impl<'a> Mill<'a> {
                             Some(y) if y.cap <= s.good => {
                                 idle = idle.max(y.cap);
                                 grouped[0] += k as u64;
+                                if self.p.prove {
+                                    self.disprove(q, z, &mix[1 - z], g, members.clone(), s.good);
+                                    one_by_one.push(members);
+                                }
                             }
                             Some(y) if y.near <= s.limit + self.p.trust && y.floor <= s.good => {
                                 grouped[1] += 1;
@@ -1068,11 +1161,9 @@ impl<'a> Mill<'a> {
                     if !all {
                         shots.push((z, first, groups));
                     }
-                    if groups == 0 {
-                        one_by_one.push(from..from + many);
-                    } else if many as usize % self.p.group == 1 {
-                        // (the last one is in none)
-                        one_by_one.push(from + many - 1..from + many);
+                    let alone = info.alone[b as usize];
+                    if alone.0 < alone.1 {
+                        one_by_one.push(alone.0..alone.1);
                     }
                     for l in one_by_one {
                     let (from, many) = (l.start, l.end - l.start);
@@ -1137,7 +1228,7 @@ impl<'a> Mill<'a> {
                     let c = q.lines[1 - z][*l][*t as usize].get();
                     if c.kid < ON_WAY && self.kids[c.kid as usize].guess < 2 && !self.known[c.kid as usize].exact() {
                         let pair = pair(q, 1 - z, *l, *t as usize);
-                        let to = |m: &Self| (q.e, q.w, q.x, m.after(q, pair));
+                        let to = |m: &Self| (q.e, q.w, q.x, m.after(q, pair).0);
                         let more = self.guess(n, c.kid, (n, pair), to) as u32;
                         q.open += more;
                     }
@@ -1183,17 +1274,41 @@ impl<'a> Mill<'a> {
         Step::Wait
     }
 
+    /// A group came to no more than `good`: is one of its shots known to come to more? Told, with
+    /// the pair of turns where they part.
+    fn disprove(&self, q: &Deep, z: usize, mix: &[(usize, f64)], g: u32, members: std::ops::Range<u32>, good: f64) {
+        for t in members {
+            let Some(y) = self.tally(q, z, mix, t as usize).filter(|y| y.floor > good) else { continue };
+            eprintln!("SHOT d {} side {z} at {:x}: {:.6} to {:.6}, good {good:.6}, its group {:?}", q.d, self.kids[q.kid as usize].keys[0] as u32, y.floor, y.cap, self.tally(q, z, mix, g as usize).map(|y| (y.floor, y.cap)));
+            for (l, w) in mix {
+                let [a, b] = [g, t].map(|t| q.lines[1 - z][*l][t as usize].get());
+                let (ya, yb) = (self.view(&a, z), self.view(&b, z));
+                if yb.floor > ya.cap + 1e-6 {
+                    let [pa, pb] = [g, t].map(|t| pair(q, 1 - z, *l, t as usize));
+                    eprintln!("GROUP d {} side {z} weight {w:.3}: the group at most {:.4}, its shot at least {:.4}; the shot {:?} against {:?}", q.d, ya.cap, yb.floor, RawTurn::unpack(q.info[z].codes[t as usize]), RawTurn::unpack(q.info[1 - z].codes[q.on[1 - z][*l] as usize]));
+                    eprintln!(" from {:?}\n group {pa:x?} after {:?}\n shot {pb:x?} after {:?}", q.st, self.after(q, pa).0, self.after(q, pb).0);
+                    return;
+                }
+            }
+        }
+    }
+
     fn want(&mut self, n: u32, q: &mut Deep, z: usize, l: usize, t: usize, want: Want) {
         let c = q.lines[z][l][t].get();
         if c.kid >= ON_WAY {
             return;
         }
-        let two = self.kids[c.kid as usize].d == 2;
+        let two = self.kids[c.kid as usize].d == 2 && !self.p.caps;
         if self.ask(By::Node(n), c.kid, if two { Want::Exact } else { want }, (n, pair(q, z, l, t))) {
             q.open += 1;
             q.lines[z][l][t] = Small::of(Cel { tries: c.tries + 1, ..c });
         }
     }
+}
+
+/// The most that is asked of a position: its worth if anybody wants that.
+fn goal(asks: &Asks) -> Want {
+    if (0..).map_while(|i| asks.at(i)).any(|a| matches!(a.1, Want::Exact)) { Want::Exact } else { asks.at(0).map_or(Want::Exact, |a| a.1) }
 }
 
 /// The turns of a cell, by seat, as codes.

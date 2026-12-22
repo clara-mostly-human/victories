@@ -12,6 +12,12 @@
 using namespace metal;
 
 #define GP 16  // shots in the air this port holds (the engine: 16)
+#ifndef STOP
+#define STOP 0
+#endif
+#ifndef TP
+#define TP GP  // shots a play has room for, those it only knows the tiles of aside
+#endif
 #define GA 4   // frost areas (the engine: 6)
 #define NPADS 8
 #define NATK 4
@@ -76,6 +82,44 @@ struct GState {
     int pad_avail[NPADS];
     int pad_respawn[NPADS];
 };
+
+// The same as a play holds it.
+struct TState {
+    long seed;
+    ulong rng;
+    int tick, n_proj, n_areas;
+    uint next_id;
+    int zone_radius, res_set, res_winner, res_reason;
+    int res_final, pad0;
+    GFighter f[2];
+    GProj p[TP];
+    GArea a[GA];
+    int pad_avail[NPADS];
+    int pad_respawn[NPADS];
+};
+
+inline void give(device GState& to, thread const TState& s) {
+    to.seed = s.seed;
+    to.rng = s.rng;
+    to.tick = s.tick;
+    to.n_proj = s.n_proj;
+    to.n_areas = s.n_areas;
+    to.next_id = s.next_id;
+    to.zone_radius = s.zone_radius;
+    to.res_set = s.res_set;
+    to.res_winner = s.res_winner;
+    to.res_reason = s.res_reason;
+    to.res_final = s.res_final;
+    to.pad0 = s.pad0;
+    to.f[0] = s.f[0];
+    to.f[1] = s.f[1];
+    for (int j = 0; j < TP; j++) to.p[j] = s.p[j];
+    for (int j = 0; j < GA; j++) to.a[j] = s.a[j];
+    for (int j = 0; j < NPADS; j++) {
+        to.pad_avail[j] = s.pad_avail[j];
+        to.pad_respawn[j] = s.pad_respawn[j];
+    }
+}
 
 struct GRules {
     int max_ticks, max_hp, move_cooldown, sight_radius, armor, n_attacks;
@@ -180,7 +224,7 @@ struct Ctx {
     device const uchar* walls;
     device const uchar* blocked;
     device const uchar* los;
-    GState s;
+    TState s;
     int hp_lost[2];
     int slam[2];
     uint flags;
@@ -762,7 +806,7 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
                 c.s.next_id += 1;
             } else if (kind == K_PROJ) {
                 int n = c.s.n_proj;
-                if (n >= GP) {
+                if (n >= TP) {
                     c.flags |= F_PROJ;
                     return;
                 }
@@ -949,11 +993,11 @@ inline void hadd(thread Hsh& h, long xv) {
 }
 inline int iclamp(int v, int lo, int hi) { return imax_(lo, imin_(hi, v)); }
 
-inline int lead(thread const GState& s, int x) {
+inline int lead(thread const TState& s, int x) {
     return imax_(s.f[x].hp, 0) - imax_(s.f[1 - x].hp, 0);
 }
 
-inline void parts(thread const GState& s, int r, thread GOut& o) {
+inline void parts(thread const TState& s, int r, thread GOut& o) {
     Hsh h = {0x243F6A8885A308D3UL, 0x13198A2E03707344UL};
     int ri = r;
     hadd(h, (long)r);
@@ -1062,10 +1106,10 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
     c.s.f[0] = in.f[0];
     c.s.f[1] = in.f[1];
     if ((mode & 1) == 1) {
-        for (int j = 0; j < GP; j++) c.s.p[j] = GProj{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (int j = 0; j < TP; j++) c.s.p[j] = GProj{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         for (int j = 0; j < GA; j++) c.s.a[j] = GArea{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     }
-    int np_in = min(max(in.n_proj, 0), GP);
+    int np_in = min(max(in.n_proj, 0), TP);
     int na_in = min(max(in.n_areas, 0), GA);
     for (int j = 0; j < np_in; j++) c.s.p[j] = in.p[j];
     c.n_in = np_in;
@@ -1113,7 +1157,7 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
     o.flags = c.flags;
     outs[gid] = o;
     if ((mode & 1) == 1) {
-        out_states[gid] = c.s;
+        give(out_states[gid], c.s);
         GSum sm;
         sm.hp_lost[0] = c.hp_lost[0];
         sm.hp_lost[1] = c.hp_lost[1];

@@ -26,9 +26,12 @@ struct GDuo {
     uint n_mix[2];          // (n_mix[0] = 0: no answer)
     uint mix[2][DT];
     float2 odds[2][DT];
-    uint chunk[2], pad[2];  // where the best answers of each part of the lists go
+    uint chunk[2];          // where the best answers of each part of the lists go
+    uint goal, pad;         // 0: its worth is asked for; 1 + side: is it more than `cap` to them?
+    float2 cap;
+    float2 pad2;
 };
-static_assert(sizeof(GDuo) == 4176, "GDuo");
+static_assert(sizeof(GDuo) == 4192, "GDuo");
 constant uint PART = 32;    // turns of a part
 struct GPart {              // a part of a list, then the turn in it that does best
     float2 best;
@@ -47,8 +50,8 @@ struct GQueue {             // lines waiting: node | side << 24 | line << 25
 struct GDone {
     uint node;              // (bit 31: the CPU has to do it)
     uint top[2];            // the turns played most, as codes
-    uint pad;
-    ulong v;
+    uint why;               // (4: it is no less than `lo` and no more than `hi`, about `v`)
+    ulong v, lo, hi;
 };
 struct GHelp {
     ulong k[2], o[2];
@@ -88,11 +91,13 @@ kernel void duo_in(device const uint* in [[buffer(8)]],
     device GDuo& d = duos[n];
     device const GNode& q = nodes[n];
     for (uint z = 0; z < 2; z++) {
-        uint at = 0;
-        for (uint i = 0; i < q.n[z]; i++) {
-            if (codes[q.codes[z] + i] == head.best[z]) {
+        // (the turn it was given to start with, as a code, or the move of it, or the usual one)
+        uint at = 0, sure = 0, want = d.on[z][0];
+        for (uint i = 0; i < q.n[z] && sure < 3; i++) {
+            uint c = codes[q.codes[z] + i], s = c == want ? 3 : c == (want & 255) ? 2 : c == head.best[z] ? 1 : 0;
+            if (s > sure) {
                 at = i;
-                break;
+                sure = s;
             }
         }
         d.n_on[z] = 1;
@@ -417,10 +422,9 @@ kernel void part_groups(device Trip& n [[buffer(26)]], uint gid [[thread_positio
     groups(n.g_parts, atomic_load_explicit(&n.n_parts, memory_order_relaxed));
 }
 
-// The turn from `from` up to `to` that does best against the other side's mix, if it does better
-// than the game.
-inline uint best_of(device const GDuo& d, device const dd* cells, uint z, uint from, uint to, float slack, thread dd& best) {
-    best = dd_add(z == 0 ? dd{d.v.x, d.v.y} : dd{-d.v.x, -d.v.y}, dd_of(slack));
+// The turn from `from` up to `to` that does best against the other side's mix, of those left out.
+inline uint best_of(device const GDuo& d, device const dd* cells, uint z, uint from, uint to, thread dd& best) {
+    best = dd_of(-1e30f);
     uint put = NO_PAGE, o = 1 - z, k = d.n_mix[o];
     for (uint i = from; i < to; i++) {
         dd s = dd_of(0);
@@ -447,7 +451,7 @@ kernel void duo_best(device const GHead& head [[buffer(11)]],
     device GPart& p = parts[gid];
     uint z = p.at >> 31, from = p.at & 0x7FFFFFFF;
     dd best;
-    p.at = best_of(duos[p.node], cells, z, from, min(from + PART, nodes[p.node].n[z]), head.slack, best);
+    p.at = best_of(duos[p.node], cells, z, from, min(from + PART, nodes[p.node].n[z]), best);
     p.best = float2(best.h, best.l);
 }
 
@@ -471,11 +475,13 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
     device GDuo& d = duos[node];
     device const GNode& q = nodes[node];
     uint k[2] = {d.n_on[0], d.n_on[1]}, put[2] = {NO_PAGE, NO_PAGE};
-    bool hard = d.n_mix[0] == 0;
+    bool hard = d.n_mix[0] == 0, full = false;
+    // (the most a side gets against the other's mix)
+    dd most[2] = {dd_of(0), dd_of(0)};
     for (uint z = 0; z < 2 && !hard; z++) {
-        dd best;
+        dd best = dd_of(-1e30f), own = z == 0 ? dd{d.v.x, d.v.y} : dd{-d.v.x, -d.v.y};
         if (d.chunk[z] == 0xFFFFFFFF) {
-            put[z] = best_of(d, cells, z, 0, q.n[z], head.slack, best);
+            put[z] = best_of(d, cells, z, 0, q.n[z], best);
         } else {
             for (uint i = 0; i < (q.n[z] + PART - 1) / PART; i++) {
                 device const GPart& p = parts[d.chunk[z] + i];
@@ -485,10 +491,19 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
                 best = b;
             }
         }
-        hard = put[z] != NO_PAGE && k[z] == (uint)DT;
+        most[z] = dd_lt(own, best) ? best : own;
+        if (!dd_lt(dd_add(own, dd_of(head.slack)), best)) put[z] = NO_PAGE;
+        full = full || (put[z] != NO_PAGE && k[z] == (uint)DT);
     }
     uint more = (put[0] != NO_PAGE ? 1 : 0) + (put[1] != NO_PAGE ? 1 : 0);
-    if (!hard && more != 0) {
+    bool bound = false;
+    if (!hard && more != 0 && d.goal != 0) {
+        uint z = d.goal - 1;
+        dd cap = dd{d.cap.x, d.cap.y};
+        bound = !dd_lt(dd_add(cap, dd_of(0.5f * head.slack)), most[z]) || dd_lt(dd_add(cap, dd_of(1.5f * head.slack)), dd_neg(most[1 - z]));
+    }
+    hard = hard || (full && !bound);
+    if (!hard && !bound && more != 0) {
         atomic_store_explicit(&d.wait, more, memory_order_relaxed);
         for (uint z = 0; z < 2; z++) {
             if (put[z] == NO_PAGE) continue;
@@ -511,8 +526,10 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
     GDone o;
     o.node = node | (hard ? 0x80000000 : 0);
     o.v = 0;
+    o.lo = 0;
+    o.hi = 0;
     // (why the CPU has to: a pair of its own, no answer to the small game, too many turns)
-    o.pad = !hard ? 0 : atomic_load_explicit(&d.hard, memory_order_relaxed) != 0 ? 1 : d.n_mix[0] == 0 ? 2 : 3;
+    o.why = !hard ? (bound ? 4 : 0) : atomic_load_explicit(&d.hard, memory_order_relaxed) != 0 ? 1 : d.n_mix[0] == 0 ? 2 : 3;
     for (uint z = 0; z < 2; z++) {
         uint top = 0;
         for (uint j = 1; j < d.n_mix[z] && !hard; j++) top = d.odds[z][j].x > d.odds[z][top].x ? j : top;
@@ -521,8 +538,12 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
     if (!hard) {
         dd v = dd{d.v.x, d.v.y};
         o.v = dd_bits(v);
-        table_put(near_table, lim[1], d.key[0], d.key[1], o.v, 0, 0);
-        table_put(near_table, lim[1], d.other[0], d.other[1], dd_bits(dd_neg(v)), 0, 0);
+        o.lo = dd_bits(dd_neg(most[1]));
+        o.hi = dd_bits(most[0]);
+        if (!bound) {
+            table_put(near_table, lim[1], d.key[0], d.key[1], o.v, 0, 0);
+            table_put(near_table, lim[1], d.other[0], d.other[1], dd_bits(dd_neg(v)), 0, 0);
+        }
     }
     done[atomic_fetch_add_explicit(&head.n_done, 1, memory_order_relaxed)] = o;
 }

@@ -114,7 +114,7 @@ struct WLook {
 };
 
 inline void look(thread const Ctx& c, thread const Win& W, int d, thread WLook& l) {
-    thread const GState& s = c.s;
+    thread const TState& s = c.s;
     constant GWin& w = *W.w;
     l.d = d;
     int apart = cheb(s.f[0].px, s.f[0].py, s.f[1].px, s.f[1].py);
@@ -165,7 +165,7 @@ inline void look(thread const Ctx& c, thread const Win& W, int d, thread WLook& 
 // `Window::settled`: the gain of a last tick that takes no game.
 inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLook& l, thread int& gain) {
     if (l.act || l.d != 1 || W.w->fuse < 1) return false;
-    thread const GState& s = c.s;
+    thread const TState& s = c.s;
     int lost[2] = {0, 0};
     for (int i = 0; i < 2; i++) {
         thread const GFighter& f = s.f[i];
@@ -260,7 +260,7 @@ inline void lose(thread const Ctx& c, thread int* most, int v, int times) {
 
 // what is around fighter i
 inline void gather(thread Ctx& c, thread const Win& W, thread const WLook& l, thread const int* radius, int t, int i, thread Near& a) {
-    thread const GState& s = c.s;
+    thread const TState& s = c.s;
     thread const GFighter& f = s.f[i];
     thread const WSide& me = l.s[i];
     int d = l.d, o = 1 - i;
@@ -383,7 +383,7 @@ inline void gather(thread Ctx& c, thread const Win& W, thread const WLook& l, th
 
 // The key in one picture.
 inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& l, int t) {
-    thread const GState& s = c.s;
+    thread const TState& s = c.s;
     constant GWin& w = *W.w;
     int d = l.d;
     Hsh h = Hsh{0x5BD1E9959D1CA3E5UL ^ w.seed, 0x27D4EB2F165667C5UL};
@@ -530,7 +530,7 @@ static_assert(sizeof(GCell) == 16, "GCell");
 static_assert(sizeof(GMiss) == 64, "GMiss");
 constant ushort C_HIT = 0, C_EVEN = 1, C_MISS = 2, C_CPU = 3, C_FULL = 4;
 
-inline ulong side_key(thread const GState& s, int seat) {
+inline ulong side_key(thread const TState& s, int seat) {
     ulong k = 0;
     for (int z = 0; z < 2; z++) {
         thread const GFighter& f = s.f[z == 0 ? seat : 1 - seat];
@@ -630,7 +630,6 @@ inline bool volley(thread Ctx& c, thread const Win& W, thread const WLook& l, de
     for (uint m = 0; m < n && c.flags == 0; m++) {
         uint a = codes[m] >> 8;
         int dx = (int)((a >> 6) & 255) - 64 - c.aim[0], dy = (int)((a >> 14) & 255) - 64 - c.aim[1];
-        if (dx == 0 && dy == 0) continue;
         GProj p;
         p.id = c.s.next_id;
         p.owner = i;
@@ -663,7 +662,7 @@ inline bool volley(thread Ctx& c, thread const Win& W, thread const WLook& l, de
         for (int k = 0; k < ways; k++) had = had || (seen[k].x == on.a && seen[k].y == on.b);
         if (had) continue;
         // (`group::ROOM`: shots fired later need some too)
-        if (ways == MOST_WAYS || c.s.n_proj >= GP - 2) {
+        if (ways == MOST_WAYS || c.s.n_proj >= TP - 2) {
             c.flags |= F_PROJ;
             return true;
         }
@@ -989,7 +988,16 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     }
     Turn t0 = decode(c, t[0]);
     Turn t1 = decode(c, t[1]);
+    // (STOP: how long a play takes up to there, for `VLAST_TRY`)
+#if STOP == 1
+    outs[gid].v = (ulong)(c.s.f[t0.mv & 1].px + c.s.a[t1.mv & 3].px + c.s.pad_avail[t1.tx & 7] + t0.ty + t1.dash);
+    return;
+#endif
     if (c.flags == 0) step(c, t0, t1, 0);
+#if STOP == 2
+    outs[gid].v = (ulong)(c.s.f[0].px + c.s.f[1].px + c.s.f[0].hp + c.s.f[1].hp + c.s.n_proj + c.air + c.flags + c.s.f[0].cd_attack[1] + c.s.f[1].cd_attack[1]);
+    return;
+#endif
     while (many != 0 && c.shot < 0 && c.flags == 0 && m0 + 1 < many) {
         t[i] = of[++m0];
         load(c, states[n]);
@@ -1004,6 +1012,11 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     W.reach = reach;
     W.legs = legs;
     WLook l;
+    // (one that is aimed at the tile it would leave from is no shot, and the group says nothing)
+    for (uint m = 0; many != 0 && c.shot >= 0 && m < many; m++) {
+        uint a = of[m] >> 8;
+        if ((int)((a >> 6) & 255) - 64 == c.aim[0] && (int)((a >> 14) & 255) - 64 == c.aim[1]) c.flags |= F_PROJ;
+    }
     if (many != 0 && c.shot >= 0 && c.went != 2 && c.flags == 0 && !c.s.res_set) {
         look(c, W, d, l);
         uint hits = 0;
@@ -1028,6 +1041,10 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         return;
     }
     look(c, W, d, l);
+#if STOP == 3
+    outs[gid].v = (ulong)(l.meet + l.act + l.s[0].hit[1] + l.s[1].hit[1]);
+    return;
+#endif
     int gain = 0;
     if (lim[3] == 0 && settled(c, W, x, l, gain)) {
         o.v = (ulong)(long)gain;
@@ -1037,13 +1054,25 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         outs[gid] = o;
         return;
     }
+#if STOP == 4
+    outs[gid].v = (ulong)gain;
+    return;
+#endif
     Hsh k = win_key(c, W, x, l);
+#if STOP == 5
+    outs[gid].v = k.a ^ k.b;
+    return;
+#endif
     if (c.flags != 0) {
         o.v = c.flags | 1024;
         outs[gid] = o;
         return;
     }
     ulong4 e = d == 1 ? last_table[k.a & (ulong)lim[0]] : near_table[k.a & (ulong)lim[1]];
+#if STOP == 6
+    outs[gid].v = e.x ^ e.y ^ e.z ^ e.w;
+    return;
+#endif
     if (lim[3] == 0 && (e.x ^ e.z) == k.a && (e.y ^ rotl(e.w, 17) ^ e.z) == k.b) {
         o.v = e.z;
         o.floor[0] = (short)(int)(uint)(e.w >> 32);

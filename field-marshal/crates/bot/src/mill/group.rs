@@ -6,6 +6,10 @@
 //! hit can also hurt who fired the shot: when the other is healed to the full after it, when a
 //! power pad could have been taken first, or when it ends a game in which there was still a
 //! health pad to be had. The caller makes no groups then: `Hooks::groups`.)
+//!
+//! A shot aimed at the tile it would leave from is none, and stays ready: that can be worth more
+//! than any shot. `Info::of` keeps those that a move can lead to out of its groups; where one
+//! comes up all the same, the group says nothing.
 
 use crate::window::Window;
 use victris_engine::turn::RawTurn;
@@ -36,9 +40,11 @@ fn play(e: &Engine, s: &State, pair: [u32; 2]) -> State {
 }
 
 /// The position after a pair of turns, by seat, of which one can be a group; `lists`: the seats'
-/// turns. `d` ticks are left then. The GPU does the same in `volley` (cells.metal).
-pub(super) fn after(e: &Engine, win: &Window, s: &State, pair: [u32; 2], lists: [&[u32]; 2], d: u32) -> State {
-    let Some(i) = (0..2).find(|i| pair[*i] & GROUP != 0) else { return play(e, s, pair) };
+/// turns. `d` ticks are left then. False: the group says nothing of its shots there, since one of
+/// them is none, or there are more than there is room for. The GPU does the same in `volley`
+/// (cells.metal).
+pub(super) fn after(e: &Engine, win: &Window, s: &State, pair: [u32; 2], lists: [&[u32]; 2], d: u32) -> (State, bool) {
+    let Some(i) = (0..2).find(|i| pair[*i] & GROUP != 0) else { return (play(e, s, pair), true) };
     let with = |c: u32| {
         let mut p = pair;
         p[i] = c;
@@ -48,17 +54,17 @@ pub(super) fn after(e: &Engine, win: &Window, s: &State, pair: [u32; 2], lists: 
     let (first, n) = shots(pair[i]);
     let new = |p: &victris_engine::state::Projectile| p.owner as usize == i && p.id >= s.next_projectile_id;
     let gun = |s: &State| s.fighters[i].cd_attack;
+    let ones: Vec<State> = lists[i][first..first + n].iter().map(|c| with(*c)).collect();
+    let none = ones.iter().filter(|s| gun(s) == gun(&bare)).count();
+    if none > 0 {
+        return (bare, none == n);
+    }
+    if let Some(one) = ones.iter().find(|s| s.fighters[1 - i].hp != bare.fighters[1 - i].hp || s.result.is_some()) {
+        // it hits at once, and no other can do more
+        return (*one, true);
+    }
     let (mut to, mut ways): (Option<State>, Vec<(u64, u64)>) = (None, Vec::new());
-    for c in &lists[i][first..first + n] {
-        let one = with(*c);
-        if gun(&one) == gun(&bare) {
-            // (aimed at the tile it stands on: no shot)
-            continue;
-        }
-        if one.fighters[1 - i].hp != bare.fighters[1 - i].hp || one.result.is_some() {
-            // it hits at once, and no other can do more
-            return one;
-        }
+    for one in ones {
         let shot = one.projectiles().iter().find(|p| new(p)).copied();
         let to = to.get_or_insert_with(|| {
             let mut s = one;
@@ -84,12 +90,11 @@ pub(super) fn after(e: &Engine, win: &Window, s: &State, pair: [u32; 2], lists: 
         if !ways.contains(&way) {
             ways.push(way);
             if to.n_projectiles as usize > ROOM {
-                // (more than there is room for: `Mill::pair_of` looks no further)
-                break;
+                return (*to, false);
             }
             to.projectiles[to.n_projectiles as usize] = p;
             to.n_projectiles += 1;
         }
     }
-    to.unwrap_or(bare)
+    (to.unwrap_or(bare), true)
 }

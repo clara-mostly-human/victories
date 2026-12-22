@@ -13,6 +13,8 @@
 mod deep;
 mod desk;
 mod group;
+mod index;
+pub(crate) use index::soon;
 
 use crate::feed::class_of_work;
 use crate::flight::Rays;
@@ -62,6 +64,10 @@ pub struct Plan {
     pub group: usize,
     /// a group is asked about when it seems to come to no more than so much over the limit
     pub trust: f64,
+    /// the shots a group rules out are looked at all the same, and what does not fit is told
+    pub prove: bool,
+    /// games of two ticks are worked out only as far as it takes, too
+    pub caps: bool,
     /// left-out turns a longer game asks about at first
     pub first_asks: usize,
     /// bytes for all of it, the GPU's working room too, the shared tables aside: positions that
@@ -143,6 +149,8 @@ pub struct Report {
     pub duo_trips: u64,
     /// and those that had to start again, for want of pages
     pub taken_back: u64,
+    /// games of two ticks of which a bound was enough, and those of them more was asked of
+    pub capped: [u64; 2],
     /// at each trip of them, how many others were on their way (0, 1, 2 or more), and how many
     /// games were with the GPU, added up
     pub behind: [u64; 3],
@@ -168,6 +176,8 @@ pub struct Report {
     pub ones_ms: f64,
     pub wait_ms: f64,
     pub busy_ms: f64,
+    /// how much of it on a core
+    pub worked_ms: f64,
     /// what the helpers that make lists worked, all together
     pub listers_ms: f64,
     /// time before the first trip: the GPU's programs are made ready
@@ -198,6 +208,7 @@ impl Report {
         self.rounds += o.rounds;
         self.duo_trips += o.duo_trips;
         self.taken_back += o.taken_back;
+        (0..2).for_each(|k| self.capped[k] += o.capped[k]);
         (0..3).for_each(|k| self.behind[k] += o.behind[k]);
         self.duos_there += o.duos_there;
         self.helped += o.helped;
@@ -216,6 +227,7 @@ impl Report {
         self.wait_ms += o.wait_ms;
         self.busy_ms += o.busy_ms;
         self.listers_ms += o.listers_ms;
+        self.worked_ms += o.worked_ms;
         self.start_ms = self.start_ms.max(o.start_ms);
     }
 }
@@ -248,9 +260,6 @@ impl Pause<'_> {
     }
 }
 
-/// Keys that are well mixed already.
-#[derive(Default)]
-struct Asis(u64);
 /// A quick one for small numbers.
 #[derive(Default)]
 struct Stir(u64);
@@ -268,18 +277,6 @@ impl Hasher for Stir {
         self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
-impl Hasher for Asis {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, _: &[u8]) {
-        unreachable!()
-    }
-    fn write_u128(&mut self, v: u128) {
-        self.0 = v as u64;
-    }
-}
-type ByKey<T> = HashMap<u128, T, BuildHasherDefault<Asis>>;
 
 /// A cell that waits for what a pair of turns is worth.
 #[derive(Clone, Copy)]
@@ -344,6 +341,11 @@ enum Slot {
     News,
 }
 
+/// Bounds kept, a power of two.
+const BOUNDS: usize = 1 << 18;
+/// and of turns that did best.
+const TOPS: usize = 1 << 18;
+
 struct Mill<'a> {
     p: Plan,
     h: &'a Hooks<'a>,
@@ -359,7 +361,7 @@ struct Mill<'a> {
     kids: Vec<deep::Kid>,
     known: Vec<deep::Worthy>,
     free_kids: Vec<u32>,
-    by_key: ByKey<u32>,
+    by_key: index::Index,
     /// cells of all their lines, bytes there is room for, and those asleep, the longest first
     cells: usize,
     room: usize,
@@ -372,7 +374,7 @@ struct Mill<'a> {
     duo_kids: VecDeque<u32>,
     to_open: Vec<VecDeque<u32>>,
     /// the turns that did best in games of two ticks
-    tops: ByKey<[u32; 2]>,
+    tops: Vec<(u64, [u32; 2])>,
     /// lists of turns with the GPU, by world and `turns_key`
     lists: HashMap<(u32, u64), List, BuildHasherDefault<Stir>>,
     n_codes: usize,
@@ -393,6 +395,8 @@ struct Mill<'a> {
     jobs: Vec<desk::Job>,
     asked: std::collections::HashSet<desk::Key, BuildHasherDefault<Stir>>,
     ahead: [VecDeque<(u32, Box<deep::Seen>)>; 2],
+    /// lists have come that they were not looked through for
+    came: [bool; 2],
     /// for the next trip of the games of two ticks: new ones, and lines that waited for the CPU;
     /// how many games are with the GPU, and trips
     to_duos: Vec<u32>,
@@ -402,6 +406,10 @@ struct Mill<'a> {
     /// the pages they are likely to need, and whether all of them wait for one
     duo_pages: usize,
     stuck: bool,
+    /// those that gave their pages back and start again
+    later: Vec<u32>,
+    /// bounds of games of two ticks, by key: at least, at most
+    bounds: Vec<(u128, f64, f64)>,
     n: Report,
     list: Vec<RawTurn>,
     sum: Vec<f64>,
@@ -416,7 +424,7 @@ impl<'a> Mill<'a> {
             gpu.duo_room(NODES, 12 * p.duos);
         }
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 2], cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -657,7 +665,7 @@ impl<'a> Mill<'a> {
                 self.stuck = false;
                 self.some_back();
             }
-            let room = (self.p.duos - self.duos).min(self.duo_kids.len() + self.ahead[0].len());
+            let room = (self.p.duos - self.duos).min(self.duo_kids.len() + self.ahead[0].len() + self.later.len());
             let most = if self.duos + room > 512 { 2 } else { 1 };
             if self.duos + room == 0 || self.duo_trips >= most {
                 break;
@@ -749,7 +757,19 @@ impl<'a> Mill<'a> {
             self.h.ones.put(h.other(), Worth { v: -v.v, floor: [v.floor[1], v.floor[0]] });
         }
         let done = b.done.to_vec();
-        for d in done {
+        for (i, d) in done.iter().enumerate() {
+            // (what comes a little later is read ahead)
+            if let Some(d) = done.get(i + 12) {
+                let k = self.duo_of[d.node() as usize] as usize;
+                soon(&self.known[k]);
+                self.soon_kid(k as u32);
+            }
+            if let Some(d) = done.get(i + 6) {
+                let key = self.kids[self.duo_of[d.node() as usize] as usize].key();
+                self.by_key.soon(key);
+                soon(&self.tops[key as usize & (TOPS - 1)]);
+                soon(&self.bounds[key as usize & (BOUNDS - 1)]);
+            }
             self.duos -= 1;
             let Some(v) = d.worth() else {
                 self.n.duos_hard[d.why.clamp(1, 3) as usize - 1] += 1;
@@ -759,6 +779,10 @@ impl<'a> Mill<'a> {
             self.n.nodes += 1;
             self.n.duos += 1;
             self.best[2] = d.top;
+            if let Some((lo, hi)) = d.bound() {
+                self.duo_bound(d.node(), lo, hi, v, d.top);
+                continue;
+            }
             self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(d.node()).2);
             self.free.push(d.node());
             self.alive -= 1;
@@ -874,8 +898,14 @@ impl<'a> Mill<'a> {
     /// Sees to some of the misses the lines brought, so that the GPU need not wait for all.
     fn some_news(&mut self) {
         let Some((s, mut l)) = self.news.pop_front() else { return };
-        for (m, a) in l.by_ref().take(64) {
-            let k: Miss = self.gpu.miss(s, m as usize);
+        let some: Vec<(u32, Up, Miss)> = l.by_ref().take(64).map(|(m, a)| (m, a, self.gpu.miss(s, m as usize))).collect();
+        for (_, a, k) in &some {
+            if self.is_deep(a.node) {
+                self.by_key.soon(k.key());
+                self.h.near.soon(k.key());
+            }
+        }
+        for (m, a, k) in some {
             let keys = [k.key(), k.other()];
             if self.is_deep(a.node) {
                 self.place(a, keys, |_| k.about());
@@ -996,6 +1026,25 @@ pub fn run(p: &Plan, h: &Hooks, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report
     Ok(sum)
 }
 
+/// What the calling thread has worked so far, in ms: less than the time that went by when other
+/// programs want the cores too.
+fn worked_ms() -> f64 {
+    #[repr(C)]
+    struct Time {
+        s: i64,
+        ns: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock: i32, to: *mut Time) -> i32;
+    }
+    // (this thread's own clock)
+    let clock = if cfg!(target_os = "macos") { 16 } else { 3 };
+    let mut t = Time { s: 0, ns: 0 };
+    // SAFETY: it writes the time there
+    unsafe { clock_gettime(clock, &mut t) };
+    t.s as f64 * 1e3 + t.ns as f64 / 1e6
+}
+
 fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
     let t0 = Instant::now();
     let out: RefCell<Vec<Ask>> = RefCell::new(Vec::new());
@@ -1005,18 +1054,20 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
     // (MILL_LOG=1: what goes on, every ten seconds)
     let log = std::env::var("MILL_LOG").is_ok();
     let (mut then, mut was) = (Instant::now(), m.n);
+    let mut worked = worked_ms();
+    let work0 = worked;
     let mut next_look = 0;
     loop {
         if log && then.elapsed().as_secs() >= 10 {
             let ms = then.elapsed().as_secs_f64() * 1e3;
             let n = m.n;
-            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}%, {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), n.nodes - n.duos - (was.nodes - was.duos), n.rests - was.rests, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
+            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), n.nodes - n.duos - (was.nodes - was.duos), n.rests - was.rests, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
             if was.trips + was.duo_trips == 0 {
                 let mut b: Vec<(u64, usize)> = m.gpu.bytes().into_iter().zip(0..).filter(|b| b.0 >> 22 > 0).collect();
                 b.sort_by(|a, b| b.cmp(a));
                 eprintln!("the GPU's buffers, MB: {}; a position here is {} bytes, its state {}", b.iter().map(|b| format!("{}: {}", b.1, b.0 >> 20)).collect::<Vec<_>>().join(", "), deep::KID, std::mem::size_of::<State>());
             }
-            (then, was) = (Instant::now(), n);
+            (then, was, worked) = (Instant::now(), n, worked_ms());
         }
         // solves that have their answer go on, and new ones start
         loop {
@@ -1085,6 +1136,7 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
     }
     m.n.ones_lists += m.gpu.lists_made().0 as u64;
     m.n.busy_ms = t0.elapsed().as_secs_f64() * 1e3 - m.n.wait_ms;
+    m.n.worked_ms = worked_ms() - work0;
     Ok(m.n)
 }
 

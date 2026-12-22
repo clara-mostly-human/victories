@@ -208,10 +208,27 @@ void* vlast_open(const char* src, const char* entries, char* err, size_t errlen)
                     put_err(err, errlen, e ? [e description] : @"compile failed");
                     return NULL;
                 }
+                const char* few = getenv("VLAST_TP");
+                opts.preprocessorMacros = @{@"TP" : [NSNumber numberWithInt:few ? atoi(few) : 2]};
+                id<MTLLibrary> lib2 = [dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opts error:&e];
+                if (!lib2) {
+                    put_err(err, errlen, e ? [e description] : @"compile failed");
+                    return NULL;
+                }
                 NSMutableArray* all = [NSMutableArray new];
                 for (NSString* name in [[NSString stringWithUTF8String:entries] componentsSeparatedByString:@","]) {
-                    id<MTLFunction> fn = [lib newFunctionWithName:name];
+                    id<MTLFunction> fn = [name hasSuffix:@"@"] ? [lib2 newFunctionWithName:[name substringToIndex:name.length - 1]] : [lib newFunctionWithName:name];
+                    NSRange cut = [name rangeOfString:@"#"];
+                    if (cut.length) {
+                        if (!getenv("VLAST_TRY")) {
+                            [all addObject:all.firstObject];
+                            continue;
+                        }
+                        opts.preprocessorMacros = @{@"TP" : @2, @"STOP" : [name substringFromIndex:cut.location + 1]};
+                        fn = [[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opts error:&e] newFunctionWithName:[name substringToIndex:cut.location]];
+                    }
                     id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+                    if (getenv("VLAST_PSO")) fprintf(stderr, "%s: %lu threads a group\n", name.UTF8String, (unsigned long)pso.maxTotalThreadsPerThreadgroup);
                     if (!pso) {
                         put_err(err, errlen, e ? [e description] : [@"no kernel " stringByAppendingString:name]);
                         return NULL;
