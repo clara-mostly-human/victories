@@ -8,9 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 use victris_engine::pvnet::{PvNet, CLASSES};
 
-#[path = "ane.rs"]
-pub mod ane;
-
 extern "C" {
     fn gm_open(src: *const c_char, names: *const *const c_char, n: i32, side: i32) -> *mut c_void;
     fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
@@ -19,7 +16,9 @@ extern "C" {
     fn gm_bind(g: *mut c_void, slot: i32, b: i32);
     fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
     fn gm_ready(g: *mut c_void);
+    fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
+    fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
     fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
     fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
@@ -39,12 +38,10 @@ struct Cmd {
 }
 
 const HEAD: &str = include_str!("head.metal");
-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
-/// The kernels in the order a batch goes through them, the one of `gm_beat`, and the two more that a
-/// batch with the Neural Engine goes through (`ane.rs`).
-const KERNEL: [&str; HANDED + 2] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "f_dense", "widen"];
+const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
+/// The kernels in the order a batch goes through them, and the one of `gm_beat`.
+const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
 const STEPS: usize = 6;
-const HANDED: usize = STEPS + 1;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
@@ -154,8 +151,6 @@ struct Map {
     dirs: Buf<GDir>,
     sweeps: Buf<GSweep>,
     fresh: Buf<GFresh>,
-    /// the Neural Engine beside the GPU
-    engine: Option<ane::Engine>,
 }
 
 impl Map {
@@ -204,7 +199,7 @@ impl Map {
         let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
         g.hold(25, &halves)?;
         g.hold(26, &bias)?;
-        Ok(Map { engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
+        Ok(Map { h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
     }
 }
 
@@ -271,6 +266,13 @@ impl Metal {
         }
         let known = (boards > 0).then_some(known);
         let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, spared: (0, 0), maps, last: Instant::now(), silent: None };
+        // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
+        let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
+        for map in 0..m.maps.len() {
+            m.now = map;
+            let c = m.steps(0, 1);
+            unsafe { gm_arm(m.maps[map].g.0, c.as_ptr(), c.len() as i32, ahead) };
+        }
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
         // here, and every kernel runs, on batches of one position, which is all zeros.
         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
@@ -335,11 +337,8 @@ impl Metal {
         let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
         let g = self.maps[self.now].g.0;
         self.maps[self.now].fresh[0] = GFresh::default();
-        unsafe {
-            gm_worked(g);
-            gm_go(g, c.as_ptr(), c.len() as i32, 0);
-            if gm_poll(g, FIRST, FIRST) == 1 { Ok(gm_worked(g)) } else { Err(Lost) }
-        }
+        let t = unsafe { gm_time(g, c.as_ptr(), c.len() as i32) };
+        if t >= 0.0 { Ok(t) } else { Err(Lost) }
     }
     /// For measuring, with nothing out: a batch of `n` positions handed over and waited for (see
     /// `gm_trip` for what the six numbers of seconds are).
@@ -348,10 +347,6 @@ impl Metal {
         self.maps[self.now].fresh[0] = GFresh::default();
         let r = unsafe { gm_trip(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, armed as i32, t.as_mut_ptr()) };
         if r == 1 { Ok(t) } else { Err(Lost) }
-    }
-    /// Seconds the GPU worked on the batches that came back since the last call.
-    pub fn worked(&self) -> f64 {
-        unsafe { gm_worked(self.maps[self.now].g.0) }
     }
 }
 
@@ -386,22 +381,19 @@ impl Chip for Metal {
         &mut self.maps[self.now].asks[slot * self.size..][..self.size]
     }
     fn start(&mut self, slot: usize, n: usize) {
-        if self.engine_next() {
-            self.maps[self.now].fresh[slot] = GFresh::default();
-            if self.start_engine(slot, n) {
-                return;
-            }
-        }
         self.hand_over(slot, n);
     }
     fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
-        let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+        let patience = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         if self.is_silent() {
-            return silence(wait, patience);
+            return silence(wait, patience());
         }
         let g = self.maps[self.now].g.0;
-        let r = if wait >= patience {
-            unsafe { gm_poll(g, patience, COLD) }
+        // (the core looks after every few lines, and the clock would cost it more than the look)
+        let r = if wait <= 0.0 {
+            unsafe { gm_poll(g, 0.0, 0.0) }
+        } else if wait >= patience() {
+            unsafe { gm_poll(g, patience(), COLD) }
         } else {
             let from = Instant::now();
             loop {
@@ -443,6 +435,9 @@ impl Chip for Metal {
     fn spared(&mut self) -> f64 {
         let (had, all) = std::mem::take(&mut self.spared);
         had as f64 / all.max(1) as f64
+    }
+    fn worked(&mut self) -> f64 {
+        unsafe { gm_worked(self.maps[self.now].g.0) }
     }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         let m = &self.maps[self.now];

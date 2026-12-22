@@ -1,6 +1,7 @@
-//! The steady flow on the positions of deeper-or-wider-results/differ.rs, written out for its differ.py:
-//!   flowlive MAP NET.json AT_ONCE POSITIONS(first-last,...) LINES SEARCH...
-//! SEARCH: NAME:WAITING:CAP:KIDS:WALKERS:WALKS A ROUND TRIP / 8:BATCHES OUT:LEAST[:STORE]. One core each.
+//! What the search chooses at positions of whole games, one core each, written out for a judge's file to be held against it:
+//!   choices MAP NET.json AT_ONCE POSITIONS(first-last,...) LINES SEARCH...
+//! SEARCH: NAME:WAITING:CAP:GUESSES:LINES ON THEIR WAY:ASKED:OUT:LEAST[:STORE:TOGETHER:HEAVY] (a batch is back once it was asked after
+//! ASKED times). ROOT lines have both fighters' turns with their lines and results. ROOM: turns a position has room for (80).
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
@@ -40,9 +41,9 @@ fn main() {
                     let f: Vec<&str> = set.split(':').collect();
                     let n = |i: usize| f[i].parse::<usize>().unwrap();
                     let nodes = f.get(8).map_or(3 * lines + 9000, |v| v.parse().unwrap()); let room = std::env::var("ROOM").map_or(80, |r| r.parse::<u32>().unwrap());
-                    let how = FlowHow { most: n(1) as u32, cap: f[2].parse().unwrap(), kids: n(3) as u32, walkers: n(4) as u32, max_nodes: nodes, max_acts: nodes * room / 8 * 8, grow: f.get(9).map_or(0.0, |v| v.parse().unwrap()), together: f.get(10).map_or(0, |v| v.parse().unwrap()), again: f.get(11).map_or(0, |v| v.parse().unwrap()), join: f.get(13).map_or(0, |v| v.parse().unwrap()), ..FlowHow::with_room(nodes) };
+                    let how = FlowHow { most: n(1) as u32, cap: f[2].parse().unwrap(), kids: n(3) as u32, walkers: n(4) as u32, max_nodes: nodes, max_acts: nodes * room / 8 * 8, together: f.get(9).map_or(1, |v| v.parse().unwrap()), heavy: f.get(10).map_or(128, |v| v.parse().unwrap()), ..FlowHow::with_room(nodes) };
                     let mut q = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 512, n(5)), &how);
-                    q.least = f[7].parse().unwrap(); if let Some(v) = f.get(12) { q.few = v.parse().unwrap(); }
+                    q.least = f[7].parse().unwrap();
                     q.plant(0, &s, &PvConfig::default()).unwrap();
                     q.run(lines, None, n(6), None).unwrap();
                     let (t, made, _) = q.told();

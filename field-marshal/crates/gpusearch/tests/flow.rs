@@ -44,8 +44,6 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow]) -> Ve
     let (e, net) = (Engine::shipped(map), net(map));
     let mut rng = Rng::new(seed);
     let mut by: Vec<Flow<Slow>> = ways.iter().map(|how| Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 256, 3), how)).collect();
-    // (batches that wait until they are fuller go with the lines that go down together)
-    by.iter_mut().zip(ways).for_each(|(f, how)| f.few = if how.together > 0 { 50 } else { 1 });
     let mut told = vec![(0, 0.0, 0, 0); ways.len()];
     let mut s = e.new_match(rng.below(100_000) as i64);
     let from = rng.below(120) as i32;
@@ -105,8 +103,7 @@ fn as_the_live_search(map: &str, seeds: [u64; 2]) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
-    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }, FlowHow { again: 1, ..many }, FlowHow { most: 256, again: 3, ..FlowHow::with_room(1600) },
-        FlowHow { together: 16, ..many }, FlowHow { most: 256, together: 7, again: 1, ..FlowHow::with_room(1600) }];
+    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }];
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
@@ -235,31 +232,22 @@ fn late(alone: u64) -> Duration {
 
 #[test]
 fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
-    // (room enough that no search ends because the store is full)
-    static SILENT: AtomicBool = AtomicBool::new(false);
-    late_answers(&SILENT, FlowHow::with_room(80_000), 1);
-}
-#[test]
-fn it_does_so_too_with_lines_that_go_down_together_and_go_on_after_a_stop() {
-    static SILENT: AtomicBool = AtomicBool::new(false);
-    late_answers(&SILENT, FlowHow { together: 16, again: 2, ..FlowHow::with_room(80_000) }, 40);
-}
-fn late_answers(silent: &'static AtomicBool, how: FlowHow, few: u32) {
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
-    let (cfg, ms) = (PvConfig::default(), Duration::from_millis);
+    // (room enough that no search ends because the store is full)
+    let (how, cfg, ms) = (FlowHow::with_room(80_000), PvConfig::default(), Duration::from_millis);
+    static SILENT: AtomicBool = AtomicBool::new(false);
     let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2);
-    chip.silent = Some(silent);
+    chip.silent = Some(&SILENT);
     let mut f = Flow::new(chip, &how);
-    f.few = few;
     let mut s = e.new_match(5);
     f.plant(0, &s, &cfg).unwrap();
     for turn in 0..6 {
         // no answers from 20 ms before the end on
         let until = Instant::now() + ms(80);
-        let (took, quiet_at) = std::thread::scope(|t| {
+        let (took, silent) = std::thread::scope(|t| {
             let quiet = t.spawn(|| {
                 std::thread::sleep(ms(60));
-                silent.store(true, Relaxed);
+                SILENT.store(true, Relaxed);
                 Instant::now()
             });
             f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
@@ -268,11 +256,11 @@ fn late_answers(silent: &'static AtomicBool, how: FlowHow, few: u32) {
         assert!(took < late(35), "it ended {took:?} after its time");
         assert!(!f.lost());
         // (a busy machine may wake that thread too late)
-        if quiet_at < until {
+        if silent < until {
             assert!(took >= ms(14) && f.told().2 > 0, "nothing was under way at the end, {took:?} after its time");
         }
         let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
-        silent.store(false, Relaxed);
+        SILENT.store(false, Relaxed);
         // the tree is whole, whichever way it goes on
         let old = s;
         e.step(&mut s, &best);
@@ -296,27 +284,26 @@ fn late_answers(silent: &'static AtomicBool, how: FlowHow, few: u32) {
 fn it_ends_on_time_where_every_turn_ends_the_game() {
     // the last tick of a match: no line gets further than one turn, and each has its result at once
     let (e, net) = (Engine::shipped("columns-21"), net("columns-21"));
-    for how in [FlowHow::with_room(10_000), FlowHow { together: 16, again: 1, ..FlowHow::with_room(10_000) }] {
-        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
-        let cfg = PvConfig::default();
-        let mut s = e.new_match(5);
-        s.tick = e.rules.max_ticks - 1;
-        let mut over = s;
-        e.step(&mut over, &[RawTurn::IDLE; 2]);
-        assert!(over.result.is_some());
-        f.plant(0, &s, &cfg).unwrap();
-        let (asked, time) = (Instant::now(), Duration::from_millis(100));
-        assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
-        let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
-        assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
-        assert!(asked.elapsed() < 20 * time, "{:?} for two searches of {time:?}", asked.elapsed());
-        let (nodes, at) = (f.told().1, f.root_at());
-        let tree = f.chip.tree();
-        adds_up(&tree.0[..nodes], tree.2, at).unwrap();
-        // and where the game is over there is nothing to search
-        f.plant(0, &over, &cfg).unwrap();
-        assert_eq!(f.run(100, None, 2, None), Ok(0));
-    }
+    let how = FlowHow::with_room(10_000);
+    let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
+    let cfg = PvConfig::default();
+    let mut s = e.new_match(5);
+    s.tick = e.rules.max_ticks - 1;
+    let mut over = s;
+    e.step(&mut over, &[RawTurn::IDLE; 2]);
+    assert!(over.result.is_some());
+    f.plant(0, &s, &cfg).unwrap();
+    let (asked, time) = (Instant::now(), Duration::from_millis(100));
+    assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
+    let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
+    assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
+    assert!(asked.elapsed() < 20 * time, "{:?} for two searches of {time:?}", asked.elapsed());
+    let (nodes, at) = (f.told().1, f.root_at());
+    let tree = f.chip.tree();
+    adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+    // and where the game is over there is nothing to search
+    f.plant(0, &over, &cfg).unwrap();
+    assert_eq!(f.run(100, None, 2, None), Ok(0));
 }
 
 #[test]
@@ -348,4 +335,33 @@ fn a_short_wait_that_begins_with_tidying_the_store_still_has_lines() {
         }
     }
     panic!("ten waits without a line");
+}
+
+#[test]
+fn of_many_lines_every_one_comes_back() {
+    // (where many have been a few go down as one: each of them has a result all the same, and counts once)
+    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+    let cfg = PvConfig::default();
+    for (seed, tick, together, heavy) in [(3, 0, 1, 128), (8, 60, 4, 16), (3, 0, 16, 2), (8, 60, 21, 1)] {
+        let how = FlowHow { most: 1024, together, heavy, ..FlowHow::with_room(200_000) };
+        let mut s = e.new_match(seed);
+        for _ in 0..tick {
+            e.step(&mut s, &[RawTurn::IDLE; 2]);
+        }
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 20), &how);
+        f.plant(0, &s, &cfg).unwrap();
+        assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
+        assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
+        let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
+        for first in [0, 1] {
+            let turn = if first == 0 { ours } else { f.root()[1].iter().max_by_key(|a| a.1).unwrap().0 };
+            assert_eq!(f.ponder(first, &turn, 10_000, None, 2), Ok(Some(10_000)), "fighter {first}");
+        }
+        let (told, nodes, waiting) = f.told();
+        let at = f.root_at();
+        assert_eq!(waiting, 0);
+        let tree = f.chip.tree();
+        assert_eq!(tree.0[at].n, 80_000, "{told:?}");
+        adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+    }
 }

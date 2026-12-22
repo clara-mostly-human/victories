@@ -90,10 +90,10 @@ void gs_flow_plant(Flow* f) {
     for (uint p = 0; p < PARTS; p++) f->tops[p] = flow_part(*f, p);
     f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
     f->walk.clear();
-    f->room.clear(); f->ghosts.clear(); f->back.clear(); f->backs = 0; f->asks.clear(); f->kids.clear();
+    f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
     f->told = FlowTold{};
-    flow_new(*f, NONE, 0, NULL);
+    flow_new(*f, NONE, 0);
 }
 // lines until `lines` have gone down or there is nothing to do before the next answers; returns how many went down
 int gs_flow_walk(Flow* f, int lines) { return flow_walk(*f, lines); }
@@ -108,16 +108,11 @@ void gs_flow_finish(Flow* f) {
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
-// how fast the weight of the shares grows with the lines
-void gs_flow_grow(Flow* f, float grow) { f->H.grow = grow; }
-// lines on their way down at once, no more than the flow was made for
-void gs_flow_walkers(Flow* f, unsigned lines) { f->H.walkers = lines; }
-// lines that go down together, and how often one that was stopped goes on (`FlowHow`)
-void gs_flow_down(Flow* f, unsigned together, unsigned again) { f->H.together = together; f->H.again = again; }
 // how the ways to a position share it (`FlowHow::join`), from the next planting on
 void gs_flow_join(Flow* f, unsigned join) { f->joins = join; }
 // pairs of turns worked out ahead, a position that a line waited for
 void gs_flow_kids(Flow* f, unsigned kids) { f->H.kids = kids; }
+void gs_flow_together(Flow* f, unsigned many, unsigned heavy) { f->H.together = many; f->H.heavy = heavy; }
 // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
 // comes after it to be worked out ahead (0: all of them are)
 void gs_flow_left(Flow* f, float left, float least) { f->left = left; f->least = least; }
