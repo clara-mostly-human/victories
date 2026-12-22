@@ -91,9 +91,11 @@ pub struct Plain<'a> {
     pub wide: i32,
     /// false: shots are told apart by every tile they cross, wherever the other is
     pub near_only: bool,
-    /// tiles crossed from a tile along an offset, over 4 ticks
+    /// how many ticks of a flight are looked at (the most a position is solved for)
+    pub ticks: usize,
+    /// tiles crossed from a tile along an offset, over `ticks`
     flown: Fast<P, std::rc::Rc<Tile>>,
-    lists: Fast<(Vec<(P, P)>, P, [i32; 4], u32), std::rc::Rc<Vec<P>>>,
+    lists: Fast<(Vec<(P, P)>, P, [i32; 6], u32), std::rc::Rc<Vec<P>>>,
     memo: Fast<(u32, Vec<i32>), f64>,
     /// the offsets of the targets tried, nearest first
     round: Vec<P>,
@@ -126,7 +128,7 @@ impl<'a> Plain<'a> {
         let arms = Arms { gun: find(&|k| matches!(k, AttackKind::Projectile { .. })), burst, frost: find(&|k| matches!(k, AttackKind::Area { .. })), push };
         let mut round: Vec<P> = (-wide..=wide).flat_map(|y| (-wide..=wide).map(move |x| [x, y])).collect();
         round.sort_by_key(|t| (cheb(*t, [0, 0]), *t));
-        Plain { e, arms, wide, near_only: true, flown: Default::default(), lists: Default::default(), memo: Default::default(), round, nodes: 0, steps: 0, unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
+        Plain { e, arms, wide, ticks: 4, near_only: true, flown: Default::default(), lists: Default::default(), memo: Default::default(), round, nodes: 0, steps: 0, unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
     }
 
     /// Forget the positions solved (the tables of flights and lists stay).
@@ -183,11 +185,11 @@ impl<'a> Plain<'a> {
         steps + dash + push
     }
 
-    /// The open tiles a shot from `from` along `dir` crosses in each of 4 ticks.
+    /// The open tiles a shot from `from` along `dir` crosses in each of `ticks`.
     fn fly(&self, from: P, dir: P) -> Vec<(u8, P)> {
         let mut p = fired(&self.e.rules, self.arms.gun, from, dir).unwrap();
         let (mut v, mut on) = (Vec::new(), Vec::new());
-        for k in 0..4 {
+        for k in 0..self.ticks {
             let flies = fly_on(&self.e.map, &mut p, &mut on);
             v.extend(on.iter().map(|t| (k as u8, *t)));
             if !flies {
@@ -320,7 +322,7 @@ impl<'a> Plain<'a> {
     fn targets(&mut self, s: &State, i: usize, m: RawTurn, r: u32) -> std::rc::Rc<Vec<P>> {
         let sites = self.launches(s, i, m);
         let you = s.fighters[1 - i].pos;
-        let mut reach = [0; 4];
+        let mut reach = [0; 6];
         for (k, q) in reach.iter_mut().enumerate().take(r as usize) {
             *q = self.reach(s, 1 - i, k as i32, true);
         }

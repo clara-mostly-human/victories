@@ -21,9 +21,15 @@
 //!       What is left after the first tick is worth what `plain.rs` says (nothing is left at
 //!       --r 1, so that is the engine alone). --mine 1: the same for this checker's own answer,
 //!       which tests everything `plain.rs` leaves out or puts together.
+//!   --slabs 1: the solver also works out its quick bounds the long way (SLAB WRONG)
 //!   --folds 1: the solver also plays every pair of turns it would answer from another
+//!   audit proof --list FILES.txt --r 4
+//!       the solver's answer against every turn of this checker's lists, with the solver's own
+//!       worths one tick shallower: for depths and positions `worth` is too slow for
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
+//!   --ats FILE: the positions of FILE (GAME:TICK a line); --show 1: name every position done
+//!   --frosty 2: the same, and the only gun is the thrower's, ready in the last tick
 //!   --frosty 1: guns and dashes are not ready and one fighter's frost is, which leaves lists short
 //!       enough for 4 to 6 ticks
 //!   --ready P: this share of positions has some timers set to 0 at random (richer lists)
@@ -43,6 +49,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use victris_engine::replay::parse_replay;
+use victris_engine::rules::AttackKind;
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, ShoutIn, TargetIn};
 use victris_engine::{Engine, FState, State};
 
@@ -75,6 +82,10 @@ fn kinds(e: &Engine, s: &State) -> Vec<&'static str> {
     }
     if s.n_areas > 0 {
         v.push("frost");
+    }
+    let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Area { .. }));
+    if ice.is_some_and(|n| f.iter().any(|f| f.state == FState::Idle && f.cd_attack[n] == 0)) {
+        v.push("ice");
     }
     if f.iter().any(|f| f.hp <= 18) {
         v.push("kill");
@@ -250,7 +261,13 @@ fn main() {
     let seed = num("--seed", 1.0) as u64;
     let wide = num("--wide", 30.0) as i32;
     let ready = num("--ready", 0.0);
-    let frosty = num("--frosty", 0.0) > 0.0;
+    let frosty = num("--frosty", 0.0) as u32;
+    // --ats FILE: these positions (GAME:TICK a line), one after the other
+    let ats: Option<Vec<(String, i32)>> = opt("--ats").map(|f| std::fs::read_to_string(f).unwrap().lines().filter_map(|l| l.split_whitespace().next()?.split_once(':').map(|(a, b)| (a.to_string(), b.parse().unwrap()))).collect());
+    // proof: seconds the solver gets for one position (its proof gets four times as long)
+    let budget = num("--budget", 1e9);
+    let by_solver = num("--by-solver", 0.0) > 0.0;
+    let show_each = num("--show", 0.0) > 0.0;
     let cap = num("--cap", 1e18) as u64;
     // no new position is begun after this long
     let secs = num("--secs", 1e18);
@@ -263,6 +280,7 @@ fn main() {
     solver::audit_best(num("--best", 1.0) > 0.0);
     let folds = num("--folds", 0.0) > 0.0;
     solver::audit_fold(folds);
+    solver::audit_slab(num("--slabs", 0.0) > 0.0);
     let files: Vec<String> = std::fs::read_to_string(opt("--list").expect("--list FILES.txt")).unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
     let only: Option<(String, i32)> = opt("--at").and_then(|v| v.split_once(':').map(|(a, b)| (a.to_string(), b.parse().unwrap())));
     let shelves = solver::audit_shelves(20);
@@ -281,10 +299,11 @@ fn main() {
                 let mut kept: HashMap<usize, Plain<'static>> = HashMap::new();
                 loop {
                 let j = next.fetch_add(1, Relaxed);
-                if j >= n || (only.is_some() && j > 0) || t0.elapsed().as_secs_f64() > secs {
+                if j >= ats.as_ref().map_or(n, |l| l.len().min(n)) || (only.is_some() && j > 0) || t0.elapsed().as_secs_f64() > secs {
                     break;
                 }
                 let mut g = Rng(seed.wrapping_mul(1_000_003).wrapping_add(j as u64));
+                let only = ats.as_ref().map(|l| l[j].clone()).or(only.clone());
                 let path = match &only {
                     Some((stem, _)) => files.iter().find(|f| f.contains(stem.as_str())).expect("no such game").clone(),
                     None => files[g.below(files.len())].clone(),
@@ -329,13 +348,13 @@ fn main() {
                     }
                     q.at += " (timers changed)";
                 }
-                if frosty {
+                if frosty > 0 {
                     let x = g.below(2);
-                    let guns = e.rules.attacks.iter().position(|a| matches!(a.kind, victris_engine::rules::AttackKind::Projectile { .. })).unwrap();
-                    let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, victris_engine::rules::AttackKind::Area { .. })).unwrap();
+                    let guns = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+                    let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Area { .. })).unwrap();
                     for (i, f) in q.s.fighters.iter_mut().enumerate() {
                         f.cd_dash = f.cd_dash.max(r as i32);
-                        f.cd_attack[guns] = f.cd_attack[guns].max(1 + g.below(r as usize) as i32);
+                        f.cd_attack[guns] = if frosty == 1 { f.cd_attack[guns].max(1 + g.below(r as usize) as i32) } else if i == x { r as i32 - 1 } else { r as i32 };
                         f.cd_attack[ice] = if i == x { 0 } else { r as i32 };
                         f.cd_move = 0;
                     }
@@ -345,7 +364,11 @@ fn main() {
                     q.s = wild(e, &q.s, &mut g);
                     q.at += &format!(" (made up, seed {seed} job {j})");
                 }
-                let p = kept.entry(e as *const Engine as usize).or_insert_with(|| Plain::new(e, wide));
+                let p = kept.entry(e as *const Engine as usize).or_insert_with(|| {
+                    let mut p = Plain::new(e, wide);
+                    p.ticks = p.ticks.max(r as usize);
+                    p
+                });
                 p.clear();
                 p.cap = cap;
                 // counted by map, and real positions apart from others
@@ -374,6 +397,9 @@ fn main() {
                         if (v - a.v).abs() <= 1e-3 {
                             count("same", 1);
                             count(&format!("{set}: same"), 1);
+                            if show_each {
+                                println!("same r{r} {} {} {} ms: {}", q.at, e.map.name, (mine * 1e3) as u64, kinds(e, &q.s).join(", "));
+                            }
                             continue;
                         }
                         count("DIFFERENT", 1);
@@ -554,7 +580,16 @@ fn main() {
                         }
                         for (name, s) in l {
                             p.clear();
-                            let v = p.worth(&s, r);
+                            // (--by-solver 1, for depths this checker is too slow for: the solver's worth,
+                            // which looks nothing up at this depth, only below it)
+                            let v = if by_solver {
+                                match solver::audit_value_in(&desk, &shelves, &s, 0, r, budget) {
+                                    Some(k) => k.0,
+                                    None => continue,
+                                }
+                            } else {
+                                p.worth(&s, r)
+                            };
                             if p.over {
                                 continue;
                             }
@@ -625,6 +660,74 @@ fn main() {
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
+                        }
+                    }
+                    "proof" => {
+                        // the solver's own answer against every turn of this checker's lists, what is
+                        // left being worth what the solver says one tick shallower: with that depth
+                        // checked before, this proves the answer, on positions of any size
+                        let t = std::time::Instant::now();
+                        let Some((v, xs, ys)) = solver::audit_value_in(&desk, &shelves, &q.s, 0, r, budget) else {
+                            count(&format!("{set}: too big"), 1);
+                            continue;
+                        };
+                        let here = lead(&q.s);
+                        let mut late = false;
+                        let mut out = String::new();
+                        let mut left: HashMap<Vec<i32>, f64> = HashMap::new();
+                        for who in 0..2 {
+                            let against = if who == 0 { &ys } else { &xs };
+                            let sum: f64 = against.iter().map(|k| k.1 as f64).sum();
+                            let l = p.turns(&q.s, who, r);
+                            count("turns on this checker's lists", l.len() as u64);
+                            let mut best: Option<(f64, RawTurn)> = None;
+                            for m in l {
+                                late |= t.elapsed().as_secs_f64() > 5.0 * budget;
+                                if late {
+                                    break;
+                                }
+                                let mut w = 0.0;
+                                for (o, pr) in against {
+                                    let st = if who == 0 { p.step(&q.s, m, *o) } else { p.step(&q.s, *o, m) };
+                                    let after = if st.result.is_some() {
+                                        0.0
+                                    } else {
+                                        let k = p.whole(&st, r - 1);
+                                        *left.entry(k).or_insert_with(|| solver::audit_value(&desk, &shelves, &st, 0, r - 1).0)
+                                    };
+                                    w += *pr as f64 / sum * ((lead(&st) - here) as f64 + after);
+                                }
+                                let w = if who == 0 { w - v } else { v - w };
+                                if best.is_none_or(|b| w > b.0) {
+                                    best = Some((w, m));
+                                }
+                            }
+                            if late {
+                                break;
+                            }
+                            let (w, t) = best.unwrap();
+                            if w > 2e-3 {
+                                out += &format!("\n  fighter {}: {} is worth {w:.4} more than its best", who + 1, show(e, &t));
+                            } else if w < -2e-3 {
+                                out += &format!("\n  fighter {}: nothing comes nearer than {:.4} to what it says", who + 1, -w);
+                            }
+                        }
+                        if late {
+                            count(&format!("{set}: too big"), 1);
+                            continue;
+                        }
+                        count("positions after one turn, solved", left.len() as u64);
+                        for k in kinds(e, &q.s) {
+                            count(&format!("  with {k}"), 1);
+                        }
+                        if out.is_empty() {
+                            count(&format!("{set}: proved"), 1);
+                            if show_each {
+                                println!("proved r{r} {} {} {} ms: {}", q.at, e.map.name, t.elapsed().as_millis(), kinds(e, &q.s).join(", "));
+                            }
+                        } else {
+                            count(&format!("{set}: A TURN DOES BETTER"), 1);
+                            println!("DIFF proof r{r} {} {}: solver {v:.4}{out}\n  {}", q.at, e.map.name, describe(e, &q.s));
                         }
                     }
                     "ice" => {
@@ -715,7 +818,7 @@ fn main() {
                             }
                         }
                     }
-                    _ => panic!("worth, lists, keys, raw, frost, ice, wide or real"),
+                    _ => panic!("worth, lists, keys, raw, proof, frost, ice, wide or real"),
                 }
                 }
                 }
