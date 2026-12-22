@@ -129,7 +129,7 @@ impl Mill<'_> {
         // whoever is there still needs theirs
         let mut used = vec![false; self.shelves.all.len()];
         let mut there = vec![true; self.nodes.len()];
-        for n in &self.free {
+        for n in self.free.iter().chain(&self.longer) {
             there[*n as usize] = false;
         }
         let born = self.gpu.born_there();

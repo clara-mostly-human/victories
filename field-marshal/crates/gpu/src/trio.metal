@@ -30,9 +30,13 @@ struct GOut3 {                 // what a trip has to say
     atomic_uint codes;
     uint codes_end;
     atomic_uint n_made, no_list;
-    uint pad[4];
+    atomic_uint later[4];     // looks that ended for want of room: no pages, no parts, no questions, or there at the end
+    // questions answered from what is known of another position, those that were looked up, and with `GTHead::holds` = 2
+    // those where that was wrong
+    atomic_uint held, sought, wrong;
+    uint pad;
 };
-static_assert(sizeof(GOut3) == 128, "GOut3");
+static_assert(sizeof(GOut3) == 144 && OUT_WRONG == 34, "GOut3");
 struct GNeed3 {                 // a game that waits for lists: its number, and what they go by
     uint node, missing;
     ulong key[2];
@@ -536,6 +540,10 @@ inline uint ask(thread const TSee& w, uint z, uint l, uint i, uint goal, dd cap)
 
 // How a look ends.
 constant uint T_WAIT = 0, T_AGAIN = 1, T_LATER = 2, T_DONE = 3, T_HARD = 4;
+inline uint later(thread const TSee& w, uint why, uint lane) {
+    if (lane == 0) atomic_fetch_add_explicit(&w.out.later[why], 1, memory_order_relaxed);
+    return T_LATER;
+}
 
 // One look at a trio with nothing on its way: `Mill::pass`. (`v`, and `best`: its worth when it is done, and
 // the turns played most.) Every lane returns the same.
@@ -563,7 +571,7 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
                     for (uint i = 0; i < of_line; i++) t.page[z][l][i] = pool.at[all - was - of_line + i];
                 }
             }
-            if (simd_broadcast_first(was) == NONE) return T_LATER;
+            if (simd_broadcast_first(was) == NONE) return later(w, 0, lane);
             threadgroup_barrier(mem_flags::mem_device);
             for (uint i = lane; i < of_line * PAGE; i += 32) cell3(t, w.cells, z, l, i) = uint2(TAG, TNEW);
         }
@@ -610,7 +618,7 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
     }
     waits += ask_parts(w, r, full, lane);
     if (waits > 0) return T_WAIT;
-    if (full) return T_LATER;
+    if (full) return later(w, 1, lane);
     for (uint c = lane; c < k[0] * k[1]; c += 32) room.m[c] = seen(w, cell3(t, w.cells, 0, c / k[1], t.on[1][c % k[1]]), 0).at;
     all_see();
     dd odds[2][TK];
@@ -642,7 +650,7 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
         }
         waits += simd_sum(sent);
         if (waits > 0) return T_WAIT;
-        if (simd_sum(more) > 0) return T_LATER;
+        if (simd_sum(more) > 0) return later(w, 2, lane);
     }
     // sides to be held against the other's mix: they should come to no more than `limit`, and are
     // done with when it is proved that they come to no more than `good`
@@ -688,7 +696,7 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
     if (atomic_load_explicit(&r.n_job, memory_order_relaxed) > JOBS) return T_HARD;
     waits += ask_parts(w, r, full, lane);
     if (waits > 0) return T_WAIT;
-    if (full) return T_LATER;
+    if (full) return later(w, 1, lane);
 
     float better[2] = {-INFINITY, -INFINITY};
     uint put[2] = {NONE, NONE};
@@ -919,7 +927,7 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
     uint unsure = atomic_load_explicit(&r.n_uns, memory_order_relaxed);
     if (unsure == 0) {
         if (waits > 0) return T_WAIT;
-        if (full || cut) return T_LATER;
+        if (full || cut) return later(w, 3, lane);
         said[0] = goal == 0 ? v : dd_of(FAR);
         said[1] = goal == 0 ? dd_neg(v) : dd_of(FAR);
         if (goal != 0) {
@@ -1013,7 +1021,7 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
     }
     waits += simd_sum(sent);
     if (waits > 0) return T_WAIT;
-    return full || cut || simd_sum(more) > 0 ? T_LATER : T_AGAIN;
+    return full || cut || simd_sum(more) > 0 ? later(w, 3, lane) : T_AGAIN;
 }
 
 // What the answer of a trio that is done rests on, for the CPU: `duo_why` for three ticks. (Tiles as they are on
@@ -1300,7 +1308,6 @@ kernel void trio_born(device GTHead& th [[buffer(20)]],
     th.had_slots = had;
     th.turn++;
     atomic_store_explicit(&th.n_want, 0, memory_order_relaxed);
-    atomic_store_explicit(&slots.n, had - min(had, k), memory_order_relaxed);
 }
 
 // `turns_key` (grow3.rs) of a seat's turns two ticks from the end, with the map's number: what
@@ -1324,13 +1331,14 @@ inline int pads_near(thread const Ctx& c, int i, int r, int kind) {
     }
     return many;
 }
-inline int harm(thread const Ctx& c, int i, int r) {
+// (`more`: with so many more hits of a shot)
+inline int harm(thread const Ctx& c, int i, int r, int more = 0) {
     thread const GFighter& f = c.s.f[i];
     thread const GFighter& o = c.s.f[1 - i];
     bool runs = (f.power_until != NO_BUFF || pads_near(c, i, r, 1) > 0) && c.R->pickups_on && c.R->has_power;
     #define POWER(v) (runs ? (v) * c.R->power_num / c.R->power_den : (v))
     #define HURT(v) POWER(imax_((v) - c.R->armor, 1))
-    int most = 0;
+    int most = more > 0 && c.R->gun >= 0 ? more * HURT(c.R->atk_damage[c.R->gun]) : 0;
     for (int a = 0; a < c.R->n_attacks; a++) {
         int times = f.cd_attack[a] >= r ? 0 : 1 + (r - 1 - imax_(f.cd_attack[a], 0)) / imax_(c.R->atk_cooldown[a], 1);
         most += times * HURT(c.R->atk_damage[a]);
@@ -1382,7 +1390,66 @@ inline bool list_find(device const GList3* lists, uint mask, ulong key, thread u
     return false;
 }
 
-// A question becomes a game of two ticks: its pair of turns is played once more.
+// A position as others are held against it. (`ways`: its shots.) False: one of them is not known, or there are too many.
+inline bool stand_of(thread const Ctx& c, thread const WLook& l, uint x, uint world, int d, thread const GWay* ways, thread GStand& q) {
+    q.wait[0] = q.wait[1] = 0;
+    q.near = q.can = q.side = q.pad = 0;
+    q.proof = float2(0, 0);
+    uint n[2] = {0, 0};
+    for (uint j = 0; j < AIR; j++) q.all[0][j] = q.all[1][j] = 0;
+    for (int j = 0; j < c.s.n_proj; j++) {
+        thread const GWay& w = ways[j];
+        if (w.n < 0 || w.m < 0) return false;
+        ulong s = shot_on<thread const GWay&>(w, ~0UL, ~0UL);
+        if (s == 0) continue;
+        uint z = (uint)w.owner == x ? 0 : 1;
+        if (n[z] == AIR) return false;
+        int you = 1 - (int)w.owner, px = c.s.f[you].px, py = c.s.f[you].py;
+        bool near = false;
+        for (int e = 0; e < w.n; e++) near = near || cheb(w.on[2 * e], w.on[2 * e + 1], px, py) <= l.s[you].hit[1];
+        for (int e = 0; e < w.m && w.kept != 0; e++) near = near || cheb(w.then[2 * e], w.then[2 * e + 1], px, py) <= l.s[you].hit[2];
+        q.near |= near ? 1u << (8 * z + n[z]) : 0;
+        q.all[z][n[z]++] = s;
+    }
+    ulong h = 0x243F6A8885A308D3UL;
+    stir(h, (ulong)world | (ulong)x << 8 | (ulong)(uint)c.s.tick << 16);
+    stir(h, (ulong)(uint)c.s.zone_radius);
+    for (uint z = 0; z < 2; z++) {
+        int i = (int)(z == 0 ? x : 1 - x);
+        thread const GFighter& f = c.s.f[i];
+        int pads = pads_near(c, i, d, 0);
+        bool dies = f.hp <= harm(c, 1 - i, d, c.R->hits), fires = false;
+        q.can |= (dies ? 1u << z : 0) | (pads > 0 ? 4u << z : 0);
+        int hp = dies || (pads > 0 && f.hp + pads * (c.R->has_health ? c.R->health_amount : 0) > c.R->max_hp) ? f.hp + 1 : 0;
+        int power = f.power_until == NO_BUFF ? 0 : iclamp(f.power_until - c.s.tick, -1, d) + 2;
+        stir(h, (ulong)(uint)f.px | (ulong)(uint)f.py << 8 | (ulong)(uint)hp << 16 | (ulong)(uint)power << 32 | (ulong)(f.alive != 0) << 48 | (ulong)(f.invulnerable != 0) << 49);
+        stir(h, f.state == IDLE ? 0 : (ulong)(uint)(f.state + 1) << 32 | (ulong)(uint)(f.state_end - c.s.tick + 1));
+        stir(h, (ulong)(uint)f.ticks_outside);
+        for (int a = -2; a < c.R->n_attacks; a++) {
+            int cd = iclamp(a == -2 ? f.cd_move : a == -1 ? f.cd_dash : f.cd_attack[a], 0, d);
+            q.wait[z] |= (ulong)(uint)(d - cd) << (4 * (a + 2));
+            q.wait[1 - z] |= (ulong)(uint)cd << (4 * (a + 8));
+            fires = fires || (a >= 0 && c.R->atk_kind[a] == K_PROJ && f.cd_attack[a] < d);
+        }
+        q.can |= fires ? 16u << z : 0;
+    }
+    for (int k = 0; k < c.R->n_pads; k++) stir(h, c.s.pad_avail[k] != 0 ? 0 : (ulong)(uint)iclamp(c.s.pad_respawn[k] - c.s.tick, 0, d + 1) + 1);
+    // (frost has to be the same)
+    for (int k = 0; k < c.s.n_areas; k++) {
+        thread const GArea& a = c.s.a[k];
+        stir(h, (ulong)(uint)a.owner | (ulong)(uint)a.px << 8 | (ulong)(uint)a.py << 16 | (ulong)(uint)a.radius << 24 | (ulong)(uint)a.slow << 32 | (ulong)(uint)a.damage << 40);
+        stir(h, (ulong)(uint)iclamp(a.explodes - c.s.tick, 0, d));
+    }
+    for (uint z = 0; z < 2; z++) {
+        q.id[z] = h;
+        stir(q.id[z], z + 1);
+        q.id[z] |= 1;
+    }
+    return true;
+}
+
+// A question becomes a game of two ticks: its pair of turns is played once more. (If what is known of another
+// position answers it, there is no game.)
 kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
                        device const uchar* walls [[buffer(1)]],
                        device const uchar* blocked [[buffer(2)]],
@@ -1401,34 +1468,21 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
                        device const GList3* lists [[buffer(15)]],
                        device GNode* nodes [[buffer(16)]],
                        device const uint* codes [[buffer(17)]],
+                       device GWhy* whys [[buffer(18)]],
+                       device GHold* holds [[buffer(19)]],
                        device GTHead& th [[buffer(20)]],
                        constant GWin* wins [[buffer(21)]],
                        device const ulong* around [[buffer(22)]],
                        device const uchar* reach [[buffer(23)]],
                        device const uchar* legs [[buffer(24)]],
                        device GQueue& next [[buffer(25)]],
+                       device ulong4* bounds [[buffer(27)]],
                        device GState* states [[buffer(28)]],
                        device const GFlight* flights [[buffer(29)]],
                        uint gid [[thread_position_in_grid]]) {
     if (gid >= atomic_load_explicit(&th.n_birth, memory_order_relaxed)) return;
     device GAsk& q = asks[th.asks * (th.cap_ask + 65536) + th.at[th.births + gid]];
     uint chain = atomic_load_explicit(&q.chain, memory_order_relaxed);
-    if (gid >= th.had_slots) {
-        // (no room for one more game: it is asked again)
-        atomic_fetch_add_explicit(&out.no_slot, 1, memory_order_relaxed);
-        if (q.slot != NONE) atomic_store_explicit(&flight[q.slot], 0, memory_order_relaxed);
-        uint b = th.half_w;
-        device GAsk& to = asks[b * (th.cap_ask + 65536) + atomic_fetch_add_explicit(&th.n_ask[b], 1, memory_order_relaxed)];
-        to.kid = q.kid;
-        to.trio = q.trio;
-        to.at = q.at;
-        to.goal = q.goal;
-        to.cap = q.cap;
-        atomic_store_explicit(&to.chain, chain, memory_order_relaxed);
-        to.slot = NONE;
-        return;
-    }
-    uint n = slots.at[th.had_slots - 1 - gid];
     device GTrio& t = trios[q.trio];
     device const GNode& p = nodes[t.node];
     uint x = (p.world_x >> 8) & 1, world = p.world_x & 127;
@@ -1497,9 +1551,67 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
         // (not the position it was: the CPU's)
         atomic_fetch_add_explicit(&out.odd, 1, memory_order_relaxed);
         if (q.slot != NONE) atomic_store_explicit(&flight[q.slot], 0, memory_order_relaxed);
-        slots.at[atomic_fetch_add_explicit(&slots.n, 1, memory_order_relaxed)] = n;
         return answer(kids, trios, th, chain, dd_of(0), dd_of(0), 0, true, uint2(NONE, NONE));
     }
+    GWay fly[GP];
+    for (int j = 0; j < c.s.n_proj; j++) way_of(c, W, c.s.p[j], fly[j]);
+    GStand st;
+    bool stands = th.holds != 0 && th.tiles != 0 && stand_of(c, l, x, world, d, fly, st);
+    if (stands && q.goal != 0) {
+        atomic_fetch_add_explicit(&out.sought, 1, memory_order_relaxed);
+        // (as in `duo_go`: no more than that to the side it is asked for, or no more to the other than leaves more)
+        dd cap = dd2(q.cap), got[2] = {dd_of(FAR), dd_of(FAR)};
+        GWhy y;
+        for (uint s = 0; s < 2; s++) y.on[s][0] = y.on[s][1] = ~0UL;
+        bool done = false;
+        for (uint s = 0; s < 2; s++) {
+            dd least = dd_add(s == q.goal - 1 ? cap : dd_neg(cap), dd_of((s == q.goal - 1 ? 0.5f : -1.5f) * th.slack));
+            ulong on[2];
+            if (!held_to(holds, st, fly, (uint)c.s.n_proj, s == 0 ? x : 1 - x, s, (uint)c.R->hits, least, on)) continue;
+            got[s] = least;
+            done = true;
+            thread const GFighter& f = c.s.f[s == 0 ? 1 - x : x];
+            for (uint k = 0; k < 2; k++) y.on[s][k] = seen_from(on[k], f.px, f.py, pic);
+        }
+        if (done) atomic_fetch_add_explicit(&out.held, 1, memory_order_relaxed);
+        if (done && th.holds == 2) {
+            st.side = got[0].h < FAR ? 1 : 2;
+            st.proof = f2(got[st.side - 1]);
+            q.goal = 0;
+        } else if (done) {
+            y.hi = f2(got[0]);
+            y.lo = f2(dd_neg(got[1]));
+            why_put(whys, key.a, key.b, y);
+            // (`dd_bits` holds no more than 512)
+            ulong lo = dd_bits(got[1].h > 500 ? dd_of(-500) : dd_neg(got[1])), hi = dd_bits(got[0].h > 500 ? dd_of(500) : got[0]);
+            ulong4 e = bounds[key.a & (ulong)th.bounds_mask];
+            if ((e.x ^ e.z) == key.a && (e.y ^ rotl(e.w, 17) ^ e.z) == key.b) {
+                if (dd_lt(dd_from(lo), dd_from(e.z))) lo = e.z;
+                if (dd_lt(dd_from(e.w), dd_from(hi))) hi = e.w;
+            }
+            bounds_put(bounds, th.bounds_mask, key.a, key.b, lo, hi);
+            if (q.slot != NONE) atomic_store_explicit(&flight[q.slot], 0, memory_order_relaxed);
+            return answer(kids, trios, th, chain, dd_neg(got[1]), got[0], kids[q.kid].near, false, uint2(NONE, NONE));
+        }
+    }
+    uint left = atomic_fetch_sub_explicit(&slots.n, 1, memory_order_relaxed);
+    if (left == 0 || left > 1u << 30) {
+        atomic_fetch_add_explicit(&slots.n, 1, memory_order_relaxed);
+        // (no room for one more game: it is asked again)
+        atomic_fetch_add_explicit(&out.no_slot, 1, memory_order_relaxed);
+        if (q.slot != NONE) atomic_store_explicit(&flight[q.slot], 0, memory_order_relaxed);
+        uint b = th.half_w;
+        device GAsk& to = asks[b * (th.cap_ask + 65536) + atomic_fetch_add_explicit(&th.n_ask[b], 1, memory_order_relaxed)];
+        to.kid = q.kid;
+        to.trio = q.trio;
+        to.at = q.at;
+        to.goal = q.goal;
+        to.cap = q.cap;
+        atomic_store_explicit(&to.chain, chain, memory_order_relaxed);
+        to.slot = NONE;
+        return;
+    }
+    uint n = slots.at[left - 1];
     device GState& to = states[n];
     to.seed = 0;
     to.rng = 0;
@@ -1518,7 +1630,7 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     for (int j = 0; j < c.s.n_proj; j++) {
         GProj s = c.s.p[j];
         to.p[j] = s;
-        way_of(c, W, s, ways[n * GP + j]);
+        ways[n * GP + j] = fly[j];
     }
     for (int j = 0; j < c.s.n_areas; j++) to.a[j] = c.s.a[j];
     for (int j = 0; j < NPADS; j++) {
@@ -1535,7 +1647,8 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     o.other[1] = other.b;
     o.goal = q.goal;
     o.cap = q.cap;
-    o.pic = th.tiles != 0 ? (uint)pic + 1 : 0;
+    o.pic = th.tiles != 0 ? (uint)pic + 1 + (stands ? 512 : 0) : 0;
+    if (stands) ((device GStand*)(holds + (1u << HOLD_BITS)))[n] = st;
     o.on[0][0] = t.under[0];
     o.on[1][0] = t.under[1];
     atomic_store_explicit(&o.chain, chain, memory_order_relaxed);

@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {

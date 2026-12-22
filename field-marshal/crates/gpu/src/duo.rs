@@ -3,7 +3,7 @@
 
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
-use crate::trio::{places, In3};
+use crate::trio::{places, In3, T_HOLDS, T_OUT};
 use crate::{flown_on, GState, GWay, GP};
 use victris_engine::{Engine, State};
 
@@ -314,7 +314,7 @@ impl LastGpu {
             ]);
             runs.extend(self.duo_goes());
             runs.extend([kernel("duo_go"), told(69)]);
-            runs.extend(places(&[(8, D_WHYS)]));
+            runs.extend(places(&[(8, D_WHYS), (9, B_WAYS), (10, T_HOLDS), (12, T_OUT)]));
             runs.extend([kernel("duo_why"), told(77)]);
             if longer.is_some() {
                 runs.extend(&plain);

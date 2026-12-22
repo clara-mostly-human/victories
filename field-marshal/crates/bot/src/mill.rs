@@ -213,6 +213,11 @@ pub struct Report {
     pub trio_kids: u64,
     pub trio_needs: u64,
     pub trio_waits: [u64; 2],
+    /// looks that ended for want of room: no pages, no parts, no questions, or there at the end
+    pub trio_later: [u64; 4],
+    /// questions the GPU answered from what is known of another position, those it looked up, and those where
+    /// that was wrong (`Params::prove`)
+    pub trio_held: [u64; 3],
     pub trio_odd: u64,
     /// games of two ticks of which a bound was enough, and those of them more was asked of
     pub capped: [u64; 2],
@@ -298,6 +303,8 @@ impl Report {
         self.trio_kids += o.trio_kids;
         self.trio_needs += o.trio_needs;
         (0..2).for_each(|k| self.trio_waits[k] += o.trio_waits[k]);
+        (0..4).for_each(|k| self.trio_later[k] += o.trio_later[k]);
+        (0..3).for_each(|k| self.trio_held[k] += o.trio_held[k]);
         self.trio_odd += o.trio_odd;
         (0..2).for_each(|k| self.capped[k] += o.capped[k]);
         (0..3).for_each(|k| self.behind[k] += o.behind[k]);
@@ -398,6 +405,10 @@ struct Up {
 const NONE: u32 = u32::MAX;
 /// positions a thread can hold with the GPU
 const NODES: usize = 1 << 15;
+/// and as many more for longer games: those that sleep, with all that is known of their pairs. (They need no room for
+/// a game of two ticks with the GPU. A solve to seven ticks threw most of them away and did them again when they had
+/// to share the first.)
+const LONGER: usize = 3 << 15;
 
 /// A position being solved.
 struct Node {
@@ -449,7 +460,7 @@ enum Slot {
 }
 
 /// Bounds kept, a power of two.
-const BOUNDS: usize = 1 << 18;
+const BOUNDS: usize = 1 << 20;
 /// and of turns that did best.
 const TOPS: usize = 1 << 18;
 /// and of what answers rest on.
@@ -464,6 +475,8 @@ struct Mill<'a> {
     worlds: Vec<World>,
     nodes: Vec<Option<Box<Node>>>,
     free: Vec<u32>,
+    /// the same for longer games
+    longer: Vec<u32>,
     alive: usize,
     /// longer games: by their number, the positions met under them, and which has which key
     deeps: Vec<Option<Box<deep::Deep>>>,
@@ -544,7 +557,7 @@ impl<'a> Mill<'a> {
     fn new(p: Plan, h: &'a Hooks<'a>, desk: Option<&'a desk::Desk>) -> Result<Mill<'a>, String> {
         let mut gpu = LastGpu::open()?;
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
-        gpu.make_room(NODES, 1 << 23);
+        gpu.make_room(NODES + LONGER, 1 << 23);
         (gpu.tiles, gpu.depth, gpu.kill) = (p.tiles > 0, p.depth, KILL.load(std::sync::atomic::Ordering::Relaxed));
         if p.rounds > 0 {
             gpu.duo_room(NODES, 12 * p.duos);
@@ -553,11 +566,12 @@ impl<'a> Mill<'a> {
         let trios = if p.rounds > 0 { p.trios.min(NODES / 8) } else { 0 };
         let born: Vec<u32> = (0..if trios > 0 { NODES as u32 / 4 } else { 0 }).collect();
         if trios > 0 {
-            gpu.trio_room(trios, &born, p.slack as f32, p.trust as f32, p.first_asks as u32, p.tiles);
+            gpu.trio_room(trios, &born, p.slack as f32, p.trust as f32, p.first_asks as u32, p.tiles, if !p.holds { 0 } else if p.prove { 2 } else { 1 });
         }
-        let nodes = born.iter().map(|_| None).collect();
+        let nodes = (0..NODES + LONGER).map(|_| None).collect();
+        let free = (born.len() as u32..NODES as u32).rev().collect();
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], whys: whys::Whys::new(if p.tiles > 0 { WHYS } else { 1 }), why_not: [0; 8], holds: Default::default(), n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free, longer: (NODES as u32..(NODES + LONGER) as u32).rev().collect(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], whys: whys::Whys::new(if p.tiles > 0 { WHYS } else { 1 }), why_not: [0; 8], holds: Default::default(), n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -626,7 +640,7 @@ impl<'a> Mill<'a> {
         let l = [self.list_of(w, e, s, x, r), self.list_of(w, e, s, 1 - x, r)];
         let n = self.slot();
         if !self.gpu.put_node(n, e, s, w, x, r - 1, l, true) {
-            self.free.push(n);
+            self.give(n);
             return None;
         }
         self.hold(n, e, w, x, r, keys, l);
@@ -634,11 +648,14 @@ impl<'a> Mill<'a> {
     }
     /// A free number for a position.
     fn slot(&mut self) -> u32 {
-        self.free.pop().unwrap_or_else(|| {
-            self.nodes.push(None);
-            assert!(self.nodes.len() <= NODES, "more positions than there is room for");
-            self.nodes.len() as u32 - 1
-        })
+        self.free.pop().expect("more positions than there is room for")
+    }
+    /// The same for a longer game, and a number that is free again.
+    fn slot_long(&mut self) -> u32 {
+        self.longer.pop().unwrap_or_else(|| self.slot())
+    }
+    fn give(&mut self, n: u32) {
+        if n as usize >= NODES { &mut self.longer } else { &mut self.free }.push(n);
     }
     #[allow(clippy::too_many_arguments)]
     fn hold(&mut self, n: u32, e: &'static Engine, w: u32, x: usize, r: u32, keys: [u128; 2], l: [List; 2]) {
@@ -804,7 +821,7 @@ impl<'a> Mill<'a> {
             unsafe { (*a.to).set(Some(answer)) };
             self.woken.push(a.which);
         }
-        self.free.push(n);
+        self.give(n);
         self.alive -= 1;
         if q.kid != NONE {
             let top = [0, 1].map(|z| self.best[(q.r as usize).min(19)][z]);
@@ -974,7 +991,7 @@ impl<'a> Mill<'a> {
                 continue;
             }
             self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(d.node()).2);
-            self.free.push(d.node());
+            self.give(d.node());
             self.alive -= 1;
             self.kid_is(self.duo_of[d.node() as usize], v, Some(d.top));
         }
@@ -1254,7 +1271,7 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
             let n = m.n;
             eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds, {} of 3 ticks there, {} games wait for lists, {} lists made, {} of them short, {} by the GPU; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), (n.nodes + n.born).wrapping_sub(n.duos).wrapping_sub(was.nodes + was.born).wrapping_add(was.duos), n.rests - was.rests, m.trios.len() - m.free_trios.len(), m.parked.len(), n.lists - was.lists, n.lists_short - was.lists_short, n.lists_there - was.lists_there, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
             let (looks, done) = (n.trio_looks - was.trio_looks, (n.trios[0] + n.trios[1] - was.trios[0] - was.trios[1]).max(1));
-            eprintln!("        {} rounds, {:.1} games of 3 ticks done in each, {:.1} looked at, {:.1} of them without room; {:.1} looks, {:.1} questions and {:.1} of 2 ticks a game; {:.0} last ticks a round, {:?} free (pages, kids, numbers)", n.rounds - was.rounds, done as f64 / (n.rounds - was.rounds).max(1) as f64, looks as f64 / (n.rounds - was.rounds).max(1) as f64, (n.trio_waits[1] - was.trio_waits[1]) as f64 / (n.rounds - was.rounds).max(1) as f64, looks as f64 / done as f64, (n.trio_asks - was.trio_asks) as f64 / done as f64, (n.born - was.born) as f64 / done as f64, (n.ones - was.ones) as f64 / (n.rounds - was.rounds).max(1) as f64, m.gpu.trio_free());
+            eprintln!("        {} rounds, {:.1} games of 3 ticks done in each, {:.1} looked at, {:.1} of them without room {:?}; {:.1} looks, {:.1} questions and {:.1} of 2 ticks a game; {:.0} last ticks a round, {:?} free (pages, kids, numbers), {:?} known from others", n.rounds - was.rounds, done as f64 / (n.rounds - was.rounds).max(1) as f64, looks as f64 / (n.rounds - was.rounds).max(1) as f64, (n.trio_waits[1] - was.trio_waits[1]) as f64 / (n.rounds - was.rounds).max(1) as f64, [0, 1, 2, 3].map(|k| n.trio_later[k] - was.trio_later[k]), looks as f64 / done as f64, (n.trio_asks - was.trio_asks) as f64 / done as f64, (n.born - was.born) as f64 / done as f64, (n.ones - was.ones) as f64 / (n.rounds - was.rounds).max(1) as f64, m.gpu.trio_free(), [0, 1, 2].map(|k| n.trio_held[k] - was.trio_held[k]));
             if was.trips + was.duo_trips == 0 {
                 let mut b: Vec<(u64, usize)> = m.gpu.bytes().into_iter().zip(0..).filter(|b| b.0 >> 22 > 0).collect();
                 b.sort_by(|a, b| b.cmp(a));

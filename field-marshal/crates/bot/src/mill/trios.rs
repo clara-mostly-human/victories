@@ -42,7 +42,7 @@ impl Mill<'_> {
         let Some(id) = self.free_trios.pop() else { return false };
         let n = self.slot();
         if !self.gpu.put_node(n, e, st, *w, *x, 2, l, true) {
-            self.free.push(n);
+            self.give(n);
             self.free_trios.push(id);
             return false;
         }
@@ -128,6 +128,8 @@ impl Mill<'_> {
         self.n.trio_needs += needs.len() as u64;
         self.n.trio_waits[0] += o.no_slot as u64;
         self.n.trio_waits[1] += o.no_page as u64;
+        (0..4).for_each(|k| self.n.trio_later[k] += o.later[k] as u64);
+        self.n.trio_held = [self.n.trio_held[0] + o.held as u64, self.n.trio_held[1] + o.sought as u64, self.n.trio_held[2] + o.wrong as u64];
         self.n.trio_odd += o.odd as u64;
         for q in needs {
             let (w, x, _) = self.gpu.node_of(q.node);
@@ -210,7 +212,7 @@ impl Mill<'_> {
     fn trio_gone(&mut self, id: u32) -> There {
         let t = self.trios[id as usize].take().unwrap();
         self.free_trios.push(id);
-        self.free.push(t.node);
+        self.give(t.node);
         self.kids[t.k as usize].node = NONE;
         t
     }

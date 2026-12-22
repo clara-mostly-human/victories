@@ -171,7 +171,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 #define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86) || (w >= 88 && w <= 90) || w == 92; }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86) || (w >= 88 && w <= 90) || w == 92 || w == 95; }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -387,7 +387,9 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     }
     // (so far, now and then: of a run that is stopped there is no end)
     static int batches = 0;
-    if (++batches % 200 == 0) {
+    static int often = 0;
+    if (often == 0) often = atoi(getenv("VLAST_PROF")) >= 32 ? 20 : 200;
+    if (++batches % often == 0) {
         fprintf(stderr, "PROF %d", batches);
         for (int k = 0; k < NKERNELS; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
         fprintf(stderr, "\n");

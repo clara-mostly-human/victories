@@ -24,7 +24,7 @@ const T_LISTS: i32 = 75;
 const T_SLOTS: i32 = 76;
 /// of a trip
 const T_IN: i32 = 77;
-const T_OUT: i32 = 78;
+pub(crate) const T_OUT: i32 = 78;
 const T_DONE: i32 = 79;
 const T_NEEDS: i32 = 80;
 const T_OF: i32 = 81;
@@ -32,6 +32,11 @@ const T_WHYS: i32 = 91;
 /// the tiles shots cross in three ticks, by where they are fired from and at (`misses3`)
 const T_PATHS: i32 = 92;
 const PATH_BITS: usize = 19;
+/// what is known of one game of two ticks, used in others (`holds.metal`), then a `GStand` for each such game
+pub(crate) const T_HOLDS: i32 = 95;
+const HOLD_BITS: usize = 19;
+const HOLD_WORDS: usize = 24;
+const STAND_WORDS: usize = 19;
 
 const TURNS: usize = 32;
 const PAGES: usize = 12;
@@ -44,11 +49,11 @@ const CAP_ASK: usize = 1 << 16;
 const CAP_PART: usize = 1 << 16;
 const MORE: usize = 1 << 16;
 const FLIGHT_BITS: u32 = 17;
-const BOUND_BITS: u32 = 18;
+const BOUND_BITS: u32 = 21;
 const LIST_BITS: u32 = 18;
 const FAR: f64 = 1e6;
 /// words of a `GTHead` before its lists
-const HEAD: usize = 32;
+const HEAD: usize = 33;
 /// the most bodies on a list, and groups of shots, of a game that can come here
 pub const MOST_BODIES: u32 = 64;
 pub const MOST_GROUPS: usize = 1024;
@@ -142,9 +147,16 @@ pub struct Out {
     pub codes_end: u32,
     pub n_made: u32,
     pub no_list: u32,
-    pad: [u32; 4],
+    /// looks that ended for want of room: no pages, no parts, no questions, or there at the end
+    pub later: [u32; 4],
+    /// questions answered from what is known of another position, those looked up, and those where that was wrong
+    /// (`LastGpu::holds` = 2)
+    pub held: u32,
+    pub sought: u32,
+    pub wrong: u32,
+    pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Out>() == 128);
+const _: () = assert!(std::mem::size_of::<Out>() == 144);
 
 pub struct TriosBack<'a> {
     pub out: Out,
@@ -189,7 +201,7 @@ pub struct Trio {
 impl LastGpu {
     /// Room for so many games of three ticks at a time. `born`: numbers of positions the GPU can
     /// use for the games under them. `slack`, `trust`, `asks`: as in `marshal::mill::Plan`.
-    pub fn trio_room(&mut self, trios: usize, born: &[u32], slack: f32, trust: f32, asks: u32, tiles: u32) {
+    pub fn trio_room(&mut self, trios: usize, born: &[u32], slack: f32, trust: f32, asks: u32, tiles: u32, holds: u32) {
         (self.n_trios, self.n_born) = (trios, born.len());
         let free = |g: &mut LastGpu, which: i32, n: usize| {
             let l = g.buf_of::<u32>(0, which, 16 + n);
@@ -208,6 +220,7 @@ impl LastGpu {
         let h = self.buf_of::<u32>(0, T_HEAD, HEAD + fin + trios);
         h[..HEAD].fill(0);
         h[27] = tiles;
+        h[32] = holds;
         h[13..24].copy_from_slice(&[trios as u32, CAP_ASK as u32, CAP_PART as u32, asks, (1 << FLIGHT_BITS) - 1, (1 << BOUND_BITS) - 1, (1 << LIST_BITS) - 1, slack.to_bits(), trust.to_bits(), births as u32, fin as u32]);
         self.buf_of::<u32>(0, T_NOW, 16 + 4 * (CAP_PART + MORE))[0] = 0;
         self.buf_of::<u32>(0, T_NEXT, 16 + 4 * (CAP_PART + MORE))[0] = 0;
@@ -216,6 +229,7 @@ impl LastGpu {
         self.buf_of::<[u64; 4]>(0, T_BOUNDS, 1 << BOUND_BITS).fill([1; 4]);
         self.buf_of::<[u64; 4]>(0, T_LISTS, 1 << LIST_BITS).fill([0; 4]);
         self.buf_of::<[u64; 4]>(0, T_PATHS, 1 << PATH_BITS).fill([0; 4]);
+        self.buf_of::<u64>(0, T_HOLDS, (HOLD_WORDS << HOLD_BITS) + STAND_WORDS * born.len()).fill(0);
         self.twos_room();
     }
 
@@ -313,7 +327,7 @@ impl LastGpu {
         runs.extend([kernel("trio_asks"), told(54), kernel("trio_born"), 1]);
         #[rustfmt::skip]
         runs.extend(places(&[
-            (4, D_DUOS), (6, T_TRIOS), (7, T_KIDS), (8, B_WAYS), (11, D_HEAD), (13, T_WANT), (15, T_LISTS),
+            (4, D_DUOS), (6, T_TRIOS), (7, T_KIDS), (8, B_WAYS), (11, D_HEAD), (13, T_WANT), (15, T_LISTS), (18, D_WHYS), (19, T_HOLDS),
             (21, B_WINS), (22, B_AROUND), (23, B_REACH), (24, B_LEGS), (25, next),
         ]));
         runs.extend([kernel("trio_birth"), told(69)]);
@@ -323,7 +337,7 @@ impl LastGpu {
 
     /// Moves whose tiles are not known, by why (`GTHead`).
     pub fn why_not(&self) -> [u32; 4] {
-        self.buf_of::<u32>(0, T_HEAD, HEAD)[HEAD - 4..].try_into().unwrap()
+        self.buf_of::<u32>(0, T_HEAD, HEAD)[28..32].try_into().unwrap()
     }
     pub fn trios_back(&self, slot: usize) -> TriosBack<'_> {
         let out = self.buf_of::<Out>(slot, T_OUT, 1)[0];

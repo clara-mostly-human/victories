@@ -431,9 +431,9 @@ impl<'a> Mill<'a> {
         let q = &self.kids[k as usize];
         let (e, w, x, d, top) = (*e, *w, *x, q.d, q.top);
         let l = [self.list_of(w, e, s, x, d), self.list_of(w, e, s, 1 - x, d)];
-        let n = self.slot();
+        let n = self.slot_long();
         if !self.gpu.put_node(n, e, s, w, x, d - 1, l, true) {
-            self.free.push(n);
+            self.give(n);
             return None;
         }
         let info = l.map(|l| self.infos[&l.at].clone());
@@ -620,7 +620,7 @@ impl<'a> Mill<'a> {
             let small = self.p.rounds > 0 && l[0].n.max(l[1].n) <= MOST_TURNS;
             // (of a small one the GPU works out the shots' tiles)
             if !self.gpu.put_node(n, e, s, w, x, 1, l, !small) {
-                self.free.push(n);
+                self.give(n);
                 self.n.whole += 1;
                 let v = (self.h.whole)(e, s, x, 2);
                 self.know(keys, v);
@@ -713,7 +713,7 @@ impl<'a> Mill<'a> {
             return;
         }
         self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(n).2);
-        self.free.push(n);
+        self.give(n);
         self.alive -= 1;
         self.kids[k as usize].node = NONE;
         self.let_go(k);
@@ -834,7 +834,7 @@ impl<'a> Mill<'a> {
     /// When there is no more room, the positions that have slept longest go: what is known of
     /// their worth stays.
     pub(super) fn make_room(&mut self) {
-        while self.held() > self.room || self.nodes.len() - self.free.len() > NODES / 8 * 5 {
+        while self.held() > self.room || self.longer.len() < LONGER / 8 {
             let Some((n, since)) = self.sleepers.pop_front() else { return };
             if let Some(q) = self.deeps[n as usize].as_ref().filter(|q| q.asleep && q.since == since) {
                 let k = q.kid;
@@ -848,7 +848,7 @@ impl<'a> Mill<'a> {
     /// Forgets a position's lines.
     fn close_deep(&mut self, n: u32) {
         let q = self.deeps[n as usize].take().unwrap();
-        self.free.push(n);
+        self.give(n);
         self.alive -= !q.asleep as usize;
         self.cells -= q.lines.iter().flatten().map(|l| l.len()).sum::<usize>();
         let kids: Vec<u32> = q.lines.iter().flatten().flatten().map(|c| c.get().kid).filter(|k| *k < ON_WAY).collect();

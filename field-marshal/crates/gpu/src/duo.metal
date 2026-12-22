@@ -32,7 +32,8 @@ struct GDuo {
     float2 cap;
     atomic_uint live;       // it is one of those, and not done
     uint pic;               // the picture its key is of, plus one; 0: not known; bit 8: it is done, and
-                            // `v` and `cap` are what it is worth at least and at most (`duo_why`)
+                            // `v` and `cap` are what it is worth at least and at most (`duo_why`); bit 9: it
+                            // has a `GStand`
 };
 static_assert(sizeof(GDuo) == 4192, "GDuo");
 constant uint PART = 32;    // turns of a part
@@ -135,9 +136,12 @@ struct GTHead {
                             // group with so many left or fewer is asked for one by one
     atomic_uint why_not[4]; // moves whose tiles are not known: what they lead to is no game, it has no `GWhy`,
                             // one that says too little
+    uint holds;             // what is known of one game is used in others (`holds.metal`); 2: only looked up, and they
+                            // are solved all the same, to see whether it is so
     uint at[1];             // the lists: trios to look at (twice), questions born, trios done
 };
-static_assert(sizeof(GTHead) == 132, "GTHead");
+constant uint OUT_WRONG = 34;   // (where `GOut3::wrong` is)
+static_assert(sizeof(GTHead) == 136, "GTHead");
 
 inline void trio_ready_now(device GTHead& h, uint id) {
     uint b = h.half_r;
@@ -204,7 +208,6 @@ inline bool why_get(device const GWhy* t, ulong a, ulong b, thread GWhy& w) {
     Hsh m = why_mix(w.lo, w.hi, w.on[0][0], w.on[0][1], w.on[1][0], w.on[1][1]);
     return (w.a ^ m.a) == a && (w.b ^ m.b) == b;
 }
-inline uint tile8(int x, int y) { return ((uint)y & 7) << 3 | ((uint)x & 7); }
 // A set of tiles seen from (x, y) in picture `pic`, and back.
 inline ulong seen_from(ulong m, int x, int y, int pic) {
     if (m == ~0UL) return m;
@@ -291,7 +294,7 @@ kernel void duo_in(device const uint* in [[buffer(8)]],
     begin_duo(n, duos[n], nodes[n], codes, now, uint2(head.best[0], head.best[1]));
 }
 
-inline void way_of(thread const Ctx& c, thread const Win& W, thread const GProj& p, device GWay& w) {
+inline void way_of(thread const Ctx& c, thread const Win& W, thread const GProj& p, thread GWay& w) {
     w.owner = (char)p.owner;
     w.damage = (short)p.damage;
     w.kept = 0;
@@ -344,7 +347,9 @@ kernel void duo_ways(constant GRules* worlds [[buffer(0)]],
     W.legs = legs;
     for (int j = 0; j < s.n_proj; j++) {
         GProj p = s.p[j];
-        way_of(c, W, p, ways[n * GP + j]);
+        GWay w;
+        way_of(c, W, p, w);
+        ways[n * GP + j] = w;
     }
     q.quick = 1;
 }
@@ -380,6 +385,25 @@ kernel void duo_round(device GQueue& now [[buffer(24)]],
 // another; from the first that finds too little left on, nobody gets any, and `end` says where
 // that was.
 constant uint NONE = 0xFFFFFFFF;
+// (what is there and says more to a side stays)
+inline void why_put(device GWhy* whys, ulong a, ulong b, thread GWhy& w) {
+    GWhy y;
+    if (why_get(whys, a, b, y)) {
+        for (uint z = 0; z < 2; z++) {
+            dd was = z == 0 ? dd2(y.hi) : dd_neg(dd2(y.lo)), now = z == 0 ? dd2(w.hi) : dd_neg(dd2(w.lo));
+            bool had = y.on[z][0] != ~0UL && y.on[z][1] != ~0UL, has = w.on[z][0] != ~0UL && w.on[z][1] != ~0UL;
+            uint many = popcount(y.on[z][0]) + popcount(y.on[z][1]), few = popcount(w.on[z][0]) + popcount(w.on[z][1]);
+            if (had != has ? !had : dd_lt(now, was) || (!dd_lt(was, now) && few <= many)) continue;
+            if (z == 0) w.hi = y.hi; else w.lo = y.lo;
+            w.on[z][0] = y.on[z][0];
+            w.on[z][1] = y.on[z][1];
+        }
+    }
+    Hsh m = why_mix(w.lo, w.hi, w.on[0][0], w.on[0][1], w.on[1][0], w.on[1][1]);
+    w.a = a ^ m.a;
+    w.b = b ^ m.b;
+    whys[a & ((1UL << WHY_BITS) - 1)] = w;
+}
 inline uint claim(device atomic_uint& n, device atomic_uint& end, uint k, uint most) {
     if (atomic_load_explicit(&n, memory_order_relaxed) + k > most) return NONE;
     uint was = atomic_fetch_add_explicit(&n, k, memory_order_relaxed);
@@ -799,6 +823,9 @@ inline int all_harm(constant GRules& R, device const GState& s, uint z, int r) {
 kernel void duo_why(constant GRules* worlds [[buffer(0)]],
                     device const uint* ready [[buffer(7)]],
                     device GWhy* whys [[buffer(8)]],
+                    device const GWay* ways [[buffer(9)]],
+                    device GHold* holds [[buffer(10)]],
+                    device atomic_uint* wrong [[buffer(12)]],
                     device const GNode* nodes [[buffer(16)]],
                     device const uint* codes [[buffer(17)]],
                     device GDuo* duos [[buffer(21)]],
@@ -813,7 +840,7 @@ kernel void duo_why(constant GRules* worlds [[buffer(0)]],
     uint node = ready[gid];
     device GDuo& d = duos[node];
     uint pic = simd_broadcast_first(d.pic);
-    if (pic < 256) return;
+    if ((pic & 256) == 0) return;
     device const GNode& q = nodes[node];
     uint x = (q.world_x >> 8) & 1;
     constant GRules& R = worlds[q.world_x & 127];
@@ -881,23 +908,15 @@ kernel void duo_why(constant GRules* worlds [[buffer(0)]],
         device const GFighter& f = states[node].f[z == 0 ? 1 - x : x];
         for (uint t = 0; t < 2; t++) w.on[z][t] = seen_from(all[z][t], f.px, f.py, (int)(pic & 255) - 1);
     }
-    // (what is there and says more to a side stays)
-    GWhy y;
-    if (why_get(whys, d.key[0], d.key[1], y)) {
-        for (uint z = 0; z < 2; z++) {
-            dd was = z == 0 ? dd2(y.hi) : dd_neg(dd2(y.lo)), now = z == 0 ? dd2(w.hi) : dd_neg(dd2(w.lo));
-            bool had = y.on[z][0] != ~0UL && y.on[z][1] != ~0UL, has = w.on[z][0] != ~0UL && w.on[z][1] != ~0UL;
-            uint many = popcount(y.on[z][0]) + popcount(y.on[z][1]), few = popcount(w.on[z][0]) + popcount(w.on[z][1]);
-            if (had != has ? !had : dd_lt(now, was) || (!dd_lt(was, now) && few <= many)) continue;
-            if (z == 0) w.hi = y.hi; else w.lo = y.lo;
-            w.on[z][0] = y.on[z][0];
-            w.on[z][1] = y.on[z][1];
-        }
+    why_put(whys, d.key[0], d.key[1], w);
+    if ((pic & 512) == 0) return;
+    GStand st = ((device const GStand*)(holds + (1u << HOLD_BITS)))[node];
+    for (uint z = 0; z < 2; z++) {
+        dd v = z == 0 ? dd2(d.cap) : dd_neg(dd2(d.v)), least = z == 0 ? dd2(d.v) : dd_neg(dd2(d.cap));
+        if (st.side == z + 1 && dd_lt(dd_add(dd2(st.proof), dd_of(1e-4f)), least)) atomic_fetch_add_explicit(&wrong[OUT_WRONG], 1, memory_order_relaxed);
+        if (all[z][0] == ~0UL || all[z][1] == ~0UL || v.h > 0.5f * FAR) continue;
+        hold_put(holds, st, ways + node * GP, (uint)states[node].n_proj, z == 0 ? x : 1 - x, z, f2(v), all[z][0], all[z][1]);
     }
-    Hsh m = why_mix(w.lo, w.hi, w.on[0][0], w.on[0][1], w.on[1][0], w.on[1][1]);
-    w.a = d.key[0] ^ m.a;
-    w.b = d.key[1] ^ m.b;
-    whys[d.key[0] & ((1UL << WHY_BITS) - 1)] = w;
 }
 
 kernel void duo_end(device GHead& head [[buffer(11)]],
