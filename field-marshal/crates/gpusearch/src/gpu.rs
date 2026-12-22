@@ -42,11 +42,14 @@ const HEAD: &str = include_str!("head.metal");
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
 /// The kernels in the order a batch goes through them, the one of `gm_beat`, and the two more that a
 /// batch with the Neural Engine goes through (`ane.rs`).
-const KERNEL: [&str; HANDED + 2] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "f_dense", "widen"];
+const KERNEL: [&str; HANDED + 3] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "f_dense", "widen", "first_alone"];
 const STEPS: usize = 6;
 const HANDED: usize = STEPS + 1;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
+/// Inputs of the first layer that go through one matrix product for all views, and SIMD groups a group there (`first`).
+const HOT: usize = 64;
+const SIMDS: u32 = 8;
 
 /// How many views of a batch are new to the network and how many it knows, with the batch's number
 /// (0: every view goes through the network and nothing is kept). `GFresh` in `net.metal`.
@@ -154,6 +157,16 @@ struct Map {
     dirs: Buf<GDir>,
     sweeps: Buf<GSweep>,
     fresh: Buf<GFresh>,
+    /// the network's weights as the GPU has them
+    w: Buf<u16>,
+    /// for each batch out: the weights of the inputs that most views have, and every input's place among them
+    hot: Buf<u16>,
+    /// those inputs as they were last picked, the how manieth pick that was, and the one each batch's place has
+    picked: Vec<u16>,
+    pick: u32,
+    has: [u32; SLOTS],
+    /// batches since then
+    since: u32,
     /// the Neural Engine beside the GPU
     engine: Option<ane::Engine>,
 }
@@ -165,7 +178,7 @@ impl Map {
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize)], side)?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("HOT", HOT)], side)?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -201,9 +214,16 @@ impl Map {
         bias.extend(&net.w[l.pb..l.pb + CLASSES]);
         bias.resize(h1 + h2 + OUT, 0.0);
         let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
-        g.hold(25, &halves)?;
+        let w = g.hold(25, &halves)?;
+        let each = (HOT * h1 + t.n_rows()).next_multiple_of(128);
+        let mut hot = g.shared(20, each * SLOTS)?;
+        unsafe { gm_stride(g.0, 20, each * 2) };
+        hot.fill(HOT as u16);
+        for of in hot.chunks_exact_mut(each) {
+            of[..HOT * h1].fill(0);
+        }
         g.hold(26, &bias)?;
-        Ok(Map { engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
+        Ok(Map { w, hot, picked: Vec::new(), pick: 0, has: [0; SLOTS], since: u32::MAX, engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
     }
 }
 
@@ -239,6 +259,10 @@ pub struct Metal {
     names: bool,
     /// batches handed over
     handed: u32,
+    /// positions of the last batch in each place
+    sizes: [usize; SLOTS],
+    /// the first layer's work is shared among the views (`first`); for measuring it can be done without (`first_alone`)
+    pub shared: bool,
     /// views the network was spared, and all of them, since `spared` was last asked
     spared: (u64, u64),
     /// when the last batch came back
@@ -270,7 +294,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, spared: (0, 0), maps, last: Instant::now(), silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, sizes: [0; SLOTS], shared: std::env::var_os("GPUSEARCH_ALONE_FIRST").is_none(), spared: (0, 0), maps, last: Instant::now(), silent: None };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
         // here, and every kernel runs, on batches of one position, which is all zeros.
         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
@@ -316,14 +340,54 @@ impl Metal {
         [
             step(0, [n.div_ceil(32), 1, 1], simd),
             step(1, [views.div_ceil(32), 1, 1], simd),
-            step(2, [1, views.div_ceil(4), 1], [32, 4, 1]),
+            if self.shared { step(2, [views.div_ceil(TILE), 1, 1], [32 * SIMDS, 1, 1]) } else { step(HANDED as i32 + 2, [1, views.div_ceil(4), 1], [32, 4, 1]) },
             step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
             step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
             step(5, [views, 1, 1], simd),
         ]
     }
+    /// The inputs that most views of a batch that came back have are the ones that go through one matrix product from now on.
+    /// (Which ones those are makes no difference to the answers, only to the time.)
+    fn pick(&mut self, slot: usize, n: usize) {
+        let m = &mut self.maps[self.now];
+        let some: Vec<GPos> = m.asks[slot * self.size..][..n].iter().step_by(n.div_ceil(48)).map(|a| self.pos[a.id as usize]).collect();
+        let (idx, _, cnt) = cpu::encode(&m.t, &some);
+        let mut times = vec![0u16; m.t.n_rows()];
+        for (row, c) in idx.chunks_exact(CAPIN).zip(&cnt) {
+            for i in &row[..*c as usize] {
+                times[*i as usize] += 1;
+            }
+        }
+        let mut there: Vec<u16> = (0..times.len() as u16).filter(|i| times[*i as usize] > 0).collect();
+        if there.len() > HOT {
+            there.select_nth_unstable_by_key(HOT, |i| (std::cmp::Reverse(times[*i as usize]), *i));
+            there.truncate(HOT);
+        }
+        there.sort_unstable();
+        m.since = 0;
+        if there != m.picked {
+            (m.picked, m.pick) = (there, m.pick + 1);
+        }
+    }
+    /// The batch in this place has the inputs as they were last picked. (Nothing is out there.)
+    fn lay_out(&mut self, slot: usize) {
+        let m = &mut self.maps[self.now];
+        if m.has[slot] == m.pick {
+            return;
+        }
+        let (h1, each) = (m.h[0] as usize, m.hot.len / SLOTS);
+        let (rows, places) = m.hot[slot * each..][..each].split_at_mut(HOT * h1);
+        places.fill(HOT as u16);
+        for (k, i) in m.picked.iter().enumerate() {
+            rows[k * h1..][..h1].copy_from_slice(&m.w[*i as usize * h1..][..h1]);
+            places[*i as usize] = k as u16;
+        }
+        m.has[slot] = m.pick;
+    }
     /// A batch of `n` positions goes to the GPU.
     fn hand_over(&mut self, slot: usize, n: usize) {
+        self.lay_out(slot);
+        self.sizes[slot] = n;
         self.handed = self.handed.wrapping_add(1).max(1);
         self.maps[self.now].fresh[slot] = GFresh { now: if self.known.is_some() && self.look_up { self.handed } else { 0 }, ..GFresh::default() };
         let c = self.steps(slot, n);
@@ -334,6 +398,7 @@ impl Metal {
     pub fn time(&mut self, which: std::ops::Range<usize>, n: usize, times: usize) -> Result<f64, Lost> {
         let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
         let g = self.maps[self.now].g.0;
+        self.lay_out(0);
         self.maps[self.now].fresh[0] = GFresh::default();
         unsafe {
             gm_worked(g);
@@ -378,8 +443,10 @@ impl Chip for Metal {
         m.dirs[DIR_EXTRA..].copy_from_slice(&m.t.dirs[DIR_EXTRA..]);
         m.sweeps[DIR_EXTRA * k..].copy_from_slice(&m.t.sweeps[DIR_EXTRA * k..]);
         m.n_acts.copy_from_slice(&parts(max_acts));
+        m.since = u32::MAX;
     }
     fn lists_from(&mut self, at: [u32; SLOTS]) {
+        self.maps[self.now].since = u32::MAX;
         self.maps[self.now].n_acts.copy_from_slice(&at);
     }
     fn asks(&mut self, slot: usize) -> &mut [GAsk] {
@@ -416,6 +483,11 @@ impl Chip for Metal {
             0 => Ok(false),
             _ => {
                 self.last = Instant::now();
+                let (m, n) = (&mut self.maps[self.now], self.sizes[slot]);
+                m.since = m.since.saturating_add(1);
+                if std::env::var_os("NOPICK").is_none() && self.shared && n >= 32 && m.since >= 256 {
+                    self.pick(slot, n);
+                }
                 let f = self.maps[self.now].fresh[slot];
                 self.spared.0 += f.had as u64;
                 self.spared.1 += (f.new + f.had) as u64;

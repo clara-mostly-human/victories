@@ -70,14 +70,28 @@ fn main() {
         for k in 0..=names.len() {
             let which = if k < names.len() { k..k + 1 } else { 0..names.len() };
             let times = (4096 / n).clamp(2, 32);
-            let mut best = f64::MAX;
+            let mut best = [f64::MAX; 2];
             for _ in 0..8 {
-                chip.clear();
-                best = best.min(chip.time(which.clone(), n, times).unwrap() / times as f64);
+                // (the first layer by turns, its inputs shared among the views and each view by itself)
+                for (shared, best) in [true, false].into_iter().zip(&mut best) {
+                    if k != 2 && !shared {
+                        continue;
+                    }
+                    chip.shared = shared;
+                    chip.clear();
+                    *best = best.min(chip.time(which.clone(), n, times).unwrap() / times as f64);
+                }
             }
-            line += &format!("  {} {:.0} ({:.0})", names.get(k).unwrap_or(&"all"), best * 1e6, best * 1e9 / n as f64);
+            chip.shared = true;
+            line += &format!("  {} {:.0} ({:.0})", names.get(k).unwrap_or(&"all"), best[0] * 1e6, best[0] * 1e9 / n as f64);
+            if k == 2 {
+                line += &format!(", each view by itself {:.0}", best[1] * 1e6);
+            }
         }
         println!("{line}");
+    }
+    if std::env::var_os("QUICK").is_some() {
+        return;
     }
 
     println!("microseconds a batch, and positions a second, with 1 to {SLOTS} out at once, right after full load");
