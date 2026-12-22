@@ -115,7 +115,7 @@ extern "C" {
     fn gs_flow_at(f: *const c_void) -> u32;
     fn gs_flow_child(f: *const c_void, i: u32, j: u32) -> u32;
     fn gs_flow_root(f: *mut c_void, id: u32);
-    fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32, ends: *mut [u32; SLOTS]) -> bool;
+    fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32, seconds: f64, ends: *mut [u32; SLOTS]) -> i32;
     fn gs_flow_first(f: *mut c_void, x: i32, turn: u32);
     fn gs_flow_room(f: *const c_void, nodes: *mut u32, acts: *mut u32);
     fn gs_flow_batch(f: *mut c_void, out: *mut GAsk, most: u32) -> u32;
@@ -261,6 +261,19 @@ pub const PATIENT: f64 = f64::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lost;
 
+/// What came of moving the store together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Made,
+    /// it is as full as before, and would be the next time
+    Full,
+    /// given up before anything was moved, because the time was running out
+    Late,
+}
+/// `flow_keep`'s answers (the third is that the lists do not lie as they should).
+const KEEP_DONE: i32 = 0;
+const KEEP_LATE: i32 = 2;
+
 /// Why no tree could be planted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Not {
@@ -301,8 +314,9 @@ pub struct Flow<C: Chip> {
     pace: f64,
     lines: f64,
     think: f64,
-    /// seconds it takes to move the store together, going by the last times
-    tidy: f64,
+    /// seconds it took to move the store together the last times, and the quickest ever
+    tidy: [f64; 5],
+    quick: f64,
     /// the last search ended with batches out (`GRACE`), and their lines are still under way
     open: bool,
     /// when the last search began to end
@@ -318,6 +332,8 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// for tests: so many times from now on the store is not moved together, as if the time had run out
+    pub cut: u32,
 }
 
 // The C++ side is owned by the `Flow` alone.
@@ -344,7 +360,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -520,9 +536,10 @@ impl<C: Chip> Flow<C> {
     /// Moves the tree together at the front of the store: what lies under the root stays, or of that
     /// the `KEEP` positions that the most lines went through, at most a quarter of the store. (The
     /// turns above a position that goes keep its lines and results.) With `first`, a fighter and its
-    /// turn, only what lies under that turn. Whether there is room now. Nothing may be out, no line
-    /// under way.
-    fn make_room(&mut self, first: Option<(usize, usize)>) -> bool {
+    /// turn, only what lies under that turn. Nothing may be out, no line under way. With `until` it is
+    /// given up before anything is moved when what then comes would not be over by that time: a program
+    /// that takes the core meanwhile may hold it up for a tenth of a second and more.
+    fn make_room(&mut self, first: Option<(usize, usize)>, until: Option<Instant>) -> Room {
         let t0 = Instant::now();
         // (the lists may run out before the positions do)
         let (mut n, mut acts) = (0, 0);
@@ -531,15 +548,37 @@ impl<C: Chip> Flow<C> {
         let most = ((self.how.max_nodes as f64).min(self.how.max_acts as f64 / a_node) / 4.0).min(KEEP);
         let (x, turn) = first.map_or((-1, 0), |(x, i)| (x as i32, i as u32));
         let mut ends = [0; SLOTS];
-        let kept = unsafe { gs_flow_keep(self.f, x, turn, most as u32, &mut ends) };
+        // (what stays is counted first; about as long goes into moving it)
+        let left = until.map_or(f64::INFINITY, |u| u.saturating_duration_since(t0).as_secs_f64());
+        let count = if self.cut > 0 { -1.0 } else { left - (0.6 * self.tidy()).min(0.5 * left) };
+        self.cut = self.cut.saturating_sub(1);
+        let r = unsafe { gs_flow_keep(self.f, x, turn, most as u32, count, &mut ends) };
+        if r == KEEP_LATE {
+            return Room::Late;
+        }
+        let kept = r == KEEP_DONE;
         if kept {
             self.chip.lists_from(ends);
         }
         let took = t0.elapsed().as_secs_f64();
-        self.tidy = took.max(0.8 * self.tidy);
+        self.tidy.rotate_left(1);
+        self.tidy[4] = took;
+        self.quick = self.quick.min(took);
         self.moved = (self.moved.0 + 1, self.moved.1 + took);
         self.stayed = self.told().1;
-        kept && !unsafe { gs_flow_full(self.f) }
+        if kept && !unsafe { gs_flow_full(self.f) } { Room::Made } else { Room::Full }
+    }
+    /// Seconds that it takes as a rule. (Not the longest of the last ones: whatever held that one up is no part of the next.)
+    fn tidy(&self) -> f64 {
+        let mut t = self.tidy;
+        t.sort_by(f64::total_cmp);
+        t[2]
+    }
+    /// Whether a search of `whole` seconds with `left` of them to go does better to end where the store is full. (Only in its
+    /// last quarter, unless it is so short that not even the quickest would be worth it: a store that is full
+    /// when a search begins would have to stay so otherwise, and every search after it would end where it begins.)
+    fn too_late(&self, left: f64, whole: f64) -> bool {
+        left < (2.0 * self.tidy()).min((0.25 * whole).max(2.0 * self.quick))
     }
 
     /// Lines until `lines` more have their result or `until` is past; `ahead` batches out at once.
@@ -555,7 +594,7 @@ impl<C: Chip> Flow<C> {
         }
         let late = until.map_or(0.0, |u| u.elapsed().as_secs_f64() * 1e3);
         if late > 8.0 && LATE.fetch_add(1, Relaxed) < 100 {
-            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", self.last.elapsed().as_secs_f64() * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy * 1e3);
+            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", self.last.elapsed().as_secs_f64() * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy() * 1e3);
         }
         r
     }
@@ -573,6 +612,7 @@ impl<C: Chip> Flow<C> {
         if self.chip.tree().0[at].result != 0 {
             return Ok(0);
         }
+        let whole = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
         // the oldest batch has been waited for: its word is taken, and it is not asked again
         let mut waited = false;
         loop {
@@ -592,10 +632,12 @@ impl<C: Chip> Flow<C> {
             }
             if unsafe { gs_flow_full(self.f) } {
                 // (not so late that it would end after `until`, and only for as long a search after it as it takes)
-                if until.is_some_and(|u| u.saturating_duration_since(Instant::now()).as_secs_f64() < 2.0 * self.tidy) {
+                let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+                if left.zip(whole).is_some_and(|(left, whole)| self.too_late(left, whole)) {
                     break;
                 }
-                if !self.drain(until)? || !self.make_room(None) {
+                // (held up while it counted, it is begun anew if enough of the time is left)
+                if !self.drain(until)? || self.make_room(None, until) == Room::Full {
                     break;
                 }
                 continue;
@@ -643,8 +685,9 @@ impl<C: Chip> Flow<C> {
             // Now is the cheap time to make room for the next search: the turn is sent, so nothing
             // under another of our turns is ever wanted again, and the wait for the next tick is not
             // on our clock.
-            self.make_room(Some((me, i)));
-            self.tidied = self.told().1 as u32;
+            if self.make_room(Some((me, i)), None) != Room::Late {
+                self.tidied = self.told().1 as u32;
+            }
             // (the bot waits in slices shorter than this takes, and one without a line ends its wait)
             until = until.map(|u| u.max(Instant::now() + Duration::from_millis(2)));
         }

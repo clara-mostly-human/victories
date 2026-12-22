@@ -9,9 +9,10 @@ use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::State;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::flow::{Chip, Flow, FlowHow, Lead, Lost, Not, Slow};
-use victris_gpusearch::tree::{adds_up, adds_up_joined, once};
-use victris_gpusearch::Tables;
+use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Not, Slow, SLOTS};
+use victris_gpusearch::game::game as recorded;
+use victris_gpusearch::tree::{adds_up, adds_up_joined, once, GAct, GNode};
+use victris_gpusearch::{GAims, GPos, Tables};
 
 fn net(map: &str) -> PvNet {
     PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened()
@@ -335,4 +336,131 @@ fn a_short_wait_that_begins_with_tidying_the_store_still_has_lines() {
         }
     }
     panic!("ten waits without a line");
+}
+
+/// A machine that takes the core away while the store is moved together, `long` at a time, as often as `times` says.
+struct Stalls<'a> {
+    chip: Slow<'a>,
+    times: u32,
+    long: Duration,
+}
+impl Chip for Stalls<'_> {
+    fn lists_from(&mut self, at: [u32; SLOTS]) {
+        if self.times > 0 {
+            self.times -= 1;
+            std::thread::sleep(self.long);
+        }
+        self.chip.lists_from(at)
+    }
+    fn turn_to(&mut self, map: usize) {
+        self.chip.turn_to(map)
+    }
+    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
+        self.chip.tree()
+    }
+    fn tables(&mut self) -> &mut Tables {
+        self.chip.tables()
+    }
+    fn aims(&mut self) -> &mut GAims {
+        self.chip.aims()
+    }
+    fn batch(&self) -> usize {
+        self.chip.batch()
+    }
+    fn clear(&mut self) {
+        self.chip.clear()
+    }
+    fn asks(&mut self, slot: usize) -> &mut [GAsk] {
+        self.chip.asks(slot)
+    }
+    fn start(&mut self, slot: usize, n: usize) {
+        self.chip.start(slot, n)
+    }
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        self.chip.done(slot, wait)
+    }
+    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
+        self.chip.answers(slot)
+    }
+    fn back(&mut self) -> bool {
+        self.chip.back()
+    }
+}
+
+#[test]
+fn a_slow_clearing_costs_its_own_move_and_none_after_it() {
+    // moves by time without a wait between them, so that each begins with a store that the one before it left full
+    let (e, net) = (Engine::shipped("columns-21"), net("columns-21"));
+    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+    let line = recorded(&e, &net, cfg, 30);
+    let think = Duration::from_millis(100);
+    let how = FlowHow::with_room(5_000);
+    let mut f = Flow::new(Stalls { chip: Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), times: 0, long: 3 * think }, &how);
+    let mut early = 0;
+    for (t, (s, _)) in line.iter().enumerate() {
+        let begun = Instant::now();
+        if t > 0 && f.advance_to(&e, &line[t - 1].0, s, &cfg) {
+            f.aim(s, &cfg);
+        } else {
+            f.plant(0, s, &cfg).unwrap();
+        }
+        // (one is held up, later two in a row: with those the time that it takes as a rule is still the usual one)
+        f.chip.times += [0, 1, 2][(t == 5) as usize + 2 * (t == 15) as usize];
+        let lines = f.run(u32::MAX, Some(begun + think), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        let took = begun.elapsed();
+        println!("{t}: {lines} lines in {:.0} ms, the store moved together {} times", took.as_secs_f64() * 1e3, f.moved.0);
+        // (before its last quarter; the first move of all still goes by a guess of how long it takes)
+        early += (t > 0 && (lines == 0 || took < think * 7 / 10)) as u32;
+    }
+    assert_eq!(f.chip.times, 0, "the store was never full");
+    // (the machine may hold up the test itself now and then)
+    assert!(early <= 2, "{early} moves ended early");
+}
+
+#[test]
+fn a_clearing_that_is_given_up_changes_nothing() {
+    let (e, net) = (Engine::shipped("columns-21"), net("columns-21"));
+    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+    let line = recorded(&e, &net, cfg, 10);
+    let how = FlowHow::with_room(6_000);
+    let new = || Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
+    let mut two = [new(), new()];
+    let mut moved = 0;
+    // lines by number: with the second, every clearing is given up twice before it is done, move after move
+    for (t, (s, pair)) in line.iter().enumerate() {
+        let found = [0, 1].map(|i| {
+            let f = &mut two[i];
+            if t > 0 && f.advance_to(&e, &line[t - 1].0, s, &cfg) {
+                f.aim(s, &cfg);
+            } else {
+                f.plant(0, s, &cfg).unwrap();
+            }
+            let mut lines = 0;
+            for _ in 0..12 {
+                f.cut = 2 * i as u32;
+                lines += f.run(500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+            }
+            assert_eq!(lines, 6_000);
+            f.cut = 0;
+            f.ponder(0, &pair[0], 500, None, 2).unwrap();
+            (f.root().map(|l| counts(&l)), f.told().1, f.moved.0)
+        });
+        assert_eq!(found[0], found[1], "move {t}");
+        moved += found[0].2;
+    }
+    assert!(moved > 10, "the store was moved together {moved} times");
+    // by time, and none is ever done for five moves: they end in time, with a tree that adds up, and the next one goes on
+    let f = &mut two[1];
+    let s = &line.last().unwrap().0;
+    for t in 0..8 {
+        f.cut = if t < 5 { u32::MAX } else { 0 };
+        let begun = Instant::now();
+        let lines = f.run(u32::MAX, Some(begun + Duration::from_millis(60)), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        println!("{t}: {lines} lines in {:.0} ms", begun.elapsed().as_secs_f64() * 1e3);
+        let ((_, nodes, waiting), at) = (f.told(), f.root_at());
+        assert_eq!(waiting, 0);
+        assert!(if (1..5).contains(&t) { lines == 0 } else { lines > 0 || t == 0 }, "{lines} lines");
+        let tree = f.chip.tree();
+        adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+    }
 }
