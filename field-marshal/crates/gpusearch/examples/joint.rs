@@ -47,7 +47,7 @@ fn main() {
     let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let one = FlowHow { most: waiting, ..FlowHow::with_room(number(6, 1_200_000)) };
+    let one = FlowHow { most: waiting, known: 512 << 10, ..FlowHow::with_room(number(6, 1_200_000)) };
     let chip: Box<dyn Chip + Send> = flow::open(parts.clone(), &one, 1024, false, &NEVER).unwrap_or_else(|why| {
         println!("on this processor: {why}");
         Box::new(flow::Slow::new(parts.clone(), &one, 128, 2))
@@ -56,7 +56,9 @@ fn main() {
         println!("on this processor: {why}");
         Box::new(wave::Slow::new(parts, &wide))
     });
-    let mut q = Joint::new(Flow::new(chip, &one), Waves::new(sea, &wide), how);
+    let mut core = Flow::new(chip, &one);
+    core.chip.look_up(true);
+    let mut q = Joint::new(core, Waves::new(sea, &wide), how);
     let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
     let games: Vec<_> = std::thread::scope(|t| {
         let all: Vec<_> = engines.iter().zip(&nets).map(|(e, net)| t.spawn(move || game(e, net, cfg, ticks as usize))).collect();

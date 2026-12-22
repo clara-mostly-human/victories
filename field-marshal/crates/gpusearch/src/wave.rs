@@ -850,7 +850,7 @@ impl<C: Sea> Waves<C> {
         m + 2 * (self.wide() as usize).min(WMAX) < self.how.grown as usize
     }
     /// The lines of a wave that goes now (`wave_open`).
-    fn wide(&mut self) -> u32 { ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
+    pub(crate) fn wide(&mut self) -> u32 { ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
 
     /// `make_room` where the store lies, if that can do it.
     #[cfg(gpusearch)]
