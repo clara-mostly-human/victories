@@ -43,6 +43,9 @@ struct Wave {
     atomic_uint n_want;
     uint cap_want, done, from, want_mask;
     uint g_clear[3], g_plain[3];
+    // who waits for a game that is new, for one that needs its mix; mixes small enough for a lane each
+    atomic_uint n_late, n_later, n_tiny;
+    uint g_late[3], g_later[3], g_tiny[3];
 };
 
 // A stand is kept as if everything was ready for both (`wave_dress`): what is not only takes turns away. So all that
@@ -390,12 +393,26 @@ template <typename G> inline short2 plain_worth(G g, uint e, int z, thread bool&
 // only what is not there is solved, by the first that asks. A worth is kept without the hp of a side that cannot die.
 struct Known {
     atomic_uint tag, more;          // the key (tag 0: free); `more` is written after it
-    float lo, hi;                   // (lo > hi: not known yet, or not to be had here: see `why`)
+    float lo, hi;                   // (lo > hi: the CPU's)
 };
+constant uint READY = 1u << 30;     // (in `more`: its bounds are there)
+constant uint MIXED = 1u << 31;     // (its mix is asked for: they get no better after that)
 struct Asked {                      // what a last tick is waiting for
     uint at, more;                  // its place, and the second half of its key
     int shift;                      // what to add to the worth there
+    uint slot;                      // its stand
 };
+#ifndef SMALL
+#define SMALL 40                    // turns a side of a mix that is laid out whole
+#endif
+// What is known of a last tick from its place, and whether that will do: it is as good as exact, or on one side of the
+// window it was asked with.
+inline bool told(float lo, float hi, int shift, float2 window, thread float2& v) {
+    // (whole numbers stay exact; of the others the sum is off by half of its last place at most)
+    v = float2(lo, hi) + (float)shift;
+    if (lo != hi) v += float2(-1, 1) * ULP24 * 2 * abs(v);
+    return hi - lo <= 1.001e-3f || v.x >= window.y || v.y <= window.x;
+}
 constant uint KNOWN_TRIES = 32;
 
 kernel void wave_begin(device Wave& n [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
@@ -405,6 +422,9 @@ kernel void wave_begin(device Wave& n [[buffer(15)]], uint gid [[thread_position
     atomic_store_explicit(&n.n_wide, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_left, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_want, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_late, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_later, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_tiny, 0, memory_order_relaxed);
     n.done = 0;
     groups(n.g_clear, n.want_mask + 1);
 }
@@ -494,10 +514,12 @@ kernel void wave_dress(device const GState* states [[buffer(4)]],
     ulong tile[2];
     for (uint i = 0; i < 2; i++) {
         GFighter f = s.f[i];
+#ifndef AS_IT_IS
         f.state = IDLE;
         f.cd_move = 0;
         f.cd_dash = 0;
         for (int a = 0; a < NATK; a++) f.cd_attack[a] = 0;
+#endif
         d.f[i] = f;
         tile[i] = (ulong)(uchar)f.px << 16 | (ulong)(uchar)f.py << 8 | 255;
     }
@@ -548,6 +570,9 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
                       device Asked* asked [[buffer(16)]],
                       device const uint* plain [[buffer(17)]],
                       device const uint* plain_at [[buffer(18)]],
+                      device float2* worth [[buffer(2)]],
+                      device const float2* window [[buffer(20)]],
+                      device uint* late [[buffer(21)]],
                       uint id [[thread_position_in_grid]]) {
     if (id >= n.n) return;
     uint m = which[id], wx = world_x[m];
@@ -590,10 +615,11 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
         if (lives) shift += z == 0 ? o.hp[z] : -(int)o.hp[z];
         k = stir(k, (lives ? 0 : (ulong)o.hp[z]) | (out ? (ulong)(uchar)o.radius << 8 | (ulong)(uchar)at.x << 16 | (ulong)(uchar)at.y << 24 | (ulong)o.zone[z] << 32 | 1ul << 48 : 0));
     }
-    const uint tag = max((uint)(k >> 32), 1u), more = max((uint)k, 1u);
+    const uint tag = max((uint)(k >> 32), 1u), more = max((uint)k & (READY - 1), 1u);
     whys[id] = 0;
     asked[id].more = more;
     asked[id].shift = shift;
+    asked[id].slot = slot;
     uint at = (uint)(k >> 20) & n.known_mask;
     for (uint go = 0; go < KNOWN_TRIES; go++, at = (at + 1) & n.known_mask) {
         device Known& t = known[at];
@@ -603,6 +629,7 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
             // ours to solve
             atomic_store_explicit(&t.more, more, memory_order_relaxed);
             asked[id].at = at;
+            late[atomic_fetch_add_explicit(&n.n_late, 1, memory_order_relaxed)] = id;
             uint q = atomic_fetch_add_explicit(&n.n_new, 1, memory_order_relaxed);
             t.lo = 1;
             t.hi = 0;
@@ -614,43 +641,120 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
         }
         if (was != tag) continue;
         // (0: it is being written; `wave_tell` looks again)
-        uint other = atomic_load_explicit(&t.more, memory_order_relaxed);
-        if (other != more && other != 0) continue;
+        const uint other = atomic_load_explicit(&t.more, memory_order_relaxed), its = other & (READY - 1);
+        if (its != more && its != 0) continue;
+        float2 v;
+        if ((other & READY) != 0 && t.lo <= t.hi && told(t.lo, t.hi, shift, window[m], v)) {
+            worth[id] = v;
+            return;
+        }
         asked[id].at = at;
+        late[atomic_fetch_add_explicit(&n.n_late, 1, memory_order_relaxed)] = id;
         return;
     }
     whys[id] = F_NO_ROOM;
 }
 
-// What everybody waited for.
-kernel void wave_tell(device float2* worth [[buffer(2)]],
+// Those that waited for a new game. Where its bounds will not do, the first of them has its mix solved.
+kernel void wave_late(constant GRules* worlds [[buffer(0)]],
+                      device const uchar* walls [[buffer(1)]],
+                      device float2* worth [[buffer(2)]],
+                      device const uchar* los [[buffer(3)]],
+                      device const GState* states [[buffer(4)]],
                       device uint* whys [[buffer(5)]],
+                      device const GWay* ways [[buffer(6)]],
+                      device const uint* which [[buffer(7)]],
+                      device const uint* world_x [[buffer(8)]],
+                      device const GTurn* turns [[buffer(9)]],
+                      device const GStand* stands [[buffer(11)]],
+                      device GOpen* open [[buffer(13)]],
                       device Known* known [[buffer(14)]],
                       device Wave& n [[buffer(15)]],
                       device const Asked* asked [[buffer(16)]],
-                      uint id [[thread_position_in_grid]]) {
-    if (id >= n.n || asked[id].at == NONE32) return;
-    Asked a = asked[id];
-    device const Known& t = known[a.at];
-    float lo = t.lo, hi = t.hi;
-    if (atomic_load_explicit(&known[a.at].more, memory_order_relaxed) != a.more || !(lo <= hi)) {
-        // (bits 24 and up: how it was left, -hi)
-        whys[id] = F_CLAIM | (lo == 1 && hi <= 0 ? (uint)(-hi) << 24 : 1u << 31);
+                      device const uint* plain [[buffer(17)]],
+                      device const uint* plain_at [[buffer(18)]],
+                      device GOpen* wide [[buffer(19)]],
+                      device const float2* window [[buffer(20)]],
+                      device const uint* late [[buffer(21)]],
+                      device uint* later [[buffer(22)]],
+                      uint gid [[thread_position_in_grid]]) {
+    if (gid >= atomic_load_explicit(&n.n_late, memory_order_relaxed)) return;
+    const uint id = late[gid], m = which[id];
+    const Asked a = asked[id];
+    device Known& t = known[a.at];
+    const uint more = atomic_load_explicit(&t.more, memory_order_relaxed);
+    const float lo = t.lo, hi = t.hi;
+    float2 v;
+    if ((more & (READY - 1)) != a.more || (more & READY) == 0 || !(lo <= hi)) {
+        whys[id] = F_CLAIM;
         atomic_fetch_add_explicit(&n.n_left, 1, memory_order_relaxed);
         return;
     }
-    // (whole numbers stay exact; of the others the sum is off by half of its last place at most)
-    float2 v = float2(lo, hi) + (float)a.shift;
-    if (lo != hi) v += float2(-1, 1) * ULP24 * 2 * abs(v);
+    if (told(lo, hi, a.shift, window[m], v)) {
+        worth[id] = v;
+        return;
+    }
+    later[atomic_fetch_add_explicit(&n.n_later, 1, memory_order_relaxed)] = id;
+    if ((more & MIXED) != 0 || (atomic_fetch_or_explicit(&t.more, MIXED, memory_order_relaxed) & MIXED) != 0) return;
+    const uint wx = world_x[m];
+    const GStand p = stands[a.slot];
+    GReady o;
+    o.plain = plain_at[a.slot];
+    const Plain P{plain + o.plain, (uint)(p.a >> 32) & 255, (uint)(p.a >> 40) & 255};
+    wave_lay(o, worlds[wx & 127], walls, los, states[m], ways + (ulong)m * GP, (wx >> 8) & 1, p, P);
+    int most = 0;
+    for (uint z = 0; z < 2; z++) {
+        device const GTurn* l = turns + o.turns[z];
+        const ulong ok = P.bodies(z, o.can[z]);
+        const int all = (o.can[z] & CAN_SHOOT) != 0 ? o.nt[z] : z == 0 ? o.nb0 : o.nb1;
+        int c = 0;
+        for (int i = 0; i < all; i++) c += (int)((ok >> l[i].body) & 1);
+        most = max(most, c);
+    }
+    const bool small = most <= SMALL;
+    const uint q = atomic_fetch_add_explicit(small ? &n.n_open : &n.n_wide, 1, memory_order_relaxed);
+    if (q >= (small ? n.cap_open : n.cap_wide)) return;
+    device GOpen& to = small ? open[q] : wide[q];
+    to.game = a.at;
+    to.shift = a.shift;
+    to.g = o;
+}
+
+// And those that waited for a mix.
+kernel void wave_later(device float2* worth [[buffer(2)]],
+                       device uint* whys [[buffer(5)]],
+                       device const uint* which [[buffer(7)]],
+                       device const Known* known [[buffer(14)]],
+                       device Wave& n [[buffer(15)]],
+                       device const Asked* asked [[buffer(16)]],
+                       device const float2* window [[buffer(20)]],
+                       device const uint* later [[buffer(22)]],
+                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= atomic_load_explicit(&n.n_later, memory_order_relaxed)) return;
+    const uint id = later[gid];
+    const Asked a = asked[id];
+    device const Known& t = known[a.at];
+    float2 v;
+    if (!told(t.lo, t.hi, a.shift, window[which[id]], v)) {
+        // (its bounds hold, but they are not close enough)
+        whys[id] = F_CLAIM;
+        atomic_fetch_add_explicit(&n.n_left, 1, memory_order_relaxed);
+    }
     worth[id] = v;
 }
 
 kernel void wave_groups(device Wave& n [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
     groups(n.g_new, min(atomic_load_explicit(&n.n_new, memory_order_relaxed), n.cap_new));
+    groups(n.g_late, atomic_load_explicit(&n.n_late, memory_order_relaxed));
+    groups(n.g_later, atomic_load_explicit(&n.n_later, memory_order_relaxed));
+    groups(n.g_tiny, atomic_load_explicit(&n.n_tiny, memory_order_relaxed));
     // (a group each)
     n.g_open[0] = min(atomic_load_explicit(&n.n_open, memory_order_relaxed), n.cap_open);
     n.g_open[1] = 1;
     n.g_open[2] = 1;
+    n.g_wide[0] = min(atomic_load_explicit(&n.n_wide, memory_order_relaxed), n.cap_wide);
+    n.g_wide[1] = 1;
+    n.g_wide[2] = 1;
 }
 
 // 1. The best answer to a turn, the best to that, and so on (a lane a game): what a turn is sure of against every
@@ -661,7 +765,6 @@ kernel void wave_groups(device Wave& n [[buffer(15)]], uint gid [[thread_positio
 kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
                       device const uint2* ends [[buffer(10)]],
                       device const GOpen* fresh [[buffer(12)]],
-                      device GOpen* open [[buffer(13)]],
                       device Known* known [[buffer(14)]],
                       device Wave& n [[buffer(15)]],
                       device const uint* plain [[buffer(17)]],
@@ -728,18 +831,13 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
         hi = min(hi, v);
         if (lo == hi || i == was) break;
     }
-    if (odd) return;        // (the CPU's: its place says so)
-    if (lo == hi) {
-        device Known& t = known[fresh[id].game];
+    device Known& t = known[fresh[id].game];
+    // (odd: the CPU's)
+    if (!odd) {
         t.lo = lo - fresh[id].shift;
-        t.hi = lo - fresh[id].shift;
-        return;
+        t.hi = hi - fresh[id].shift;
     }
-    uint q = atomic_fetch_add_explicit(&n.n_open, 1, memory_order_relaxed);
-    if (q >= n.cap_open) return;
-    open[q] = fresh[id];
-    open[q].lo = lo;
-    open[q].hi = hi;
+    atomic_fetch_or_explicit(&t.more, READY, memory_order_relaxed);
 }
 
 // A mix is sure of no less, and no more, than this, with all rounding taken against it (`games.metal`).
@@ -886,7 +984,7 @@ struct Table {
 };
 struct Laid {
     threadgroup const Table* t;
-    inline float at(int i, int j) const thread {
+    inline int at(int i, int j) const thread {
         const int a = t->on[0][i], b = t->on[1][j];
         const uint h0 = a < 32 ? (t->hit[1][j] >> a) & 1 : 0, h1 = b < 32 ? (t->hit[0][i] >> b) & 1 : 0;
         const ulong odd = t->odd[a];
@@ -895,19 +993,369 @@ struct Laid {
         return v[h0] - v[2 + h1];
     }
 };
+constant int TINY = 8;
+#ifndef WGOES
+#define WGOES 99
+#endif
+template <int K, typename C>
+inline int few_alone(thread const C& a, int m, int n, float low, float top, float nudge, float from, thread float2& out) {
+    const float scale = top > low ? 1.0f / (top - low) : 1.0f;
+    float inv[K * K];
+    ushort I[K], J[K];
+    float have[K], pay[K], d[K];
+    uint in = 0;
+    int k = 0;
+    bool full = false;
+    for (int steps = 0; steps < 64; steps++) {
+        float best = -1e-6f; int q = -1, back = -1;
+        for (int j = 0; j < n; j++) {
+            float v = -1;
+            for (int r = 0; r < k; r++) v = fma(pay[r], FCELL(I[r], j), v);
+            if (v < best) { best = v; q = j; }
+        }
+        for (int r = 0; r < k; r++) if (pay[r] < best) { best = pay[r]; back = r; }
+        if (q < 0 && back < 0) break;
+        if (back >= 0) q = -1;
+        for (int r = 0; r < k; r++) {
+            float v = 0;
+            if (q >= 0) for (int c = 0; c < k; c++) v = fma(inv[r * K + c], FCELL(I[c], q), v);
+            else v = inv[r * K + back];
+            d[r] = v;
+        }
+        float ratio = INFINITY, ep = 0; int p = -1, r_ = -1;
+        for (int r = 0; r < k; r++) if (d[r] > 1e-5f) { const float v = max(have[r], 0.0f) / d[r]; if (v < ratio) { ratio = v; r_ = r; } }
+        for (int i = 0; i < m; i++) {
+            if ((in >> i) & 1) continue;
+            float v = q >= 0 ? FCELL(i, q) : 0, w = LIMIT(i);
+            for (int r = 0; r < k; r++) { const float c = FCELL(i, J[r]); v = fma(-c, d[r], v); w = fma(-c, have[r], w); }
+            if (v > 1e-5f) { w = max(w, 0.0f) / v; if (w < ratio) { ratio = w; p = i; ep = v; } }
+        }
+        if (p < 0 && r_ < 0) break;
+        if (p >= 0) {
+            float h[K];
+            for (int c = 0; c < k; c++) { float v = 0; for (int r = 0; r < k; r++) v = fma(FCELL(p, J[r]), inv[r * K + c], v); h[c] = v; }
+            if (q >= 0) {
+                if (k == K) { full = true; break; }
+                const float f = 1.0f / ep;
+                for (int r = 0; r < k; r++) for (int c = 0; c < k; c++) inv[r * K + c] = fma(d[r] * f, h[c], inv[r * K + c]);
+                for (int r = 0; r < k; r++) { inv[r * K + k] = -d[r] * f; inv[k * K + r] = -h[r] * f; }
+                inv[k * K + k] = f;
+                I[k] = p; J[k] = q; k++;
+            } else {
+                const float f = 1.0f / h[back];
+                for (int r = 0; r < k; r++) {
+                    const float v = inv[r * K + back] * f;
+                    for (int c = 0; c < k; c++) if (c != back) inv[r * K + c] = fma(-h[c], v, inv[r * K + c]);
+                    inv[r * K + back] = v;
+                }
+                in &= ~(1u << I[back]);
+                I[back] = p;
+            }
+            in |= 1u << p;
+        } else if (q >= 0) {
+            const float f = 1.0f / d[r_];
+            for (int c = 0; c < k; c++) {
+                const float v = inv[r_ * K + c] * f;
+                for (int r = 0; r < k; r++) if (r != r_) inv[r * K + c] = fma(-d[r], v, inv[r * K + c]);
+                inv[r_ * K + c] = v;
+            }
+            J[r_] = q;
+        } else {
+            const float f = 1.0f / inv[r_ * K + back];
+            for (int r = 0; r < k; r++) if (r != r_) {
+                const float v = inv[r * K + back] * f;
+                for (int c = 0; c < k; c++) if (c != back) inv[r * K + c] = fma(-v, inv[r_ * K + c], inv[r * K + c]);
+            }
+            in &= ~(1u << I[back]);
+            k--;
+            for (int c = 0; c <= k; c++) inv[r_ * K + c] = inv[k * K + c];
+            for (int r = 0; r < k; r++) inv[r * K + back] = inv[r * K + k];
+            I[back] = I[k]; J[r_] = J[k];
+        }
+        for (int r = 0; r < k; r++) { float v = 0, w = 0; for (int c = 0; c < k; c++) { v = fma(inv[r * K + c], LIMIT(I[c]), v); w += inv[c * K + r]; } have[r] = v; pay[r] = w; }
+    }
+    // (the inverse is off by what the steps have rounded: put right from the cells)
+    for (int again = 0; again < 2; again++) {
+        float off[K * K];           // 1 - cells * inverse
+        for (int r = 0; r < k; r++) {
+            for (int c = 0; c < k; c++) off[r * K + c] = r == c ? 1 : 0;
+            for (int l = 0; l < k; l++) { const float b = FCELL(I[r], J[l]); for (int c = 0; c < k; c++) off[r * K + c] = fma(-b, inv[l * K + c], off[r * K + c]); }
+        }
+        for (int r = 0; r < k; r++) {
+            float b[K];
+            for (int c = 0; c < k; c++) b[c] = inv[r * K + c];
+            for (int c = 0; c < k; c++) { float v = b[c]; for (int l = 0; l < k; l++) v = fma(b[l], off[l * K + c], v); inv[r * K + c] = v; }
+        }
+    }
+    for (int r = 0; r < k; r++) { float v = 0, w = 0; for (int c = 0; c < k; c++) { v += inv[r * K + c]; w += inv[c * K + r]; } have[r] = v; pay[r] = w; }
+    float sx = 0, sy = 0; int kx = 0, ky = 0;
+    for (int r = 0; r < k; r++) { have[r] = max(have[r], 0.0f); pay[r] = max(pay[r], 0.0f); sx += pay[r]; sy += have[r]; kx += pay[r] > 0; ky += have[r] > 0; }
+    float lo = INFINITY, hi = -INFINITY;
+    for (int j = 0; j < n; j++) { float v = 0; for (int r = 0; r < k; r++) v = fma(pay[r], a.at(I[r], j) - low, v); lo = min(lo, v); }
+    for (int i = 0; i < m; i++) { float v = 0; for (int r = 0; r < k; r++) v = fma(have[r], a.at(i, J[r]) - low, v); hi = max(hi, v); }
+    out = float2(mix_down(lo, sx, kx, low), mix_up(hi, sy, ky, low));
+    return full ? 1 : 0;
+}
+
+template <int S> struct Whole {
+    threadgroup const short* c;
+    inline int at(int i, int j) const thread { return c[i * S + j]; }
+};
+// what is left of a table
+template <typename A> struct Rest {
+    A a;
+    threadgroup const uchar* rows, * cols;
+    inline int at(int i, int j) const thread { return a.at(rows[i], cols[j]); }
+};
+// A turn that does nowhere better than another is not needed (of two alike the first stays), and without it others are
+// not either: a table of 20 by 20 mostly comes down to 2 by 2, or to one cell. What does nowhere better adds up to no
+// more, however the cells are weighed: four such sums tell most pairs apart before any cell is looked at.
+inline bool all_of(bool4 b) { return all(b); }
+template <typename A> inline void needless(thread const A& a, threadgroup uchar* rows, threadgroup uchar* cols, threadgroup int4* sum, thread int* k, uint lane, int goes = 99) {
+    threadgroup uchar* const of[2] = {rows, cols};
+    int same = 0;
+    for (int z = 0, go = 0; same < 2 && k[0] * k[1] > 1 && go < goes; z ^= 1, go++) {
+        const int all = k[z], over = k[1 - z];
+        for (int i = (int)lane; i < all; i += 32) {
+            const int own = of[z][i];
+            int4 v = 0;
+            for (int j = 0; j < over; j++) {
+                const int q = of[1 - z][j];
+                v += (z == 0 ? a.at(own, q) : -a.at(q, own)) * int4(1, 1 + (q * 7919 & 0x1FFF), 1 + (q * 5381 + 977 & 0x1FFF), 1 + (q * 3571 + 4801 & 0x1FFF));
+            }
+            sum[i] = v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        uint4 gone = uint4(0);
+        for (int i = (int)lane; i < all; i += 32) {
+            const int own = of[z][i];
+            const int4 mine = sum[i];
+            bool out = false;
+            for (int o = 0; o < all && !out; o++) {
+                const int4 d = sum[o] - mine;
+                if (o == i || any(d < 0) || (o > i && all_of(d == 0))) continue;
+                const int b = of[z][o];
+                bool worse = false;
+                for (int j = 0; j < over && !worse; j++) {
+                    const int q = of[1 - z][j];
+                    worse = z == 0 ? a.at(b, q) < a.at(own, q) : a.at(q, b) > a.at(q, own);
+                }
+                out = !worse;
+            }
+            if (out) gone[i >> 5] |= 1u << (i & 31);
+        }
+        gone = simd_or(gone);
+        const int less = (int)(popcount(gone.x) + popcount(gone.y) + popcount(gone.z) + popcount(gone.w));
+        same = less == 0 ? same + 1 : 0;
+        if (less == 0) continue;
+        uchar mine[4];
+        for (int i = (int)lane, h = 0; i < all; i += 32, h++) mine[h] = of[z][i];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = (int)lane, h = 0; i < all; i += 32, h++) {
+            if (((gone[i >> 5] >> (i & 31)) & 1) != 0) continue;
+            int at = (i & 31) - (int)popcount(gone[i >> 5] & ((1u << (i & 31)) - 1));
+            for (int w = 0; w < i >> 5; w++) at += 32 - (int)popcount(gone[w]);
+            of[z][at] = mine[h];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        k[z] = all - less;
+    }
+}
+// what one turn is sure of, and the least and the most there is
+template <typename A> inline void sure_of(thread const A& a, int m, int n, uint lane, thread float& lo, thread float& hi, thread float& least, thread float& top) {
+    for (int i = (int)lane; i < m; i += 32) {
+        float v = INFINITY;
+        for (int j = 0; j < n; j++) v = min(v, (float)a.at(i, j));
+        lo = max(lo, v);
+        least = min(least, v);
+    }
+    for (int j = (int)lane; j < n; j += 32) {
+        float v = -INFINITY;
+        for (int i = 0; i < m; i++) v = max(v, (float)a.at(i, j));
+        hi = min(hi, v);
+        top = max(top, v);
+    }
+    lo = simd_max(lo);
+    least = simd_min(least);
+    hi = simd_min(hi);
+    top = simd_max(top);
+}
+// (a tiny difference between the turns' limits keeps the steps from going round; with another one what went wrong mostly
+// goes right)
+#ifndef NUDGES
+#define NUDGES 1e-4f, 1e-5f, 3e-5f, 3e-6f
+#endif
+inline void mix_put(float2 v, int shift, device Known& to) {
+    v -= (float)shift;
+    if (v.x != v.y) v += float2(-1, 1) * ULP24 * 2 * (abs(v) + abs((float)shift));
+    to.lo = max(to.lo, v.x);
+    to.hi = min(to.hi, v.y);
+}
+template <typename A> inline void mix_of(thread const A& a, int m, int n, int shift, device Known& to, uint lane) {
+    float lo = -INFINITY, hi = INFINITY, least = INFINITY, top = -INFINITY;
+    sure_of(a, m, n, lane, lo, hi, least, top);
+    const float nudges[4] = {NUDGES};
+    float2 v = float2(lo, hi);
+    for (int go = 0; go < 4 && !(v.y - v.x <= 1e-3f); go++) {
+        float2 u;
+        few<16>(a, m, n, least, top, nudges[go], 0.1f + 0.37f * go, lane, u);
+        // (each bound holds on its own)
+        v = float2(max(v.x, u.x), min(v.y, u.y));
+    }
+    if (lane == 0) mix_put(v, shift, to);
+}
+
+// What is left when it is small, for a lane on its own.
+struct GTiny {
+    uint game;
+    int shift;
+    ushort m, n;
+    short c[TINY * TINY];
+};
+template <typename A> inline void rest_of(thread const Rest<A>& a, int m, int n, int shift, uint game, device Known* known, device GTiny* tiny, device atomic_uint* n_tiny, uint lane) {
+    if (m > TINY || n > TINY) {
+        mix_of(a, m, n, shift, known[game], lane);
+        return;
+    }
+    if (m * n == 1) {
+        if (lane == 0) mix_put(float2(a.at(0, 0)), shift, known[game]);
+        return;
+    }
+    uint q = 0;
+    if (lane == 0) q = atomic_fetch_add_explicit(n_tiny, 1, memory_order_relaxed);
+    q = simd_broadcast_first(q);
+    device GTiny& to = tiny[q];
+    for (int c = (int)lane; c < m * n; c += 32) to.c[c] = (short)a.at(c / n, c % n);
+    if (lane == 0) {
+        to.game = game;
+        to.shift = shift;
+        to.m = (ushort)m;
+        to.n = (ushort)n;
+    }
+}
+struct Tiny {
+    thread const short* c;
+    int n;
+    inline int at(int i, int j) const thread { return c[i * n + j]; }
+};
+kernel void wave_tiny(device Known* known [[buffer(14)]],
+                      device const Wave& n [[buffer(15)]],
+                      device const GTiny* tiny [[buffer(20)]],
+                      uint id [[thread_position_in_grid]]) {
+    if (id >= atomic_load_explicit(&n.n_tiny, memory_order_relaxed)) return;
+    device const GTiny& t = tiny[id];
+    short c[TINY * TINY];
+    const int m = t.m, nn = t.n;
+    int least = 1000, top = -1000, lo = -1000, hi = 1000;
+    for (int i = 0; i < m; i++) {
+        int v = 1000;
+        for (int j = 0; j < nn; j++) {
+            const int x = t.c[i * nn + j];
+            c[i * nn + j] = (short)x;
+            v = min(v, x);
+            top = max(top, x);
+        }
+        lo = max(lo, v);
+        least = min(least, v);
+    }
+    for (int j = 0; j < nn; j++) {
+        int v = -1000;
+        for (int i = 0; i < m; i++) v = max(v, (int)c[i * nn + j]);
+        hi = min(hi, v);
+    }
+    const Tiny a{c, nn};
+    const float nudges[4] = {NUDGES};
+    float2 v = float2(lo, hi);
+    for (int go = 0; go < 4 && !(v.y - v.x <= 1e-3f); go++) {
+        float2 u;
+        few_alone<TINY>(a, m, nn, least, top, nudges[go], 0.1f + 0.37f * go, u);
+        v = float2(max(v.x, u.x), min(v.y, u.y));
+    }
+    mix_put(v, t.shift, known[t.game]);
+}
+
+// Those of up to SMALL turns a side: the room a group takes says how many the GPU has under way at once, and this takes
+// 4 KB, not 30.
 kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
                      device const uint2* ends [[buffer(10)]],
                      device const GOpen* open [[buffer(13)]],
                      device Known* known [[buffer(14)]],
+                     device Wave& count [[buffer(15)]],
                      device const uint* plain [[buffer(17)]],
+                     device GTiny* tiny [[buffer(20)]],
                      uint id [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup Table T;
+    threadgroup short C[SMALL * SMALL];
+    threadgroup short2 u[2][BODS];
+    threadgroup uint hit[2][SMALL];
+    threadgroup uchar on[2][SMALL], of[2][SMALL];
+    threadgroup int4 sum[SMALL];
     device const GOpen& w = open[id];
     GReady o = w.g;
     thread const GReady* g = &o;
     const Plain P{plain + o.plain, o.nb0, o.nb1};
-    device Known& to = known[w.game];
+    int k[2];
+    bool bad = false;
+    for (int z = 0; z < 2; z++) {
+        for (int b = (int)lane; b < (z == 0 ? o.nb0 : o.nb1); b += 32) u[z][b] = plain_worth(g, P.one(z, b), z, bad);
+        device const GTurn* l = turns + o.turns[z];
+        const ulong ok = P.bodies(z, o.can[z]);
+        const int all = (o.can[z] & CAN_SHOOT) != 0 ? o.nt[z] : z == 0 ? o.nb0 : o.nb1;
+        int c = 0;
+        for (int i = 0; i < all; i++) {
+            const uint body = l[i].body;
+            if (((ok >> body) & 1) == 0) continue;
+            if (c < SMALL && (c & 31) == (int)lane) {
+                GTurn t = l[i];
+                hit[z][c] = t.shot < 0 ? 0 : mask_of(t);
+                on[z][c] = (uchar)body;
+                of[z][c] = (uchar)c;
+            }
+            c++;
+        }
+        k[z] = min(c, SMALL);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const int m = k[0], n = k[1];
+    device const uint2* e = ends + o.ends;
+    int was = -1;
+    ulong odd = 0;
+    for (int c = (int)lane; c < m * n; c += 32) {
+        const int i = c / n, j = c - i * n, a = on[0][i], b = on[1][j];
+        const uint h0 = a < 32 ? (hit[1][j] >> a) & 1 : 0, h1 = b < 32 ? (hit[0][i] >> b) & 1 : 0;
+        if (a != was) { odd = P.odd(a); was = a; }
+        int v;
+        if (((odd >> b) & 1) == 0) v = u[0][a][h0] - u[1][b][h1];
+        else {
+            const uint2 q = e[a * o.nb1 + b];
+            const int us = left_of(g, q.x, q.y, 0, bad), them = left_of(g, q.y, q.x, 1, bad);
+            v = worth_of(us - (h0 != 0 ? g->hurt[(q.y & E_POWER) != 0 ? 1 : 0] : 0), g->win) - worth_of(them - (h1 != 0 ? g->hurt[(q.x & E_POWER) != 0 ? 1 : 0] : 0), g->win);
+        }
+        C[i * SMALL + j] = (short)v;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_any(bad)) return;
+    const Whole<SMALL> A{C};
+    needless(A, of[0], of[1], sum, k, lane);
+    rest_of(Rest<Whole<SMALL>>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane);
+}
+
+kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
+                     device const uint2* ends [[buffer(10)]],
+                     device const GOpen* open [[buffer(19)]],
+                     device Known* known [[buffer(14)]],
+                     device Wave& count [[buffer(15)]],
+                     device const uint* plain [[buffer(17)]],
+                     device GTiny* tiny [[buffer(20)]],
+                     uint id [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup Table T;
+    threadgroup uchar of[2][TURNS];
+    threadgroup int4 sum[TURNS];
+    device const GOpen& w = open[id];
+    GReady o = w.g;
+    thread const GReady* g = &o;
+    const Plain P{plain + o.plain, o.nb0, o.nb1};
     const ulong ok1 = P.bodies(1, o.can[1]), ok0 = P.bodies(0, o.can[0]);
     int nt[2];
     bool bad = false;
@@ -930,10 +1378,7 @@ kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
         nt[z] = c;
     }
     const int m = nt[0], n = nt[1];
-    if (m > TURNS || n > TURNS) {
-        if (lane == 0) to.hi = -1;
-        return;
-    }
+    if (m > TURNS || n > TURNS) return;
     uchar2 mine[ODDS / 32];
     int c = 0, has = 0;
     ulong rows = P.odd_ours();
@@ -954,10 +1399,7 @@ kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
         }
         c += all;
     }
-    if (c > ODDS) {
-        if (lane == 0) to.hi = -2;
-        return;
-    }
+    if (c > ODDS) return;
     device const uint2* e = ends + o.ends;
     for (int k = 0; k < has; k++) {
         const uint2 v = e[(int)mine[k].x * o.nb1 + mine[k].y];
@@ -965,59 +1407,11 @@ kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
         T.val[k * 32 + (int)lane] = short4(worth_of(us, g->win), worth_of(us - g->hurt[(v.y & E_POWER) != 0 ? 1 : 0], g->win), worth_of(them, g->win), worth_of(them - g->hurt[(v.x & E_POWER) != 0 ? 1 : 0], g->win));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_any(bad)) {
-        if (lane == 0) to.hi = -3;
-        return;
-    }
+    if (simd_any(bad)) return;
     const Laid A{&T};
-    // what each turn is sure of, the least and the most
-    float lo = -INFINITY, hi = INFINITY, least = INFINITY, top = -INFINITY;
-    for (int i = (int)lane; i < m; i += 32) {
-        float v = INFINITY;
-        for (int j = 0; j < n; j++) v = min(v, A.at(i, j));
-        lo = max(lo, v);
-        least = min(least, v);
-    }
-    lo = simd_max(lo);
-    least = simd_min(least);
-    for (int j = (int)lane; j < n; j += 32) {
-        float v = -INFINITY;
-        for (int i = 0; i < m; i++) v = max(v, A.at(i, j));
-        hi = min(hi, v);
-        top = max(top, v);
-    }
-    hi = simd_min(hi);
-    top = simd_max(top);
-    if (lo == hi) {
-        if (lane == 0) {
-            to.lo = lo - w.shift;
-            to.hi = lo - w.shift;
-        }
-        return;
-    }
-    // (a tiny difference between the turns' limits keeps the steps from going round; with another one what went wrong mostly goes right)
-    #ifndef NUDGES
-#define NUDGES 1e-4f, 1e-5f, 3e-5f, 3e-6f
-#endif
-    const float nudges[4] = {NUDGES};
-    float2 v = float2(lo, hi);
-    int left = 0;
-    for (int go = 0; go < 4 && !(v.y - v.x <= 1e-3f); go++) {
-        float2 u;
-        left = 4 + go * 2 + few<16>(A, m, n, least, top, nudges[go], 0.1f + 0.37f * go, lane, u);
-        // (each bound holds on its own)
-        v = float2(max(v.x, u.x), min(v.y, u.y));
-    }
-    if (lane != 0) return;
-    if (!(v.y - v.x <= 1e-3f)) {
-        to.hi = -left;
-#if defined(HALT) && HALT == 20
-        to.lo = v.x - w.shift; to.hi = v.y - w.shift;
-#endif
-        return;
-    }
-    v -= (float)w.shift;
-    v += float2(-1, 1) * ULP24 * 2 * (abs(v) + abs((float)w.shift));
-    to.lo = v.x;
-    to.hi = v.y;
+    for (int i = (int)lane; i < max(m, n); i += 32) of[0][i] = of[1][i] = (uchar)i;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    int k[2] = {m, n};
+    needless(A, of[0], of[1], sum, k, lane, WGOES);
+    rest_of(Rest<Laid>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane);
 }

@@ -313,8 +313,8 @@ kernel void stand_bodies(constant GRules* worlds [[buffer(0)]],
         bool bad = c.flags != 0 || in.f[i].alive == 0 || lost > 255 || lost >= c.R->max_hp || packs > 3 || late > 1 || before > 63;
         bad = bad || (!dash && imax_(iabs_(dx), iabs_(dy)) > 7);
         uint e = (uint)(lost & 255) | (uint)(packs & 3) << 8 | where_to(dx, dy, bad) | (uint)(before & 63) << 22;
-        // (one pushed onto power has it from the next tick on)
-        if (in.f[i].power_until != NO_BUFF || power != 0) e |= E_POWER;
+        // (one pushed onto power has it too: shots come down after the pushes, and with it)
+        if (in.f[i].power_until != NO_BUFF || power != 0 || c.s.f[i].power_until != NO_BUFF) e |= E_POWER;
         if (late != 0) e |= E_LATE;
         if (dash) e |= E_DASH;
         if (bad) e |= E_BAD;

@@ -1,6 +1,7 @@
 # The kernels for a wave of last ticks (src/rows.metal), in order. kernel, how many (a number; W+byte or T+byte: groups of 32 as
 # written there by a kernel before it; want, ask: all slots of that table), then place=buffer
-# in: states, ways, which, world_x, and `n` in wave. out: worth, whys. kept from wave to wave: bodies turns sides heads stands stand_ends plain plain_at plain_n known
+# in: states, ways, which, world_x, window (a, b by state number: bounds with lo >= b or hi <= a will do; -inf, inf: the exact worth),
+# and `n` in wave. out: worth (lo, hi), whys (0: fine). kept from wave to wave: bodies turns sides heads stands stand_ends plain plain_at plain_n known
 wave_begin 1 15=wave
 line_clear W+104 13=want_tab
 wave_want W+36 0=rules 4=states 7=which 8=world_x 11=stands 13=want_tab 15=wave 16=waits 18=plain_at 20=want
@@ -22,9 +23,13 @@ sides_put T+128 8=bodies 9=turns 10=made 12=needs 13=found 15=shots 16=nodes 18=
 stands_put T+372 10=made 11=stands 16=nodes 17=keys 18=lines 19=cell_line 22=game_miss 23=sides 24=heads 26=trip 27=misses
 wave_plain W+116 8=bodies 9=turns 10=stand_ends 11=stands 12=keys 17=plain 18=plain_at 19=plain_n
 END
-wave_look W+36 0=rules 1=walls 3=los 4=states 5=whys 6=ways 7=which 8=world_x 11=stands 12=fresh 14=known 15=wave 16=waits 17=plain 18=plain_at
+wave_look W+36 0=rules 1=walls 2=worth 3=los 4=states 5=whys 6=ways 7=which 8=world_x 11=stands 12=fresh 14=known 15=wave 16=waits 17=plain 18=plain_at 20=window 21=late
 wave_groups 1 15=wave
-wave_sure W+48 9=turns 10=stand_ends 12=fresh 13=open 14=known 15=wave 17=plain
+wave_sure W+48 9=turns 10=stand_ends 12=fresh 14=known 15=wave 17=plain
+wave_late W+140 0=rules 1=walls 2=worth 3=los 4=states 5=whys 6=ways 7=which 8=world_x 9=turns 11=stands 13=open 14=known 15=wave 16=waits 17=plain 18=plain_at 19=wide 20=window 21=late 22=later
 wave_groups 1 15=wave
-wave_mix W+60 9=turns 10=stand_ends 13=open 14=known 17=plain
-wave_tell W+36 2=worth 5=whys 14=known 15=wave 16=waits
+wave_mix W+60 9=turns 10=stand_ends 13=open 14=known 15=wave 17=plain 20=tiny
+wave_wide W+72 9=turns 10=stand_ends 14=known 15=wave 17=plain 19=wide 20=tiny
+wave_groups 1 15=wave
+wave_tiny W+164 14=known 15=wave 20=tiny
+wave_later W+152 2=worth 5=whys 7=which 14=known 15=wave 16=waits 20=window 22=later
