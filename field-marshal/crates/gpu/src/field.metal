@@ -192,11 +192,19 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
     out = (Chance)min(ceil(most / whole + 0.3f), (float)TWICE);
 }
 
-// What a cell is worth to side `z`: for sure, what it can hope for, and likely (`wv_likely`).
-inline float3 fl_worth(WvCell o, int z, device const float2* bounds, device const float2* ests) {
+// What a cell is worth to side `z`: for sure, what it can hope for, and likely (`wv_likely`). `goal`: what the sides hope for where nobody
+// has tried; `rate`: the other side's hope counts, not what is known.
+inline float3 fl_worth(WvCell o, int z, device const float2* bounds, device const float2* ests, float2 goal, bool rate) {
     if (o.child == NONE) return z == 0 ? o.gain : -o.gain;
     if (o.child >= LATER) return float3(-1000, o.gain, o.gain);
-    const float2 b = bounds[o.child], e = clamp(ests[o.child], b.x, b.y);
+    const float2 b = bounds[o.child];
+    float2 e = ests[o.child];
+    const bool2 open = bool2(untried(e.x), untried(e.y));
+    e = clamp(select(e, goal - (float)o.gain, open), b.x, b.y);
+    if (!rate && b.y - b.x > 0.004f) {
+        if (z == 0 && open.x) return float3(b.x + o.gain, e.y + o.gain, -1e12f);
+        if (z == 1 && open.y) return float3(-(b.y + o.gain), -(e.x + o.gain), -1e12f);
+    }
     return z == 0 ? float3(b.x, e.y, e.x) + o.gain : -(float3(b.y, e.x, e.y) + o.gain);
 }
 
@@ -332,7 +340,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     // What there is to spare: a plan that takes no more is good enough, and the first such one is taken, so that few serve all.
     float spare = 0;
     for (int i = 0; i < WG && fine_col; i++) {
-        if (p[i] != 0) spare += p[i] * fl_worth(cells[strip[i] + col], z, bounds, ests).y;
+        if (p[i] != 0) spare += p[i] * fl_worth(cells[strip[i] + col], z, bounds, ests, float2(q.a, q.b), rate).y;
     }
     spare = max(spare / sum - goal, 0.0f);
     // `v`: what it comes to for sure, and likely: when all is proven that seems to be so
@@ -388,7 +396,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                     a = cells[strip[i] + few + e];
                     if (a.gain != o.gain || (a.child != NONE && a.child >= LATER)) continue;
                 }
-                const float3 w = fl_worth(a, z, bounds, ests);
+                const float3 w = fl_worth(a, z, bounds, ests, float2(q.a, q.b), rate);
                 // (another shot's plan only once it is one: before that nobody knows where it leads)
                 if (w.y <= top.y || (e >= 0 && w.y - w.x > wv_eps(h, r))) continue;
                 tried++;
@@ -423,7 +431,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                 if (a.child == LATER) {
                     there = false;
                 } else if (a.child == NONE || a.child < LATER) {
-                    const float3 w = fl_worth(a, z, bounds, ests);
+                    const float3 w = fl_worth(a, z, bounds, ests, float2(q.a, q.b), rate);
                     if (w.y > top.y || (w.y == top.y && w.x > top.x)) {
                         who = self;
                         top = w;

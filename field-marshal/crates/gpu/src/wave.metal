@@ -24,6 +24,9 @@ constant uint BAD = 0xFFFFFFFE, WAITS = 0xFFFFFFFD;
 // the same body without a shot in the air)
 constant uint LATER = 0xFFFFFFFC;
 constant float FULL = 30000;
+// (of `ests`: nobody has tried yet)
+#define UNTRIED 20000.0f
+inline bool untried(float e) { return abs(e) > 0.5f * UNTRIED; }
 
 struct WvF {
     short hp, state_end, outside, power;
@@ -363,10 +366,10 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
         float a = asks[i].aim, b = a;
         if (lo >= a - eps) {
             a = lo;
-            b = max(lo + 2 * eps, min(ests[i].y, hi));
+            b = max(lo + 2 * eps, min(untried(ests[i].y) ? lo + 0.5f : ests[i].y, hi));
         } else if (hi <= a + eps) {
             b = hi;
-            a = min(hi - 2 * eps, max(ests[i].x, lo));
+            a = min(hi - 2 * eps, max(untried(ests[i].x) ? hi - 0.5f : ests[i].x, lo));
         }
         atomic_store_explicit(&asks[i].a, (int)(clamp(a, -FULL, FULL) * 65536), memory_order_relaxed);
         atomic_store_explicit(&asks[i].b, (int)(clamp(b, -FULL, FULL) * 65536), memory_order_relaxed);
@@ -457,12 +460,14 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         q.firm[0] = q.firm[1] = 0;
     }
     q.now += 1;
-    // It is to be proven that it is worth `b` at least, or `a` at most: by the side that hopes for it, by the likely one if both do. If
+    // It is to be proven that it is worth `b` at least, or `a` at most: by the side that hopes for it, if both do by the one whose
+    // guess has come to as much before, or the one that was thought to when it was asked for. If
     // neither has a guess that could do it, both look for a better one.
     const bool ours = min(q.hope[0], v.y) >= b - eps, theirs = max(q.hope[1], v.x) <= a + eps;
-    const float2 e = clamp(ests[id], v.x, v.y);
+    const float2 e = ests[id];
+    const float aim = clamp(asks[id].aim, v.x, v.y);
     // (what is proven but for the last bit needs no more work)
-    const bool up = v.y <= a + 2 * eps ? true : v.x >= b - 2 * eps ? false : e.x + e.y >= a + b;
+    const bool up = v.y <= a + 2 * eps ? true : v.x >= b - 2 * eps ? false : !untried(e.x) && e.x >= b - eps ? true : !untried(e.y) && e.y <= a + eps ? false : 2 * aim >= a + b;
     q.made = 1 | (ours == theirs ? (ours ? (up ? 2 : 4) : 6) : ours ? 2 : 4);
     for (int z = 0; z < 2; z++) {
         if (!((q.made >> (1 + z)) & 1)) continue;

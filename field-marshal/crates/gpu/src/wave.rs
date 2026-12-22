@@ -357,6 +357,9 @@ pub fn turn(e: &Engine, t: u32) -> RawTurn {
     RawTurn { mv: if (1..=8).contains(&b) { DirIn::Dir(b - 1) } else { DirIn::None }, dash: if b >= 9 { DirIn::Dir(b - 9) } else { DirIn::None }, attack, ..RawTurn::IDLE }
 }
 
+/// (of what a position is likely to be worth: nobody has tried)
+const UNTRIED: f32 = 20000.0;
+
 impl LastGpu {
     /// Makes room and puts the positions there, all with `depth` ticks to go.
     pub fn wave_open(&mut self, room: Room, all: &[(WvState, u128)], depth: u32, eps: f32, tries: u32) {
@@ -401,7 +404,7 @@ impl LastGpu {
             self.buf_of::<WvState>(0, V_STATES, n)[i] = *s;
             self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node::default();
             self.buf_of::<[f32; 2]>(0, V_BOUNDS, n)[i] = [-1000.0, 1000.0];
-            self.buf_of::<[f32; 2]>(0, V_ESTS, n)[i] = [0.0; 2];
+            self.buf_of::<[f32; 2]>(0, V_ESTS, n)[i] = [-UNTRIED, UNTRIED];
             self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes)[i] = [i32::MAX as u32, i32::MIN as u32, 0, 0];
             // (two of them can be the same: each is worked out by itself, and nothing leads to them)
             self.buf_of::<[u64; 2]>(0, V_KEYS, n)[i] = [(k >> 64) as u64, *k as u64];
@@ -606,7 +609,13 @@ impl LastGpu {
     }
     fn est(&self, i: u32) -> f32 {
         let e = self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize];
-        (e[0] + e[1]) * 0.5
+        let aim = f32::from_bits(self.buf_of::<[u32; 4]>(0, V_ASKS, i as usize + 1)[i as usize][3]);
+        match (e[0] > -0.5 * UNTRIED, e[1] < 0.5 * UNTRIED) {
+            (true, true) => (e[0] + e[1]) * 0.5,
+            (true, false) => e[0],
+            (false, true) => e[1],
+            _ => aim,
+        }
     }
     /// What the waves came to at a position: what it is likely to be worth, and the turns of each side's last mix.
     pub fn wave_plan(&self, i: u32) -> Option<(f32, [Vec<u32>; 2])> {
