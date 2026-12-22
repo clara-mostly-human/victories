@@ -103,7 +103,7 @@ struct WAsk {
     uint first_turn;
     uint level;                   // (of `wave_split` and `wave_up`)
     uint away, late;              // the Neural Engine's places to fill, and to empty
-    uint spare[3];
+    uint x_row, y_row, spare;     // numbers from one board to the next there, in and out
     uint into[PLACES_MOST], from[PLACES_MOST];
 };
 #define A_SPLIT 0                 /* and one for every level more */
@@ -118,8 +118,7 @@ struct WAsk {
 #define A_LEARN 20
 #define A_BACK 21
 #define A_UP 22                   /* and one for every level more */
-#define A_SEND (A_UP + LEVELS)
-#define A_ALL (A_SEND + 1)
+#define A_ALL (A_UP + LEVELS)
 struct WCount {
     // the store
     uint nodes, grown, acts, rows;       // `rows`: boards the network has read since the start; the last `ring` of them are there
@@ -266,7 +265,6 @@ inline void wave_open(thread const Wave& t) {
     args_to(N.args[A_SECOND], H2 / 32, 0);
     args_to(N.args[A_THIRD], OUT / 24, 0);
     args_to(N.args[A_LEARN], 0, 1);
-    args_to(N.args[A_SEND], 0, 1);
     args_to(N.args[A_BACK], 0, 1);
     if (wide == 0) return;
     device const WNode& d = t.nodes[t.A->root];
@@ -761,7 +759,6 @@ inline void wave_read(thread const Wave& t, thread const World& c, uint v, devic
     if (t.N->may != 0) {
         uint a = aadd(&t.N->away, 1);
         if (a < t.N->may) {
-            if ((a & 31) == 0) aadd(&t.N->args[A_SEND][0], 1);
             aadd(&t.nodes[t.lines[t.leaf[k]].id].spare, 1);
             t.away_view[a] = v;
             t.leaf_row[v] = AWAY_ROW | a;

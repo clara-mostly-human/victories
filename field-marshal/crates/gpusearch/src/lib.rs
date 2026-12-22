@@ -16,6 +16,8 @@ pub mod flow;
 pub mod game;
 #[cfg(gpusearch)]
 pub mod gpu;
+#[cfg(gpusearch)]
+pub mod ocean;
 pub mod tree;
 pub mod turns;
 pub mod wave;
