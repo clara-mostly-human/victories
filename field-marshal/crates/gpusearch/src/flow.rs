@@ -287,6 +287,9 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// A batch is handed over with at least so many positions while the core has other lines to walk:
+    /// a hand-over costs it as much time as 20 lines do, however few it holds. 1: at once.
+    pub few: u32,
 }
 
 // The C++ side is owned by the `Flow` alone.
@@ -313,7 +316,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0, few: 1 }
     }
 
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
@@ -555,7 +558,7 @@ impl<C: Chip> Flow<C> {
                 }
                 continue;
             }
-            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 {
+            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } >= self.few.max(1) {
                 if self.least > 0.0 {
                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
