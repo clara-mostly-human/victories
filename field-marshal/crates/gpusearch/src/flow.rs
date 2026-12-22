@@ -112,6 +112,12 @@ pub fn buckets(n: usize) -> usize {
 extern "C" {
     fn gs_flow(how: *const FlowHow, nodes: *mut GNode, pos: *mut GPos, acts: *mut GAct, table: *mut Kid, places: u32) -> *mut c_void;
     fn gs_flow_close(f: *mut c_void);
+    fn gs_flow_apart(f: *mut c_void, core: f32, grain: f32);
+    fn gs_flow_took(f: *mut c_void, core: f32, little: f32, out: *mut u32, most: u32) -> u32;
+    fn gs_flow_kid(f: *mut c_void, node: u32, pair: u32, add: bool) -> u32;
+    fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
+    fn gs_flow_recall(f: *mut c_void);
+    fn gs_flow_far(f: *const c_void) -> u32;
     fn gs_flow_plant(f: *mut c_void);
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
     fn gs_flow_finish(f: *mut c_void);
@@ -724,6 +730,64 @@ impl<C: Chip> Flow<C> {
         self.last = Instant::now();
         self.drain(until)?;
         Ok(self.told().0.lines - from)
+    }
+
+    /// From now on this is one half of a search (`joint`), and its root is shared with the other half.
+    /// While less than `core` of its lines go to pairs of its own it takes more (`took`).
+    /// One line for the other half counts as `grain` more of those that went the same way.
+    pub(crate) fn apart(&mut self, core: f64, grain: f64) {
+        unsafe { gs_flow_apart(self.f, core as f32, grain as f32) };
+    }
+    /// The positions it took since the last call, and the lines they had then. From now on its part is `core`, and it takes only pairs where the other half can't have had more than `little` lines.
+    pub(crate) fn took(&mut self, core: f64, little: f64) -> Vec<[u32; 2]> {
+        let mut all = Vec::new();
+        let mut some = [[0u32; 2]; 256];
+        loop {
+            let n = unsafe { gs_flow_took(self.f, core as f32, little as f32, some.as_mut_ptr().cast(), 256) } as usize;
+            all.extend(&some[..n]);
+            if n < 256 { return all; }
+        }
+    }
+    /// What this pair of turns leads to from position `node`; with `add` it is asked for if it is not there yet.
+    pub(crate) fn kid(&mut self, node: u32, pair: u32, add: bool) -> Option<u32> {
+        let id = unsafe { gs_flow_kid(self.f, node, pair, add) };
+        (id != NONE).then_some(id)
+    }
+    /// The lines since the last `recall` that picked a pair of turns of the other half's: the position, the pair, how many.
+    pub(crate) fn abroad(&mut self) -> Vec<(u32, u32, u32)> {
+        let n = unsafe { gs_flow_abroad(self.f, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) } as usize;
+        let mut v = [vec![0u32; n], vec![0u32; n], vec![0u32; n]];
+        let [a, b, c] = &mut v;
+        unsafe { gs_flow_abroad(self.f, a.as_mut_ptr(), b.as_mut_ptr(), c.as_mut_ptr(), n as u32) };
+        (0..n).map(|i| (v[0][i], v[1][i], v[2][i])).collect()
+    }
+    /// How many positions such lines came by.
+    pub(crate) fn far(&self) -> u32 { unsafe { gs_flow_far(self.f) } }
+    /// They are not counted here any more.
+    pub(crate) fn recall(&mut self) {
+        unsafe { gs_flow_recall(self.f) };
+    }
+    /// One turn of `run`'s loop, for who has other things to do beside it: answers that are there are taken in, a batch goes if one may, a few
+    /// lines go down. Returns how many did; None: there is nothing to do before the next answers.
+    pub(crate) fn turn(&mut self, ahead: usize) -> Result<Option<u32>, Lost> {
+        while !self.out.is_empty() && self.done(0.0)? { self.settle(); }
+        // (only what waits is still worked out then)
+        if unsafe { gs_flow_full(self.f) } { return Ok((self.out.len() < ahead && self.hand_over()).then_some(0)); }
+        if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 && self.hand_over() { return Ok(Some(0)); }
+        match unsafe { gs_flow_walk(self.f, 8) } {
+            0 => Ok((self.out.len() < ahead && self.hand_over()).then_some(0)),
+            n => Ok(Some(n as u32)),
+        }
+    }
+    /// Waits for the oldest batch, if one is out.
+    pub(crate) fn pause(&mut self, until: Option<Instant>) -> Result<(), Lost> {
+        if !self.out.is_empty() && self.done_by(until)? { self.settle(); }
+        Ok(())
+    }
+    /// Every line that is under way gets its result.
+    pub(crate) fn finish(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        unsafe { gs_flow_goal(self.f, u32::MAX) };
+        self.drain(until)
     }
 
     /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come

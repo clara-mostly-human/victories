@@ -15,6 +15,7 @@ use victris_engine::Engine;
 pub mod corenet;
 pub mod flow;
 pub mod game;
+pub mod joint;
 #[cfg(gpusearch)]
 pub mod gpu;
 #[cfg(gpusearch)]

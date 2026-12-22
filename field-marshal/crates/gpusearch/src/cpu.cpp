@@ -10,6 +10,7 @@ typedef unsigned long ulong;  // (macOS has uint and ushort but not this one)
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 #include <utility>
 #include <vector>
 #ifdef __ARM_NEON
@@ -93,8 +94,50 @@ void gs_flow_plant(Flow* f) {
     f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
     f->told = FlowTold{};
+    f->apart = false;
+    f->abroad.clear();
     flow_new(*f, NONE, 0);
 }
+// one half of a search (`FlowAbroad`): from now on, with the root shared
+void gs_flow_apart(Flow* f, float core, float grain) {
+    f->grain = grain;
+    f->apart = true;
+    f->core = core;
+    f->little = 0.0f;
+    f->owned = f->lent = 0;
+    f->took.clear();
+    f->nodes[f->root].same = D_SHARED;
+}
+// what `pair` leads to from position `node`, NONE: nothing yet; with `add` it is asked for then, if there is room
+unsigned gs_flow_kid(Flow* f, unsigned node, unsigned pair, bool add) {
+    FlowKid* k = flow_kid(*f, node, pair, false);
+    return k != NULL ? k->id - 1 : (add && !flow_full(*f) ? flow_new(*f, node, pair) : NONE);
+}
+// for how many lines that were for the other half, position by position: where they ended, the pair they picked. Returns how many there are
+unsigned gs_flow_abroad(const Flow* f, unsigned* node, unsigned* pair, unsigned* many, unsigned most) {
+    uint n = 0;
+    for (const FlowAbroad& l : f->abroad)
+        if (l.pair != NONE) {
+            if (n < most) {
+                node[n] = l.step.at;
+                pair[n] = l.pair;
+                many[n] = l.many;
+            }
+            n++;
+        }
+    return n;
+}
+void gs_flow_recall(Flow* f) { flow_recall(*f); }
+// how many lines the other half may have had at a pair that this one takes by itself; the positions it took since the last call
+unsigned gs_flow_took(Flow* f, float core, float little, unsigned* out, unsigned most) {
+    f->core = core;
+    f->little = little;
+    uint n = std::min((uint)f->took.size(), most);
+    for (uint i = 0; i < n; i++) std::tie(out[2 * i], out[2 * i + 1]) = f->took[f->took.size() - 1 - i];
+    f->took.resize(f->took.size() - n);
+    return n;
+}
+unsigned gs_flow_far(const Flow* f) { return (uint)f->abroad.size(); }
 // lines until `lines` have gone down or there is nothing to do before the next answers; returns how many went down
 int gs_flow_walk(Flow* f, int lines) { return flow_walk(*f, lines); }
 // the lines on their way go to their end, no new ones start

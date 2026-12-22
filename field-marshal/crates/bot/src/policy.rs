@@ -528,6 +528,11 @@ pub struct Playbook {
     pub tree_pv_waves_beside: u32,
     /// With `tree_pv_waves`: the next wave goes down the tree while the last one is worked out (`WaveHow::both`). Off by default.
     pub tree_pv_waves_both: bool,
+    /// With `tree_pv_waves`: the core searches too, one line at a time, in a half of the tree of its own that has `tree_pv_flow_nodes`
+    /// positions (`victris_gpusearch::joint`). Off by default.
+    pub tree_pv_waves_core: bool,
+    /// ... and the positions that the waves' tree has room for then.
+    pub tree_pv_waves_nodes: u32,
     /// With `tree_pv_waves`: a wave has at most this part of the lines so far (`WaveHow::share`, 0.1 by default).
     pub tree_pv_waves_share: f32,
     /// With `tree_pv_flow`: a small file, the same for all the machine's bots, in which each says when it is on the clock and how
@@ -807,6 +812,8 @@ impl Default for Playbook {
             tree_pv_waves: 0,
             tree_pv_waves_beside: 2,
             tree_pv_waves_both: false,
+            tree_pv_waves_core: false,
+            tree_pv_waves_nodes: 2_000_000,
             tree_pv_waves_share: 0.1,
             tree_pv_flow_turns: String::new(),
             tree_pv_flow_turns_wait: [1, 512],
@@ -860,7 +867,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, share: self.tree_pv_waves_share, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, sharing }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1196,6 +1203,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_waves_both").and_then(Value::as_bool) {
             p.tree_pv_waves_both = x;
+        }
+        if let Some(x) = v.get("tree_pv_waves_core").and_then(Value::as_bool) {
+            p.tree_pv_waves_core = x;
+        }
+        if let Some(x) = v.get("tree_pv_waves_nodes").and_then(Value::as_u64) {
+            p.tree_pv_waves_nodes = x.clamp(100_000, 4_000_000) as u32;
         }
         if let Some(x) = v.get("tree_pv_waves_share").and_then(Value::as_f64) {
             p.tree_pv_waves_share = (x as f32).clamp(0.002, 0.25);

@@ -17,7 +17,7 @@ pub const WMAX: usize = 1 << WAVE_BITS;
 /// ... and those it may begin with: many find no room on their way.
 pub const WIDEST: usize = 4 * WMAX;
 pub(crate) const WAVE_BITS: usize = 13;
-const ACT_STEP: usize = 8;
+pub(crate) const ACT_STEP: usize = 8;
 const NODE_BITS: u32 = 23;
 const KIDS: usize = 4;
 /// Steps in which positions with several lines are gone through, at most, and all steps that find their own number of items.
@@ -54,7 +54,7 @@ pub struct WCount {
     pub lines: u32, pub waves: u32, pub full: u32, pub bad: u32,
     pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
     pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
-    pub now: u32, pub begun: u32, pub away: u32, pub may: u32, pub gone: u32, pub reach: u32, pub spare: [u32; 2], pub own: [WOwn; 2],
+    pub now: u32, pub begun: u32, pub away: u32, pub may: u32, pub gone: u32, pub reach: u32, pub lent: u32, pub spare: u32, pub own: [WOwn; 2],
 }
 /// What came of a wave's lines so far: of the waves with an even number, and of those with an odd one.
 #[repr(C)]
@@ -347,6 +347,8 @@ pub struct Waves<C: Sea> {
     to: Vec<u32>,
     /// lines the tree began with at the last `advance`
     pub kept: u32,
+    /// somebody else knows places in the tree: a search ends when the store is full, and he has it moved together (`gather_now`)
+    pub(crate) held: bool,
 }
 
 /// What `Waves::audit` found.
@@ -375,7 +377,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, to: Vec::new(), kept: 0 }
+        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -398,7 +400,7 @@ impl<C: Sea> Waves<C> {
     }
 
     /// Nothing is out any more, and no wave half done.
-    fn wait(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+    pub(crate) fn wait(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         self.close();
         while self.out > 0 {
             let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()));
@@ -558,10 +560,11 @@ impl<C: Sea> Waves<C> {
         let to = from.saturating_add(lines);
         ask.stop = to;
         let mut full = 0;
-        let mut real = self.sea.store().count.lines;
+        // (a line that the other half of a search does costs nothing here)
+        let mut real = self.told().lines.wrapping_sub(self.told().lent);
         loop {
             if self.toll.is_some() && self.out == 0 {
-                let n = unsafe { std::ptr::read_volatile(&self.sea.store().count.lines) };
+                let n = self.told().lines.wrapping_sub(self.told().lent);
                 if let Some(t) = &mut self.toll { t[3] += t[1] * n.wrapping_sub(real) as f64; }
                 real = n;
             }
@@ -601,7 +604,7 @@ impl<C: Sea> Waves<C> {
             }
             // (the GPU may write there)
             if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
-                if !self.settle(until)? { break; }
+                if !self.settle(until)? || self.held { break; }
                 // (what the time left is not enough for is done in the next move, whose tree is smaller too)
                 let t = Instant::now();
                 // (not where there would be no line at all: held up once, it would seem to take too long for ever after)
@@ -626,6 +629,42 @@ impl<C: Sea> Waves<C> {
         Ok(self.visits() - from)
     }
 
+    /// For who has other things to do beside it (`joint`), and never a wait: waves that are back are taken in, and one more goes if one may. With
+    /// `hold` none does, and what is left of the last one is handed over. How many are out.
+    pub(crate) fn turn(&mut self, until: Option<Instant>, ahead: usize, hold: bool) -> Result<usize, Lost> {
+        if self.lost { return Err(Lost); }
+        while self.out > 0 {
+            let r = self.sea.done(0.0);
+            self.lost |= r.is_err();
+            if !r? { break; }
+            self.came();
+        }
+        let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        let on_the_way = self.began.iter().map(|b| b.1).sum::<u32>() as f64 + if self.how.both { 1.0 } else { 0.5 };
+        if hold || left.is_some_and(|l| l <= self.pace * on_the_way) {
+            self.close();
+            return Ok(self.out);
+        }
+        let (part, may) = self.may();
+        if !may || self.out >= if part.out >= 2 { ahead } else { 1 } { return Ok(self.out); }
+        // (the GPU may write there)
+        if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 { return Ok(self.out); }
+        self.sea.engine(part.ane);
+        let ask = WAsk { width: part.lines(self.how.width, self.how.width / 4), stop: u32::MAX, waves: 1, ..self.ask(self.how.width) };
+        self.send(&ask, false);
+        self.waves += 1;
+        Ok(self.out)
+    }
+    /// The root gets shots ahead of a moving target as its lines grow. Nothing may be out.
+    pub(crate) fn lead(&mut self, lead: Option<&Lead>) {
+        let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) else { return };
+        let n = self.visits();
+        if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
+            self.led = n;
+            self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+        }
+    }
+
     /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come in the shares they have
     /// now (`pvsearch::Search::ponder`). None: that turn is not one of the root's, or nothing was searched yet.
     pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
@@ -648,15 +687,19 @@ impl<C: Sea> Waves<C> {
 
     /// The position the pair of the root's turns leads to, when it has lists.
     fn child(&mut self, i: usize, j: usize) -> Option<u32> {
-        let root = self.root;
+        let at = self.kid(self.root, i, j)?;
+        let e = self.sea.store().kids[at];
+        (![0, ENDED].contains(&(e.at[0] & 0xff_ffff))).then_some(e.id - 1)
+    }
+    /// Where in the table of children stands what a pair of turns leads to from position `node`.
+    pub(crate) fn kid(&mut self, node: u32, i: usize, j: usize) -> Option<usize> {
+        let root = node;
         let k = self.sea.store();
         let own = root | k.cfg.round << NODE_BITS;
         let mut h = crate::cpu::key_of(root, (i as u32) << 16 | j as u32) & k.cfg.kid_mask;
         loop {
-            for e in &k.kids[h as usize * KIDS..][..KIDS] {
-                if e.from == own && (e.at[0] >> 24) as usize == i && (e.at[1] >> 24) as usize == j {
-                    return (![0, ENDED].contains(&(e.at[0] & 0xff_ffff))).then_some(e.id - 1);
-                }
+            for (at, e) in k.kids[h as usize * KIDS..][..KIDS].iter().enumerate() {
+                if e.from == own && (e.at[0] >> 24) as usize == i && (e.at[1] >> 24) as usize == j { return Some(h as usize * KIDS + at); }
                 if e.from >> NODE_BITS != k.cfg.round { return None; }
             }
             h = (h + 1) & k.cfg.kid_mask;
@@ -859,11 +902,18 @@ impl<C: Sea> Waves<C> {
         l.map(|a| earned(cfg, n, &a))
     }
     pub fn told(&mut self) -> WCount { *self.sea.store().count }
+    /// With nothing out: whether the store has to be moved together before the next wave.
+    pub(crate) fn full(&mut self) -> bool { self.told().full != 0 }
 
     /// For tests and for measuring, with nothing out: the root's place, and the store moved together now.
     pub fn at_root(&self) -> u32 { self.root }
     pub fn set_root(&mut self, root: u32) { self.root = root; }
-    pub fn gather_now(&mut self) -> bool { self.make_room(None) }
+    pub fn gather_now(&mut self) -> bool {
+        let t = Instant::now();
+        let room = matches!(self.settle(None), Ok(true)) && self.make_room(None);
+        self.takes = t.elapsed().as_secs_f64();
+        room
+    }
     /// For measuring: what the next hand-over of one wave would say, two at once or not.
     pub fn next_ask(&mut self, both: bool) -> WAsk {
         let reach = self.told().reach;

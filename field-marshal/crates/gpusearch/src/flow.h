@@ -74,6 +74,17 @@ struct FlowLine {
     uint many;            // lines that go this way together so far (`flow_split`)
     FlowStep step[80];
 };
+// The search may be one half of a larger one (`joint.rs`): some positions near the root are shared with the other half, and count its
+// lines too. From those on this half only takes the pairs of turns that are its own. A line that picks another one is for the other half
+// to do: it ends there, and keeps its visits until the two halves put their counts together (`flow_recall`), so that the next ones pick
+// as if it was under way.
+// (A pair that is D_LATER will be shared as soon as both trees have its lists.)
+enum { D_SHARED = 1, D_OWN = 2, D_LATER = 3 };
+struct FlowAbroad {
+    FlowStep step;
+    uint many;
+    uint pair;          // at its last step: the pair of turns it picked, NONE at the ones before
+};
 struct FlowTold {
     uint lines, at_once, walks, stopped, asked, ahead, deep, bad, joined;
 };
@@ -121,6 +132,13 @@ struct Flow {
     std::vector<GAsk> asks;                     // wanted, not handed over yet
     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
     FlowTold told;
+    bool apart;                                 // one half of a search (`FlowAbroad`)
+    // This half takes a pair that a line of its picks and nobody has, while less than `core` of its picks since the last recall are its own, and
+    // while the other half can't have had more than `little` lines there.
+    float core, little, grain;
+    uint owned, lent;                           // its picks since then: its own, and those for the other half
+    std::vector<std::pair<uint, uint>> took;    // the positions it took, and their lines then
+    std::vector<FlowAbroad> abroad;
 };
 
 // where the lists of part `p` begin
@@ -338,7 +356,7 @@ PART static bool flow_begin(Flow& f) {
     f.told.walks += many;
     return true;
 }
-enum { L_ON, L_DONE, L_WAITS, L_FULL };
+enum { L_ON, L_DONE, L_WAITS, L_FULL, L_ABROAD };
 // the other fighter's turn for the next line that begins with the given one: the one furthest behind its share
 static uint flow_reply(Flow& f, uint many) {
     double best = -1e300;
@@ -433,6 +451,18 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     b->w += gb * (float)many;
     d.hi[0] = std::max(d.hi[0], i + 1);
     d.hi[1] = std::max(d.hi[1], j + 1);
+    if (f.apart && d.same == D_SHARED && (k == NULL || f.nodes[k->id - 1].same == 0 || f.nodes[k->id - 1].same == D_LATER)) {
+        float there = (float)(a->n - many) * (float)(b->n - many) / (float)(n > 0 ? n : 1);
+        if ((float)f.owned > f.core * (float)(f.owned + f.lent) || there > f.little || (k != NULL && (f.nodes[k->id - 1].result != 0 || f.nodes[k->id - 1].same != 0))) return L_ABROAD;
+        if (k == NULL) {
+            if (flow_full(f)) return L_FULL;
+            flow_new(f, node, pair);
+            f.told.asked++;
+            k = flow_next(f, node, pair);
+        }
+        f.nodes[k->id - 1].same = D_OWN;
+        f.took.push_back({k->id - 1, f.nodes[k->id - 1].n});
+    }
     if (k == NULL) {
         if (flow_full(f)) return L_FULL;
         uint to = flow_new(f, node, pair);
@@ -458,11 +488,35 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
 }
 PART static void flow_end(Flow& f, uint slot, int how, float v) {
     FlowLine& l = f.lines[slot];
+    f.owned += how != L_ABROAD ? l.many : 0;
     if (how == L_DONE) {
         flow_count(f, l, v, 0);
         f.told.lines++;
         f.told.at_once++;
         if (l.len > f.told.deep) f.told.deep = l.len;
+        f.tired = 0;
+        f.room.push_back(slot);
+        return;
+    }
+    if (how == L_ABROAD) {
+        // (it counts for a few more where many went before: the other half is about to do lines there by the dozen, and every way down
+        // costs this one time)
+        const FlowStep& e = l.step[l.len - 1];
+        uint more = (uint)std::min(f.grain * (float)f.acts[e.x].n * (float)f.acts[e.y].n / (float)f.nodes[e.at].n, 1000.0f);
+        for (uint k = 0; k < l.len && more > 0; k++) {
+            const FlowStep& s = l.step[k];
+            f.nodes[s.at].n += more;
+            f.nodes[s.at].w += s.a * (float)more;
+            f.acts[s.x].n += more;
+            f.acts[s.x].w += s.a * (float)more;
+            f.acts[s.y].n += more;
+            f.acts[s.y].w += s.b * (float)more;
+        }
+        f.lent += l.many + more;
+        for (uint k = 0; k < l.len; k++) f.abroad.push_back({l.step[k], l.many + more, NONE});
+        const FlowStep& s = f.abroad.back().step;
+        const GNode& d = f.nodes[s.at];
+        f.abroad.back().pair = (s.x - d.acts[0]) << 16 | (s.y - d.acts[1]);
         f.tired = 0;
         f.room.push_back(slot);
         return;
@@ -522,6 +576,17 @@ PART static void flow_unstop(Flow& f) {
     }
     f.ghosts.clear();
     f.tired = 0;
+}
+// the lines that were for the other half take their visits back
+static void flow_recall(Flow& f) {
+    for (FlowAbroad& l : f.abroad) {
+        flow_as(f, l.step, 0.0f, 0.0f, (float)l.many);
+        f.nodes[l.step.at].n -= l.many;
+        f.acts[l.step.x].n -= l.many;
+        f.acts[l.step.y].n -= l.many;
+    }
+    f.abroad.clear();
+    f.owned = f.lent = 0;
 }
 // position `id` is the root from now on: its lists go where they have room to grow
 static void flow_root(Flow& f, uint id) {
