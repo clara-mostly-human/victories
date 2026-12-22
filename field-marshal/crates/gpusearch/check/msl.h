@@ -1,0 +1,27 @@
+// Enough of Metal's words for clang's OpenCL C++ to read the kernels: it knows address spaces, so it finds what C++ cannot.
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#define __METAL_VERSION__ 400
+#define device __global
+#define constant __constant
+#define thread __private
+#define threadgroup __local
+#undef kernel
+#define kernel
+#define packed_float4 float4
+#define packed_half4 half4
+#define as_uint_ as_uint
+#define atomic_fetch_add_explicit(p, v, o) fake_add(p, v)
+inline uint fake_add(__global atomic_uint* p, uint v) { return 0; }
+inline float fake_add(__global atomic_float* p, float v) { return 0; }
+#define atomic_fetch_max_explicit(p, v, o) fake_max(p, v)
+inline uint fake_max(__global atomic_uint* p, uint v) { return 0; }
+#define atomic_compare_exchange_weak_explicit(p, e, v, a, b) fake_cas(p, e, v)
+inline bool fake_cas(__global atomic_uint* p, __private uint* e, uint v) { return true; }
+
+inline uint simd_prefix_exclusive_sum(uint v) { return 0; }
+inline uint simd_sum(uint v) { return v; }
+inline float simd_sum(float v) { return v; }
+inline float simd_max(float v) { return v; }
+inline uint simd_broadcast_first(uint v) { return v; }
+struct mem_flags { enum { mem_threadgroup }; };
+inline void threadgroup_barrier(int f) {}

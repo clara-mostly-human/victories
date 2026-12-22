@@ -342,6 +342,7 @@ dependencies = [
  "victris-engine",
  "victris-fleet",
  "victris-gpunet",
+ "victris-gpusearch",
 ]
 
 [[package]]
@@ -777,6 +778,13 @@ dependencies = [
 
 [[package]]
 name = "victris-gpunet"
+version = "0.1.0"
+dependencies = [
+ "victris-engine",
+]
+
+[[package]]
+name = "victris-gpusearch"
 version = "0.1.0"
 dependencies = [
  "victris-engine",

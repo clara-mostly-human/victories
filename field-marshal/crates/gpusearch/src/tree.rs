@@ -1,0 +1,100 @@
+//! The search tree as it lies in memory (`tree.h`).
+
+use victris_engine::RawTurn;
+
+/// No position.
+pub const NONE: u32 = u32::MAX;
+
+/// A turn of a position's list: its share by the network, the lines that took it and their results.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GAct {
+    pub code: u32,
+    pub prior: f32,
+    pub n: u32,
+    pub w: f32,
+}
+
+/// A position of the tree.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GNode {
+    pub parent: u32,
+    pub pair: u32,
+    pub n: u32,
+    pub w: f32,
+    pub v: f32,
+    pub acts: [u32; 2],
+    pub len: u32,
+    pub hi: [u32; 2],
+    pub q: u32,
+    pub place: u32,
+    pub weave: u32,
+    pub result: u32,
+    pub salt: u32,
+    pub spare: u32,
+}
+
+/// What the lists of turns are made with.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GCfg {
+    pub even: f32,
+    pub max_acts: u32,
+}
+
+/// Each fighter's turns at position `at` with their lines and mean result, from its own side.
+pub fn root(nodes: &[GNode], acts: &[GAct], at: usize) -> [Vec<(RawTurn, u32, f32)>; 2] {
+    let d = &nodes[at];
+    [0, 1].map(|x| list(d, acts, x).iter().map(|a| (RawTurn::unpack(a.code), a.n, if a.n > 0 { a.w / a.n as f32 } else { 0.0 })).collect())
+}
+
+/// The turns of fighter `x` at a position.
+pub fn list<'a>(d: &GNode, acts: &'a [GAct], x: usize) -> &'a [GAct] {
+    &acts[d.acts[x] as usize..][..(d.len >> (16 * x) & 0xffff) as usize]
+}
+
+/// Whether every count of the tree under position `at` fits the others: a position's lines are its
+/// turns' lines, and the lines under it are no more than those. Err: the first that does not fit.
+pub fn adds_up(nodes: &[GNode], acts: &[GAct], at: usize) -> Result<(), String> {
+    const SEEN: u32 = 2;
+    let mut under = vec![0u32; nodes.len()];
+    let mut lives = vec![false; nodes.len()];
+    for (i, d) in nodes.iter().enumerate().skip(at) {
+        lives[i] = i == at || d.parent != NONE && d.parent as usize >= at && lives[d.parent as usize];
+        if !lives[i] {
+            continue;
+        }
+        if d.q != SEEN && i > at {
+            // (worked out ahead: no line has been to it yet)
+            if d.n > 0 {
+                return Err(format!("position {i}: {} lines, state {}", d.n, d.q));
+            }
+            continue;
+        }
+        if i > at {
+            under[d.parent as usize] += 1 + d.n;
+        }
+        if d.result != 0 {
+            continue;
+        }
+        for x in 0..2 {
+            let l = list(d, acts, x);
+            let (n, w) = l.iter().fold((0u32, 0f64), |s, a| (s.0 + a.n, s.1 + a.w as f64));
+            let shares: f32 = l.iter().map(|a| a.prior).sum();
+            if n != d.n || (w * [1.0, -1.0][x] - d.w as f64).abs() > 0.01 + d.n as f64 * 1e-3 {
+                return Err(format!("position {i}: {} lines with {}, its turns have {n} with {w}", d.n, d.w));
+            }
+            if l.is_empty() || (shares - 1.0).abs() > 1e-3 || l.iter().skip(d.hi[x] as usize).any(|a| a.n > 0) || i != at && l.windows(2).any(|p| p[0].prior < p[1].prior) {
+                return Err(format!("position {i}: {} turns with shares {shares}, tried up to {}", l.len(), d.hi[x]));
+            }
+        }
+        if d.weave != 0 || d.place != 0 {
+            return Err(format!("position {i}: lines left waiting"));
+        }
+    }
+    match (0..nodes.len()).find(|&i| lives[i] && under[i] > nodes[i].n) {
+        Some(i) => Err(format!("position {i}: {} lines, {} under it", nodes[i].n, under[i])),
+        None => Ok(()),
+    }
+}

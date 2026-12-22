@@ -1,0 +1,159 @@
+// A thin layer over Metal: compiles the kernels from source, holds the buffers, and hands the GPU a list of steps in one
+// command buffer. Every kernel sees the same table of buffers, so a list needs them set once.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <stdint.h>
+
+@interface Search : NSObject {
+@public
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> queue;
+    NSMutableArray<id<MTLComputePipelineState>>* kernels;
+    NSMutableArray<id<MTLBuffer>>* buffers;
+    int bound[30];                                // the buffer in each slot, -1 none
+    NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
+    NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked
+    id<MTLSharedEvent> event;                     // raised by the GPU itself after each, which is seen sooner than the
+    uint64_t sent, seen;                          // command buffer's own word
+    double last;
+}
+@end
+@implementation Search
+@end
+
+typedef struct {
+    int kernel;
+    uint32_t groups[3], threads[3], value;
+} Cmd;
+
+static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
+void* gm_open(const char* src, const char** names, int n) {
+    @autoreleasepool {
+        Search* g = [Search new];
+        g->dev = MTLCreateSystemDefaultDevice();
+        if (!g->dev) return NULL;
+        g->queue = [g->dev newCommandQueue];
+        g->event = [g->dev newSharedEvent];
+        g->kernels = [NSMutableArray new];
+        g->buffers = [NSMutableArray new];
+        g->out = [NSMutableArray new];
+        g->past = [NSMutableArray new];
+        for (int i = 0; i < 30; i++) g->bound[i] = -1;
+        MTLCompileOptions* o = [MTLCompileOptions new];
+        o.languageVersion = MTLLanguageVersion4_0;
+        NSError* e = nil;
+        id<MTLLibrary> l = [g->dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&e];
+        if (!l) {
+            fprintf(stderr, "gpu search: %s\n", e.description.UTF8String);
+            return NULL;
+        }
+        for (int i = 0; i < n; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
+            id<MTLComputePipelineState> p = f ? [g->dev newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!p) {
+                fprintf(stderr, "gpu search: %s: %s\n", names[i], f ? e.description.UTF8String : "not there");
+                return NULL;
+            }
+            [g->kernels addObject:p];
+        }
+        return (__bridge_retained void*)g;
+    }
+}
+// lets everything go, once all that was handed over is done
+void gm_close(void* p) {
+    Search* g = (__bridge_transfer Search*)p;
+    for (id<MTLCommandBuffer> cb in g->out) [cb waitUntilCompleted];
+    g = nil;
+}
+// a buffer of `len` bytes, all zero, that only the GPU sees when `hidden`; returns its number, -1 when there is no room
+int gm_buffer(void* p, size_t len, int hidden) {
+    Search* g = (__bridge Search*)p;
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+    if (!b) return -1;
+    [g->buffers addObject:b];
+    return (int)g->buffers.count - 1;
+}
+void* gm_ptr(void* p, int b) { return ((__bridge Search*)p)->buffers[b].contents; }
+void gm_bind(void* p, int slot, int b) { ((__bridge Search*)p)->bound[slot] = b; }
+// binds buffer `b` of one to a slot of another
+void gm_lend(void* from, int b, void* to, int slot) {
+    Search* g = (__bridge Search*)to;
+    [g->buffers addObject:((__bridge Search*)from)->buffers[b]];
+    g->bound[slot] = (int)g->buffers.count - 1;
+}
+// hands the steps over, one after another
+void gm_go(void* p, const Cmd* c, int n) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        for (int i = 0; i < 30; i++)
+            if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
+        for (int i = 0; i < n; i++) {
+            if (i == 0 || c[i].value != c[i - 1].value) [e setBytes:&c[i].value length:4 atIndex:30];
+            [e setComputePipelineState:g->kernels[c[i].kernel]];
+            [e dispatchThreadgroups:MTLSizeMake(c[i].groups[0], c[i].groups[1], c[i].groups[2]) threadsPerThreadgroup:MTLSizeMake(c[i].threads[0], c[i].threads[1], c[i].threads[2])];
+        }
+        [e endEncoding];
+        [cb encodeSignalEvent:g->event value:++g->sent];
+        [cb commit];
+        [g->out addObject:cb];
+    }
+}
+// the oldest is out no longer; 1, or -1 when it broke
+static int back(Search* g) {
+    id<MTLCommandBuffer> cb = g->out[0];
+    [g->out removeObjectAtIndex:0];
+    g->seen++;
+    if (cb.status == MTLCommandBufferStatusError) {
+        fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
+        return -1;
+    }
+    [g->past addObject:cb];
+    return 1;
+}
+// 1 when the oldest hand-over still out is done (it is out no longer then), 0 when not yet or when none is out, -1 when it
+// broke, -2 when it was not done within `wait` seconds. It spins for that long, 0 looks once.
+int gm_poll(void* p, double wait) {
+    Search* g = (__bridge Search*)p;
+    if (!g->out.count) return 0;
+    @autoreleasepool {
+        double from = 0;
+        for (unsigned k = 1;; k++) {
+            if (g->event.signaledValue > g->seen) return back(g);
+            if (wait <= 0) return 0;
+            if (k % 4096 == 0) {
+                if (g->out[0].status == MTLCommandBufferStatusError) return back(g);
+                double t = now();
+                if (from == 0) from = t;
+                if (t - from > wait) return -2;
+            }
+            __asm__ volatile("yield");
+        }
+    }
+}
+// how many hand-overs are still out, after a loss: the ones that ended since then, well or not, are dropped
+int gm_out(void* p) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        while (g->out.count && g->out[0].status >= MTLCommandBufferStatusCompleted) back(g);
+        [g->past removeAllObjects];
+        return (int)g->out.count;
+    }
+}
+// seconds the GPU worked on the hand-overs that came back since the last call
+double gm_worked(void* p) {
+    Search* g = (__bridge Search*)p;
+    double sum = 0;
+    @autoreleasepool {
+        for (id<MTLCommandBuffer> cb in g->past) {
+            [cb waitUntilCompleted];
+            double from = cb.GPUStartTime > g->last ? cb.GPUStartTime : g->last;
+            sum += cb.GPUEndTime - from;
+            g->last = cb.GPUEndTime;
+        }
+        [g->past removeAllObjects];
+    }
+    return sum;
+}

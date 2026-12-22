@@ -1,0 +1,267 @@
+//! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
+
+use crate::flow::{buckets, Chip, FlowHow, GAsk, GGot, Kid, Lost, LIST0, SLOTS};
+use crate::tree::{GAct, GCfg, GNode};
+use crate::*;
+use std::ffi::{c_char, c_void, CString};
+use victris_engine::pvnet::{PvNet, CLASSES};
+
+extern "C" {
+    fn gm_open(src: *const c_char, names: *const *const c_char, n: i32) -> *mut c_void;
+    fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
+    fn gm_ptr(g: *mut c_void, b: i32) -> *mut c_void;
+    fn gm_bind(g: *mut c_void, slot: i32, b: i32);
+    fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
+    fn gm_go(g: *mut c_void, c: *const Cmd, n: i32);
+    fn gm_poll(g: *mut c_void, wait: f64) -> i32;
+    fn gm_out(g: *mut c_void) -> i32;
+    fn gm_worked(g: *mut c_void) -> f64;
+    fn gm_close(g: *mut c_void);
+}
+
+/// A kernel over `groups` groups of `threads` threads; it sees `value` in slot 30.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Cmd {
+    kernel: i32,
+    groups: [u32; 3],
+    threads: [u32; 3],
+    value: u32,
+}
+
+const HEAD: &str = include_str!("head.metal");
+const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
+/// The kernels in the order a batch goes through them.
+const STEPS: [&str; 6] = ["f_step", "f_read", "first", "second", "third", "f_learn"];
+/// Views a tile of the second and third layer (`net.metal`).
+const TILE: u32 = 16;
+
+/// Seconds after which a batch counts as lost; one takes 0.3 ms, more when others use the GPU too.
+pub const PATIENCE: f64 = 0.06;
+
+/// A buffer the processor sees too. It goes with the `Gpu` that made it.
+struct Buf<T> {
+    p: *mut T,
+    len: usize,
+    id: i32,
+}
+impl<T: Copy> std::ops::Deref for Buf<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.p, self.len) }
+    }
+}
+impl<T: Copy> std::ops::DerefMut for Buf<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.p, self.len) }
+    }
+}
+
+/// Compiled kernels and the buffers bound to their slots.
+struct Gpu(*mut c_void);
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe { gm_close(self.0) }
+    }
+}
+impl Gpu {
+    /// Err: there is no GPU, or the kernels do not compile (the compiler's words are on stderr).
+    fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
+        let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
+        let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
+        let names = STEPS.map(|n| CString::new(n).unwrap());
+        let names = names.each_ref().map(|n| n.as_ptr());
+        let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
+        if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
+    }
+    fn buffer(&self, slot: i32, bytes: usize, hidden: bool) -> Result<i32, String> {
+        let id = unsafe { gm_buffer(self.0, bytes, hidden as i32) };
+        if id < 0 {
+            return Err(format!("no room for a buffer of {bytes} bytes"));
+        }
+        unsafe { gm_bind(self.0, slot, id) };
+        Ok(id)
+    }
+    /// A buffer both sides see, all zero, bound to `slot`.
+    fn shared<T: Copy>(&self, slot: i32, len: usize) -> Result<Buf<T>, String> {
+        let id = self.buffer(slot, len * std::mem::size_of::<T>(), false)?;
+        Ok(Buf { p: unsafe { gm_ptr(self.0, id) } as *mut T, len, id })
+    }
+    fn hold<T: Copy>(&self, slot: i32, from: &[T]) -> Result<Buf<T>, String> {
+        let mut b = self.shared(slot, from.len())?;
+        b.copy_from_slice(from);
+        Ok(b)
+    }
+}
+
+/// One map's part: its kernels, tables and network, and the batches out.
+struct Map {
+    g: Gpu,
+    t: Tables,
+    /// the network's layers
+    h: [u32; 2],
+    aim: Buf<GAims>,
+    n_acts: Buf<u32>,
+    asks: Buf<GAsk>,
+    got: Buf<GGot>,
+    // the directions past the table's own, which change with `Tables::pack`
+    dirs: Buf<GDir>,
+    sweeps: Buf<GSweep>,
+}
+
+impl Map {
+    fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize) -> Result<Map, String> {
+        let views = 2 * size;
+        let net = net.widened();
+        if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
+            return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
+        }
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows())])?;
+        g.hold(0, &[t.rules])?;
+        for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
+            g.hold(slot, bytes)?;
+        }
+        g.hold(4, &t.near)?;
+        let (sweeps, dirs) = (g.hold(5, &t.sweeps)?, g.hold(6, &t.dirs)?);
+        g.hold(7, &t.reach)?;
+        g.hold(8, &t.bounce)?;
+        let aim = g.shared(9, 1)?;
+        g.hold(10, &[GCfg { even: how.even, max_acts: how.max_acts }])?;
+        let n_acts = g.shared(11, 1)?;
+        let (asks, got) = (g.shared(18, size * SLOTS)?, g.shared(19, size * SLOTS)?);
+        // the network's inputs, their values and how many, the layers between, the numbers that come out
+        g.buffer(22, views * CAPIN * 2, true)?;
+        g.buffer(23, views * CAPIN * 4, true)?;
+        g.buffer(24, views * 2, true)?;
+        g.buffer(27, views * net.h1 * 2, true)?;
+        g.buffer(28, views * net.h2 * 2, true)?;
+        g.buffer(29, views * OUT * 4, true)?;
+        // all weights in one buffer, the biases in another; the score and the kinds of turn side by side
+        let (l, h1, h2) = (net.layout(), net.h1, net.h2);
+        let mut last = vec![0.0f32; h2 * OUT];
+        for (i, row) in last.chunks_exact_mut(OUT).enumerate() {
+            row[0] = net.w[l.vw + i];
+            row[1..1 + CLASSES].copy_from_slice(&net.w[l.tp + i * CLASSES..][..CLASSES]);
+        }
+        let mut bias = net.w[l.b1..l.b1 + h1].to_vec();
+        bias.extend(&net.w[l.b2..l.b2 + h2]);
+        bias.push(net.w[l.vb]);
+        bias.extend(&net.w[l.pb..l.pb + CLASSES]);
+        bias.resize(h1 + h2 + OUT, 0.0);
+        let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
+        g.hold(25, &halves)?;
+        g.hold(26, &bias)?;
+        Ok(Map { h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, t, g })
+    }
+}
+
+/// f32 to the nearest half float.
+fn half(v: f32) -> u16 {
+    let b = v.to_bits();
+    let (sign, a) = ((b >> 16) as u16 & 0x8000, v.abs());
+    if a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    if a < 6.103_515_6e-5 {
+        return sign | (a * 16_777_216.0).round_ties_even() as u16;
+    }
+    let e = ((b >> 23) & 255) as i32 - 127;
+    let m = (a / (2.0f32).powi(e) * 1024.0).round_ties_even() as i32;
+    sign | (((e + 15) << 10) + m - 1024) as u16
+}
+
+/// The GPU as a `Chip`: one store for the tree, and each map's kernels, tables and network.
+pub struct Metal {
+    maps: Vec<Map>,
+    now: usize,
+    size: usize,
+    nodes: Vec<GNode>,
+    table: Vec<Kid>,
+    // (the first map's buffers, lent to the others)
+    pos: Buf<GPos>,
+    acts: Buf<GAct>,
+}
+// The buffers are shared memory; between a batch's `start` and its `done` the GPU alone writes what
+// the batch asks for.
+unsafe impl Send for Metal {}
+
+impl Metal {
+    /// `size`: most positions of a batch.
+    pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize) -> Result<Metal, String> {
+        let (size, n) = (size.next_multiple_of(TILE as usize), how.max_nodes as usize);
+        assert!(size * SLOTS < 1 << 16, "a batch's place has 16 bits");
+        let maps = maps.into_iter().map(|(net, t)| Map::open(net, t, how, size)).collect::<Result<Vec<_>, _>>()?;
+        let first = maps.first().ok_or("no map")?;
+        let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, how.max_acts as usize)?);
+        for m in &maps[1..] {
+            unsafe {
+                gm_lend(first.g.0, pos.id, m.g.0, 14);
+                gm_lend(first.g.0, acts.id, m.g.0, 15);
+            }
+        }
+        Ok(Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps })
+    }
+    /// Seconds the GPU worked on the batches that came back since the last call.
+    pub fn worked(&self) -> f64 {
+        unsafe { gm_worked(self.maps[self.now].g.0) }
+    }
+}
+
+impl Chip for Metal {
+    fn turn_to(&mut self, map: usize) {
+        self.now = map;
+    }
+    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
+        (&mut self.nodes, &mut self.pos, &mut self.acts, &mut self.table)
+    }
+    fn tables(&mut self) -> &mut Tables {
+        &mut self.maps[self.now].t
+    }
+    fn aims(&mut self) -> &mut GAims {
+        &mut self.maps[self.now].aim[0]
+    }
+    fn batch(&self) -> usize {
+        self.size
+    }
+    fn clear(&mut self) {
+        let m = &mut self.maps[self.now];
+        let k = m.t.rules.kmax as usize;
+        m.dirs[DIR_EXTRA..].copy_from_slice(&m.t.dirs[DIR_EXTRA..]);
+        m.sweeps[DIR_EXTRA * k..].copy_from_slice(&m.t.sweeps[DIR_EXTRA * k..]);
+        m.n_acts[0] = LIST0;
+    }
+    fn lists_from(&mut self, at: u32) {
+        self.maps[self.now].n_acts[0] = at;
+    }
+    fn asks(&mut self, slot: usize) -> &mut [GAsk] {
+        &mut self.maps[self.now].asks[slot * self.size..][..self.size]
+    }
+    fn start(&mut self, slot: usize, n: usize) {
+        let m = &self.maps[self.now];
+        let (n, views, simd) = (n as u32, 2 * n as u32, [32, 1, 1]);
+        let value = (slot * self.size) as u32 | n << 16;
+        let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
+        let c = [
+            step(0, [n.div_ceil(32), 1, 1], simd),
+            step(1, [views.div_ceil(32), 1, 1], simd),
+            step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
+            step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
+            step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
+            step(5, [views, 1, 1], simd),
+        ];
+        unsafe { gm_go(m.g.0, c.as_ptr(), c.len() as i32) }
+    }
+    fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
+        match unsafe { gm_poll(self.maps[self.now].g.0, if wait { PATIENCE } else { 0.0 }) } {
+            r if r < 0 => Err(Lost),
+            r => Ok(r == 1),
+        }
+    }
+    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
+        let m = &self.maps[self.now];
+        (&m.asks[slot * self.size..][..self.size], &m.got[slot * self.size..][..self.size])
+    }
+    fn back(&mut self) -> bool {
+        unsafe { gm_out(self.maps[self.now].g.0) == 0 }
+    }
+}

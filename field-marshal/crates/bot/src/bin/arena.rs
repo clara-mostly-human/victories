@@ -27,9 +27,13 @@ fn main() {
     let a = load("--a", "A");
     let b = load("--b", "B");
     // (the ladder bot plays its first moves without the big networks; games here start with them)
-    for dir in [&a.tree_pv_gpu_dir, &b.tree_pv_gpu_dir] {
-        if !dir.is_empty() {
-            marshal::gpu::wait(dir);
+    marshal::gpuflow::STORES.store(2, std::sync::atomic::Ordering::Relaxed);
+    for p in [&a, &b] {
+        if !p.tree_pv_gpu_dir.is_empty() {
+            marshal::gpu::wait(&p.tree_pv_gpu_dir);
+            if p.tree_pv_flow {
+                marshal::gpuflow::wait(&p.tree_pv_gpu_dir, p.tree_pv_flow_nodes);
+            }
         }
     }
     let t0 = Instant::now();

@@ -33,9 +33,33 @@ struct Big {
     net: PvNet,
     gpu: GpuNet,
     busy: Mutex<()>,
-    rest_until: Mutex<Option<Instant>>,
+    rest: Rest,
+}
+
+/// How long the GPU is left alone by a kind of search that it did not answer in time.
+#[derive(Default)]
+pub(crate) struct Rest {
+    until: Mutex<Option<Instant>>,
     stalls: AtomicU32,
     last_stall: Mutex<Option<Instant>>,
+}
+
+impl Rest {
+    pub(crate) fn on(&self) -> bool {
+        lock(&self.until).is_some_and(|u| Instant::now() < u)
+    }
+    /// `what` gave up on the GPU: it is left alone for a while.
+    pub(crate) fn stalled(&self, what: &str) {
+        let now = Instant::now();
+        // a bot runs for days: a silence now and then does not add up to a broken GPU
+        if lock(&self.last_stall).replace(now).is_none_or(|t| now > t + LONG_REST) {
+            self.stalls.store(0, Relaxed);
+        }
+        let n = self.stalls.fetch_add(1, Relaxed) + 1;
+        let long = n % GIVE_UP == 0;
+        *lock(&self.until) = Some(now + if long { LONG_REST } else { REST });
+        eprintln!("gpu: no answer in time on {what} ({n} so far){}", if long { "; off for 10 minutes" } else { "" });
+    }
 }
 
 type Folder = OnceLock<HashMap<String, Big>>;
@@ -66,19 +90,11 @@ impl Seat {
     }
     /// The search gave up on the GPU: it is left alone for a while.
     pub fn stalled(&self) {
-        let now = Instant::now();
-        // a bot runs for days: a silence now and then does not add up to a broken GPU
-        if lock(&self.big.last_stall).replace(now).is_none_or(|t| now > t + LONG_REST) {
-            self.big.stalls.store(0, Relaxed);
-        }
-        let n = self.big.stalls.fetch_add(1, Relaxed) + 1;
-        let long = n % GIVE_UP == 0;
-        *lock(&self.big.rest_until) = Some(now + if long { LONG_REST } else { REST });
-        eprintln!("gpu: no answer in time on {} ({n} so far){}", self.big.net.map, if long { "; off for 10 minutes" } else { "" });
+        self.big.rest.stalled(&self.big.net.map);
     }
 }
 
-fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -118,7 +134,7 @@ fn open(dir: &str) -> HashMap<String, Big> {
         match GpuNet::open(&net, SLOTS) {
             Ok(gpu) => {
                 eprintln!("gpu: {map} ready, {}x{}, {} ms", net.h1, net.h2, t.elapsed().as_millis());
-                all.insert(map, Big { net, gpu, busy: Mutex::new(()), rest_until: Mutex::new(None), stalls: AtomicU32::new(0), last_stall: Mutex::new(None) });
+                all.insert(map, Big { net, gpu, busy: Mutex::new(()), rest: Rest::default() });
             }
             Err(why) => eprintln!("gpu: {map} not used: {why}"),
         }
@@ -145,7 +161,7 @@ pub fn seat(dir: &str, map: &str) -> Option<Seat> {
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    if lock(&big.rest_until).is_some_and(|u| Instant::now() < u) {
+    if big.rest.on() {
         return None;
     }
     let seat = Seat { big, _busy: busy };
