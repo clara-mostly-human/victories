@@ -348,10 +348,6 @@ impl Metal {
         let r = unsafe { gm_trip(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, armed as i32, t.as_mut_ptr()) };
         if r == 1 { Ok(t) } else { Err(Lost) }
     }
-    /// Seconds the GPU worked on the batches that came back since the last call.
-    pub fn worked(&self) -> f64 {
-        unsafe { gm_worked(self.maps[self.now].g.0) }
-    }
 }
 
 impl Chip for Metal {
@@ -439,6 +435,9 @@ impl Chip for Metal {
     fn spared(&mut self) -> f64 {
         let (had, all) = std::mem::take(&mut self.spared);
         had as f64 / all.max(1) as f64
+    }
+    fn worked(&mut self) -> f64 {
+        unsafe { gm_worked(self.maps[self.now].g.0) }
     }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         let m = &self.maps[self.now];

@@ -188,6 +188,12 @@ pub trait Chip {
     fn spared(&mut self) -> f64 {
         0.0
     }
+    /// For measuring: the seconds the GPU worked on the batches that came back since the last call; the first call only begins
+    /// to count, and from then on every batch costs the core a little more. (Of one that waited there for the core's word
+    /// (`FlowHow::armed`) the wait may be in it.)
+    fn worked(&mut self) -> f64 {
+        0.0
+    }
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -238,6 +244,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn spared(&mut self) -> f64 {
         (**self).spared()
+    }
+    fn worked(&mut self) -> f64 {
+        (**self).worked()
     }
 }
 

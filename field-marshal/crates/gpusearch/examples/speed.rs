@@ -8,6 +8,7 @@
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
 //! ways), `t` lines at most that go down as one (1), one for every `h` that both turns have had (128; `FlowHow::together`).
 //! As in 2,3k3,3x1w2048,3n512,2t8h64. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! GPUSEARCH_BUSY=1: also how much of the move the GPU was at work, which costs a little time itself.
 //! GPUSEARCH_AHEAD=12: so many batches wait on the GPU ahead of time (0; `FlowHow::armed`).
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
@@ -58,6 +59,7 @@ fn main() {
         }
     };
     let mut f = Flow::new(chip, &how);
+    let busy = std::env::var_os("GPUSEARCH_BUSY").is_some();
     println!("open after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
     let t0 = Instant::now();
@@ -85,7 +87,7 @@ fn main() {
         f.chip.spared();
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
         let mut sum = [0f64; 9];
-        let (mut late, mut moved) = (0f64, (0, 0f64));
+        let (mut late, mut moved, mut at_work) = (0f64, (0, 0f64), 0f64);
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
@@ -97,9 +99,15 @@ fn main() {
                 f.plant(m, s, &cfg).unwrap();
             }
             let had = if kept { f.visits() } else { 0 };
+            if busy {
+                f.chip.worked();
+            }
             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             late = late.max(over);
+            if busy {
+                at_work += f.chip.worked() / ticks as f64;
+            }
             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
             let idle = f.idle - idle;
             let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap().unwrap_or(0);
@@ -112,6 +120,9 @@ fn main() {
             "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of their boards known to the network with n, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
             maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * f.chip.spared(), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
+        if busy {
+            println!("{}, {name}: the GPU at work {:.0}% of the move", maps[m], 100.0 * at_work / think.as_secs_f64());
+        }
         f.moved = (0, 0.0);
     }
 }
