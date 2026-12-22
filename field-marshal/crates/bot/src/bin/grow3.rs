@@ -2040,6 +2040,10 @@ fn pure_held(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
             return v;
         }
     }
+    if c.kill.peek {
+        c.kill.unknown = true;
+        return alpha + 1;
+    }
     BOUNDS_HELD[1][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let v = pure_search(c, seat, s, r, k, hint, alpha, alpha + 1);
     if !c.stop && !c.kill.why.hit.is_empty() {
@@ -2450,6 +2454,10 @@ impl Fold {
 /// answer of that search rests on.
 #[derive(Default)]
 struct Kill {
+    /// `pure` shall only say what is known already (`PEEK`); `unknown`: it had nothing to say, and
+    /// what it returned means nothing
+    peek: bool,
+    unknown: bool,
     of: [[[Vec<RawTurn>; 2]; 2]; LONG + 1],
     why: Why,
     /// that, for the situations met before: by situation and seat, for "no more than" the first
@@ -3597,7 +3605,9 @@ impl Kids {
                     if WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
                         let n = self.at(c, s, lists[0], lists[1], i, j);
                         let d = if seat == c.x { self.list[n].g } else { -self.list[n].g };
+                        let peek = std::mem::take(&mut c.kill.peek);
                         let w = d + pure(c, seat, &self.list[n].st, self.fold.r - 1, v - d - at_least as i32, v - d + !at_least as i32);
+                        c.kill.peek = peek;
                         let wrong = !c.stop && self.fold.r as i32 >= WHY_FROM.load(std::sync::atomic::Ordering::Relaxed) && (if at_least { w < v } else { w > v });
                         if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
                             eprintln!("WHY WRONG with {} ticks to go: {} {v} for fighter {} from another shot, {w} by itself: {:?} {:?} at {s:?}", self.fold.r, if at_least { "at least" } else { "no more than" }, seat + 1, lists[0][i], lists[1][j]);
@@ -3612,7 +3622,7 @@ impl Kids {
         let r = self.fold.r - 1;
         c.kill.why = Why::default();
         let v = d + self.bound(c, seat, n, alpha - d, beta - d);
-        if c.stop || !on {
+        if c.stop || !on || c.kill.unknown {
             return v;
         }
         let at_least = v >= beta;
@@ -3724,6 +3734,9 @@ impl Kids {
             return k.most[seat];
         }
         let v = pure(c, seat, &k.st, self.fold.r - 1, alpha, beta);
+        if c.kill.unknown {
+            return v;
+        }
         if beta > alpha + 1 {
             // (what it rests on is not kept for these)
             k.why[seat] = [None, None];
@@ -4743,6 +4756,12 @@ fn pure_two_quick(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<Raw
     v
 }
 
+/// --peek R (4): with `R` ticks to go or more, before an answer to a turn is searched, all answers
+/// but shots are gone through for one that is known to do (0: never). `PEEKED`: turns looked at so,
+/// and those answered by it.
+static PEEK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+static PEEKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// --slab-check 1: every bound two ticks from the end is also searched the plain way
 static SLAB_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4830,7 +4849,27 @@ fn pure_deep(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
             rests[1] = Why::of(r);
             kids.added.as_mut().unwrap()[1].clear();
         }
-        for i in 0..known_theirs {
+        if whys && known_theirs > 0 && r >= PEEK.load(std::sync::atomic::Ordering::Relaxed) && c.kill.uses_holds() {
+            // an answer that is known to do before one that has to be searched (shots only if
+            // they were met lately: there are too many of them)
+            c.kill.peek = true;
+            for i in 0..on_theirs.len() {
+                if i >= known_theirs && kids.fold.side[ours as usize].arm[on_theirs[i] as usize].1 != 0 {
+                    continue;
+                }
+                c.kill.unknown = false;
+                let w = ask!(m, on_theirs[i], a, a + 1);
+                if !c.kill.unknown && w <= a {
+                    PEEKED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    v = w;
+                    by = Some(i);
+                    break;
+                }
+            }
+            (c.kill.peek, c.kill.unknown) = (false, false);
+            PEEKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        for i in 0..if by.is_none() { known_theirs } else { 0 } {
             v = v.min(ask!(m, on_theirs[i], a, beta.min(v)));
             if v <= a || c.stop {
                 by = Some(i);
@@ -6038,9 +6077,9 @@ fn hold_check(c: &mut Ctx, s: &State, r: u32, a: usize, v: f64, from: &str) {
 
 /// What fighter `a` gets from `s` over `r` ticks, for a check.
 fn by_itself(c: &mut Ctx, s: &State, r: u32, a: usize) -> f64 {
-    let had = (c.kill.whole.take(), c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true));
+    let had = (c.kill.whole.take(), c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true), std::mem::take(&mut c.kill.peek));
     let v = value(c, s, r);
-    (c.kill.whole, c.kill.why, c.kill.checks) = had;
+    (c.kill.whole, c.kill.why, c.kill.checks, c.kill.peek) = had;
     if a == c.x { v } else { -v }
 }
 
@@ -6048,9 +6087,9 @@ fn by_itself(c: &mut Ctx, s: &State, r: u32, a: usize) -> f64 {
 /// check: more than `v`, or no more. Without the bounds found before: some of those say what it
 /// gets at least when both choose unseen, which can be more than it can guarantee so.
 fn floor_by_itself(c: &mut Ctx, s: &State, r: u32, a: usize, v: i32) -> i32 {
-    let had = (c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true), std::mem::take(&mut c.pure), c.near.take());
+    let had = (c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true), std::mem::take(&mut c.pure), c.near.take(), std::mem::take(&mut c.kill.peek));
     let w = pure(c, a, s, r, v, v + 1);
-    (c.kill.why, c.kill.checks, c.pure, c.near) = had;
+    (c.kill.why, c.kill.checks, c.pure, c.near, c.kill.peek) = had;
     w
 }
 
@@ -7281,6 +7320,7 @@ fn main() {
     SWEEP.store(num("--sweep", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     GUESS.store(match num("--guess", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     SEEMS.store(match num("--seems", 9.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    PEEK.store(match num("--peek", 4.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     BY_TURNS.store(match num("--by-turns", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     LIMITS.store(num("--limits", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     AGAIN.store(num("--again", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
@@ -7868,6 +7908,7 @@ fn main() {
     }
     eprintln!("groups of shots ruled out, not ruled out, shots ruled out so, by ticks to go: {:?}", VOLLEYED.each_ref().map(|k| (3..10).map(|r| k[r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
     eprintln!("the same in the search for bounds: {:?}", VOLLEYED_BOUND.each_ref().map(|k| (3..10).map(|r| k[r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
+    eprintln!("turns looked at for an answer known to do, and answered so: {:?}", PEEKED);
     eprintln!("bounds taken from a position no better for the one held down, and searched, by ticks to go: {:?}", [0, 1].map(|k| (2..9).map(|r| BOUNDS_HELD[k][r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
     eprintln!("answered by a position no better for the one held down, by ticks to go: no more, more, searched, worths, searched: {:?}", HELD.each_ref().map(|k| (2..9).map(|r| k[r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
     if tie_check {
