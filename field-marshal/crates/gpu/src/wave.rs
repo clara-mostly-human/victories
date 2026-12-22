@@ -207,6 +207,7 @@ struct Head {
     rosy: u32,
     tell: u32,
     shots: u32,
+    cols: u32,
     jobs: [u32; 3],
     plans: [u32; 3],
     jmax: u32,
@@ -420,6 +421,7 @@ impl LastGpu {
             jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
             shots: std::env::var("WAVE_SHOTS").map_or(2, |v| v.parse().unwrap()),
+            cols: std::env::var("WAVE_COLS").map_or(8, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             ..Default::default()
         };

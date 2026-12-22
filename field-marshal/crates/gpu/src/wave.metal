@@ -131,6 +131,7 @@ struct WvHead {
     uint xmax;
     uint rosy, tell;        // (for trying out)
     uint shots;             // its own shots put into a guess at once (`wave_tell`)
+    uint cols;              // turns of the other side a mix is proven against at once (`wave_ask`)
     uint jobs[3], plans[3], jmax;   // groups on the list, of `wave_shots` and `wave_plan`, and the room
 };
 
@@ -354,7 +355,7 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     uint n = 0;
     for (uint i = 0; i < h.roots; i++) {
         const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y;
-        if (hi - lo <= eps) continue;
+        if (hi - lo <= eps + 0.25f * h.eps) continue;
         float a = asks[i].aim, b = a;
         if (lo >= a - eps) {
             a = lo;

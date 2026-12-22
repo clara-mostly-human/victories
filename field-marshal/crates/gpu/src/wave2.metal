@@ -391,8 +391,12 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         if (r <= 2) continue;
         // what it seems to hold is to be proven, as far as it matters: each to be worth what it is likely to be,
         // less what there is to spare
+        // (the turns it has least to spare against come first, so many at once: a mix that fails does so against one of those, and
+        // what the others lead to need not be known then)
         device const uint* list = turns + q.list[1 - z];
+        float slack[(WX + 64) / 32 + 1];
         for (uint k = lane; k < many; k += 32) {
+            slack[k / 32] = INFINITY;
             float lo = 0, is = 0;
             // (what is said about other shots takes more: `wave_aims`; and of the shots only those there is a use for)
             const bool full = k >= few ? (ex[k - few] & XFULL) != 0 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
@@ -408,9 +412,24 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
                 is += p * wv_side(cells, bounds, ests, strip[i] + k, sign);
             }
             if (lo >= (full ? is : goal) - eps) continue;
-            float spare = full ? 0.0f : max(is - goal, 0.0f);
+            slack[k / 32] = max(is - goal, 0.0f);
+        }
+        for (uint c = 0; c < h.cols; c++) {
+            float low = INFINITY;
+            uint k = 0;
+            for (uint j = lane; j < many; j += 32) {
+                if (slack[j / 32] >= low) continue;
+                low = slack[j / 32];
+                k = j;
+            }
+            const float m = simd_min(low);
+            if (m == INFINITY) break;
+            if (lane != simd_min(low == m ? lane : 99u)) continue;
+            slack[k / 32] = INFINITY;
+            const bool full = k >= few ? (ex[k - few] & XFULL) != 0 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
+            const float spare = full ? 0.0f : m;
             for (int i = 0; i < n; i++) {
-                if (mix[z].p[i] == 0) continue;
+                if (mix[z].p[i] == 0 || cells[strip[i] + k].child == LATER) continue;
                 float2 v = wv_cell(cells, bounds, strip[i], k);
                 if (v.y - v.x <= less) continue;
                 float e = wv_est(cells, bounds, ests, strip[i] + k, z);
