@@ -67,7 +67,7 @@ const SHORT: Duration = Duration::from_millis(100);
 const BUSY: Duration = Duration::from_millis(10);
 
 /// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
-/// folder says how its stores are opened: `nodes`, `side`, `known`, `armed`, `waves` and `beside` count from then on for all of
+/// folder says how its stores are opened: `nodes`, `side`, `known`, `armed`, `waves` and what belongs to them count from then on for all of
 /// them, and where it did not `join` none does.
 #[derive(Clone, Copy, Debug)]
 pub struct Ways {
@@ -88,6 +88,9 @@ pub struct Ways {
     pub waves: u32,
     /// what works beside the GPU in it (`wave::open`)
     pub beside: u32,
+    /// two waves at once, and the part of the lines so far that a wave may have (`WaveHow::both`, `share`)
+    pub both: bool,
+    pub share: f32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
 }
@@ -246,7 +249,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     // (a wave needs room for all its lines, whatever they come to)
     let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };
-    let wide = WaveHow { width: ways.waves.clamp(1, wave::WMAX as u32), ring: known, known, ..WaveHow::with_room(ways.nodes.max(100_000)) };
+    let wide = WaveHow { width: ways.waves.clamp(1, wave::WMAX as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(ways.nodes.max(100_000)) };
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
         let parts = parts.clone();

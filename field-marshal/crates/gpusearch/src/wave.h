@@ -677,7 +677,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
                 continue;
             }
             over = up = mid;
-            if (q - sum <= 1) break;
+            if (sum == q) break;
         }
         // and the rest goes to those that come next, in proportion
         uint sum = 0, next = 0;
