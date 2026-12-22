@@ -40,6 +40,10 @@ pub struct FlowHow {
     /// boards whose numbers from the network the GPU keeps, so that one that looks the same again skips the network: a power
     /// of two, 160 bytes of its memory each. 0: none. Only with batches one after another
     pub known: u32,
+    /// So many lines go down as one, for as long as both turns they take have had `heavy` lines or more: where that many have
+    /// been, a few that start together take the same turns anyway, or nearly so. 1: each by itself
+    pub together: u32,
+    pub heavy: u32,
 }
 
 impl FlowHow {
@@ -47,7 +51,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0 }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 512 }
     }
 }
 
@@ -110,6 +114,7 @@ extern "C" {
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
+    fn gs_flow_together(f: *mut c_void, many: u32, heavy: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
     fn gs_flow_at(f: *const c_void) -> u32;
@@ -355,6 +360,10 @@ impl<C: Chip> Flow<C> {
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {
         unsafe { gs_flow_kids(self.f, kids) };
+    }
+    /// `FlowHow::together` and `heavy` from now on.
+    pub fn together(&mut self, many: u32, heavy: u32) {
+        unsafe { gs_flow_together(self.f, many, heavy.max(1)) };
     }
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {

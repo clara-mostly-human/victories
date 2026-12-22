@@ -336,3 +336,32 @@ fn a_short_wait_that_begins_with_tidying_the_store_still_has_lines() {
     }
     panic!("ten waits without a line");
 }
+
+#[test]
+fn of_many_lines_every_one_comes_back() {
+    // (where many have been a few go down as one: each of them has a result all the same, and counts once)
+    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+    let cfg = PvConfig::default();
+    for (seed, tick, together, heavy) in [(3, 0, 1, 512), (8, 60, 4, 64), (3, 0, 16, 8), (8, 60, 5, 1)] {
+        let how = FlowHow { most: 1024, together, heavy, ..FlowHow::with_room(200_000) };
+        let mut s = e.new_match(seed);
+        for _ in 0..tick {
+            e.step(&mut s, &[RawTurn::IDLE; 2]);
+        }
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 20), &how);
+        f.plant(0, &s, &cfg).unwrap();
+        assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
+        assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
+        let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
+        for first in [0, 1] {
+            let turn = if first == 0 { ours } else { f.root()[1].iter().max_by_key(|a| a.1).unwrap().0 };
+            assert_eq!(f.ponder(first, &turn, 10_000, None, 2), Ok(Some(10_000)), "fighter {first}");
+        }
+        let (told, nodes, waiting) = f.told();
+        let at = f.root_at();
+        assert_eq!(waiting, 0);
+        let tree = f.chip.tree();
+        assert_eq!(tree.0[at].n, 80_000, "{told:?}");
+        adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+    }
+}
