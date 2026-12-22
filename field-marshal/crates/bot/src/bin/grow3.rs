@@ -3707,6 +3707,7 @@ fn main() {
                     misses: num("--mill-misses", 32768.0) as usize,
                     fold: num("--mill-fold", 1.0) > 0.0,
                     rounds: num("--mill-rounds", 4.0) as usize,
+                    duos: num("--mill-duos", 8192.0) as usize,
                     stack: plan.stack,
                 };
                 let one = |e: &'static Engine, s: &State, x: usize| {

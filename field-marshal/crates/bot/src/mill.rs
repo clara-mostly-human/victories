@@ -49,6 +49,9 @@ pub struct Plan {
     pub fold: bool,
     /// whole games of two ticks are the GPU's: rounds of them in a trip (0: they are not)
     pub rounds: usize,
+    /// and how many the GPU has going at a time (each keeps its lines there, about 12 pages of
+    /// 4 KB)
+    pub duos: usize,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -239,8 +242,6 @@ struct Up {
 const NONE: u32 = u32::MAX;
 /// positions a thread can hold with the GPU
 const NODES: usize = 1 << 16;
-/// games of two ticks the GPU has going at a time: each keeps its lines there
-const DUOS: usize = 1 << 13;
 
 /// A position being solved.
 struct Node {
@@ -329,7 +330,7 @@ impl<'a> Mill<'a> {
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
         gpu.make_room(NODES, 1 << 23);
         if p.rounds > 0 {
-            gpu.duo_room(NODES, 3 << 15);
+            gpu.duo_room(NODES, 12 * p.duos);
         }
         Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
@@ -586,7 +587,7 @@ impl<'a> Mill<'a> {
         }
         // (a second trip of them follows on the first while there is much to do)
         loop {
-            let room = (DUOS - self.duos).min(self.new_duos.len());
+            let room = (self.p.duos - self.duos).min(self.new_duos.len());
             let most = if self.duos + room > 512 { 2 } else { 1 };
             if self.duos + room == 0 || self.duo_trips >= most {
                 break;
