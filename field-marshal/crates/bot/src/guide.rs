@@ -58,6 +58,11 @@ pub struct Said {
     pub settled: Vec<crate::gather::Settled>,
     /// each time our turn with most lines was ruled out: over how many ticks, when (ms), and the turn
     pub turned: Vec<(u32, f64, RawTurn)>,
+    /// our turns that by the last word give up no more than the margin themselves: those there only as the
+    /// answer to a turn of the other are for the search, which needs them to see what that turn costs, not to be played
+    pub stand: Option<Vec<RawTurn>>,
+    /// the turn most lines went through, when it was such an answer
+    pub answer: Option<RawTurn>,
 }
 
 impl Said {
@@ -69,7 +74,7 @@ impl Said {
         serde_json::json!({
             "ticks": r.ticks, "ms": r.at.round(), "worth": (r.worth * 100.0).round() / 100.0,
             "ours": [r.left[0], r.of[0]], "theirs": [r.left[1], r.of[1]],
-            "turned": self.turned.iter().map(|t| serde_json::json!([t.0, t.1.round()])).collect::<Vec<_>>(),
+            "turned": self.turned.iter().map(|t| serde_json::json!([t.0, t.1.round()])).collect::<Vec<_>>(), "answer": self.answer.is_some(),
         })
     }
 }
@@ -389,6 +394,7 @@ impl Top {
         let lines = ours_first(sh.guide.lines(), me);
         let front = lines[0].iter().enumerate().filter(|l| *l.1 > 0).max_by_key(|l| *l.1).map(|l| l.0).filter(|i| j[0].open.get(*i) == Some(&false));
         let mut s = held(&sh.said);
+        s.stand = how.among.is_none().then(|| j[0].stand(&self.lists[0]));
         if let Some(t) = front.and_then(|i| self.lists[0].get(i)).filter(|t| s.turned.last().is_none_or(|l| l.2 != **t)) {
             s.turned.push((self.depth, how.started.elapsed().as_secs_f64() * 1e3, *t));
         }
@@ -464,6 +470,7 @@ impl Top {
         if let (Some(mix), Some(j)) = (self.live.best(self.depth), &mut self.before) {
             for z in 0..2 {
                 for (t, _) in &mix[z] {
+                    j[z].answers.retain(|a| a != t);
                     match self.lists[z].iter().position(|q| q == t) {
                         Some(i) => (j[z].open[i], self.asked[z][i]) = (true, self.depth),
                         None if !j[z].more.contains(t) => j[z].more.push(*t),

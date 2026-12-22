@@ -117,7 +117,7 @@ fn main() {
                 }
                 let Some(g) = LAST_GUIDED.with(|l| l.borrow_mut().take()) else { continue };
                 let (lines, depth) = g.depth();
-                let said = g.said.map(|k| json!({
+                let said = g.said.map(|k| json!({ "answer": k.answer.map(|a| turn_json(s.tick, &a, e)),
                     "root": k.root.iter().map(|r| json!([r.ticks, r.at.round(), r.of, r.left, (r.worth * 1e3).round() / 1e3])).collect::<Vec<_>>(),
                     "looks": g.found.map(|f| f[0]), "hits": g.found.map(|f| f[1]), "solved": k.solved, "inside": k.inside,
                 }));

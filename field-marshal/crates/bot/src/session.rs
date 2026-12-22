@@ -684,6 +684,7 @@ impl Session {
             line["solver"]["changed"] = json!(changed);
             *m.solver.entry(format!("{} ticks", k.root.last().map_or(0, |r| r.ticks))).or_default() += 1;
             *m.solver.entry("changed".into()).or_default() += changed as u32;
+            *m.solver.entry("answer".into()).or_default() += k.answer.is_some() as u32;
         }
         let net_cap = tracker.net_cap_ms.get();
         if net_cap > 0 {

@@ -208,6 +208,12 @@ pub mod solver {
     }
 
     impl Judged {
+        /// Of the turns asked about (`list`) and those that joined them, the ones that stand by themselves.
+        pub fn stand(&self, list: &[RawTurn]) -> Vec<RawTurn> {
+            let asked = list.iter().zip(&self.open).filter(|(_, o)| **o).map(|(t, _)| t);
+            asked.chain(&self.more).filter(|t| !self.answers.contains(t)).copied().collect()
+        }
+
         /// Lets `t` stand as the answer to a turn of the other.
         fn join(&mut self, list: &[RawTurn], t: RawTurn) {
             let new = match list.iter().position(|q| *q == t) {

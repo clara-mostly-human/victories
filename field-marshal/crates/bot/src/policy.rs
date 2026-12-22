@@ -2532,17 +2532,26 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
             }
             let root = search.root();
-            // (a turn that joined the list after the solver's last word is not one it has settled)
-            let settled = search.settled(me);
-            let Some((mut turn, _, mut q)) = root[me].iter().enumerate().filter(|(i, _)| settled.as_ref().is_none_or(|l| l[*i])).map(|a| a.1).max_by_key(|a| a.1).copied() else { return idle };
+            // Played is what the solver's last word leaves standing by itself (a turn that joined the list
+            // after it is not settled; one that is there only as an answer to a turn of the other is not to be played)
+            let (settled, mut said) = (search.settled(me), beside.as_ref().map(|b| b.said()));
+            let left = |i: usize| settled.as_ref().is_none_or(|l| l[i]);
+            let stands = |i: usize| said.as_ref().and_then(|s| s.stand.as_ref()).is_none_or(|l| l.contains(&root[me][i].0));
+            let most = |of: &dyn Fn(usize) -> bool| (0..root[me].len()).filter(|i| of(*i)).max_by_key(|i| root[me][*i].1);
+            let front = most(&left);
+            let Some((mut turn, _, mut q)) = most(&|i| left(i) && stands(i)).or_else(|| most(&stands)).or(front).map(|i| root[me][i]) else { return idle };
+            let answer = front.filter(|i| !stands(*i)).map(|i| root[me][i].0);
+            if let Some(s) = &mut said {
+                s.answer = answer;
+            }
             let lengths: Vec<u64> = search.depth_hist.iter().zip(&was).map(|(a, b)| a - b).collect();
             if !(pb.store_found.is_empty() && pb.store_busy.is_empty() && shelf.is_none()) {
-                let settled = beside.as_ref().map(|b| b.said().settled).unwrap_or_default();
+                let settled = said.as_ref().map(|b| b.settled.clone()).unwrap_or_default();
                 let busy = if pb.store_busy.is_empty() && shelf.is_none() { Vec::new() } else { search.busiest(BUSIEST, BUSY) };
                 crate::gather::note(crate::gather::Move { e: crate::storeplay::solver::lasting(e), s, me, seed: t.seed, settled, busy, result: search.result().filter(|r| r.lines >= BUSY), shelf, found_to: pb.store_found.clone(), busy_to: pb.store_busy.clone() });
             }
-            LAST_SOLVER.with(|l| *l.borrow_mut() = beside.as_ref().map(|b| b.said()));
-            LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: beside.as_ref().map(|b| b.said()), lengths, reused, held: search.held(), passed: search.passed, found: search.found, recalled: search.recalled }));
+            LAST_SOLVER.with(|l| *l.borrow_mut() = said.clone());
+            LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said, lengths, reused, held: search.held(), passed: search.passed, found: search.found, recalled: search.recalled }));
             if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
                 (turn, q) = (root[me][i].0, root[me][i].2);
             }
