@@ -190,6 +190,8 @@ pub mod solver {
     impl Live {
         /// `budget` in seconds, from now.
         pub fn new(e: &Engine, s: &State, x: usize, budget: f64, shelf: Option<&'static std::sync::RwLock<Store>>, keep: bool) -> Live {
+            // every shot is played two ticks from the end too, as the fills do (`--slabs 0`)
+            SLABS.store(false, std::sync::atomic::Ordering::Relaxed);
             let k = kit(e);
             let t = tables();
             let c = Ctx {

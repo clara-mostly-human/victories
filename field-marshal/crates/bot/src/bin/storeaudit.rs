@@ -15,6 +15,8 @@
 //!   change of the hp lead as it was, the floor (the solver's worth K ticks before: what it could
 //!   count on whatever the other did) and the ceiling (the best it could have had with the other's
 //!   turns known), all over the same K ticks.
+//! - "each" (--each T1,T2,.. --depth D): at those ticks the position as it was, and what every move
+//!   without an attack, and the turn really sent, gives up over D ticks.
 //! - "net" (--net DIR): the one-tick game with the network at its end against the search.
 //! - "loss": each time it lost hp: the cause, the ticks since the other sent it (frost thrown, shot
 //!   fired), and the notice: with the other's turns as they were, the fewest ticks before the end
@@ -100,6 +102,7 @@ fn main() {
     let takeover = book("--takeover", "A").zip(book("--other", "B"));
     let ks: Vec<usize> = opt("--ks").unwrap_or_else(|| "3,5,7,10,14".into()).split(',').filter_map(|v| v.parse().ok()).collect();
     let range: Vec<usize> = opt("--range").unwrap_or_default().split(',').filter_map(|v| v.parse().ok()).collect();
+    let each: Vec<usize> = opt("--each").unwrap_or_default().split(',').filter_map(|v| v.parse().ok()).collect();
     let no_floor = num("--floor", 1.0) == 0.0;
     let mirror = num("--mirror", 0.0) > 0.0;
     let losses = num("--losses", 1.0) > 0.0;
@@ -256,6 +259,21 @@ fn main() {
                     }
                 }
                 if !losses {
+                    continue;
+                }
+                if !each.is_empty() {
+                    for t in each.iter().copied().filter(|t| *t < n) {
+                        let s = &states[t];
+                        let mut l = Live::new(e, s, x, budget, None, false);
+                        let g = l.solve(depth).filter(|g| g.depth == depth);
+                        let mut moves = vec![RawTurn::IDLE];
+                        moves.extend((0..8u8).map(RawTurn::step));
+                        moves.extend((0..8u8).map(|d| RawTurn { dash: DirIn::Dir(d), ..RawTurn::IDLE }));
+                        moves.push(turns[t][x]);
+                        let give: Vec<_> = g.iter().flat_map(|g| moves.iter().map(|m| (marshal::session::turn_json(s.tick, m, e), l.gives_up(depth, *m, g.worth))).collect::<Vec<_>>()).collect();
+                        let who = |i: usize| { let f = &s.fighters[i]; json!({ "at": f.pos, "hp": f.hp, "step": f.cd_move, "dash": f.cd_dash, "attacks": f.cd_attack, "state": format!("{:?}", f.state), "free": f.state_end, "power": f.power_until }) };
+                        say(json!({ "what": "each", "t": t, "depth": depth, "worth": g.as_ref().map(|g| g.worth), "us": who(x), "them": who(1 - x), "zone": s.zone_radius, "tick": s.tick, "seen": seen[t], "frost": s.areas().iter().map(|b| json!([b.owner, b.pos, b.radius, b.explodes_tick])).collect::<Vec<_>>(), "shots": s.projectiles().iter().map(|p| format!("{p:?}")).collect::<Vec<_>>(), "gives_up": give }));
+                    }
                     continue;
                 }
                 if !range.is_empty() {
