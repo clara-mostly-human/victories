@@ -1021,12 +1021,6 @@ fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64]
             continue;
         }
         let st = step(c, s, m.ours, m.theirs);
-        if let Some(k) = stored(c, &st, r - 1) {
-            cell[m.at] = m.g as f64 + k.v;
-            c.memo.insert(m.key, k);
-            sum += m.odds * sign * cell[m.at];
-            continue;
-        }
         let near = one_tick(c, &st).map(|w| sign * w.v).unwrap_or(0.0);
         open.push((n, st, near));
     }
