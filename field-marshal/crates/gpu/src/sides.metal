@@ -134,8 +134,10 @@ kernel void sides_bodies(constant GRules* worlds [[buffer(0)]],
     for (int k = 0; k < nb; k++) bodies[at + k] = l[k];
 }
 
-// One body's shots, by whom they hit. (`aims`: how many lines a shot can take in a tick, how
-// many tiles there are to aim at; the plainest aim of each line, then all the tiles.)
+// One body's shots, by whom they hit. `aims` starts with where its lists are and how long:
+// the plainest aim of each line a shot can take in the tick, from one tile; all the tiles;
+// and for a move in each of the 8 directions, one aim for all that give the same lines from
+// every tile the move can be stopped on.
 kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
                         device const uchar* walls [[buffer(1)]],
                         device const uchar* blocked [[buffer(2)]],
@@ -187,7 +189,7 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
     if (k == 0) return;
     // where the move ends with nobody in its way: aims are tiles around it
     int cx = moved[0].x, cy = moved[0].y;
-    int first = 0, last = aims[0].x;
+    short2 list = aims[0];
     if (!one) {
         Ctx c;
         c.R = &R;
@@ -205,14 +207,19 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
             cx += DXS[d];
             cy += DYS[d];
         }
-        first = last;
-        last = first + aims[0].y;
+        // (stopped on its way, or somewhere else altogether)
+        bool on_way = d >= 0;
+        for (int o = 0; o < k && on_way; o++) {
+            int bx = cx - moved[o].x, by = cy - moved[o].y, far = imax_(iabs_(bx), iabs_(by));
+            on_way = far <= R.dash_distance && bx == far * DXS[d] && by == far * DYS[d];
+        }
+        list = on_way ? aims[2 + d] : aims[1];
     }
     uint2 hit[SK];
     short2 aim[SK];
     int n_kept = 0;
-    for (int a = first; a < last; a++) {
-        int ax = cx + aims[1 + a].x, ay = cy + aims[1 + a].y;
+    for (int a = list.x; a < list.x + list.y; a++) {
+        int ax = cx + aims[a].x, ay = cy + aims[a].y;
         uint2 mask = uint2(0);
         for (int o = 0; o < k; o++) {
             int dx = ax - moved[o].x, dy = ay - moved[o].y;

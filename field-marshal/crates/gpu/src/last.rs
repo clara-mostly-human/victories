@@ -85,6 +85,9 @@ const C_NEED_OF: i32 = 42;
 const C_NEEDS: i32 = 43;
 const C_FOUND: i32 = 44;
 const C_SHOTS: i32 = 45;
+const C_BODY_GAME: i32 = 48;
+const C_ALONE: i32 = 49;
+const C_HARD: i32 = 50;
 /// how much of the lists' room is taken; and the aims there are
 const L_HEADS: i32 = 46;
 const L_AIMS: i32 = 47;
@@ -98,12 +101,12 @@ const SHOTS: usize = 64;
 
 /// The kernels, in the order `commit` numbers them.
 #[rustfmt::skip]
-const KERNELS: [&str; 25] = [
+const KERNELS: [&str; 28] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
     "sides_need", "need_groups", "sides_bodies", "ones_make", "ends_groups", "sides_shots", "sides_put", "ones_turns", "turns_groups",
-    "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
+    "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
 ];
 const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());
@@ -214,25 +217,41 @@ impl std::hash::Hasher for Stir {
     }
 }
 
-/// What a shot can be aimed at to tell the lines of its first tick apart, from its own tile: how
-/// many lines there are, and tiles; the plainest tile of each line; then all the tiles.
-fn aims(sweeps: &[GSweep]) -> Vec<[i16; 2]> {
+/// What a shot can be aimed at to tell the lines of its first tick apart, as offsets from the
+/// tile its move ends on. Ten pairs (where a list starts, how long it is), then the lists: the
+/// plainest aim of each line; all the tiles; and for a move in each direction, one aim for all
+/// that give the same lines from every tile the move can be stopped on.
+fn aims(sweeps: &[GSweep], dash: i32) -> Vec<[i16; 2]> {
     const WIDE: i32 = 36;
     const REACH: i32 = 32;
     let mut all: Vec<[i32; 2]> = (-WIDE..=WIDE).flat_map(|y| (-WIDE..=WIDE).map(move |x| [x, y])).filter(|d| *d != [0, 0]).collect();
     all.sort_by_key(|d| (d[0].abs().max(d[1].abs()), d[0].abs() + d[1].abs(), *d));
+    let line = |d: [i32; 2]| -> Vec<[i8; 2]> {
+        if d == [0, 0] {
+            return Vec::new();
+        }
+        let w = &sweeps[((d[1] + SWD) * SWS + d[0] + SWD) as usize];
+        assert!(w.n > 0, "a shot of more tiles than the table holds");
+        (0..w.n as usize).map(|k| [w.tx[k], w.ty[k]]).collect()
+    };
     let mut seen = std::collections::HashSet::new();
-    let first: Vec<_> = all
-        .iter()
-        .filter(|d| {
-            let w = &sweeps[((d[1] + SWD) * SWS + d[0] + SWD) as usize];
-            assert!(w.n >= 0, "a shot of more tiles than the table holds");
-            seen.insert((0..w.n as usize).map(|k| [w.tx[k], w.ty[k]]).collect::<Vec<_>>())
-        })
-        .collect();
-    let near: Vec<_> = all.iter().filter(|d| d[0].abs().max(d[1].abs()) <= REACH).collect();
-    let small = |d: &[i32; 2]| [d[0] as i16, d[1] as i16];
-    [[first.len() as i16, near.len() as i16]].into_iter().chain(first.iter().map(|d| small(d))).chain(near.iter().map(|d| small(d))).collect()
+    let mut lists: Vec<Vec<[i32; 2]>> = vec![all.iter().copied().filter(|d| seen.insert(line(*d))).collect()];
+    all.retain(|d| d[0].abs().max(d[1].abs()) <= REACH);
+    // (aimed at the very tile it is stopped on, it is no shot: the tile itself is one to try)
+    let near: Vec<[i32; 2]> = all.iter().copied().chain([[0, 0]]).collect();
+    lists.push(near.clone());
+    for d in DIR_VEC {
+        let mut seen = std::collections::HashSet::new();
+        lists.push(near.iter().copied().filter(|a| seen.insert((0..=dash).map(|k| line([a[0] + k * d[0], a[1] + k * d[1]])).collect::<Vec<_>>())).collect());
+    }
+    let mut at = lists.len();
+    let mut out: Vec<[i16; 2]> = Vec::new();
+    for l in &lists {
+        out.push([at as i16, l.len() as i16]);
+        at += l.len();
+    }
+    out.extend(lists.iter().flatten().map(|d| [d[0] as i16, d[1] as i16]));
+    out
 }
 
 /// bytes of a `GEnd`
@@ -341,7 +360,7 @@ impl LastGpu {
                 if let AttackKind::Projectile { range, speed, .. } = a.kind {
                     g.sweep_off[i] = self.sweeps.len() as i32;
                     let sweeps = sweep_table(speed, range.map_or(UNLIMITED_TRAVEL as i32, |r| r * SUB as i32));
-                    let aims = aims(&sweeps);
+                    let aims = aims(&sweeps, e.rules.dash_distance);
                     // (every world has the same gun, or is the CPU's)
                     if !self.aims.is_empty() && self.aims != aims {
                         self.worlds.push((at, None));
@@ -451,6 +470,7 @@ impl LastGpu {
         self.buf_of::<u8>(slot, L_ENDS, ends as usize * END);
         self.buf_of::<[u32; 2]>(slot, L_HITS, first as usize);
         self.buf_of::<[u32; 2]>(slot, L_ANY, any as usize).fill([0; 2]);
+        self.buf_of::<u32>(slot, 26, 64).fill(0);
         self.buf_of::<GBounds>(slot, L_BOUNDS, self.games.len()).fill(GBounds { floor: i32::MIN, ceiling: i32::MAX, flags: 0, pad: 0 });
         self.commit(slot, &[0, ends, 1, first, 2, first])
     }
@@ -498,6 +518,9 @@ impl LastGpu {
         self.buf_of::<[u32; 4]>(slot, C_NEEDS, CAP_NEED);
         self.buf_of::<u32>(slot, C_FOUND, CAP_NEED * SHOOTERS);
         self.buf_of::<GTurn>(slot, C_SHOTS, CAP_NEED * SHOOTERS * SHOTS);
+        self.buf_of::<u32>(slot, C_BODY_GAME, CAP_ANY + 32);
+        self.buf_of::<[u32; 4]>(slot, C_ALONE, CAP_ANY);
+        self.buf_of::<u32>(slot, C_HARD, CAP_ENDS);
         self.buf::<GBody>(L_BODIES, CAP_BODIES);
         self.buf::<GTurn>(L_TURNS, CAP_TURNS);
         self.buf::<[u64; 4]>(L_SIDES, 1 << SIDE_BITS);
@@ -505,7 +528,9 @@ impl LastGpu {
         let count = self.buf_of::<u32>(slot, 26, 64);
         count[21..27].copy_from_slice(&[most as u32, CAP_ENDS as u32, CAP_ANY as u32, CAP_FIRST as u32, (1 << SIDE_BITS) - 1, same as u32 - 1]);
         count[38..40].copy_from_slice(&[CAP_NEED as u32, 2 * same as u32 - 1]);
+        count[47] = 1;
         let (misses, ones, ends, first, mixed, need, need_bodies) = (as_told(36), as_told(48), as_told(60), as_told(72), as_told(112), as_told(128), as_told(140));
+        let (any, hard) = (as_told(164), as_told(176));
         #[rustfmt::skip]
         let runs = [
             kernel("miss_groups"), 1,
@@ -520,17 +545,18 @@ impl LastGpu {
             kernel("sides_bodies"), need,
             // every pair of bodies
             at_place(L_GAMES), C_GAMES as u32, at_place(L_PAIRS), C_PAIRS as u32, at_place(11), C_NEED_OF as u32, at_place(12), C_NEEDS as u32,
-            at_place(L_ANY), C_ANY as u32, at_place(L_BOUNDS), C_BOUNDS as u32, at_place(15), C_ASKED as u32,
+            at_place(L_BOUNDS), C_BOUNDS as u32, at_place(15), C_ASKED as u32, at_place(17), C_BODY_GAME as u32,
             kernel("ones_make"), ones, kernel("ends_groups"), 1,
-            at_place(L_ENDS), C_ENDS as u32,
-            kernel("last_bodies"), ends,
+            at_place(L_ENDS), C_ENDS as u32, at_place(12), C_BODY_GAME as u32, at_place(13), C_ALONE as u32, at_place(15), C_HARD as u32,
+            kernel("last_alone"), any, kernel("last_pairs"), ends, kernel("hard_groups"), 1,
+            kernel("last_bodies"), hard,
             // the new lists' shots
-            at_place(13), C_FOUND as u32, at_place(15), C_SHOTS as u32, at_place(17), L_AIMS as u32,
+            at_place(12), C_NEEDS as u32, at_place(13), C_FOUND as u32, at_place(15), C_SHOTS as u32, at_place(17), L_AIMS as u32,
             kernel("sides_shots"), need_bodies, kernel("sides_put"), need,
             // every turn against every body
-            at_place(L_TURN_GAME), C_TURN_GAME as u32,
+            at_place(L_TURN_GAME), C_TURN_GAME as u32, at_place(L_ANY), C_ANY as u32,
             kernel("ones_turns"), ones, kernel("turns_groups"), 1,
-            at_place(L_HITS), C_HITS as u32, at_place(L_ANY), C_ANY as u32,
+            at_place(L_HITS), C_HITS as u32,
             kernel("last_shots"), first, kernel("last_bounds"), first,
             // (the tables' last slots go where the codes were)
             at_place(17), L_TURN_GAME as u32,

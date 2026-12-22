@@ -3,9 +3,9 @@ kernel void ones_make(device GGame* games [[buffer(7)]],
                       device uint* pair_game [[buffer(10)]],
                       device const uint* need_of [[buffer(11)]],
                       device const GNeed* needs [[buffer(12)]],
-                      device uint* any [[buffer(13)]],
                       device GBounds* bounds [[buffer(14)]],
                       device const uint* asked [[buffer(15)]],
+                      device uint* body_game [[buffer(17)]],
                       device const GNode* nodes [[buffer(16)]],
                       device const GLine* lines [[buffer(18)]],
                       device const uint* cell_line [[buffer(19)]],
@@ -51,25 +51,35 @@ kernel void ones_make(device GGame* games [[buffer(7)]],
     q.any = a;
     if (e + ne > n.cap_ends || a + na > n.cap_any) {
         for (uint i = e; i < e + ne && i < n.cap_ends; i++) pair_game[i] = 0xFFFFFFFF;
+        for (uint i = a; i < a + na && i < n.cap_any; i++) body_game[i] = 0xFFFFFFFF;
         atomic_store_explicit(&bounds[gid].flags, F_NO_ROOM, memory_order_relaxed);
         return;
     }
     games[gid] = q;
     for (uint i = 0; i < ne; i++) pair_game[e + i] = gid;
-    for (uint i = 0; i < 2 * na; i++) any[2 * a + i] = 0;
+    for (uint i = 0; i < na; i++) body_game[a + i] = gid | (i < q.nb[0] ? 0 : 0x80000000);
 }
 
 kernel void ends_groups(device uint* pair_game [[buffer(10)]],
+                        device uint* body_game [[buffer(17)]],
                         device Trip& n [[buffer(26)]],
                         uint gid [[thread_position_in_grid]]) {
     uint e = min(atomic_load_explicit(&n.n_ends, memory_order_relaxed), n.cap_ends);
     groups(n.g_ends, e);
     // (there is room for one group more)
     for (uint i = e; (i & 31) != 0; i++) pair_game[i] = 0xFFFFFFFF;
+    uint a = min(atomic_load_explicit(&n.n_any, memory_order_relaxed), n.cap_any);
+    groups(n.g_any, a);
+    for (uint i = a; (i & 31) != 0; i++) body_game[i] = 0xFFFFFFFF;
+}
+
+kernel void hard_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
+    groups(n.g_hard, atomic_load_explicit(&n.n_hard, memory_order_relaxed));
 }
 
 // Then its turns.
 kernel void ones_turns(device GGame* games [[buffer(7)]],
+                       device uint* any [[buffer(13)]],
                        device GBounds* bounds [[buffer(14)]],
                        device uint* turn_game [[buffer(15)]],
                        device const GNode* nodes [[buffer(16)]],
@@ -107,6 +117,7 @@ kernel void ones_turns(device GGame* games [[buffer(7)]],
     q.first[0] = f;
     q.first[1] = f + nt[0];
     q.nt1 = nt[1];
+    for (uint i = 0; i < 2 * (q.nb[0] + q.nb[1]); i++) any[2 * q.any + i] = 0;
     for (uint i = 0; i < nt[0]; i++) turn_game[f + i] = gid;
     for (uint i = nt[0]; i < all; i++) turn_game[f + i] = gid | 0x80000000;
 }

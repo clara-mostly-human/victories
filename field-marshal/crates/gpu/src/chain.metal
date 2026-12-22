@@ -16,6 +16,8 @@ struct Trip {
     atomic_uint n_need;
     uint g_need[3], g_need_bodies[3];
     uint cap_need, need_mask;
+    atomic_uint n_hard;
+    uint g_any[3], g_hard[3], listed;
 };
 struct GSide {
     ulong key;   // (with the other two mixed in, so that one half written is none)
