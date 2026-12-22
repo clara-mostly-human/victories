@@ -566,7 +566,7 @@ inline bool mixed_one(threadgroup MixRoom<K>& w, GMixed q, uint lane,
 // Few games have more than a handful of turns in play, and the less room a group takes, the more
 // of them a core works on at once: so all are begun in little room, and those that turn out to
 // need more are begun again in much.
-constant int FK = 8;
+constant int FK = 12;
 #define MIX_ARGS \
     constant GRules* worlds [[buffer(0)]], device const uchar* walls [[buffer(1)]], device const uchar* los [[buffer(3)]], \
     device const GState* states [[buffer(4)]], device const GWay* ways [[buffer(6)]], device const GBody* bodies [[buffer(8)]], \

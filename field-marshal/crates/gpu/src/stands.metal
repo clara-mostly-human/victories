@@ -466,24 +466,25 @@ inline uint lay_over(thread Over& o, threadgroup uchar2* map, constant GRules& R
 
 constant int BN = 2 * SB;  // bodies a side
 constant uint NONE32 = 0xFFFFFFFF;
-// What every pair of bodies comes to in a game: the hp of both after the tick, each without a hit of
-// this tick's shots and with it (7 bits each: ours, theirs), and whether some shot of the other's
-// body hits ours (bit 28) and the other way round (29).
+// What every pair of bodies comes to in a game: the hp of both after the tick without this tick's shots
+// (8 bits each: ours, theirs), who shoots with power (16 they, 17 we), and whether some shot of the
+// other's body hits ours (18) and the other way round (19).
 inline void lay_all(thread const Over& o, threadgroup const uchar2* map, threadgroup uint* val, device const GBody* ours, device const GBody* theirs, uint lane, thread bool& odd) {
     for (uint c = lane; c < o.nb[0] * o.nb[1]; c += 32) {
         uint a = c / o.nb[1], b = c % o.nb[1];
         uint2 e = o.ends[c];
-        int us = lies(o, map, e.x, e.y, 0, odd), them = lies(o, map, e.y, e.x, 1, odd);
-        uint v = (uint)us | (uint)imax_(us - o.hurt[(e.y & E_POWER) != 0 ? 1 : 0], 0) << 7;
-        v |= (uint)them << 14 | (uint)imax_(them - o.hurt[(e.x & E_POWER) != 0 ? 1 : 0], 0) << 21;
-        if (a < 32 && ((theirs[b].any >> a) & 1) != 0) v |= 1u << 28;
-        if (b < 32 && ((ours[a].any >> b) & 1) != 0) v |= 1u << 29;
+        uint v = (uint)lies(o, map, e.x, e.y, 0, odd) | (uint)lies(o, map, e.y, e.x, 1, odd) << 8;
+        if ((e.y & E_POWER) != 0) v |= 1u << 16;
+        if ((e.x & E_POWER) != 0) v |= 1u << 17;
+        if (a < 32 && ((theirs[b].any >> a) & 1) != 0) v |= 1u << 18;
+        if (b < 32 && ((ours[a].any >> b) & 1) != 0) v |= 1u << 19;
         val[c] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-// one of a pair's four, as it counts (0 and 1 ours, 2 and 3 theirs)
-inline int counted(uint v, uint which, int win) { return worth_of((int)((v >> (7 * which)) & 127), win); }
+// the hp of side `z` in a pair of bodies, and what a shot of the other takes there
+inline int hp_in(uint p, uint z) { return (int)((p >> (8 * z)) & 255); }
+inline int hurt_in(thread const Over& o, uint p, uint z) { return o.hurt[(p >> (16 + z)) & 1]; }
 
 // What a side can be sure of, with which turn, and which of its bodies have a turn as good.
 struct Sure {
@@ -508,7 +509,9 @@ inline Sure sure_of(thread const Over& o, threadgroup const uint* val, uint z, d
             for (uint i = 0; i < n; i++, at += by) {
                 uint p = val[at];
                 uint hit = i < 32 ? (mask >> i) & 1 : 0;
-                v = imin_(v, counted(p, 2 * z + ((p >> (28 + z)) & 1), o.win) - counted(p, 2 - 2 * z + hit, o.win));
+                int me = hp_in(p, z) - (((p >> (18 + z)) & 1) != 0 ? hurt_in(o, p, z) : 0);
+                int you = hp_in(p, 1 - z) - (hit != 0 ? hurt_in(o, p, 1 - z) : 0);
+                v = imin_(v, worth_of(me, o.win) - worth_of(you, o.win));
             }
         }
         int most = simd_max(v);
@@ -533,8 +536,8 @@ inline uint rests_on(thread const Over& o, threadgroup const uint* val, uint z, 
             uint2 e = o.ends[at];
             uint me = z == 0 ? e.x : e.y, you = z == 0 ? e.y : e.x;
             if ((me & E_DASH) != 0) continue;
-            int hm = (int)((p >> (14 * z)) & 127), more = o.more[(you & E_POWER) != 0 ? 1 : 0];
-            if (counted(p, 2 - 2 * z, o.win) - worth_of(hm - more, o.win) <= -s.best) continue;
+            int more = o.more[(you & E_POWER) != 0 ? 1 : 0];
+            if (worth_of(hp_in(p, 1 - z), o.win) - worth_of(hp_in(p, z) - more, o.win) <= -s.best) continue;
             int2 to = went_to(me);
             on |= tiles_put(to.x, to.y);
         }
@@ -594,7 +597,7 @@ kernel void ones_play(constant GRules* worlds [[buffer(0)]],
     uint nt[2] = {(uint)(p.a >> 48), (uint)(p.b >> 48)};
     uint why = nt[0] == 0 || nt[1] == 0 ? F_MANY : 0;
     if (why == 0) why = lay_over(o, map, R, walls, los, states[m], ways + (ulong)m * GP, x, lane);
-    if (R.max_hp > 127) why |= F_INPUT;
+    if (R.max_hp > 255) why |= F_INPUT;
     Sure s[2];
     if (why == 0) {
         bool odd = false;
