@@ -37,6 +37,41 @@ fn mix(h: u64, x: u64) -> u64 {
     (h ^ (h >> 31)).wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(23)
 }
 
+/// A quick hasher for keys made of whole numbers.
+#[derive(Default, Clone, Copy)]
+pub struct Quick(u64);
+impl std::hash::Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut x = [0u8; 8];
+            x[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(x));
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = mix(self.0, v);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.write_u64(v as u32 as u64);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Quick>>;
+
+/// Every flight from one tile: which path each offset flies, and the paths (tick and tile).
+struct Tile {
+    of: Vec<u16>,
+    paths: Vec<Vec<(u8, P)>>,
+}
+
 /// The weapons by kind.
 #[derive(Clone, Copy)]
 pub struct Arms {
@@ -54,9 +89,11 @@ pub struct Plain<'a> {
     /// false: shots are told apart by every tile they cross, wherever the other is
     pub near_only: bool,
     /// tiles crossed from a tile along an offset, over 4 ticks
-    flown: HashMap<(P, P), std::rc::Rc<Vec<(u8, P)>>>,
-    lists: HashMap<(Vec<(P, P)>, P, [i32; 4], u32), std::rc::Rc<Vec<P>>>,
-    memo: HashMap<(u32, Vec<i32>), f64>,
+    flown: Fast<P, std::rc::Rc<Tile>>,
+    lists: Fast<(Vec<(P, P)>, P, [i32; 4], u32), std::rc::Rc<Vec<P>>>,
+    memo: Fast<(u32, Vec<i32>), f64>,
+    /// the offsets of the targets tried, nearest first
+    round: Vec<P>,
     pub nodes: u64,
     pub steps: u64,
     pub unproved: u64,
@@ -84,7 +121,9 @@ impl<'a> Plain<'a> {
             _ => 0,
         };
         let arms = Arms { gun: find(&|k| matches!(k, AttackKind::Projectile { .. })), burst, frost: find(&|k| matches!(k, AttackKind::Area { .. })), push };
-        Plain { e, arms, wide, near_only: true, flown: HashMap::new(), lists: HashMap::new(), memo: HashMap::new(), nodes: 0, steps: 0, unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
+        let mut round: Vec<P> = (-wide..=wide).flat_map(|y| (-wide..=wide).map(move |x| [x, y])).collect();
+        round.sort_by_key(|t| (cheb(*t, [0, 0]), *t));
+        Plain { e, arms, wide, near_only: true, flown: Default::default(), lists: Default::default(), memo: Default::default(), round, nodes: 0, steps: 0, unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
     }
 
     /// Forget the positions solved (the tables of flights and lists stay).
@@ -97,9 +136,6 @@ impl<'a> Plain<'a> {
         self.over = false;
         if self.lists.len() > 200_000 {
             self.lists.clear();
-        }
-        if self.flown.len() > 4_000_000 {
-            self.flown.clear();
         }
     }
 
@@ -145,23 +181,60 @@ impl<'a> Plain<'a> {
     }
 
     /// The open tiles a shot from `from` along `dir` crosses in each of 4 ticks.
-    fn flight(&mut self, from: P, dir: P) -> std::rc::Rc<Vec<(u8, P)>> {
-        let (e, gun) = (self.e, self.arms.gun);
-        self.flown
-            .entry((from, dir))
-            .or_insert_with(|| {
-                let mut p = fired(&e.rules, gun, from, dir).unwrap();
-                let (mut v, mut on) = (Vec::new(), Vec::new());
-                for k in 0..4 {
-                    let flies = fly_on(&e.map, &mut p, &mut on);
-                    v.extend(on.iter().map(|t| (k as u8, *t)));
-                    if !flies {
-                        break;
-                    }
+    fn fly(&self, from: P, dir: P) -> Vec<(u8, P)> {
+        let mut p = fired(&self.e.rules, self.arms.gun, from, dir).unwrap();
+        let (mut v, mut on) = (Vec::new(), Vec::new());
+        for k in 0..4 {
+            let flies = fly_on(&self.e.map, &mut p, &mut on);
+            v.extend(on.iter().map(|t| (k as u8, *t)));
+            if !flies {
+                break;
+            }
+        }
+        v
+    }
+
+    /// How far the offsets of `Tile::of` go: the targets tried, from any tile a dash away.
+    fn span(&self) -> i32 {
+        self.wide + 8
+    }
+
+    fn tile(&mut self, from: P) -> std::rc::Rc<Tile> {
+        if let Some(t) = self.flown.get(&from) {
+            return t.clone();
+        }
+        let w = self.span();
+        let mut ids: HashMap<Vec<(u8, P)>, u16> = HashMap::new();
+        let (mut of, mut paths) = (Vec::new(), Vec::new());
+        for y in -w..=w {
+            for x in -w..=w {
+                if [x, y] == [0, 0] {
+                    of.push(u16::MAX);
+                    continue;
                 }
-                std::rc::Rc::new(v)
-            })
-            .clone()
+                let path = self.fly(from, [x, y]);
+                let id = *ids.entry(path.clone()).or_insert_with(|| {
+                    paths.push(path);
+                    paths.len() as u16 - 1
+                });
+                of.push(id);
+            }
+        }
+        let t = std::rc::Rc::new(Tile { of, paths });
+        self.flown.insert(from, t.clone());
+        t
+    }
+
+    /// What one path can hit, in one number: 0 nothing.
+    fn sign_one(&self, path: &[(u8, P)], you: P, reach: &[i32]) -> u64 {
+        let (mut h, mut any) = (7u64, false);
+        for (k, t) in path {
+            if (*k as usize) < reach.len() && (!self.near_only || cheb(*t, you) <= reach[*k as usize]) {
+                h = mix(h, (*k as u64) << 40 | (t[0] as u64) << 20 | t[1] as u64);
+                any = true;
+            }
+        }
+        if any { h } else { 0 }
     }
 
     /// Where the shooter `i` can be after its move `m` (what the aim is counted from) and after
@@ -191,23 +264,23 @@ impl<'a> Plain<'a> {
     pub fn sign(&mut self, s: &State, i: usize, sites: &[(P, P)], target: P, r: u32) -> u64 {
         let you = s.fighters[1 - i].pos;
         let reach: Vec<i32> = (0..r as i32).map(|k| self.reach(s, 1 - i, k, true)).collect();
-        let mut any = false;
-        let mut h = 1u64;
-        for &(from, at) in sites {
-            let dir = [target[0] - from[0], target[1] - from[1]];
-            h = mix(h, 77);
-            if dir == [0, 0] {
-                // no shot at all: the gun stays ready, which another shot's does not
-                h = mix(h, 99);
-                continue;
-            }
-            let f = self.flight(at, dir);
-            for (k, t) in f.iter().take_while(|q| (q.0 as u32) < r) {
-                if !self.near_only || cheb(*t, you) <= reach[*k as usize] {
-                    h = mix(h, (*k as u64) << 40 | (t[0] as u64) << 20 | t[1] as u64);
-                    any = true;
-                }
-            }
+        let one: Vec<Option<u64>> = sites
+            .iter()
+            .map(|&(from, at)| {
+                let dir = [target[0] - from[0], target[1] - from[1]];
+                (dir != [0, 0]).then(|| self.sign_one(&self.fly(at, dir), you, &reach))
+            })
+            .collect();
+        Self::sign_all(one.into_iter())
+    }
+
+    /// The signs from every tile it can leave in one. `None`: from there it is no shot at all
+    /// and the gun stays ready, which it does not after another shot.
+    fn sign_all(one: impl Iterator<Item = Option<u64>>) -> u64 {
+        let (mut h, mut any) = (1u64, false);
+        for g in one {
+            h = mix(h, g.unwrap_or(99));
+            any |= g.is_some_and(|g| g != 0);
         }
         if any { h } else { 0 }
     }
@@ -219,7 +292,7 @@ impl<'a> Plain<'a> {
         for (z, &(from, at)) in sites.iter().enumerate() {
             let dir = [target[0] - from[0], target[1] - from[1]];
             if dir != [0, 0] {
-                for (k, t) in self.flight(at, dir).iter().filter(|q| (q.0 as u32) < r) {
+                for (k, t) in self.fly(at, dir).iter().filter(|q| (q.0 as u32) < r) {
                     if cheb(*t, you) <= self.reach(s, 1 - i, *k as i32, true) {
                         v.insert((z, *k, *t));
                     }
@@ -251,15 +324,26 @@ impl<'a> Plain<'a> {
         if let Some(l) = self.lists.get(&key) {
             return l.clone();
         }
-        let w = self.wide;
+        // each path's sign once for every tile the shot can leave
+        let (w, side) = (self.span(), 2 * self.span() + 1);
+        let from: Vec<(P, std::rc::Rc<Tile>, Vec<u64>)> = sites
+            .iter()
+            .map(|&(from, at)| {
+                let t = self.tile(at);
+                let g = t.paths.iter().map(|p| self.sign_one(p, you, &reach[..r as usize])).collect();
+                (from, t, g)
+            })
+            .collect();
         // around the first tile it can end on; nearest first, so a class is named by its plainest
         let c = sites[0].0;
-        let mut all: Vec<P> = (-w..=w).flat_map(|y| (-w..=w).map(move |x| [c[0] + x, c[1] + y])).collect();
-        all.sort_by_key(|t| (cheb(*t, c), *t));
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<u64, std::hash::BuildHasherDefault<Quick>> = Default::default();
         let mut l = Vec::new();
-        for t in all {
-            let g = self.sign(s, i, &sites, t, r);
+        for d in &self.round {
+            let t = [c[0] + d[0], c[1] + d[1]];
+            let g = Self::sign_all(from.iter().map(|(from, tile, sign)| {
+                let q = [t[0] - from[0], t[1] - from[1]];
+                (q != [0, 0]).then(|| sign[tile.of[((q[1] + w) * side + q[0] + w) as usize] as usize])
+            }));
             if g != 0 && seen.insert(g) {
                 l.push(t);
             }

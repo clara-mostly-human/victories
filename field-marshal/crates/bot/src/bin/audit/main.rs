@@ -152,8 +152,11 @@ fn main() {
     let wide = num("--wide", 30.0) as i32;
     let ready = num("--ready", 0.0);
     let cap = num("--cap", 1e18) as u64;
+    // no new position is begun after this long
+    let secs = num("--secs", 1e18);
     let wilds = num("--wild", 0.0);
     let pick = opt("--pick");
+    let each = num("--each", 1.0) as usize;
     let quiet = num("--quiet", 0.0) > 0.0;
     solver::audit_best(num("--best", 1.0) > 0.0);
     let files: Vec<String> = std::fs::read_to_string(opt("--list").expect("--list FILES.txt")).unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
@@ -171,7 +174,7 @@ fn main() {
                 let mut kept: HashMap<usize, Plain<'static>> = HashMap::new();
                 loop {
                 let j = next.fetch_add(1, Relaxed);
-                if j >= n || (only.is_some() && j > 0) {
+                if j >= n || (only.is_some() && j > 0) || t0.elapsed().as_secs_f64() > secs {
                     break;
                 }
                 let mut g = Rng(seed.wrapping_mul(1_000_003).wrapping_add(j as u64));
@@ -203,6 +206,8 @@ fn main() {
                 if spots.is_empty() {
                     continue;
                 }
+                // a few positions of each game
+                for _ in 0..each.min(spots.len()) {
                 let k = g.below(spots.len());
                 let mut q = spots.swap_remove(k);
                 if (g.below(1000) as f64) < ready * 1000.0 {
@@ -403,6 +408,14 @@ fn main() {
                             }
                         }
                     }
+                    "wide" => {
+                        // how many different shots there are when targets farther out are tried
+                        for w in [8, 12, 16, 20, 25, 30, 45, 60, 90] {
+                            let mut p = Plain::new(e, w);
+                            let l: usize = (0..2).map(|i| p.turns(&q.s, i, r).len()).sum();
+                            count(&format!("turns with targets up to {w:>2} tiles out"), l as u64);
+                        }
+                    }
                     "frost" => {
                         // both play at random for 3 ticks; fighter 1 or 2 throws frost at a random tile in the first
                         for i in 0..2 {
@@ -437,7 +450,8 @@ fn main() {
                             }
                         }
                     }
-                    _ => panic!("worth, lists, keys, frost or real"),
+                    _ => panic!("worth, lists, keys, frost, wide or real"),
+                }
                 }
                 }
             });
