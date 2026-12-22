@@ -679,7 +679,11 @@ impl<C: Chip> Flow<C> {
 /// A chip whose answers are held back (`Slow::silent`), asked with `wait` when a batch may take
 /// `patience` seconds: the time goes by, and nothing comes.
 pub(crate) fn silence(wait: f64, patience: f64) -> Result<bool, Lost> {
-    std::thread::sleep(Duration::from_secs_f64(wait.min(patience)));
+    // (awake, as when a real chip is silent: a Mac sleeps up to half as long again as it was asked to)
+    let from = Instant::now();
+    while from.elapsed().as_secs_f64() < wait.min(patience) {
+        std::hint::spin_loop();
+    }
     if wait >= patience { Err(Lost) } else { Ok(false) }
 }
 /// How long that takes with `Slow`: as with the GPU.
