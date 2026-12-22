@@ -140,6 +140,40 @@ pub mod solver {
         }
     }
 
+    /// The most fighter `x` could have won in hp lead over the next `theirs.len()` ticks had it
+    /// known that the other would send `theirs`: every turn of the solver's lists is played.
+    pub fn best_known(e: &Engine, s: &State, x: usize, theirs: &[RawTurn]) -> i32 {
+        let win = &kit(e).win;
+        let mut best = i32::MIN;
+        let mut now = vec![*s];
+        for (n, t) in theirs.iter().enumerate() {
+            let left = (theirs.len() - n) as u32;
+            // where the fighters stand and all that can still matter around them -> the best lead
+            let mut next: HashMap<(u128, [i32; 4], P, P), State> = HashMap::new();
+            let mut ours = Vec::with_capacity(256);
+            for s in &now {
+                ours.clear();
+                turns(e, s, x, left, &mut ours);
+                ours.push(RawTurn::IDLE);
+                for m in &ours {
+                    let mut st = *s;
+                    let mut pair = [RawTurn::IDLE; 2];
+                    (pair[x], pair[1 - x]) = (*m, *t);
+                    e.step(&mut st, &pair);
+                    if left == 1 || st.result.is_some() {
+                        best = best.max(lead(&st, x));
+                        continue;
+                    }
+                    let (key, sym) = win.key_of(&st, x, &win.look(&st, left - 1));
+                    let at = (key, sym.0, st.fighters[0].pos, st.fighters[1].pos);
+                    next.entry(at).and_modify(|o| if lead(&st, x) > lead(o, x) { *o = st }).or_insert(st);
+                }
+            }
+            now = next.into_values().collect();
+        }
+        best - lead(s, x)
+    }
+
     /// One position being solved, or whose answer is being compared with other turns.
     pub struct Live {
         c: Ctx<'static>,

@@ -11,6 +11,10 @@
 //!   really went over as many ticks.
 //!   (--back K: also what the position was worth over the last 1..=K ticks up to the hit)
 //! - "takeover" (--takeover A.json --other B.json): the last ticks before each loss played again.
+//! - "range" (--range 3,4,5): for each tick it lost hp and K ticks up to the end of that tick: the
+//!   change of the hp lead as it was, the floor (the solver's worth K ticks before: what it could
+//!   count on whatever the other did) and the ceiling (the best it could have had with the other's
+//!   turns known), all over the same K ticks.
 //! - "net" (--net DIR): the one-tick game with the network at its end against the search.
 //! - "loss": each time it lost hp: the cause, the ticks since the other sent it (frost thrown, shot
 //!   fired), and the notice: with the other's turns as they were, the fewest ticks before the end
@@ -95,6 +99,8 @@ fn main() {
     let book = |n: &str, name: &str| opt(n).map(|p| marshal::policy::Playbook::from_json(name, &serde_json::from_str(&std::fs::read_to_string(p).expect("playbook")).expect("playbook")));
     let takeover = book("--takeover", "A").zip(book("--other", "B"));
     let ks: Vec<usize> = opt("--ks").unwrap_or_else(|| "3,5,7,10,14".into()).split(',').filter_map(|v| v.parse().ok()).collect();
+    let range: Vec<usize> = opt("--range").unwrap_or_default().split(',').filter_map(|v| v.parse().ok()).collect();
+    let no_floor = num("--floor", 1.0) == 0.0;
     let mirror = num("--mirror", 0.0) > 0.0;
     let losses = num("--losses", 1.0) > 0.0;
     let checks = num("--checks", 1.0) > 0.0;
@@ -250,6 +256,27 @@ fn main() {
                     }
                 }
                 if !losses {
+                    continue;
+                }
+                if !range.is_empty() {
+                    let hits: Vec<usize> = (0..n).filter(|t| states[t + 1].fighters[x].hp.max(0) < states[*t].fighters[x].hp.max(0)).collect();
+                    for t in hits {
+                        if q_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % pick != 0 {
+                            continue;
+                        }
+                        for k in range.iter().filter(|k| **k <= t + 1) {
+                            let from = t + 1 - k;
+                            let (s, after) = (&states[from], &states[t + 1]);
+                            let at = std::time::Instant::now();
+                            let theirs: Vec<RawTurn> = turns[from..=t].iter().map(|p| p[1 - x]).collect();
+                            let ceiling = marshal::storeplay::solver::best_known(e, s, x, &theirs);
+                            let took = at.elapsed().as_secs_f64();
+                            let floor = if no_floor { None } else { Live::new(e, s, x, budget, None, false).solve(*k as u32).filter(|g| g.depth == *k as u32).map(|g| g.worth) };
+                            let lost = |i: usize| s.fighters[i].hp.max(0) - after.fighters[i].hp.max(0);
+                            say(json!({ "what": "range", "g": game, "t": t, "k": k, "hit": states[t].fighters[x].hp.max(0) - after.fighters[x].hp.max(0), "lost": lost(x), "dealt": lost(1 - x), "real": lead(after, x) - lead(s, x),
+                                "floor": floor, "ceiling": ceiling, "secs": [took, at.elapsed().as_secs_f64() - took] }));
+                        }
+                    }
                     continue;
                 }
                 // --takeover A.json --other B.json [--ks 3,5,7,10,14]: for each tick it lost hp, the game
