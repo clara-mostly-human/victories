@@ -128,8 +128,12 @@ struct WvHead {
     uint tries;             // turns put into a guess at once beside those the mixes ask for
     atomic_uint xgiven;     // room for shots looked at by themselves (`extras`): given out, and in all
     uint xmax;
+    uint rosy, tell;        // (for trying out)
 };
 
+// How near a floor and a ceiling are to be with `d` ticks to go. What is known of the positions after adds up on the way up, so they
+// are to be nearer than those before.
+inline float wv_eps(device const WvHead& h, uint d) { return h.eps * pow(1.6f, (float)d - 2); }
 inline uint wv_add(device WvCount& c, uint k) {
     uint i = atomic_fetch_add_explicit(&c.n, k, memory_order_relaxed);
     uint g = (i + k + 31) / 32 - (i + 31) / 32;
@@ -345,7 +349,7 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     if (atomic_load_explicit(&h.full, memory_order_relaxed) != 0) return;
     uint n = 0;
     for (uint i = 0; i < h.roots; i++) {
-        if (bounds[i].y - bounds[i].x <= h.eps * h.depth) continue;
+        if (bounds[i].y - bounds[i].x <= wv_eps(h, h.depth)) continue;
         atomic_store_explicit(&asks[i].a, (int)(-FULL * 65536), memory_order_relaxed);
         atomic_store_explicit(&asks[i].b, (int)(FULL * 65536), memory_order_relaxed);
         asked[h.depth * h.lmax + n++] = i;
@@ -396,7 +400,7 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     atomic_store_explicit(&asks[id].a, INT_MAX, memory_order_relaxed);
     atomic_store_explicit(&asks[id].b, INT_MIN, memory_order_relaxed);
     float2 v = bounds[id];
-    float eps = h.eps * r;
+    float eps = wv_eps(h, r);
     if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
     device WvNode& q = nodes[id];
     if (q.made == 0) {

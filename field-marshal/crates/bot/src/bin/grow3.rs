@@ -9058,7 +9058,7 @@ fn main() {
                 // (--wave-from N: with so many ticks first, then one more at a time, each from what the last came to)
                 let mut hints = Default::default();
                 for d in (num("--wave-from", max as f64) as u32).max(2)..=max {
-                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.002) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints) {
+                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints) {
                         Ok((v, went)) => {
                             eprintln!("{d} ticks: {went:?}");
                             if std::env::var("VLAST_PROF").is_ok() {

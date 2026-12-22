@@ -1,7 +1,7 @@
 #ifdef WAVE
 // What all shots of the other side that have no cells of their own come to against a side's mix (`wave_aims`): the
 // least this side has for sure against any of them (from its own side), and likely.
-#define WTELL 8   // shots that get cells of their own in a wave, at most, where they lead to positions with more than one tick to go
+// WvHead.tell: shots that get cells of their own in a wave, at most, where they lead to positions with more than one tick to go
 struct WvAims {
     float least;           // (before that: what the side's guess is to hold)
     float likely;             // (without those that are to get cells of their own)
@@ -243,7 +243,7 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                         }
                         const float2 w = fl_worth(a, z, bounds, ests);
                         // (another shot's plan only once it is one: before that nobody knows where it leads)
-                        if (w.y <= top.y || (k >= 0 && w.y - w.x > h.eps * r)) continue;
+                        if (w.y <= top.y || (k >= 0 && w.y - w.x > wv_eps(h, r))) continue;
                         tried++;
                         Fl f = Fl{from.x, from.y, aim.x, aim.y, 0, bounces}, g = Fl{from.x, from.y, other.x, other.y, 0, bounces};
                         bool more = k >= 0;
@@ -329,7 +329,7 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         // that cross the same tile in the same tick, where the plan can be, only one: the same dodge does for them.
         int first = -1;
         for (int i = WG - 1; i >= 0; i--) first = mixes[place * 2 * WG + z * WG + i] > 0 ? i : first;
-        for (int k = 0; k < WTELL && first >= 0 && r > 2; k++) {
+        for (int k = 0; k < (int)h.tell && first >= 0 && r > 2; k++) {
             float m = simd_min(bad < goal ? bad : INFINITY);
             if (m == INFINITY) break;
             const uint l = simd_min(bad < goal && bad == m ? lane : 99u), t = simd_max(lane == l ? worst : 0u);

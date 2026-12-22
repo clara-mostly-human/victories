@@ -200,6 +200,8 @@ struct Head {
     tries: u32,
     xgiven: u32,
     xmax: u32,
+    rosy: u32,
+    tell: u32,
 }
 const _: () = assert!(std::mem::size_of::<Layer>() == 112);
 #[repr(C)]
@@ -404,6 +406,8 @@ impl LastGpu {
             eps,
             tries,
             xmax: room.cells as u32 / 4,
+            rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
+            tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             ..Default::default()
         };
     }

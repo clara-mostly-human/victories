@@ -34,7 +34,8 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         for (int z = 0; z < 2; z++) fl_first(c, k, fields, h, n, z, z == 0 ? x : 1 - x, (int)r - 1, states[n].pic);
     }
     bounds[n] = v;
-    ests[n] = clamp(0.0f, v.x, v.y);
+    // (as if both had done well so far: what the position before is likely to be worth, less what came of it already)
+    ests[n] = clamp(h.rosy != 0 ? ests[of.node] - (float)gain : 0.0f, v.x, v.y);
     table[m.slot] = n + 1;
 }
 
@@ -283,7 +284,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];
-    const float eps = h.eps * r, less = h.eps * (r - 1);
+    const float eps = wv_eps(h, r), less = wv_eps(h, r - 1);
     const uint work = q.made;
     WvMix mix[2];
     for (int z = 0; z < 2; z++) {
@@ -354,7 +355,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             }
         }
         const float goal = min(mix[z].holds, z == 0 ? q.b : -q.a);
-        if (lane == 0) aims[place * 2 + z].least = goal - 0.5f * eps;
+        if (lane == 0) aims[place * 2 + z].least = goal - 0.25f * eps;
         if (r <= 2) continue;
         // what it seems to hold is to be proven, as far as it matters: each to be worth what it is likely to be,
         // less what there is to spare
