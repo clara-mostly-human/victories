@@ -397,7 +397,7 @@ pub const MOVES: usize = 17;
 pub const ATTACKS: usize = 4;
 pub const CLASSES: usize = MOVES * ATTACKS;
 /// The widest hidden layer.
-pub const MAX_H: usize = 512;
+pub const MAX_H: usize = 1024;
 
 /// The kind of a turn (`CLASSES`).
 pub fn class_of(t: &RawTurn) -> usize {

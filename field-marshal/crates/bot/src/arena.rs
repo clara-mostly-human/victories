@@ -237,7 +237,11 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = None);
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = None);
             if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
-                crate::policy::pv_ponder(&trackers[i], book, book.tree_pv_ponder, None);
+                let thinking = std::time::Instant::now();
+                let n = crate::policy::pv_ponder(&trackers[i], book, book.tree_pv_ponder, None);
+                if timing {
+                    note_think(&book.name, if n > 0 { "(pondered)" } else { "(pondered nothing)" }, thinking.elapsed().as_secs_f64() * 1e3, n);
+                }
             }
             // ARENA_DASHLOG=1: one line for every dash, to see what the dashes are for.
             if matches!(d.turn.dash, victris_engine::turn::DirIn::Dir(_)) && std::env::var_os("ARENA_DASHLOG").is_some() {
