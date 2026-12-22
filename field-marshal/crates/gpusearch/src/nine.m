@@ -3,7 +3,8 @@
 // It has a queue of its own: places of `views` boards each, in memory that both chips see. The GPU writes the inputs of a wave's
 // boards into the places the wave was given, as its last word but the network; when the wave is over a thread here has the Neural
 // Engine read them, one place after another; a later wave takes the answers in. Nobody waits for anybody: the core looks at
-// `gm_nine_state` when it hands a wave over, and gives it the places that are done and the ones that are free.
+// `gm_nine_state` when it hands a wave over, and gives it the places that are done and the ones that are free. While the core only
+// waits for the GPU it takes places out of the same queue (`gm_nine_take`) and works them out itself (corenet.c).
 #import <CoreML/CoreML.h>
 #import <CoreVideo/CoreVideo.h>
 
@@ -80,7 +81,8 @@ static id<MTLBuffer> nine_shared(id<MTLDevice> dev, CVPixelBufferRef b) {
     return [dev newBufferWithBytesNoCopy:at length:(len + page - 1) / page * page options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked deallocator:nil];
 }
 // `paths`: a compiled model for each of the maps `gs`, with one input `x` (views x in) and one output `out` (views x out) in half
-// floats. `filled`: where the GPU counts the boards of each place. NULL when something is not to be had; the reason is on stderr.
+// floats. Without `threads` the Neural Engine is left alone, and `paths` may be NULL. `filled`: where the GPU counts the boards of
+// each place. NULL when something is not to be had; the reason is on stderr.
 void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int views, int places, int threads, const uint32_t* filled) {
     @autoreleasepool {
         Nine* a = [Nine new];
@@ -93,7 +95,7 @@ void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int view
         MLModelConfiguration* c = [MLModelConfiguration new];
         c.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
         NSError* e = nil;
-        for (int k = 0; k < maps; k++) {
+        for (int k = 0; k < maps && threads > 0; k++) {
             MLModel* m = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:@(paths[k])] configuration:c error:&e];
             if (!m) {
                 fprintf(stderr, "neural engine: %s: %s\n", paths[k], e.description.UTF8String);
@@ -126,7 +128,7 @@ void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int view
             [((__bridge Search*)gs[k])->set requestResidency];
         }
         // (the first run of a model takes long)
-        for (int k = 0; k < maps; k++)
+        for (int k = 0; k < maps && threads > 0; k++)
             for (int i = 0; i < 4; i++)
                 if (![a->models[k] predictionFromFeatures:a->in[i % a->places] options:a->o[i % a->places] error:&e]) {
                     fprintf(stderr, "neural engine: %s: %s\n", paths[k], e.description.UTF8String);
@@ -159,6 +161,28 @@ void gm_nine_put(void* q, void* p, int map, int at, int place) {
     pthread_mutex_unlock(&a->lock);
     dispatch_semaphore_signal(a->some);
 }
+// For the core: the place that waits longest, if its wave is over; whoever takes it says `gm_nine_done`. -1: none does. `map`, `n`: whose
+// network, and the boards in it.
+int gm_nine_take(void* q, int* map, int* n) {
+    Nine* a = (__bridge Nine*)q;
+    if (dispatch_semaphore_wait(a->some, DISPATCH_TIME_NOW) != 0) return -1;
+    int place = -1;
+    pthread_mutex_lock(&a->lock);
+    unsigned k = a->tail % NINE_LINE;
+    if (a->said[k].signaledValue >= a->line[k].value) {
+        a->tail++;
+        a->said[k] = nil;
+        place = a->line[k].place;
+        *map = a->line[k].map;
+        *n = (int)a->filled[place];
+    }
+    pthread_mutex_unlock(&a->lock);
+    if (place < 0) dispatch_semaphore_signal(a->some);
+    return place;
+}
+void gm_nine_done(void* q, int place) { atomic_store(&((__bridge Nine*)q)->state[place], NINE_DONE); }
+// the same memory as `gm_nine_at`, for the core
+void* gm_nine_ptr(void* q, int place, int side) { return CVPixelBufferGetBaseAddress(side ? ((__bridge Nine*)q)->yb[place] : ((__bridge Nine*)q)->xb[place]); }
 // 0: the place is free, 1: it is with the Neural Engine, 2: its answers are there. -1: the Neural Engine failed.
 int gm_nine_state(void* q, int place) {
     Nine* a = (__bridge Nine*)q;
@@ -169,6 +193,13 @@ void gm_nine_free(void* q, int place) { atomic_store(&((__bridge Nine*)q)->state
 int gm_nine_drop(void* q) {
     Nine* a = (__bridge Nine*)q;
     atomic_fetch_add(&a->round, 1);
+    while (dispatch_semaphore_wait(a->some, DISPATCH_TIME_NOW) == 0) {
+        pthread_mutex_lock(&a->lock);
+        unsigned k = a->tail++ % NINE_LINE;
+        a->said[k] = nil;
+        atomic_store(&a->state[a->line[k].place], NINE_DONE);
+        pthread_mutex_unlock(&a->lock);
+    }
     for (double from = now(); now() < from + 0.05;) {
         int busy = 0;
         for (int i = 0; i < a->places; i++) busy += atomic_load(&a->state[i]) == NINE_SENT;

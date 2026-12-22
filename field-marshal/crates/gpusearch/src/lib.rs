@@ -12,6 +12,7 @@ use victris_engine::rules::AttackKind;
 use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::Engine;
 
+pub mod corenet;
 pub mod flow;
 pub mod game;
 #[cfg(gpusearch)]

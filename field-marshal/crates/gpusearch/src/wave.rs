@@ -142,6 +142,8 @@ pub trait Sea {
     fn gather(&mut self, _: crate::gather::Gathering) -> Option<Result<(u32, u32), Lost>> { None }
     /// Of every 8 batches that the Neural Engine takes, so many may be this search's from now on (`share::Part::ane`).
     fn engine(&mut self, _of_8: u8) {}
+    /// The core has nothing to do for a while: it works out boards that wait. False: none do.
+    fn idle(&mut self) -> bool { false }
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
     /// Of the hand-overs that came back since the last call: how many have told the GPU's time, and the seconds it worked on them. It
@@ -378,7 +380,7 @@ impl<C: Sea> Waves<C> {
             if over { break; }
             if !may {
                 let t = Instant::now();
-                std::thread::sleep(Duration::from_secs_f64(self.purse.wait(&part).clamp(20e-6, LOOK).min(left.unwrap_or(LOOK))));
+                if !self.sea.idle() { std::thread::sleep(Duration::from_secs_f64(self.purse.wait(&part).clamp(20e-6, LOOK).min(left.unwrap_or(LOOK)))); }
                 self.idle += t.elapsed().as_secs_f64();
                 continue;
             }

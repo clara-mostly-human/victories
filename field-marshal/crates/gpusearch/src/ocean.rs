@@ -1,6 +1,7 @@
 //! The search in waves on the GPU of a Mac: `wave::Sea` with the kernels of `wave.metal`. A wave is one hand-over of
 //! some twenty steps, each over as many items as the steps before it found, so nobody but the GPU has to know how many there are.
 
+use crate::corenet::{whole, CoreNet};
 use crate::flow::Lost;
 use crate::gather::{Gather, Gathering};
 use crate::gpu::*;
@@ -59,6 +60,7 @@ fn plant_steps() -> Vec<Step> {
 /// One map's part: its kernels, tables and network.
 struct Map {
     g: Gpu,
+    net: PvNet,
     t: Tables,
     aim: Buf<GAims>,
     // the directions past the table's own, which change with `Tables::pack`
@@ -75,22 +77,28 @@ extern "C" {
     fn gm_nine_free(q: *mut c_void, place: i32);
     fn gm_nine_drop(q: *mut c_void) -> i32;
     fn gm_nine_did(q: *mut c_void, t: *mut f64);
+    fn gm_nine_take(q: *mut c_void, map: *mut i32, n: *mut i32) -> i32;
+    fn gm_nine_done(q: *mut c_void, place: i32);
+    fn gm_nine_ptr(q: *mut c_void, place: i32, side: i32) -> *mut u16;
 }
-/// How a search uses the Neural Engine (`Ocean::engine`).
+/// How a search uses the Neural Engine and its own core beside the GPU (`Ocean::engine`).
 #[derive(Clone, Copy, Debug)]
 pub struct EngineHow {
-    /// threads that keep it busy: with two its next batch is there when one ends
+    /// threads that keep the Neural Engine busy: with two its next batch is there when one ends
     pub threads: usize,
-    /// places a wave may fill, and places that may wait for it at once
+    /// places a wave may fill, and places that may wait at once. A wave fills as many as were emptied in the time of one.
     pub most: u32,
     pub waiting: u32,
     /// lines the root has before any board goes there: a small tree waits too much for its answers
     pub from: u32,
+    /// boards the core works out at a time while it would only wait for the GPU, 0: none. A wave is handed over late by as long as
+    /// that takes at most.
+    pub core: usize,
 }
 impl Default for EngineHow {
-    fn default() -> EngineHow { EngineHow { threads: 2, most: 8, waiting: 16, from: 16_384 } }
+    fn default() -> EngineHow { EngineHow { threads: 2, most: 8, waiting: 16, from: 16_384, core: 64 } }
 }
-/// The Neural Engine beside the GPU (`nine.m`): its places, and what each wave that is out took answers from.
+/// The Neural Engine and the core beside the GPU (`nine.m`): the places, and what each wave that is out took answers from.
 struct Nine {
     q: *mut c_void,
     how: EngineHow,
@@ -100,18 +108,63 @@ struct Nine {
     /// a place whose answers a wave that is out takes in
     read: [bool; PLACES],
     out: VecDeque<Vec<u32>>,
+    /// places a wave fills now; waves handed over, back, and back when `fill` was last looked at; of each place the wave that filled it
+    fill: u32,
+    waves: [u32; 3],
+    by: [u32; PLACES],
+    /// the core's: each map's network, the place it is at (place, map, boards done, boards), and what it did (`engine_did`)
+    nets: Vec<CoreNet>,
+    hand: Option<(i32, usize, usize, usize)>,
+    did: [f64; 2],
 }
 impl Nine {
+    /// The core works out some boards that wait. False: none do.
+    fn work(&mut self) -> bool {
+        if self.how.core == 0 { return false; }
+        let (place, map, at, n) = match self.hand.take() {
+            Some(h) => h,
+            None => {
+                let (mut map, mut n) = (0, 0);
+                let p = unsafe { gm_nine_take(self.q, &mut map, &mut n) };
+                if p < 0 { return false; }
+                (p, map as usize, 0, n as usize)
+            }
+        };
+        let some = self.how.core.min(n - at);
+        if some > 0 {
+            let (t, row) = (Instant::now(), self.row.map(|r| r as usize));
+            unsafe {
+                let [x, y] = [0, 1].map(|side| gm_nine_ptr(self.q, place, side).add(at * row[side as usize]));
+                self.nets[map].read(x, row[0], some, y, row[1]);
+            }
+            self.did = [self.did[0] + some as f64, self.did[1] + t.elapsed().as_secs_f64()];
+        }
+        if at + some < n { self.hand = Some((place, map, at + some, n)) } else { unsafe { gm_nine_done(self.q, place) } }
+        true
+    }
+    /// How many places the next wave fills: one more when all that were filled before the last wave are done, so that nobody runs out of
+    /// boards; one less when more of them wait than are being worked on.
+    fn pace(&mut self, s: &[i32]) {
+        if self.waves[1] == self.waves[2] { return; }
+        self.waves[2] = self.waves[1];
+        let old = (0..PLACES).filter(|p| s[*p] == 1 && self.waves[1].wrapping_sub(self.by[*p]) as i32 >= 2).count();
+        if old == 0 { self.fill += 1 } else if old > self.how.threads + (self.how.core > 0) as usize { self.fill -= 1 }
+        self.fill = self.fill.clamp(1, (self.how.most * self.of_8.min(8) as u32).div_ceil(8).clamp(1, PLACES_MOST as u32));
+    }
     fn state(&self, p: usize) -> i32 { unsafe { gm_nine_state(self.q, p as i32) } }
     /// The places that the wave empties and fills. False: the Neural Engine failed.
     fn share(&mut self, ask: &mut WAsk, lines: u32) -> bool {
         // (a wave without lines takes in all that is still out)
         let from = Instant::now();
-        while ask.width == 0 && (0..PLACES).any(|p| self.state(p) == 1) && from.elapsed().as_secs_f64() < PATIENCE { std::thread::sleep(Duration::from_micros(20)); }
+        while ask.width == 0 && (0..PLACES).any(|p| self.state(p) == 1) && from.elapsed().as_secs_f64() < PATIENCE {
+            if !self.work() { std::thread::sleep(Duration::from_micros(20)); }
+        }
         let s: Vec<i32> = (0..PLACES).map(|p| self.state(p)).collect();
         if s[0] < 0 { return false; }
         let sent = s.iter().filter(|s| **s == 1).count() as u32;
-        let may = if ask.width > 0 && lines >= self.how.from { self.how.most.min(PLACES_MOST as u32).min((self.how.waiting * self.of_8.min(8) as u32 / 8).saturating_sub(sent)) } else { 0 };
+        let on = ask.width > 0 && lines >= self.how.from && self.of_8 > 0;
+        if on { self.pace(&s); }
+        let may = if on { self.fill.min(self.how.waiting.saturating_sub(sent)) } else { 0 };
         for p in 0..PLACES {
             if s[p] == 2 && !self.read[p] && (ask.late as usize) < PLACES_MOST {
                 (ask.from[ask.late as usize], ask.y_at[ask.late as usize]) = (p as u32, self.at[p][1]);
@@ -120,6 +173,7 @@ impl Nine {
             } else if s[p] == 0 && ask.away < may {
                 (ask.into[ask.away as usize], ask.x_at[ask.away as usize]) = (p as u32, self.at[p][0]);
                 ask.away += 1;
+                self.by[p] = self.waves[0];
             }
         }
         (ask.x_row, ask.y_row) = (self.row[0], self.row[1]);
@@ -127,6 +181,7 @@ impl Nine {
     }
     /// The oldest wave is back: the places it emptied are free.
     fn came(&mut self) {
+        self.waves[1] = self.waves[1].wrapping_add(1);
         for p in self.out.pop_front().unwrap_or_default() {
             self.read[p as usize] = false;
             unsafe { gm_nine_free(self.q, p as i32) };
@@ -199,7 +254,7 @@ impl Ocean {
             for (slot, bytes) in [(18, own), (22, views * CAPIN * 2), (23, views * CAPIN * 4), (24, views * 2), (27, views * net.h1 * 2), (28, views * net.h2 * 2), (29, views * OUT * 4)] {
                 g.buffer(slot, bytes, true)?;
             }
-            Ok(Map { g, t, aim, dirs, sweeps })
+            Ok(Map { g, net, t, aim, dirs, sweeps })
         }).collect::<Result<Vec<_>, String>>()?;
         let g = &maps.first().ok_or("no map")?.g;
         let mut o = Ocean {
@@ -238,14 +293,16 @@ impl Ocean {
             good = if worst < READY.0 { good + 1 } else { 0 };
             if from.elapsed().as_secs_f64() > 2.0 * FIRST { return Err("the GPU's memory does not stay ready".into()); }
         }
-        // (for measuring with any program: GPUSEARCH_NINE=MODEL[,MODEL..], one a map; GPUSEARCH_NINE_HOW=THREADS:MOST:WAITING:FROM)
+        // (for measuring with any program: GPUSEARCH_NINE=MODEL[,MODEL..], one a map, or `core`: the core alone beside the GPU;
+        // GPUSEARCH_NINE_HOW=THREADS:MOST:WAITING:FROM:CORE)
         if let Ok(models) = std::env::var("GPUSEARCH_NINE") {
             let mut how = EngineHow::default();
             if let Ok(v) = std::env::var("GPUSEARCH_NINE_HOW") {
                 let v: Vec<u32> = v.split(':').map(|v| v.parse().unwrap()).collect();
-                how = EngineHow { threads: v[0] as usize, most: v[1], waiting: v[2], from: v[3] };
+                how = EngineHow { threads: v[0] as usize, most: v[1], waiting: v[2], from: v[3], core: v.get(4).map_or(how.core, |v| *v as usize) };
             }
-            o.engine(&models.split(',').map(str::to_string).collect::<Vec<_>>(), &how)?;
+            let models: Vec<String> = if models == "core" { Vec::new() } else { models.split(',').map(str::to_string).collect() };
+            o.engine(&models, &how)?;
         }
         eprintln!("gpu waves: ready after {:.0} ms", from.elapsed().as_secs_f64() * 1e3);
         (o.now, o.last, o.gather) = (0, Instant::now(), Some(gather));
@@ -253,22 +310,27 @@ impl Ocean {
         o.worked();
         Ok(o)
     }
-    /// Has the Neural Engine take a part of the boards from now on. `models`: for each map its whole network as a compiled Core ML
-    /// model, `PLACE_VIEWS` boards at a time, `x` in and `out` out in half floats.
+    /// Has the Neural Engine and the core take a part of the boards from now on. `models`: for each map its whole network as a
+    /// compiled Core ML model, `PLACE_VIEWS` boards at a time, `x` in and `out` out in half floats; none: the core alone.
     pub fn engine(&mut self, models: &[String], how: &EngineHow) -> Result<(), String> {
-        assert!(models.len() == self.maps.len() && self.handed == self.came && self.nine.is_none());
+        assert!((models.is_empty() || models.len() == self.maps.len()) && self.handed == self.came && self.nine.is_none());
+        let how = &EngineHow { threads: if models.is_empty() { 0 } else { how.threads }, ..*how };
         let paths: Vec<CString> = models.iter().map(|p| CString::new(p.as_str()).unwrap()).collect();
         let (paths, gs): (Vec<_>, Vec<_>) = (paths.iter().map(|p| p.as_ptr()).collect(), self.maps.iter().map(|m| m.g.0).collect());
         let q = unsafe { gm_nine(gs.as_ptr(), paths.as_ptr(), gs.len() as i32, victris_engine::pvnet::IN as i32, OUT as i32, PLACE_VIEWS as i32, PLACES as i32, how.threads as i32, self.filled.p) };
         if q.is_null() { return Err("the Neural Engine does not take the networks".into()); }
         let at = (0..PLACES as i32).map(|p| [0, 1].map(|side| unsafe { gm_nine_at(q, p, side) })).collect();
-        self.nine = Some(Nine { q, how: *how, of_8: 8, at, row: [0, 1].map(|side| unsafe { gm_nine_row(q, side) } as u32), read: [false; PLACES], out: VecDeque::new() });
+        self.nine = Some(Nine { q, how: *how, of_8: 8, at, row: [0, 1].map(|side| unsafe { gm_nine_row(q, side) } as u32), read: [false; PLACES], out: VecDeque::new(), fill: 1, waves: [0; 3], by: [0; PLACES], nets: self.maps.iter().map(|m| CoreNet::new(&m.net)).collect(), hand: None, did: [0.0; 2] });
         Ok(())
     }
-    /// What the Neural Engine did since the last call: batches, boards in them, and the seconds in Core ML for them all.
-    pub fn engine_did(&self) -> [f64; 3] {
-        let mut t = [0.0; 3];
-        if let Some(n) = &self.nine { unsafe { gm_nine_did(n.q, t.as_mut_ptr()) }; }
+    /// What was done beside the GPU since the last call. The Neural Engine: batches, boards in them, and the seconds in Core ML for
+    /// them all; the core: boards, and its seconds.
+    pub fn engine_did(&mut self) -> [f64; 5] {
+        let mut t = [0.0; 5];
+        if let Some(n) = &mut self.nine {
+            unsafe { gm_nine_did(n.q, t.as_mut_ptr()) };
+            (t[3], t[4]) = std::mem::take(&mut n.did).into();
+        }
         t
     }
     fn counts(&self) -> i32 { self.count.id }
@@ -308,12 +370,6 @@ impl Ocean {
         }).collect()
     }
 }
-/// A half float as a float.
-fn whole(h: u16) -> f32 {
-    let (sign, e, m) = (if h >> 15 != 0 { -1.0 } else { 1.0 }, (h >> 10 & 31) as i32, (h & 1023) as f32);
-    sign * match e { 0 => m * 2f32.powi(-24), 31 => f32::INFINITY, _ => (1024.0 + m) * 2f32.powi(e - 25) }
-}
-
 impl Sea for Ocean {
     fn turn_to(&mut self, map: usize) { self.now = map; }
     fn store(&mut self) -> Store<'_> { Store { cfg: &mut self.cfg[0], count: &mut self.count[0], nodes: &mut self.nodes, pos: &mut self.pos, acts: &mut self.acts, kids: &mut self.kids, boards: &mut self.boards, fresh: &mut self.fresh[0] } }
@@ -337,6 +393,7 @@ impl Sea for Ocean {
                 if ask.away > 0 { steps.insert(first, places("w_send", ask.away)); }
                 if ask.late > 0 { steps.splice(0..0, [places("w_late", ask.late), places("w_mend", ask.late)]); }
             }
+            n.waves[0] = n.waves[0].wrapping_add(1);
             n.out.push_back(ask.from[..ask.late as usize].to_vec());
         }
         // (each of those out has an event of its own)
@@ -352,13 +409,14 @@ impl Sea for Ocean {
         let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         let r = if wait <= 0.0 {
             unsafe { gm_poll(g, 0.0, 0.0) }
-        } else if wait >= patience {
-            unsafe { gm_poll(g, patience, COLD) }
         } else {
             let from = Instant::now();
+            // (after half of its patience the shim says what is wrong)
+            let own = if wait < patience { wait } else if self.nine.is_some() { patience / 2.0 } else { 0.0 };
             loop {
                 match unsafe { gm_poll(g, 0.0, 0.0) } {
-                    0 if from.elapsed().as_secs_f64() < wait => std::hint::spin_loop(),
+                    0 if from.elapsed().as_secs_f64() < own => if !self.idle() { std::hint::spin_loop() },
+                    0 if wait >= patience => break unsafe { gm_poll(g, patience, COLD) },
                     r => break r,
                 }
             }
@@ -383,10 +441,12 @@ impl Sea for Ocean {
     fn back(&mut self) -> bool {
         let mut all = unsafe { gm_out(self.maps[self.now].g.0) == 0 };
         if let (true, Some(n)) = (all, &mut self.nine) {
+            if let Some(h) = n.hand.take() { unsafe { gm_nine_done(n.q, h.0) }; }
             all = unsafe { gm_nine_drop(n.q) == 1 };
             if all {
                 n.out.clear();
                 n.read = [false; PLACES];
+                n.waves = [0; 3];
             }
         }
         if all {
@@ -406,6 +466,7 @@ impl Sea for Ocean {
     }
     fn away(&self) -> bool { self.nine.as_ref().is_some_and(|n| (0..PLACES).any(|p| n.state(p) != 0)) }
     fn engine(&mut self, of_8: u8) { if let Some(n) = &mut self.nine { n.of_8 = of_8; } }
+    fn idle(&mut self) -> bool { self.nine.as_mut().is_some_and(|n| n.work()) }
     fn stay_ready(&mut self) {
         if let Some(g) = &self.gather { g.stay_ready(); }
         for m in &self.maps {

@@ -1,12 +1,13 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
+use crate::corenet::{half, last_layer};
 use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, HOLLOW, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
-use victris_engine::pvnet::{PvNet, CLASSES};
+use victris_engine::pvnet::PvNet;
 
 extern "C" {
     fn gm_open(src: *const c_char, names: *const *const c_char, n: i32, side: i32) -> *mut c_void;
@@ -203,37 +204,14 @@ impl Map {
 /// side by side.
 pub(crate) fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
     let (l, h1, h2) = (net.layout(), net.h1, net.h2);
-    let mut last = vec![0.0f32; h2 * OUT];
-    for (i, row) in last.chunks_exact_mut(OUT).enumerate() {
-        row[0] = net.w[l.vw + i];
-        row[1..1 + CLASSES].copy_from_slice(&net.w[l.tp + i * CLASSES..][..CLASSES]);
-    }
-    let mut bias = net.w[l.b1..l.b1 + h1].to_vec();
-    bias.extend(&net.w[l.b2..l.b2 + h2]);
-    bias.push(net.w[l.vb]);
-    bias.extend(&net.w[l.pb..l.pb + CLASSES]);
-    bias.resize(h1 + h2 + OUT, 0.0);
+    let (last, out) = last_layer(net);
+    let bias = [&net.w[l.b1..l.b1 + h1], &net.w[l.b2..l.b2 + h2], &out].concat();
     let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
     (halves, bias)
 }
 
 /// Whether this machine has a GPU: a test that cannot open a search is no pass then.
 pub fn there() -> bool { unsafe { gm_there() != 0 } }
-
-/// f32 to the nearest half float.
-fn half(v: f32) -> u16 {
-    let b = v.to_bits();
-    let (sign, a) = ((b >> 16) as u16 & 0x8000, v.abs());
-    if a >= 65520.0 {
-        return sign | 0x7c00;
-    }
-    if a < 6.103_515_6e-5 {
-        return sign | (a * 16_777_216.0).round_ties_even() as u16;
-    }
-    let e = ((b >> 23) & 255) as i32 - 127;
-    let m = (a / (2.0f32).powi(e) * 1024.0).round_ties_even() as i32;
-    sign | (((e + 15) << 10) + m - 1024) as u16
-}
 
 /// The GPU as a `Chip`: one store for the tree, and each map's kernels, tables and network.
 pub struct Metal {

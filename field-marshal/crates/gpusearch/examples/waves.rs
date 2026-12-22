@@ -3,6 +3,7 @@
 //! WIDTHS: lines of a wave at most, with commas between (512,1024,2048,4096,8192). First, for every map and width, the steps, each
 //! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
 //! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out.
+//! GPUSEARCH_NINE=MODEL,MODEL,MODEL (or `core`) and GPUSEARCH_NINE_HOW: the Neural Engine and the core beside it (`Ocean::open`).
 //! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4: other settings of `WaveHow`.
 
 #[cfg(not(target_os = "macos"))]
@@ -104,6 +105,8 @@ fn main() {
             w.set_width(width);
             // sums over the ticks: lines, lines kept, lines while waiting, tick over time, waves, tree kept, waiting, met, capped, deepest
             let mut sum = [0f64; 10];
+            let mut beside = [0f64; 5];
+            w.sea.engine_did();
             let (mut late, mut moved, mut at_work, mut fewest) = (0f64, (0, 0f64), 0f64, u32::MAX);
             for (t, (s, pair)) in games[m].iter().enumerate() {
                 let begun = Instant::now();
@@ -116,6 +119,7 @@ fn main() {
                 w.sea.worked();
                 let lines = w.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e: &engines[m], cfg: &cfg, root: s })).unwrap();
                 at_work += w.sea.worked() / ticks as f64;
+                for (s, v) in beside.iter_mut().zip(w.sea.engine_did()) { *s += v / ticks as f64; }
                 let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
                 (late, fewest) = (late.max(over), fewest.min(lines));
                 let (now, idle) = (w.told(), w.idle - idle);
@@ -125,6 +129,9 @@ fn main() {
             moved = (moved.0 + w.moved.0, moved.1 + w.moved.1);
             println!("{map}, waves of {width}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least) on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} waves of {:.0} lines, the GPU at work {:.0}% of the move; {:.0} met, {:.0} capped, {:.0} deep; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
                 think.as_millis(), sum[0], sum[1], 100.0 * sum[5], sum[2], wait.as_millis(), sum[4], sum[0] / sum[4], 100.0 * at_work / think.as_secs_f64(), sum[7], sum[8], sum[9], sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64);
+            if beside[1] + beside[3] > 0.0 {
+                println!("{map}, waves of {width}: beside the GPU, a move: the Neural Engine {:.0} boards in {:.0} batches, {:.0} ms of work; the core {:.0} boards in {:.0} ms", beside[1], beside[0], beside[2] * 1e3, beside[3], beside[4] * 1e3);
+            }
             w.moved = (0, 0.0);
         }
     }

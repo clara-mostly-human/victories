@@ -14,11 +14,15 @@ fn main() {
     let (cpp, wave, objc, lib) = (out.join("cpu.o"), out.join("wave.o"), out.join("shim.o"), out.join("libgsearch.a"));
     assert!(ran(Command::new(if mac { "clang++" } else { "c++" }).args(["-std=c++17", "-O2", "-Wall", "-Wno-unknown-pragmas", "-Wno-unused-function", "-c", "src/cpu.cpp", "-o"]).arg(&cpp).args(std::env::var_os("GPUSEARCH_APART").map(|_| "-DAPART"))), "src/cpu.cpp did not compile");
     assert!(ran(Command::new(if mac { "clang++" } else { "c++" }).args(["-std=c++17", "-O3", "-Wall", "-Wno-unknown-pragmas", "-Wno-unused-function", "-Wno-pass-failed", "-ffp-contract=off", "-c", "src/wave.cpp", "-o"]).arg(&wave)), "src/wave.cpp did not compile");
+    // (-O3 -fno-math-errno: whole vectors at a time)
+    let core = out.join("corenet.o");
+    assert!(ran(Command::new(if mac { "clang" } else { "cc" }).args(["-std=gnu11", "-O3", "-fno-math-errno", "-Wall", "-DACCELERATE_NEW_LAPACK", "-c", "src/corenet.c", "-o"]).arg(&core)), "src/corenet.c did not compile");
     let _ = std::fs::remove_file(&lib);
     let mut ar = Command::new("ar");
-    ar.arg("rcs").arg(&lib).arg(&cpp).arg(&wave);
+    ar.arg("rcs").arg(&lib).arg(&cpp).arg(&wave).arg(&core);
     if mac {
         println!("cargo:rustc-link-lib=c++");
+        println!("cargo:rustc-link-lib=framework=Accelerate");
         if ran(Command::new("xcrun").args(["clang", "-fobjc-arc", "-O2", "-c", "src/shim.m", "-o"]).arg(&objc)) {
             ar.arg(&objc);
             println!("cargo:rustc-cfg=gpusearch");
