@@ -444,6 +444,7 @@ impl Session {
             let tracker = match Tracker::new(msg) {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;
+                    t.unseen_deeds |= playbook.track_unseen;
                     Some(t)
                 }
                 Err(e) => {
