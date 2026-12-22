@@ -189,9 +189,14 @@ pub fn checked(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, me: us
             let list = take.recv().unwrap_or_default();
             let mut gives = Vec::new();
             let Some(got) = got else { return (None, gives) };
-            x.go_on(left(end));
             for t in list {
-                let Some(g) = x.gives_up(got.depth, t, got.worth) else { break };
+                // (where the answer takes too long, over a tick less: far quicker, and still exact)
+                x.go_on(left(end) * 0.6);
+                let g = x.gives_up(got.depth, t, got.worth).or_else(|| {
+                    x.go_on(left(end));
+                    x.gives_up(got.depth - 1, t, *got.worths.get((got.depth as usize).checked_sub(2)?)?)
+                });
+                let Some(g) = g else { break };
                 gives.push((t, g));
                 if g <= pb.store_check_hp {
                     break;

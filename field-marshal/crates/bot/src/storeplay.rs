@@ -185,6 +185,8 @@ pub mod solver {
         pub depth: u32,
         pub worth: f64,
         pub mix: Vec<(RawTurn, f32)>,
+        /// the worth over 1, 2, .. `depth` ticks
+        pub worths: Vec<f64>,
     }
 
     impl Live {
@@ -203,7 +205,7 @@ pub mod solver {
 
         /// Solves one tick deeper at a time up to `max`; the deepest answer finished in time.
         pub fn solve(&mut self, max: u32) -> Option<Solved> {
-            let mut best = None;
+            let (mut best, mut worths) = (None, Vec::new());
             for d in 1..=max {
                 self.c.depth = d;
                 let worth = value(&mut self.c, &self.s, d);
@@ -211,7 +213,8 @@ pub mod solver {
                     break;
                 }
                 let Some(mix) = self.c.memo.get(&key(&self.s, d)).map(|n| n.xs.clone()).filter(|m| !m.is_empty()) else { break };
-                best = Some(Solved { depth: d, worth, mix });
+                worths.push(worth);
+                best = Some(Solved { depth: d, worth, mix, worths: worths.clone() });
             }
             best
         }
