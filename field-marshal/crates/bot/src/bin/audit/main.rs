@@ -60,6 +60,10 @@
 //!       a 4-tick solve (from 4 ticks on: with fewer to go neither solver throws any)
 //!   --win W: a kill counts for W more than the hp it takes, a death against the one that dies the
 //!       same, both in one tick for neither
+//!   --limits 0: proof solves every position after one turn. Without it a turn far from good enough
+//!     is only shown to get no more than would matter, which takes about half the time
+//!   --peek R: the solver looks for an answer it already knows before it searches one from R
+//!     ticks to go on (its default is 4), so that 3 shows it where the plain solver can follow
 //!   --volleys R: the solver rules shots out in groups from R ticks to go on (its default is 6),
 //!     and always tries to
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
@@ -435,6 +439,8 @@ fn main() {
     let end = num("--end", 0.0) as usize;
     let ice = num("--ice", 0.0) as usize;
     let fuse = num("--fuse", 0.0) as i32;
+    // proof: 0: every position after one turn is solved, none only held to so much
+    let limits = num("--limits", 1.0) > 0.0;
     let win = num("--win", 0.0) as i32;
     plain::WIN.store(win, Relaxed);
     solver::audit_win(win);
@@ -446,6 +452,9 @@ fn main() {
     let folds = num("--folds", 0.0) > 0.0;
     solver::audit_fold(folds);
     solver::audit_slab(num("--slabs", 0.0) > 0.0);
+    if let Some(r) = opt("--peek") {
+        solver::audit_peek(r.parse().unwrap());
+    }
     if let Some(r) = opt("--volleys") {
         solver::audit_volleys(r.parse().unwrap());
     }
@@ -878,29 +887,69 @@ fn main() {
                         let mut late = false;
                         let mut out = String::new();
                         let mut left: HashMap<Vec<i32>, f64> = HashMap::new();
+                        // (what is left as far as a few ticks tell, and the least each fighter was shown to
+                        // be held to: a turn that is far from good enough needs no more than that)
+                        let mut guess: HashMap<Vec<i32>, f64> = HashMap::new();
+                        let mut held: [HashMap<Vec<i32>, f64>; 2] = Default::default();
+                        let mut by_limits = 0;
                         for who in 0..2 {
                             let against = if who == 0 { &ys } else { &xs };
+                            let own: Vec<String> = (if who == 0 { &xs } else { &ys }).iter().map(|k| show(e, &k.0)).collect();
                             let sum: f64 = against.iter().map(|k| k.1 as f64).sum();
-                            let l = p.turns(&q.s, who, r);
-                            count("turns on this checker's lists", l.len() as u64);
+                            let sign = if who == 0 { 1.0 } else { -1.0 };
+                            let all = p.turns(&q.s, who, r);
+                            count("turns on this checker's lists", all.len() as u64);
+                            // (those it plays first: they have to come to the worth itself)
+                            let mut l: Vec<RawTurn> = (if who == 0 { &xs } else { &ys }).iter().map(|k| k.0).collect();
+                            l.extend(all.into_iter().filter(|m| !own.contains(&show(e, m))));
                             let mut best: Option<(f64, RawTurn)> = None;
                             for m in l {
                                 late |= t.elapsed().as_secs_f64() > 5.0 * budget;
                                 if late {
                                     break;
                                 }
-                                let mut w = 0.0;
-                                for (o, pr) in against {
-                                    let st = if who == 0 { p.step(&q.s, m, *o) } else { p.step(&q.s, *o, m) };
-                                    let after = if st.result.is_some() {
-                                        0.0
-                                    } else {
-                                        let k = p.whole(&st, r - 1);
-                                        *left.entry(k).or_insert_with(|| solver::audit_value(&desk, &shelves, &st, 0, r - 1).0)
-                                    };
-                                    w += *pr as f64 / sum * ((lead(&st) - here) as f64 + after);
+                                let after: Vec<(f64, State, f64, Vec<i32>)> = against
+                                    .iter()
+                                    .map(|(o, pr)| {
+                                        let st = if who == 0 { p.step(&q.s, m, *o) } else { p.step(&q.s, *o, m) };
+                                        (*pr as f64 / sum, st, sign * (lead(&st) - here) as f64, if st.result.is_some() { Vec::new() } else { p.whole(&st, r - 1) })
+                                    })
+                                    .collect();
+                                if limits && r > 4 && !own.contains(&show(e, &m)) {
+                                    let near: Vec<f64> = after
+                                        .iter()
+                                        .map(|(_, st, _, k)| {
+                                            if st.result.is_some() {
+                                                0.0
+                                            } else if let Some(v) = left.get(k) {
+                                                sign * *v
+                                            } else {
+                                                sign * *guess.entry(k.clone()).or_insert_with(|| solver::audit_value(&desk, &shelves, st, 0, 3).0)
+                                            }
+                                        })
+                                        .collect();
+                                    let known: Vec<bool> = after.iter().map(|a| a.1.result.is_some() || left.contains_key(&a.3)).collect();
+                                    let odds: f64 = after.iter().zip(&known).filter(|k| !k.1).map(|k| k.0.0).sum();
+                                    let room = sign * v + 1e-3 - after.iter().zip(&near).map(|(a, n)| a.0 * (a.2 + n)).sum::<f64>();
+                                    if room > 0.0 && odds > 0.0 {
+                                        let fits = after.iter().zip(&near).zip(&known).all(|((a, n), known)| {
+                                            let t = n + room / odds;
+                                            *known || held[who].get(&a.3).is_some_and(|v| *v <= t) || solver::audit_no_more(&desk, &shelves, &a.1, who, r - 1, t, budget) && {
+                                                held[who].insert(a.3.clone(), t);
+                                                true
+                                            }
+                                        });
+                                        if fits {
+                                            by_limits += 1;
+                                            continue;
+                                        }
+                                    }
                                 }
-                                let w = if who == 0 { w - v } else { v - w };
+                                let w: f64 = after
+                                    .into_iter()
+                                    .map(|(odds, st, gain, k)| odds * (gain + if st.result.is_some() { 0.0 } else { sign * *left.entry(k).or_insert_with(|| solver::audit_value(&desk, &shelves, &st, 0, r - 1).0) }))
+                                    .sum();
+                                let w = w - sign * v;
                                 if best.is_none_or(|b| w > b.0) {
                                     best = Some((w, m));
                                 }
@@ -920,6 +969,7 @@ fn main() {
                             continue;
                         }
                         count("positions after one turn, solved", left.len() as u64);
+                        count("turns ruled out without solving", by_limits);
                         for k in kinds(e, &q.s) {
                             count(&format!("  with {k}"), 1);
                         }
@@ -1229,6 +1279,10 @@ fn main() {
             });
         }
     });
+    let [turns, by] = solver::audit_peeked();
+    if turns > 0 {
+        println!("turns the solver looked at for an answer known to do: {turns}, answered so: {by}");
+    }
     if folds {
         let [right, wrong] = solver::audit_fold(false);
         println!("pairs the solver answered from another, played: {right} the same, {wrong} OTHER");

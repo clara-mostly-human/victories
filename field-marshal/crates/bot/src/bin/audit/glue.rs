@@ -1,4 +1,14 @@
 
+/// From `r` ticks to go on the solver looks for an answer it already knows before it searches one.
+pub fn audit_peek(r: u32) {
+    PEEK.store(r, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turns looked at so, and those answered by it.
+pub fn audit_peeked() -> [u64; 2] {
+    PEEKED.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 // ---- added by tools/audit/build.sh: a way in for the checker (`bin/audit`) ----
 pub struct Desk {
     pub e: &'static Engine,
@@ -113,4 +123,12 @@ pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], [
 /// The solver's bound on what fighter `i` can take from the other in `r` ticks.
 pub fn audit_harm(e: &Engine, s: &State, i: usize, r: u32) -> i32 {
     harm(e, s, i, r).1
+}
+/// Whether fighter `seat` gets no more than `t` from `s` over `r` ticks when both choose unseen: shown
+/// from nothing but `s` itself and the worths that are kept, much sooner than its worth is known.
+pub fn audit_no_more(k: &Desk, sh: &Shelves, s: &State, seat: usize, r: u32, t: f64, budget: f64) -> bool {
+    let last = Some(Last { rules: &k.rules, games: &sh.games });
+    let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
+    let mut c = Ctx { e: k.e, win: &k.win, x: 0, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 50_000_000, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r };
+    limit(&mut c, s, r, seat, t, false).is_some() && !c.stop
 }

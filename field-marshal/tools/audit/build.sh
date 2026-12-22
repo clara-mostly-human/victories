@@ -19,6 +19,10 @@ grep -q '^static SLABS' crates/bot/src/bin/grow3.rs || echo 'static SLABS: std::
 for v in VOLLEYS VOLLEYS_BOUND OFTEN; do
     grep -q "^static $v:" crates/bot/src/bin/grow3.rs || echo "static $v: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);" >> target/audit/solver.rs
 done
+grep -q '^static PEEK:' crates/bot/src/bin/grow3.rs || cat >> target/audit/solver.rs <<'R'
+static PEEK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PEEKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+R
 # (its folded pairs take the turns with their parts, or before that the turns alone)
 if grep -q '^struct Listed' crates/bot/src/bin/grow3.rs; then
     fold='[ours, theirs].map(|l| std::rc::Rc::new(Listed::new(c.e, l.to_vec())))'
