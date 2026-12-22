@@ -72,7 +72,7 @@ impl Metal {
         let views = 2 * n.max(1) as u32;
         let own = |kernel: usize, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel: (HANDED + kernel) as i32, groups, threads, value: all[0].value };
         let widen = own(1, [OUT as u32 / 8, views.div_ceil(4), 1], [8, 4, 1]);
-        let c = if e.whole { vec![all[0], own(0, [views.div_ceil(32), 1, 1], [32, 1, 1]), widen, all[5]] } else { vec![all[0], all[1], all[2], widen, all[5]] };
+        let c = if e.whole { vec![own(0, [views.div_ceil(32), 1, 1], [32, 1, 1]), widen, all[4]] } else { vec![all[0], all[1], widen, all[4]] };
         unsafe { gm_go_ane(m.g.0, e.a, c.as_ptr(), c.len() as i32 - 2, c.len() as i32, slot as i32, views as i32) == 1 }
     }
 }

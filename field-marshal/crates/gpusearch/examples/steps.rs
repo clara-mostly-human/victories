@@ -56,12 +56,12 @@ fn main() {
     // from here on lists are written past the tree's, which is not used any more
     let sizes = [64usize, 128, 256, 512, 1024, 2048];
     println!("microseconds of the GPU a step by positions at once (and nanoseconds a position), after half a second of work");
-    let names = ["game step", "inputs", "network 1", "network 2", "network 3", "lists"];
+    let names = ["positions and inputs", "network 1", "network 2", "network 3", "lists"];
     let warm = |chip: &mut Metal, ms: u64| {
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(ms) {
             chip.clear();
-            chip.time(0..6, 512, 8).unwrap();
+            chip.time(0..5, 512, 8).unwrap();
         }
     };
     warm(chip, 500);
