@@ -2028,6 +2028,7 @@ fn main() {
         let mut st = Store::open(std::path::Path::new(&p)).expect("cannot open --store");
         st.merge_at = store_merge;
         st.cap = store_cap;
+        st.gather = true;
         std::sync::RwLock::new(st)
     });
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
@@ -2374,6 +2375,7 @@ fn main() {
                                 _ => {}
                             }
                         }
+                        st.log_out().expect("cannot write the store");
                         tally.0 += same;
                         tally.1 += other;
                         tally.4 += held_same;
@@ -2388,9 +2390,11 @@ fn main() {
                 let rows = run(full, max);
                 let checked = if check > 0 && !full { Some(run(true, check)) } else { None };
                 let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked });
-                let mut f = out.lock().unwrap();
-                let _ = writeln!(f, "{line}");
-                let _ = f.flush();
+                // the text is made before the lock is taken and written in one go: formatted
+                // straight into the file, a line held up every other thread
+                let mut text = line.to_string();
+                text.push('\n');
+                let _ = out.lock().unwrap().write_all(text.as_bytes());
                 }
             });
         }
