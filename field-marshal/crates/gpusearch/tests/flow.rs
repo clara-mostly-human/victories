@@ -4,6 +4,7 @@
 //! runs full, one store for several maps, and a GPU that falls silent.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::State;
@@ -180,11 +181,11 @@ fn it_ends_on_time_where_every_turn_ends_the_game() {
     let mut over = s;
     e.step(&mut over, &[RawTurn::IDLE; 2]);
     assert!(over.result.is_some());
-    let (asked, time) = (std::time::Instant::now(), std::time::Duration::from_millis(20));
+    let (asked, time) = (Instant::now(), Duration::from_millis(20));
     f.plant(0, &s, &cfg).unwrap();
     assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
     let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
-    assert!(f.ponder(0, &ours, u32::MAX, Some(std::time::Instant::now() + time), 2).unwrap().unwrap() > 1000);
+    assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
     assert!(asked.elapsed() < 20 * time, "{:?} for two searches of {time:?}", asked.elapsed());
     let (nodes, at) = (f.told().1, f.root_at());
     let tree = f.chip.tree();
@@ -192,4 +193,29 @@ fn it_ends_on_time_where_every_turn_ends_the_game() {
     // and where the game is over there is nothing to search
     f.plant(0, &over, &cfg).unwrap();
     assert_eq!(f.run(100, None, 2, None), Ok(0));
+}
+
+#[test]
+fn a_short_wait_that_begins_with_tidying_the_store_still_has_lines() {
+    // the bot waits for the next tick in slices of 5 ms, and one without a line ends its wait
+    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+    let how = FlowHow::with_room(30_000);
+    let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
+    let cfg = PvConfig::default();
+    f.plant(0, &e.new_match(5), &cfg).unwrap();
+    // searches alike, until the store has no room for another one
+    let mut had = 1;
+    loop {
+        f.run(u32::MAX, Some(Instant::now() + Duration::from_millis(100)), 2, None).unwrap();
+        let has = f.told().1;
+        if has + has.saturating_sub(had) > how.max_nodes as usize {
+            break;
+        }
+        had = has;
+    }
+    let before = f.moved.0;
+    let ours = f.root()[1].iter().max_by_key(|a| a.1).unwrap().0;
+    let lines = f.ponder(1, &ours, u32::MAX, Some(Instant::now()), 2).unwrap().unwrap();
+    assert_eq!(f.moved.0, before + 1);
+    assert!(lines > 0);
 }

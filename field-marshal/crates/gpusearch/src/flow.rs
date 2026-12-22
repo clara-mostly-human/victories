@@ -8,7 +8,7 @@
 use crate::tree::{root, GAct, GNode, NONE};
 use crate::*;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
 use victris_engine::RawTurn;
@@ -519,7 +519,7 @@ impl<C: Chip> Flow<C> {
     /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come
     /// in the shares they have now (`pvsearch::Search::ponder`). None: that turn is not one of the
     /// root's, or nothing was searched yet.
-    pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
+    pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, mut until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
         if self.lost {
             return Err(Lost);
         }
@@ -535,6 +535,8 @@ impl<C: Chip> Flow<C> {
             // on our clock.
             self.make_room(Some((me, i)));
             self.tidied = self.told().1 as u32;
+            // (the bot waits in slices shorter than this takes, and one without a line ends its wait)
+            until = until.map(|u| u.max(Instant::now() + Duration::from_millis(2)));
         }
         unsafe { gs_flow_first(self.f, me as i32, i as u32) };
         let r = self.go(lines, until, ahead, None);
