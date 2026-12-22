@@ -17,12 +17,15 @@ use victris_engine::pvnet::PvNet;
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
 /// What `gather.metal` builds on: all but the steps of a wave.
 const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
-const NAMES: [&str; 15] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open"];
+const NAMES: [&str; 16] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow"];
 const PLANT: i32 = 8;
 const READ: i32 = 9;
 const BEAT: i32 = 10;
 const OPEN: i32 = 14;
+const GROW: i32 = 15;
 
+/// Waves in one hand-over, at most.
+const SEVERAL: u32 = 8;
 /// A step of a wave, for `gm_wave` in `shim.m`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -31,29 +34,32 @@ pub(crate) struct Step {
     /// where in `WCount` its number of thread groups is, below 0: `groups` has it
     pub(crate) args: i32,
     pub(crate) level: u32,
+    /// of which wave of the hand-over it is
+    pub(crate) wave: u32,
     pub(crate) groups: [u32; 3],
     pub(crate) threads: [u32; 3],
 }
 /// Kernel `kernel` over as many thread groups as `WCount::args[at]` says (`A_WALK` and so on in `wave.h`).
 fn step(kernel: i32, at: usize) -> Step {
     let threads = if NAMES[kernel as usize] == "first" { [32, 4, 1] } else { [32, 1, 1] };
-    Step { kernel, args: (offset_of!(WCount, args) + 12 * at) as i32, level: 0, groups: [0; 3], threads }
+    Step { kernel, args: (offset_of!(WCount, args) + 12 * at) as i32, level: 0, wave: 0, groups: [0; 3], threads }
 }
 /// The steps of a wave with a name for each.
 fn wave_steps() -> Vec<(String, Step)> {
-    let one = Step { kernel: OPEN, args: -1, level: 0, groups: [1; 3], threads: [1; 3] };
-    // (the levels stand behind the seven others in `WCount::args`)
+    let one = Step { kernel: OPEN, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
+    // (the levels stand behind the eight others in `WCount::args`)
     let mut s: Vec<Step> = std::iter::once(one).chain((0..LEVELS).map(|l| Step { level: l as u32, ..step(0, STEPS - LEVELS + l) })).collect();
     // (walk, lists, leaf, the network's three, back: as they come in `NAMES` and in `WCount::args`)
     s.extend((0..7).map(|k| step(1 + k as i32, k)));
+    s.insert(2 + LEVELS, step(GROW, 7));
     s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string() + &if s.kernel == 0 { format!(" {}", s.level) } else { String::new() }, s)).collect()
 }
 /// The first `n` places of the Neural Engine that a hand-over names, a thread a board.
 fn places(kernel: &str, n: u32) -> Step {
-    Step { kernel: NAMES.iter().position(|k| *k == kernel).unwrap() as i32, args: -1, level: 0, groups: [n * PLACE_VIEWS as u32 / 32, 1, 1], threads: [32, 1, 1] }
+    Step { kernel: NAMES.iter().position(|k| *k == kernel).unwrap() as i32, args: -1, level: 0, wave: 0, groups: [n * PLACE_VIEWS as u32 / 32, 1, 1], threads: [32, 1, 1] }
 }
 fn plant_steps() -> Vec<Step> {
-    let one = Step { kernel: PLANT, args: -1, level: 0, groups: [1; 3], threads: [1; 3] };
+    let one = Step { kernel: PLANT, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
     vec![one, step(READ, 2), step(4, 3), step(5, 4), step(6, 5), step(7, 6), step(2, 1)]
 }
 
@@ -208,9 +214,12 @@ pub struct Ocean {
     nine: Option<Nine>,
     wave: Vec<(String, Step)>,
     plant: Vec<Step>,
-    /// hand-overs so far, and the ones that came back; `WCount::now` and `begun` when none had
+    /// waves handed over so far, and the ones that came back; `WCount::now` and `begun` when none had
     handed: u32,
     came: u32,
+    /// the waves of each hand-over that is out; and hand-overs so far
+    each: VecDeque<u32>,
+    turn: i32,
     began: u32,
     begun: u32,
     broke: bool,
@@ -261,7 +270,7 @@ impl Ocean {
             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
             boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None,
-            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
+            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, each: VecDeque::new(), turn: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
         };
         for m in &o.maps[1..] {
             for (slot, id) in [(10, o.cfg.id), (11, o.count.id), (12, o.fresh.id), (13, o.seen.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id), (19, o.rows.id), (20, o.boards.id), (21, o.filled.id)] {
@@ -339,9 +348,9 @@ impl Ocean {
         if self.handed == self.came { (self.began, self.begun, self.handed, self.came) = (self.count[0].now, self.count[0].begun, 0, 0); }
         WAsk { now: self.began.wrapping_add(self.handed).wrapping_add(1), ..*ask }
     }
-    /// Whether the wave that just came back was begun by the GPU at all.
+    /// Whether the waves that just came back were begun by the GPU at all.
     fn whole(&mut self) -> bool {
-        self.came = self.came.wrapping_add(1);
+        self.came = self.came.wrapping_add(self.each.pop_front().unwrap_or(1));
         // (the GPU may be at work on the next one, which counts on)
         let now = unsafe { std::ptr::read_volatile(&(*self.count.p).begun) };
         let ok = now.wrapping_sub(self.begun.wrapping_add(self.came)) as i32 >= 0;
@@ -396,14 +405,32 @@ impl Sea for Ocean {
             n.waves[0] = n.waves[0].wrapping_add(1);
             n.out.push_back(ask.from[..ask.late as usize].to_vec());
         }
+        // (several waves one after another: what the Neural Engine has done goes in with the first, and the last one fills its places)
+        let waves = if plant { 1 } else { ask.waves.clamp(1, SEVERAL) };
+        let mut asks = vec![ask; waves as usize];
+        let n = steps.len();
+        for k in 1..waves {
+            asks[k as usize].now = ask.now.wrapping_add(k);
+            asks[k as usize].late = 0;
+            asks[k as usize - 1].away = 0;
+            steps.extend_from_within(..n);
+        }
+        for (k, s) in steps.iter_mut().enumerate() { s.wave = (k / n) as u32; }
+        if waves > 1 {
+            let name = |s: &Step| NAMES[s.kernel as usize];
+            steps.retain(|s| match name(s) { "w_late" | "w_mend" => s.wave == 0, "w_send" => s.wave + 1 == waves, _ => true });
+        }
+        self.each.push_back(waves);
         // (each of those out has an event of its own)
-        let place = self.handed as i32 & 7;
-        unsafe { gm_wave(self.maps[self.now].g.0, &ask as *const WAsk as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };
+        let place = self.turn & 7;
+        self.turn = self.turn.wrapping_add(1);
+        unsafe { gm_wave(self.maps[self.now].g.0, asks.as_ptr() as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };
         if let Some(n) = &self.nine {
             for p in &ask.into[..ask.away as usize] { unsafe { gm_nine_put(n.q, self.maps[self.now].g.0, self.now as i32, place, *p as i32) }; }
         }
-        self.handed = self.handed.wrapping_add(1);
+        self.handed = self.handed.wrapping_add(waves);
     }
+    fn several(&self) -> u32 { SEVERAL }
     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
         let g = self.maps[self.now].g.0;
         let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
@@ -451,6 +478,7 @@ impl Sea for Ocean {
         }
         if all {
             self.came = self.handed;
+            self.each.clear();
             if std::mem::take(&mut self.broke) {
                 let new = self.maps.iter().filter(|m| unsafe { gm_anew(m.g.0) == 1 }).count();
                 eprintln!("gpu waves: a wave broke; {new} of {} maps have new queues", self.maps.len());

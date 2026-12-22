@@ -4,7 +4,7 @@
 //! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
 //! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out.
 //! GPUSEARCH_NINE=MODEL,MODEL,MODEL (or `core`) and GPUSEARCH_NINE_HOW: the Neural Engine and the core beside it (`Ocean::open`).
-//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4: other settings of `WaveHow`.
+//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2,other=1: other settings of `WaveHow`.
 
 #[cfg(not(target_os = "macos"))]
 fn main() { println!("this needs the GPU of a Mac"); }
@@ -37,6 +37,8 @@ fn main() {
             "first" => how.first = v.parse().unwrap(),
             "pair_n" => how.pair_n = v.parse().unwrap(),
             "seq" => how.seq = v.parse().unwrap(),
+            "several" => how.several = v.parse().unwrap(),
+            "other" => how.other = v.parse().unwrap(),
             _ => panic!("no setting {k}"),
         }
     }

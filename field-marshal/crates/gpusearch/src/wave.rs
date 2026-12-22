@@ -41,10 +41,10 @@ pub struct WKid { pub from: u32, pub id: u32, pub at: [u32; 2] }
 pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub odds: [f32; LISTS + 1] }
+pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub spare: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WCount {
@@ -60,7 +60,7 @@ pub struct WCount {
 pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
 
 impl WAsk {
-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, spare: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
+    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, waves: 1, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
 }
 /// A board with the Neural Engine.
 #[repr(C)]
@@ -77,12 +77,17 @@ pub struct WaveHow {
     pub width: u32,
     pub share: f32,
     pub first: u32,
+    /// waves in one hand-over, while nobody else wants the GPU: it stands still between two hand-overs, and not between two waves of one
+    pub several: u32,
     /// a turn gets at most 1 + `cap` x its lines so far of a wave, the position after a pair of turns 1 + `grow` x
     pub cap: f32,
     pub grow: f32,
     /// positions with fewer lines than `pair_n`, and any with no more than `seq` of the wave, pick them one after another
     pub pair_n: u32,
     pub seq: u32,
+    /// a line that finds no room at a position with few lines takes the next best turn of one fighter: 0 never, 1 where a board
+    /// is with the Neural Engine, 2 always
+    pub other: u32,
     /// positions, those of them that have lists of turns, and turns (in eights) there is room for
     pub nodes: u32,
     pub grown: u32,
@@ -96,14 +101,14 @@ impl WaveHow {
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, several: 2, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
     }
     pub(crate) fn cfg(&self) -> WCfg {
         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
-        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, odds: [0.0; LISTS + 1] }
+        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, odds: [0.0; LISTS + 1] }
     }
 }
 
@@ -130,6 +135,8 @@ pub trait Sea {
     fn aims(&mut self) -> &mut GAims;
     /// Hands a wave over; with `plant` the first position of all goes through the network and gets its lists.
     fn go(&mut self, ask: &WAsk, plant: bool);
+    /// Waves that it takes in one hand-over (`WAsk::waves`), at most.
+    fn several(&self) -> u32 { 1 }
     /// Whether the oldest hand-over is done, after a wait of up to `wait` seconds. Err: it took longer than one ever should.
     fn done(&mut self, wait: f64) -> Result<bool, Lost>;
     /// After a loss: whether nothing is out any more.
@@ -212,14 +219,16 @@ pub struct Waves<C: Sea> {
     pub share: &'static Share,
     purse: Purse,
     clock: Instant,
-    /// when each wave that is out was handed over, and when the last one came back
-    began: VecDeque<Instant>,
+    /// when each hand-over that is out went, with how many waves, and when the last one came back
+    began: VecDeque<(Instant, u32)>,
     ended: Instant,
     /// seconds the GPU works on a wave, by the last ones, and what was paid for those that have not told theirs yet
     cost: f64,
-    paid: VecDeque<f64>,
+    paid: VecDeque<(f64, u32)>,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
+    /// how long that took the last time
+    takes: f64,
     pub waves: u64,
     /// seconds the core stood waiting
     pub idle: f64,
@@ -233,11 +242,13 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.0, waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
     pub fn set_width(&mut self, width: u32) { self.how.width = width.clamp(1, WMAX as u32); }
+    /// Waves in a hand-over from now on.
+    pub fn set_several(&mut self, waves: u32) { self.how.several = waves.max(1); }
     /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
     pub fn recover(&mut self) -> bool {
         if self.lost && self.sea.back() {
@@ -269,23 +280,24 @@ impl<C: Sea> Waves<C> {
         let ask = &WAsk { levels: (unsafe { std::ptr::read_volatile(&self.sea.store().count.reach) } + 5).clamp(10, LEVELS as u32), ..*ask };
         self.sea.go(ask, plant);
         self.out += 1;
-        self.began.push_back(Instant::now());
-        self.purse.pays(self.cost);
-        self.paid.push_back(self.cost);
+        self.began.push_back((Instant::now(), ask.waves));
+        let cost = self.cost * ask.waves as f64;
+        self.purse.pays(cost);
+        self.paid.push_back((cost, ask.waves));
     }
     /// The oldest wave is back. Those that have told how long the GPU worked on them have cost that and not what was paid.
     fn came(&mut self) {
         self.out -= 1;
         let now = Instant::now();
-        let from = self.began.pop_front().map_or(self.ended, |b| b.max(self.ended));
+        let (from, waves) = self.began.pop_front().map_or((self.ended, 1), |(b, waves)| (b.max(self.ended), waves));
         // (one that hung for once must not end the moves after it early)
-        self.pace += 0.3 * (now.saturating_duration_since(from).min(GRACE).as_secs_f64() - self.pace);
+        self.pace += 0.3 * (now.saturating_duration_since(from).min(GRACE).as_secs_f64() / waves as f64 - self.pace);
         self.ended = now;
         let (n, seconds) = self.sea.spent();
         if n > 0 {
-            let paid: f64 = self.paid.drain(..n.min(self.paid.len())).sum();
+            let (paid, waves) = self.paid.drain(..n.min(self.paid.len())).fold((0.0, 0), |(p, k), (q, w)| (p + q, k + w));
             self.purse.pays(seconds - paid);
-            self.cost = seconds / n as f64;
+            self.cost = seconds / waves.max(1) as f64;
         }
         // (some never tell: `worked` asked for them)
         while self.paid.len() > self.out + 8 { self.paid.pop_front(); }
@@ -401,7 +413,8 @@ impl<C: Sea> Waves<C> {
         loop {
             // (a wave that is out ends after the time is up by as long as is left of it)
             let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
-            let over = left.is_some_and(|l| l <= self.pace * (self.out as f64 + 0.5)) || self.visits() >= to;
+            let ahead_of_it = self.began.iter().map(|b| b.1).sum::<u32>() as f64 + 0.5;
+            let over = left.is_some_and(|l| l <= self.pace * ahead_of_it) || self.visits() >= to;
             let (part, may) = self.may();
             if self.out > 0 && (over || self.out >= if part.out >= 2 { ahead } else { 1 }) {
                 let t = Instant::now();
@@ -432,13 +445,20 @@ impl<C: Sea> Waves<C> {
             // (the GPU may write there)
             if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
                 if !self.settle(until)? { break; }
+                // (what the time left is not enough for is done in the next move, whose tree is smaller too)
+                let t = Instant::now();
+                if ask.first_x < 0 && until.is_some_and(|u| u.saturating_duration_since(t).as_secs_f64() < self.takes) { break; }
                 full += 1;
                 if full > 8 || !self.make_room(None) { break; }
+                self.takes = t.elapsed().as_secs_f64();
                 ask.root = self.root;
                 continue;
             }
+            // (no more of them than the time is enough for, and one by one beside others, who want the GPU in between)
+            let fit = left.map_or(f64::MAX, |l| l / self.pace.max(1e-6) - ahead_of_it + 1.0);
+            ask.waves = if part.out >= 2 { self.how.several.min(self.sea.several()).min(fit as u32).max(1) } else { 1 };
             self.send(&ask, false);
-            self.waves += 1;
+            self.waves += ask.waves as u64;
         }
         self.wait(until)?;
         Ok(self.visits() - from)

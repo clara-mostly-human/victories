@@ -94,19 +94,16 @@ static void wave_plant(const Wave& t) {
 }
 // SIMD group `g`: a position that a second line came to, and both fighters' lists there
 static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) {
-    if (g >= t.N->growing) return;
-    wave_grow(t, c, g);
-    uint node = t.lines[t.grow[g]].node;
+    if (g / 2 >= t.N->growing) return;
+    uint x = g & 1, node = t.lines[t.grow[g / 2]].node;
     WNode& d = t.nodes[node];
-    for (uint x = 0; x < 2; x++) {
-        uint code[TURNS_MAX];
-        float prior[TURNS_MAX];
-        int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
-        shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
-        uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
-        for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
-        lists_at(t, node, x, at, (uint)n);
-    }
+    uint code[TURNS_MAX];
+    float prior[TURNS_MAX];
+    int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
+    shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
+    uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
+    for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
+    lists_at(t, node, x, at, (uint)n);
 }
 
 // The items of a step, in the order they come or, with `mixed`, in another one each time: nothing may hang on it.
@@ -203,6 +200,7 @@ void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, const GAims*
     Wave l = wave_at(at, &one);
     for (one.level = 0; one.level < one.levels; one.level++) each(N.args[A_SPLIT + one.level][0], how, [&](uint i) { wave_split(l, i, 0); });
     each(32 * N.args[A_WALK][0], how, [&](uint i) { wave_walk(t, i); });
+    each(32 * N.args[A_GROW][0], how, [&](uint i) { wave_grow(t, c, i); });
     each(N.args[A_LISTS][0], how, [&](uint i) { wave_lists(t, c, *aim, i); });
     each(32 * N.args[A_LEAF][0], how, [&](uint i) {
         wave_leaf(t, c, i);
@@ -215,7 +213,7 @@ void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* a
     if (plant) {
         World c = world(w);
         wave_back(t, out, 0);
-        wave_lists(t, c, *aim, 0);
+        for (uint x = 0; x < 2; x++) wave_lists(t, c, *aim, x);
         return;
     }
     each(32 * t.N->args[A_BACK][0], how, [&](uint i) { wave_back(t, out, i); });

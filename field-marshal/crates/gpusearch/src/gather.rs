@@ -32,7 +32,7 @@ impl Gather {
     pub fn open(of: &Gpu, defs: &[(&str, usize)], kernels: &str, lent: &[(i32, i32)], how: &WaveHow) -> Result<Gather, String> {
         let g = Gpu::open(defs, &format!("{kernels}\n{}", include_str!("gather.metal")), &NAMES, false)?;
         for &(slot, id) in lent { unsafe { gm_lend(of.0, id, g.0, slot) }; }
-        let (most, most_acts) = ((how.grown / 4).max(1), (how.acts / 2).max(64));
+        let (most, most_acts) = ((how.grown / 4).max(1), (how.acts / 16 * 5).max(64));
         let (n, m) = (how.nodes as usize, most as usize + 1);
         // whether a position stays, its new number, the positions and turns there are by their lines, and those of each block; then
         // what stays, and where its lists go
@@ -44,7 +44,7 @@ impl Gather {
     }
     pub fn stay_ready(&self) { unsafe { gm_ready(self.g.0) } }
     fn steps(&self, n: u32) -> Vec<Step> {
-        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, groups: [groups, 1, 1], threads: [32, 1, 1] };
+        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, wave: 0, groups: [groups, 1, 1], threads: [32, 1, 1] };
         let by = |k: i32, at: usize| Step { args: (offset_of!(Got, args) + 16 * at) as i32, ..s(k, 0) };
         let one = Step { threads: [1; 3], ..s(3, 1) };
         let blocks = n.div_ceil(BLOCK);

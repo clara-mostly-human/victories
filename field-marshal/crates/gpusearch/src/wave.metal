@@ -23,7 +23,7 @@ kernel void w_plant(SEA) {
     args_to(N.args[A_SECOND], H2 / 32, 0);
     args_to(N.args[A_THIRD], OUT / 24, 0);
     args_to(N.args[A_BACK], 1, 1);
-    args_to(N.args[A_LISTS], 1, 1);
+    args_to(N.args[A_LISTS], 2, 1);
     N.lines_now = 1;
     N.leaves = 1;
     N.growing = 1;
@@ -51,27 +51,27 @@ kernel void w_walk(SEA, uint i [[thread_position_in_grid]]) {
     WAVE;
     wave_walk(t, i);
 }
-// a SIMD group a position that a second line came to: its place in the store, and both fighters' lists there
+// 32 positions a SIMD group (in the step after it, it would be one: the game is long, and every other thread would wait for it)
+kernel void w_grow(TABLES, SEA, uint i [[thread_position_in_grid]]) {
+    WORLD;
+    WAVE;
+    wave_grow(t, c, i);
+}
+// a SIMD group a list: fighter `g & 1`'s at a position that a second line came to
 kernel void w_lists(TABLES, constant GAims& aim [[buffer(9)]], SEA, uint g [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
     threadgroup uint codes[TURNS_MAX];
     threadgroup float4 pool[TURNS_MAX / 4];
     threadgroup float* part = (threadgroup float*)pool;
     WORLD;
     WAVE;
-    if (g >= count->growing) return;
-    uint node = t.lines[t.grow[g]].node, at[2] = {nodes[node].at[0], nodes[node].at[1]};
-    if (m == 0) wave_grow(t, c, g);
-    threadgroup_barrier(mem_flags::mem_device);
-    uint place = nodes[node].grown - 1;
-    for (uint x = 0; x < 2; x++) {
-        float4 z = float4(((device const packed_half4*)(rows + (size_t)(at[x] & (cfg.ring - 1)) * OUT + 1))[way_of(m)]);
-        GF f = pos[place].f[x], o = pos[place].f[1 - x];
-        uint total = listed(c, f, o, (int)x, aim, z, cfg.even, m, codes, part);
-        uint from = simd_broadcast_first(m == 0 ? aadd(&count->acts, (total + ACT_STEP - 1) / ACT_STEP) : 0u);
-        for (uint i = m; i < total; i += 32) new_act(acts[from * ACT_STEP + place_of(pool, total, i)], codes[i], part[i]);
-        if (m == 0) lists_at(t, node, x, from, total);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    if (g / 2 >= count->growing) return;
+    uint x = g & 1, node = t.lines[t.grow[g / 2]].node, at = nodes[node].at[x], place = nodes[node].grown - 1;
+    float4 z = float4(((device const packed_half4*)(rows + (size_t)(at & (cfg.ring - 1)) * OUT + 1))[way_of(m)]);
+    GF f = pos[place].f[x], o = pos[place].f[1 - x];
+    uint total = listed(c, f, o, (int)x, aim, z, cfg.even, m, codes, part);
+    uint from = simd_broadcast_first(m == 0 ? aadd(&count->acts, (total + ACT_STEP - 1) / ACT_STEP) : 0u);
+    for (uint i = m; i < total; i += 32) new_act(acts[from * ACT_STEP + place_of(pool, total, i)], codes[i], part[i]);
+    if (m == 0) lists_at(t, node, x, from, total);
 }
 kernel void w_leaf(TABLES, SEA, NETIN, uint i [[thread_position_in_grid]]) {
     WORLD;

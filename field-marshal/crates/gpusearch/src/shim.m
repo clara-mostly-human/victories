@@ -344,19 +344,19 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
 }
 // A wave (ocean.rs): its steps one after another in one encoder. A step's number of thread groups is in buffer `counts` at `args`,
 // where the steps before it wrote it, or, with `args` below 0, in `groups`. Every kernel sees `ask` in slot 30, with the step's level
-// in it at `level_at`.
+// in it at `level_at`; with several waves there is an `ask` for each, one after another.
 typedef struct {
     int32_t kernel, args;
-    uint32_t level, groups[3], threads[3];
+    uint32_t level, wave, groups[3], threads[3];
 } Step;
 static void wave_steps(Search* g, id<MTLCommandBuffer> cb, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts) {
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     char said[512];
-    memcpy(said, ask, len < sizeof said ? len : sizeof said);
     for (int i = 0; i < 30; i++)
         if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
     for (int i = 0; i < n; i++) {
-        if (i == 0 || s[i].level != s[i - 1].level) {
+        if (i == 0 || s[i].level != s[i - 1].level || s[i].wave != s[i - 1].wave) {
+            memcpy(said, (const char*)ask + len * s[i].wave, len);
             memcpy(said + level_at, &s[i].level, 4);
             [e setBytes:said length:len atIndex:30];
         }

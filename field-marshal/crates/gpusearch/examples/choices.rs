@@ -70,7 +70,7 @@ fn main() {
                     let n = |i: usize| f[i].parse::<usize>().unwrap();
                     if f[1].ends_with("waves") {
                         let r = |i: usize| f[i].parse::<f32>().unwrap();
-                        let how = WaveHow { width: n(2) as u32, share: r(3), first: n(4) as u32, cap: r(5), pair_n: n(6) as u32, seq: n(7) as u32, grow: f.get(8).map_or(r(5), |v| v.parse().unwrap()), known: 1 << 18, ..WaveHow::with_room(lines + 60_000) };
+                        let how = WaveHow { width: n(2) as u32, share: r(3), first: n(4) as u32, cap: r(5), pair_n: n(6) as u32, seq: n(7) as u32, grow: f.get(8).map_or(r(5), |v| v.parse().unwrap()), known: 1 << 18, ..WaveHow::with_room(2 * lines + 60_000) };
                         let tables = Tables::new(&e, f[1] == "gpuwaves").unwrap();
                         #[cfg(gpusearch)]
                         if f[1] == "gpuwaves" {

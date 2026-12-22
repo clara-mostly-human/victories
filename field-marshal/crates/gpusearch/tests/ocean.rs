@@ -43,7 +43,7 @@ fn open(nets: &[PvNet], engines: &[Engine], how: &WaveHow, exact: bool) -> Optio
 #[test]
 fn the_tree_holds_together_through_a_game() {
     let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
-    let how = WaveHow { width: 2048, nodes: 300_000, grown: 150_000, acts: 1_500_000, ring: 1 << 18, known: 1 << 16, ..WaveHow::with_room(1) };
+    let how = WaveHow { width: 2048, several: 3, nodes: 300_000, grown: 150_000, acts: 1_500_000, ring: 1 << 18, known: 1 << 16, ..WaveHow::with_room(1) };
     let Some(sea) = open(&nets, &engines, &how, false) else { return };
     let mut w = Waves::new(sea, &how);
     for (m, map) in MAPS.iter().enumerate() {
@@ -57,11 +57,13 @@ fn the_tree_holds_together_through_a_game() {
         for t in 0..20 {
             let l = w.run(60_000, None, 2, None).unwrap();
             assert!(l == 60_000, "{map} {t}: {l} lines");
+            assert!(w.quiet());
             w.adds_up().unwrap();
             let r = w.root();
             let pair = [0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 1.0, &mut rng));
             let was = w.visits();
             assert_eq!(w.ponder(0, &pair[0], 20_000, None, 2).unwrap(), Some(20_000));
+            assert!(w.quiet());
             w.adds_up().unwrap();
             assert_eq!(w.visits(), was + 20_000);
             bad += w.told().bad;

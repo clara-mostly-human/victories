@@ -105,6 +105,7 @@ struct WCfg {
     uint max_nodes, max_grown, max_acts, ring;  // ring: boards whose numbers are kept, a power of two
     uint known_mask, kid_mask, round;
     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
+    uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -122,7 +123,7 @@ struct WAsk {
     uint now;                     // the wave's number, not that of the one before
     uint away, late;              // the Neural Engine's places to fill, and to empty
     uint x_row, y_row;            // numbers from one board to the next there, in and out
-    uint levels, spare;           // steps of `wave_split` that are handed over
+    uint levels, waves;           // steps of `wave_split` that are handed over; waves in the hand-over
     uint into[PLACES_MOST], from[PLACES_MOST];
     HALVES x_at[PLACES_MOST];     // and where they lie: the inputs of those to fill, the answers of those to empty
     HALVES y_at[PLACES_MOST];
@@ -134,6 +135,7 @@ struct WAsk {
 #define A_SECOND 4
 #define A_THIRD 5
 #define A_BACK 6
+#define A_GROW 7
 #define A_SPLIT 8                 /* and one for every level more */
 #define A_ALL (A_SPLIT + LEVELS)
 struct WCount {
@@ -280,6 +282,7 @@ inline void wave_open(thread const Wave& t) {
     N.leaves = 0;
     N.growing = 0;
     args_to(N.args[A_WALK], 0, 1);
+    args_to(N.args[A_GROW], 0, 1);
     args_to(N.args[A_LISTS], 0, 1);
     args_to(N.args[A_LEAF], 0, 1);
     args_to(N.args[A_FIRST], 1, 0);
@@ -464,27 +467,59 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
         for (uint k = 0; k < q; k++) {
             float c_root = c * sqrt((float)max(n + k, 1u));
             uint to[2];
+            float best[2];
+            vf u[2 * R];
             EACH for (uint x = 0; x < 2; x++) {
                 float top = -1e30f;
-                vf u[R];
                 EACH for (uint r = 0; r < R; r++) {
                     uint a = 2 * r + x;
                     vf lines = to_f(had[a]);
-                    u[r] = select(select(vf(un[x]), w[a] / lines, had[a] > vu(0u)) + vf(c_root) * prior[a] / (vf(1.0f) + lines), vf(-1e30f), prior[a] < vf(0.0f));
-                    top = max(top, simd_max(u[r]));
+                    u[a] = select(select(vf(un[x]), w[a] / lines, had[a] > vu(0u)) + vf(c_root) * prior[a] / (vf(1.0f) + lines), vf(-1e30f), prior[a] < vf(0.0f));
+                    top = max(top, simd_max(u[a]));
                 }
+                best[x] = top;
                 to[x] = NONE;
-                EACH for (uint r = 0; r < R; r++) to[x] = min(to[x], simd_min(select(vu(NONE), me + vu(32 * r), u[r] == vf(top))));
+                EACH for (uint r = 0; r < R; r++) to[x] = min(to[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
             }
             // (the threads before this one hold the picks before it: one of them has the same pair already, or this one is new)
             vb same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
             bool again = lanes_any(same);
-            many = select(many, many + vu(1u), same);
             vb mine = me == vu(k);
+            bool known = false;
+            if (t.C->other != 0) {
+                if (!again) look_up(t, node, vu(to[0]), vu(to[1]), mine, p);
+                known = true;
+                vb full = again ? same && many >= p.room : mine && p.room == vu(0u);
+                if (t.C->other == 1) full = full && p.room == vu(0u);
+                if (lanes_any(full)) {
+                    // the next best turn of the fighter who loses less by it
+                    uint next[2];
+                    float less[2];
+                    EACH for (uint x = 0; x < 2; x++) {
+                        float top = -1e30f;
+                        EACH for (uint r = 0; r < R; r++) {
+                            uint a = 2 * r + x;
+                            u[a] = select(u[a], vf(-1e30f), me + vu(32 * r) == vu(to[x]));
+                            top = max(top, simd_max(u[a]));
+                        }
+                        less[x] = best[x] - top;
+                        next[x] = NONE;
+                        EACH for (uint r = 0; r < R; r++) next[x] = min(next[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
+                    }
+                    uint x = less[0] <= less[1] ? 0 : 1;
+                    if (less[x] < 1e20f) {
+                        to[x] = next[x];
+                        same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
+                        again = lanes_any(same);
+                        known = false;
+                    }
+                }
+            }
+            many = select(many, many + vu(1u), same);
             i = select(i, vu(to[0]), mine);
             j = select(j, vu(to[1]), mine);
             many = select(many, vu(again ? 0u : 1u), mine);
-            if (!again) look_up(t, node, i, j, mine, p);
+            if (!again && !known) look_up(t, node, i, j, mine, p);
             if (k + 1 == q) break;
             WKid kid = find_kid(t, node, to[0], to[1]);
             bool there = false;
@@ -732,8 +767,9 @@ inline void wave_walk(thread const Wave& t, uint me) {
         L.leaf = k + 1;
     }
     if (state == L_GROW) {
-        uint k = aadd(&t.N->growing, 1);
-        aadd(&t.N->args[A_LISTS][0], 1);
+        // (the game is played on to 32 of them at a time, then each has a SIMD group for either fighter's list)
+        uint k = more(&t.N->growing, &t.N->args[A_GROW][0], 1, 5);
+        aadd(&t.N->args[A_LISTS][0], 2);
         t.grow[k] = me;
     }
     if (state == L_STOP) aadd(&t.N->stopped, 1);
