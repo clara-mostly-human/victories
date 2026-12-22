@@ -12,6 +12,8 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @protocol MTLSharedEvent
 @property(readwrite) uint64_t signaledValue;
 @end
+@protocol MTLFence
+@end
 @protocol MTLFunction
 @end
 @protocol MTLComputePipelineState
@@ -34,6 +36,8 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p;
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
+- (void)waitForFence:(id<MTLFence>)f;
+- (void)updateFence:(id<MTLFence>)f;
 - (void)endEncoding;
 @end
 @protocol MTLCommandBuffer
@@ -53,6 +57,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @protocol MTLDevice
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLFence>)newFence;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
 - (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor*)d error:(NSError**)e;
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)s options:(MTLCompileOptions*)o error:(NSError**)e;

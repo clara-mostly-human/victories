@@ -19,6 +19,7 @@
 @public
     id<MTLDevice> dev;
     int side;
+    id<MTLFence> fence;                           // (a trial, GPUSEARCH_FENCE: hand-overs one after another by this alone)
     id<MTLCommandQueue> queue;
     id<MTLResidencySet> set;                      // all the buffers: what the GPU is to have at hand
     NSMutableArray<id<MTLComputePipelineState>>* kernels;
@@ -54,6 +55,7 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         g->side = side;
         g->dev = MTLCreateSystemDefaultDevice();
         if (!g->dev) return NULL;
+        if (!side && getenv("GPUSEARCH_FENCE")) g->fence = [g->dev newFence];
         g->queue = [g->dev newCommandQueue];
         NSError* e = nil;
         g->set = [g->dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
@@ -100,7 +102,7 @@ void gm_close(void* p) {
 // a buffer of `len` bytes, all zero, that only the GPU sees when `hidden`; returns its number, -1 when there is no room
 int gm_buffer(void* p, size_t len, int hidden) {
     Search* g = (__bridge Search*)p;
-    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (g->side ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked)];
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (g->side || g->fence ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked)];
     if (!b) return -1;
     [g->set addAllocation:b];
     [g->buffers addObject:b];
@@ -127,6 +129,7 @@ void gm_ready(void* p) {
 // the steps, one after another, as one encoder's work
 static void encode(Search* g, id<MTLCommandBuffer> cb, const Cmd* c, int n, int place) {
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (g->fence) [e waitForFence:g->fence];
     for (int i = 0; i < 30; i++)
         if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:g->stride[i] * place atIndex:i];
     for (int i = 0; i < n; i++) {
@@ -134,6 +137,7 @@ static void encode(Search* g, id<MTLCommandBuffer> cb, const Cmd* c, int n, int 
         [e setComputePipelineState:g->kernels[c[i].kernel]];
         [e dispatchThreadgroups:MTLSizeMake(c[i].groups[0], c[i].groups[1], c[i].groups[2]) threadsPerThreadgroup:MTLSizeMake(c[i].threads[0], c[i].threads[1], c[i].threads[2])];
     }
+    if (g->fence) [e updateFence:g->fence];
     [e endEncoding];
 }
 // For measuring, with nothing out: the steps handed over in place 0 and waited for. t: seconds to write the hand-over down, to
