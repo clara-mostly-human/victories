@@ -7714,6 +7714,11 @@ fn known_turn(c: &Ctx, s: &State, r: u32, seat: usize) -> Option<(Vec<(RawTurn, 
     Some((vec![(e.best?, 1.0)], e.v as f64, false))
 }
 
+/// How often a turn is played, as it is written out: five places, for with a kill at stake three cost a tenth of an hp.
+fn odds(p: f32) -> f64 {
+    (p as f64 * 1e5).round() / 1e5
+}
+
 /// --next 1: the positions of the next tick, whatever the other does while a fighter plays its
 /// best way of `s`, where the search has found out what to do there: a row for each fighter
 /// with, a position, its fingerprint for the ticks left, the worth, whether that is all of its
@@ -7762,7 +7767,7 @@ fn next_turns(c: &mut Ctx, s: &State, r: u32, check: u64) -> Vec<serde_json::Val
                 let mut l = vec![json!(format!("{k:032x}")), json!((v * 1000.0).round() / 1000.0), json!(*whole as u8)];
                 for (t, p) in &a.moves {
                     l.push(json!(t));
-                    l.push(json!((*p as f64 * 1000.0).round() / 1000.0));
+                    l.push(json!(odds(*p)));
                 }
                 json!(l)
             })
@@ -8735,7 +8740,7 @@ fn main() {
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
                         let now: Vec<(RawTurn, f32)> = c.memo.get(&key(&start, d)).map(|n| n.xs.clone()).unwrap_or_default();
-                        let show = |l: &Vec<(RawTurn, f32)>| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), (k.1 * 1000.0).round() / 1000.0])).collect::<Vec<_>>();
+                        let show = |l: &Vec<(RawTurn, f32)>| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), odds(k.1)])).collect::<Vec<_>>();
                         line["found"] = json!(d);
                         line["stopped"] = json!(c.stop);
                         line["stored_worth"] = json!(a.worth);
@@ -8819,7 +8824,7 @@ fn main() {
                         let p = &last.1;
                         let nd = (n.nodes - p.nodes).max(1) as f64;
                         let node = c.memo.get(&key(&start, d));
-                        let show = |l: &Vec<(RawTurn, f32)>| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), (k.1 * 1000.0).round() / 1000.0])).collect::<Vec<_>>();
+                        let show = |l: &Vec<(RawTurn, f32)>| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), odds(k.1)])).collect::<Vec<_>>();
                         let played = node.map(|n| n.xs.iter().find(|k| k.0 == real).map(|k| k.1).unwrap_or(0.0));
                         rows.push(json!({
                             "d": d, "worth": (v * 1000.0).round() / 1000.0, "secs": now - last.0,
