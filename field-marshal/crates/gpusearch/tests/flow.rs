@@ -103,7 +103,7 @@ fn as_the_live_search(map: &str, seeds: [u64; 2]) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
-    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }];
+    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }, FlowHow { again: 1, ..many }, FlowHow { most: 256, again: 3, ..FlowHow::with_room(1600) }];
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
