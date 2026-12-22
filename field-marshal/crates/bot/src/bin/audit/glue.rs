@@ -84,7 +84,7 @@ pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], [
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     turns(c.e, s, 0, r, &mut ours);
     turns(c.e, s, 1, r, &mut theirs);
-    let mut fold = Fold::new(&c, [&ours, &theirs], r);
+    let mut fold = fold_of(&c, &ours, &theirs, r);
     // (which pair was first, its lead and the fingerprints met)
     let mut got: HashMap<u64, (u32, u32, i32, Vec<u128>)> = HashMap::new();
     let mut n = [0, 0];

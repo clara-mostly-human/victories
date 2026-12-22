@@ -19,6 +19,13 @@ grep -q '^static SLABS' crates/bot/src/bin/grow3.rs || echo 'static SLABS: std::
 for v in VOLLEYS VOLLEYS_BOUND OFTEN; do
     grep -q "^static $v:" crates/bot/src/bin/grow3.rs || echo "static $v: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);" >> target/audit/solver.rs
 done
+# (its folded pairs take the turns with their parts, or before that the turns alone)
+if grep -q '^struct Listed' crates/bot/src/bin/grow3.rs; then
+    fold='[ours, theirs].map(|l| std::rc::Rc::new(Listed::new(c.e, l.to_vec())))'
+else
+    fold='[ours, theirs]'
+fi
+echo "fn fold_of(c: &Ctx, ours: &[RawTurn], theirs: &[RawTurn], r: u32) -> Fold { Fold::new(c, $fold, r) }" >> target/audit/solver.rs
 if [ -n "$MINE" ]; then
     sed 's/^fn every_turn(/fn every_turn_own(/' target/audit/solver.rs > target/audit/t.rs && mv target/audit/t.rs target/audit/solver.rs
     cat >> target/audit/solver.rs <<'R'
