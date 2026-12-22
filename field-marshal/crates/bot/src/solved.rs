@@ -22,7 +22,7 @@
 //! It is read from what the seat believes: pass the tracker's belief, never the true state.
 //! The answer knows where both stand, so it is no answer for an opponent out of sight.
 
-use crate::store::{Answer, Store, Sure, Sym, Table};
+use crate::store::{gists, gists_path, Answer, Bits, Store, Sure, Sym, Table};
 use crate::window::{Keys, Window};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -123,8 +123,10 @@ struct Open {
     store: Store,
     /// where its answers are, in memory
     table: Table,
-    /// the file's time and size when it was opened
-    of: Option<(SystemTime, u64)>,
+    /// `Window::gist` of the positions behind the answers, as far as they are known
+    gists: Option<Bits>,
+    /// times and sizes of the store and of the file of gists when they were opened
+    of: Mark,
 }
 
 /// A `Book` as it was when `Book::view` was called. Asking it touches nothing that another thread
@@ -139,15 +141,31 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    /// The deepest answer for each fighter in `s`.
+    /// The deepest answer for each fighter in `s`. For every position a search comes to: where the
+    /// store has none, that is mostly known before a key is made. The answers that came with no
+    /// position, from a solver's own file, can be missed here; `find_both_all` has them too.
     #[inline]
     pub fn find_both(&self, s: &State) -> [Option<Found>; 2] {
-        let k = self.win.keys(s, self.least, self.most);
+        let Some(g) = &self.open.gists else {
+            return self.find_both_all(s);
+        };
+        match self.win.keys_if(s, self.least, self.most, |v| g.may(v)) {
+            Some(k) => self.both(&k, s),
+            None => [None, None],
+        }
+    }
+
+    /// The deepest answer for each fighter in `s`, of all the answers there are.
+    pub fn find_both_all(&self, s: &State) -> [Option<Found>; 2] {
+        self.both(&self.win.keys(s, self.least, self.most), s)
+    }
+
+    fn both(&self, k: &Keys, s: &State) -> [Option<Found>; 2] {
         let n = (k.most - k.least + 1) as usize;
         if !k.of[..n].iter().any(|k| self.open.table.may(k[0].0) | self.open.table.may(k[1].0)) {
             return [None, None];
         }
-        [0, 1].map(|x| self.answer(&k, s, x))
+        [0, 1].map(|x| self.answer(k, s, x))
     }
 
     /// The deepest answer for fighter `x`.
@@ -197,15 +215,19 @@ pub struct Book {
     pub left_out: AtomicU64,
 }
 
-fn mark(path: &Path) -> Option<(SystemTime, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok()?, m.len()))
+type Mark = [Option<(SystemTime, u64)>; 2];
+
+fn mark(path: &Path) -> Mark {
+    [path, &gists_path(path)].map(|p| {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    })
 }
 
 fn load(path: &Path) -> std::io::Result<Open> {
     let of = mark(path);
     let store = Store::open(path)?;
-    Ok(Open { table: store.table()?, store, of })
+    Ok(Open { table: store.table()?, gists: gists(&gists_path(path))?.map(|g| Bits::of(g.into_iter())), store, of })
 }
 
 /// The window of an engine's map and rules, made once.
@@ -247,7 +269,7 @@ impl Book {
             return;
         }
         let of = mark(&self.path);
-        if of.is_none() || of == self.open.read().unwrap_or_else(|p| p.into_inner()).of {
+        if of[0].is_none() || of == self.open.read().unwrap_or_else(|p| p.into_inner()).of {
             return;
         }
         let (path, open) = (self.path.clone(), self.open.clone());
@@ -273,7 +295,7 @@ impl Book {
 
     /// `find` for both fighters.
     pub fn find_both(&self, e: &Engine, s: &State) -> [Option<Found>; 2] {
-        self.view(e).find_both(s)
+        self.view(e).find_both_all(s)
     }
 
     /// The position's name in the store for each depth looked for, the deepest first: for a list
@@ -281,5 +303,60 @@ impl Book {
     pub fn keys(&self, e: &Engine, s: &State, x: usize) -> Vec<(u32, u128)> {
         let win = window(e);
         (self.least..=self.most).rev().map(|d| (d, win.key(s, x, d).0)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::write_gists;
+    use std::time::Duration;
+
+    /// A store and its gists that are replaced while they are open are taken up; a view taken
+    /// before goes on with the old ones.
+    #[test]
+    fn a_replaced_store_is_taken_up() {
+        let e = Engine::shipped("columns-21");
+        let s = e.new_match(1);
+        let win = Window::new(&e);
+        let dir = std::env::temp_dir().join(format!("solved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("solved.store");
+        let write = |depths: &[u32]| {
+            let mut all: Vec<(u128, Answer)> = Vec::new();
+            for d in depths {
+                for x in 0..2 {
+                    let (k, sym) = win.key(&s, x, *d);
+                    let a = Answer::of(*d, *d as f64, &[(RawTurn::step(2), 1.0)], s.fighters[x].pos, sym).unwrap();
+                    all.push((k, a));
+                }
+            }
+            all.sort_by_key(|a| a.0);
+            all.dedup_by_key(|a| a.0);
+            write_gists(&gists_path(&path), depths.iter().filter_map(|d| win.gist(&s, *d)).collect()).unwrap();
+            let new = dir.join("new");
+            Store::write_all(&new, all.iter().map(|a| (a.0, &a.1))).unwrap();
+            std::fs::rename(new, &path).unwrap();
+        };
+        write(&[5]);
+        let mut book = Book::open(&path, 5, 7).unwrap();
+        let depth = |f: [Option<Found>; 2]| f.map(|f| f.map(|f| f.depth));
+        let old = book.view(&e);
+        assert_eq!(depth(old.find_both(&s)), [Some(5); 2]);
+        assert_eq!(depth(old.find_both_all(&s)), [Some(5); 2]);
+        write(&[5, 7]);
+        drop(old);
+        book.start = Instant::now() - Duration::from_secs(60);
+        let old = book.view(&e);
+        for _ in 0..500 {
+            if depth(book.view(&e).find_both(&s)) == [Some(7); 2] {
+                assert_eq!(depth(old.find_both(&s)), [Some(5); 2]);
+                assert_eq!(book.find(&e, &s, 1).unwrap().worth, 7.0);
+                std::fs::remove_dir_all(&dir).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the new store was not taken up");
     }
 }

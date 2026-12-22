@@ -153,8 +153,11 @@ pub struct Window<'a> {
 
 /// What `Window::keys` reads instead of working it out for every position.
 struct Quick {
-    /// `[wait for a step][wait for a dash]`: `far` and `still` by ticks
+    /// `[wait for a step][wait for a dash]`: `Look::far` and `Look::hit` by ticks for one who is
+    /// not pushed
     reach: Vec<[[i32; TICKS + 1]; 2]>,
+    /// `around` of a tile and a radius, the same number in every picture
+    walls: Vec<u64>,
     /// the zone's radius by tick
     zone: Vec<i32>,
     /// by how long it has been outside: what the zone adds to the key and the hp it takes, up to
@@ -198,6 +201,50 @@ pub struct Keys {
     pub of: [[(u128, Sym); 2]; DEPTHS],
     /// for each number of ticks: `Window::can_die`
     pub dies: [bool; DEPTHS],
+}
+
+/// What the two can do to each other within one number of ticks.
+#[derive(Clone, Copy, Default)]
+struct Deed {
+    /// can be pushed by the other
+    pushed: [bool; 2],
+    gun: [bool; 2],
+    burst: [bool; 2],
+    frost: [bool; 2],
+    /// any of the three, by any of the two
+    act: bool,
+    /// can come to where the other can
+    meet: bool,
+}
+
+/// `Look` for some numbers of ticks at once.
+struct Near<'a> {
+    least: usize,
+    n: usize,
+    wait: [Wait; 2],
+    /// `Look::far` and `Look::hit` of each when it is not pushed
+    reach: [&'a [[i32; TICKS + 1]; 2]; 2],
+    /// the same when it can be pushed (made only where one can)
+    shoved: [[[i32; TICKS + 1]; 2]; 2],
+    at: [Deed; DEPTHS],
+}
+
+impl Near<'_> {
+    #[inline]
+    fn far(&self, i: usize, g: &Deed) -> &[i32; TICKS + 1] {
+        if g.pushed[i] { &self.shoved[i][0] } else { &self.reach[i][0] }
+    }
+    #[inline]
+    fn hit(&self, i: usize, g: &Deed) -> &[i32; TICKS + 1] {
+        if g.pushed[i] { &self.shoved[i][1] } else { &self.reach[i][1] }
+    }
+}
+
+/// Two numbers made into one.
+#[inline]
+fn fold(a: u64, b: u64) -> u64 {
+    let v = (a ^ 0xA076_1D64_78BD_642F) as u128 * (b ^ 0xE703_7ED1_A0B4_28DB) as u128;
+    v as u64 ^ (v >> 64) as u64
 }
 
 /// What can come about between the two in the ticks asked for.
@@ -341,7 +388,7 @@ impl<'a> Window<'a> {
             far,
             still,
             rays: if gun.at < 0 { None } else { Rays::of(gun.far) },
-            quick: Quick { reach: Vec::new(), zone: Vec::new(), tolls: Vec::new(), powered: Vec::new(), pictures: Vec::new(), shown: [[0; 4]; 8] },
+            quick: Quick { reach: Vec::new(), walls: Vec::new(), zone: Vec::new(), tolls: Vec::new(), powered: Vec::new(), pictures: Vec::new(), shown: [[0; 4]; 8] },
         };
         w.quick = w.quick();
         w
@@ -349,7 +396,15 @@ impl<'a> Window<'a> {
 
     fn quick(&self) -> Quick {
         let (e, n) = (self.e, TICKS + 1);
-        let reach = (0..n * n).map(|w| [&self.far, &self.still].map(|t| std::array::from_fn(|k| t[k * n * n + w]))).collect();
+        let reach = (0..n * n)
+            .map(|w| {
+                let mut l = [&self.far, &self.still].map(|t| std::array::from_fn(|k| t[k * n * n + w]));
+                l[0][1] = l[0][1].max(l[1][1]);
+                l
+            })
+            .collect();
+        let one = self.around.len() / 8;
+        let walls = (0..one).map(|i| (0..8).map(|t| self.around[t * one + i]).min().unwrap()).collect();
         let zone = (0..e.rules.max_ticks.max(0) + n as i32).map(|t| zone_radius_at(&e.rules, &e.map, t)).collect();
         let z = &e.rules.zone;
         let toll = |out: i32| {
@@ -386,7 +441,7 @@ impl<'a> Window<'a> {
                 24 - 8 * if v[0] < 0 { 0 } else if v[0] > 0 { 1 } else if v[1] < 0 { 2 } else { 3 }
             })
         });
-        Quick { reach, zone, tolls: (0..64).map(toll).collect(), powered: (0..64).map(|v| self.powered(v)).collect(), pictures, shown }
+        Quick { reach, walls, zone, tolls: (0..64).map(toll).collect(), powered: (0..64).map(|v| self.powered(v)).collect(), pictures, shown }
     }
 
     /// `v` hp of damage from a powered fighter.
@@ -567,26 +622,95 @@ impl<'a> Window<'a> {
             }
             return out;
         }
-        let (p, two) = self.quick.pictures[stands(rel)];
-        if two {
-            self.keys_in(s, &p.map(|i| i as usize), &mut out);
-        } else {
-            self.keys_in(s, &[p[0] as usize, p[2] as usize], &mut out);
-        }
+        self.keys_near(s, &self.near(s, least, most), &mut out);
         out
     }
 
     #[inline]
-    fn power(&self, v: i32) -> i32 {
-        self.quick.powered.get(v as usize).copied().unwrap_or_else(|| self.powered(v))
+    fn keys_near(&self, s: &State, near: &Near, out: &mut Keys) {
+        let (a, b) = (s.fighters[0].pos, s.fighters[1].pos);
+        let (p, two) = self.quick.pictures[stands([b[0] - a[0], b[1] - a[1]])];
+        if two {
+            self.keys_in(s, near, &p.map(|i| i as usize), out);
+        } else {
+            self.keys_in(s, near, &[p[0] as usize, p[2] as usize], out);
+        }
     }
 
-    /// `keys` in the pictures `ts` (places in `SYMS`): the first half are the first fighter's.
-    fn keys_in<const N: usize>(&self, s: &State, ts: &[usize; N], out: &mut Keys) {
-        let (e, map, q) = (self.e, &self.e.map, &self.quick);
-        let (least, n) = (out.least as usize, (out.most - out.least + 1) as usize);
-        let last = out.most as usize;
-        let syms = ts.map(|i| SYMS[i]);
+    /// `keys`, but only if one of the numbers of ticks has a `gist` that `may` is true for: a small
+    /// part of the work where none has.
+    #[inline]
+    pub fn keys_if(&self, s: &State, least: u32, most: u32, may: impl Fn(u64) -> bool) -> Option<Keys> {
+        if s.fighters[0].pos == s.fighters[1].pos || least < 2 {
+            return Some(self.keys(s, least, most));
+        }
+        let near = self.near(s, least, most);
+        let mut any = false;
+        for k in 0..near.n {
+            any |= may(self.gist_of(s, &near, k));
+        }
+        if !any {
+            return None;
+        }
+        let mut out = Keys { least, most, of: [[(0, SYMS[0]); 2]; DEPTHS], dies: [false; DEPTHS] };
+        self.keys_near(s, &near, &mut out);
+        Some(out)
+    }
+
+    /// A number made of a few of the things that `key` is made of: the same for all positions with
+    /// the same key (of either fighter), so that where it is not known the key is not either.
+    /// None: every position has to be asked for by its key.
+    pub fn gist(&self, s: &State, d: u32) -> Option<u64> {
+        (d >= 2 && s.fighters[0].pos != s.fighters[1].pos).then(|| self.gist_of(s, &self.near(s, d, d), 0))
+    }
+
+    #[inline]
+    fn gist_of(&self, s: &State, near: &Near, k: usize) -> u64 {
+        let g = &near.at[k];
+        let d = (near.least + k) as i32;
+        let start = d as u64 | ((self.e.rules.max_ticks - s.tick).clamp(0, d) as u64) << 8;
+        if !g.act {
+            // (whether the two matter to each other hangs on more than is looked at here)
+            return fold(start, 0x9E37_79B9_7F4A_7C15);
+        }
+        let f = &s.fighters;
+        let rel = [(f[1].pos[0] - f[0].pos[0]).unsigned_abs() as u64, (f[1].pos[1] - f[0].pos[1]).unsigned_abs() as u64];
+        let each = [0, 1].map(|i| {
+            let at = f[i].pos;
+            let wide = self.wide(near, g, i, d);
+            let stands = if self.walls {
+                self.quick.walls[(at[1] * self.e.map.w + at[0]) as usize * RADII + (wide as usize).min(RADII - 1)]
+            } else {
+                let [a, b, c, e] = [at[0] - self.lo[0], self.hi[0] - at[0], at[1] - self.lo[1], self.hi[1] - at[1]].map(|v| v.min(wide) as u64);
+                let (v, w) = (a + b | a * b << 8, c + e | c * e << 8);
+                v + w | (v * w) << 32
+            };
+            fold(self.told(near, g, i, d) | (f[i].alive as u64) << 50 | (f[i].invulnerable as u64) << 51 ^ 0x5851_F42D_4C95_7F2D, stands ^ 0x1405_7B7E_F767_814F)
+        });
+        fold(start | rel[0].max(rel[1]) << 16 | rel[0].min(rel[1]) << 32, each[0].wrapping_add(each[1]) | 1)
+    }
+
+    /// The part of the map around `i` that is told by the key.
+    #[inline]
+    fn wide(&self, near: &Near, g: &Deed, i: usize, d: i32) -> i32 {
+        let far = near.far(i, g)[d as usize];
+        let wide = far + if g.gun[0] || g.gun[1] { self.gun.far * d / 2 + 1 } else { 0 };
+        if self.walls && (g.frost[0] || g.frost[1]) { wide.max(far + self.frost.far / 2 + 2) } else { wide }
+    }
+
+    /// The waits of `i` as far as they matter, and `wide`.
+    #[inline]
+    fn told(&self, near: &Near, g: &Deed, i: usize, d: i32) -> u64 {
+        let w = &near.wait[i];
+        let when = |on: bool, v: i32| (if on { v.min(d) } else { d }) as u64;
+        w.step.min(d) as u64 | (w.dash.min(d) as u64) << 5 | when(g.gun[i], w.gun) << 10 | when(g.burst[i], w.burst) << 15 | when(g.frost[i], w.frost) << 20 | (self.wide(near, g, i, d) as u64) << 40
+    }
+
+    /// What the two can do to each other in each of the numbers of ticks (`look`).
+    #[inline]
+    fn near(&self, s: &State, least: u32, most: u32) -> Near {
+        let (least, last) = (least as usize, most as usize);
+        let n = last - least + 1;
         let f = &s.fighters;
         let apart = cheb(f[0].pos, f[1].pos);
         let t16 = TICKS as i32;
@@ -597,30 +721,62 @@ impl<'a> Window<'a> {
             Wait { step: f.cd_move.max(busy).clamp(0, t16), dash: f.cd_dash.max(busy).clamp(0, t16), gun: on(self.gun), burst: on(self.burst), frost: on(self.frost) }
         });
         // (a wait of as many ticks as there are, or more, is never over in them: the same reach)
-        let reach = [0, 1].map(|i| &q.reach[wait[i].step as usize * (TICKS + 1) + wait[i].dash as usize]);
-        let mut far = [[[0i32; TICKS + 1]; 2]; 2];
-        let mut hit = [[[0i32; TICKS + 1]; 2]; 2];
+        let reach = [0, 1].map(|i| &self.quick.reach[wait[i].step as usize * (TICKS + 1) + wait[i].dash as usize]);
+        let mut near = Near { least, n, wait, reach, shoved: [[[0; TICKS + 1]; 2]; 2], at: [Deed::default(); DEPTHS] };
         // from which of the depths on each can be pushed (the longer it takes the more so)
         let pushed = [0, 1].map(|i| {
             let o = 1 - i;
-            (0..n).find(|k| { let d = least + k; wait[o].burst < d as i32 && apart <= reach[o][0][d] + reach[i][1][d] + 1 }).unwrap_or(n)
+            (0..n).find(|k| wait[o].burst < (least + k) as i32 && apart <= reach[o][0][least + k] + reach[i][1][least + k] + 1).unwrap_or(n)
         });
         for i in 0..2 {
-            let (own, still) = reach[i].split_at(1);
-            let (own, still) = (&own[0], &still[0]);
-            if pushed[i] > 0 {
-                far[i][0] = *own;
-                far[i][0][1] = own[1].max(still[1]);
-                hit[i][0] = *still;
-            }
             if pushed[i] < n {
                 for k in 1..=last {
                     let push = uses(wait[1 - i].burst, self.burst.every, k as i32) * self.burst.far;
-                    hit[i][1][k] = still[k] + push;
-                    far[i][1][k] = if k == 1 { own[1].max(still[1] + push) } else { own[k] + push };
+                    near.shoved[i][1][k] = reach[i][1][k] + push;
+                    near.shoved[i][0][k] = if k == 1 { reach[i][0][1].max(near.shoved[i][1][1]) } else { reach[i][0][k] + push };
                 }
             }
         }
+        // the furthest a shot of each can be from where it stands now, fired in time
+        let mut shot = [[i32::MIN / 2; 2]; 2];
+        for k in 1..=last {
+            for i in 0..2 {
+                if wait[i].gun < k as i32 {
+                    shot[i][0] = shot[i][0].max(reach[i][0][k]) + self.gun.far;
+                    if pushed[i] < n {
+                        shot[i][1] = shot[i][1].max(near.shoved[i][0][k]) + self.gun.far;
+                    }
+                }
+            }
+            if k < least {
+                continue;
+            }
+            let i = k - least;
+            let mut g = Deed { pushed: [i >= pushed[0], i >= pushed[1]], ..Default::default() };
+            g.burst = [g.pushed[1], g.pushed[0]];
+            let far = [near.far(0, &g)[k], near.far(1, &g)[k]];
+            let hit = [near.hit(0, &g)[k], near.hit(1, &g)[k]];
+            g.gun = [0, 1].map(|i| apart <= shot[i][g.pushed[i] as usize] + hit[1 - i] + 1);
+            g.frost = [0, 1].map(|i| k as i32 - wait[i].frost.min(k as i32) > self.late && apart <= far[0] + far[1] + self.frost.far);
+            g.act = g.gun[0] || g.gun[1] || g.burst[0] || g.burst[1] || g.frost[0] || g.frost[1];
+            g.meet = apart <= reach[0][0][k] + reach[1][0][k] || g.burst[0] || g.burst[1];
+            near.at[i] = g;
+        }
+        near
+    }
+
+    #[inline]
+    fn power(&self, v: i32) -> i32 {
+        self.quick.powered.get(v as usize).copied().unwrap_or_else(|| self.powered(v))
+    }
+
+    /// `keys` in the pictures `ts` (places in `SYMS`): the first half are the first fighter's.
+    fn keys_in<const N: usize>(&self, s: &State, near: &Near, ts: &[usize; N], out: &mut Keys) {
+        let (e, map, q) = (self.e, &self.e.map, &self.quick);
+        let (least, n) = (near.least, near.n);
+        let syms = ts.map(|i| SYMS[i]);
+        let f = &s.fighters;
+        let wait = &near.wait;
         #[derive(Clone, Copy)]
         struct Around<const N: usize> {
             sum: [Sum; N],
@@ -635,13 +791,13 @@ impl<'a> Window<'a> {
         let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|p| p.amount).unwrap_or(0);
         for i in 0..2 {
             let (at, o) = (f[i].pos, 1 - i);
-            for v in 0..2 {
-                // the depths at which it can be pushed, or cannot
-                let (from, to) = if v == 0 { (0, pushed[i]) } else { (pushed[i], n) };
+            let pushed = near.at[..n].iter().position(|g| g.pushed[i]).unwrap_or(n);
+            // the depths at which it cannot be pushed, and those at which it can
+            for (from, to) in [(0, pushed), (pushed, n)] {
                 if from >= to {
                     continue;
                 }
-                let (far, hit) = (&far[i][v], &hit[i][v]);
+                let (far, hit) = (near.far(i, &near.at[from]), near.hit(i, &near.at[from]));
                 let top = least + to - 1;
                 let all = &mut all[i][from..to];
                 let first = least + from;
@@ -757,16 +913,10 @@ impl<'a> Window<'a> {
         for k in 0..n {
             let d = least + k;
             let di = d as i32;
-            let v = [(k >= pushed[0]) as usize, (k >= pushed[1]) as usize];
-            let (far, hit) = ([&far[0][v[0]], &far[1][v[1]]], [&hit[0][v[0]], &hit[1][v[1]]]);
-            let burst = [v[1] == 1, v[0] == 1];
-            let meet = apart <= reach[0][0][d] + reach[1][0][d] || burst[0] || burst[1];
-            let gun = [0, 1].map(|i| (wait[i].gun..di).any(|k| apart <= far[i][k as usize + 1] + hit[1 - i][d] + self.gun.far * (di - k) + 1));
-            let frost = [0, 1].map(|i| di - wait[i].frost.min(di) > self.late && apart <= far[0][d] + far[1][d] + self.frost.far);
-            let act = gun[0] || gun[1] || burst[0] || burst[1] || frost[0] || frost[1];
+            let g = &near.at[k];
+            let (gun, burst, frost) = (g.gun, g.burst, g.frost);
             let both = [&all[0][k], &all[1][k]];
-            let any = act || both[0].stir || both[1].stir;
-            let touch = any && (act || meet);
+            let touch = g.act || g.meet && (both[0].stir || both[1].stir);
             let mut dies = false;
             // what of each fighter's part is the same in every picture
             let mut same = [0u64; 2];
@@ -779,13 +929,9 @@ impl<'a> Window<'a> {
                 let at = f[i].pos;
                 let mut most = me.most;
                 let mut wall = true;
-                wide[i] = far[i][d] + if gun[0] || gun[1] { self.gun.far * di / 2 + 1 } else { 0 };
-                if self.walls {
-                    if frost[0] || frost[1] {
-                        wide[i] = wide[i].max(far[i][d] + self.frost.far / 2 + 2);
-                    }
-                } else {
-                    wall = [at[0] - self.lo[0], self.hi[0] - at[0], at[1] - self.lo[1], self.hi[1] - at[1]].iter().any(|v| *v < far[i][d]);
+                wide[i] = self.wide(near, g, i, di);
+                if !self.walls {
+                    wall = [at[0] - self.lo[0], self.hi[0] - at[0], at[1] - self.lo[1], self.hi[1] - at[1]].iter().any(|v| *v < near.far(i, g)[d]);
                 }
                 let mut lose = |v: i32, times: i32| {
                     most[0] += v * times;
@@ -808,13 +954,11 @@ impl<'a> Window<'a> {
                 let hits = me.hurt || gun[o] || burst[o] || ices;
                 let left = f[o].power_until;
                 let runs = if hits && left != NO_BUFF { (left - s.tick).clamp(0, di - 1) + 1 } else { 0 };
-                let gets = map.pads.iter().enumerate().any(|(k, p)| matches!(p.kind, PadKind::Power) && cheb(p.pos, f[o].pos) <= far[o][d] && (s.pads[k].available || s.pads[k].respawn_tick - s.tick < di));
+                let gets = map.pads.iter().enumerate().any(|(k, p)| matches!(p.kind, PadKind::Power) && cheb(p.pos, f[o].pos) <= near.far(o, g)[d] && (s.pads[k].available || s.pads[k].respawn_tick - s.tick < di));
                 let most = if runs > 0 || gets { most[1] } else { most[0] };
                 dies |= f[i].hp <= most;
                 let hp = if f[i].hp <= most || (me.heals > 0 && f[i].hp + heal * me.heals > e.rules.max_hp) { f[i].hp.max(0) as u64 + 1 } else { 0 };
-                let w = &wait[i];
-                let when = |on: bool, v: i32| (if on { v.min(di) } else { di }) as u64;
-                same[i] = w.step.min(di) as u64 | (w.dash.min(di) as u64) << 5 | when(gun[i], w.gun) << 10 | when(burst[i], w.burst) << 15 | when(frost[i], w.frost) << 20 | (runs as u64) << 25 | hp << 30 | (wide[i] as u64) << 40 | (f[i].alive as u64) << 50 | (f[i].invulnerable as u64) << 51;
+                same[i] = self.told(near, g, i, di) | (runs as u64) << 25 | hp << 30 | (f[i].alive as u64) << 50 | (f[i].invulnerable as u64) << 51;
             }
             let start = d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16;
             let mut best = [(u128::MAX, SYMS[0]); 2];
@@ -1088,5 +1232,56 @@ impl<'a> Window<'a> {
             h.add(KILLS << 56 | kill() as u32 as u64);
         }
         (((h.0 as u128) << 64) | h.1 as u128, dies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Bits;
+    use std::collections::HashMap;
+    use victris_engine::turn::RawTurn;
+    use victris_engine::Engine;
+
+    /// `keys` against `key` and `can_die`, and one gist for each key, in games of turns at random.
+    #[test]
+    fn all_keys_in_one_go_are_the_same_keys() {
+        for map in ["columns-21", "pillars-21", "arena-21"] {
+            let e = Engine::shipped(map);
+            let win = Window::new(&e);
+            let mut z = 0x9E37_79B9_7F4A_7C15u64;
+            let mut roll = move |n: usize| {
+                z ^= z << 13;
+                z ^= z >> 7;
+                z ^= z << 17;
+                (z >> 20) as usize % n
+            };
+            let mut gist: HashMap<u128, u64> = HashMap::new();
+            let mut l = [Vec::new(), Vec::new()];
+            for seed in 0..20 {
+                let mut s = e.new_match(seed);
+                while s.result.is_none() {
+                    let of = win.keys(&s, 1, 8);
+                    for d in 1..=8u32 {
+                        let i = d as usize - 1;
+                        assert_eq!(of.of[i], [win.key(&s, 0, d), win.key(&s, 1, d)], "{map} seed {seed} tick {} ticks {d}", s.tick);
+                        assert_eq!(of.dies[i], win.can_die(&s, d));
+                        if let Some(g) = win.gist(&s, d) {
+                            for k in of.of[i] {
+                                assert_eq!(*gist.entry(k.0).or_insert(g), g, "{map} seed {seed} tick {} ticks {d}", s.tick);
+                            }
+                            let one = Bits::of([g].into_iter());
+                            assert!(win.keys_if(&s, 5, 7, |v| one.may(v)).is_some() || !(5..=7).contains(&d));
+                        }
+                    }
+                    for x in 0..2 {
+                        l[x].clear();
+                        victris_engine::pvnet::turns(&e, &s, x, &mut l[x]);
+                    }
+                    let t: [RawTurn; 2] = [0, 1].map(|i| if l[i].is_empty() { RawTurn::IDLE } else { l[i][roll(l[i].len())] });
+                    e.step(&mut s, &t);
+                }
+            }
+        }
     }
 }

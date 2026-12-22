@@ -14,13 +14,13 @@
 //!   ticks that are left of those the root is solved for: with `How::line` what both play there is
 //!   then settled, else the turns are cut down as at the root, over three ticks at least.
 
-use crate::solved::{Book, Choice, Found};
+use crate::solved::{Book, Choice, Found, View};
 use crate::storeplay::solver::{self, Judged, Live};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::{same_position, shares, Guide, Keep, Look, PvConfig, Told};
+use victris_engine::pvsearch::{same_position, shares, Guide, Keep, Look, PvConfig, Recall, Told};
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 
@@ -67,6 +67,7 @@ struct Waiting {
 
 struct Shared {
     guide: Arc<Guide>,
+    view: Option<View<'static>>,
     waiting: Mutex<HashMap<u32, Waiting>>,
     said: Mutex<Said>,
 }
@@ -92,18 +93,24 @@ impl Beside {
 pub struct How {
     /// threads it takes
     pub threads: usize,
-    /// ticks the root is solved for at most
+    /// ticks the root is solved for, and up to which both play as solved with `line`
     pub ticks: u32,
+    /// the root alone goes on beyond them, up to this many, when it gets to `ticks` within a
+    /// quarter of the time
+    pub further: u32,
     /// hp a turn may give up and still be searched
     pub margin: f64,
     /// lines a position inside the tree needs to be asked about
     pub least: u32,
     /// after each pair of turns the root is left with, the ticks up to `ticks` are played as they
-    /// are solved, by both: the network's favourite among the turns that make sure of the worth, or
-    /// the mix. So the search branches at the root and then only past the solved ticks.
-    pub line: bool,
+    /// are solved, by both: the mix, or where one turn is enough the network's favourites among
+    /// those that make sure of the worth, up to this many, by the network's shares. With 1 the search branches
+    /// at the root and then only past the solved ticks; 0: the turns are only cut down.
+    pub line: u32,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
+    /// what earlier searches found, to start from (`searched`)
+    pub shelf: Option<&'static crate::searched::Searched>,
     pub started: Instant,
     pub end: Instant,
 }
@@ -112,16 +119,18 @@ pub struct How {
 /// when the time is up; nobody waits for them.
 pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net: &'static PvNet, cfg: PvConfig, how: How) -> Beside {
     let e = solver::lasting(e);
-    let look = book.map(|b| {
-        let view = b.view(e);
+    let view = book.map(|b| b.view(e));
+    let look = view.clone().map(|view| {
         Box::new(move |s: &State| {
             let found = view.find_both(s);
             let ticks = found.iter().flatten().map(|f| f.depth).max()?;
             Some((ticks, found.map(stored)))
         }) as Look
     });
-    let guide = Arc::new(Guide::new(how.least, SOLVED_AHEAD.min(how.ticks.saturating_sub(1)), look));
-    let shared = Arc::new(Shared { guide: guide.clone(), waiting: Default::default(), said: Default::default() });
+    let mut guide = Guide::new(how.least, SOLVED_AHEAD.min(how.ticks.saturating_sub(1)), look);
+    guide.recall = how.shelf.map(|l| Box::new(|s: &State| l.find(s)) as Recall);
+    let guide = Arc::new(guide);
+    let shared = Arc::new(Shared { guide: guide.clone(), view, waiting: Default::default(), said: Default::default() });
     for n in 0..how.threads.max(1) {
         let (sh, s, how) = (shared.clone(), *s, how.clone());
         std::thread::spawn(move || work(e, s, me, (net, cfg), how, &sh, n == 0));
@@ -190,7 +199,8 @@ impl Top {
         if let Some(mix) = self.live.best(d) {
             held(&sh.said).settled.push((d, v, mix));
         }
-        self.over = d >= how.ticks;
+        let quick = left(how) > 0.75 * (how.end - how.started).as_secs_f64();
+        self.over = d >= how.ticks.max(how.further) || d >= how.ticks && !quick;
         if d >= LEAST {
             // (the search makes its first list within a millisecond or two)
             while left(how) > 0.0 {
@@ -245,6 +255,12 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
             }
             continue;
         };
+        // (with the answers `find_both` cannot tell of)
+        let found = sh.view.as_ref().map_or([None, None], |v| v.find_both_all(&at));
+        if let Some(ticks) = found.iter().flatten().map(|f| f.depth).max() {
+            sh.guide.tell(Told { node: a.node, ticks, keep: found.map(stored), further: Vec::new() });
+            continue;
+        }
         held(&sh.waiting).insert(a.node, Waiting { ticks: a.ticks, lines: a.lines, at, lists, done: None });
     }
     let to = |w: &Waiting| how.ticks.saturating_sub(w.ticks).max(LEAST);
@@ -255,7 +271,7 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
         best.and_then(|n| l.remove(&n).map(|w| (n, w)))
     };
     let Some((node, mut w)) = next else { return moved };
-    if how.line {
+    if how.line > 0 {
         live.go_on(left(how).min(EACH));
         if let Some((keep, further)) = line(e, me, by, how, live, &w.at, w.ticks) {
             let mut s = held(&sh.said);
@@ -315,8 +331,8 @@ fn line(e: &Engine, me: usize, by: &(&PvNet, PvConfig), how: &How, live: &mut Li
             }
             let mut l = l[f].clone();
             l.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let good = l.iter().take(TRIED).find(|t| t.0 == mix[0].0 || live.makes_sure(f, t.0, d, v) == Some(true));
-            vec![(good.map_or(mix[0].0, |t| t.0), 1.0)]
+            let good: Vec<(RawTurn, f32)> = l.iter().take(TRIED).filter(|t| t.0 == mix[0].0 || live.makes_sure(f, t.0, d, v) == Some(true)).take(how.line as usize).copied().collect();
+            if good.is_empty() { vec![(mix[0].0, 1.0)] } else { good }
         });
         // on down the likeliest pair
         let top = [0, 1].map(|f| play[f].iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0);

@@ -1,6 +1,6 @@
 //! storeadd: puts solved positions into the one store the bot plays from (`marshal::store`).
 //!
-//!   storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] FILE...
+//!   storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] [--gists FILE]... FILE...
 //!
 //! FILE can be
 //!   - a store of a fill (`X.store`, `X.store.r3`, `X.store.log`, or a first part of one);
@@ -14,14 +14,19 @@
 //! game and tick when the line has them, and the worth for x by ticks solved. (A fill's own store
 //! holds no positions, only their fingerprints.)
 //!
+//! STORE.gists is kept beside the store: `Window::gist` of every position whose answer went in with
+//! its position, so that a search can tell most positions the store does not have in a moment
+//! (`View::find_both`). --gists FILE adds those of the positions in FILE (as --positions writes
+//! them) that the store has an answer for: once, for answers taken before.
+//!
 //! A file taken once is not read again (STORE.took keeps their names and sizes), so the same
 //! command with all the files of a fill adds what is new since the last time. Each position held
 //! twice is compared: another worth is a fault in one of the two, is printed, and ends in exit
 //! status 1 (the answer that was there first stays). The store is written beside itself and moved
 //! into place, so a bot that has it open goes on with the old one.
 
-use marshal::store::{Answer, Store, Sure, RECORD, VERSION};
-use marshal::window::Window;
+use marshal::store::{gists, gists_path, write_gists, Answer, Store, Sure, RECORD, VERSION};
+use marshal::window::{Window, TICKS};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -112,6 +117,8 @@ struct Read1 {
     /// lines that could not be used, by reason
     bad: HashMap<&'static str, usize>,
     found: Vec<(u128, Answer)>,
+    /// `Window::gist` of each position and number of ticks
+    gists: Vec<u64>,
     /// the positions themselves, as lines (--positions)
     whole: Vec<String>,
 }
@@ -125,7 +132,7 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
     for l in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         out.lines += 1;
         let mut position = None;
-        let one = (|| -> Result<Vec<(u128, Answer)>, &'static str> {
+        let one = (|| -> Result<(Vec<(u128, Answer)>, Vec<u64>), &'static str> {
             let v: Value = serde_json::from_slice(l).map_err(|_| "cut off")?;
             let joined = v.get("answers").is_some();
             // solved with a kill counted as winning
@@ -158,9 +165,11 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
             let win = &wins[maps.all.iter().position(|(o, _)| std::ptr::eq(o, e)).unwrap()];
             let x = v.get(if joined { "us" } else { "x" }).and_then(Value::as_u64).ok_or("no seat")? as usize;
             let mut put = Vec::new();
+            let mut gists = Vec::new();
             let mut worths = serde_json::Map::new();
             let mut add = |d: u32, worth: f64, mixes: [Vec<(RawTurn, f32)>; 2], sure: [Option<Option<Vec<RawTurn>>>; 2]| -> Result<(), &'static str> {
                 worths.insert(d.to_string(), worth.into());
+                gists.extend(win.gist(&s, d));
                 for (i, (mix, sure)) in mixes.into_iter().zip(sure).enumerate() {
                     let seat = if i == 0 { x } else { 1 - x };
                     let (k, sym) = win.key(&s, seat, d);
@@ -223,11 +232,12 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
             if whole && !worths.is_empty() {
                 position = Some(serde_json::json!({ "map": e.map.name, "g": v.get("g"), "t": s.tick, "x": x, "worth": worths, "kill": kill, "state": marshal::situation::to_json(e, &s) }).to_string());
             }
-            Ok(put)
+            Ok((put, gists))
         })();
         match one {
-            Ok(l) => {
+            Ok((l, gists)) => {
                 out.found.extend(l);
+                out.gists.extend(gists);
                 out.whole.extend(position);
             }
             Err(why) => *out.bad.entry(why).or_default() += 1,
@@ -254,8 +264,12 @@ fn main() {
             }
         }
     }
+    let mut known: Vec<PathBuf> = Vec::new();
+    while let Some(f) = take("--gists") {
+        known.push(PathBuf::from(f));
+    }
     if args.is_empty() {
-        eprintln!("storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] FILE...");
+        eprintln!("storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] [--gists FILE]... FILE...");
         std::process::exit(2);
     }
     let path = PathBuf::from(args.remove(0));
@@ -276,6 +290,8 @@ fn main() {
         all.extend(records(&path, &all_of(&path)));
     }
     let start = all.len();
+    let gists_at = gists_path(&path);
+    let mut all_gists: HashSet<u64> = gists(&gists_at).expect("cannot read the file of gists").unwrap_or_default().into_iter().collect();
     let maps = Maps { all: MAPS.iter().enumerate().map(|(i, m)| (Engine::shipped(m), i)).collect() };
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<(usize, Read1)>> = Mutex::new(Vec::new());
@@ -310,6 +326,7 @@ fn main() {
                 n[(a.1.depth as usize).min(16)] += 1;
                 n
             });
+            all_gists.extend(r.gists);
             for (k, a) in r.found {
                 match all.get_mut(&k) {
                     None => {
@@ -346,6 +363,41 @@ fn main() {
                 taken.push(name(&group[i]));
             }
         }
+    }
+    for f in &known {
+        let bytes = all_of(f);
+        let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
+        let (all, maps) = (&all, &maps);
+        let found: Vec<Vec<(u128, u64)>> = std::thread::scope(|sc| {
+            let each = lines.chunks(lines.len().div_ceil(threads).max(1)).map(|part| {
+                sc.spawn(move || {
+                    let wins: Vec<Window> = maps.all.iter().map(|(e, _)| Window::new(e)).collect();
+                    let mut out = Vec::new();
+                    for l in part {
+                        let Ok(v) = serde_json::from_slice::<Value>(l) else { continue };
+                        let Ok((e, s)) = maps.of(&v["state"], v["map"].as_str()) else { continue };
+                        let win = &wins[maps.all.iter().position(|(o, _)| std::ptr::eq(o, e)).unwrap()];
+                        for (d, x) in (least..=TICKS as u32).flat_map(|d| [(d, 0), (d, 1)]) {
+                            let k = win.key(&s, x, d).0;
+                            if all.contains_key(&k) {
+                                out.extend(win.gist(&s, d).map(|g| (k, g)));
+                            }
+                        }
+                    }
+                    out
+                })
+            });
+            each.collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let had = all_gists.len();
+        let answers: HashSet<u128> = found.iter().flatten().map(|f| f.0).collect();
+        all_gists.extend(found.iter().flatten().map(|f| f.1));
+        println!("{}: {} positions, theirs are {} of the answers, {} new gists", f.display(), lines.len(), answers.len(), all_gists.len() - had);
+    }
+    // (before the store: one that is of no answer yet does no harm, one that is missing does)
+    println!("{}: {} gists", gists_at.display(), all_gists.len());
+    if !all_gists.is_empty() {
+        write_gists(&gists_at, all_gists.into_iter().collect()).expect("cannot write the gists");
     }
     let mut keys: Vec<&u128> = all.keys().collect();
     keys.sort_unstable();

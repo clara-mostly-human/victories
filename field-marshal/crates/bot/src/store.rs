@@ -694,12 +694,71 @@ impl Store {
     }
 }
 
-/// Which fingerprints have an answer, kept in memory (`Store::table`): 19 to 38 bits an answer
-/// that nearly every miss is told by, and a place for each answer's first record.
-pub struct Table {
-    /// a word by the fingerprint's first bits, four bits of it by its next
-    bits: Vec<u64>,
+/// Beside a store, PATH.gists: `Window::gist` of the positions whose answers it holds, as far as
+/// they were known when they were put in (a solver's own file has only fingerprints).
+pub fn gists_path(store: &Path) -> PathBuf {
+    Store::beside(store, ".gists")
+}
+
+/// The numbers in the file at `path`, sorted; `None`: there is none.
+pub fn gists(path: &Path) -> io::Result<Option<Vec<u64>>> {
+    let all = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if all.len() < 16 || all.len() % 8 != 0 || all[..8] != *b"VGISTS01" || all[8..16] != (VERSION as u64).to_le_bytes() {
+        return Err(bad(path));
+    }
+    Ok(Some(all[16..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()))
+}
+
+/// Writes them, beside itself and then moved into place.
+pub fn write_gists(path: &Path, mut all: Vec<u64>) -> io::Result<()> {
+    all.sort_unstable();
+    all.dedup();
+    let mut out = b"VGISTS01".to_vec();
+    out.extend((VERSION as u64).to_le_bytes());
+    all.iter().for_each(|g| out.extend(g.to_le_bytes()));
+    let new = Store::beside(path, ".new");
+    std::fs::write(&new, out)?;
+    std::fs::rename(&new, path)
+}
+
+/// Numbers of which it is known in a moment that they are not among these: a word by a number's
+/// first bits, four bits of it by its last. True for about 1 in 100 that are not.
+pub struct Bits {
+    words: Vec<u64>,
     shift: u32,
+}
+
+impl Bits {
+    pub fn of(all: impl ExactSizeIterator<Item = u64>) -> Bits {
+        // (at least 16 bits for each)
+        let n = (all.len() / 4).next_power_of_two().max(64);
+        let mut b = Bits { words: vec![0; n], shift: 64 - n.trailing_zeros() };
+        for h in all {
+            let (w, m) = b.word(h);
+            b.words[w] |= m;
+        }
+        b
+    }
+
+    #[inline]
+    fn word(&self, h: u64) -> (usize, u64) {
+        ((h >> self.shift) as usize & (self.words.len() - 1), 1 << (h & 63) | 1 << (h >> 6 & 63) | 1 << (h >> 12 & 63) | 1 << (h >> 18 & 63))
+    }
+
+    #[inline]
+    pub fn may(&self, h: u64) -> bool {
+        let (w, m) = self.word(h);
+        self.words[w] & m == m
+    }
+}
+
+/// Which fingerprints have an answer, kept in memory (`Store::table`).
+pub struct Table {
+    bits: Bits,
     /// part of the fingerprint << 32 | number of its record + 1; 0: free. One after another from
     /// the place the fingerprint says
     at: Vec<u64>,
@@ -709,12 +768,8 @@ pub struct Table {
 
 impl Table {
     fn of(all: &[(u128, u32)], whole: bool) -> Table {
-        // (at least 16 bits and two places for each answer)
-        let words = (all.len() / 4).next_power_of_two().max(64);
-        let mut t = Table { bits: vec![0; words], shift: 64 - words.trailing_zeros(), at: vec![0; words * 8], whole };
+        let mut t = Table { bits: Bits::of(all.iter().map(|k| (k.0 >> 64) as u64)), at: vec![0; (all.len() * 2).next_power_of_two()], whole };
         for (k, i) in all {
-            let (w, m) = t.word(*k);
-            t.bits[w] |= m;
             let mut p = *k as u64 as usize & (t.at.len() - 1);
             while t.at[p] != 0 {
                 p = (p + 1) & (t.at.len() - 1);
@@ -724,17 +779,10 @@ impl Table {
         t
     }
 
-    #[inline]
-    fn word(&self, key: u128) -> (usize, u64) {
-        let h = (key >> 64) as u64;
-        (((h >> self.shift) as usize) & (self.bits.len() - 1), 1 << (h & 63) | 1 << (h >> 6 & 63) | 1 << (h >> 12 & 63) | 1 << (h >> 18 & 63))
-    }
-
     /// False: no answer under this fingerprint.
     #[inline]
     pub fn may(&self, key: u128) -> bool {
-        let (w, m) = self.word(key);
-        self.bits[w] & m == m
+        self.bits.may((key >> 64) as u64)
     }
 
     /// The numbers of the records that can be the first under this fingerprint.

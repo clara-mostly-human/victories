@@ -15,6 +15,7 @@ pub mod gather;
 pub mod gpu;
 pub mod guide;
 pub mod policy;
+pub mod searched;
 pub mod session;
 pub mod situation;
 pub mod solved;

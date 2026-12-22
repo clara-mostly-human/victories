@@ -4,14 +4,18 @@
 //!   depths it really reached, in the lines `grow3` writes, so that `storeadd` takes them into the
 //!   store. Only whole answers: worth and best mixes of both sides, never a bound for one side;
 //! - `store_busy`: the positions inside the tree that most lines passed through and no exact
-//!   answer covers, with their lines, for the solving list (`grow3 --situations`).
+//!   answer covers, with their lines, for the solving list (`grow3 --situations`);
+//! - `store_searched`: what the search made of those and of the position on the board, for a later
+//!   search to start from (`searched`). In a file of its own: these are not exact answers.
 
+use crate::searched::Searched;
 use crate::session::turn_json;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
+use victris_engine::pvsearch::{Busy, Start};
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 
@@ -25,8 +29,10 @@ pub struct Move {
     /// the match, for the log
     pub seed: i64,
     pub settled: Vec<Settled>,
-    /// ticks ahead, lines, the position
-    pub busy: Vec<(u32, u32, Arc<State>)>,
+    pub busy: Vec<Busy>,
+    /// what the search found at `s`, and where such results are kept
+    pub result: Option<Start>,
+    pub shelf: Option<&'static Searched>,
     pub found_to: String,
     pub busy_to: String,
 }
@@ -66,7 +72,12 @@ fn write(m: &Move, files: &mut HashMap<String, Option<std::fs::File>>) {
     if !rows.is_empty() {
         put(&m.found_to, json!({ "map": m.e.map.name, "g": g, "t": m.s.tick, "x": m.me, "kill": true, "state": crate::situation::to_json(m.e, &m.s), "rows": rows }));
     }
-    for (ahead, lines, s) in &m.busy {
-        put(&m.busy_to, json!({ "map": m.e.map.name, "g": g, "t": s.tick, "x": m.me, "ahead": ahead, "lines": lines, "state": crate::situation::to_json(m.e, s) }));
+    for b in &m.busy {
+        put(&m.busy_to, json!({ "map": m.e.map.name, "g": g, "t": b.at.tick, "x": m.me, "ahead": b.ahead, "lines": b.lines, "state": crate::situation::to_json(m.e, &b.at) }));
+    }
+    if let Some(l) = m.shelf {
+        for (s, r) in m.result.iter().map(|r| (&m.s, r)).chain(m.busy.iter().map(|b| (&*b.at, &b.result))) {
+            l.put(s, r.clone());
+        }
     }
 }

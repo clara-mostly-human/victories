@@ -60,9 +60,9 @@ struct Counts {
     exact: BTreeMap<u32, u64>,
     changed: u64,
     /// `guide`, a tick each: length of a line, share past 5 ticks, turns left of ours and theirs, all of them;
-    /// and positions inside the tree by ticks ahead: looked up, found, solved
+    /// and positions inside the tree by ticks ahead: looked up, found, solved, gone on with from an earlier search
     guided: Vec<[f64; 6]>,
-    inside: [[u64; 16]; 3],
+    inside: [[u64; 16]; 4],
     /// offline only: in sight, but the believed position is another than the true one
     wrong: [u64; 2],
 }
@@ -107,8 +107,8 @@ pub fn line() -> Option<String> {
             l[l.len() / 2]
         };
         out += &format!("  searches with the solver beside them: {n}; a line {:.2} ticks on average, {:.0}% of them past 5; turns left ours {} of {} in the middle, theirs {} of {}\n", mean(0), 100.0 * mean(1), mid(2), mid(4), mid(3), mid(5));
-        for (k, name) in ["looked up", "found in the store", "solved"].iter().enumerate() {
-            out += &format!("  positions inside the search {name}, a move, by ticks ahead: {}\n", c.inside[k][1..13].iter().map(|v| format!("{:.2}", *v as f64 / n)).collect::<Vec<_>>().join(" "));
+        for (k, name) in ["looked up", "found in the store", "solved", "started from an earlier one"].iter().enumerate() {
+            out += &format!("  positions inside the search {name}, a move, by ticks ahead: {}\n", c.inside[k][..13].iter().map(|v| format!("{:.2}", *v as f64 / n)).collect::<Vec<_>>().join(" "));
         }
     }
     out += &format!("  turns refused because the solver showed they lose hp: {}; in sight, {} of {} believed positions were not the true one", c.refused, c.wrong[0], c.wrong[1]);
@@ -140,6 +140,7 @@ fn guided(t: &Tracker, s: &State, pb: &Playbook, mut line: serde_json::Value, na
         let Some(k) = g.said else { return };
         line["root"] = json!(k.root.iter().map(|r| json!([r.ticks, r.at.round(), r.of, r.left, (r.worth * 1e3).round() / 1e3])).collect::<Vec<_>>());
         line["found"] = json!(g.found);
+        line["recalled"] = json!(g.recalled);
         line["solved"] = json!(k.solved);
         count(|c| {
             *c.exact.entry(k.root.last().map_or(0, |r| r.ticks)).or_default() += 1;
@@ -148,6 +149,7 @@ fn guided(t: &Tracker, s: &State, pb: &Playbook, mut line: serde_json::Value, na
                 c.inside[0][i] += g.found[i][0];
                 c.inside[1][i] += g.found[i][1];
                 c.inside[2][i] += k.solved[i] as u64;
+                c.inside[3][i] += g.recalled[i];
             }
         });
     });

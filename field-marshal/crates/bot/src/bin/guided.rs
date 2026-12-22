@@ -5,7 +5,8 @@
 //!
 //! The first plays every position once for each of --ways: with so many of the playbook's
 //! `tree_pv_threads` given to the solver (0: the search alone), in the same time on the clock; 11 and
-//! 12: one and two threads, and the solved ticks after the root's played as solved.
+//! 12: one and two threads, and the solved ticks after the root's played as solved; 22, 32: with up to
+//! two or three turns each where they are equally good; 100 more: the root up to 7 ticks when time allows.
 //! OUT, one line a position: for each way the turn, the lines and their average length, how the
 //! root's lists were cut down and what was looked up and solved inside the tree.
 //! --judge 1: only the solver's part: for 3, 4 and 5 ticks how many of the search's own turns
@@ -80,7 +81,7 @@ fn main() {
                 let mut t = Tracker::for_engine(e.clone(), x, (n * 100 + *w as usize) as i64 + 1);
                 t.belief = Some(s);
                 LAST_GUIDED.with(|l| *l.borrow_mut() = None);
-                let d = decide(&t, &view, &Playbook { store_guide: *w % 10, store_guide_line: *w >= 10, store_guide_lines: if *w >= 10 { 4 } else { pb.store_guide_lines }, ..pb.clone() });
+                let d = decide(&t, &view, &Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 * 7, store_guide_lines: if *w >= 10 { 4 } else { pb.store_guide_lines }, ..pb.clone() });
                 let Some(g) = LAST_GUIDED.with(|l| l.borrow_mut().take()) else { continue };
                 let (lines, depth) = g.depth();
                 let said = g.said.map(|k| json!({

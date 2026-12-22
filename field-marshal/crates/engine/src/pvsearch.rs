@@ -177,6 +177,8 @@ pub struct Guide {
     /// asked of every new position by the thread that reads it with the network: a stored answer,
     /// with the ticks it was solved for
     pub look: Option<Look>,
+    /// asked of every new position in the same way: what an earlier search with this network found there
+    pub recall: Option<Recall>,
     asks: std::sync::Mutex<Vec<Ask>>,
     told: std::sync::Mutex<Vec<Told>>,
     news: std::sync::atomic::AtomicUsize,
@@ -186,6 +188,28 @@ pub struct Guide {
 
 /// Looks a position up among the solved ones (`Guide::look`).
 pub type Look = Box<dyn Fn(&State) -> Option<(u32, [Keep; 2])> + Send + Sync>;
+/// Finds what an earlier search made of a position (`Guide::recall`).
+pub type Recall = Box<dyn Fn(&State) -> Option<Start> + Send + Sync>;
+
+/// What a search found at a position, for a later one to start from (`Guide::recall`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Start {
+    pub lines: u32,
+    /// the mean result for fighter 0
+    pub value: f32,
+    /// per fighter: a turn, its share of the lines and what they brought it on average
+    pub turns: [Vec<(RawTurn, f32, f32)>; 2],
+}
+
+/// A position inside the tree that many lines went through (`Search::busiest`).
+pub struct Busy {
+    /// ticks below the root
+    pub ahead: u32,
+    /// lines of this search and of the tree it went on from, without those of a `Start`
+    pub lines: u32,
+    pub at: std::sync::Arc<State>,
+    pub result: Start,
+}
 
 /// A position the solver is asked about.
 pub struct Ask {
@@ -277,12 +301,41 @@ struct Node {
     asked: u32,
     held: u32,
     was: Option<Box<[Vec<Was>; 2]>>,
+    /// the lines of an earlier search it started with (`Start`)
+    before: u32,
 }
 
 impl Node {
     /// A new position whose reading is number `id` in `Reads`.
     fn read(g: [f32; 2], id: u32) -> Node {
-        Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(Box::default()), known: None, w: 0.0, key: 0, ways: 1, read: id, asked: 0, held: 0, was: None }
+        Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(Box::default()), known: None, w: 0.0, key: 0, ways: 1, read: id, asked: 0, held: 0, was: None, before: 0 }
+    }
+
+    /// Goes on from what an earlier search found here, as if its lines had been this one's.
+    fn begin(&mut self, st: &Start) {
+        for (x, acts) in self.acts.iter_mut().enumerate() {
+            for (t, share, value) in &st.turns[x] {
+                let i = acts.iter().position(|a| a.turn() == *t).or_else(|| {
+                    // (brought in by a solver then, or an aim that is not on offer now)
+                    let kind = class_of(t);
+                    let prior = acts.iter().filter(|a| class_of(&a.turn()) == kind).map(|a| a.prior).fold(0.0, f32::max).max(0.2 / acts.len().max(1) as f32);
+                    acts.push(Act::new(t, prior)?);
+                    Some(acts.len() - 1)
+                });
+                if let Some(a) = i.map(|i| &mut acts[i]) {
+                    a.n = (share * st.lines as f32).round() as u32;
+                    a.w = value * a.n as f32;
+                }
+            }
+        }
+        (self.n, self.v, self.before) = (st.lines, st.value, st.lines);
+    }
+
+    /// What the search found here.
+    fn result(&self) -> Start {
+        let n = self.kept().max(1) as f32;
+        let turns = [0, 1].map(|x| self.acts[x].iter().filter(|a| a.lines() > 0).map(|a| (a.turn(), a.lines() as f32 / n, a.brought() / a.lines() as f32)).collect());
+        Start { lines: self.kept(), value: self.acts[0].iter().map(|a| a.brought()).sum::<f32>() / n, turns }
     }
 
     /// The lines through turns that are not ruled out.
@@ -450,9 +503,9 @@ impl<'r> Batches<'r> {
             }
             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
             let child = if self.lazy {
-                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None, w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None }
+                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None, w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None, before: 0 }
             } else {
-                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None, w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None }
+                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None, w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None, before: 0 }
             };
             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between, word: None });
         }
@@ -584,6 +637,8 @@ pub struct Search<'a> {
     pub passed: [[u64; 2]; 16],
     /// new positions by ticks ahead, and those the store had (`Guide::look`)
     pub found: [[u64; 2]; 16],
+    /// positions that went on from an earlier search, by ticks ahead (`Guide::recall`)
+    pub recalled: [u64; 16],
     /// `Told::further`
     further: HashMap<u64, [Keep; 2], BuildHasherDefault<KeyHasher>>,
 }
@@ -767,7 +822,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new), w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None }
+    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new), w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None, before: 0 }
 }
 
 /// `sight_at` for a search on one thread: a position whose inputs were read lately is not read again, and `rest` stays empty
@@ -967,7 +1022,7 @@ struct Flight {
 }
 
 /// What a thread that does not own the tree does with a `Job`.
-fn work(e: &Engine, net: &PvNet, model: Model, look: Option<&Look>, root: &State, even: f32, aim: Aims, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
+fn work(e: &Engine, net: &PvNet, model: Model, beside: Option<&Guide>, root: &State, even: f32, aim: Aims, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
     let mut s = match &job.base {
         Some(state) => **state,
         None => *root,
@@ -982,12 +1037,15 @@ fn work(e: &Engine, net: &PvNet, model: Model, look: Option<&Look>, root: &State
     let (value, child) = match outcome(&s) {
         Some(v) => (v, None),
         None => {
-            word = look.and_then(|l| l(&s));
+            word = beside.and_then(|g| g.look.as_ref()?(&s));
             // the turn lists too, at once: this thread has the position and the time, and the
             // tree's owner is the one that must not be kept
             let mut child = sight_at(e, net, model, &s, job.known.map(|k| k.next(e, &s)), x, pass);
             if let Some(rest) = child.rest.take() {
                 child.acts = lists_at(e, net, model, &s, even, aim, &rest, pass, buf);
+            }
+            if let Some(st) = beside.filter(|_| word.is_none()).and_then(|g| g.recall.as_ref()?(&s)) {
+                child.begin(&st);
             }
             (child.v, Some(child))
         }
@@ -1051,7 +1109,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, passed: [[0; 2]; 16], found: [[0; 2]; 16], further: Default::default() }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, passed: [[0; 2]; 16], found: [[0; 2]; 16], recalled: [0; 16], further: Default::default() }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1144,6 +1202,10 @@ impl<'a> Search<'a> {
             let nd = self.sight(root, known);
             self.nodes.push(nd);
             self.lists(0, root, self.cfg.even_root);
+            if let Some(st) = self.guide.as_ref().and_then(|g| g.recall.as_ref()?(root)) {
+                self.nodes[0].begin(&st);
+                self.recalled[0] += 1;
+            }
         } else if self.nodes[0].rest.is_some() {
             self.lists(0, root, self.cfg.even);
             widen(&mut self.nodes[0].acts, self.cfg.even, self.cfg.even_root);
@@ -1423,27 +1485,32 @@ impl<'a> Search<'a> {
         l.contains(&true).then_some(l)
     }
 
+    /// What the search found at the root, for a later one to start from.
+    pub fn result(&self) -> Option<Start> {
+        self.nodes.first().filter(|n| n.kept() > 0).map(|n| n.result())
+    }
+
     /// The positions inside the tree the most lines went through, among those `least` or more did and
-    /// no stored answer (`Told::ticks` of 5 or more) covers: ticks ahead, lines, the position.
-    pub fn busiest(&self, count: usize, least: u32) -> Vec<(u32, u32, std::sync::Arc<State>)> {
+    /// no stored answer (`Told::ticks` of 5 or more) covers.
+    pub fn busiest(&self, count: usize, least: u32) -> Vec<Busy> {
         let mut out = Vec::new();
         let mut now = vec![0u32];
         for ahead in 1..=self.cfg.depth {
             // (a position has no more lines than the one it came from)
-            now = now.iter().flat_map(|n| self.nodes[*n as usize].kids.iter().map(|k| k.1)).filter(|n| self.nodes[*n as usize].n >= least).collect();
+            now = now.iter().flat_map(|n| self.nodes[*n as usize].kids.iter().map(|k| k.1)).filter(|n| self.nodes[*n as usize].n >= least.saturating_add(self.nodes[*n as usize].before)).collect();
             if now.is_empty() {
                 break;
             }
             for n in &now {
                 let nd = &self.nodes[*n as usize];
                 if let (Some(s), true) = (&nd.state, nd.held < 5) {
-                    out.push((ahead, nd.n, s.clone()));
+                    out.push((nd.n - nd.before, *n, ahead, s));
                 }
             }
         }
-        out.sort_by_key(|k| std::cmp::Reverse(k.1));
+        out.sort_by_key(|k| std::cmp::Reverse(k.0));
         out.truncate(count);
-        out
+        out.into_iter().map(|(lines, n, ahead, s)| Busy { ahead, lines, at: s.clone(), result: self.nodes[n as usize].result() }).collect()
     }
 
     /// Positions a solver's word is held to, and all in the tree.
@@ -1929,7 +1996,6 @@ impl<'a> Search<'a> {
         // the engine and reading the new position with the network.
         let (e, net, even, model, blind) = (self.e, self.net, self.cfg.even, self.model, self.aim);
         let beside = self.guide.clone();
-        let look = beside.as_ref().and_then(|g| g.look.as_ref());
         let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
         let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
         let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
@@ -1955,7 +2021,7 @@ impl<'a> Search<'a> {
                         };
                         asked.fetch_sub(1, Ordering::Relaxed);
                         idle = 0;
-                        let seen = work(e, net, model, look, root, even, blind, job, &mut x, &mut pass, &mut buf);
+                        let seen = work(e, net, model, beside.as_deref(), root, even, blind, job, &mut x, &mut pass, &mut buf);
                         grab(&outs).push(seen);
                         answered.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2016,7 +2082,7 @@ impl<'a> Search<'a> {
                     match job {
                         Some(job) => {
                             asked.fetch_sub(1, Ordering::Relaxed);
-                            let seen = work(e, net, model, look, root, even, blind, job, &mut self.x[0], &mut self.pass[0], &mut self.buf);
+                            let seen = work(e, net, model, beside.as_deref(), root, even, blind, job, &mut self.x[0], &mut self.pass[0], &mut self.buf);
                             done += self.land(root, seen, &mut fl);
                         }
                         None => std::hint::spin_loop(),
@@ -2314,6 +2380,7 @@ impl<'a> Search<'a> {
             let f = &mut self.found[fl.paths[line as usize].len().min(15)];
             f[0] += 1;
             f[1] += word.is_some() as u64;
+            self.recalled[fl.paths[line as usize].len().min(15)] += child.as_ref().is_some_and(|c| c.before > 0) as u64;
         }
         if let Some(state) = between {
             let nd = &mut self.nodes[(key >> 32) as usize];
