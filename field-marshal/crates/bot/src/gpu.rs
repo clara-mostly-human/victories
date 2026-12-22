@@ -3,30 +3,22 @@
 //! A network opens on a thread of its own the first time its folder is asked for, so no move
 //! waits for it: until it is ready, and on a map the folder has no network for, the bot plays
 //! as it does without the setting. A search that gives up on the GPU (`Seat::stalled`) puts it
-//! aside for 2 seconds; after `GIVE_UP` such times close together, for 10 minutes.
+//! aside for a while; after `GIVE_UP` such times it stays off until the process starts again.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_gpunet::GpuNet;
 
-/// Cores this process's searches on the GPU may use now, never more than
-/// `Playbook::tree_pv_gpu_threads`. Whoever shares the machine's cores out among our bots sets
-/// it, from any thread, before a move or during one: a search goes down to it within a few
-/// microseconds and up to it within 2 ms. Unless it is set, it holds nothing back.
-pub static CORES: AtomicUsize = AtomicUsize::new(usize::MAX);
-
 /// Batches a reader has room for: enough for 1,024 lines under way in batches of an eighth.
 const SLOTS: usize = 10;
-/// How long the GPU is left alone after a search gave up on it: about 4 moves, on the CPU.
-const REST: Duration = Duration::from_secs(2);
-/// How long after `GIVE_UP` such times, each within this long of the one before.
-const LONG_REST: Duration = Duration::from_secs(600);
+/// How long the GPU is left alone after a search gave up on it.
+const REST: Duration = Duration::from_secs(10);
 /// How long a search waits for the batches the one before it left out (0.3 to 0.5 ms each).
 const LANDING: Duration = Duration::from_millis(10);
-/// Give-ups after which it gets the long rest.
+/// Give-ups after which it stays off.
 const GIVE_UP: u32 = 20;
 
 struct Big {
@@ -35,7 +27,6 @@ struct Big {
     busy: Mutex<()>,
     rest_until: Mutex<Option<Instant>>,
     stalls: AtomicU32,
-    last_stall: Mutex<Option<Instant>>,
 }
 
 type Folder = OnceLock<HashMap<String, Big>>;
@@ -66,15 +57,9 @@ impl Seat {
     }
     /// The search gave up on the GPU: it is left alone for a while.
     pub fn stalled(&self) {
-        let now = Instant::now();
-        // a bot runs for days: a silence now and then does not add up to a broken GPU
-        if lock(&self.big.last_stall).replace(now).is_none_or(|t| now > t + LONG_REST) {
-            self.big.stalls.store(0, Relaxed);
-        }
         let n = self.big.stalls.fetch_add(1, Relaxed) + 1;
-        let long = n % GIVE_UP == 0;
-        *lock(&self.big.rest_until) = Some(now + if long { LONG_REST } else { REST });
-        eprintln!("gpu: no answer in time on {} ({n} so far){}", self.big.net.map, if long { "; off for 10 minutes" } else { "" });
+        *lock(&self.big.rest_until) = Some(Instant::now() + REST);
+        eprintln!("gpu: no answer in time on {} ({n} so far){}", self.big.net.map, if n >= GIVE_UP { "; off from now on" } else { "" });
     }
 }
 
@@ -118,7 +103,7 @@ fn open(dir: &str) -> HashMap<String, Big> {
         match GpuNet::open(&net, SLOTS) {
             Ok(gpu) => {
                 eprintln!("gpu: {map} ready, {}x{}, {} ms", net.h1, net.h2, t.elapsed().as_millis());
-                all.insert(map, Big { net, gpu, busy: Mutex::new(()), rest_until: Mutex::new(None), stalls: AtomicU32::new(0), last_stall: Mutex::new(None) });
+                all.insert(map, Big { net, gpu, busy: Mutex::new(()), rest_until: Mutex::new(None), stalls: AtomicU32::new(0) });
             }
             Err(why) => eprintln!("gpu: {map} not used: {why}"),
         }
@@ -140,6 +125,9 @@ pub fn seat(dir: &str, map: &str) -> Option<Seat> {
         return None;
     }
     let big = folder(dir).get()?.get(map)?;
+    if big.stalls.load(Relaxed) >= GIVE_UP {
+        return None;
+    }
     let busy = match big.busy.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
