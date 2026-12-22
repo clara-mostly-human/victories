@@ -3992,7 +3992,8 @@ fn beats_kids(c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], kids: &mut Kids, p
         kids.learn(c, s, lists, z, cell.0, cell.1, n, Some(&mut rests[1]));
         sum += w * (g as f64 + sign * v);
     }
-    if sum <= need {
+    // (a limit that held is what was left of `need`: added up again it can come out a hair over)
+    if sum <= need + 1e-9 {
         c.n.cut += 1;
         return None;
     }
@@ -4378,8 +4379,8 @@ struct Close {
 }
 
 /// With --ties 2, how many turns were checked: neither marked nor said to give up more, marked, said
-/// to give up more, both.
-static NEARS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// to give up more, both; and all played against the other's mix.
+static NEARS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Two results no farther apart than this are the same here. (Asked whether a situation gives more
 /// than a limit that is its very worth, `limit` can say either: the limit is kept off it.)
@@ -4462,10 +4463,12 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
                         return None;
                     }
                     let Some(u) = gets else { break };
-                    from = if how == Try::Limits { from - 1 } else { margins.iter().position(|m| u >= worth - m - SAME).unwrap_or(from - 1) };
                     if how == Try::Worths {
+                        // (what it gets, which can turn out less than what could not be ruled out)
+                        from = margins.iter().position(|m| u >= worth - m - SAME).unwrap_or(known).min(known);
                         break;
                     }
+                    from -= 1;
                 }
                 l[from..].iter_mut().for_each(|l| l.push(q));
             }
@@ -5802,6 +5805,22 @@ fn main() {
                                             continue;
                                         }
                                         c.t0 = Instant::now();
+                                        // what it gets against their best mix, played out
+                                        let mix = c.memo.get(&key(&start, d)).map(|n| n.ys.clone()).unwrap_or_default();
+                                        let (mut gets, mut all) = (0.0, 0.0);
+                                        for (y, w) in &mix {
+                                            let st = step(&mut c, &start, *t, *y);
+                                            gets += *w as f64 * ((lead(&st, x) - lead(&start, x)) as f64 + value(&mut c, &st, d - 1));
+                                            all += *w as f64;
+                                        }
+                                        if let (Some(l), false) = (&f.mixed, c.stop || all < 0.999) {
+                                            let least = margins.iter().position(|m| gets / all >= v - m - SAME);
+                                            let edge = margins.iter().any(|m| (gets / all - v + m + SAME).abs() < 1e-4);
+                                            NEARS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            if least != at(l, i) && !edge {
+                                                eprintln!("TIE WRONG: {stem} tick {} turn {i} {t:?} gets {} of {v} against their mix, said to be within margin {:?}", start.tick, gets / all, at(l, i));
+                                            }
+                                        }
                                         if let Some(u) = gives_up(&mut c, &start, d, *t, v) {
                                             seen[tie as usize * 2 + (u.abs() * SHARE < 1e-4) as usize] += 1;
                                             if most.is_some_and(|m| (u - m) * SHARE > 1e-4) || least.is_some_and(|m| (m - u) * SHARE > 1e-4) {
@@ -6057,7 +6076,7 @@ fn main() {
         eprintln!("lists checked at {max} ticks: {} positions, {} turns played, {} outcomes of their own, {} of them not on the list, {} that nothing on the list stands for", n[0], n[1], n[2], n[3], n[4]);
     }
     if tie_check {
-        eprintln!("turns checked with --ties 2: {} neither marked nor said to give up more than some margin, {} marked, {} said to give up more, {} both", NEARS[0].load(std::sync::atomic::Ordering::Relaxed), NEARS[1].load(std::sync::atomic::Ordering::Relaxed), NEARS[2].load(std::sync::atomic::Ordering::Relaxed), NEARS[3].load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!("turns checked with --ties 2: {} neither marked nor said to give up more than some margin, {} marked, {} said to give up more, {} both; {} played against the best mix", NEARS[0].load(std::sync::atomic::Ordering::Relaxed), NEARS[1].load(std::sync::atomic::Ordering::Relaxed), NEARS[2].load(std::sync::atomic::Ordering::Relaxed), NEARS[3].load(std::sync::atomic::Ordering::Relaxed), NEARS[4].load(std::sync::atomic::Ordering::Relaxed));
     }
     eprintln!("answers looked up with what they rest on, and without it, by ticks to go: bounds {:?}, worths {:?}", [0, 8].map(|k| (1..8).map(|r| TOLD[k + r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()), [16, 24].map(|k| (1..8).map(|r| TOLD[k + r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
     if FOLD_CHECK.load(std::sync::atomic::Ordering::Relaxed) || SLAB_CHECK.load(std::sync::atomic::Ordering::Relaxed) || WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
