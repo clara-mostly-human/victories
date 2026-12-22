@@ -162,6 +162,9 @@ fn main() {
     // many ms and tells what the turns of A and of B give up against its own choice (its means), and what the two think the position is
     // worth for the one who is A.
     let judged = std::env::var("PLAY_JUDGE").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<u32>().unwrap(), Duration::from_millis(b.parse::<u64>().unwrap()))));
+    // (PLAY_FROM=250: from that tick on; PLAY_TILL: and up to that one)
+    let ticks_of = |name: &str, or: i32| std::env::var(name).ok().map_or(or, |v| v.parse::<i32>().unwrap());
+    let (judge_from, judge_till) = (ticks_of("PLAY_FROM", 12), ticks_of("PLAY_TILL", i32::MAX));
     let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f32) { match by { Side::Waves(w) => (w.root(), w.value()), Side::Flow(f, _) => (f.root(), f.value()) } };
     let say = std::env::var("PLAY_SAY").ok().map(|v| v.parse::<f64>().unwrap());
     let anew = std::env::var_os("PLAY_NEW").is_some();
@@ -194,7 +197,7 @@ fn main() {
                     }
                     // (memory that nothing asked for a second is not at hand any more)
                     for q in by.iter_mut().skip(2) { match q { Side::Waves(w) => w.sea.stay_ready(), Side::Flow(f, _) => f.chip.stay_ready() } }
-                    if let Some((_, long)) = judged.filter(|j| s.tick >= 12 && moves % j.0 == 0) {
+                    if let Some((_, long)) = judged.filter(|j| s.tick >= judge_from.max(12) && s.tick <= judge_till && moves % j.0 == 0) {
                         let sign = [1.0, -1.0][swap] as f64;
                         let own = [0, 1].map(|p| worth(&mut by[p]).1 as f64 * sign);
                         let mut odd = String::new();

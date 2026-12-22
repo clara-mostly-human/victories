@@ -453,7 +453,8 @@ impl<C: Sea> Waves<C> {
                 if !self.settle(until)? { break; }
                 // (what the time left is not enough for is done in the next move, whose tree is smaller too)
                 let t = Instant::now();
-                if ask.first_x < 0 && until.is_some_and(|u| u.saturating_duration_since(t).as_secs_f64() < self.takes) { break; }
+                // (but a move has some lines first: if that was held up once, every move after it would end here at once)
+                if ask.first_x < 0 && self.visits() > from && until.is_some_and(|u| u.saturating_duration_since(t).as_secs_f64() < self.takes.min(0.03)) { break; }
                 full += 1;
                 if full > 8 || !self.make_room(None) { break; }
                 self.takes = t.elapsed().as_secs_f64();
