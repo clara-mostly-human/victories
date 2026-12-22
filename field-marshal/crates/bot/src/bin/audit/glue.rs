@@ -69,8 +69,8 @@ pub fn audit_bound(k: &Desk, s: &State, seat: usize, r: u32, alpha: i32, quick: 
     v > alpha
 }
 /// Every pair of turns of `s` the solver would answer from another pair (one `Fold` code) though
-/// what they lead to has another fingerprint: the two situations, for the caller to compare.
-pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], &State, [RawTurn; 2], &State)) -> [u64; 2] {
+/// what they lead to has another fingerprint, for the caller to compare.
+pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], [RawTurn; 2])) -> [u64; 2] {
     let sh = audit_shelves(8);
     let last = Some(Last { rules: &k.rules, games: &sh.games });
     let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
@@ -79,19 +79,20 @@ pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], &
     turns(c.e, s, 0, r, &mut ours);
     turns(c.e, s, 1, r, &mut theirs);
     let mut fold = Fold::new(&c, [&ours, &theirs], r);
-    let mut got: HashMap<u64, (State, [RawTurn; 2], Vec<u128>)> = HashMap::new();
+    // (which pair was first, its lead and the fingerprints met)
+    let mut got: HashMap<u64, (u32, u32, i32, Vec<u128>)> = HashMap::new();
     let mut n = [0, 0];
     for i in 0..ours.len() {
         for j in 0..theirs.len() {
             let h = fold.code(&mut c, s, i, j);
             let st = step(&mut c, s, ours[i], theirs[j]);
             let key = if st.result.is_some() { 0 } else { c.win.key(&st, 0, r - 1).0 };
-            let e = got.entry(h).or_insert_with(|| (st, [ours[i], theirs[j]], vec![key]));
+            let e = got.entry(h).or_insert_with(|| (i as u32, j as u32, lead(&st, 0), vec![key]));
             n[0] += 1;
-            if !e.2.contains(&key) || lead(&st, 0) != lead(&e.0, 0) {
+            if !e.3.contains(&key) || lead(&st, 0) != e.2 {
                 n[1] += 1;
-                e.2.push(key);
-                f(e.1, &e.0, [ours[i], theirs[j]], &st);
+                e.3.push(key);
+                f([ours[e.0 as usize], theirs[e.1 as usize]], [ours[i], theirs[j]]);
             }
         }
     }

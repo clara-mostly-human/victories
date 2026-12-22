@@ -37,12 +37,12 @@ done
 cat columns.list pillars.list arena.list > all.list
 # the counts of every file so far, added up
 sums() {
-    for w in worth raw proof keys; do
+    for w in worth raw proof kids keys; do
         echo "== $w"
         cat $w-*.txt 2>/dev/null | grep -E '^   [a-z]*-21 r[0-9]' | awk -F': ' '{n[$1": "$2]+=$3} END {for (k in n) print "   " k": " n[k]}' | sort
     done
     echo "== faults"
-    cat worth-*.txt raw-*.txt proof-*.txt keys-*.txt 2>/dev/null | grep -E '^(DIFF|KEY|FOLD WRONG|SLAB WRONG)' | cut -c1-160
+    cat worth-*.txt raw-*.txt proof-*.txt kids-*.txt keys-*.txt 2>/dev/null | grep -E '^(DIFF|KEY|FOLD WRONG|SLAB WRONG)' | cut -c1-160
     cat worth-*.txt | grep 'played:' || true
 }
 # rounds until the time is up, each with its own draw of positions
@@ -52,7 +52,10 @@ while [ "$(date +%s)" -lt "$end" ]; do
     run() { mode=$1; r=$2; n=$((n + 1)); shift 2; ./audit "$mode" --list all.list --r "$r" "$@" --seed $seed --threads "$THREADS" > "$mode-$r-$n.txt" 2>&1; }
     run worth 1 --secs 15 --each 4 --wild 0.3 --folds 1
     run worth 2 --secs 60 --each 4 --wild 0.3 --folds 1
-    run worth 3 --secs 80 --each 2 --wild 0.3 --folds 1 --slabs 1 --cap 20000
+    run worth 3 --secs 70 --each 2 --wild 0.3 --slabs 1 --cap 20000
+    # (--folds 1 compares fingerprints past 2 ticks, which differ for pairs of one worth: kids compares worths)
+    run kids 3 --secs 30 --wild 0.3
+    run kids 4 --secs 30 --by-solver 1
     # 4 ticks: the solver's answer against every turn of the checker's lists (3 ticks checked above)
     run proof 4 --secs 90 --budget 6
     r5=5; [ $((k % 2)) = 0 ] && r5=4

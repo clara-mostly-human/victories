@@ -30,6 +30,7 @@
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
 //!       pairs of turns the solver counts as one though their fingerprints differ: one worth?
+//!   audit what ...: the positions a run would take
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
 //!   --state FILE: the position printed in FILE by SLAB WRONG or FOLD WRONG (give the list of its map, --n 1)
@@ -783,16 +784,21 @@ fn main() {
                             println!("DIFF proof r{r} {} {}: solver {v:.4}{out}\n  {}", q.at, e.map.name, describe(e, &q.s));
                         }
                     }
+                    "what" => println!("job {j} {} {}: {}", q.at, e.map.name, describe(e, &q.s)),
                     "kids" => {
                         // pairs of turns the solver answers from one another though their fingerprints
                         // differ: is what they lead to worth the same?
                         let mut l = Vec::new();
-                        let n = solver::audit_kids(&desk, &q.s, r, &mut |a, x, b, y| l.push((a, *x, b, *y)));
+                        let n = solver::audit_kids(&desk, &q.s, r, &mut |a, b| l.push((a, b)));
                         count("pairs", n[0]);
                         count("pairs of one code, two fingerprints", n[1]);
                         let mut wrong = 0;
-                        for (a, x, b, y) in l {
-                            let (v, w) = (lead(&x) as f64 + p.worth(&x, r - 1), lead(&y) as f64 + p.worth(&y, r - 1));
+                        for (a, b) in l {
+                            let (x, y) = (p.step(&q.s, a[0], a[1]), p.step(&q.s, b[0], b[1]));
+                            let mut after = |s: &State| {
+                                if by_solver && s.result.is_none() { solver::audit_value(&desk, &shelves, s, 0, r - 1).0 } else { p.worth(s, r - 1) }
+                            };
+                            let (v, w) = (lead(&x) as f64 + after(&x), lead(&y) as f64 + after(&y));
                             if (v - w).abs() <= 1e-3 && x.result.is_some() == y.result.is_some() {
                                 count("  worth the same", 1);
                                 continue;
