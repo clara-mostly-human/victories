@@ -13,6 +13,7 @@ use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::Engine;
 
 pub mod flow;
+pub mod game;
 #[cfg(gpusearch)]
 pub mod gpu;
 pub mod tree;
