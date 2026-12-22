@@ -25,6 +25,7 @@ pub mod duo;
 pub mod last;
 pub mod lines;
 pub mod pool;
+pub mod trio;
 
 pub const SHADER: &str = include_str!("step.metal");
 

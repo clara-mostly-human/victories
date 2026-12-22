@@ -269,8 +269,9 @@ impl LastGpu {
         self.buf_of::<u32>(0, B_CODES, codes);
     }
     /// Keeps a list of turns from `at` on; it takes `List::room` codes there. `groups`: turns that
-    /// are several shots of a move at once (bit 31; `volley` in cells.metal), at its end.
-    pub fn put_list(&mut self, e: &Engine, at: usize, turns: &[RawTurn], groups: &[u32]) -> List {
+    /// are several shots of a move at once (bit 31; `volley` in cells.metal), at its end. `more`:
+    /// what `trio_pass` has to know of them, kept after the list.
+    pub fn put_list(&mut self, e: &Engine, at: usize, turns: &[RawTurn], groups: &[u32], more: &[u32]) -> List {
         let mut bodies: Vec<u32> = Vec::with_capacity(64);
         let mut l: Vec<u32> = Vec::with_capacity(2 * turns.len() + 64);
         l.extend(turns.iter().map(|t| t.pack().expect("a turn with a code")));
@@ -287,6 +288,7 @@ impl LastGpu {
         }
         l.extend(groups.iter().map(|g| bodies.iter().position(|b| *b == g & 255).expect("a group's move") as u32));
         l.extend(&bodies);
+        l.extend(more);
         self.buf_of::<u32>(0, B_CODES, at + l.len())[at..].copy_from_slice(&l);
         List { at: at as u32, n: (turns.len() + groups.len()) as u32, bodies: bodies.len() as u32 }
     }

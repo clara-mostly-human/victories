@@ -167,10 +167,11 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // same buffers. The kernels are compiled once for all the queues that use them.
 
 // (31 of them can be bound at a time)
-#define NBUF2 64
+#define NBUF2 96
+#define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || w == 63; }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76); }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -297,8 +298,8 @@ int vlast_wrap(void* p, int which, void* at, size_t bytes) {
 }
 
 // With VLAST_PROF set: each kernel of some batches as a batch of its own, and how long each took in all.
-static double prof_ms[64];
-static uint64_t prof_runs[64];
+static double prof_ms[NKERNELS];
+static uint64_t prof_runs[NKERNELS];
 void vlast_prof(double* ms, uint64_t* runs) {
     memcpy(ms, prof_ms, sizeof prof_ms);
     memcpy(runs, prof_runs, sizeof prof_runs);
@@ -372,8 +373,8 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        prof_ms[which & 63] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-        prof_runs[which & 63]++;
+        prof_ms[which % NKERNELS] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        prof_runs[which % NKERNELS]++;
         // (VLAST_EACH=NUMBER: every run of that one)
         static int each = -2;
         if (each == -2) each = getenv("VLAST_EACH") ? atoi(getenv("VLAST_EACH")) : -1;
@@ -384,7 +385,7 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     static int batches = 0;
     if (++batches % 200 == 0) {
         fprintf(stderr, "PROF %d", batches);
-        for (int k = 0; k < 64; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
+        for (int k = 0; k < NKERNELS; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
         fprintf(stderr, "\n");
     }
     return 0;

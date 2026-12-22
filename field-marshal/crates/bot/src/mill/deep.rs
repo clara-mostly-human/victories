@@ -102,6 +102,15 @@ impl Info {
     pub(super) fn bodies(&self) -> u32 {
         self.bodies
     }
+    /// The same for the GPU (`look3` in trio.metal): how many turns are single ones, the shots of
+    /// a group, and for every body its shots, its groups and its shots in no group.
+    pub(super) fn told(&self, singles: usize, most: u32) -> Vec<u32> {
+        let each = self.shots.iter().zip(&self.groups).zip(&self.alone);
+        [singles as u32, most.max(1)].into_iter().chain(each.flat_map(|((s, g), a)| [s.0, s.1, g.0, g.1, a.0, a.1])).collect()
+    }
+    pub(super) fn groups_there(&self) -> usize {
+        self.groups.iter().map(|g| g.1 as usize).sum()
+    }
     fn find(&self, code: u32) -> Option<u32> {
         let at = |c: u32| self.codes.iter().position(|q| *q == c).map(|i| i as u32);
         at(code).or_else(|| at(code & 255))
@@ -148,7 +157,7 @@ pub(super) enum By {
 
 /// Those who asked something of a position: hardly ever more than one.
 #[derive(Default)]
-struct Asks {
+pub(super) struct Asks {
     one: Option<(By, Want)>,
     more: Vec<(By, Want)>,
 }
@@ -177,9 +186,9 @@ type From = (u32, [u32; 2]);
 /// What a position is worth to us: at least, at most, and about.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Worthy {
-    lo: f64,
-    hi: f64,
-    near: f64,
+    pub(super) lo: f64,
+    pub(super) hi: f64,
+    pub(super) near: f64,
 }
 impl Worthy {
     fn about(near: f64) -> Worthy {
@@ -206,16 +215,16 @@ impl Worthy {
 
 /// A position met under others, solved or not (what is known of its worth: `Mill::known`).
 pub(super) struct Kid {
-    keys: [u128; 2],
-    d: u32,
+    pub(super) keys: [u128; 2],
+    pub(super) d: u32,
     from: From,
-    node: u32,
+    pub(super) node: u32,
     /// it waits to be opened
     queued: bool,
     refs: u32,
-    asks: Asks,
+    pub(super) asks: Asks,
     /// the turns that did best
-    top: [u32; 2],
+    pub(super) top: [u32; 2],
     /// the guess from two ticks: 0 not asked for, 1 on its way, 2 there; and who waits for it
     guess: u8,
     wait: Vec<u32>,
@@ -420,8 +429,12 @@ impl<'a> Mill<'a> {
             }
         }
         loop {
-            let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty() && self.ahead.iter().all(|l| l.is_empty());
+            let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty() && self.free_trios.len() == self.trios.len() && self.ahead.iter().all(|l| l.is_empty());
             if !idle && (self.duo_kids.len() > self.p.duos || self.alive + self.ahead[1].len() > self.p.nodes || self.held() > self.room) {
+                break;
+            }
+            // (those of three ticks wait for room with the GPU, longer ones that lead to more of them too)
+            if !self.trios.is_empty() && self.free_trios.len() <= self.ahead[1].len() {
                 break;
             }
             let Some(k) = self.to_open.iter_mut().find_map(|l| l.pop_front()) else { break };
@@ -443,6 +456,13 @@ impl<'a> Mill<'a> {
     }
     fn open_long(&mut self, k: u32, s: &Seen) {
         self.kids[k as usize].queued = false;
+        if self.kids[k as usize].d == 3 && self.open_trio(k, s) {
+            return;
+        }
+        self.open_led(k, s);
+    }
+    /// The same for one that is led from here.
+    pub(super) fn open_led(&mut self, k: u32, s: &Seen) {
         if self.open_deep(k, s, Default::default()).is_none() {
             self.n.whole += 1;
             let q = &self.kids[k as usize];
@@ -453,11 +473,11 @@ impl<'a> Mill<'a> {
     }
 
     /// Are both sides' lists of a position with the GPU?
-    fn listed(&self, (e, w, x, s): &Seen, d: u32) -> bool {
+    pub(super) fn listed(&self, (e, w, x, s): &Seen, d: u32) -> bool {
         [*x, 1 - *x].iter().all(|seat| self.lists.contains_key(&self.list_key(*w, e, s, *seat, d).0))
     }
     /// The same; those that are not are asked for. (With no helpers they are made when needed.)
-    fn ask_lists(&mut self, (e, w, x, s): &Seen, r: u32) -> bool {
+    pub(super) fn ask_lists(&mut self, (e, w, x, s): &Seen, r: u32) -> bool {
         if self.desk.is_none() {
             return true;
         }
@@ -473,13 +493,13 @@ impl<'a> Mill<'a> {
         }
         all
     }
-    fn send_jobs(&mut self) {
+    pub(super) fn send_jobs(&mut self) {
         if let Some(d) = self.desk {
             d.ask(std::mem::take(&mut self.jobs));
         }
     }
     /// The lists that were made.
-    fn lists_in(&mut self) {
+    pub(super) fn lists_in(&mut self) {
         let Some(d) = self.desk else { return };
         for m in d.take() {
             self.asked.remove(&m.key);
@@ -579,7 +599,7 @@ impl<'a> Mill<'a> {
         self.to_duos.push(n | NEW);
     }
     /// (MILL_DUMP=file: every worth and bound found, by key, to compare two runs)
-    fn write_down(&self, k: u32, lo: f64, hi: f64) {
+    pub(super) fn write_down(&self, k: u32, lo: f64, hi: f64) {
         type Out = Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>;
         static TO: std::sync::OnceLock<Out> = std::sync::OnceLock::new();
         let to = TO.get_or_init(|| std::env::var("MILL_DUMP").ok().map(|p| std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap()))));
@@ -644,6 +664,11 @@ impl<'a> Mill<'a> {
         self.to_duos.retain(|e| e & NEW != 0 || !l.contains(&(e & 0xFF_FFFF)));
         self.n.taken_back += l.len() as u64;
         for n in l {
+            if self.duo_of.get(n as usize).is_none_or(|k| *k == NONE) {
+                // (one the GPU began itself)
+                self.parked_pages.push_back(n);
+                continue;
+            }
             self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(n).2);
             self.duos -= 1;
             self.later.push(n);
@@ -693,7 +718,7 @@ impl<'a> Mill<'a> {
     }
 
     /// Those who asked for what is known by now are told. Is anything still asked?
-    fn tell_all(&mut self, k: u32) -> bool {
+    pub(super) fn tell_all(&mut self, k: u32) -> bool {
         let mut i = 0;
         while let Some(a) = self.kids[k as usize].asks.at(i) {
             if self.known[k as usize].told(self.p.slack, self.kids[k as usize].d, a.1) {
@@ -728,7 +753,7 @@ impl<'a> Mill<'a> {
         soon(at.wrapping_add(128));
     }
 
-    fn let_go(&mut self, k: u32) {
+    pub(super) fn let_go(&mut self, k: u32) {
         let q = &self.kids[k as usize];
         if q.refs > 0 || !q.asks.is_empty() {
             return;
@@ -1343,7 +1368,7 @@ impl<'a> Mill<'a> {
 }
 
 /// The most that is asked of a position: its worth if anybody wants that.
-fn goal(asks: &Asks) -> Want {
+pub(super) fn goal(asks: &Asks) -> Want {
     if (0..).map_while(|i| asks.at(i)).any(|a| matches!(a.1, Want::Exact)) { Want::Exact } else { asks.at(0).map_or(Want::Exact, |a| a.1) }
 }
 

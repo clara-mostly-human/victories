@@ -27,9 +27,11 @@ struct GDuo {
     uint mix[2][DT];
     float2 odds[2][DT];
     uint chunk[2];          // where the best answers of each part of the lists go
-    uint goal, pad;         // 0: its worth is asked for; 1 + side: is it more than `cap` to them?
+    uint goal;              // 0: its worth is asked for; 1 + side: is it more than `cap` to them?
+    atomic_uint chain;      // 0: the CPU's; else the kids of games of three ticks that wait for it
     float2 cap;
-    float2 pad2;
+    atomic_uint live;       // it is one of those, and not done
+    uint spare;
 };
 static_assert(sizeof(GDuo) == 4192, "GDuo");
 constant uint PART = 32;    // turns of a part
@@ -64,9 +66,109 @@ struct GHead {              // what a trip has to say
     uint cap_help, n_in, best[2];
     uint cells, lines, played, misses, ones, back_room, back_other, mixed, games, rounds, no_page;
     float slack;            // a turn left out may do better by so many hp
-    uint pad[12];
+    atomic_uint born_done, born_hard;
+    uint pad[10];
 };
 static_assert(sizeof(GHead) == 128, "GHead");
+
+// ---- what games of three ticks (`trio.metal`) keep
+
+constant uint TAG = 0x7FC0AAAA;       // a cell that is no worth: then `y` is its kid's number, or
+constant uint TNEW = 0xFFFFFFFF;      // nobody asked for it, or
+constant uint TON_WAY = 0xFFFFFFFE;   // it is asked for
+constant float FAR = 1e6f;            // no worth is that far from 0
+struct GTrio {
+    ulong key[2], other[2];
+    uint n_on[2];
+    atomic_uint wait;       // parts and answers on their way
+    atomic_uint hard;       // why the CPU has to do it
+    uint on[2][DT];
+    uint page[2][DT][DP];
+    uint node, ask;         // left-out turns to ask for at a time
+    uint goal, tries;       // as in `GDuo`; looks at it so far
+    float2 cap, lo, hi, near;
+    float2 worth[2];        // the most a shot of a side adds to its move
+    uint under[2];          // the turns that did best in the last game under it, as codes
+    atomic_uint kids;       // all of them, by `sib` (number + 1)
+    uint pad;
+};
+static_assert(sizeof(GTrio) == 3456, "GTrio");
+struct GKid {               // a position two ticks from the end met under one of three
+    ulong k[2];
+    float2 lo, hi;
+    float near;
+    atomic_uint state;      // 1: asked for; from bit 8 on: how often it was
+    int g;                  // the tick's gain that led to it
+    uint trio;
+    uint next, sib;         // the next that waits for the same game, of the same trio (number + 1)
+};
+static_assert(sizeof(GKid) == 56, "GKid");
+struct GAsk {               // a question about a kid
+    uint kid, trio;
+    uint at;                // side | line << 1 | turn << 8: the pair of turns that leads there
+    uint goal;
+    float2 cap;
+    atomic_uint chain;      // all the kids that wait for the answer
+    uint slot;              // where it stands in the table of games on their way
+};
+static_assert(sizeof(GAsk) == 32, "GAsk");
+struct GFree {              // numbers nobody has
+    atomic_uint n;
+    uint pad[15];
+    uint at[1];
+};
+struct GTHead {
+    // two lists each of trios to look at and of questions: `half_r` and `half_w` take what comes
+    uint half_r, half_w, run, n_run, asks, n_asks;
+    atomic_uint n_ready[2], n_ask[2];
+    atomic_uint n_birth, n_fin;
+    uint had_slots, cap_ready, cap_ask, cap_part;
+    uint first_ask, flight_mask, bounds_mask, lists_mask;
+    float slack, trust;
+    uint births, fin;       // where those lists start
+    uint pad[8];
+    uint at[1];             // the lists: trios to look at (twice), questions born, trios done
+};
+static_assert(sizeof(GTHead) == 132, "GTHead");
+
+inline void trio_ready_now(device GTHead& h, uint id) {
+    uint b = h.half_r;
+    h.at[b * h.cap_ready + atomic_fetch_add_explicit(&h.n_ready[b], 1, memory_order_relaxed)] = id;
+}
+inline dd dd2(float2 a) { return dd{a.x, a.y}; }
+inline float2 f2(dd a) { return float2(a.h, a.l); }
+
+// Tells all that wait for a game of two ticks what it is worth, at least and at most.
+inline void answer(device GKid* kids, device GTrio* trios, device GTHead& h, uint chain, dd lo, dd hi, float near, bool hard, uint2 top) {
+    for (uint k = 0; k < 65536 && chain != 0; k++) {
+        device GKid& q = kids[chain - 1];
+        chain = q.next;
+        if (!hard) {
+            dd l = dd2(q.lo), u = dd2(q.hi);
+            if (dd_lt(l, lo)) l = lo;
+            if (dd_lt(hi, u)) u = hi;
+            // (the last digits)
+            if (dd_lt(u, l)) l = u;
+            q.lo = f2(l);
+            q.hi = f2(u);
+            q.near = clamp(near, l.h, u.h);
+        }
+        q.next = 0;
+        atomic_fetch_and_explicit(&q.state, 0xFFFFFFFE, memory_order_relaxed);
+        device GTrio& t = trios[q.trio];
+        uint id = q.trio;
+        if (hard) atomic_store_explicit(&t.hard, 1, memory_order_relaxed);
+        if (top.x != 0xFFFFFFFF) {
+            t.under[0] = top.x;
+            t.under[1] = top.y;
+        }
+        if (atomic_fetch_sub_explicit(&t.wait, 1, memory_order_relaxed) == 1) trio_ready_now(h, id);
+    }
+}
+// Bounds, kept like worths (`table_put`): one half written is none.
+inline void bounds_put(device ulong4* table, uint mask, ulong a, ulong b, ulong lo, ulong hi) {
+    table[a & (ulong)mask] = ulong4(a ^ lo, b ^ rotl(hi, 17) ^ lo, lo, hi);
+}
 
 inline uint take(device atomic_uint& n, uint k, uint most) {
     uint was = atomic_load_explicit(&n, memory_order_relaxed);
@@ -76,6 +178,32 @@ inline uint take(device atomic_uint& n, uint k, uint most) {
     return 0xFFFFFFFF;
 }
 inline void queue(device GQueue& q, uint e) { q.line[atomic_fetch_add_explicit(&q.n, 1, memory_order_relaxed)] = e; }
+
+// The first turn in play of a side: the one it was given to start with, as a code, or the move of
+// it, or the usual one.
+inline uint first_on(device const uint* codes, device const GNode& q, uint z, uint want, uint usual) {
+    uint at = 0, sure = 0;
+    for (uint i = 0; i < q.n[z] && sure < 3; i++) {
+        uint c = codes[q.codes[z] + i], s = c == want ? 3 : c == (want & 255) ? 2 : c == usual ? 1 : 0;
+        if (s > sure) {
+            at = i;
+            sure = s;
+        }
+    }
+    return at;
+}
+// (`d.on[z][0]`: the turns to start with, as codes)
+inline void begin_duo(uint n, device GDuo& d, device const GNode& q, device const uint* codes, device GQueue& now, uint2 usual) {
+    for (uint z = 0; z < 2; z++) {
+        d.on[z][0] = first_on(codes, q, z, d.on[z][0], usual[z]);
+        d.n_on[z] = 1;
+        d.page[z][0][0] = NO_PAGE;
+    }
+    atomic_store_explicit(&d.wait, 2, memory_order_relaxed);
+    atomic_store_explicit(&d.hard, 0, memory_order_relaxed);
+    queue(now, n);
+    queue(now, n | 1 << 24);
+}
 
 // What the CPU sends: new games (bit 31), and lines to ask again.
 kernel void duo_in(device const uint* in [[buffer(8)]],
@@ -88,25 +216,37 @@ kernel void duo_in(device const uint* in [[buffer(8)]],
     uint e = in[gid];
     if ((e >> 31) == 0) return queue(now, e);
     uint n = e & 0xFFFFFF;
-    device GDuo& d = duos[n];
-    device const GNode& q = nodes[n];
-    for (uint z = 0; z < 2; z++) {
-        // (the turn it was given to start with, as a code, or the move of it, or the usual one)
-        uint at = 0, sure = 0, want = d.on[z][0];
-        for (uint i = 0; i < q.n[z] && sure < 3; i++) {
-            uint c = codes[q.codes[z] + i], s = c == want ? 3 : c == (want & 255) ? 2 : c == head.best[z] ? 1 : 0;
-            if (s > sure) {
-                at = i;
-                sure = s;
-            }
-        }
-        d.n_on[z] = 1;
-        d.on[z][0] = at;
-        d.page[z][0][0] = NO_PAGE;
-        queue(now, n | z << 24);
+    begin_duo(n, duos[n], nodes[n], codes, now, uint2(head.best[0], head.best[1]));
+}
+
+inline void way_of(thread const Ctx& c, thread const Win& W, thread const GProj& p, device GWay& w) {
+    w.owner = (char)p.owner;
+    w.damage = (short)p.damage;
+    w.kept = 0;
+    w.m = 0;
+    w.n = -1;
+    Fl f;
+    int2 on[7];
+    int k = 0;
+    if (!fl_of(c, W, p, f)) return;
+    int end = fl_tick(c, W, f, on, k);
+    if (end == 2) return;
+    for (int i = 0; i < k; i++) {
+        w.on[2 * i] = (char)on[i].x;
+        w.on[2 * i + 1] = (char)on[i].y;
     }
-    atomic_store_explicit(&d.wait, 2, memory_order_relaxed);
-    atomic_store_explicit(&d.hard, 0, memory_order_relaxed);
+    w.n = (char)k;
+    if (end == 1) return;
+    w.kept = 1;
+    if (fl_tick(c, W, f, on, k) == 2) {
+        w.m = -1;
+        return;
+    }
+    for (int i = 0; i < k; i++) {
+        w.then[2 * i] = (char)on[i].x;
+        w.then[2 * i + 1] = (char)on[i].y;
+    }
+    w.m = (char)k;
 }
 
 // The shots in the air of a new game's position, as `GWay`s.
@@ -132,34 +272,7 @@ kernel void duo_ways(constant GRules* worlds [[buffer(0)]],
     W.legs = legs;
     for (int j = 0; j < s.n_proj; j++) {
         GProj p = s.p[j];
-        device GWay& w = ways[n * GP + j];
-        w.owner = (char)p.owner;
-        w.damage = (short)p.damage;
-        w.kept = 0;
-        w.m = 0;
-        w.n = -1;
-        Fl f;
-        int2 on[7];
-        int k = 0;
-        if (!fl_of(c, W, p, f)) continue;
-        int end = fl_tick(c, W, f, on, k);
-        if (end == 2) continue;
-        for (int i = 0; i < k; i++) {
-            w.on[2 * i] = (char)on[i].x;
-            w.on[2 * i + 1] = (char)on[i].y;
-        }
-        w.n = (char)k;
-        if (end == 1) continue;
-        w.kept = 1;
-        if (fl_tick(c, W, f, on, k) == 2) {
-            w.m = -1;
-            continue;
-        }
-        for (int i = 0; i < k; i++) {
-            w.then[2 * i] = (char)on[i].x;
-            w.then[2 * i + 1] = (char)on[i].y;
-        }
-        w.m = (char)k;
+        way_of(c, W, p, ways[n * GP + j]);
     }
     q.quick = 1;
 }
@@ -477,7 +590,12 @@ kernel void duo_best(device const GHead& head [[buffer(11)]],
 kernel void duo_go(device GDone* done [[buffer(6)]],
                    device const uint* ready [[buffer(7)]],
                    device GHead& head [[buffer(11)]],
+                   device GFree& slots [[buffer(12)]],
                    device const GPart* parts [[buffer(14)]],
+                   device GTrio* trios [[buffer(18)]],
+                   device GKid* kids [[buffer(19)]],
+                   device GTHead& th [[buffer(20)]],
+                   device ulong4* bounds [[buffer(27)]],
                    device const uint* lim [[buffer(15)]],
                    device const GNode* nodes [[buffer(16)]],
                    device const uint* codes [[buffer(17)]],
@@ -562,6 +680,18 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
             table_put(near_table, lim[1], d.key[0], d.key[1], o.v, 0, 0);
             table_put(near_table, lim[1], d.other[0], d.other[1], dd_bits(dd_neg(v)), 0, 0);
         }
+    }
+    uint chain = atomic_load_explicit(&d.chain, memory_order_relaxed);
+    if (chain != 0) {
+        // (one that games of three ticks here asked for: they are told, and its place is free)
+        if (bound) bounds_put(bounds, th.bounds_mask, d.key[0], d.key[1], o.lo, o.hi);
+        dd v = dd{d.v.x, d.v.y};
+        answer(kids, trios, th, chain, bound ? dd_neg(most[1]) : v, bound ? most[0] : v, v.h, hard, uint2(o.top[0], o.top[1]));
+        atomic_store_explicit(&d.live, 0, memory_order_relaxed);
+        slots.at[atomic_fetch_add_explicit(&slots.n, 1, memory_order_relaxed)] = node;
+        atomic_fetch_add_explicit(&head.born_done, 1, memory_order_relaxed);
+        if (hard) atomic_fetch_add_explicit(&head.born_hard, 1, memory_order_relaxed);
+        return;
     }
     done[atomic_fetch_add_explicit(&head.n_done, 1, memory_order_relaxed)] = o;
 }

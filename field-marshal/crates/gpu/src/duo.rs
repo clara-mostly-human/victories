@@ -3,6 +3,7 @@
 
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
+use crate::trio::In3;
 use crate::{flown_on, GState, GWay, GP};
 use victris_engine::{Engine, State};
 
@@ -14,7 +15,7 @@ pub(crate) const D_POOL: i32 = 53;
 pub(crate) const D_NOW: i32 = 54;
 pub(crate) const D_NEXT: i32 = 55;
 const D_IN: i32 = 56;
-const D_HEAD: i32 = 57;
+pub(crate) const D_HEAD: i32 = 57;
 const D_DONE: i32 = 58;
 const D_HELP: i32 = 59;
 const D_READY: i32 = 60;
@@ -47,16 +48,18 @@ struct GDuo {
     odds: [[[f32; 2]; TURNS]; 2],
     chunk: [u32; 2],
     goal: u32,
-    pad: u32,
+    /// (of one the GPU began for a game of three ticks: `trio`)
+    chain: u32,
     cap: [f32; 2],
-    pad2: [f32; 2],
+    live: u32,
+    spare: u32,
 }
 const _: () = assert!(std::mem::size_of::<GDuo>() == 4192);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Done {
-    node: u32,
+    pub(crate) node: u32,
     /// the turns played most, ours and theirs, as codes
     pub top: [u32; 2],
     /// why there is no worth: 1 a pair of turns was the CPU's, 2 no answer to a small game, 3
@@ -130,9 +133,22 @@ pub struct Head {
     /// some lines had to wait for pages
     pub no_page: u32,
     slack: f32,
-    pad: [u32; 12],
+    /// games that were begun here for longer ones and are done, and those of them that are the CPU's
+    pub born_done: u32,
+    pub born_hard: u32,
+    pad: [u32; 10],
 }
 const _: () = assert!(std::mem::size_of::<Head>() == 128);
+
+/// A number as the GPU has them: two floats.
+pub(crate) fn two(v: f64) -> [f32; 2] {
+    let v = v.clamp(-1e6, 1e6);
+    [v as f32, (v - v as f32 as f64) as f32]
+}
+/// What is asked of a game: its worth, or whether it is more than so much to a side.
+pub(crate) fn asked(cap: Option<(u8, f64)>) -> (u32, [f32; 2]) {
+    (cap.map_or(0, |c| 1 + c.0 as u32), cap.map_or([0.0; 2], |c| two(c.1)))
+}
 
 pub struct DuosBack<'a> {
     pub head: Head,
@@ -164,15 +180,15 @@ impl LastGpu {
         let d = &mut self.buf_of::<GDuo>(0, D_DUOS, n as usize + 1)[n as usize];
         (d.key, d.other) = (two(key), two(other));
         (d.on[0][0], d.on[1][0]) = (start[0], start[1]);
-        d.goal = cap.map_or(0, |c| 1 + c.0 as u32);
-        let t = cap.map_or(0.0, |c| c.1.clamp(-1e6, 1e6));
-        d.cap = [t as f32, (t - t as f32 as f64) as f32];
+        (d.goal, d.cap) = asked(cap);
+        (d.chain, d.live) = (0, 0);
     }
 
     /// Plays `rounds` rounds of the games that are here, with those of `what` (nodes with `NEW`,
     /// and lines that came back in `again`). `best`: the turns to start with, as codes;
     /// `cells`: the most pairs in a round; `slack`: what a turn left out may be better by; the rest as in `send_lines`.
-    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize, slack: f32) -> Result<(), String> {
+    /// `longer`: games of three ticks are here, and what goes to them (`trio`).
+    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize, slack: f32, longer: Option<&[In3]>) -> Result<(), String> {
         let nodes = self.n_duos;
         let head = &mut self.buf_of::<Head>(slot, D_HEAD, 1)[0];
         *head = Head { cap_help: CAP_HELP as u32, n_in: what.len() as u32, best, slack, ..Default::default() };
@@ -211,10 +227,14 @@ impl LastGpu {
         let tries = *TRIES.get_or_init(|| std::env::var("VLAST_TRY").is_ok());
         let mut runs = ours(D_NOW, D_NEXT);
         runs.extend([kernel("duo_in"), what.len() as u32]);
-        runs.extend([at_place(9), B_WAYS as u32, at_place(21), 21, at_place(24), 24, kernel("duo_ways"), what.len() as u32]);
+        if let Some(l) = longer {
+            runs.extend(self.trios_go(slot, l));
+        }
+        runs.extend([at_place(8), D_IN as u32, at_place(9), B_WAYS as u32, at_place(21), 21, at_place(24), 24, kernel("duo_ways"), what.len() as u32]);
         // (an even number of rounds, so that what waits is where the next trip looks for it)
         for k in 0..rounds.max(1).next_multiple_of(2) {
             let (now, next) = if k % 2 == 0 { (D_NOW, D_NEXT) } else { (D_NEXT, D_NOW) };
+            runs.extend(&plain);
             runs.extend(ours(now, next));
             runs.extend([kernel("duo_round"), 1, kernel("duo_lay"), told(54), kernel("duo_laid"), 1]);
             runs.extend(&plain);
@@ -234,8 +254,14 @@ impl LastGpu {
             runs.extend([
                 kernel("duo_cells"), told(63), kernel("duo_help"), as_told(36), kernel("duo_count"), told(57),
                 kernel("duo_ready"), 1, kernel("duo_solve"), told(77), kernel("big_groups"), 1, kernel("duo_solve_big"), told(81), kernel("part_groups"), 1,
-                kernel("duo_best"), told(74), kernel("duo_go"), told(69),
+                kernel("duo_best"), told(74),
             ]);
+            runs.extend(self.duo_goes());
+            runs.extend([kernel("duo_go"), told(69)]);
+            if longer.is_some() {
+                runs.extend(&plain);
+                runs.extend(self.trio_round(k, next, &plain));
+            }
         }
         runs.extend(ours(D_NOW, D_NEXT));
         runs.extend([kernel("duo_end"), 1]);
@@ -264,7 +290,7 @@ impl LastGpu {
             }
             out.push(node);
             let l = self.node_of(node).2;
-            let d = &self.buf_of::<GDuo>(0, D_DUOS, node as usize + 1)[node as usize];
+            let d = &mut self.buf_of::<GDuo>(0, D_DUOS, node as usize + 1)[node as usize];
             for z in 0..2 {
                 let k = (l[1 - z].n as usize).div_ceil(PAGE);
                 for p in d.page[z][..d.n_on[z] as usize].iter().filter(|p| p[0] != u32::MAX) {
@@ -272,6 +298,9 @@ impl LastGpu {
                     self.buf_of::<u32>(0, D_POOL, 16 + at + k)[16 + at..].copy_from_slice(&p[..k]);
                     pool[0] += k as u32;
                 }
+                // (as a code: one that the GPU began goes back as it is)
+                let first = d.on[z][0] as usize;
+                d.on[z][0] = self.codes(l[z].at as usize, l[z].n as usize)[first];
             }
         }
         let left: Vec<u32> = now[16..16 + n].iter().copied().filter(|e| !out.contains(&(e & 0xFF_FFFF))).collect();

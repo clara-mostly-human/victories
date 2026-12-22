@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("duo.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("duo.metal"), include_str!("trio.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -105,7 +105,7 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 53] = [
+const KERNELS: [&str; 66] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
@@ -113,6 +113,7 @@ const KERNELS: [&str; 53] = [
     "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
     "duo_in", "duo_ways", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
     "play_lines@", "line_bodies@", "line_shots@",
+    "trio_in", "trio_round", "trio_lay", "trio_misses", "trio_cells", "trio_count", "trio_ready", "trio_pass", "trio_wanted", "trio_free", "trio_asks", "trio_born", "trio_birth",
     "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
@@ -132,7 +133,7 @@ pub(crate) const fn kernel(name: &str) -> u32 {
 /// How long the GPU worked on each kernel, in ms, and in how many runs (with VLAST_PROF set in
 /// the environment, which makes every run a batch of its own).
 pub fn by_kernel() -> Vec<(&'static str, f64, u64)> {
-    let (mut ms, mut runs) = ([0.0; 64], [0; 64]);
+    let (mut ms, mut runs) = ([0.0; 128], [0; 128]);
     unsafe { vlast_prof(ms.as_mut_ptr(), runs.as_mut_ptr()) };
     let mut all: Vec<_> = KERNELS.iter().zip(ms).zip(runs).map(|((k, ms), n)| (*k, ms, n)).filter(|k| k.2 > 0).collect();
     all.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -312,8 +313,10 @@ pub struct LastGpu {
     turns: Vec<GTurn>,
     list: Vec<RawTurn>,
     held: Vec<bool>,
-    /// what `duo_room` made room for
+    /// what `duo_room` and `trio_room` made room for
     pub(crate) n_duos: usize,
+    pub(crate) n_trios: usize,
+    pub(crate) n_born: usize,
 }
 
 unsafe impl Send for LastGpu {}
@@ -327,14 +330,14 @@ impl Drop for LastGpu {
 impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
         let src = CString::new(SHADER2).unwrap();
-        let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots"].contains(&k) || k.contains(['@', '#']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
+        let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots", "trio_birth"].contains(&k) || k.contains(['@', '#']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
         let mut err = vec![0u8; 8192];
         let h = unsafe { vlast_open(src.as_ptr(), entries.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
         if h.is_null() {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0 })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {
@@ -349,8 +352,8 @@ impl LastGpu {
         }
     }
     /// Bytes of the GPU's own buffers, by buffer (without the tables of the caller's).
-    pub fn bytes(&self) -> [u64; 64] {
-        let mut b = [0; 64];
+    pub fn bytes(&self) -> [u64; 96] {
+        let mut b = [0; 96];
         unsafe { vlast_bytes(self.h, b.as_mut_ptr()) };
         b
     }

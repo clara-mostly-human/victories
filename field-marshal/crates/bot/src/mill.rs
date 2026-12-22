@@ -14,6 +14,7 @@ mod deep;
 mod desk;
 mod group;
 mod index;
+mod trios;
 pub(crate) use index::soon;
 
 use crate::feed::class_of_work;
@@ -31,6 +32,7 @@ use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 use victris_gpu::duo::{MOST_TURNS, NEW};
 use victris_gpu::last::LastGpu;
+use victris_gpu::trio::{In3, Trio, MOST_BODIES, MOST_GROUPS};
 use victris_gpu::lines::{GWin, Line, List, Miss, Windows, BACK, FULL, MISS, MIXED, OPEN};
 
 /// How the work is split.
@@ -60,6 +62,8 @@ pub struct Plan {
     /// and how many the GPU has going at a time (each keeps its lines there, about 12 pages of
     /// 4 KB)
     pub duos: usize,
+    /// whole games of three ticks are the GPU's too: so many at a time (0: they are not)
+    pub trios: usize,
     /// neighbouring shots of a move that a longer game rules out together (`group`; 0: none)
     pub group: usize,
     /// a group is asked about when it seems to come to no more than so much over the limit
@@ -152,6 +156,23 @@ pub struct Report {
     pub duo_trips: u64,
     /// and those that had to start again, for want of pages
     pub taken_back: u64,
+    /// games of three ticks the GPU did from start to end (their worth, a bound), those it gave
+    /// back (by `Out::why`), and how many were there at each trip, added up
+    pub trios: [u64; 2],
+    pub trios_hard: [u64; 8],
+    pub trios_there: u64,
+    /// under them: games of two ticks it began, questions, those answered from the tables or by
+    /// a game on its way, looks, pairs of turns, positions, games that waited for lists; and
+    /// what had to wait for a number or for pages, and pairs that came out differently
+    pub born: u64,
+    pub trio_asks: u64,
+    pub trio_told: [u64; 2],
+    pub trio_looks: u64,
+    pub trio_cells: u64,
+    pub trio_kids: u64,
+    pub trio_needs: u64,
+    pub trio_waits: [u64; 2],
+    pub trio_odd: u64,
     /// games of two ticks of which a bound was enough, and those of them more was asked of
     pub capped: [u64; 2],
     /// at each trip of them, how many others were on their way (0, 1, 2 or more), and how many
@@ -211,6 +232,18 @@ impl Report {
         self.rounds += o.rounds;
         self.duo_trips += o.duo_trips;
         self.taken_back += o.taken_back;
+        (0..2).for_each(|k| self.trios[k] += o.trios[k]);
+        (0..8).for_each(|k| self.trios_hard[k] += o.trios_hard[k]);
+        self.trios_there += o.trios_there;
+        self.born += o.born;
+        self.trio_asks += o.trio_asks;
+        (0..2).for_each(|k| self.trio_told[k] += o.trio_told[k]);
+        self.trio_looks += o.trio_looks;
+        self.trio_cells += o.trio_cells;
+        self.trio_kids += o.trio_kids;
+        self.trio_needs += o.trio_needs;
+        (0..2).for_each(|k| self.trio_waits[k] += o.trio_waits[k]);
+        self.trio_odd += o.trio_odd;
         (0..2).for_each(|k| self.capped[k] += o.capped[k]);
         (0..3).for_each(|k| self.behind[k] += o.behind[k]);
         self.duos_there += o.duos_there;
@@ -339,7 +372,7 @@ struct Sent {
 enum Slot {
     Free,
     Lines { asked: Vec<Sent>, cells: u32 },
-    Duos,
+    Duos { longer: bool },
     /// its misses are still being seen to
     News,
 }
@@ -411,6 +444,14 @@ struct Mill<'a> {
     stuck: bool,
     /// those that gave their pages back and start again
     later: Vec<u32>,
+    /// games of three ticks that are with the GPU, by their number, and the numbers nobody has
+    trios: Vec<Option<trios::There>>,
+    free_trios: Vec<u32>,
+    /// what goes to them with the next trip, and the games of two ticks under them that wait for
+    /// lists, or for pages
+    to_trios: Vec<In3>,
+    parked: VecDeque<(u32, Box<deep::Seen>)>,
+    parked_pages: VecDeque<u32>,
     /// bounds of games of two ticks, by key: at least, at most
     bounds: Vec<(u128, f64, f64)>,
     n: Report,
@@ -426,8 +467,15 @@ impl<'a> Mill<'a> {
         if p.rounds > 0 {
             gpu.duo_room(NODES, 12 * p.duos);
         }
+        // (the first positions' numbers are the GPU's, for the games of two ticks it begins itself)
+        let trios = if p.rounds > 0 { p.trios.min(NODES / 8) } else { 0 };
+        let born: Vec<u32> = (0..if trios > 0 { NODES as u32 / 4 } else { 0 }).collect();
+        if trios > 0 {
+            gpu.trio_room(trios, &born, p.slack as f32, p.trust as f32, p.first_asks as u32);
+        }
+        let nodes = born.iter().map(|_| None).collect();
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 2], cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 2], cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -467,8 +515,12 @@ impl<'a> Mill<'a> {
     }
     fn keep_list(&mut self, k: desk::Key, e: &Engine, list: &[RawTurn], info: Option<deep::Info>) -> List {
         let groups = info.as_ref().map_or(&[][..], |i| &i.codes[list.len()..]);
-        let l = self.gpu.put_list(e, self.n_codes, list, groups);
-        self.n_codes += l.room();
+        let more = info.as_ref().map_or(Vec::new(), |i| i.told(list.len(), (k.1 >> 58) as u32));
+        let l = self.gpu.put_list(e, self.n_codes, list, groups, &more);
+        self.n_codes += l.room() + more.len();
+        if info.is_none() && !self.trios.is_empty() {
+            self.gpu.put_two(trios::list_word(k), l);
+        }
         self.lists.insert(k, l);
         if let Some(i) = info {
             assert_eq!(l.bodies, i.bodies());
@@ -670,24 +722,30 @@ impl<'a> Mill<'a> {
                 self.some_back();
             }
             let room = (self.p.duos - self.duos).min(self.duo_kids.len() + self.ahead[0].len() + self.later.len());
-            let most = if self.duos + room > 512 { 2 } else { 1 };
-            if self.duos + room == 0 || self.duo_trips >= most {
+            let longer = self.trios.len() - self.free_trios.len();
+            let most = if self.duos + room > 512 || longer > 64 { 2 } else { 1 };
+            if self.duos + room + longer == 0 || self.duo_trips >= most {
                 break;
             }
             let Some(s) = self.slots.iter().position(|s| matches!(s, Slot::Free)) else { break };
             self.to_duos_new = 0;
             self.open_duos(room);
             self.duos += self.to_duos_new;
-            if self.duos == 0 {
+            if self.duos + longer == 0 {
                 break;
             }
-            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds, self.p.slack as f32)?;
+            if longer > 0 {
+                self.lists_for_born();
+            }
+            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds, self.p.slack as f32, (longer > 0).then_some(&self.to_trios[..]))?;
             self.to_duos.clear();
+            self.to_trios.clear();
+            self.n.trios_there += longer as u64;
             self.n.behind[self.flying.len().min(2)] += 1;
             self.n.duos_there += self.duos as u64;
             self.duo_trips += 1;
             self.n.duo_trips += 1;
-            self.slots[s] = Slot::Duos;
+            self.slots[s] = Slot::Duos { longer: longer > 0 };
             self.flying.push_back(s);
         }
         while self.pending > 0 && (self.pending >= self.p.least || self.flying.len() == self.duo_trips) {
@@ -731,9 +789,12 @@ impl<'a> Mill<'a> {
                 self.n.lines_ms += ms;
                 self.lines_in(s, asked, cells)
             }
-            Slot::Duos => {
+            Slot::Duos { longer } => {
                 self.n.lines_ms += ms;
                 self.duos_in(s);
+                if longer {
+                    self.trios_in(s);
+                }
                 Ok(())
             }
         }
@@ -744,6 +805,7 @@ impl<'a> Mill<'a> {
         self.duo_trips -= 1;
         let b = self.gpu.duos_back(s);
         self.stuck |= b.head.rounds == 0 && b.head.waiting > 0;
+        self.n.duos += b.head.born_done as u64;
         self.n.rounds += b.head.rounds as u64;
         self.n.lines += b.head.lines as u64;
         self.n.cells += b.head.cells as u64;
@@ -1070,7 +1132,7 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
         if log && then.elapsed().as_secs() >= 10 {
             let ms = then.elapsed().as_secs_f64() * 1e3;
             let n = m.n;
-            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), n.nodes - n.duos - (was.nodes - was.duos), n.rests - was.rests, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
+            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds, {} of 3 ticks there; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), (n.nodes + n.born).wrapping_sub(n.duos).wrapping_sub(was.nodes + was.born).wrapping_add(was.duos), n.rests - was.rests, m.trios.len() - m.free_trios.len(), m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
             if was.trips + was.duo_trips == 0 {
                 let mut b: Vec<(u64, usize)> = m.gpu.bytes().into_iter().zip(0..).filter(|b| b.0 >> 22 > 0).collect();
                 b.sort_by(|a, b| b.cmp(a));
@@ -1393,7 +1455,7 @@ mod tests {
                 let w = world(&mut gpu, &mut windows, e, &win).expect("a map the GPU holds");
                 let l = [turns(e, s, x), turns(e, s, 1 - x)];
                 let at = l.each_ref().map(|l| {
-                    let l = gpu.put_list(e, n_codes, l, &[]);
+                    let l = gpu.put_list(e, n_codes, l, &[], &[]);
                     n_codes += l.room();
                     l
                 });
@@ -1481,7 +1543,7 @@ mod tests {
             let win = Window::new(e);
             let w = world(&mut gpu, &mut windows, e, &win).unwrap();
             let l = [turns(e, s, 0), turns(e, s, 1)];
-            let at = [gpu.put_list(e, 0, &l[0], &[]), gpu.put_list(e, 200_000, &l[1], &[])];
+            let at = [gpu.put_list(e, 0, &l[0], &[], &[]), gpu.put_list(e, 200_000, &l[1], &[], &[])];
             gpu.put_node(0, e, s, w, 0, 1, at, true);
             let lines: Vec<Line> = (0..3).map(|k| Line { node: 0, theirs: k % 2 == 1, turn: (k * 7) % at[k as usize % 2].n, cells: at[1 - k as usize % 2].n, bodies: at[1 - k as usize % 2].bodies, from: 0, from_body: 0 }).collect();
             for pass in 0..2 {
