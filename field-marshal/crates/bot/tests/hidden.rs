@@ -25,7 +25,7 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
             })
             .collect();
         let (from, d, margin) = (Instant::now(), 3, 2.0);
-        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
         let round = start_round(e, &at, me, how);
         let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
         // (the second search begins when the first has been told something)
@@ -97,7 +97,7 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
     let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
     let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
     let from = Instant::now();
-    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
     let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
     let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
     for (b, name) in [(one, "in sight"), (round, "hidden")] {
@@ -137,7 +137,7 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
     let net: &'static PvNet = Box::leak(Box::new(net));
     for (twice, round) in [(false, false), (true, false), (false, true), (true, true)] {
         let from = Instant::now();
-        let how = How { threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let how = How { threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
         b.guide.show(list.clone());
         // what was said over 3, 4 and 5 ticks (on a busy machine a word may be gone before it is read: the next one stands in its place)
@@ -194,19 +194,17 @@ fn the_way_to_a_pad_counts_for_a_turn() {
     live.worth(3).unwrap();
     let mixes = live.best(3).unwrap();
     let steps: Vec<RawTurn> = (0..8).map(RawTurn::step).chain([RawTurn::IDLE]).collect();
-    let spared = marshal::ends::spared(e, &s, me, &steps, &mixes);
+    let left = live.ends(3, 0, &steps).unwrap();
     let pads: Vec<_> = e.map.pads.iter().zip(&s.pads).map(|(p, n)| (p.pos, p.kind, n.available, n.respawn_tick)).collect();
-    println!("at {:?}, hp {:?}, pads {pads:?}: {spared:.1?}", s.fighters.map(|f| f.pos), s.fighters.map(|f| f.hp));
-    assert!(spared.iter().all(|w| *w >= 0.0 && *w < 60.0));
-    // one of ours on 30 hp or less is spared nothing
-    let mut low = s;
-    low.fighters[me].hp = 30;
-    assert!(marshal::ends::spared(e, &low, me, &steps, &mixes).iter().all(|w| *w == 0.0));
+    println!("at {:?}, hp {:?}, pads {pads:?}: {left:.1?}, best mix {:?}", s.fighters.map(|f| f.pos), s.fighters.map(|f| f.hp), mixes[0]);
+    // staying, or a step toward the near health pad, can have it within the ticks: its hp are in the answer. After a step away it is
+    // still to come
+    assert!(left[0] > left[8] && left[0] > left[4], "{left:?}");
     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
     let net: &'static PvNet = Box::leak(Box::new(net));
     let list: [Vec<RawTurn>; 2] = shares(e, net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
     // turns left standing for us after 3 ticks, without and with what the ticks do not count
-    let left = |own: bool, ends: bool, round: bool| -> usize {
+    let left = |own: bool, ends: f64, round: bool| -> usize {
         let from = Instant::now();
         let how = How { threads: 1, ticks: 3, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
@@ -223,7 +221,7 @@ fn the_way_to_a_pad_counts_for_a_turn() {
         }
     };
     for round in [false, true] {
-        let (plain, own, ends) = (left(false, false, round), left(true, false, round), left(true, true, round));
+        let (plain, own, ends) = (left(false, 0.0, round), left(true, 0.0, round), left(true, 1.0, round));
         println!("round {round}: of {} turns {plain} stand, {own} with ours alone refused, {ends} with the pads counted", list[me].len());
         assert!(plain == own && ends >= own && own < list[me].len());
     }

@@ -63,7 +63,7 @@ fn main() {
                 for d in 3..=ticks {
                     let v = live.worth(d).unwrap();
                     let l = &lists[i];
-                    let j = live.judge(d, v, [&l[me], &l[1 - me]], margin, false, None).unwrap();
+                    let j = live.judge(d, v, [&l[me], &l[1 - me]], margin, [&[]; 2], false, None).unwrap();
                     let low = live.at_least(d, v, &l[me], &[0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0], false).unwrap();
                     // against the worst of the best answers there are, with the time each takes
                     let from = Instant::now();
@@ -76,7 +76,7 @@ fn main() {
             for _ in 0..times {
                 let from = Instant::now();
                 let end = from + Duration::from_secs_f64(ms / 1e3);
-                let how = How { threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: false, among: None, shelf: None, started: from, end };
+                let how = How { threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end };
                 let round = start_round(e, &at, me, how);
                 round.iter().zip(&lists).for_each(|(b, l)| b.guide.show(l.clone()));
                 let mut last = None;

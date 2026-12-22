@@ -360,6 +360,9 @@ pub struct Slab {
     pub rows: Vec<u16>,
     /// and what each body of the other loses to it, turn after turn
     pub lost: Vec<i16>,
+    /// the same of side 1's turns
+    pub cols: Vec<u16>,
+    pub took: Vec<i16>,
     /// something this has no room for
     pub bad: bool,
 }
@@ -489,35 +492,40 @@ impl<'a> OneTick<'a> {
         for (l, end) in loses.iter_mut().zip(&t.ends) {
             *l += (hp[0] - end.hp[0]) as i16;
         }
-        let (mut rows, mut lost): (Vec<u16>, Vec<i16>) = (Vec::with_capacity(na), Vec::with_capacity(na * nb));
-        let mut row = vec![0i16; nb];
-        for (i, a) in t.of[0].iter().enumerate() {
-            for (b, v) in row.iter_mut().enumerate() {
-                *v = (hp[1] - t.ends[a * nb + b].hp[1] + t.takes[0][i * nb + b]) as i16;
-            }
-            let a = *a as u16;
-            if rows.iter().zip(lost.chunks_exact(nb)).any(|(r, l)| *r == a && l.iter().zip(&row).all(|(r, q)| r >= q)) {
-                continue;
-            }
-            // (those no better than it anywhere go)
-            let mut kept = 0;
-            for k in 0..rows.len() {
-                if rows[k] == a && lost[k * nb..(k + 1) * nb].iter().zip(&row).all(|(p, q)| p <= q) {
+        // of the turns with one body those no better than another anywhere go
+        let best = |z: usize| {
+            let n = [nb, na][z];
+            let (mut rows, mut lost): (Vec<u16>, Vec<i16>) = (Vec::with_capacity(na), Vec::with_capacity(na * nb));
+            let mut row = vec![0i16; n];
+            for (i, a) in t.of[z].iter().enumerate() {
+                for (b, v) in row.iter_mut().enumerate() {
+                    *v = (hp[1 - z] - t.ends[if z == 0 { a * nb + b } else { b * nb + a }].hp[1 - z] + t.takes[z][i * n + b]) as i16;
+                }
+                let a = *a as u16;
+                if rows.iter().zip(lost.chunks_exact(n)).any(|(r, l)| *r == a && l.iter().zip(&row).all(|(r, q)| r >= q)) {
                     continue;
                 }
-                if kept < k {
-                    rows[kept] = rows[k];
-                    lost.copy_within(k * nb..(k + 1) * nb, kept * nb);
+                let mut kept = 0;
+                for k in 0..rows.len() {
+                    if rows[k] == a && lost[k * n..(k + 1) * n].iter().zip(&row).all(|(p, q)| p <= q) {
+                        continue;
+                    }
+                    if kept < k {
+                        rows[kept] = rows[k];
+                        lost.copy_within(k * n..(k + 1) * n, kept * n);
+                    }
+                    kept += 1;
                 }
-                kept += 1;
+                rows.truncate(kept);
+                lost.truncate(kept * n);
+                rows.push(a);
+                lost.extend_from_slice(&row);
             }
-            rows.truncate(kept);
-            lost.truncate(kept * nb);
-            rows.push(a);
-            lost.extend_from_slice(&row);
-        }
+            (rows, lost)
+        };
+        let ((rows, lost), (cols, took)) = (best(0), best(1));
         let all = [0, 1].map(|z| at[z].iter().filter(|v| **v != NO).fold(0u128, |a, v| a | 1 << v));
-        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, lost, bad }
+        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, lost, cols, took, bad }
     }
 }
 
