@@ -211,6 +211,8 @@ pub struct Metal {
     acts: Buf<GAct>,
     /// when the last batch came back
     last: Instant,
+    /// seconds after which a batch is lost, `PATIENCE` unless told otherwise
+    patience: f64,
     /// for tests: while it is set no batch comes back in time, though the GPU does the work
     silent: Option<&'static AtomicBool>,
 }
@@ -233,7 +235,7 @@ impl Metal {
                 gm_lend(first.g.0, acts.id, m.g.0, 15);
             }
         }
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now(), silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now(), patience: PATIENCE, silent: None };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
         // here, and every kernel runs, on batches of no positions.
         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
@@ -351,13 +353,13 @@ impl Chip for Metal {
         self.hand_over(slot, n);
     }
     fn done(&mut self, _: usize, wait: f64) -> Result<bool, Lost> {
-        let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+        let patience = if self.last.elapsed().as_secs_f64() > 1.0 { self.patience.max(COLD) } else { self.patience };
         if self.is_silent() {
             return silence(wait, patience);
         }
         let g = self.maps[self.now].g.0;
         let r = if wait >= patience {
-            unsafe { gm_poll(g, patience, COLD) }
+            unsafe { gm_poll(g, patience, patience.max(COLD)) }
         } else {
             let from = Instant::now();
             loop {
@@ -375,6 +377,9 @@ impl Chip for Metal {
                 Ok(true)
             }
         }
+    }
+    fn patient(&mut self, seconds: f64) {
+        self.patience = seconds;
     }
     fn stay_ready(&mut self) {
         for m in &self.maps {

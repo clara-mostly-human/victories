@@ -178,6 +178,10 @@ pub trait Chip {
     fn back(&mut self) -> bool;
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
+    /// A batch counts as lost only after `seconds` from now on: for games without a clock.
+    fn patient(&mut self, seconds: f64) {
+        let _ = seconds;
+    }
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -219,6 +223,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn stay_ready(&mut self) {
         (**self).stay_ready()
+    }
+    fn patient(&mut self, seconds: f64) {
+        (**self).patient(seconds)
     }
 }
 
