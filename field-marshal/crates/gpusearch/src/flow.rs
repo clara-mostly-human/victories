@@ -288,6 +288,8 @@ pub struct Flow<C: Chip> {
     pub idle: f64,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
+    /// how many positions stayed the last time, 0 not since the tree was planted
+    pub stayed: usize,
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
@@ -317,7 +319,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on.
@@ -429,7 +431,7 @@ impl<C: Chip> Flow<C> {
         self.chip.tree().1[0] = p;
         self.chip.clear();
         unsafe { gs_flow_plant(self.f) };
-        (self.batches, self.worked, self.idle, self.moved, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0);
+        (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
         self.hand_over();
         if !self.done_by(until)? {
             return Err(Not::Late);
@@ -510,6 +512,7 @@ impl<C: Chip> Flow<C> {
         let took = t0.elapsed().as_secs_f64();
         self.tidy = took.max(0.8 * self.tidy);
         self.moved = (self.moved.0 + 1, self.moved.1 + took);
+        self.stayed = self.told().1;
         kept && !unsafe { gs_flow_full(self.f) }
     }
 

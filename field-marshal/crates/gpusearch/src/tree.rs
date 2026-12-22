@@ -131,13 +131,15 @@ fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), 
 }
 
 /// With `FlowHow::join`: whether no position is there twice, and every place that only points leads to a position that goes
-/// on alike. How many of those there are. (The root has turns of its own, and no other way leads to it.)
-pub fn once(nodes: &[GNode], pos: &[GPos], at: usize) -> Result<usize, String> {
+/// on alike. How many of those there are. (The root has turns of its own, and no other way leads to it.) `moved`: places
+/// that the last move of the store left, 0 when it was never moved.
+pub fn once(nodes: &[GNode], pos: &[GPos], at: usize, moved: usize) -> Result<usize, String> {
     let (mut names, mut point) = (std::collections::HashMap::new(), 0);
     for (i, d) in nodes.iter().enumerate().filter(|(i, d)| *i != at && d.q != 0 && d.result == 0) {
         if d.q == 3 {
             point += 1;
-            if alike(&pos[i]) != alike(&pos[d.same as usize]) {
+            // (the record of one that was moved together with the store stays behind)
+            if i >= moved && alike(&pos[i]) != alike(&pos[d.same as usize]) {
                 return Err(format!("position {i} is not {}: {:?} and {:?}", d.same, pos[i], pos[d.same as usize]));
             }
         } else if let Some(other) = names.insert(alike(&pos[i]), i) {
