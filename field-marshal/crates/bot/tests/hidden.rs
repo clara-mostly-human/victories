@@ -163,6 +163,44 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
     }
 }
 
+/// With the rule of two depths a turn that joins the search's list only once 4 ticks are solved is refused at once, for what it costs over
+/// 3 and over 4, in sight and on a guess: it is not left standing until 5 are solved, nor because no more ticks are to be solved.
+#[test]
+fn a_turn_that_comes_up_late_is_refused_too() {
+    std::env::set_var("VICTRIS_STORE_BITS", "18");
+    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
+    let e = lasting(&r.engine);
+    let mut s = e.new_match(r.seed);
+    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
+    let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+    let me = 1;
+    let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+    let mut live = Live::new(e, &s, me, 60.0, None, false);
+    let by: Vec<Vec<f64>> = (3..=4).map(|d| { let v = live.worth(d).unwrap(); live.at_least(d, v, &list[me], &[8.0], false).unwrap() }).collect();
+    let bad = (0..list[me].len()).find(|i| by.iter().all(|l| l[*i] >= 8.0)).expect("a turn that costs 8 hp over 3 and over 4 ticks");
+    let net: &'static PvNet = Box::leak(Box::new(net));
+    for round in [false, true] {
+        let from = Instant::now();
+        let how = How { threads: 1, ticks: 4, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+        let mut l = list.clone();
+        l[me].remove(bad);
+        b.guide.show(l.clone());
+        let word = |at_least: usize| loop {
+            if let Some(Keep::Open(open, _)) = b.guide.heard().into_iter().filter(|t| t.ticks == 4).map(|t| t.keep[me].clone()).next_back().filter(|k| matches!(k, Keep::Open(o, _) if o.len() >= at_least)) {
+                return open;
+            }
+            assert!(from.elapsed() < Duration::from_secs(50), "round {round}: nothing said");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        word(l[me].len());
+        l[me].push(list[me][bad]);
+        b.guide.show(l.clone());
+        let open = word(l[me].len());
+        assert!(!open[l[me].len() - 1] || b.said().only.contains(&list[me][bad]), "round {round}: {:?} stands", list[me][bad]);
+    }
+}
+
 /// A shot that joined the search's list after the solver's last question can be played, a refused turn cannot.
 #[test]
 fn a_turn_nobody_asked_about_stands() {

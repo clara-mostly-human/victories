@@ -4322,6 +4322,15 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // (the solver got as far as this on all of them)
         let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
         let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
+        // GUIDE_ROUND=1, for looking into it: each guess with its weight, lines and the solver's words, and our turns before and after
+        if std::env::var_os("GUIDE_ROUND").is_some() {
+            let each: Vec<_> = beside.iter().zip(&places).enumerate().map(|(i, (b, p))| {
+                let list = stood.get(i).map_or(0, |g| g.1.iter().map(|a| a.1).sum::<u32>());
+                let said: Vec<_> = b.said().root.iter().map(|g| (g.ticks, g.at.round(), g.of[0], g.left[0])).collect();
+                (p.0.pos, (p.1 / sum * 100.0).round(), list, times.get(i).copied(), said)
+            }).collect();
+            eprintln!("ROUND tick {} me {:?}: {each:?} was {was:?} now {:?}", s.tick, mine.pos, most(&pooled));
+        }
         SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, was, answer: false, unasked: false })));
         note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
     }

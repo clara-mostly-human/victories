@@ -10,6 +10,10 @@
 //! over 1, 2, ... ticks after it: no network in it. `--seen N`: every Nth turn with the opponent in sight too.
 //! `--refused HP`: only turns in sight, and of those only where the turn our bot really sent gives up HP or more over 4 and over 5
 //! ticks; that turn is weighed beside the playbooks'. One line (`cost`) for every turn looked at: what both sent turns give up.
+//! `--changed N`: at every Nth turn in sight the last playbook decides; where its solver changed the turn the others decide too, and for each a line for `guided --grade` is written: its turn as `was`, the last one's as `now`, and what the
+//! long search makes of both after the turn the opponent really sent (`value`).
+//! `--at LIST`: only the turns of LIST (the arena's lines with ARENA_CHANGED=1, its replays): each playbook decides there anew, and a line
+//! for `guided --grade` is written with its turn as `was` and the one sent as `now`.
 use marshal::policy::{decide, Playbook};
 use marshal::session::turn_json;
 use marshal::storeplay::solver::{lasting, Live};
@@ -37,6 +41,10 @@ fn main() {
     let all = num(take("--all", "0")) > 0;
     let refused = num(take("--refused", "0")) as f64;
     let (against, unseen) = (take("--against", "songbird"), num(take("--unseen", "1")) > 0);
+    let changed = num(take("--changed", "0"));
+    let at: Vec<Value> = Some(take("--at", "")).filter(|f| !f.is_empty()).map_or(Vec::new(), |f| {
+        std::fs::read_to_string(f).expect("the list").lines().map(|l| serde_json::from_str(l).expect("a turn of the list")).collect()
+    });
     let books: Vec<Playbook> = args[0]
         .split(',')
         .map(|f| Playbook::from_json(f, &serde_json::from_str(&std::fs::read_to_string(f).expect("a playbook")).expect("a playbook")))
@@ -59,6 +67,7 @@ fn main() {
         };
         if me == 0 { v } else { -v }
     };
+    let mut looked = 0u32;
     for path in &args[2..] {
         let text = std::fs::read_to_string(path).expect("a replay");
         let head: Value = serde_json::from_str(text.lines().next().expect("a header")).expect("a header");
@@ -84,7 +93,39 @@ fn main() {
             if near {
                 last = s.tick;
             }
-            if !(near && seen == 0) && s.fighters.iter().all(|f| f.alive) && s.fighters[x].state == FState::Idle {
+            let there = at.iter().find(|v| v["map"] == e.map.name && (v["game"] == r.seed || v["game"] == name) && v["x"] == x && v["now"]["tick"] == s.tick);
+            if let Some(v) = there {
+                for (i, b) in books.iter().enumerate() {
+                    marshal::policy::SOLVER_SAID.with(|l| l.take());
+                    let d = decide(&t, &view, b);
+                    let said = marshal::policy::SOLVER_SAID.with(|l| l.take()).map(|s| json!({ "last": s.last.map(|l| json!([l.0, l.1, l.2, l.3])), "changed": s.changed, "answer": s.answer, "unasked": s.unasked }));
+                    writeln!(out, "{}", json!({ "book": i, "solver": said, "lines": d.sims, "map": v["map"], "game": v["game"], "x": x, "sight": near, "ticks": v["ticks"], "was": turn_json(s.tick, &d.turn, e), "now": v["now"], "meant": v["was"], "state": v["state"] })).unwrap();
+                }
+            }
+            if changed > 0 && near && s.fighters.iter().all(|f| f.alive) && s.fighters[x].state == FState::Idle {
+                shown_n += 1;
+                if shown_n % changed == 0 {
+                    marshal::policy::SOLVER_SAID.with(|l| l.take());
+                    let d = decide(&t, &view, books.last().unwrap());
+                    let said = marshal::policy::SOLVER_SAID.with(|l| l.take());
+                    looked += 1;
+                    if let Some(meant) = said.as_ref().filter(|s| s.changed).and_then(|s| s.was) {
+                        let after = |u: &RawTurn| {
+                            let (mut next, mut pair) = (s, q.turns);
+                            pair[x] = *u;
+                            e.step(&mut next, &pair);
+                            worth(e, &next, x)
+                        };
+                        let now = after(&d.turn);
+                        for (i, b) in books[..books.len() - 1].iter().enumerate() {
+                            let o = decide(&t, &view, b);
+                            let was = if o.turn == d.turn { now } else { after(&o.turn) };
+                            writeln!(out, "{}", json!({ "book": i, "lines": o.sims, "map": e.map.name, "game": name, "x": x, "sight": near, "ticks": said.map_or(0, |s| s.last.map_or(0, |l| l.0)), "was": turn_json(s.tick, &o.turn, e), "now": turn_json(s.tick, &d.turn, e), "meant": turn_json(s.tick, &meant, e), "answer": said.map(|s| s.answer), "unasked": said.map(|s| s.unasked), "value": [was, now], "state": marshal::situation::to_json(e, &s) })).unwrap();
+                        }
+                    }
+                }
+            }
+            if changed == 0 && at.is_empty() && !(near && seen == 0) && s.fighters.iter().all(|f| f.alive) && s.fighters[x].state == FState::Idle {
                 let n = if near { shown_n += 1; shown_n % seen } else { hidden += 1; hidden % every };
                 let mut wanted = n == 0 && (near || refused == 0.0);
                 if wanted && refused > 0.0 {
@@ -170,6 +211,9 @@ fn main() {
                 eprintln!("{name} at tick {}: not this engine's game any more", s.tick);
                 break;
             }
+        }
+        if changed > 0 {
+            eprintln!("LOOKED {looked} {name}");
         }
     }
 }

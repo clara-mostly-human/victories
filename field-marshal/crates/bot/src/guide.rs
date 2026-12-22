@@ -247,10 +247,7 @@ impl Place {
         // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
         let anew = (how.twice && self.judged.is_some()).then(|| again(&self.kept));
         let mut j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, [&[]; 2], how.ahead, anew.as_ref().or(self.judged.as_ref()))?;
-        // (one that stands only as an answer to a turn of theirs costs more than the margin too)
-        let out: Vec<usize> = (0..ours.len()).filter(|i| !j[0].open[*i] || j[0].answers.contains(&ours[*i])).collect();
-        let low = self.live.at_least(d, v, &out.iter().map(|i| ours[*i]).collect::<Vec<_>>(), &STEPS.map(|s| s * how.margin), how.ahead)?;
-        let best = self.live.best(d)?;
+        let cost = costs(&mut self.live, d, v, &j[0], ours, how)?;
         if how.twice {
             if self.judged.is_none() {
                 self.kept = [j[0].answers.clone(), j[1].answers.clone()];
@@ -264,13 +261,15 @@ impl Place {
             self.out[0] = costly(&j[1], &self.lists[1]);
             spare(&mut j[1], &self.lists[1], &self.out[1]);
         }
-        self.cost = ours.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
-        // (what one leaves more is taken off what it gives up, place by place)
-        let less = spared(&self.live, d, 0, &out.iter().map(|i| ours[*i]).collect::<Vec<_>>(), how.ends);
-        for (n, (i, low)) in out.into_iter().zip(low).enumerate() {
-            let less = less.get(n).copied().unwrap_or(0.0);
-            let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
-            self.cost[i] = [low, next].map(|c| (c - less).max(0.0));
+        self.cost = cost;
+        // (one that came up only now: what it costs over a tick less, as in `Top::tell`)
+        let known = self.less.len();
+        if how.twice && d > LEAST && known < ours.len() {
+            let (l, new) = (self.worths[d as usize - 2], &ours[known..]);
+            let less = self.live.judge(d - 1, l, [new, &[]], how.margin, [&[]; 2], how.ahead, Some(&again(&self.kept)));
+            if let Some(less) = less.and_then(|j| costs(&mut self.live, d - 1, l, &j[0], new, how)) {
+                self.less.extend(less);
+            }
         }
         self.judged = Some(j);
         Some(())
@@ -283,6 +282,24 @@ impl Place {
         // (over two numbers of ticks the lesser counts, and nothing where only one was asked about)
         if twice { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
     }
+}
+
+/// What each of our `turns` gives up over `d` ticks, at least and at most, by what was found out about them. None: not finished in time.
+fn costs(live: &mut Live, d: u32, v: f64, j: &Judged, turns: &[RawTurn], how: &How) -> Option<Vec<[f64; 2]>> {
+    // (one that stands only as an answer to a turn of theirs costs more than the margin too)
+    let out: Vec<usize> = (0..turns.len()).filter(|i| !j.open[*i] || j.answers.contains(&turns[*i])).collect();
+    let ruled: Vec<RawTurn> = out.iter().map(|i| turns[*i]).collect();
+    let low = live.at_least(d, v, &ruled, &STEPS.map(|s| s * how.margin), how.ahead)?;
+    let best = live.best(d)?;
+    let mut cost: Vec<[f64; 2]> = turns.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
+    // (what one leaves more is taken off what it gives up, place by place)
+    let less = spared(live, d, 0, &ruled, how.ends);
+    for (n, (i, low)) in out.into_iter().zip(low).enumerate() {
+        let less = less.get(n).copied().unwrap_or(0.0);
+        let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
+        cost[i] = [low, next].map(|c| (c - less).max(0.0));
+    }
+    Some(cost)
 }
 
 /// Tells each search which turns stand.
@@ -353,6 +370,8 @@ struct Top {
     kept: [Vec<RawTurn>; 2],
     /// solved as deep as it goes
     over: bool,
+    /// a question about the list was not answered in time
+    stuck: bool,
 }
 
 /// `How::busy`: up to this many ticks all turns are asked about.
@@ -362,7 +381,7 @@ const SHARE: f32 = 0.04;
 
 impl Top {
     fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, out: Default::default(), kept: Default::default(), over: false }
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, out: Default::default(), kept: Default::default(), over: false, stuck: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -370,7 +389,15 @@ impl Top {
         if let Some((n, l)) = (self.depth >= LEAST).then(|| sh.guide.root(self.seen)).flatten() {
             // the list has grown since
             let l = ours_first(l, me);
-            return if how.busy { self.join(sh, how, me, n, l) } else { !self.over && self.tell(sh, how, me, n, l) };
+            if how.busy {
+                return self.join(sh, how, me, n, l);
+            }
+            // (solved as deep as it goes, what comes up since is asked about all the same)
+            if self.stuck || self.over && self.depth < how.ticks {
+                return false;
+            }
+            self.stuck = !self.tell(sh, how, me, n, l);
+            return !self.stuck;
         }
         if how.busy && self.depth >= ALL {
             if let Some((z, i)) = self.due(sh, me, if self.over { 0.0 } else { SHARE }) {
@@ -425,6 +452,16 @@ impl Top {
                 self.out = (self.depth, Default::default(), if self.out.0 + 1 == self.depth { std::mem::take(&mut self.out.1) } else { Default::default() });
             }
             self.out.1 = out;
+            for z in 0..if how.own { 1 } else { 2 } {
+                // a turn that came up only now is asked about for a tick less too: else it could not be refused before the next tick is
+                // solved, and it comes up because the better known ones are refused
+                let known = self.out.2[z].len();
+                if self.depth > LEAST && known < l[z].len() {
+                    if let Some(less) = self.costs_less(how, z, &l[z][known..]) {
+                        self.out.2[z].extend(less);
+                    }
+                }
+            }
             for z in 0..2 {
                 spare(&mut j[z], &l[z], &self.out.2[z]);
             }
@@ -433,6 +470,16 @@ impl Top {
         (self.seen, self.lists, self.before) = (n, l, Some(j));
         self.say(sh, how, me, true);
         true
+    }
+
+    /// Which of these turns of side `z` cost more than the margin over a tick less than solved. None: not finished in time.
+    fn costs_less(&mut self, how: &How, z: usize, turns: &[RawTurn]) -> Option<Vec<bool>> {
+        let d = self.depth - 1;
+        let more = spared(&self.live, d, z, turns, how.ends);
+        let (mut lists, mut mores): ([&[RawTurn]; 2], [&[f64]; 2]) = ([&[]; 2], [&[]; 2]);
+        (lists[z], mores[z]) = (turns, &more);
+        let j = self.live.judge(d, self.worths[d as usize - 1], lists, how.margin, mores, how.ahead, Some(&again(&self.kept)))?;
+        Some(costly(&j[z], turns))
     }
 
     /// Tells the search what stands. `new`: a tick deeper than the last time.

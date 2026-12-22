@@ -63,7 +63,7 @@ fn main() {
                 }
                 up.push(json!({ "ticks": d, "gives_up": gives, "ends": live.ends(d, 0, &turns) }));
             }
-            writeln!(file, "{}", json!({ "map": map, "game": v["game"], "tick": s.tick, "x": x, "sight": v["sight"], "got": v["ticks"], "hp": s.fighters.each_ref().map(|f| f.hp), "was": v["was"], "now": v["now"], "by": up })).and_then(|_| file.flush()).expect("cannot write");
+            writeln!(file, "{}", json!({ "map": map, "book": v["book"], "value": v["value"], "game": v["game"], "tick": s.tick, "x": x, "sight": v["sight"], "got": v["ticks"], "hp": s.fighters.each_ref().map(|f| f.hp), "was": v["was"], "now": v["now"], "by": up })).and_then(|_| file.flush()).expect("cannot write");
             continue;
         }
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
