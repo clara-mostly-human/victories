@@ -88,6 +88,9 @@ pub struct WaveHow {
     pub first: u32,
     /// waves in one hand-over, while nobody else wants the GPU: it stands still between two hand-overs, and not between two waves of one
     pub several: u32,
+    /// short steps that don't need each other share a stage: a wave begins beside the end of the one before, and what the Neural Engine
+    /// needs beside other steps. (A stage is a wait for the whole GPU: some 10 microseconds, of 400 to 1,000 a wave.)
+    pub lap: bool,
     /// two waves at once: while one has its positions worked out the next one goes down the tree (`wave.h`)
     pub both: bool,
     /// ... and into how many pieces the wide steps are cut for that, to run beside a level each: the new places in the store, the
@@ -114,15 +117,16 @@ pub struct WaveHow {
     pub ring: u32,
     pub known: u32,
 }
-/// What a line costs that is dropped, against one that ends at a new position: only the way down (a guess, for `Waves::toll`).
-const DROPPED: f64 = 0.05;
+/// What a line costs that is dropped, against one that ends at a new position: next to nothing (the live mini, Dec 22: 0.19 ms a
+/// wave, 0.27 microseconds a new line, and the same whether 8,192 or 32,768 were asked for). For `Waves::toll`.
+const DROPPED: f64 = 0.005;
 
 impl WaveHow {
     /// Room for `nodes` positions, of which about two in five get lists.
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.1, first: 32, several: 2, both: false, pieces: [1, 2, 4, 4], cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 2, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.1, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 2, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -148,55 +152,67 @@ pub(crate) struct Do { pub(crate) what: What, pub(crate) wave: u32, pub(crate) l
 /// The steps of a hand-over: those of a stage run at the same time, and each stage after the one before it. `asks`: its waves; with
 /// `half` the first of them has gone down the tree in the hand-over before. With `WAsk::both` the last one is left like that, but
 /// for `close`, which has only that one.
-pub(crate) fn stages(asks: &[WAsk], half: bool, close: bool) -> Vec<Vec<Do>> {
+/// `lap`: `WaveHow::lap`.
+pub(crate) fn stages(asks: &[WAsk], half: bool, close: bool, lap: bool) -> Vec<Vec<Do>> {
     let down = |k: usize| -> Vec<Do> { std::iter::once(Do { what: What::Open, wave: k as u32, level: 0 }).chain((0..asks[k].levels).map(|level| Do { what: What::Split, wave: k as u32, level })).collect() };
     let walk = |k: usize| Do { what: What::Walk, wave: k as u32, level: 0 };
-    let rest = |k: usize| -> Vec<Do> {
+    let rest = |k: usize| -> Vec<Vec<Do>> {
         let (a, mut v) = (&asks[k], Vec::new());
-        let mut put = |what: What, pieces: u32| for p in 0..pieces { v.push(Do { what, wave: k as u32, level: if pieces > 1 { p | pieces << 16 } else { 0 } }); };
+        let mut put = |what: What, pieces: u32| for p in 0..pieces { v.push(vec![Do { what, wave: k as u32, level: if pieces > 1 { p | pieces << 16 } else { 0 } }]); };
         put(What::Next, 1);
         put(What::Grow, a.pieces[0]);
         put(What::Lists, a.pieces[1]);
         put(What::Show, 1);
         put(What::Leaf, a.pieces[2]);
-        if a.away > 0 { put(What::Send, 1); }
         put(What::First, 1);
         put(What::Second, 1);
         put(What::Third, 1);
         put(What::Back, a.pieces[3]);
         put(What::Up, 1);
+        // (the boards for the Neural Engine are none of those that the network is at)
+        if a.away > 0 {
+            let (send, at) = (Do { what: What::Send, wave: k as u32, level: 0 }, v.iter().position(|s| s[0].what == What::First).unwrap());
+            if lap { v[at].push(send) } else { v.insert(at, vec![send]) }
+        }
         v
     };
     // the second half of one wave beside the first half of the next
     let pair = |r: Option<usize>, d: Option<usize>| -> Vec<Vec<Do>> {
-        let (r, mut all) = (r.map_or(Vec::new(), rest), Vec::new());
+        let mut all = r.map_or(Vec::new(), rest);
         // (who goes on alone has to find the lists of the wave before, and its new positions; `wave.h` says why the levels need not)
-        let there = r.iter().rposition(|s| s.what == What::Leaf).map_or(0, |i| i + 1);
+        let there = all.iter().rposition(|s| s[0].what == What::Leaf).map_or(0, |i| i + 1);
         let d = d.map_or(Vec::new(), |k| {
             let v = down(k);
             let at = v.len().max(there);
             v.into_iter().enumerate().chain(std::iter::once((at, walk(k)))).collect()
         });
-        for (i, s) in d.into_iter().chain(r.into_iter().enumerate()) {
+        for (i, s) in d {
             if all.len() <= i { all.resize(i + 1, Vec::new()); }
             all[i].push(s);
         }
         all
     };
-    let mut all: Vec<Vec<Do>> = if asks[0].both == 0 {
-        (0..asks.len()).flat_map(|k| down(k).into_iter().chain([walk(k)]).chain(rest(k))).map(|s| vec![s]).collect()
+    let mut all: Vec<Vec<Do>> = Vec::new();
+    if asks[0].both == 0 {
+        for k in 0..asks.len() {
+            let mut v = down(k).into_iter();
+            // (a wave begins while what came back in the one before is put into the tree: it needs next to nothing of that)
+            match all.last_mut() { Some(up) if lap => up.extend(v.next()), _ => all.push(v.next().into_iter().collect()) }
+            all.extend(v.chain([walk(k)]).map(|s| vec![s]).chain(rest(k)));
+        }
     } else if close {
-        pair(Some(0), None)
+        all = pair(Some(0), None);
     } else {
         let first = if half { None } else { Some(pair(None, Some(0))) };
-        first.into_iter().chain((1..asks.len()).map(|k| pair(Some(k - 1), Some(k)))).flatten().collect()
+        all = first.into_iter().chain((1..asks.len()).map(|k| pair(Some(k - 1), Some(k)))).flatten().collect();
     };
     if asks[0].late > 0 {
-        let (late, mend) = (Do { what: What::Late, wave: 0, level: 0 }, Do { what: What::Mend, wave: 0, level: 0 });
-        if asks[0].both == 0 { all.splice(0..0, [vec![late], vec![mend]]); } else {
+        // The Neural Engine's answers come beside the first two steps: a stage of their own is a wait for the whole GPU.
+        let [late, mend] = [What::Late, What::Mend].map(|what| Do { what, wave: 0, level: 0 });
+        if lap || asks[0].both != 0 {
             all[0].push(late);
             all[1].push(mend);
-        }
+        } else { all.splice(0..0, [vec![late], vec![mend]]); }
     }
     all
 }
@@ -1017,8 +1033,11 @@ pub struct Slow<'a> {
     /// For holding the GPU's tree against this one: what its network said of each board, by the board's name (`GSeen`), in place
     /// of this processor's own. A board that is not there is a fault.
     pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
-    /// A Neural Engine in play: a wave may fill so many of its places, and their answers are there so many waves later.
+    /// A Neural Engine in play: a hand-over may fill so many of its places, and their answers are there so many hand-overs later.
     pub engine: Option<(usize, u32)>,
+    /// waves in a hand-over, at most
+    pub several: u32,
+    lap: bool,
     /// For tests: while this is set nothing comes back, as from a GPU that fell silent.
     pub silent: Option<&'static std::sync::atomic::AtomicBool>,
     of_8: u8,
@@ -1040,7 +1059,7 @@ impl<'a> Slow<'a> {
             maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
             nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
             boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, silent: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0, half: None,
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, several: 1, lap: how.lap, silent: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0, half: None,
         }
     }
 }
@@ -1086,19 +1105,21 @@ impl Slow<'_> {
             // (the engine takes the boards of all searches in turn, so what one has there at once is its part)
             let room = PLACES * self.of_8.min(8) as usize / 8;
             let mut there = self.due.iter().filter(|d| **d != 0).count();
+            let mut to = 0;
             for p in 0..PLACES {
                 if self.due[p] != 0 && (self.due[p] <= self.wave || asks[0].width == 0) && (asks[0].late as usize) < PLACES_MOST {
                     let n = asks[0].late as usize;
                     (asks[0].from[n], asks[0].late) = (p as u32, n as u32 + 1);
-                } else if last > 0 && self.due[p] == 0 && asks[last - 1].width != 0 && there < room && (asks[last - 1].away as usize) < most.min(PLACES_MOST) {
+                } else if last > 0 && self.due[p] == 0 && asks[last - 1].width != 0 && there < room && to < most.min(PLACES_MOST) {
                     there += 1;
-                    let a = &mut asks[last - 1];
+                    let a = &mut asks[to % last];
+                    to += 1;
                     (a.into[a.away as usize], a.away) = (p as u32, a.away + 1);
                     self.due[p] = self.wave + late;
                 }
             }
         }
-        for stage in stages(&asks, half, close) {
+        for stage in stages(&asks, half, close, self.lap) {
             for s in &stage {
                 match s.what {
                     What::First => self.read_new(),
@@ -1126,6 +1147,7 @@ impl Sea for Slow<'_> {
     fn store(&mut self) -> Store<'_> { Store { cfg: &mut self.cfg, count: &mut self.count, nodes: &mut self.nodes, pos: &mut self.pos, acts: &mut self.acts, kids: &mut self.kids, boards: &mut self.boards, fresh: &mut self.fresh } }
     fn tables(&mut self) -> &mut Tables { &mut self.maps[self.now].1 }
     fn aims(&mut self) -> &mut GAims { &mut self.aim }
+    fn several(&self) -> u32 { self.several }
     fn go(&mut self, ask: &WAsk, plant: bool) {
         let now = self.count.now;
         let asks: Vec<WAsk> = self.half.take().into_iter().chain((1..=ask.waves).map(|k| WAsk { now: now.wrapping_add(k), ..*ask })).collect();
