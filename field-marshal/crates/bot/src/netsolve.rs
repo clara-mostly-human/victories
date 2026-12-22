@@ -3,7 +3,8 @@
 //!
 //! For a position the store does not have. It is solved a tick at a time, each time with more to
 //! choose from, until the time is up; the deepest solve that finished is the answer:
-//!   1 tick  every turn of both, shots ahead of the other included;
+//!   1 tick  the turns the network likes best, then every turn of both, shots ahead of the other
+//!           included;
 //!   2 ticks the turns the network likes best and those that did best a tick shallower, first
 //!           a few of them, then more;
 //!   3 ticks the same again.
@@ -12,14 +13,16 @@
 //! played: from the best guess of both, whatever does better against the other's mix is put in
 //! until nothing does. A position met again is not read again.
 
-use crate::storeplay::solver::{lp_game, turns as solver_turns};
+use crate::storeplay::solver::lp_game;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
 use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet};
 use victris_engine::pvsearch::same_position;
-use victris_engine::turn::RawTurn;
+use victris_engine::geom::DIR_VEC;
+use victris_engine::rules::AttackKind;
+use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
 
 /// A better answer that wins less than this (of -1 lost to 1 won) is not looked for.
@@ -29,7 +32,7 @@ const TOGETHER: usize = 16;
 const PARTS: usize = 64;
 
 /// How wide each solve is: ticks, turns of each fighter now, turns of each fighter inside.
-pub const STAGES: [(u32, usize, usize); 9] = [(1, 0, 0), (2, 8, 6), (2, 16, 8), (2, 24, 12), (3, 6, 5), (3, 8, 6), (3, 12, 8), (3, 16, 10), (3, 24, 12)];
+pub const STAGES: [(u32, usize, usize); 10] = [(1, 16, 0), (1, 0, 0), (2, 8, 6), (2, 16, 8), (2, 24, 12), (3, 6, 5), (3, 8, 6), (3, 12, 8), (3, 16, 10), (3, 24, 12)];
 
 pub struct Asked<'a> {
     /// the turns to choose from (those the store says are equally good); None: all
@@ -212,12 +215,14 @@ impl<'a> Kit<'a> {
             let mut all = std::mem::take(&mut d.turns);
             turns_full(self.e, s, f, &[None; 3], self.corner, &mut all);
             if led && all.len() > 1 {
-                let mut more = Vec::with_capacity(256);
-                solver_turns(self.e, s, f, 3, &mut more);
-                for t in more {
-                    if !all.contains(&t) {
-                        all.push(t);
+                // each shot at the other also at the tiles it can step to
+                let at = s.fighters[1 - f].pos;
+                for t in all.clone() {
+                    let AttackIn::Named { attack, target: TargetIn::Tile(p) } = t.attack else { continue };
+                    if p != at || !matches!(self.e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }) {
+                        continue;
                     }
+                    all.extend(DIR_VEC.iter().map(|v| [at[0] + v[0], at[1] + v[1]]).filter(|q| !self.e.map.is_wall(*q) && *q != s.fighters[f].pos).map(|q| t.with_attack(attack, q)));
                 }
             }
             let mut l: Vec<(RawTurn, f32)> = all.iter().map(|t| (*t, 0.0)).collect();
@@ -357,8 +362,14 @@ pub fn solve_by(e: &Engine, net: &PvNet, s: &State, x: usize, ask: &Asked, stage
     let [mut ours, theirs] = k.lists(&mut desks[0], s, true);
     if let Some(among) = ask.among.filter(|l| !l.is_empty()) {
         ours.retain(|t| among.contains(&t.0));
-        let more: Vec<RawTurn> = among.iter().filter(|t| !ours.iter().any(|o| o.0 == **t)).copied().collect();
-        ours.extend(more.into_iter().map(|t| (t, f32::MIN)));
+        // (the store's lists name every aim that differs; one of a kind stands for the rest)
+        let mut kinds: Vec<usize> = ours.iter().map(|o| class_of(&o.0)).collect();
+        for t in among {
+            if !kinds.contains(&class_of(t)) {
+                kinds.push(class_of(t));
+                ours.push((*t, f32::MIN));
+            }
+        }
     }
     let mut best: Option<Solve> = None;
     // every turn's worth against the other's mix in the last solve, best first: ours, theirs

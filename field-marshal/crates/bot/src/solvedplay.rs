@@ -192,10 +192,15 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
                 (Some(Some(l)), "store-equal")
             }
             Equals::All => (Some(None), "store-free"),
+            // (worth nothing over 7 ticks, and which turns lose nothing over 5 or 6 is known)
+            Equals::Unknown if nothing && f.mix.len() == 1 && matches!(&f.hint, Some((_, Equals::These(l))) if !l.is_empty()) => match &f.hint {
+                Some((_, Equals::These(l))) => (Some(Some(l.clone())), "store-free"),
+                _ => (None, "store"),
+            },
             Equals::Unknown if nothing && f.mix.len() == 1 => (Some(None), "store-free"),
             Equals::Unknown => (None, "store"),
         };
-        let unsure = note == "store-free" && f.equals == Equals::Unknown;
+        let unsure = note == "store-free" && f.equals == Equals::Unknown && f.hint.is_none();
         let from = Instant::now();
         let chosen = among.and_then(|l| live(l.as_deref(), if unsure { CHECK_MS } else { 0 }));
         let mut play = Play { turn: f.draw(u), worth: f.worth as f64, note, reads: 0, theirs: Vec::new() };

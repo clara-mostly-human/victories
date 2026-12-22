@@ -74,9 +74,8 @@ fn main() {
     let (mut n, mut reads, mut secs, mut bad, mut checked) = (0, 0u64, 0.0, 0, 0);
     for l in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()).skip(skip).take(count) {
         let v: serde_json::Value = serde_json::from_slice(l).expect("a line");
-        let (e, s) = maps.iter().find_map(|e| marshal::situation::from_json(e, &v["state"]).map(|s| (e, s))).expect("a situation of our maps");
+        let (e, s) = maps.iter().filter(|e| e.map.name == net.map).find_map(|e| marshal::situation::from_json(e, &v["state"]).map(|s| (e, s))).expect("a situation of the network's map");
         let x = v["us"].as_u64().unwrap() as usize;
-        assert_eq!(e.map.name, net.map, "the network is for another map");
         let ask = Asked { among: None, until: Instant::now() + Duration::from_millis(ms), threads, most: 9 };
         let mut at = 0;
         let mut told = Vec::new();

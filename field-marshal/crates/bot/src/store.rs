@@ -243,17 +243,14 @@ const STRIDE: usize = 256;
 /// few of them, and a record is rewritten only a few times however large the store grows.
 const GROW: usize = 3;
 
-fn top(key: &[u8]) -> u64 {
-    u64::from_be_bytes(key[..8].try_into().unwrap())
-}
-
-/// One sorted file of records. It stays on disk; memory holds the first 8 bytes of every
-/// `STRIDE`-th fingerprint, so a lookup reads one block.
+/// One sorted file of records. It stays on disk; memory holds every `STRIDE`-th fingerprint, so
+/// a lookup reads one block. (Whole fingerprints: the records of one answer differ only in the
+/// last bytes, and one with many equal turns fills several blocks.)
 struct Run {
     path: PathBuf,
     file: File,
     count: usize,
-    index: Vec<u64>,
+    index: Vec<u128>,
 }
 
 impl Run {
@@ -270,16 +267,16 @@ impl Run {
         }
         let count = (len - 16) / RECORD;
         let mut index = Vec::with_capacity(count / STRIDE + 1);
-        let mut k = [0u8; 8];
+        let mut k = [0u8; 16];
         for i in (0..count).step_by(STRIDE) {
             file.read_exact_at(&mut k, (16 + i * RECORD) as u64)?;
-            index.push(u64::from_be_bytes(k));
+            index.push(u128::from_be_bytes(k));
         }
         Ok(Some(Run { path: path.to_path_buf(), file, count, index }))
     }
 
-    /// The record with this fingerprint in block `b`, and whether the block starts after it.
-    fn in_block(&self, b: usize, want: &[u8; 16]) -> io::Result<(Option<[u8; RECORD]>, bool)> {
+    /// The record with this fingerprint in block `b`.
+    fn in_block(&self, b: usize, want: &[u8; 16]) -> io::Result<Option<[u8; RECORD]>> {
         let first = b * STRIDE;
         let n = STRIDE.min(self.count - first);
         let mut buf = [0u8; STRIDE * RECORD];
@@ -290,25 +287,20 @@ impl Run {
             match buf[mid * RECORD..mid * RECORD + 16].cmp(&want[..]) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return Ok((Some(buf[mid * RECORD..(mid + 1) * RECORD].try_into().unwrap()), false)),
+                std::cmp::Ordering::Equal => return Ok(Some(buf[mid * RECORD..(mid + 1) * RECORD].try_into().unwrap())),
             }
         }
-        Ok((None, buf[..16] > want[..]))
+        Ok(None)
     }
 
     fn find(&self, want: &[u8; 16]) -> Option<[u8; RECORD]> {
         if self.count == 0 {
             return None;
         }
-        // the last block whose first fingerprint does not come after this one (by its first 8
-        // bytes; where those tie, the block before is looked at too)
-        let b = self.index.partition_point(|k| *k <= top(want)).saturating_sub(1);
+        // the last block whose first fingerprint does not come after this one
+        let b = self.index.partition_point(|k| *k <= u128::from_be_bytes(*want)).checked_sub(1)?;
         // a read that fails is a miss: the situation is then solved, never answered wrongly
-        match self.in_block(b, want) {
-            Ok((Some(r), _)) => Some(r),
-            Ok((None, true)) if b > 0 => self.in_block(b - 1, want).ok().and_then(|r| r.0),
-            _ => None,
-        }
+        self.in_block(b, want).ok().flatten()
     }
 
     /// Its records in order, read from the start.
@@ -652,6 +644,23 @@ mod tests {
         // packed under one mirror and unpacked under none, a step east is a step west
         let w = pack(&RawTurn::step(2).with_attack(0, [13, 7]), [10, 7], Sym([-1, 0, 0, 1])).unwrap();
         assert_eq!(unpack(w, [10, 7], Sym([1, 0, 0, 1])), RawTurn::step(6).with_attack(0, [7, 7]));
+    }
+
+    /// An answer with more equal turns than a block of the index holds, among many others.
+    #[test]
+    fn a_long_answer_is_found_whole() {
+        let path = std::env::temp_dir().join(format!("long-{}.store", std::process::id()));
+        let long = Answer { depth: 5, worth: 0.0, moves: (0..1500u32).map(|i| (i, if i == 0 { 1.0 } else { 0.0 })).collect(), cut: false, sure: Sure::Listed, kill: false };
+        let short = Answer { depth: 5, worth: 2.0, moves: vec![(7, 1.0)], cut: false, sure: Sure::Unknown, kill: true };
+        let key = |i: u128| i << 64 | 99;
+        let all: Vec<(u128, &Answer)> = (0..2000u128).map(|i| (key(i), if i % 700 == 300 { &long } else { &short })).collect();
+        Store::write_all(&path, all.iter().copied()).unwrap();
+        let s = Store::open(&path).unwrap();
+        for (k, a) in &all {
+            assert_eq!(s.get(*k).as_ref(), Some(*a), "answer {}", k >> 64);
+        }
+        assert!(s.get(key(5) + 1).is_none() && s.get(3).is_none() && s.get(u128::MAX).is_none());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -7,7 +7,9 @@ use victris_engine::geom::P;
 use victris_engine::state::{Area, Projectile, NO_BUFF};
 use victris_engine::{Engine, FState, State};
 
-/// `None` when anything is missing or not of this map and these rules, or the match is over.
+/// `None` when anything is missing or cannot be of this map and these rules, or the match is over.
+/// The JSON does not name its map, and columns-21 and pillars-21 have the same pads: whoever keeps
+/// a situation has to keep the map's name with it.
 pub fn from_json(e: &Engine, v: &Value) -> Option<State> {
     let int = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).map(|n| n as i32);
     let yes = |v: &Value, k: &str| v.get(k).and_then(Value::as_bool);
@@ -31,6 +33,9 @@ pub fn from_json(e: &Engine, v: &Value) -> Option<State> {
     for (f, v) in s.fighters.iter_mut().zip(fighters) {
         let cd = v.get("cooldowns")?;
         f.pos = two(v, "pos")?;
+        if e.map.is_wall(f.pos) {
+            return None;
+        }
         f.hp = int(v, "hp")?;
         let state = v.get("state")?.as_str()?;
         f.state = [FState::Idle, FState::Dashing, FState::Recovering, FState::Stunned, FState::Dead].into_iter().find(|k| k.name() == state)?;

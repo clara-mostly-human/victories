@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 use std::time::{Instant, SystemTime};
-use victris_engine::geom::P;
-use victris_engine::turn::RawTurn;
+use victris_engine::geom::{DIR_VEC, P};
+use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
 
 /// Seconds between two looks at whether the file on disk has been replaced by a newer one.
@@ -56,6 +56,8 @@ pub struct Found {
     /// the solved turns with their odds (they add up to 1 but for rounding)
     pub mix: Vec<(RawTurn, f32)>,
     pub equals: Equals,
+    /// where `equals` is not known: what a shallower answer says, and of how many ticks
+    pub hint: Option<(u32, Equals)>,
 }
 
 impl Found {
@@ -69,6 +71,19 @@ impl Found {
             }
         }
         self.mix.last().map_or(RawTurn::IDLE, |m| m.0)
+    }
+}
+
+/// The turn as it is sent from `o`: to the solver an attack at the very tile the fighter steps to is
+/// none at all (the engine refuses it and the weapon stays ready), so it is left out.
+fn sent(t: RawTurn, o: P) -> RawTurn {
+    let end = match (t.dash, t.mv) {
+        (DirIn::None, DirIn::Dir(d)) => [o[0] + DIR_VEC[d as usize][0], o[1] + DIR_VEC[d as usize][1]],
+        _ => o,
+    };
+    match t.attack {
+        AttackIn::Named { target: TargetIn::Tile(p), .. } if p == end => RawTurn { attack: AttackIn::None, ..t },
+        _ => t,
     }
 }
 
@@ -151,7 +166,7 @@ impl Book {
         self.look_again();
         let win = window(e);
         let open = self.open.read().unwrap_or_else(|p| p.into_inner());
-        (self.least..=self.most).rev().find_map(|d| {
+        let at = |d: u32| -> Option<Found> {
             let (key, sym): (u128, Sym) = win.key(s, x, d);
             let a = open.store.get(key)?;
             if !a.kill && win.deadly(s, d) != [false; 2] {
@@ -159,14 +174,19 @@ impl Book {
                 return None;
             }
             let o: P = s.fighters[x].pos;
-            let mix = a.mix(o, sym);
+            let mix: Vec<(RawTurn, f32)> = a.mix(o, sym).into_iter().map(|m| (sent(m.0, o), m.1)).collect();
             let equals = match a.sure {
                 Sure::Unknown => Equals::Unknown,
-                Sure::Listed => Equals::These(a.equals(o, sym)),
+                Sure::Listed => Equals::These(a.equals(o, sym).into_iter().map(|t| sent(t, o)).collect()),
                 Sure::All => Equals::All,
             };
-            (!mix.is_empty()).then_some(Found { depth: a.depth as u32, worth: a.worth, mix, equals })
-        })
+            (!mix.is_empty()).then_some(Found { depth: a.depth as u32, worth: a.worth, mix, equals, hint: None })
+        };
+        let mut found = (self.least..=self.most).rev().find_map(at)?;
+        if found.equals == Equals::Unknown {
+            found.hint = (self.least..found.depth).rev().filter_map(at).map(|f| (f.depth, f.equals)).find(|h| h.1 != Equals::Unknown);
+        }
+        Some(found)
     }
 
     /// The position's name in the store for each depth looked for, the deepest first: for a list

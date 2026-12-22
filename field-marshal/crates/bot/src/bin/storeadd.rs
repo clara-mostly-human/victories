@@ -74,10 +74,13 @@ struct Maps {
 }
 
 impl Maps {
-    /// The engine a situation belongs to: its pads say which map it is.
-    /// It has to read back the same, so that nothing of it is lost on the way.
-    fn of(&self, v: &Value) -> Result<(&Engine, State), &'static str> {
-        let (e, s) = self.all.iter().find_map(|(e, _)| marshal::situation::from_json(e, v).map(|s| (e, s))).ok_or("a situation that is not of our maps")?;
+    /// The situation `v` on the map `name`. A situation does not say which map it is of, and two
+    /// of ours have the same pads: the line has to say (`map`), or else the file's name. It has
+    /// to read back the same, so that nothing of it is lost on the way.
+    fn of(&self, v: &Value, name: Option<&str>) -> Result<(&Engine, State), &'static str> {
+        let name = name.ok_or("neither the line nor the file's name says which map")?;
+        let e = self.all.iter().map(|m| &m.0).find(|e| e.map.name == name).ok_or("a map that is not ours")?;
+        let s = marshal::situation::from_json(e, v).ok_or("a situation that is not of its map")?;
         if marshal::situation::to_json(e, &s) != *v {
             return Err("a situation that does not read back the same");
         }
@@ -107,8 +110,10 @@ struct Read1 {
     found: Vec<(u128, Answer)>,
 }
 
-fn lines_of(maps: &Maps, bytes: &[u8], games: &HashMap<String, PathBuf>, least: u32) -> Read1 {
+fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathBuf>, least: u32) -> Read1 {
     let mut out = Read1::default();
+    let of_file = MAPS.iter().copied().filter(|m| file.contains(m.trim_end_matches("-21"))).collect::<Vec<_>>();
+    let of_file = if of_file.len() == 1 { Some(of_file[0]) } else { None };
     let wins: Vec<Window> = maps.all.iter().map(|(e, _)| Window::new(e)).collect();
     let mut met: HashMap<String, Option<(usize, Vec<State>)>> = HashMap::new();
     for l in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -119,7 +124,7 @@ fn lines_of(maps: &Maps, bytes: &[u8], games: &HashMap<String, PathBuf>, least: 
             // solved with a kill counted as winning
             let kill = v.get("kill").is_some_and(|k| k.as_bool() == Some(true) || k.as_f64().is_some_and(|k| k > 0.0));
             let (e, s) = match v.get("state") {
-                Some(st) => maps.of(st)?,
+                Some(st) => maps.of(st, v.get("map").and_then(Value::as_str).or(of_file))?,
                 None => {
                     let g = v["g"].as_str().ok_or("no game")?;
                     let t = v["t"].as_i64().ok_or("no tick")? as usize;
@@ -179,13 +184,24 @@ fn lines_of(maps: &Maps, bytes: &[u8], games: &HashMap<String, PathBuf>, least: 
                     add(d, a["worth"].as_f64().ok_or("no worth")?, mixes, [sure("ties_us", &lists[0]), sure("ties_them", &lists[1])])?;
                 }
             } else {
+                // --ties: a row of its own with the places of the equally good turns in `turns`
+                let lists = v.get("turns").and_then(|t| Some([t.get(0)?.as_array()?.clone(), t.get(1)?.as_array()?.clone()])).unwrap_or_default();
+                let sure = |d: u64, k: &str, l: &[Value]| -> Option<Option<Vec<RawTurn>>> {
+                    let r = v["rows"].as_array()?.iter().find(|r| r.get("ties").and_then(Value::as_u64) == Some(d))?;
+                    match r.get(k)? {
+                        Value::String(t) if t == "all" => Some(None),
+                        Value::Array(t) if !l.is_empty() && t.len() == l.len() => Some(None),
+                        Value::Array(t) => Some(Some(t.iter().map(|t| turn_of(t, l, e)).collect::<Option<Vec<_>>>()?)),
+                        _ => None,
+                    }
+                };
                 for r in v["rows"].as_array().ok_or("no rows")? {
                     let (Some(d), Some(worth)) = (r.get("d").and_then(Value::as_u64), r.get("worth").and_then(Value::as_f64)) else { continue };
                     if (d as u32) < least {
                         continue;
                     }
                     let mix = |k: &str| -> Option<Vec<(RawTurn, f32)>> { r[k].as_array()?.iter().map(|m| Some((RawTurn::from_json(m.get(0), &e.rules), m.get(1)?.as_f64()? as f32))).collect() };
-                    add(d as u32, worth, [mix("ours").ok_or("no turns")?, mix("theirs").ok_or("no turns")?], [None, None])?;
+                    add(d as u32, worth, [mix("ours").ok_or("no turns")?, mix("theirs").ok_or("no turns")?], [sure(d, "ours", &lists[0]), sure(d, "theirs", &lists[1])])?;
                 }
             }
             Ok(put)
@@ -254,7 +270,7 @@ fn main() {
                         let found = records(f, &bytes);
                         Read1 { lines: found.len(), found: found.into_iter().filter(|a| a.1.depth as u32 >= least).collect(), ..Default::default() }
                     } else {
-                        lines_of(&maps, &bytes, &games, least)
+                        lines_of(&maps, &bytes, &f.file_name().unwrap_or_default().to_string_lossy(), &games, least)
                     };
                     done.lock().unwrap().push((i, r));
                 });
