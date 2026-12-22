@@ -4,7 +4,9 @@
 //! decides over guesses while the opponent hides, and when the GPU falls silent the search without
 //! the setting takes over until it is back.
 //!
-//! (One test, because the counters and the stand-in are the process's.)
+//! It does not use a real GPU, and all searches go by a number of lines. (Only when a store is moved
+//! together still goes by the clock, so on a busy machine some runs play other games than the rest.)
+//! One test, because the counters and the stand-in are the process's.
 
 use marshal::arena::play;
 use marshal::gpuflow::{wait, COUNTS, SILENT, STAND_IN, STORES};
@@ -20,8 +22,19 @@ fn counts() -> [u64; 5] {
 #[test]
 fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
-    let dir = dir.to_str().unwrap();
-    let book = |flow: bool| Playbook::from_json("test", &json!({ "tree_ms": 5000, "tree_iters": 200, "tree_pv_dir": dir, "tree_pv_gpu_dir": dir, "tree_pv_fog_ticks": 10, "tree_pv_lead": 64, "tree_pv_ponder": 60, "tree_pv_nodes": 2000, "tree_pv_flight": 64, "tree_pv_flow": flow, "tree_pv_flow_nodes": 10_000, "tree_pv_flow_waiting": 64, "tree_pv_flow_out": 3, "tree_pv_flow_least": 0.5 }));
+    let nets = dir.to_str().unwrap();
+    // The GPU's networks in a folder of their own that is still empty when the reader of a real GPU
+    // (`marshal::gpu`) looks into it: on a Mac it would play the ticks without this search.
+    let gpu = std::env::temp_dir().join(format!("pvflow-{}", std::process::id()));
+    std::fs::create_dir_all(&gpu).unwrap();
+    let dir = gpu.to_str().unwrap();
+    assert_eq!(marshal::gpu::wait(dir), 0);
+    for map in ["columns-21", "pillars-21", "arena-21"] {
+        std::fs::copy(format!("{nets}/{map}.json"), gpu.join(format!("{map}.json"))).unwrap();
+    }
+    // (while it waits for the next tick the bot runs up to 512 lines in slices of 5 ms, more by their number;
+    // `hard_ms` is for the rules that play when the opponent has been out of sight for long)
+    let book = |flow: bool| Playbook::from_json("test", &json!({ "tree_ms": 5000, "hard_ms": 60_000, "tree_iters": 200, "tree_pv_dir": nets, "tree_pv_gpu_dir": dir, "tree_pv_fog_ticks": 10, "tree_pv_lead": 64, "tree_pv_ponder": 520, "tree_pv_nodes": 2000, "tree_pv_flight": 64, "tree_pv_flow": flow, "tree_pv_flow_nodes": 10_000, "tree_pv_flow_waiting": 64, "tree_pv_flow_out": 3, "tree_pv_flow_least": 0.0 }));
     let (with, without) = (book(true), book(false));
     STAND_IN.store(true, Relaxed);
     STORES.store(2, Relaxed);
@@ -32,6 +45,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     assert_eq!((g.mismatches, counts()), (0, [0; 5]), "the setting is off");
     pv_forget();
     assert_eq!(wait(dir, book(true).flow_ways()), 3, "a network for each map");
+    std::fs::remove_dir_all(&gpu).unwrap();
 
     let hidden = PV_GUESS_STATS[0].load(Relaxed);
     for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
@@ -44,7 +58,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
         let [searches, kept, lines, waiting, lost] = [0, 1, 2, 3, 4].map(|i| after[i] - before[i]);
         println!("{map}: {} ticks, winner {:?}; {searches} searches, {kept} went on from a kept tree, {lines} lines and {waiting} while waiting", g.ticks, g.winner);
         assert_eq!((g.mismatches, lost), (0, 0));
-        assert!(searches as i32 > g.ticks / 2 && kept > 10 && waiting >= 60 * kept, "{map}: the games were not played by this search, or it kept no tree");
+        assert!(searches as i32 > g.ticks / 2 && kept > 10 && waiting >= 520 * kept, "{map}: the games were not played by this search, or it kept no tree");
         // (a guess with next to none of the weight gets a line or two)
         assert!(lines <= 200 * searches && lines > 50 * searches, "{map}: {lines} lines in {searches} searches of up to 200");
         assert!(pv_kept().0 + pv_kept().1 <= 4 && pv_kept().0 + pv_kept().1 > 0);
