@@ -122,6 +122,43 @@ inline int fl_tick(thread const Ctx& c, thread const Win& W, thread Fl& q, threa
     return 0;
 }
 
+#ifdef WAVE
+// A shot that was in the air before the tick, one tick on (as `fly_new`).
+inline int fly_on(thread Ctx& c, thread GProj& p, thread int& hit) {
+    Fl q;
+    int2 at[7];
+    int n = 0;
+    if (!fl_of(c, *c.win, p, q)) {
+        c.flags |= F_RAY;
+        return 0;
+    }
+    int end = fl_tick(c, *c.win, q, at, n);
+    if (end == 2) {
+        c.flags |= F_RAY;
+        return 0;
+    }
+    for (int k = 0; k < n; k++) {
+        if (stops_on(c, p.owner, at[k].x, at[k].y, hit)) return 0;
+    }
+    if (end == 1) return 0;
+    if (n > 0) {
+        p.px = at[n - 1].x;
+        p.py = at[n - 1].y;
+    }
+    if (q.k == 0) {
+        p.px = q.ox;
+        p.py = q.oy;
+    }
+    p.ox = q.ox;
+    p.oy = q.oy;
+    p.tx = q.ox + q.dx;
+    p.ty = q.oy + q.dy;
+    p.traveled = q.k * c.win->w->speed * (int)SUB;
+    p.bounces_left = q.bounces;
+    return 1;
+}
+#endif
+
 inline int uses(int wait, int every, int d) { return wait >= d ? 0 : 1 + (d - 1 - wait) / imax_(every, 1); }
 inline int powered(thread const Ctx& c, int v) {
     return c.R->pickups_on && c.R->has_power ? v * c.R->power_num / c.R->power_den : v;
@@ -429,6 +466,11 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
     gather(c, W, l, radius, t, x, both[0]);
     gather(c, W, l, radius, t, 1 - x, both[1]);
     bool any_ = l.act || both[0].stir || both[1].stir;
+#ifdef WAVE
+    c.quiet = !any_;
+    c.loss[0] = c.loss[1] = 0;
+    c.heal[0] = c.heal[1] = 0;
+#endif
     bool touch = any_ && (l.act || l.meet);
     hadd(h, (long)((ulong)d | (ulong)iclamp(c.R->max_ticks - s.tick, 0, d) << 8 | (ulong)touch << 16));
     if (touch) {
@@ -478,6 +520,10 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
             gets = gets || (c.R->pad_kind[k] != 0 && cheb(c.R->pad_x[k], c.R->pad_y[k], s.f[o].px, s.f[o].py) <= it.far[d] && (s.pad_avail[k] || s.pad_respawn[k] - s.tick < d));
         }
         int most = runs > 0 || gets ? a.most[1] : a.most[0];
+#ifdef WAVE
+        c.loss[z] = most;
+        c.heal[z] = a.heals;
+#endif
         ulong hp = f.hp <= most || (a.heals > 0 && f.hp + w.heal * a.heals > c.R->max_hp) ? (ulong)imax_(f.hp, 0) + 1 : 0;
         ulong v = (ulong)me.step | (ulong)me.dash << 5 | (ulong)(me.can_gun ? me.gun : d) << 10 | (ulong)(me.can_burst ? me.burst : d) << 15 | (ulong)(me.can_frost ? me.frost : d) << 20;
         hadd(h, (long)(v | (ulong)runs << 25 | hp << 30 | (ulong)(long)wide << 40 | (ulong)(f.alive != 0) << 50 | (ulong)(f.invulnerable != 0) << 51));

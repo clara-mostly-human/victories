@@ -167,11 +167,11 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // same buffers. The kernels are compiled once for all the queues that use them.
 
 // (31 of them can be bound at a time)
-#define NBUF2 96
+#define NBUF2 128
 #define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86) || (w >= 88 && w <= 90) || (w >= 92 && w <= 95); }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86) || (w >= 88 && w <= 90) || w >= 92; }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -216,9 +216,16 @@ void* vlast_open(const char* src, const char* entries, char* err, size_t errlen)
                     put_err(err, errlen, e ? [e description] : @"compile failed");
                     return NULL;
                 }
+                // (NAME%: whole games in waves, `wave.metal`)
+                opts.preprocessorMacros = @{@"TP" : @8, @"WAVE" : @1};
+                id<MTLLibrary> lib3 = [dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opts error:&e];
+                if (!lib3) {
+                    put_err(err, errlen, e ? [e description] : @"compile failed");
+                    return NULL;
+                }
                 NSMutableArray* all = [NSMutableArray new];
                 for (NSString* name in [[NSString stringWithUTF8String:entries] componentsSeparatedByString:@","]) {
-                    id<MTLFunction> fn = [name hasSuffix:@"@"] ? [lib2 newFunctionWithName:[name substringToIndex:name.length - 1]] : [lib newFunctionWithName:name];
+                    id<MTLFunction> fn = [name hasSuffix:@"@"] ? [lib2 newFunctionWithName:[name substringToIndex:name.length - 1]] : [name hasSuffix:@"%"] ? [lib3 newFunctionWithName:[name substringToIndex:name.length - 1]] : [lib newFunctionWithName:name];
                     NSRange cut = [name rangeOfString:@"#"];
                     if (cut.length) {
                         if (!getenv("VLAST_TRY")) {

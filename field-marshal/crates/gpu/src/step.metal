@@ -220,6 +220,7 @@ struct Valid {
     int mv, dash, atk, tx, ty;
 };
 
+struct Win;
 struct Ctx {
     constant GRules* R;
     device const GSweep* sweeps;
@@ -241,6 +242,13 @@ struct Ctx {
     // was not), where it flies from, where it was aimed from, whether nothing can hit the other,
     // and what became of it: 1 it flies on (as `put` of those in the air), 2 it hit, 0 neither
     int who, shot, from[2], aim[2], safe, went, put;
+#ifdef WAVE
+    // the lines of shots; and what `print` found: the most each can lose in the ticks it is for (ours first),
+    // the pads that heal it, whether nothing at all can happen
+    thread const Win* win;
+    int loss[2], heal[2];
+    bool quiet;
+#endif
 };
 
 // A context with room for a state.
@@ -614,6 +622,9 @@ inline int fly_new(thread Ctx& c, thread GProj& p, thread int& hit) {
     return w.range ? 0 : 1;
 }
 
+#ifdef WAVE
+inline int fly_on(thread Ctx& c, thread GProj& p, thread int& hit);
+#endif
 inline int zone_radius_at(thread const Ctx& c, int tick) {
     int cx = c.R->cx, cy = c.R->cy, w = c.R->w, h = c.R->h;
     int full = imax_(imax_(cx, w - 1 - cx), imax_(cy, h - 1 - cy));
@@ -889,6 +900,19 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
             int hit = -1;
             int owner = c.s.p[j].owner;
             int dmg = c.s.p[j].damage;
+#ifdef WAVE
+            if (j < c.n_in) {
+                GProj p = c.s.p[j];
+                int still = fly_on(c, p, hit);
+                if (c.flags != 0) return;
+                if (still) {
+                    c.s.p[kept] = p;
+                    kept++;
+                } else if (hit >= 0) {
+                    damage(c, hit, hit_damage(dmg, c.R->armor), owner);
+                }
+            } else {
+#else
             if (j < c.n_in) {
                 device const GFlight& fl = c.flights[j];
                 if (fl.n_open < 0) {
@@ -909,6 +933,7 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
                     kept++;
                 }
             } else {
+#endif
                 GProj p = c.s.p[j];
                 int still = fly_new(c, p, hit);
                 if (c.flags != 0) return;

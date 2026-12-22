@@ -1167,20 +1167,21 @@ fn fewer(e: &Engine, s: &State, seat: usize, r: u32, l: &mut Vec<RawTurn>) {
             j += 1;
         }
         let p = from(&l[i]);
-        let mut near = vec![(f64::MAX, usize::MAX); ((2 * ring + 1) * (2 * ring + 1)) as usize];
+        let wide = ring.max(0);
+        let mut near = vec![(f64::MAX, usize::MAX); ((2 * wide + 1) * (2 * wide + 1)) as usize];
         for k in i..j {
             let AttackIn::Named { attack, target: TargetIn::Tile(q) } = l[k].attack else {
                 keep[k] = true;
                 continue;
             };
             if !matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }) {
-                keep[k] = (q[0] - you[0]).abs().max((q[1] - you[1]).abs()) <= ring;
+                keep[k] = (q[0] - you[0]).abs().max((q[1] - you[1]).abs()) <= wide;
                 continue;
             }
             let d = [(q[0] - p[0]) as f64, (q[1] - p[1]) as f64];
             let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
             for (z, near) in near.iter_mut().enumerate() {
-                let (x, y) = (z as i32 % (2 * ring + 1) - ring, z as i32 / (2 * ring + 1) - ring);
+                let (x, y) = (z as i32 % (2 * wide + 1) - wide, z as i32 / (2 * wide + 1) - wide);
                 let g = [(you[0] + x - p[0]) as f64, (you[1] + y - p[1]) as f64];
                 let along = (g[0] * d[0] + g[1] * d[1]) / n;
                 let off = if along < 0.0 { 1e6 } else { ((g[0] * d[1] - g[1] * d[0]) / n).abs() };
@@ -1197,6 +1198,34 @@ fn fewer(e: &Engine, s: &State, seat: usize, r: u32, l: &mut Vec<RawTurn>) {
         k += 1;
         keep[k - 1]
     });
+    // (`--few-ring -1`: not the nearest of the lines there are but the very shot at the tile the other is on)
+    if ring < 0 {
+        let gun = |t: &RawTurn| matches!(t.attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }));
+        // (a step onto that tile too: it goes off if the other stays and holds the step up)
+        for t in l.iter_mut().filter(|t| gun(t)) {
+            if let AttackIn::Named { target, .. } = &mut t.attack {
+                *target = TargetIn::Tile(you);
+            }
+        }
+        // (and the frost at that very tile: of throws that come to the same the list may have another)
+        let kind = |t: &RawTurn| match t.attack {
+            AttackIn::Named { attack, .. } => Some(attack as usize),
+            _ => None,
+        };
+        let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Area { .. }));
+        l.retain(|t| ice.is_none() || kind(t) != ice);
+        if let Some(n) = ice.filter(|n| r as i32 > e.rules.move_cooldown + 1 && s.fighters[seat].cd_attack[*n] == 0 && s.fighters[seat].state == FState::Idle) {
+            let AttackKind::Area { range, .. } = e.rules.attacks[n].kind else { unreachable!() };
+            let bare: Vec<RawTurn> = l.iter().filter(|t| t.attack == AttackIn::None).copied().collect();
+            for t in bare {
+                let p = from(&t);
+                if (p[0] - you[0]).abs().max((p[1] - you[1]).abs()) <= range && e.map.has_line_of_sight(p, you) {
+                    let at = l.iter().rposition(|k| feet(k) == t).unwrap();
+                    l.insert(at + 1, RawTurn { attack: AttackIn::Named { attack: n as u8, target: TargetIn::Tile(you) }, ..t });
+                }
+            }
+        }
+    }
 }
 
 /// The same with its parts, for two ticks and more: both are kept, and nothing is copied.
@@ -8054,7 +8083,7 @@ fn main() {
     BEST.store(num("--best", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     let few_side = num("--few-side", 0.0) as usize;
     FEW[0].store(if few_side == 3 { 3 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
-    FEW[1].store(num("--few-ring", 0.0) as usize, std::sync::atomic::Ordering::Relaxed);
+    FEW[1].store(num("--few-ring", 0.0) as i64 as usize, std::sync::atomic::Ordering::Relaxed);
     EVERY.store(num("--every", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     let grade = num("--grade", 0.0) as i32;
     let fighters_spec = opt("--fighters");
@@ -8211,6 +8240,7 @@ fn main() {
             }
             return;
         }
+        let gathered = std::sync::Mutex::new(Vec::<(String, State, usize, &'static Engine)>::new());
         let work = |side: Option<Side>| {
             let (of_gpu, beside) = (with_mills && side.is_some(), with_mills && side.is_none());
             if of_gpu {
@@ -8474,6 +8504,10 @@ fn main() {
                     continue;
                 }
                 let limit = std::cell::Cell::new(if beside { budget.min(tried) } else { budget });
+                    if num("--wave", 0.0) > 0.0 {
+                        gathered.lock().unwrap().push((stem.clone(), start.clone(), x, e));
+                        continue;
+                    }
                     if num("--waves", 0.0) > 0.0 {
                         let mut hints = HashMap::new();
                         let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last, kill: Default::default(), near: None, depth: max };
@@ -8957,6 +8991,36 @@ fn main() {
                     scope.spawn(|| work(None));
                 }
             });
+        }
+        #[cfg(feature = "gpu")]
+        if num("--wave", 0.0) > 0.0 {
+            // --wave N: whole games on the GPU in waves (`mill::wave`), N positions together
+            let all = std::mem::take(&mut *gathered.lock().unwrap());
+            for part in all.chunks(num("--wave", 0.0) as usize) {
+                let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
+                let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
+                let given: Vec<marshal::mill::wave::Given> = part.iter().zip(&wins).map(|(g, win)| marshal::mill::wave::Given { e: g.3, win, s: g.1.clone(), x: g.2 }).collect();
+                let ones = std::cell::RefCell::new(part.iter().zip(&wins).zip(&rules).map(|((g, win), rules)| Ctx { e: g.3, win, x: g.2, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules, games: &games }), kill: Default::default(), near: None, depth: 1 }).collect::<Vec<_>>());
+                let last = |i: usize, s: &State| one_tick(&mut ones.borrow_mut()[i], s).map_or(0.0, |w| w.v);
+                let lists = |i: usize, s: &State, seat: usize, r: u32| {
+                    let mut l = Vec::new();
+                    turns(part[i].3, s, seat, r, &mut l);
+                    l
+                };
+                let m = |name: &str, v: f64| (num(name, v) * 1e6) as usize;
+                let room = victris_gpu::wave::Room { nodes: m("--wave-nodes", 1.0), lasts: m("--wave-lasts", 1.0), strips: m("--wave-strips", 0.5), asked: m("--wave-asked", 0.5), cells: m("--wave-cells", 8.0), misses: m("--wave-misses", 2.0) };
+                eprintln!("room for the waves: {:.2} GB", room.bytes() as f64 / 1e9);
+                match marshal::mill::wave::solve(&given, max, num("--wave-eps", 0.002) as f32, num("--wave-most", 60.0) as u32, room, (num("--wave-check", 0.0) > 0.0).then_some(&lists), num("--wave-check", 0.0) > 1.0, &last) {
+                    Ok((v, went)) => {
+                        eprintln!("{went:?}");
+                        let mut f = out.lock().unwrap();
+                        for (g, v) in part.iter().zip(v) {
+                            let _ = writeln!(f, "{}", json!({"g": g.0, "t": g.1.tick, "x": g.2, "d": max, "lo": v[0], "hi": v[1]}));
+                        }
+                    }
+                    Err(why) => eprintln!("wave: {why}"),
+                }
+            }
         }
     }
     #[cfg(feature = "gpu")]

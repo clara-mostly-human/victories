@@ -17,6 +17,7 @@ mod holds;
 mod index;
 mod shelves;
 mod trios;
+pub mod wave;
 mod whys;
 pub(crate) use index::soon;
 

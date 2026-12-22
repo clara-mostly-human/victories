@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("stand.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("stands.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("stand.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("stands.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"), include_str!("wave.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -108,7 +108,7 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 75] = [
+const KERNELS: [&str; 83] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
@@ -120,6 +120,7 @@ const KERNELS: [&str; 75] = [
     "twos_want", "twos_need", "twos_groups", "twos_shots@", "twos_put@", "twos_begin",
     "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
     "wide_groups", "ones_mixed_wide",
+    "wave_reset%", "wave_begin%", "wave_play%", "wave_same%", "wave_born%", "wave_link%", "wave_ask%", "wave_worth%",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());
@@ -346,7 +347,7 @@ impl Drop for LastGpu {
 impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
         let src = CString::new(SHADER2).unwrap();
-        let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots", "trio_birth"].contains(&k) || k.contains(['@', '#']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
+        let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots", "trio_birth"].contains(&k) || k.contains(['@', '#', '%']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
         let mut err = vec![0u8; 8192];
         let h = unsafe { vlast_open(src.as_ptr(), entries.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
         if h.is_null() {
@@ -368,8 +369,8 @@ impl LastGpu {
         }
     }
     /// Bytes of the GPU's own buffers, by buffer (without the tables of the caller's).
-    pub fn bytes(&self) -> [u64; 96] {
-        let mut b = [0; 96];
+    pub fn bytes(&self) -> [u64; 128] {
+        let mut b = [0; 128];
         unsafe { vlast_bytes(self.h, b.as_mut_ptr()) };
         b
     }
