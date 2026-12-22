@@ -10,15 +10,29 @@ use victris_gpusearch::Tables;
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 
-/// The most memory this process ever had, in MB.
+/// The memory this process has now, in MB: on a Mac its footprint, which counts what it holds of the GPU's driver too
+/// (its resident memory does not: a build that kept every batch passed with that).
 fn most() -> f64 {
-    extern "C" {
-        fn getrusage(who: i32, to: *mut [i64; 18]) -> i32;
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, kind: i32, to: *mut [u64; 64]) -> i32;
+        }
+        let mut r = [0; 64];
+        assert_eq!(unsafe { proc_pid_rusage(std::process::id() as i32, 0, &mut r) }, 0);
+        // (ri_phys_footprint: after the 16 bytes of the name and seven numbers)
+        r[9] as f64 / 1e6
     }
-    let mut r = [0; 18];
-    assert_eq!(unsafe { getrusage(0, &mut r) }, 0);
-    // (two times of day come first; in bytes on a Mac, in kB elsewhere)
-    r[4] as f64 / if cfg!(target_os = "macos") { 1e6 } else { 1e3 }
+    #[cfg(not(target_os = "macos"))]
+    {
+        extern "C" {
+            fn getrusage(who: i32, to: *mut [i64; 18]) -> i32;
+        }
+        let mut r = [0; 18];
+        assert_eq!(unsafe { getrusage(0, &mut r) }, 0);
+        // (two times of day come first)
+        r[4] as f64 / 1e3
+    }
 }
 
 #[test]
@@ -47,7 +61,7 @@ fn nothing_of_a_batch_stays_behind() {
     };
     let before = batches(3000);
     let after = batches(20_000);
-    println!("20,000 batches: {before:.1} MB at most before them, {after:.1} MB after");
+    println!("20,000 batches: {before:.1} MB before them, {after:.1} MB after");
     // (a command buffer that is kept is 1.6 kB: 32 MB)
     assert!(after - before < 8.0, "{:.0} bytes stay behind a batch", (after - before) * 1e6 / 20_000.0);
 }
