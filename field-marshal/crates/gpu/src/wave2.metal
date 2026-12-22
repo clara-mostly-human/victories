@@ -36,7 +36,8 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         }
         v = float2(-loss[0] - more[1], loss[1] + more[0]);
         nodes[n].made = 0;
-        nodes[n].base = NONE;
+        nodes[n].base = nodes[n].kin = NONE;
+        nodes[n].kin_first = nodes[n].kin_next = 0;
         nodes[n].veil = nodes[n].opened = nodes[n].next = 0;
         for (int z = 0; z < 2; z++) fl_first(c, k, fields, h, n, z, z == 0 ? x : 1 - x, (int)r - 1, states[n].pic);
     }
@@ -45,6 +46,75 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
     ests[n] = float2(-UNTRIED, UNTRIED);
     if (r > 2) asks[n].aim = 0.5f * (nodes[of.node].a + nodes[of.node].b) - (float)gain;
     table[m.slot] = n + 1;
+}
+
+// ---- positions that differ by their timers only
+//
+// Who can do all that he could do there, against one who can do no more than there, holds as much: a floor is one too where our timers are
+// no later and theirs no sooner, and a ceiling the other way round. All positions that are the same but for the timers are on one list (by
+// their key if everything were ready: all that could matter then is in it), and each asked for takes the best of what is known on it.
+kernel void wave_kin(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device const WvMiss* misses [[buffer(14)]],
+                     device const uint* born [[buffer(15)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= wv_n(h.l[r].born, h.mmax) || (h.veils & 4) == 0) return;
+    const uint n = misses[born[tid]].node;
+    device const WvState& s = states[n];
+    if (s.n_proj != 0) return;
+    WV_CTX(c, W, s.world)
+    wv_load(c, s);
+    WLook k;
+    look(c, W, (int)r - 1, k);
+    for (int z = 0; z < 2; z++) {
+        const int i = z == 0 ? s.x : 1 - s.x;
+        nodes[n].timers[z] = k.s[i].step | k.s[i].dash << 5 | k.s[i].gun << 10 | k.s[i].burst << 15 | k.s[i].frost << 20;
+    }
+    for (int i = 0; i < 2; i++) {
+        thread GFighter& f = c.s.f[i];
+        f.state = IDLE;
+        f.cd_move = f.cd_dash = 0;
+        for (int j = 0; j < NATK; j++) f.cd_attack[j] = 0;
+    }
+    look(c, W, (int)r - 1, k);
+    int pic;
+    const Hsh key = win_key(c, W, s.x, k, pic);
+    if (c.flags != 0 || c.quiet) return;
+    device WvNode& q = nodes[n];
+    q.kin_key[0] = (uint)key.a;
+    q.kin_key[1] = (uint)(key.a >> 32);
+    q.kin_key[2] = (uint)key.b;
+    q.kin_key[3] = (uint)(key.b >> 32);
+    q.kin_pic = pic;
+    q.kin = n;
+}
+kernel void wave_kin2(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]], device atomic_uint* table [[buffer(10)]],
+                      device const WvMiss* misses [[buffer(14)]], device const uint* born [[buffer(15)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= wv_n(h.l[r].born, h.mmax) || (h.veils & 4) == 0) return;
+    const uint n = misses[born[tid]].node;
+    device WvNode& q = nodes[n];
+    if (q.kin == NONE) return;
+    const uint4 key = uint4(q.kin_key[0], q.kin_key[1], q.kin_key[2], q.kin_key[3]);
+    for (uint at = wv_slot((ulong)key.y << 32 | key.x);;) {
+        device atomic_uint& s = table[at & h.mask];
+        uint v = atomic_load_explicit(&s, memory_order_relaxed);
+        if (v == 0 && !atomic_compare_exchange_weak_explicit(&s, &v, (n + 1) | KIN, memory_order_relaxed, memory_order_relaxed)) continue;
+        uint head = NONE;
+        if (v == 0) {
+            head = n;
+        } else if ((v & KIN) != 0) {
+            device const WvNode& o = nodes[(v & ~KIN) - 1];
+            if (all(key == uint4(o.kin_key[0], o.kin_key[1], o.kin_key[2], o.kin_key[3]))) head = (v & ~KIN) - 1;
+        }
+        if (head != NONE) {
+            q.kin = head;
+            q.kin_next = atomic_exchange_explicit((device atomic_uint*)&nodes[head].kin_first, n + 1, memory_order_relaxed);
+            return;
+        }
+        at++;
+    }
+}
+// (each of 5 numbers no more than the other's)
+inline bool sooner(uint a, uint b) {
+    const uint top = 0x1084210;
+    return (((b | top) - a) & top) == top;
 }
 
 // ---- shots laid over
@@ -67,7 +137,7 @@ kernel void wave_base(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     for (uint at = wv_slot(a);; at++) {
         const uint v = table[at & h.mask];
         if (v == 0) break;
-        if (keys[v - 1].x == a && keys[v - 1].y == b) {
+        if ((v & KIN) == 0 && keys[v - 1].x == a && keys[v - 1].y == b) {
             base = v - 1;
             break;
         }
@@ -84,6 +154,64 @@ kernel void wave_base(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     nodes[n].veil = veil;
     nodes[n].base = base;
 }
+// What is known of its kin, put to use.
+inline void kin_lift(uint id, int d, device const WvState* states, device const WvNode* nodes, device float2* bounds, device float2* ests, device Chance* fields, device const WvHead& h) {
+    device const WvNode& q = nodes[id];
+    float2 v = bounds[id], is = ests[id];
+    const float least = 0.05f * wv_eps(h, d);
+    float2 most = float2(-UNTRIED, UNTRIED);
+    uint by[2] = {NONE, NONE};
+    int seen = 0;
+    for (uint p = nodes[q.kin].kin_first; p != 0 && seen < 256; p = nodes[p - 1].kin_next, seen++) {
+        if (p - 1 == id) continue;
+        device const WvNode& o = nodes[p - 1];
+        const float2 b = bounds[p - 1], e = ests[p - 1];
+        if (sooner(q.timers[0], o.timers[0]) && sooner(o.timers[1], q.timers[1])) {
+            if (b.x > v.x + least) {
+                v.x = b.x;
+                by[0] = p - 1;
+            }
+            if (!untried(e.x) && !untried(is.x)) is.x = max(is.x, e.x);
+            // (who has nobody tried it for can hope for no more than what was found where it is easier)
+            if (!untried(e.y)) most.y = untried(most.y) ? e.y : max(most.y, e.y);
+        }
+        if (sooner(o.timers[0], q.timers[0]) && sooner(q.timers[1], o.timers[1])) {
+            if (b.y < v.y - least) {
+                v.y = b.y;
+                by[1] = p - 1;
+            }
+            if (!untried(e.y) && !untried(is.y)) is.y = min(is.y, e.y);
+            if (!untried(e.x)) most.x = untried(most.x) ? e.x : min(most.x, e.x);
+        }
+    }
+    if ((h.veils & 16) != 0) {
+        if (untried(is.x)) is.x = most.x;
+        if (untried(is.y)) is.y = most.y;
+    }
+    for (int z = 0; z < 2; z++) {
+        if (by[z] == NONE) continue;
+        // (and the plan, as this one's picture has it)
+        device const Chance* from = fl_side(fields, h, by[z], z);
+        device Chance* on = fl_side(fields, h, id, z);
+        const int mine = states[id].pic, its = states[by[z]].pic, a = q.kin_pic, b = nodes[by[z]].kin_pic;
+        for (int k = 0; k < d; k++) {
+            for (int t = 0; t < FW * FW; t++) {
+                int2 at = turned_back(mine, t % FW - FW / 2, t / FW - FW / 2);
+                at = turned(a, at.x, at.y);
+                at = turned_back(b, at.x, at.y);
+                on[k * FT + t] = from[k * FT + fl_tile(turned(its, at.x, at.y))];
+            }
+            on[k * FT + FFAR] = from[k * FT + FFAR];
+        }
+    }
+    if (v.x > v.y) v = 0.5f * (v.x + v.y);
+    if (!untried(is.x)) is.x = clamp(is.x, v.x, v.y);
+    if (!untried(is.y)) is.y = clamp(is.y, v.x, v.y);
+    if (!untried(is.x) && !untried(is.y) && is.x > is.y) is = 0.5f * (is.x + is.y);
+    bounds[id] = v;
+    ests[id] = is;
+}
+
 // A tile as one of the two positions that are the same without shots shows it, in the picture of the other's plan (`p`; the one without
 // shots, or another that has its own).
 inline int veil_tile(int2 v, uint veil, uint p, device const WvState* states, device const WvNode* nodes) {
@@ -137,7 +265,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
         uint plan = q.base;
         // Or by the plan of another that has a shot in the air: against it that plan has been made. (Not if its side's own shots
         // are part of it.)
-        uint p = h.veils > 1 ? nodes[q.base].next : 0;
+        uint p = (h.veils & 2) != 0 ? nodes[q.base].next : 0;
         for (int tried = 0; p != 0 && tried < 24; p = nodes[p - 1].next) {
             const float is = z == 0 ? bounds[p - 1].x : -bounds[p - 1].y;
             if (p - 1 == id || is <= max(to, had) + 0.05f * wv_eps(h, d)) continue;
@@ -165,9 +293,9 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
                 on[k * FT + FFAR] = from[k * FT + FFAR];
             }
         }
-        const float hope = z == 0 ? e.x - cost : e.y + cost;
-        if (z == 0 && !untried(e.x)) is.x = untried(is.x) ? hope : max(is.x, hope);
-        if (z == 1 && !untried(e.y)) is.y = untried(is.y) ? hope : min(is.y, hope);
+        // (nobody has tried it: with the shots a side can hope for what it has without them)
+        if (z == 0 && !untried(e.x)) is.x = untried(is.x) ? e.x : max(is.x, e.x - cost);
+        if (z == 1 && !untried(e.y)) is.y = untried(is.y) ? e.y : min(is.y, e.y + cost);
     }
     if (v.x > v.y) v = 0.5f * (v.x + v.y);
     if (!untried(is.x)) is.x = clamp(is.x, v.x, v.y);
@@ -182,6 +310,7 @@ kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
     const uint id = asked[r * h.lmax + tid];
     device WvNode& q = nodes[id];
+    if (q.kin != NONE) kin_lift(id, (int)r, states, nodes, bounds, ests, fields, h);
     if (q.base == NONE) return;
     WV_CTX(c, W, states[id].world)
     veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
@@ -192,7 +321,7 @@ kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
     if (o.y - o.x <= eps || o.x >= b - eps || o.y <= a + eps) {
         // (one at a time: its plan may do for the others)
-        if (h.veils > 1 && atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].opened, h.turn, memory_order_relaxed) == h.turn) return;
+        if ((h.veils & 8) != 0 && atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].opened, h.turn, memory_order_relaxed) == h.turn) return;
         q.opened = 1;
         q.next = atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].next, id + 1, memory_order_relaxed);
         return;
@@ -212,6 +341,7 @@ kernel void wave_lift(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                       device const uint* asked [[buffer(16)]], device float2* ests [[buffer(18)]], device Chance* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
     if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
     const uint id = asked[r * h.lmax + tid];
+    if (nodes[id].kin != NONE) kin_lift(id, (int)r, states, nodes, bounds, ests, fields, h);
     if (nodes[id].base == NONE) return;
     WV_CTX(c, W, states[id].world)
     veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);

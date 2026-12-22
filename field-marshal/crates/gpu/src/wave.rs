@@ -295,8 +295,15 @@ struct Node {
     veil: u32,
     opened: u32,
     next: u32,
+    /// those that are the same but for the timers (u32::MAX: it is on no list)
+    kin_key: [u32; 4],
+    timers: [u32; 2],
+    kin: u32,
+    kin_next: u32,
+    kin_first: u32,
+    kin_pic: u32,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 104 + 22 * GUESS);
+const _: () = assert!(std::mem::size_of::<Node>() == 144 + 22 * GUESS);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -461,7 +468,7 @@ impl LastGpu {
         }
         for (i, (s, k)) in all.iter().enumerate() {
             self.buf_of::<WvState>(0, V_STATES, n)[i] = *s;
-            self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node { base: u32::MAX, ..Default::default() };
+            self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node { base: u32::MAX, kin: u32::MAX, ..Default::default() };
             self.buf_of::<[f32; 2]>(0, V_BOUNDS, n)[i] = [-1000.0, 1000.0];
             self.buf_of::<[f32; 2]>(0, V_ESTS, n)[i] = [-UNTRIED, UNTRIED];
             self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes)[i] = [i32::MAX as u32, i32::MIN as u32, 0, 0];
@@ -487,9 +494,9 @@ impl LastGpu {
             jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
             shots: std::env::var("WAVE_SHOTS").map_or(2, |v| v.parse().unwrap()),
-            veils: std::env::var("WAVE_VEILS").map_or(1, |v| v.parse().unwrap()),
+            veils: std::env::var("WAVE_VEILS").map_or(7, |v| v.parse().unwrap()),
             lazy: std::env::var("WAVE_LAZY").map_or(0, |v| v.parse().unwrap()),
-            cols: std::env::var("WAVE_COLS").map_or(8, |v| v.parse().unwrap()),
+            cols: std::env::var("WAVE_COLS").map_or(1000, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             ..Default::default()
         };
@@ -518,7 +525,7 @@ impl LastGpu {
         let now = as_told(std::mem::offset_of!(Head, now_groups) as u32);
         l.extend([kernel("wave_play%"), now, kernel("wave_same%"), told(3), kernel("wave_born%"), told(4)]);
         if r > 2 {
-            l.extend([kernel("wave_base%"), told(4)]);
+            l.extend([kernel("wave_base%"), told(4), kernel("wave_kin%"), told(4), kernel("wave_kin2%"), told(4)]);
         }
         l
     }

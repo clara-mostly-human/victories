@@ -83,8 +83,12 @@ struct WvNode {
     // (`next`: one more than the number of the next position worked on that is the same without shots, 0: none; the first such is
     // `next` of the one without, whose `opened` is the last time one was taken on)
     uint veil, opened, next;
+    // Kin: positions that are the same but for the timers (`wave_kin`). The key all of them have, each side's timers (5 bits each, 4 of
+    // them the ticks), the first of them in the table (NONE: it is not on a list), the one after this on its list and that list's
+    // beginning (one more than the number), and the picture that key was made in.
+    uint kin_key[4], timers[2], kin, kin_next, kin_first, kin_pic;
 };
-static_assert(sizeof(WvNode) == 104 + 22 * WG, "WvNode");
+static_assert(sizeof(WvNode) == 144 + 22 * WG, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -152,6 +156,8 @@ struct WvHead {
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;
+// (an entry of the table that is the first of its kin, by `kin_key`)
+constant uint KIN = 0x40000000;
 
 // How near a floor and a ceiling are to be with `d` ticks to go: each tick adds its part to what the positions after leave open.
 inline float wv_eps(device const WvHead& h, uint d) { return h.eps * (1 + 0.8f * ((float)d - 2)); }
@@ -628,7 +634,7 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 while (true) {
                     uint v = table[at & h.mask];
                     if (v == 0) break;
-                    if (keys[v - 1].x == key.a && keys[v - 1].y == key.b) {
+                    if ((v & KIN) == 0 && keys[v - 1].x == key.a && keys[v - 1].y == key.b) {
                         o.child = v - 1;
                         break;
                     }
@@ -662,7 +668,7 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     for (uint at = wv_slot(a);; at++) {
         const uint v = table[at & h.mask];
         if (v == 0) break;
-        if (keys[v - 1].x == a && keys[v - 1].y == b) return;
+        if ((v & KIN) == 0 && keys[v - 1].x == a && keys[v - 1].y == b) return;
     }
     const uint m = wv_add(l.miss, 1);
     misses[m] = WvMiss{{a, b}, cell | BARE, m, 0, 0};
@@ -702,7 +708,7 @@ kernel void wave_same(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
                 m.rep = v & 0x7FFFFFFF;
                 return;
             }
-        } else if (keys[v - 1].x == a && keys[v - 1].y == b) {
+        } else if ((v & KIN) == 0 && keys[v - 1].x == a && keys[v - 1].y == b) {
             m.rep = tid;
             m.node = v - 1;
             return;
