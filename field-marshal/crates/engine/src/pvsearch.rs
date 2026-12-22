@@ -150,6 +150,211 @@ struct Node {
     known: Option<Box<Known>>,
 }
 
+/// Reads many positions at once on another part of the chip, the GPU (`Search::iterate_batched`).
+/// A slot holds the views of one batch (two a position) from `put` until its answers are taken.
+pub trait Reader: Sync {
+    fn slots(&self) -> usize;
+    /// positions (two views each) a slot holds
+    fn room(&self) -> usize;
+    fn put(&self, slot: usize, view: usize, x: &Inputs);
+    fn go(&self, slot: usize, views: usize);
+    fn done(&self, slot: usize) -> bool;
+    /// a batch came back broken: its answers never will be
+    fn failed(&self) -> bool;
+    /// the view's score and its number for each kind of turn
+    fn out(&self, slot: usize, view: usize, to: &mut [f32; 1 + crate::pvnet::CLASSES]);
+}
+
+/// A position waiting in a batch.
+struct Held { line: u32, key: u64, s: State, between: Option<std::sync::Arc<State>> }
+
+/// The batch being filled, the slots free, and the answers back but not yet taken.
+struct Fill { cur: Option<usize>, n: usize, free: Vec<usize>, back: Vec<(usize, usize, usize)> }
+
+struct Batches<'r> {
+    r: &'r dyn Reader,
+    /// send a batch once it has this many positions and the reader has fewer than `deep` under way
+    least: usize,
+    deep: usize,
+    /// one thread does everything: turn lists are left until a line is played on from the position
+    lazy: bool,
+    fill: std::sync::Mutex<Fill>,
+    items: Vec<Vec<std::cell::UnsafeCell<Option<Held>>>>,
+    written: Vec<std::sync::atomic::AtomicUsize>,
+    closed: Vec<std::sync::atomic::AtomicUsize>,
+    left: Vec<std::sync::atomic::AtomicUsize>,
+    /// 0 filling or free, 1 sent, 2 answers taken up
+    phase: Vec<std::sync::atomic::AtomicUsize>,
+    flying: std::sync::atomic::AtomicUsize,
+    sent: std::sync::atomic::AtomicUsize,
+    /// groups of answers back, so that a thread with nothing to do need not take the lock to see there are none
+    ready: std::sync::atomic::AtomicUsize,
+}
+unsafe impl Sync for Batches<'_> {}
+
+impl<'r> Batches<'r> {
+    fn new(r: &'r dyn Reader, least: usize, deep: usize, lazy: bool) -> Batches<'r> {
+        use std::sync::atomic::AtomicUsize;
+        let k = r.slots();
+        let zeros = || (0..k).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+        Batches {
+            r, least: least.min(r.room()), deep, lazy,
+            fill: std::sync::Mutex::new(Fill { cur: None, n: 0, free: (0..k).collect(), back: Vec::new() }),
+            items: (0..k).map(|_| (0..r.room()).map(|_| std::cell::UnsafeCell::new(None)).collect()).collect(),
+            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: AtomicUsize::new(0), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
+        }
+    }
+    /// Sends slot `k` when it is closed and all its positions are written (once).
+    fn send(&self, k: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.closed[k].load(SeqCst);
+        if n > 0 && self.written[k].load(SeqCst) == n && self.closed[k].compare_exchange(n, 0, SeqCst, SeqCst).is_ok() {
+            self.left[k].store(n, SeqCst);
+            self.sent.fetch_add(1, SeqCst);
+            self.r.go(k, 2 * n);
+            self.phase[k].store(1, SeqCst);
+        }
+    }
+    /// Closes the batch being filled if it is worth sending now.
+    fn close(&self, least: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.flying.load(SeqCst) >= self.deep { return false; }
+        // (a look without the lock would do as well; this one is rare)
+        let mut f = grab(&self.fill);
+        let Some(k) = f.cur else { return false };
+        if f.n < least { return false; }
+        self.flying.fetch_add(1, SeqCst);
+        self.closed[k].store(f.n, SeqCst);
+        f.cur = None;
+        f.n = 0;
+        drop(f);
+        self.send(k);
+        true
+    }
+    /// Takes up answers that are back: at most eight positions, turned into tree positions.
+    fn take(&self, e: &Engine, net: &PvNet, even: f32, aim: Aims, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        use crate::pvnet::CLASSES;
+        for k in 0..self.phase.len() {
+            if self.phase[k].load(SeqCst) == 1 && self.r.done(k) && self.phase[k].compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+                self.flying.fetch_sub(1, SeqCst);
+                let n = self.left[k].load(SeqCst);
+                let mut f = grab(&self.fill);
+                for a in (0..n).step_by(8) { f.back.push((k, a, (a + 8).min(n))); }
+                self.ready.fetch_add(n.div_ceil(8), SeqCst);
+            }
+        }
+        if self.ready.load(SeqCst) == 0 { return false; }
+        let Some((k, a, b)) = grab(&self.fill).back.pop() else { return false };
+        self.ready.fetch_sub(1, SeqCst);
+        let mut o = [[0.0f32; 1 + CLASSES]; 2];
+        let mut rest = [0.0f32; 2 * CLASSES];
+        let mut seen: Vec<Seen> = Vec::with_capacity(8);
+        for i in a..b {
+            let h = unsafe { (*self.items[k][i].get()).take().unwrap() };
+            for f in 0..2 {
+                self.r.out(k, 2 * i + f, &mut o[f]);
+                rest[f * CLASSES..(f + 1) * CLASSES].copy_from_slice(&o[f][1..]);
+            }
+            let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
+            let child = if self.lazy {
+                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None }
+            } else {
+                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None }
+            };
+            seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
+        }
+        let m = seen.len();
+        grab(outs).append(&mut seen);
+        answered.fetch_add(m, SeqCst);
+        if self.left[k].fetch_sub(m, SeqCst) == m {
+            self.written[k].store(0, SeqCst);
+            self.phase[k].store(0, SeqCst);
+            grab(&self.fill).free.push(k);
+        }
+        true
+    }
+    /// Plays a job out and puts the position it leads to in the batch being filled.
+    fn play(&self, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut s = match &job.base { Some(state) => **state, None => *root };
+        let mut between = None;
+        if job.steps == 2 {
+            e.step(&mut s, &job.pairs[0]);
+            between = Some(std::sync::Arc::new(s));
+        }
+        e.step(&mut s, &job.pairs[1]);
+        if let Some(v) = outcome(&s) {
+            grab(outs).push(Seen { line: job.line, key: job.key, value: v, child: None, between });
+            answered.fetch_add(1, SeqCst);
+            return;
+        }
+        let (k, i) = loop {
+            let mut f = grab(&self.fill);
+            if f.cur.is_none() { f.cur = f.free.pop(); f.n = 0; }
+            if let Some(k) = f.cur {
+                let i = f.n;
+                f.n += 1;
+                if f.n == self.r.room() {
+                    self.flying.fetch_add(1, SeqCst);
+                    self.closed[k].store(f.n, SeqCst);
+                    f.cur = None;
+                    f.n = 0;
+                }
+                break (k, i);
+            }
+            drop(f);
+            if !self.take(e, net, even, aim, outs, answered, pass, buf) { std::hint::spin_loop(); }
+        };
+        for f in 0..2 {
+            encode(e, &s, f, x);
+            self.r.put(k, 2 * i + f, x);
+        }
+        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s, between }) };
+        self.written[k].fetch_add(1, SeqCst);
+        self.send(k);
+    }
+}
+
+/// How a search in batches runs (`Search::iterate_batched`).
+#[derive(Clone, Copy, Debug)]
+pub struct Batching {
+    /// lines under way at once
+    pub flight: usize,
+    /// a batch goes once it has this many positions and fewer than `deep` are out
+    pub least: usize,
+    pub deep: usize,
+    /// give up on the reader when a batch is out and nothing has come back for this long
+    pub patience: std::time::Duration,
+    /// lines still out this long after `until` are not waited for any longer; zero: `until` is
+    /// kept to the microsecond and the lines out (half a percent of a move's) are always left out
+    pub grace: std::time::Duration,
+    /// what a turn is credited with for a line still under way through it, between two marks:
+    /// 1, a lost game; 0, the turn's result so far, so that only its count goes up. Lost games
+    /// spread the lines wider, and with many under way over turns that are worse.
+    pub loss: f32,
+}
+
+impl Default for Batching {
+    fn default() -> Batching {
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY }
+    }
+}
+
+/// What a search in batches did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Batched {
+    pub lines: u32,
+    pub batches: usize,
+    /// the reader was given up on (`Batching::patience`, or a batch came back broken): its slots
+    /// may still be written to, so it must not be used again before all of them are back. The
+    /// tree is whole: the lines that were out are taken back as if they had never started.
+    pub gave_up: bool,
+    /// the time was up and the last lines were not back yet (`Batching::grace`): they were taken
+    /// back in the same way, and the same holds for the slots. Nothing is wrong with the reader.
+    pub cut: bool,
+}
+
 pub struct Search<'a> {
     e: &'a Engine,
     net: &'a PvNet,
@@ -285,6 +490,10 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
                 pass.a2[..m.h2].copy_from_slice(&rest[2 * h2..2 * h2 + m.h2]);
                 m.numbers(pass);
             }
+            // (a position read in a batch comes with the numbers themselves)
+            None if rest.len() == 2 * crate::pvnet::CLASSES && h2 != crate::pvnet::CLASSES => {
+                pass.logits.copy_from_slice(&rest[f * crate::pvnet::CLASSES..(f + 1) * crate::pvnet::CLASSES]);
+            }
             None => {
                 pass.a2[..h2].copy_from_slice(&rest[f * h2..(f + 1) * h2]);
                 net.numbers(pass);
@@ -381,6 +590,9 @@ struct Seen {
 /// pair meanwhile and wait for its position, and the work not handed out yet.
 struct Flight {
     paths: Vec<Vec<(u32, u16, u16)>>,
+    /// what each step of a path was counted with, for both fighters, until its result is in
+    marks: Vec<Vec<[f32; 2]>>,
+    loss: f32,
     free: Vec<u32>,
     waiting: HashMap<u64, Vec<u32>, BuildHasherDefault<KeyHasher>>,
     active: usize,
@@ -1070,7 +1282,7 @@ impl<'a> Search<'a> {
             // with up to 17 others' results still out lost no more a decision than one
             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
             let limit = 8 * (threads - 1) + 1;
-            let mut fl = Flight { paths: Vec::new(), free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             loop {
@@ -1097,6 +1309,7 @@ impl<'a> Search<'a> {
                         Some(l) => l,
                         None => {
                             fl.paths.push(Vec::new());
+                            fl.marks.push(Vec::new());
                             fl.paths.len() as u32 - 1
                         }
                     };
@@ -1128,6 +1341,162 @@ impl<'a> Search<'a> {
             stop.store(true, Ordering::Relaxed);
         });
         done
+    }
+
+    /// `iterate_threads` with the new positions read in batches by `reader`: up to `how.flight`
+    /// lines are under way at once. The owner chooses turns as before; the other threads play
+    /// the last turns, write the network's inputs, and make the turn lists when a batch is back.
+    /// On one thread the owner does it all. Not for a search with `known` or a modelled opponent.
+    pub fn iterate_batched(&mut self, root: &State, count: u32, threads: usize, until: Option<std::time::Instant>, reader: &dyn Reader, how: Batching) -> Batched {
+        self.aim = aims(&self.cfg, root);
+        if root.result.is_some() {
+            return Batched::default();
+        }
+        self.ready(root);
+        self.run_batched(root, count, threads, until, None, reader, how)
+    }
+
+    /// `ponder` in batches; None where `ponder` would return false.
+    pub fn ponder_batched(&mut self, root: &State, me: usize, ours: &RawTurn, count: u32, threads: usize, until: Option<std::time::Instant>, reader: &dyn Reader, how: Batching) -> Option<Batched> {
+        self.aim = aims(&self.cfg, root);
+        if root.result.is_some() || self.nodes.is_empty() {
+            return None;
+        }
+        let mine = self.nodes[0].acts[me].iter().position(|a| a.turn() == *ours)?;
+        let theirs: Vec<f64> = self.nodes[0].acts[1 - me].iter().map(|a| a.n as f64).collect();
+        let total: f64 = theirs.iter().sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let given = vec![0u32; theirs.len()];
+        Some(self.run_batched(root, count, threads, until, Some(FirstTurns { me, mine, theirs, total, given, lines: 0 }), reader, how))
+    }
+
+    fn run_batched(&mut self, root: &State, count: u32, threads: usize, until: Option<std::time::Instant>, first: Option<FirstTurns>, reader: &dyn Reader, how: Batching) -> Batched {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        assert!(!self.cfg.known && self.model.is_none());
+        let mut first = first;
+        let Batching { flight, least, deep, patience, grace, loss } = how;
+        self.room(self.cfg.max_nodes / 4 * 3);
+        let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
+        let (e, net, even, aim) = (self.e, self.net, self.cfg.even, self.aim);
+        let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+        let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+        let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        let b = Batches::new(reader, least, deep, threads <= 1);
+        let mut done = 0u32;
+        let (mut gave_up, mut cut) = (false, false);
+        std::thread::scope(|sc| {
+            for _ in 1..threads {
+                sc.spawn(|| {
+                    let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
+                    let mut idle = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        if b.take(e, net, even, aim, &outs, &answered, &mut pass, &mut buf) { idle = 0; continue; }
+                        let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
+                        if let Some(job) = job {
+                            asked.fetch_sub(1, Ordering::Relaxed);
+                            b.play(e, net, root, even, aim, job, &outs, &answered, &mut x, &mut pass, &mut buf);
+                            b.close(b.least);
+                            idle = 0;
+                            continue;
+                        }
+                        // nothing to play: what there is goes off, if the reader has nothing else
+                        idle += 1;
+                        if idle > 64 && b.flying.load(Ordering::Relaxed) == 0 { b.close(1); }
+                        if idle % 4096 == 0 { std::thread::yield_now(); } else { std::hint::spin_loop(); }
+                    }
+                });
+            }
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut taken: Vec<Seen> = Vec::new();
+            let (mut started, mut closing) = (0u32, false);
+            let mut idle = 0u32;
+            // the tree is full: no new line until those out are back, then room is made
+            let mut full = false;
+            // when something last came back, or the first batch went out
+            let mut heard = std::time::Instant::now();
+            let mut strikes = 0u32;
+            loop {
+                if answered.load(Ordering::Relaxed) > 0 {
+                    std::mem::swap(&mut *grab(&outs), &mut taken);
+                    answered.fetch_sub(taken.len(), Ordering::Relaxed);
+                    for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
+                }
+                let mut some = 0;
+                if full && fl.active == 0 {
+                    self.room(self.cfg.max_nodes);
+                    full = false;
+                }
+                while !closing && !full && fl.active < flight && some < 16 {
+                    if self.nodes.len() >= self.cfg.max_nodes { full = true; break; }
+                    if started >= count { closing = true; break; }
+                    if late(started) { (closing, cut) = (true, grace.is_zero()); break; }
+                    if first.is_none() { self.lead_when_due(root); }
+                    let pair = first.as_mut().map(|f| f.next());
+                    started += 1;
+                    some += 1;
+                    let line = fl.free.pop().unwrap_or_else(|| { fl.paths.push(Vec::new()); fl.marks.push(Vec::new()); fl.paths.len() as u32 - 1 });
+                    fl.active += 1;
+                    done += self.descend(root, line, 0, pair, &mut fl);
+                }
+                if !fl.out.is_empty() {
+                    let n = fl.out.len();
+                    grab(&jobs).extend(fl.out.drain(..));
+                    asked.fetch_add(n, Ordering::Relaxed);
+                }
+                if closing && fl.active == 0 { cut = false; break; }
+                if cut { break; }
+                if threads > 1 && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
+                // nothing to choose and nothing back (or no other thread): this one does the others' work too
+                if b.take(e, net, even, aim, &outs, &answered, &mut self.pass, &mut self.buf) { idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
+                let mut played = 0;
+                while played < if threads > 1 { 1 } else { 16 } {
+                    let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
+                    let Some(job) = job else { break };
+                    asked.fetch_sub(1, Ordering::Relaxed);
+                    b.play(e, net, root, even, aim, job, &outs, &answered, &mut self.x, &mut self.pass, &mut self.buf);
+                    b.close(b.least);
+                    played += 1;
+                }
+                if played > 0 || some > 0 { idle = 0; continue; }
+                idle += 1;
+                if idle > 4 && b.flying.load(Ordering::Relaxed) == 0 && b.close(1) { heard = std::time::Instant::now(); }
+                if idle % 64 == 0 {
+                    let now = std::time::Instant::now();
+                    let out = b.flying.load(Ordering::Relaxed) > 0;
+                    // (with all lines out nobody looks at the time above, so not only when closing)
+                    let last = until.map(|u| now > u + grace).unwrap_or(false);
+                    let over = (out && now > heard + patience) || last;
+                    // (seen twice: this thread itself may just have been kept waiting for its core)
+                    strikes = if over { strikes + 1 } else { 0 };
+                    if reader.failed() || strikes >= 2 {
+                        cut = last && !reader.failed() && now <= heard + patience;
+                        gave_up = !cut;
+                        break;
+                    }
+                }
+                std::hint::spin_loop();
+            }
+            stop.store(true, Ordering::Relaxed);
+            if gave_up || cut {
+                // the lines still out never started
+                for (path, marks) in fl.paths.iter().zip(fl.marks.iter()) {
+                    for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
+                        let nd = &mut self.nodes[n as usize];
+                        nd.n -= 1;
+                        for (x, i) in [(0, i0), (1, i1)] {
+                            let a = &mut nd.acts[x][i as usize];
+                            a.n -= 1;
+                            a.w = if a.n == 0 { 0.0 } else { a.w - m[x] };
+                        }
+                    }
+                }
+            }
+        });
+        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut }
     }
 
     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
@@ -1170,10 +1539,16 @@ impl<'a> Search<'a> {
             path.push((node as u32, i0 as u16, i1 as u16));
             let nd = &mut self.nodes[node];
             nd.n += 1;
-            nd.acts[0][i0].n += 1;
-            nd.acts[0][i0].w -= ON_ITS_WAY;
-            nd.acts[1][i1].n += 1;
-            nd.acts[1][i1].w -= ON_ITS_WAY;
+            let (v, loss, fpu) = (nd.v, fl.loss, self.cfg.fpu);
+            let mark = |a: &mut Act, unseen: f32| {
+                let so_far = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+                let m = if loss >= 1.0 { -1.0 } else { (1.0 - loss) * so_far - loss };
+                a.n += 1;
+                a.w += m;
+                m
+            };
+            let m = [mark(&mut nd.acts[0][i0], v - fpu), mark(&mut nd.acts[1][i1], -v - fpu)];
+            fl.marks[line as usize].push(m);
             let key = (node as u64) << 32 | (i0 as u64) << 16 | i1 as u64;
             match self.index.get(&key) {
                 Some(&child) => {
@@ -1226,14 +1601,15 @@ impl<'a> Search<'a> {
     /// A line under way ends with `value` for fighter 0: its turns get the result in place of
     /// the loss they were counted with, and its slot is free.
     fn report(&mut self, line: u32, value: f32, fl: &mut Flight) {
-        let path = &mut fl.paths[line as usize];
+        let (path, marks) = (&mut fl.paths[line as usize], &mut fl.marks[line as usize]);
         self.depth_hist[path.len().min(63)] += 1;
-        for &(n, i0, i1) in path.iter() {
+        for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
             let nd = &mut self.nodes[n as usize];
-            nd.acts[0][i0 as usize].w += ON_ITS_WAY + value;
-            nd.acts[1][i1 as usize].w += ON_ITS_WAY - value;
+            nd.acts[0][i0 as usize].w += value - m[0];
+            nd.acts[1][i1 as usize].w += -value - m[1];
         }
         path.clear();
+        marks.clear();
         fl.free.push(line);
         fl.active -= 1;
     }
@@ -1834,6 +2210,13 @@ impl<'a> Search<'a> {
         }
         let mut slots: Vec<Option<Node>> = old.into_iter().map(Some).collect();
         self.nodes = order.iter().filter_map(|id| slots[*id as usize].take()).collect();
+        let_go(slots, order.len());
+    }
+
+    /// Done with this search: a big tree is freed on another thread, since that takes about 15 ms
+    /// for 100,000 positions, all of it the move's.
+    pub fn end(mut self) {
+        let_go(std::mem::take(&mut self.nodes), 0);
     }
 
     /// Room for new positions when the tree holds `full` of them or more: it is cut down to
@@ -1858,6 +2241,15 @@ impl<'a> Search<'a> {
         let (_, first_out, _) = lines.select_nth_unstable_by(target, |a, b| b.cmp(a));
         let least = *first_out + 1;
         self.keep_under(0, least);
+    }
+}
+
+/// Frees what is left of a tree, on another thread when that is a lot (`kept`: how many of its
+/// positions are not in it any more).
+fn let_go<T: Send + 'static>(left: Vec<T>, kept: usize) {
+    if left.len() - kept.min(left.len()) > 20_000 {
+        // (when no thread can be had, what it was given is freed here)
+        let _ = std::thread::Builder::new().spawn(move || drop(left));
     }
 }
 
