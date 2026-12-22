@@ -5,8 +5,8 @@
 # SOLVER   the commit to check, e.g. d3c47f490
 # GAMES    a folder with columns-games.tar, pillars-games.tar, arena-games.tar (solver-race/fill)
 # SLICE    a number, another one on each machine: cloud 1, Air 2, mini 3. No two slices share a draw.
-# Works in ./solver-check-SOLVER-SLICE. Every fault is a line starting DIFF, KEY or FOLD WRONG in its
-# *.txt; summary.txt (rewritten after every round, about 5 minutes) has the counts by map and depth.
+# Works in ./solver-check-SOLVER-SLICE. Every fault is a line starting DIFF, KEY, FOLD WRONG or SLAB WRONG in its
+# *.txt; summary.txt (rewritten after every round, about 7 minutes) has the counts by map and depth.
 set -e
 REPO=$(cd "$1" && pwd); SOLVER=$2; GAMES=$(cd "$3" && pwd); SLICE=$4; MIN=${5:-10}
 THREADS=${6:-$(getconf _NPROCESSORS_ONLN)}
@@ -37,27 +37,31 @@ done
 cat columns.list pillars.list arena.list > all.list
 # the counts of every file so far, added up
 sums() {
-    for w in worth raw keys; do
+    for w in worth raw proof keys; do
         echo "== $w"
         cat $w-*.txt 2>/dev/null | grep -E '^   [a-z]*-21 r[0-9]' | awk -F': ' '{n[$1": "$2]+=$3} END {for (k in n) print "   " k": " n[k]}' | sort
     done
     echo "== faults"
-    cat worth-*.txt raw-*.txt keys-*.txt | grep -E '^(DIFF|KEY|FOLD WRONG)' | cut -c1-160
+    cat worth-*.txt raw-*.txt proof-*.txt keys-*.txt 2>/dev/null | grep -E '^(DIFF|KEY|FOLD WRONG|SLAB WRONG)' | cut -c1-160
     cat worth-*.txt | grep 'played:' || true
 }
 # rounds until the time is up, each with its own draw of positions
-end=$(( $(date +%s) + MIN * 60 )); k=0
+end=$(( $(date +%s) + MIN * 60 )); k=0; n=0
 while [ "$(date +%s)" -lt "$end" ]; do
     seed=$(( SLICE * 100000 + k ))
-    run() { mode=$1; r=$2; shift 2; ./audit "$mode" --list all.list --r "$r" --seed $seed --threads "$THREADS" "$@" > "$mode-$r-$k.txt" 2>&1; }
+    run() { mode=$1; r=$2; n=$((n + 1)); shift 2; ./audit "$mode" --list all.list --r "$r" "$@" --seed $seed --threads "$THREADS" > "$mode-$r-$n.txt" 2>&1; }
     run worth 1 --secs 15 --each 4 --wild 0.3 --folds 1
     run worth 2 --secs 60 --each 4 --wild 0.3 --folds 1
-    run worth 3 --secs 80 --each 2 --wild 0.3 --folds 1 --cap 20000
+    run worth 3 --secs 80 --each 2 --wild 0.3 --folds 1 --slabs 1 --cap 20000
+    # 4 ticks: the solver's answer against every turn of the checker's lists (3 ticks checked above)
+    run proof 4 --secs 90 --budget 6
+    r5=5; [ $((k % 2)) = 0 ] && r5=4
+    run proof $r5 --secs 40 --budget 6 --frosty 1 --maxdist 4 --seed $((seed + 50000))
     run raw 1 --secs 20
     run raw 2 --secs 40
     run keys 2 --secs 40 --wild 0.3
     k=$((k + 1))
     sums > summary.txt
-    echo "round $k: $(grep -cE '^(DIFF|KEY|FOLD WRONG)' summary.txt) faults so far"
+    echo "round $k: $(grep -cE '^(DIFF|KEY|FOLD WRONG|SLAB WRONG)' summary.txt) faults so far"
 done
 cat summary.txt
