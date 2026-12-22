@@ -56,7 +56,7 @@
 //!   --pick pads|power|zone|frost|blast|blast+shots|kill|touch|wall: only positions where that is close at hand
 //!       (blast: frost going off within 3 ticks with its victim close by)
 //!   --fire N: both fire for N ticks first, so that several shots of each are in the air
-//!   --wide W: this checker tries targets up to W tiles away (30). A move that can end on several
+//!   --wide W: this checker tries targets up to W tiles away (60). A move that can end on several
 //!     tiles needs one target that is right from all of them, which can be far: with 110 the same
 //!     positions take some 20 times as long
 //!   --high N: both fighters have lost 0 to N - 1 hp, so that a health pad heals them to the full
@@ -428,7 +428,7 @@ fn main() {
     let maxdist = num("--maxdist", 6.0) as i32;
     let threads = num("--threads", 4.0) as usize;
     let seed = num("--seed", 1.0) as u64;
-    let wide = num("--wide", 30.0) as i32;
+    let wide = num("--wide", 60.0) as i32;
     let ready = num("--ready", 0.0);
     let frosty = num("--frosty", 0.0) as u32;
     // --ats FILE: these positions (GAME:TICK a line), one after the other
