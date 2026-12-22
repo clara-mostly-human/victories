@@ -362,7 +362,7 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     uint n = 0;
     for (uint i = 0; i < h.roots; i++) {
         const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y;
-        if (hi - lo <= eps + 0.25f * h.eps) continue;
+        if (hi - lo <= 2 * eps) continue;
         float a = asks[i].aim, b = a;
         if (lo >= a - eps) {
             a = lo;

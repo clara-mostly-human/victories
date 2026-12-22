@@ -271,6 +271,7 @@ inline void fl_way(thread const Ctx& c, thread const Win& W, Fl f, int r, thread
     }
     w.ticks = w.ticks >= 100 ? w.ticks - 99 : w.ticks;
 }
+#define WB 8    // (words for the shots of a lane: 8192 shots in all)
 #define WK 64   // other shots whose plans a group looks at
 kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], device const WvNode* nodes [[buffer(6)]], device const float2* bounds [[buffer(7)]], device WvJob* jobs [[buffer(8)]],
                        device float* bites [[buffer(9)]], device const WvStrip* strips [[buffer(11)]], device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
@@ -448,7 +449,8 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
         bites[tid * 32 + lane] = is_one ? v.z : INFINITY;
         return;
     }
-    const bool sure = v.x >= goal, fine = v.y >= goal;
+    // (what is after this tick is known to within its own part of what may be open)
+    const bool sure = v.x >= goal - wv_eps(h, r - 1), fine = v.y >= goal;
     for (int i = 0; i < WG && fine_col; i++) {
         if (by[i] >= 0) atomic_fetch_or_explicit(ex + by[i], XREST | (fine ? XUSED : 0) | (fine && !sure ? XFULL : 0), memory_order_relaxed);
     }
@@ -484,7 +486,8 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         uint worst = 0, bites = 0, near = 0, bodies = 0;
         const int nx = q.nx[1 - z];
         device atomic_uint* ex = extras + q.xat[1 - z];
-        uint4 bite = 0;       // (this lane's shots that need cells of their own, by the round they come up in)
+        uint bite[WB];        // (this lane's shots that need cells of their own, by the round they come up in)
+        for (int b = 0; b < WB; b++) bite[b] = 0;
         for (uint k = lane; k < n_jobs; k += 32) {
             const WvJob j = jobs[from_job + k];
             least = min(least, j.least);
@@ -495,7 +498,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         }
         for (uint k = 0; k < n_jobs && few + 32 * k + lane < q.nt[1 - z]; k++) {
             const float v = found[(from_job + k) * 32 + lane];
-            if (v == INFINITY || k >= 128) continue;
+            if (v == INFINITY || k >= 32 * WB) continue;
             if (r == 2) bite[k / 32] |= 1u << (k & 31);
             if (v < bad) {
                 bad = v;
@@ -547,7 +550,9 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             }
             if (same) bad = INFINITY;
         }
-        const uint mine = popcount(bite[0]) + popcount(bite[1]) + popcount(bite[2]) + popcount(bite[3]), all_of = simd_sum(mine);
+        uint mine = 0;
+        for (int b = 0; b < WB; b++) mine += popcount(bite[b]);
+        const uint all_of = simd_sum(mine);
         const uint most = min((uint)nx + all_of, (uint)WX);
         uint cap = q.xcap[1 - z];
         if (most > cap) {
@@ -568,7 +573,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             }
         }
         uint to = nx + simd_prefix_exclusive_sum(mine);
-        for (int b = 0; b < 4; b++) for (uint v = bite[b]; v != 0 && to < most; v &= v - 1) {
+        for (int b = 0; b < WB; b++) for (uint v = bite[b]; v != 0 && to < most; v &= v - 1) {
             atomic_store_explicit(ex + to++, (few + lane + 32 * (32 * b + ctz(v))) | (q.now & 255) << XWAVE | XNEED, memory_order_relaxed);
         }
         likely = simd_min(likely);
