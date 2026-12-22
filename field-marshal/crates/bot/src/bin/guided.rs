@@ -22,7 +22,8 @@
 //! stand for each side, and what it takes.
 //! --grade TICKS: the list has a turn that `was` meant and the one sent `now` (arena, ARENA_CHANGED=1): what each gives up at the
 //! true position over 1 to TICKS ticks, and what it leaves at their end (`endworth`); or so for each of a list `turns`.
-//! --hidden MS: the opponent is out of sight and stands on one of the tiles in `our_guesses` ([[tile, weight], ..]): what
+//! --hidden MS: the opponent is out of sight and stands on one of the tiles in `our_guesses` ([[tile, weight], ..]; or in `at`, with
+//! the whole positions in `guesses`, the lines ARENA_CHANGED=3 prints): what
 //! `guide::refuse` says of our ways to move after MS on `--on` threads, `--margin` hp allowed.
 
 use marshal::policy::{decide, Playbook, LAST_GUIDED};
@@ -92,18 +93,21 @@ fn main() {
             continue;
         }
         if let Some(ms) = hidden {
-            let Some(l) = v["our_guesses"].as_array().filter(|l| !l.is_empty()) else { continue };
-            let at: Vec<State> = l.iter().map(|g| {
+            let Some(l) = v["our_guesses"].as_array().or(v["at"].as_array()).filter(|l| !l.is_empty()) else { continue };
+            // (`guesses`: each as a whole position, as ARENA_CHANGED=3 has them; the solver stays with a `game` then)
+            let whole: Option<Vec<State>> = v["guesses"].as_array().map(|g| g.iter().map(|g| marshal::situation::from_json(e, g).expect("a guess of its map")).collect());
+            let n = v["game"].as_i64().map_or(n, |g| g as usize);
+            let at: Vec<State> = whole.unwrap_or_else(|| l.iter().map(|g| {
                 let mut s = s;
                 s.fighters[1 - x].pos = [0, 1].map(|k| g[0][k].as_i64().expect("a tile") as i32);
                 s
-            }).collect();
+            }).collect());
             let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, ends: pb.store_guide_end, sum: pb.store_guide_hidden_sum, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
             let r = marshal::guide::refuse(e, n as i64, at, l.iter().map(|g| g[1].as_f64().unwrap_or(1.0) as f32).collect(), x, asked);
             std::thread::sleep(std::time::Duration::from_millis(ms + 20));
             let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at, w.cost])).collect();
             let ways: Vec<_> = r.ways().iter().map(|t| turn_json(s.tick, t, e)).collect();
-            writeln!(file, "{}", json!({ "game": v["game"], "tick": v["tick"], "ways": ways, "words": words })).expect("cannot write");
+            writeln!(file, "{}", json!({ "game": v["game"], "tick": s.tick, "at": l, "ways": ways, "words": words })).expect("cannot write");
             continue;
         }
         if judge {

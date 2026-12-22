@@ -306,6 +306,8 @@ struct Round {
 /// The solvers of the games under way, by game and fighter. What one found stays for the next tick: its guesses are where
 /// the turns of these lead.
 static HIDDEN: Mutex<Vec<((i64, usize), std::sync::mpsc::Sender<Round>)>> = Mutex::new(Vec::new());
+/// What one more solved tick takes against the one before, about (`at_guesses`).
+const LAST_TICK_WORK: f32 = 5.0;
 /// A solver nobody asked for this long is let go.
 const IDLE: Duration = Duration::from_secs(8);
 
@@ -365,43 +367,48 @@ fn at_guesses(live: &mut Live, r: &Round) {
     let none: [Judged; 2] = Default::default();
     let mut last: Vec<Vec<bool>> = vec![Vec::new(); r.guesses.len()];
     let mut cost: Vec<Vec<f32>> = vec![Vec::new(); r.guesses.len()];
-    for d in ticks.saturating_sub(1).max(LEAST)..=ticks {
-        for (i, ((s, worths), last)) in r.guesses.iter().zip(&mut worths).zip(&mut last).enumerate() {
-            live.turn_to(s);
-            live.go_on(left());
-            let have = worths.len().min(d as usize - 1);
-            worths.truncate(have);
-            while worths.len() < d as usize {
-                let Some(w) = live.worth(worths.len() as u32 + 1) else { return };
-                worths.push(w);
-            }
-            let solved = from.elapsed().as_secs_f32() * 1e3;
-            if sum {
-                let bar = margin / r.likely.get(i).map_or(1.0, |w| *w as f64).max(0.05);
-                let last = &mut cost[i];
-                if last.is_empty() && d > LEAST {
-                    let Some(c) = costs(live, d - 1, worths[d as usize - 2], r, bar) else { return };
-                    *last = c;
-                }
-                let Some(now) = costs(live, d, worths[d as usize - 1], r, bar) else { return };
-                let both = now.iter().enumerate().map(|(k, c)| last.get(k).map_or(*c, |l| l.min(*c))).collect();
-                *last = now;
-                held(&r.said)[i] = Word { ticks: d, open: Vec::new(), cost: both, at: [solved, from.elapsed().as_secs_f32() * 1e3] };
-                continue;
-            }
-            let mut stand = |d: u32, w: f64| {
-                let more = if ends > 0.0 { spared(live, d, 0, &r.ways, ends).0 } else { Vec::new() };
-                live.judge(d, w, [&r.ways, &[]], margin, [&more, &[]], ahead, Some(&none)).map(|j| j[0].open.clone())
-            };
-            if last.is_empty() && d > LEAST {
-                let Some(open) = stand(d - 1, worths[d as usize - 2]) else { return };
-                *last = open;
-            }
-            let Some(now) = stand(d, worths[d as usize - 1]) else { return };
-            let open = now.iter().enumerate().map(|(k, o)| *o || last.get(k) == Some(&true)).collect();
-            *last = now;
-            held(&r.said)[i] = Word { ticks: d, open, cost: Vec::new(), at: [solved, from.elapsed().as_secs_f32() * 1e3] };
+    // Each guess a tick less deep, then in full, in the order of what an answer is worth for its time: how likely the guess is, the
+    // last tick at several times the work of the one before. A guess that is nearly sure is solved in full before the others are begun.
+    let least = ticks.saturating_sub(1).max(LEAST);
+    let mut order: Vec<(usize, u32)> = (0..r.guesses.len()).flat_map(|i| (least..=ticks).map(move |d| (i, d))).collect();
+    let worth = |(i, d): (usize, u32)| r.likely.get(i).copied().unwrap_or(0.0) / LAST_TICK_WORK.powi((d - least) as i32);
+    order.sort_by(|a, b| worth(*b).total_cmp(&worth(*a)).then(a.1.cmp(&b.1)));
+    for (i, d) in order {
+        let (s, worths, last) = (&r.guesses[i], &mut worths[i], &mut last[i]);
+        live.turn_to(s);
+        live.go_on(left());
+        let have = worths.len().min(d as usize - 1);
+        worths.truncate(have);
+        while worths.len() < d as usize {
+            let Some(w) = live.worth(worths.len() as u32 + 1) else { return };
+            worths.push(w);
         }
+        let solved = from.elapsed().as_secs_f32() * 1e3;
+        if sum {
+            let bar = margin / r.likely.get(i).map_or(1.0, |w| *w as f64).max(0.05);
+            let last = &mut cost[i];
+            if last.is_empty() && d > LEAST {
+                let Some(c) = costs(live, d - 1, worths[d as usize - 2], r, bar) else { return };
+                *last = c;
+            }
+            let Some(now) = costs(live, d, worths[d as usize - 1], r, bar) else { return };
+            let both = now.iter().enumerate().map(|(k, c)| last.get(k).map_or(*c, |l| l.min(*c))).collect();
+            *last = now;
+            held(&r.said)[i] = Word { ticks: d, open: Vec::new(), cost: both, at: [solved, from.elapsed().as_secs_f32() * 1e3] };
+            continue;
+        }
+        let mut stand = |d: u32, w: f64| {
+            let more = if ends > 0.0 { spared(live, d, 0, &r.ways, ends).0 } else { Vec::new() };
+            live.judge(d, w, [&r.ways, &[]], margin, [&more, &[]], ahead, Some(&none)).map(|j| j[0].open.clone())
+        };
+        if last.is_empty() && d > LEAST {
+            let Some(open) = stand(d - 1, worths[d as usize - 2]) else { return };
+            *last = open;
+        }
+        let Some(now) = stand(d, worths[d as usize - 1]) else { return };
+        let open = now.iter().enumerate().map(|(k, o)| *o || last.get(k) == Some(&true)).collect();
+        *last = now;
+        held(&r.said)[i] = Word { ticks: d, open, cost: Vec::new(), at: [solved, from.elapsed().as_secs_f32() * 1e3] };
     }
 }
 
