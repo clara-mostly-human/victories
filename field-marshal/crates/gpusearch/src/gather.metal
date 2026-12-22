@@ -148,7 +148,7 @@ kernel void g_home(GATHER, uint i [[thread_position_in_grid]]) {
     t.kids = kids;
     pos[i] = pos2[i];
     if (i != 0) {
-        uint at = add_kid(t, d.parent, d.pair, i, false);
+        uint at = add_kid(t, d.parent, d.pair, i);
         kids[at].at[0] = (d.pair >> 16) << 24 | d.at[0];
         kids[at].at[1] = (d.pair & 0xffff) << 24 | d.at[1];
         d.place = at;

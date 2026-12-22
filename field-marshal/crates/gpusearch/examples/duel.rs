@@ -6,7 +6,7 @@
 //!          pLINES,UNDER_WAY   the same with `tree_pv_flight_pairs`
 //!          fLINES,WAITING,OUT,ASKED,POSITIONS[,LEAST,C,JOIN,GUESSES,TOGETHER,HEAVY]   `tree_pv_flow`: a batch is back once it was asked after ASKED times (8
 //!                             walks each; 60 is the time a batch takes on the M4), a store of POSITIONS
-//!          wLINES,WIDTH,POSITIONS[,OTHER,SHARE,ANEW,FIRST,CAP,GROW,PAIR_N,SEQ]   the search in waves of at most WIDTH lines (`WaveHow`), a store of POSITIONS;
+//!          wLINES,WIDTH,POSITIONS[,OTHER,SHARE,ANEW,FIRST,CAP,GROW,PAIR_N,SEQ,FILL]   the search in waves of at most WIDTH lines (`WaveHow`), a store of POSITIONS;
 //!                             ANEW 1: every move from an empty tree
 //!          tMS,WIDTH,POSITIONS,..   the same, but a move is over after MS as if time passed: COST=0.31,0.0262 in the environment is what
 //!                             a wave costs, and each of its lines
@@ -16,6 +16,8 @@
 //! LEADS=1: both sides have the shots ahead and round corners that the bot has.
 //! More settings after B do not play, but keep a tree of the same game; with JUDGE, a line for every search, position and fighter:
 //! WOULD game tick setting's-number fighter what-its-choice-gives-up same-as-the-judge's (1/0) share-of-the-judge's-lines-there turn judge's-turn value-by-it value-by-the-judge what-a-turn-drawn-from-its-lines-gives-up its-lines
+//! SHARP=0.012: PLACE start tick value-by-the-judge value-by-A the-turns-so-far, where the two are so far apart: PLACES reads them.
+//! PLACES=FILE: no games. Every setting looks at each of these places with a new tree: WAY place setting's-number value judge's A's.
 //! READ=1: READ game tick setting's-number fighter part-of-its-lines-at-what-the-first-setting-chooses-for-the-other
 //! part-of-the-first-setting's-lines-at-what-it-chooses-itself the-same-choice (1/0).
 //! TRIED=1: and where their choices differ, what the judge gives the position after each of them against the turn that was really played by the
@@ -99,6 +101,7 @@ fn main() {
     let cfg = if leads { PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() } } else { PvConfig::default() };
     let judged: Option<u32> = std::env::var("JUDGE").ok().map(|v| v.parse().expect("a number"));
     let by_all = a.len() > 7;
+    let sharp: Option<f64> = std::env::var("SHARP").ok().map(|v| v.parse().expect("a value"));
     let read = std::env::var("READ").is_ok();
     let tried = std::env::var("TRIED").is_ok_and(|v| v != "0");
     let only = std::env::var("TRIED").is_ok_and(|v| v == "2");
@@ -119,7 +122,7 @@ fn main() {
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)
             }
             "w" | "t" => {
-                let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, fill: std::env::var("FILL").map_or(0, |v| v.parse().unwrap()), both: std::env::var("BOTH").is_ok_and(|v| v != "0"), ..WaveHow::with_room(v[2] as u32) };
+                let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, fill: v.get(11).copied().unwrap_or(0.0) as u32, both: std::env::var("BOTH").is_ok_and(|v| v != "0"), ..WaveHow::with_room(v[2] as u32) };
                 let mut w = Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how), &how);
                 if s.starts_with('t') { w.toll = Some([cost[0], cost[1], v[0] as f64, 0.0]); }
                 One::Waves(Box::new(w), if s.starts_with('t') { u32::MAX } else { v[0] as u32 }, false, v.get(5) == Some(&1.0))
@@ -127,6 +130,46 @@ fn main() {
             _ => One::Alone(Search::new(&e, &net, cfg), v[0] as u32),
         }
     };
+    if let Ok(file) = std::env::var("PLACES") {
+        let text = std::fs::read_to_string(file).expect("the places");
+        let places: Vec<Vec<&str>> = text.lines().filter(|l| l.starts_with("PLACE")).map(|l| l.split_whitespace().collect()).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    let mut by: Vec<One> = a[5..].iter().map(|s| make(s)).collect();
+                    let reader = Here::new(&net);
+                    loop {
+                        let i = next.fetch_add(1, SeqCst);
+                        let Some(v) = places.get(i) else { break };
+                        let mut s = e.new_match(9000 + v[1].parse::<i64>().unwrap());
+                        for t in &v[5..] {
+                            let (x, y) = t.split_once(',').unwrap();
+                            e.step(&mut s, &[x, y].map(|t| RawTurn::unpack(t.parse().unwrap())));
+                        }
+                        assert_eq!(s.tick.to_string(), v[2]);
+                        for (p, q) in by.iter_mut().enumerate() {
+                            let lead = leads.then_some(Lead { e: &e, cfg: &cfg, root: &s });
+                            let r = match q {
+                                One::Alone(q, lines) => { q.clear(); q.iterate(&s, *lines); q.root() }
+                                One::Batched(q, lines, how) => { q.clear(); q.iterate_batched(&s, *lines, 1, None, &reader, Batching { ..*how }); q.root() }
+                                One::Flow(f, lines, out, _) => { f.plant(0, &s, &cfg).unwrap(); f.run(*lines, None, *out, lead.as_ref()).unwrap(); f.root() }
+                                One::Waves(w, lines, _, _) => {
+                                    w.plant(0, &s, &cfg).unwrap();
+                                    if let Some(t) = &mut w.toll { t[3] = 0.0; }
+                                    w.run(*lines, None, 1, lead.as_ref()).unwrap();
+                                    w.root()
+                                }
+                            };
+                            let mean = r[0].iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / r[0].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                            println!("WAY {i} {p} {mean:.4} {} {}", v[3], v[4]);
+                        }
+                    }
+                });
+            }
+        });
+        return;
+    }
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| {
@@ -150,11 +193,14 @@ fn main() {
                         }
                     }
                     let mut did = [[0u64; 4]; 2];
+                    let mut played: Vec<[u32; 2]> = Vec::new();
                     while s.result.is_none() && s.tick < until {
                         let mut pair = [RawTurn::IDLE; 2];
                         if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
                             let mut roots: Vec<[Vec<(RawTurn, u32, f32)>; 2]> = Vec::new();
                             for (p, q) in by.iter_mut().enumerate() {
+                                // (who only looks on needs its tree from a few ticks before the judge's first)
+                                if p > 1 && s.tick < from - 8 { continue; }
                                 let seat = p ^ swap;
                                 let root = match q {
                                     One::Alone(q, lines) => {
@@ -241,6 +287,13 @@ fn main() {
                                         }
                                     }
                                 }
+                                if let Some(least) = sharp {
+                                    let mean = |l: &[(RawTurn, u32, f32)]| l.iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / l.iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                                    let (deep, flat) = (mean(&root[0]), mean(&roots[0][0]));
+                                    if (deep - flat).abs() >= least {
+                                        println!("PLACE {} {} {deep:.4} {flat:.4} {}", first + k, s.tick, played.iter().map(|t| format!("{},{}", t[0], t[1])).collect::<Vec<_>>().join(" "));
+                                    }
+                                                                    }
                                 let worth = |l: &[(RawTurn, u32, f32)]| l.iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / l.iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
                                 for (p, r) in roots.iter().enumerate().filter(|_| by_all) {
                                     for seat in 0..2 {
@@ -267,6 +320,7 @@ fn main() {
                                 }
                             }
                         }
+                        played.push(pair.map(|t| t.pack().unwrap_or(0)));
                         e.step(&mut s, &pair);
                         for q in &mut by {
                             match q {
