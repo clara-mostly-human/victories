@@ -10,7 +10,16 @@
 //!                             ANEW 1: every move from an empty tree
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
 //! swapped, A's points, how much more hp A had left), the score at the end.
+//! BOTH=1 in the environment: two waves at once (`WaveHow::both`).
 //! LEADS=1: both sides have the shots ahead and round corners that the bot has.
+//! More settings after B do not play, but keep a tree of the same game; with JUDGE, a line for every search, position and fighter:
+//! WOULD game tick setting's-number fighter what-its-choice-gives-up same-as-the-judge's (1/0) share-of-the-judge's-lines-there turn judge's-turn value-by-it value-by-the-judge what-a-turn-drawn-from-its-lines-gives-up its-lines
+//! READ=1: READ game tick setting's-number fighter part-of-its-lines-at-what-the-first-setting-chooses-for-the-other
+//! part-of-the-first-setting's-lines-at-what-it-chooses-itself the-same-choice (1/0).
+//! TRIED=1: and where their choices differ, what the judge gives the position after each of them against the turn that was really played by the
+//! other side: TRIED game tick setting's-number fighter value turn (SAME game tick fighter where all choose the same). TRIED=2: only these lines.
+//! FROM=100: no judge before this tick.
+//! UNTIL=12: games stop at this tick (for the lines above, the score means nothing then).
 //! JUDGE=40000 in the environment: a search of so many lines from an empty tree judges every move. A line a move: MOVE game tick, whose
 //! (0 A, 1 B), what the turn gives up by it, whether both could act, hp of the one who moves and of the other, the turn, the judge's.
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -87,6 +96,12 @@ fn main() {
     let leads = std::env::var("LEADS").is_ok_and(|v| v != "0");
     let cfg = if leads { PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() } } else { PvConfig::default() };
     let judged: Option<u32> = std::env::var("JUDGE").ok().map(|v| v.parse().expect("a number"));
+    let by_all = a.len() > 7;
+    let read = std::env::var("READ").is_ok();
+    let tried = std::env::var("TRIED").is_ok_and(|v| v != "0");
+    let only = std::env::var("TRIED").is_ok_and(|v| v == "2");
+    let from = std::env::var("FROM").map_or(0, |v| v.parse().expect("a tick"));
+    let until = std::env::var("UNTIL").map_or(i32::MAX, |v| v.parse().expect("a tick"));
     let next = AtomicUsize::new(0);
     let got = std::sync::Mutex::new(vec![0f64; pairs]);
     let make = |s: &str| -> One {
@@ -101,7 +116,7 @@ fn main() {
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)
             }
             "w" => {
-                let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, ..WaveHow::with_room(v[2] as u32) };
+                let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, fill: std::env::var("FILL").map_or(0, |v| v.parse().unwrap()), both: std::env::var("BOTH").is_ok_and(|v| v != "0"), ..WaveHow::with_room(v[2] as u32) };
                 One::Waves(Box::new(Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how), &how)), v[0] as u32, false, v.get(5) == Some(&1.0))
             }
             _ => One::Alone(Search::new(&e, &net, cfg), v[0] as u32),
@@ -115,7 +130,7 @@ fn main() {
                     let how = FlowHow { most: 64, walkers: 6, ..FlowHow::with_room(3 * lines) };
                     (Flow::new(Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how, 64, 1), &how), lines)
                 });
-                let mut by: Vec<One> = a[5..7].iter().map(|s| make(s)).collect();
+                let mut by: Vec<One> = a[5..].iter().map(|s| make(s)).collect();
                 loop {
                     let g = next.fetch_add(1, SeqCst);
                     if g >= 2 * pairs {
@@ -129,9 +144,10 @@ fn main() {
                             One::Flow(_, _, _, on) | One::Waves(_, _, on, _) => *on = false,
                         }
                     }
-                    while s.result.is_none() {
+                    while s.result.is_none() && s.tick < until {
                         let mut pair = [RawTurn::IDLE; 2];
                         if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
+                            let mut roots: Vec<[Vec<(RawTurn, u32, f32)>; 2]> = Vec::new();
                             for (p, q) in by.iter_mut().enumerate() {
                                 let seat = p ^ swap;
                                 let root = match q {
@@ -157,20 +173,79 @@ fn main() {
                                             w.plant(0, &s, &cfg).unwrap();
                                         }
                                         w.aim(&s, &cfg);
-                                        w.run(*lines, None, 1, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        let new = w.run(*lines, None, 1, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        if new < *lines * 9 / 10 { println!("FEW {} {} {new} on top of {}, {:?}", 2 * first + g, s.tick, w.visits() - new, w.told()); }
                                         *on = true;
                                         let _ = anew;
                                         w.root()
                                     }
                                 };
+                                if judged.is_some() || read { roots.push(root.clone()); }
+                                if p > 1 { continue; }
                                 // (the first turns are drawn from the lines, so that no two starts are one game)
                                 pair[seat] = pick(&root[seat].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);
                             }
-                            if let Some((j, lines)) = &mut judge {
-                                j.plant(0, &s, &cfg).unwrap();
-                                j.run(*lines, None, 2, None).unwrap();
-                                let root = j.root();
-                                for seat in 0..2 {
+                            if read && (0..2).all(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
+                                let part = |l: &[(RawTurn, u32, f32)], t: &RawTurn| l.iter().filter(|u| u.0 == *t).map(|u| u.1 as f64).sum::<f64>() / l.iter().map(|u| u.1 as f64).sum::<f64>().max(1.0);
+                                let top = |l: &[(RawTurn, u32, f32)]| pick(&l.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.0, &mut Rng::new(1));
+                                let tops: Vec<[RawTurn; 2]> = roots.iter().map(|r| [top(&r[0]), top(&r[1])]).collect();
+                                for p in 1..roots.len() {
+                                    for seat in 0..2 {
+                                        println!("READ {} {} {p} {seat} {:.4} {:.4} {}", 2 * first + g, s.tick, part(&roots[p][1 - seat], &tops[0][1 - seat]), part(&roots[0][seat], &tops[p][seat]), (tops[p][seat] == tops[0][seat]) as u8);
+                                    }
+                                }
+                            }
+                            if let Some((j, lines)) = judge.as_mut().filter(|_| s.tick >= from) {
+                                let root = if only { Default::default() } else {
+                                    j.plant(0, &s, &cfg).unwrap();
+                                    j.run(*lines, None, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                    j.root()
+                                };
+                                if tried {
+                                    for seat in 0..2 {
+                                        let turns: Vec<RawTurn> = roots.iter().map(|r| pick(&r[seat].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.0, &mut rng)).collect();
+                                        if turns.iter().all(|t| *t == turns[0]) { println!("SAME {} {} {seat}", 2 * first + g, s.tick); continue; }
+                                        let mut known: Vec<(RawTurn, f64)> = Vec::new();
+                                        for (p, turn) in turns.iter().enumerate() {
+                                            let v = match known.iter().find(|k| k.0 == *turn) {
+                                                Some(k) => k.1,
+                                                None => {
+                                                    let mut t = s.clone();
+                                                    let mut both = pair;
+                                                    both[seat] = *turn;
+                                                    e.step(&mut t, &both);
+                                                    let v = match &t.result {
+                                                        Some(r) => match r.winner { Some(w) if w as usize == seat => 1.0, Some(_) => -1.0, None => 0.0 },
+                                                        None => {
+                                                            j.plant(0, &t, &cfg).unwrap();
+                                                            j.run(*lines, None, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &t })).unwrap();
+                                                            let r = j.root();
+                                                            r[seat].iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / r[seat].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0)
+                                                        }
+                                                    };
+                                                    known.push((*turn, v));
+                                                    v
+                                                }
+                                            };
+                                            println!("TRIED {} {} {p} {seat} {v:.4} {:?}", 2 * first + g, s.tick, turn.pack().unwrap_or(0));
+                                        }
+                                    }
+                                }
+                                let worth = |l: &[(RawTurn, u32, f32)]| l.iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / l.iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                                for (p, r) in roots.iter().enumerate().filter(|_| by_all) {
+                                    for seat in 0..2 {
+                                        let all: u32 = root[seat].iter().map(|t| t.1).sum();
+                                        if root[seat].len() < 2 { continue; }
+                                        let well: Vec<_> = root[seat].iter().filter(|t| t.1 * 500 >= all).collect();
+                                        let (best, least) = well.iter().fold((-9f32, 9f32), |(b, l), t| (b.max(t.2), l.min(t.2)));
+                                        let turn = r[seat].iter().max_by_key(|t| t.1).unwrap().0;
+                                        let there = root[seat].iter().find(|t| t.0 == turn);
+                                        let own = well.iter().max_by_key(|t| t.1).unwrap();
+                                        let mix = r[seat].iter().map(|t| t.1 as f64 * (best - well.iter().find(|w| w.0 == t.0).map_or(least, |w| w.2)) as f64).sum::<f64>() / r[seat].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                                        println!("WOULD {} {} {p} {seat} {:.4} {} {:.4} {:?} {:?} {:.4} {:.4} {mix:.4} {}", 2 * first + g, s.tick, best - well.iter().find(|t| t.0 == turn).map_or(least, |t| t.2), (own.0 == turn) as u8, there.map_or(0.0, |t| t.1 as f64 / all as f64), turn.pack().unwrap(), own.0.pack().unwrap(), worth(&r[seat]), worth(&root[seat]), r[seat].iter().map(|t| t.1).sum::<u32>());
+                                    }
+                                }
+                                for seat in (0..2).filter(|_| !by_all) {
                                     let all: u32 = root[seat].iter().map(|t| t.1).sum();
                                     let well: Vec<_> = root[seat].iter().filter(|t| t.1 * 500 >= all).collect();
                                     if well.len() < 2 { continue; }
