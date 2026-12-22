@@ -821,6 +821,8 @@ struct Count {
     /// last ticks looked up, and those not met before (worked out)
     ones: u64,
     ones_new: u64,
+    /// of those, answered by the GPU
+    fed: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -865,6 +867,8 @@ struct Ctx<'a> {
     fold_hits: u64,
     /// --gpu 1: the move-pair tables played on the GPU
     gpu: Option<GpuLink<'a>>,
+    /// --feeders N: this solve steps aside while the GPU works its last ticks out
+    aside: Option<Aside<'a>>,
     /// --one-tick 1: the last tick of a solve is looked up (`one_tick`), not solved again
     last: Option<Last<'a>>,
     /// per fighter: the turns that did best, and the answers that hurt it most, in the bound
@@ -904,6 +908,33 @@ struct GpuLink<'a> {
 #[cfg(not(feature = "gpu"))]
 #[derive(Clone, Copy)]
 struct GpuLink<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+struct Aside<'a> {
+    pause: &'a marshal::feed::Pause<'a>,
+    /// the solve's engine: the GPU's tables go by it, so it is kept for the whole run
+    e: &'static Engine,
+}
+#[cfg(not(feature = "gpu"))]
+#[derive(Clone, Copy)]
+struct Aside<'a>(std::marker::PhantomData<&'a ()>);
+
+/// The floor and ceiling of the last tick from `s`, from the GPU, while other solves go on on
+/// this thread. None: not asked, or not for the GPU.
+#[cfg(feature = "gpu")]
+fn from_gpu(c: &mut Ctx, s: &State) -> Option<(i32, i32)> {
+    let a = c.aside?;
+    let (got, stood) = a.pause.ask(a.e, s, c.x);
+    // the time a solve stands still is not its own
+    c.t0 += stood;
+    c.n.fed += got.is_some() as u64;
+    got
+}
+#[cfg(not(feature = "gpu"))]
+fn from_gpu(c: &mut Ctx, _s: &State) -> Option<(i32, i32)> {
+    c.aside.and(None)
+}
 
 /// --gpu-check N: the first N tables the GPU plays are played on the CPU too and compared
 static GPU_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1154,6 +1185,13 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
         return Some(w);
     }
     c.n.ones_new += 1;
+    let far = from_gpu(c, s);
+    if let Some((floor, ceiling)) = far.filter(|f| f.0 == f.1 && !ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) && !FEED_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
+        let w = Worth { v: floor as f64, floor: [floor, -ceiling] };
+        l.games.put(k, w);
+        l.games.put(c.win.key_of(s, 1 - c.x, &look).0, Worth { v: -w.v, floor: [-ceiling, floor] });
+        return Some(w);
+    }
     let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, 1, &mut ours);
     turns(c.e, s, 1 - c.x, 1, &mut theirs);
@@ -1169,6 +1207,9 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
         }
     }
     let (floor, ceiling) = t.bounds();
+    if far.is_some_and(|f| f != (floor, ceiling)) && ONE_WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        eprintln!("GPU LAST TICK WRONG: {far:?} v {floor} {ceiling} at tick {}: {:?}", s.tick, s);
+    }
     let v = if floor == ceiling {
         floor as f64
     } else {
@@ -1190,6 +1231,8 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
 
 /// --one-check 1: every one-tick table is also played pair by pair by the engine
 static ONE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// --feed-check 1: every last tick the GPU answers is also worked out here and compared
+static FEED_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ONE_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Where the bound search keeps what it finds for a situation: by the situation itself in this
@@ -2527,7 +2570,7 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
     let win = Window::new(e);
-    let mut c = Ctx { e, win: &win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
+    let mut c = Ctx { e, win: &win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: None, kill: Default::default(), near: None, depth: 0 };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -2871,6 +2914,32 @@ fn main() {
     };
     #[cfg(not(feature = "gpu"))]
     let pool: Option<()> = if num("--gpu", 0.0) > 0.0 { panic!("--gpu needs grow3 built with --features gpu") } else { None };
+    // --feeders N (built with --features gpu): last ticks are worked out on the GPU. Each of the
+    // --threads keeps up to --solves K positions going and turns to another while one waits;
+    // N more threads gather what they all ask for and feed it to the GPU (`marshal::feed`).
+    // --feeder-qos and --solver-qos: macOS's class of work for each (9: the slow cores only).
+    // --feed-most, --feed-least, --feed-wait US: the most last ticks in a trip, and how long a
+    // feeder waits for how many. --feed-check 1: every answer is worked out here too.
+    #[cfg(feature = "gpu")]
+    let plan = marshal::feed::Plan {
+        solvers: threads,
+        solves: num("--solves", 64.0).max(1.0) as usize,
+        feeders: num("--feeders", 0.0) as usize,
+        solver_qos: num("--solver-qos", 0.0) as u32,
+        feeder_qos: num("--feeder-qos", 9.0) as u32,
+        most: num("--feed-most", 4096.0).max(1.0) as usize,
+        least: num("--feed-least", 1.0) as usize,
+        wait: std::time::Duration::from_micros(num("--feed-wait", 200.0) as u64),
+        stack: num("--stack-kb", 2048.0) as usize * 1024,
+    };
+    #[cfg(not(feature = "gpu"))]
+    if num("--feeders", 0.0) > 0.0 {
+        panic!("--feeders needs grow3 built with --features gpu");
+    }
+    FEED_CHECK.store(num("--feed-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    // --parts P with --all-ticks: each game's ticks are cut in P runs that are taken one by one,
+    // so that a short list still gives every thread (and every waiting solve) something to do.
+    let parts_of = num("--parts", 1.0).max(1.0) as i32;
     let halt = std::sync::atomic::AtomicBool::new(false);
     let held_other = std::sync::atomic::AtomicU64::new(0);
     let shelf = opt("--store").map(|p| {
@@ -2895,7 +2964,7 @@ fn main() {
     for f in &files {
         let stem = std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         if all_ticks > 0 {
-            jobs.push((f.clone(), -1));
+            jobs.extend((0..parts_of).map(|k| (f.clone(), -1 - k)));
         } else if let Some(ts) = wanted.get(&stem) {
             for t in ts {
                 jobs.push((f.clone(), *t));
@@ -2910,9 +2979,13 @@ fn main() {
     jobs.truncate(limit);
     let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&out_path).expect("cannot write --out"));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
+    {
+        #[cfg(feature = "gpu")]
+        type Side<'a> = &'a marshal::feed::Pause<'a>;
+        #[cfg(not(feature = "gpu"))]
+        type Side<'a> = &'a ();
+        let work = |side: Option<Side>| {
+            loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((path, tick)) = jobs.get(j) else { break };
                 let Ok(text) = std::fs::read_to_string(path) else { continue };
@@ -2936,6 +3009,10 @@ fn main() {
                     let _ = (&pool, gpu_min);
                     None
                 };
+                #[cfg(feature = "gpu")]
+                let aside = side.map(|pause| Aside { pause, e });
+                #[cfg(not(feature = "gpu"))]
+                let aside: Option<Aside> = side.and(None);
                 let rules = OneTick::new(e);
                 let win = Window::new(e);
                 let last = one_on.then_some(Last { rules: &rules, games: &games });
@@ -2960,6 +3037,10 @@ fn main() {
                     e.step(&mut s, &t.turns);
                 }
                 found.reverse();
+                if all_ticks > 0 && parts_of > 1 {
+                    let (k, n, p) = ((-1 - *tick) as usize, found.len(), parts_of as usize);
+                    found = found[n * k / p..n * (k + 1) / p].to_vec();
+                }
                 // --fighters "x,y,hp,cd_move,cd_dash,a0,a1,a2,a3,power;x,y,..." [| more]: for
                 // looking into one situation: the position is solved once per spec with both
                 // fighters set so (idle, nothing in the air; power = ticks left or -1)
@@ -3013,7 +3094,7 @@ fn main() {
                     let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
                     if let Some((a, sym)) = hit {
                         let d = a.depth as u32;
-                        let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
+                        let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: None, kill: Default::default(), near: None, depth: 0 };
                         let v = value(&mut c, &start, d);
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
@@ -3044,7 +3125,7 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
-                    let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
+                    let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, aside, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
                     let ends = last;
                     let mut last = (0.0, Count::default());
@@ -3068,7 +3149,7 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "idle": n.idle - p.idle, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new,
+                            "put_back": n.put_back - p.put_back, "idle": n.idle - p.idle, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new, "fed": n.fed - p.fed,
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
@@ -3261,9 +3342,31 @@ fn main() {
                 text.push('\n');
                 let _ = out.lock().unwrap().write_all(text.as_bytes());
                 }
+            }
+        };
+        #[cfg(feature = "gpu")]
+        let feeds = plan.feeders > 0;
+        #[cfg(not(feature = "gpu"))]
+        let feeds = false;
+        if feeds {
+            #[cfg(feature = "gpu")]
+            {
+                let t0 = Instant::now();
+                let r = marshal::feed::run(&plan, &|e, s, seat, l| turns(e, s, seat, 1, l), &|pause| work(Some(pause))).expect("cannot open the GPU");
+                let (t, wall) = (&r.trips, t0.elapsed().as_secs_f64());
+                eprintln!("{}", json!({
+                    "feed": { "wall": wall, "trips": t.trips, "games": t.games, "per_trip": t.games as f64 / t.trips.max(1) as f64, "pairs": t.pairs, "turns": t.turns, "sent_back": t.back,
+                        "gpu_ms": t.gpu_ms, "gpu_busy": t.gpu_ms / 1e3 / wall, "pack_ms": t.pack_ms, "wait_ms": t.wait_ms, "feeders_idle_ms": r.feeders_idle_ms, "solvers_idle_ms": r.idle_ms, "solves": r.solves }
+                }));
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| work(None));
+                }
             });
         }
-    });
+    }
     let _ = order;
     #[cfg(feature = "gpu")]
     if let Some(p) = &pool {

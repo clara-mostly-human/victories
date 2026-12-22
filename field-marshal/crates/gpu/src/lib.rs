@@ -18,9 +18,10 @@ use victris_engine::map::{PadKind, LOS_RADIUS, MAX_PADS};
 use victris_engine::pvnet::turns_full;
 use victris_engine::rules::{AttackKind, MAX_ATTACKS};
 use victris_engine::state::*;
-use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
+use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State, TickSummary};
 
+pub mod last;
 pub mod pool;
 
 pub const SHADER: &str = include_str!("step.metal");
@@ -169,7 +170,8 @@ pub struct GRules {
     pub pad_kind: [i32; 8],
     pub walls_off: i32,
     pub los_off: i32,
-    pub pad1: i32,
+    /// the attack that shoots (-1: none), for `last`
+    pub gun: i32,
     pub pad2: i32,
     /// where each shot attack's sweep table starts in the shared sweep buffer (-1: none)
     pub sweep_off: [i32; 4],
@@ -489,6 +491,7 @@ pub fn g_rules(e: &Engine, walls_off: i32, los_off: i32) -> Result<GRules, Strin
         los_off,
         ..Default::default()
     };
+    g.gun = r.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).map_or(-1, |i| i as i32);
     for (i, a) in r.attacks.iter().enumerate() {
         g.atk_damage[i] = a.damage;
         g.atk_cooldown[i] = a.cooldown;

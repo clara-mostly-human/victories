@@ -87,7 +87,7 @@ struct GRules {
     int legacy_pickups;
     int w, h, cx, cy, n_pads;
     int pad_x[NPADS], pad_y[NPADS], pad_kind[NPADS];
-    int walls_off, los_off, pad1, pad2;
+    int walls_off, los_off, gun, pad2;
     int sweep_off[NATK];
 };
 
