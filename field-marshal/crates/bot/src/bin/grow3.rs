@@ -208,6 +208,8 @@ struct Aim {
     step: u8,
     dash: u8,
     burst: [u8; 2],
+    /// the move is a dash
+    dashes: bool,
     r: u8,
     /// a shot that does all another does, and maybe more, stands for it
     best: bool,
@@ -234,9 +236,23 @@ fn between(a: P, b: P) -> Vec<P> {
 fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
     let map = &e.map;
     let next_to = |p: P, d: u8| [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]];
-    // (tile, ticks until a step, ticks until a dash)
-    let put = |l: &mut Vec<(P, i32, i32)>, q: (P, i32, i32)| {
-        if !l.iter().any(|w| w.0 == q.0 && w.1 <= q.1 && w.2 <= q.2) {
+    // (tile, ticks until a step, ticks until a dash), and by tile which of those are in the list,
+    // one bit each; one that is no later in both stands for another
+    const WIDE: usize = 11;
+    let last = (a.r as i32).min(WIDE as i32 - 1);
+    let below: &[u128; WIDE * WIDE] = {
+        static BELOW: std::sync::OnceLock<[u128; WIDE * WIDE]> = std::sync::OnceLock::new();
+        BELOW.get_or_init(|| std::array::from_fn(|i| (0..WIDE * WIDE).filter(|j| j / WIDE <= i / WIDE && j % WIDE <= i % WIDE).map(|j| 1u128 << j).sum()))
+    };
+    let tiles = (map.w * map.h) as usize;
+    let at = |p: P| (p[1] * map.w + p[0]) as usize;
+    let mut have = vec![0u128; tiles];
+    let put = |l: &mut Vec<(P, i32, i32)>, have: &mut [u128], q: (P, i32, i32)| {
+        // (a timer that does not run out within the ticks looked at never does)
+        let q = (q.0, q.1.clamp(0, last), q.2.clamp(0, last));
+        let (h, i) = (&mut have[at(q.0)], q.1 as usize * WIDE + q.2 as usize);
+        if *h & below[i] == 0 {
+            *h |= 1 << i;
             l.push(q);
         }
     };
@@ -246,11 +262,11 @@ fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
     for k in 0..a.r as i32 {
         let (mut next, mut here) = (Vec::new(), Vec::new());
         for &(p, step, dash) in &now {
-            put(&mut next, (p, step - 1, dash - 1));
+            put(&mut next, &mut have, (p, step - 1, dash - 1));
             here.push(p);
             if step <= 0 {
                 for d in (0..8u8).filter(|d| !map.step_blocked(p, *d)) {
-                    put(&mut next, (next_to(p, d), e.rules.move_cooldown - 1, dash - 1));
+                    put(&mut next, &mut have, (next_to(p, d), e.rules.move_cooldown - 1, dash - 1));
                     here.push(next_to(p, d));
                 }
             }
@@ -265,11 +281,11 @@ fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
                         // it stops early only at a wall or at the shooter
                         let t = next_to(q, d);
                         if k > 0 || way.contains(&t) {
-                            put(&mut next, (q, after, e.rules.dash_cooldown));
+                            put(&mut next, &mut have, (q, after, e.rules.dash_cooldown));
                         }
                         q = t;
                     }
-                    put(&mut next, (q, after, e.rules.dash_cooldown));
+                    put(&mut next, &mut have, (q, after, e.rules.dash_cooldown));
                 }
             }
         }
@@ -284,15 +300,23 @@ fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
                             break;
                         }
                         q = next_to(q, d);
-                        put(&mut next, (q, step, dash));
+                        put(&mut next, &mut have, (q, step, dash));
                         here.push(q);
                     }
                 }
             }
         }
-        here.sort();
-        here.dedup();
+        let mut seen = [0u64; 8];
+        here.retain(|p| {
+            let (w, b) = (at(*p) >> 6, 1u64 << (at(*p) & 63));
+            let new = seen[w] & b == 0;
+            seen[w] |= b;
+            new
+        });
         on.push(here);
+        for q in &next {
+            have[at(q.0)] = 0;
+        }
         now = next;
     }
     on
@@ -303,7 +327,7 @@ fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
 /// the same such tiles one is kept, and with `a.best` none that crosses only tiles another
 /// crosses in the same ticks: that other shot hits whenever it does and no later (see
 /// `sooner_is_better`).
-fn aims(e: &Engine, gun: usize, a: Aim) -> std::sync::Arc<[[i8; 2]]> {
+fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> std::sync::Arc<[[i8; 2]]> {
     // (worked out once for all threads)
     type Shelf = std::sync::RwLock<HashMap<Aim, std::sync::Arc<[[i8; 2]]>>>;
     static ALL: [std::sync::OnceLock<Shelf>; 64] = [const { std::sync::OnceLock::new() }; 64];
@@ -324,52 +348,15 @@ fn aims(e: &Engine, gun: usize, a: Aim) -> std::sync::Arc<[[i8; 2]]> {
             n += 1;
         }
     }
-    // where the move can end, as the other can be in its way, and where the shot then leaves
-    // from: there, or where the other's repulsor puts the shooter
-    let mut meets = vec![a.you];
-    for d in 0..8u8 {
-        let mut q = a.you;
-        for i in 0..if a.dash == 0 { e.rules.dash_distance } else { (a.step == 0) as i32 } {
-            if map.step_blocked(q, d) || i > 0 && a.dash > 0 {
-                break;
-            }
-            q = [q[0] + DIR_VEC[d as usize][0], q[1] + DIR_VEC[d as usize][1]];
-            meets.push(q);
-        }
-    }
-    let way = between(a.start, a.from);
-    let mut ends: Vec<P> = vec![a.from];
-    ends.extend(way.windows(2).filter(|w| meets.contains(&w[1])).map(|w| w[0]));
-    let mut origins: Vec<(P, P)> = ends.iter().map(|p| (*p, *p)).collect();
-    if a.burst[1] == 0 {
-        for i in 0..origins.len() {
-            let end = origins[i].0;
-            // (also from the end of a dash)
-            for q in on[0].iter().chain(&meets) {
-                let d = [end[0] - q[0], end[1] - q[1]];
-                if d[0].abs().max(d[1].abs()) == 1 {
-                    let i = DIR_VEC.iter().position(|v| *v == d).unwrap() as u8;
-                    let mut p = end;
-                    for _ in 0..push(e) {
-                        if map.step_blocked(p, i) {
-                            break;
-                        }
-                        p = [p[0] + d[0], p[1] + d[1]];
-                        // (it can be stopped short by the other)
-                        if !origins.contains(&(end, p)) {
-                            origins.push((end, p));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (ends, origins) = leaves(e, s, seat, mv, a.from);
     // an aim is a tile, so from another tile it is another line: aims are told apart by their
     // lines from all the tiles the move can end on
     let ways = Ways::over(e, gun, a.r as u32);
     let some = apart(ways.lines, &ends.iter().map(|p| [a.from[0] - p[0], a.from[1] - p[1]]).collect::<Vec<P>>());
     let words = (n as usize).div_ceil(64);
-    let wide = words * origins.len();
+    // (the last word: from which of the tiles the move can end on it is no shot at all, being
+    // aimed at that very tile, and the gun stays ready)
+    let wide = words * origins.len() + 1;
     let fans: Vec<(usize, &Fan)> = origins.iter().map(|(end, o)| (ends.iter().position(|p| p == end).unwrap(), ways.from(*o))).collect();
     // for every aim kept: which one, how many tiles it crosses, and them as bits in `bits`
     let mut kept: Vec<(u32, u32)> = Vec::new();
@@ -381,6 +368,7 @@ fn aims(e: &Engine, gun: usize, a: Aim) -> std::sync::Arc<[[i8; 2]]> {
         for (z, (end, fan)) in fans.iter().enumerate() {
             let line = some.lines[i * ends.len() + end];
             if line == NONE {
+                hits[wide - 1] |= 1 << end;
                 continue;
             }
             for t in fan.way(line) {
@@ -391,7 +379,8 @@ fn aims(e: &Engine, gun: usize, a: Aim) -> std::sync::Arc<[[i8; 2]]> {
             }
         }
         let many = hits.iter().map(|w| w.count_ones()).sum::<u32>();
-        if many == 0 {
+        // (without a hit it is the move alone, or worse)
+        if hits[..wide - 1].iter().all(|w| *w == 0) {
             continue;
         }
         let h = hits.iter().fold((1u64, 2u64), |h, w| ((h.0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29), (h.1.rotate_left(31) ^ w).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)));
@@ -421,6 +410,35 @@ fn aims(e: &Engine, gun: usize, a: Aim) -> std::sync::Arc<[[i8; 2]]> {
     v
 }
 
+/// Where the turn `mv` can end before any push (`from`, with the other out of its way, first),
+/// and where a shot fired with it then leaves from: that tile, or where the other's repulsor puts
+/// the shooter. Found by playing every move of the other with the engine.
+fn leaves(e: &Engine, s: &State, seat: usize, mv: RawTurn, from: P) -> (Vec<P>, Vec<(P, P)>) {
+    let burst = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. }));
+    let (mut ends, mut origins) = (vec![from], vec![(from, from)]);
+    let mut st = s.clone();
+    // (what flies or lies there does not move anyone)
+    st.n_projectiles = 0;
+    st.n_areas = 0;
+    let end = |t: RawTurn| {
+        let mut n = st.clone();
+        e.step(&mut n, &if seat == 0 { [mv, t] } else { [t, mv] });
+        n.fighters[seat].pos
+    };
+    for t in std::iter::once(RawTurn::IDLE).chain((0..8).map(RawTurn::step)).chain((0..8).map(RawTurn::dash)) {
+        let p = end(t);
+        if !ends.contains(&p) {
+            ends.push(p);
+        }
+        for o in std::iter::once(p).chain(burst.map(|b| end(t.with_burst(b as u8)))) {
+            if !origins.contains(&(p, o)) {
+                origins.push((p, o));
+            }
+        }
+    }
+    (ends, origins)
+}
+
 /// The aims to tell apart when a move can end on several tiles.
 struct Apart {
     aims: Vec<[i8; 2]>,
@@ -440,7 +458,7 @@ fn apart(l: &'static Lines, off: &[P]) -> &'static Apart {
     }
     let mut v = Apart { aims: Vec::new(), lines: Vec::new() };
     let mut told = std::collections::HashSet::new();
-    for d in if off.len() == 1 { &l.first } else { &l.all } {
+    for d in if off.len() == 1 { l.first.iter().chain(&[]) } else { l.all.iter().chain(&[[0, 0]]) } {
         let from: Vec<u16> = off.iter().map(|o| l.of[l.at([d[0] + o[0], d[1] + o[1]])]).collect();
         if told.insert(from.clone()) {
             v.aims.push([d[0] as i8, d[1] as i8]);
@@ -515,7 +533,9 @@ fn strays(e: &Engine, s: &State, i: usize, k: i32) -> i32 {
     let steps = if f.cd_move > k { 0 } else { 1 + (k - f.cd_move.max(0)) / e.rules.move_cooldown.max(1) };
     let dash = if f.cd_dash < k { e.rules.dash_distance } else { 0 };
     let apart = (f.pos[0] - o.pos[0]).abs().max((f.pos[1] - o.pos[1]).abs());
-    let push = e.rules.attacks.iter().enumerate().find_map(|(n, a)| if let AttackKind::Burst { push } = a.kind { Some(if o.cd_attack[n] <= k && apart <= 3 + 6 * k { push } else { 0 }) } else { None });
+    // in the first tick the pusher gets no nearer than its own dash or step and the other's step
+    let near = k > 0 || apart <= 2 + if o.cd_dash <= 0 { e.rules.dash_distance } else { 1 };
+    let push = e.rules.attacks.iter().enumerate().find_map(|(n, a)| if let AttackKind::Burst { push } = a.kind { Some(if o.cd_attack[n] <= k && near { push } else { 0 }) } else { None });
     steps + dash + push.unwrap_or(0)
 }
 
@@ -575,8 +595,8 @@ fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>
             (DirIn::Dir(d), _) => [f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]],
             _ => f.pos,
         };
-        let a = Aim { e: e as *const Engine as usize, start: f.pos, from, you: o.pos, step: wait(o.cd_move.max(held)), dash: wait(o.cd_dash.max(held)), burst: [burst[0].max(1), burst[1].min(1)], r: r as u8, best };
-        for d in aims(e, gun, a).iter() {
+        let a = Aim { e: e as *const Engine as usize, start: f.pos, from, you: o.pos, step: wait(o.cd_move.max(held)), dash: wait(o.cd_dash.max(held)), burst: [burst[0].max(1), burst[1].min(1)], dashes: matches!(mv.dash, DirIn::Dir(_)), r: r as u8, best };
+        for d in aims(e, gun, a, s, seat, mv).iter() {
             l.push(mv.with_attack(gun as u8, [from[0] + d[0] as i32, from[1] + d[1] as i32]));
         }
     }
@@ -1783,6 +1803,47 @@ fn shot_worth(e: &Engine, s: &State, i: usize, r: u32) -> Option<f64> {
     (s.fighters[1 - i].hp > most).then_some(shot as f64)
 }
 
+/// The table of cells of one situation, NaN where not known yet. Few cells are ever asked for,
+/// so a thread keeps its tables and wipes only what was written.
+struct Cells {
+    v: Vec<f64>,
+    set: Vec<u32>,
+}
+
+thread_local!(static SPARE: std::cell::RefCell<Vec<(Vec<f64>, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) });
+
+impl Cells {
+    fn new(n: usize) -> Cells {
+        let (mut v, set) = SPARE.with(|s| s.borrow_mut().pop()).unwrap_or_default();
+        if v.len() < n {
+            v.resize(n, f64::NAN);
+        }
+        Cells { v, set }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> f64 {
+        self.v[i]
+    }
+
+    #[inline]
+    fn put(&mut self, i: usize, v: f64) {
+        self.v[i] = v;
+        self.set.push(i as u32);
+    }
+}
+
+impl Drop for Cells {
+    fn drop(&mut self) {
+        for i in &self.set {
+            self.v[*i as usize] = f64::NAN;
+        }
+        self.set.clear();
+        let kept = (std::mem::take(&mut self.v), std::mem::take(&mut self.set));
+        let _ = SPARE.try_with(|s| s.borrow_mut().push(kept));
+    }
+}
+
 /// One cell a left-out turn is tested on: the odds the other side plays it with, the pair of
 /// turns and where the cell is in the table.
 struct Meet {
@@ -1811,7 +1872,7 @@ fn known(c: &mut Ctx, s: &State, r: u32) -> Option<f64> {
 /// to more than `need`, the turn is out. Each cell gets a share of what is left up to `need`,
 /// by its one-tick worth; one whose ceiling is over its share is solved. (`only`: nothing is
 /// solved; where the ceilings do not settle it the answer is no number.)
-fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64], need: f64, only: bool) -> Option<f64> {
+fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut Cells, need: f64, only: bool) -> Option<f64> {
     let sign = if p == c.x { 1.0 } else { -1.0 };
     let here = lead(s, c.x);
     let mut sum = 0.0;
@@ -1824,20 +1885,20 @@ fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64]
     }
     let mut open: Vec<Open> = Vec::new();
     for (n, m) in on.iter().enumerate() {
-        if cell[m.at].is_nan() {
+        if cell.get(m.at).is_nan() {
             let st = step(c, s, m.ours, m.theirs);
             let g = lead(&st, c.x) - here;
             if st.result.is_some() {
-                cell[m.at] = g as f64;
+                cell.put(m.at, g as f64);
             } else if let Some(v) = known(c, &st, r - 1) {
-                cell[m.at] = g as f64 + v;
+                cell.put(m.at, g as f64 + v);
             } else {
                 let near = one_tick(c, &st).map(|w| sign * w.v).unwrap_or(0.0);
                 open.push(Open { n, st, g, near });
                 continue;
             }
         }
-        sum += m.odds * sign * cell[m.at];
+        sum += m.odds * sign * cell.get(m.at);
     }
     open.sort_by(|a, b| on[b.n].odds.total_cmp(&on[a.n].odds));
     let mut capped: Vec<usize> = Vec::new();
@@ -1870,8 +1931,8 @@ fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64]
         if c.stop {
             return None;
         }
-        cell[m.at] = o.g as f64 + v;
-        sum += m.odds * sign * cell[m.at];
+        cell.put(m.at, o.g as f64 + v);
+        sum += m.odds * sign * cell.get(m.at);
     }
     if sum <= need {
         c.n.cut += 1;
@@ -1888,9 +1949,9 @@ fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64]
         if c.stop {
             return None;
         }
-        cell[on[o.n].at] = o.g as f64 + v;
+        cell.put(on[o.n].at, o.g as f64 + v);
     }
-    Some(on.iter().map(|m| m.odds * sign * cell[m.at]).sum())
+    Some(on.iter().map(|m| m.odds * sign * cell.get(m.at)).sum())
 }
 
 /// `value` two or more ticks from the end, when the last tick is looked up: a pair of turns is
@@ -1908,21 +1969,22 @@ fn lean(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
     let mut fold = (r == 2).then(|| Fold::new(c, [&ours, &theirs]));
     // the most a shot of ours, and of theirs, adds to its move
     let hit = if r > 2 && GROUPS.load(std::sync::atomic::Ordering::Relaxed) { [shot_worth(c.e, s, c.x, r), shot_worth(c.e, s, 1 - c.x, r)] } else { [None; 2] };
-    let mut cell = vec![f64::NAN; nr * nc];
+    let mut cell = Cells::new(nr * nc);
     macro_rules! at {
         ($i:expr, $j:expr) => {{
             let (i, j) = ($i, $j);
-            if cell[i * nc + j].is_nan() {
+            if cell.get(i * nc + j).is_nan() {
                 c.n.kids += 1;
-                cell[i * nc + j] = if let Some(f) = &mut fold {
+                let v = if let Some(f) = &mut fold {
                     let (g, w) = f.cell(c, s, &ours, &theirs, i, j);
                     g as f64 + w.v
                 } else {
                     let st = step(c, s, ours[i], theirs[j]);
                     (lead(&st, c.x) - here) as f64 + value(c, &st, r - 1)
                 };
+                cell.put(i * nc + j, v);
             }
-            cell[i * nc + j]
+            cell.get(i * nc + j)
         }};
     }
     let (mut rr, mut cc): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
@@ -2106,11 +2168,11 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     c.n.rows_merged += mr as u64;
     c.n.cols_merged += mc as u64;
     // a cell: the gain of the tick plus what the situation it leads to is worth
-    let mut cell = vec![f64::NAN; mr * mc];
+    let mut cell = Cells::new(mr * mc);
     macro_rules! at {
         ($i:expr, $j:expr) => {{
             let (i, j) = ($i, $j);
-            if cell[i * mc + j].is_nan() {
+            if cell.get(i * mc + j).is_nan() {
                 let p = pairs[rows[i] * nc + cols[j]];
                 let v = if r == 1 {
                     p.g as f64
@@ -2133,9 +2195,9 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                     };
                     p.g as f64 + below
                 };
-                cell[i * mc + j] = v;
+                cell.put(i * mc + j, v);
             }
-            cell[i * mc + j]
+            cell.get(i * mc + j)
         }};
     }
     let (v, x, y, used_r, used_c): (f64, Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
@@ -2324,15 +2386,16 @@ fn gives_up(c: &mut Ctx, s: &State, r: u32, t: RawTurn, v: f64) -> Option<f64> {
     });
     let (nr, nc) = (ours.len(), theirs.len());
     let here = lead(s, c.x);
-    let mut cell = vec![f64::NAN; nr * nc];
+    let mut cell = Cells::new(nr * nc);
     macro_rules! at {
         ($i:expr, $j:expr) => {{
             let (i, j) = ($i, $j);
-            if cell[i * nc + j].is_nan() {
+            if cell.get(i * nc + j).is_nan() {
                 let st = step(c, s, ours[i], theirs[j]);
-                cell[i * nc + j] = (lead(&st, c.x) - here) as f64 + value(c, &st, r - 1);
+                let v = (lead(&st, c.x) - here) as f64 + value(c, &st, r - 1);
+                cell.put(i * nc + j, v);
             }
-            cell[i * nc + j]
+            cell.get(i * nc + j)
         }};
     }
     let (mut rr, mut cc) = match c.memo.get(&key(s, r)) {
@@ -2749,6 +2812,86 @@ fn named(want: &Option<String>, name: &str) -> bool {
 }
 
 #[allow(unused)]
+static LISTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// --list-check N (one position in N): is a turn left out that does something no turn on the list does? Every move with
+/// every tile of the map as a target is played with the engine against every move of the other,
+/// and what comes of it is told apart by `Window::key` over the ticks left. One that is not on
+/// the list is then held against the list by its worths: some turn there must do as well
+/// against each turn of the other. Returns the turns played, those with an outcome of their own,
+/// of them those not on the list, and those nothing on the list stands for.
+fn list_check(c: &mut Ctx, s: &State, r: u32) -> ([usize; 4], Vec<String>) {
+    let (mut n, mut bad) = ([0; 4], Vec::new());
+    let e = c.e;
+    let named = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind));
+    let gun = named(|k| matches!(k, AttackKind::Projectile { .. }));
+    let burst = named(|k| matches!(k, AttackKind::Burst { .. }));
+    let moves: Vec<RawTurn> = std::iter::once(RawTurn::IDLE).chain((0..8).map(RawTurn::step)).chain((0..8).map(RawTurn::dash)).collect();
+    let bodies: Vec<RawTurn> = moves.iter().flat_map(|m| std::iter::once(*m).chain(burst.map(|b| m.with_burst(b as u8)))).collect();
+    for seat in 0..2 {
+        let play = |a: RawTurn, b: RawTurn| {
+            let mut st = s.clone();
+            e.step(&mut st, &if seat == 0 { [a, b] } else { [b, a] });
+            st
+        };
+        let sign = |c: &Ctx, t: RawTurn| -> Vec<(i32, u128)> {
+            bodies
+                .iter()
+                .map(|b| {
+                    let st = play(t, *b);
+                    (lead(&st, seat), if st.result.is_some() { 0 } else { c.win.key(&st, seat, r - 1).0 })
+                })
+                .collect()
+        };
+        let (mut list, mut other) = (Vec::new(), Vec::new());
+        turns(e, s, seat, r, &mut list);
+        turns(e, s, 1 - seat, r, &mut other);
+        let have: std::collections::HashSet<Vec<(i32, u128)>> = list.iter().map(|t| sign(c, *t)).collect();
+        let mut own = have.clone();
+        let mut worths: HashMap<usize, Vec<f64>> = HashMap::new();
+        let worth = |c: &mut Ctx, t: RawTurn, b: RawTurn| {
+            let st = play(t, b);
+            let v = if st.result.is_some() { 0.0 } else if r == 2 { one_tick(c, &st).unwrap().v } else { value(c, &st, r - 1) };
+            lead(&st, seat) as f64 + if seat == c.x { v } else { -v }
+        };
+        for m in &bodies {
+            let shots = (0..e.map.w * e.map.h).filter_map(|i| gun.filter(|_| m.attack == AttackIn::None).map(|g| m.with_attack(g as u8, [i % e.map.w, i / e.map.w])));
+            for t in std::iter::once(*m).chain(shots) {
+                n[0] += 1;
+                if !own.insert(sign(c, t)) {
+                    continue;
+                }
+                n[1] += 1;
+                n[2] += 1;
+                let mine: Vec<f64> = other.iter().map(|b| worth(c, t, *b)).collect();
+                let (mut near, mut by) = (f64::INFINITY, None);
+                // (the same move first)
+                let mut order: Vec<usize> = (0..list.len()).collect();
+                order.sort_by_key(|i| (list[*i].mv != t.mv || list[*i].dash != t.dash) as u8);
+                for i in order {
+                    let w = worths.entry(i).or_insert_with(|| other.iter().map(|b| worth(c, list[i], *b)).collect());
+                    let gap = mine.iter().zip(w.iter()).map(|(a, b)| a - b).enumerate().fold((0, 0.0), |m, k| if k.1 > m.1 { k } else { m });
+                    if gap.1 < near {
+                        near = gap.1;
+                        by = Some((list[i], other[gap.0], mine[gap.0], w[gap.0]));
+                    }
+                    if near <= 1e-6 {
+                        break;
+                    }
+                }
+                if near > 1e-6 {
+                    n[3] += 1;
+                    let tell = |t: &RawTurn| marshal::session::turn_json(s.tick, t, e);
+                    let (l, o, a, b) = by.unwrap();
+                    bad.push(format!("fighter {} {}: {a:.2} hp, and the nearest turn on the list, {}, {b:.2} hp against {}", seat + 1, tell(&t), tell(&l), tell(&o)));
+                }
+            }
+        }
+        n[1] += have.len();
+    }
+    (n, bad)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--selftest") {
@@ -2802,6 +2945,7 @@ fn main() {
     let vs = opt("--vs");
     let out_path = opt("--out").expect("--out OUT.jsonl");
     let max = num("--max", 15.0) as u32;
+    let list_checks = num("--list-check", 0.0) as u64;
     let budget = num("--budget", 100.0);
     let max_entries = num("--entries", 6_000_000.0) as usize;
     let threads = num("--threads", 1.0) as usize;
@@ -3049,6 +3193,36 @@ fn main() {
                     let _ = f.flush();
                     continue;
                 }
+                if list_checks > 0 {
+                    // one position in N, the timers of every second one set ready
+                    let mut h = Hsh(7, start.tick as u64);
+                    stem.bytes().for_each(|b| h.add(b as i64));
+                    let h = h.out() as u64;
+                    if h % list_checks != 0 {
+                        continue;
+                    }
+                    let mut s = start.clone();
+                    if h >> 32 & 1 == 0 {
+                        for (i, f) in s.fighters.iter_mut().enumerate() {
+                            for (n, t) in std::iter::once(&mut f.cd_move).chain(std::iter::once(&mut f.cd_dash)).chain(f.cd_attack.iter_mut()).enumerate() {
+                                if h >> (33 + 8 * i + n) & 1 == 0 {
+                                    *t = 0;
+                                }
+                            }
+                        }
+                    }
+                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: max };
+                    let (n, bad) = list_check(&mut c, &s, max);
+                    assert!(!c.stop);
+                    LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    for (a, b) in LISTED[1..].iter().zip(n) {
+                        a.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    for b in bad {
+                        eprintln!("LIST LACKS: {stem} tick {}, {max} ticks, fighters {:?} {:?}: {b}", s.tick, s.fighters[0], s.fighters[1]);
+                    }
+                    continue;
+                }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
                     let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
@@ -3278,6 +3452,10 @@ fn main() {
     }
     if GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         eprintln!("gpu check: {} pairs played on both, {} differ", GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed), GPU_WRONG.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    if list_checks > 0 {
+        let n: Vec<u64> = LISTED.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        eprintln!("lists checked at {max} ticks: {} positions, {} turns played, {} outcomes of their own, {} of them not on the list, {} that nothing on the list stands for", n[0], n[1], n[2], n[3], n[4]);
     }
     if FOLD_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("pairs answered by a fold and played too: {} same, {} not", FOLDED[0].load(std::sync::atomic::Ordering::Relaxed), FOLDED[1].load(std::sync::atomic::Ordering::Relaxed));
