@@ -519,15 +519,16 @@ pub struct Playbook {
     /// only gives the word for each (`FlowHow::armed`, up to 24; 12 is what was measured). 0, the default: none.
     pub tree_pv_flow_armed: u32,
     /// With `tree_pv_flow`: the GPU goes down the tree as well, so many lines at once at most (0, the default: it does not; up to
-    /// 8,192). Its store wants room for 4,000,000 positions (`tree_pv_flow_nodes`, about 700 bytes each); of the other settings
-    /// only `tree_pv_flow_out` and `tree_pv_flow_known` count then (`victris_gpusearch::wave`).
+    /// 32,768, of which many find no room on their way: 16,384 is what was measured). Its store wants room for 4,000,000 positions
+    /// (`tree_pv_flow_nodes`, about 700 bytes each); of the other settings only `tree_pv_flow_out` and `tree_pv_flow_known` count
+    /// then (`victris_gpusearch::wave`).
     pub tree_pv_waves: u32,
     /// With `tree_pv_waves`: who reads the network beside the GPU. 0: nobody, 1: the search's core while it would only wait, 2 (the
     /// default): the Neural Engine too, if its models are in `tree_pv_gpu_dir` (`MAP.whole.v512.mlmodelc`).
     pub tree_pv_waves_beside: u32,
     /// With `tree_pv_waves`: the next wave goes down the tree while the last one is worked out (`WaveHow::both`). Off by default.
     pub tree_pv_waves_both: bool,
-    /// With `tree_pv_waves`: a wave has at most this part of the lines so far (`WaveHow::share`, 0.05 by default).
+    /// With `tree_pv_waves`: a wave has at most this part of the lines so far (`WaveHow::share`, 0.1 by default).
     pub tree_pv_waves_share: f32,
     /// With `tree_pv_flow`: a small file, the same for all the machine's bots, in which each says when it is on the clock and how
     /// much hangs on its move (`stake`), so that others hold back on the GPU they share (`gpusearch::turns`). A bot that
@@ -806,7 +807,7 @@ impl Default for Playbook {
             tree_pv_waves: 0,
             tree_pv_waves_beside: 2,
             tree_pv_waves_both: false,
-            tree_pv_waves_share: 0.05,
+            tree_pv_waves_share: 0.1,
             tree_pv_flow_turns: String::new(),
             tree_pv_flow_turns_wait: [1, 512],
             tree_pv_flow_turns_less: [2, 1024],
@@ -1188,7 +1189,7 @@ impl Playbook {
             p.tree_pv_flow_armed = x.min(24) as u32;
         }
         if let Some(x) = v.get("tree_pv_waves").and_then(Value::as_u64) {
-            p.tree_pv_waves = x.min(victris_gpusearch::wave::WMAX as u64) as u32;
+            p.tree_pv_waves = x.min(victris_gpusearch::wave::WIDEST as u64) as u32;
         }
         if let Some(x) = v.get("tree_pv_waves_beside").and_then(Value::as_u64) {
             p.tree_pv_waves_beside = x.min(2) as u32;

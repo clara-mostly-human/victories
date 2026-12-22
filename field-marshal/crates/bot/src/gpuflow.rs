@@ -249,7 +249,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     // (a wave needs room for all its lines, whatever they come to)
     let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };
-    let wide = WaveHow { width: ways.waves.clamp(1, wave::WMAX as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(ways.nodes.max(100_000)) };
+    let wide = WaveHow { width: ways.waves.clamp(1, wave::WIDEST as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(ways.nodes.max(100_000)) };
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
         let parts = parts.clone();

@@ -45,11 +45,12 @@
 // Threads of one step that hear from each other do it by atomics alone, with `FENCE` between what is said and the word that it is.
 
 #define TAIL 48          /* positions a line goes by itself, at most */
-#define WMAX (1u << WAVE_BITS) /* most lines of a wave */
+#define WMAX (1u << WAVE_BITS) /* most lines of a wave that go on by themselves in the end, and new positions */
+#define WIDEST (4 * WMAX) /* most lines it begins with: many find no room on their way */
 #define LEVELS 32        /* steps of `wave_split`, at most */
-#define ITEMS (4 * WMAX) /* positions of a wave where several lines come to, at most */
-#define ITEMS_LEFT WMAX  /* kept free when a level begins: it adds no more than half of that */
-#define TODO_LEVEL (WMAX / 8 * 5) /* what `wave_split` has to do at a level: a position with many lines is there several times, once for each part of its work, but not more often than half its lines */
+#define ITEMS (6 * WMAX) /* positions of a wave where several lines come to, at most */
+#define ITEMS_LEFT (WIDEST / 2) /* kept free when a level begins: it adds no more than that */
+#define TODO_LEVEL (WMAX / 4 * 5) /* what `wave_split` has to do at a level: a position with many lines is there several times, once for each part of its work, but not more often than half its lines */
 #define TODO (LEVELS * TODO_LEVEL)
 #define SEQ_MOST 16      /* lines of a position picked one after another, at most */
 #define NODE_BITS_ 23
@@ -127,7 +128,7 @@ struct WCfg {
     uint known_mask, kid_mask, round;
     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
     uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
-    uint fill;                    // 1: lines that a pair of turns has no room for go to other pairs; 0: there are fewer of them
+    uint fill;                    // lines that a turn or a pair has no room for: 2: there are fewer, 0: those of a turn go to the next best ones, 1: and those of a pair to other pairs
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -309,12 +310,12 @@ inline void wave_open(thread const Wave& t) {
     uint n = d.n;
     // (two at once: neither knows what the other one's lines come to, so together they are no more than one alone would be)
     float share = t.C->share * (t.A->both != 0 ? 0.5f : 1.0f);
-    uint wide = min(min(t.A->width, WMAX), max(t.C->first, (uint)(share * (float)n)));
+    uint wide = min(min(t.A->width, WIDEST), max(t.C->first, (uint)(share * (float)n)));
     if (n >= t.A->stop) wide = 0;
     else wide = min(wide, t.A->stop - n);
     // (the wave before may still have to make its lists)
-    uint grow = wide + N.own[(t.A->now + 1) & 1].growing;
-    N.full = N.nodes + wide > t.C->max_nodes || N.grown + grow > t.C->max_grown || N.acts + grow * (2 * TURNS_MAX / ACT_STEP) > t.C->max_acts ? 1 : 0;
+    uint most = min(wide, WMAX), grow = most + N.own[(t.A->now + 1) & 1].growing;
+    N.full = N.nodes + most > t.C->max_nodes || N.grown + grow > t.C->max_grown || N.acts + grow * (2 * TURNS_MAX / ACT_STEP) > t.C->max_acts ? 1 : 0;
     if (N.full != 0) wide = 0;
     N.waves += wide > 0 ? 1 : 0;
     N.reach -= (t.A->now & 15) == 0 && N.reach > 0 ? 1 : 0;
@@ -347,6 +348,7 @@ inline void wave_next(thread const Wave& t) {
     device WCount& N = *t.N;
     device WOwn& O = *t.O;
     aadd(&N.begun, 1);
+    N.capped += O.lines_now > WMAX ? O.lines_now - WMAX : 0;
     O.lines_now = min(O.lines_now, WMAX);
     // (the boards of the wave before have their places now)
     N.rows += t.fresh->n + min(N.away, N.may);
@@ -643,10 +645,14 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
     // thousands of lines change by a hair, one of them would get the whole wave otherwise, and so on down to a position with a
     // few lines, where next to all of them would end.) Then the two fighters' lines are put together so that each turn of the one
     // meets the turns of the other in proportion.
+    // With `cut` the lines that a turn has no room for are left out of the wave, not given to the next best ones: those are worse, and
+    // the position would be worth less than its best answer is, for as long as that has few lines. There a danger would look small.
     float c_root = c * sqrt((float)max(n, 1u) + 0.5f * (float)q), most = (float)q;
     vf worth[2 * R], pull[2 * R], room[2 * R], add[2 * R];
     uint got[2];
     float salt = 0.754878f * (float)((t.N->now + I.way) & 1023);
+    bool cut = (t.C->fill & 2) != 0;
+    uint left_out = 0;
     EACH for (uint x = 0; x < 2; x++) {
         float lo = -1e30f, up = -1e30f, least = 1e30f;
         EACH for (uint r = 0; r < R; r++) {
@@ -655,7 +661,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             vf lines = to_f(had[a]);
             worth[a] = select(vf(-1e20f), select(vf(un[x]), w[a] / lines, had[a] > vu(0u)), in);
             pull[a] = select(vf(0.0f), vf(c_root) * prior[a], in);
-            room[a] = select(vf(0.0f), clamp(floor(vf(1.0f) + vf(t.C->cap) * lines), 0.0f, most), in);
+            room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.C->cap) * lines), 0.0f, most), in);
             lo = max(lo, simd_max(worth[a] + pull[a] / (lines + vf(most))));
             up = max(up, simd_max(worth[a] + pull[a] / (lines + vf(1.0f))));
             least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - pull[a] / (lines + room[a]), in)));
@@ -698,7 +704,21 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             EACH for (uint r = 0; r < R; r++) sum += simd_sum(vu(add[2 * r + x]));
         }
 #undef UNTIL
+        if (cut) {
+            uint all = sum;
+            sum = 0;
+            EACH for (uint r = 0; r < R; r++) {
+                uint a = 2 * r + x;
+                add[a] = min_of(add[a], floor(vf(1.0f) + vf(t.C->cap) * to_f(had[a])));
+                sum += simd_sum(vu(add[a]));
+            }
+            left_out = max(left_out, all - sum);
+        }
         got[x] = max(sum, 1u);
+    }
+    if (cut && !given) {
+        got[0] = got[1] = max(got[0], got[1]);
+        if (part == 0) ONE_LANE if (left_out != 0) aadd(&t.N->capped, left_out);
     }
     if (given) {
         // the first turn of one fighter is given, the other's come in the shares they had
@@ -747,7 +767,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
                 look_up(t, node, o == 0 ? one : me + vu(32 * s), o == 0 ? me + vu(32 * s) : one, many[s] > vu(0u), p[s]);
                 lost += simd_sum(select(vu(0u), many[s] - p[s].room, many[s] > p[s].room));
             }
-            if (lost != 0 && t.C->fill == 0) {
+            if (lost != 0 && (t.C->fill & 1) == 0) {
                 EACH for (uint s = 0; s < R; s++) many[s] = select(many[s], p[s].room, many[s] > p[s].room);
                 ONE_LANE aadd(&t.N->capped, lost);
             } else if (lost != 0) {

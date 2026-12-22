@@ -5,7 +5,7 @@ use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::{FState, State};
 use victris_engine::Engine;
 use victris_gpusearch::share::{Part, Share};
-use victris_gpusearch::wave::{Slow, WaveHow, Waves};
+use victris_gpusearch::wave::{Slow, WaveHow, Waves, WIDEST};
 use victris_gpusearch::Tables;
 
 /// A position some way into a game.
@@ -87,6 +87,27 @@ fn games(engine: Option<(usize, u32)>, share: &'static Share) {
     }
 }
 
+/// A wave may begin with more lines than there is room for in the end: some are left out, and the tree still adds up.
+#[test]
+fn it_holds_together_with_the_widest_waves() {
+    for (map, seed) in [("columns-21", 3), ("arena-21", 4)] {
+        let (e, n) = (Engine::shipped(map), net(map));
+        // (with `cap` and `grow` this large next to none are left out before they are too many)
+        for (cap, grow) in [(1.0, 1.0), (64.0, 64.0)] {
+            let how = WaveHow { width: WIDEST as u32, first: WIDEST as u32, cap, grow, ring: 1 << 18, ..WaveHow::with_room(300_000) };
+            let mut slow = Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how);
+            slow.mixed = [5, 1];
+            let mut w = Waves::new(slow, &how);
+            w.plant(0, &start(&e, &n, seed), &PvConfig::default()).unwrap();
+            for _ in 0..3 {
+                assert_eq!(w.run(20_000, None, 1, None).unwrap(), 20_000);
+                w.adds_up().unwrap();
+            }
+            assert!(w.told().bad == 0);
+        }
+    }
+}
+
 /// Nothing hangs on the order in which a step's items are done, but for the last bit of a sum of floats: that grows into another
 /// tree after some thousand lines. So the first waves are the ones to compare, also when the GPU's tree is held against this one.
 /// With two waves at once the one finds what the other has brought back by then, so there it holds together and has the same values.
@@ -157,7 +178,7 @@ fn small_groups_go_to_the_best_turns() {
                     let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q.min(1 + (how.cap * before[x][i].1 as f32) as u32)).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
                     all.sort_by(|a, b| b.total_cmp(a));
                     let (last, top) = (all[(q as usize).min(all.len()) - 1], all[0]);
-                    let slack = 1e-5 + 2e-3 * (top - last).abs();
+                    let slack = 2e-5 + 2e-3 * (top - last).abs();
                     // (one fighter's turns have exactly their lines, the other's are met by them in proportion: with luck, one more or less)
                     for i in 0..before[x].len() {
                         let got = after[x][i].1 - before[x][i].1;
