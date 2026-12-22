@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
+use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Guide, PvConfig, Ruled};
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -329,6 +329,11 @@ pub struct Flow<C: Chip> {
     lost: bool,
     /// lines through the root when it last got shots ahead
     led: u32,
+    /// A solver at work beside the next search (`pvsearch::Guide`), its word on the root, and the root's lines when it was last
+    /// told of them.
+    pub guide: Option<std::sync::Arc<Guide>>,
+    ruled: Ruled,
+    shown: u32,
     /// positions in the store when it was last moved together for the root as it is, 0 not yet
     tidied: u32,
     /// positions and lines a second and seconds of the last search that went by time
@@ -388,7 +393,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, guide: None, ruled: Ruled::default(), shown: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -519,6 +524,7 @@ impl<C: Chip> Flow<C> {
             return Err(Not::Late);
         }
         self.settle();
+        self.ruled = Ruled::default();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())
     }
@@ -556,6 +562,56 @@ impl<C: Chip> Flow<C> {
                 d.hi[x] = n as u32;
             }
         }
+    }
+    /// Shots ahead for the root, as `pvsearch::Search::lead` has them: none of turns that are ruled out.
+    fn lead(&mut self, l: &Lead) {
+        let mut ruled = std::mem::take(&mut self.ruled);
+        self.edit_root(|a| {
+            ruled.lift(a);
+            let mut lines = Vec::new();
+            for x in 0..2 {
+                for i in (0..a[x].len()).filter(|i| ruled.out(x, *i)) {
+                    lines.push((x, i, a[x][i].n));
+                    a[x][i].n = 0;
+                }
+            }
+            lead_turns(l.e, l.cfg, l.root, a);
+            lines.into_iter().for_each(|(x, i, n)| a[x][i].n = n);
+            ruled.put(a);
+        });
+        self.ruled = ruled;
+    }
+    /// Takes in what the solver beside the search has found since, and tells it of the root's lists and lines.
+    #[inline]
+    fn listen(&mut self) {
+        let Some(g) = self.guide.take() else { return };
+        let news = g.heard();
+        let n = self.visits();
+        if !news.is_empty() {
+            let mut ruled = std::mem::take(&mut self.ruled);
+            self.edit_root(|a| {
+                for t in news.iter().filter(|t| t.node == 0) {
+                    ruled.hold(a, t);
+                }
+            });
+            self.ruled = ruled;
+            // (a turn that is ruled out stands before others that no line has been to yet: all of them are looked at)
+            let at = self.root_at();
+            let d = &mut self.chip.tree().0[at];
+            d.hi = [d.len & 0xffff, d.len >> 16];
+        }
+        if !news.is_empty() || self.shown == u32::MAX || n.abs_diff(self.shown) >= 512 {
+            let l = self.lists();
+            g.show([0, 1].map(|x| l[x].iter().map(|a| a.turn()).collect()));
+            g.went([0, 1].map(|x| l[x].iter().enumerate().map(|(i, a)| if self.ruled.out(x, i) { 0 } else { a.n }).collect()));
+            self.shown = n;
+        }
+        self.guide = Some(g);
+    }
+    /// The root's turns of fighter `x` that the solver beside the search has left standing (`pvsearch::Search::settled`).
+    pub fn settled(&mut self, x: usize) -> Option<Vec<bool>> {
+        let len = self.lists()[x].len();
+        self.ruled.settled(x, len)
     }
     /// What the search did since the tree was planted, positions in the store, lines waiting.
     pub fn told(&self) -> (Told, usize, usize) {
@@ -662,6 +718,7 @@ impl<C: Chip> Flow<C> {
             return Ok(0);
         }
         let whole = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        self.shown = u32::MAX;
         // the oldest batch has been waited for: its word is taken, and it is not asked again
         let mut waited = false;
         loop {
@@ -684,9 +741,10 @@ impl<C: Chip> Flow<C> {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
                     self.led = n;
-                    self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+                    self.lead(l);
                 }
             }
+            self.listen();
             if unsafe { gs_flow_full(self.f) } {
                 // (not so late that it would end after `until`, and only for as long a search after it as it takes)
                 let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
@@ -798,6 +856,7 @@ impl<C: Chip> Flow<C> {
         }
         unsafe { gs_flow_root(self.f, id) };
         (self.led, self.tidied) = (0, 0);
+        self.ruled = Ruled::default();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         true
     }
@@ -821,7 +880,11 @@ impl<C: Chip> Flow<C> {
     }
     /// The lines each turn at the root earned (`pvsearch::Search::root_earned`).
     pub fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
-        let (n, l) = (self.visits(), self.lists());
+        let (n, mut l) = (self.visits(), self.lists());
+        self.ruled.lift(&mut l);
+        for x in 0..2 {
+            (0..l[x].len()).filter(|i| self.ruled.out(x, *i)).for_each(|i| l[x][i].n = 0);
+        }
         l.map(|a| earned(cfg, n, &a))
     }
 }

@@ -18,6 +18,12 @@
     "tree_pv_fog_maps": [
       "columns-21",
       "pillars-21"
+    ],
+    "tree_pv_corner_shots": true,
+    "tree_pv_wall_shots": true,
+    "tree_pv_corner_maps": [
+      "columns-21",
+      "pillars-21"
     ]
   },
   "opponents": {}

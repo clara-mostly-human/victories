@@ -18,8 +18,14 @@
     "tree_pv_fog_maps": [
       "columns-21",
       "pillars-21"
+    ],
+    "tree_pv_corner_shots": true,
+    "tree_pv_wall_shots": true,
+    "tree_pv_corner_maps": [
+      "columns-21",
+      "pillars-21"
     ]
   },
   "opponents": {},
-  "_note": "foot-soldier's own playbook (the fleet's canary): field-marshal's flagship.json, with only the settings the search thread has cleared. Keep in step with flagship.json otherwise. Since 2026-11-22 ~22:30Z (Mike approved) it thinks 450 ms (tree_ms) against field-marshal's 300, for a ladder comparison; back to 300 if turns are lost."
+  "_note": "foot-soldier's own playbook (the fleet's canary): field-marshal's flagship.json, with only the settings the search thread has cleared. Keep in step with flagship.json otherwise. Since 2026-11-22 ~22:30Z (Mike approved) it thinks 450 ms (tree_ms) against field-marshal's 300, for a ladder comparison; back to 300 if turns are lost. Since 2026-12-18 (Mike approved): shots from cover on columns-21 and pillars-21 (PR 11 switches tree_pv_corner_shots, tree_pv_wall_shots, tree_pv_corner_maps)."
 }

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::PvConfig;
+use victris_engine::pvsearch::{Guide, PvConfig};
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
@@ -197,6 +197,8 @@ pub struct Seat {
     pub by: Option<Instant>,
     /// how much hangs on the move, for `Ways::sharing`
     pub weight: u16,
+    /// a solver at work beside the next search (`guide`)
+    pub guide: Option<std::sync::Arc<Guide>>,
     sharing: Option<Sharing>,
 }
 
@@ -206,6 +208,8 @@ pub struct Found {
     /// (`pvsearch::Search::root`, `root_earned`)
     pub root: [Vec<(RawTurn, u32, f32)>; 2],
     pub earned: [Vec<(RawTurn, f32)>; 2],
+    /// the turns a solver beside the search has left standing, in the same order (`Flow::settled`)
+    pub settled: [Option<Vec<bool>>; 2],
     /// for fighter 0
     pub value: f32,
     /// lines run, and lines the kept tree had already
@@ -256,7 +260,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
                 Err(TryLockError::WouldBlock) => continue,
             };
             if kept == Some(store.stamp) {
-                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, sharing: None }, ways);
+                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, guide: None, sharing: None }, ways);
             }
             // (of two free ones the tree that was left alone the longest goes)
             if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
@@ -270,7 +274,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
             std::thread::sleep(Duration::from_micros(50));
         }
     }
-    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, sharing: None }, ways)
+    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, guide: None, sharing: None }, ways)
 }
 
 /// After a silence the store is of use again once the GPU has ended all it was given, and empty then.
@@ -328,7 +332,9 @@ impl Seat {
             }
         }
         let (before, was) = (flow.visits(), (flow.batches, flow.held));
+        flow.guide = self.guide.take();
         let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s })).is_ok();
+        flow.guide = None;
         drop(clock);
         count(5, (flow.batches - was.0) as u32);
         count(6, (flow.held - was.1) as u32);
@@ -344,7 +350,7 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: flow.root(), earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
+        Ok(Found { root: flow.root(), settled: [flow.settled(0), flow.settled(1)], earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how
