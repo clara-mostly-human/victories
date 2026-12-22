@@ -1695,9 +1695,24 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Whether as many lines are under way through position `i` as `Batching::cap` lets in.
+    fn full(&self, i: usize, cap: f32) -> bool {
+        let nd = &self.nodes[i];
+        nd.fly as f32 >= 1.0 + cap * (nd.n - nd.fly) as f32
+    }
+
     /// The lines the entry limit stopped start again from the root. Returns the lines that ended.
     fn let_go(&mut self, root: &State, fl: &mut Flight) -> u32 {
-        let held = std::mem::take(&mut fl.held);
+        // (one whose position is still full stays where it is. The lines through that position are
+        // further down, the last of them being read: so not all can stay with nothing under way)
+        let mut held = std::mem::take(&mut fl.held);
+        held.retain(|&line| {
+            let &(n, i0, i1) = fl.paths[line as usize].last().unwrap();
+            let at = self.index.get(&((n as u64) << 32 | (i0 as u64) << 16 | i1 as u64)).map(|&c| c as usize);
+            let stays = at.is_some_and(|at| self.full(at, fl.cap));
+            if stays { fl.held.push(line); }
+            !stays
+        });
         // (all of them out of the counts first: they would stop each other)
         let firsts: Vec<_> = held.iter().map(|&line| {
             let o = line as usize;
@@ -1777,8 +1792,7 @@ impl<'a> Search<'a> {
                     if path.len() as u32 >= self.cfg.depth {
                         break Some(self.nodes[node].v);
                     }
-                    let nd = &self.nodes[node];
-                    if fl.cap > 0.0 && nd.fly as f32 >= 1.0 + fl.cap * (nd.n - nd.fly) as f32 {
+                    if fl.cap > 0.0 && self.full(node, fl.cap) {
                         fl.held.push(line);
                         fl.waits += 1;
                         break None;
