@@ -112,11 +112,12 @@ pub fn buckets(n: usize) -> usize {
 extern "C" {
     fn gs_flow(how: *const FlowHow, nodes: *mut GNode, pos: *mut GPos, acts: *mut GAct, table: *mut Kid, places: u32) -> *mut c_void;
     fn gs_flow_close(f: *mut c_void);
-    fn gs_flow_apart(f: *mut c_void, core: f32, grain: f32);
+    fn gs_flow_apart(f: *mut c_void, core: f32, grain: f32, most: u32);
+    fn gs_flow_share(f: *mut c_void, k: u32, node: u32);
     fn gs_flow_took(f: *mut c_void, core: f32, little: f32, out: *mut u32, most: u32) -> u32;
     fn gs_flow_kid(f: *mut c_void, node: u32, pair: u32, add: bool) -> u32;
     fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
-    fn gs_flow_recall(f: *mut c_void);
+    fn gs_flow_recall(f: *mut c_void, most: u32);
     fn gs_flow_far(f: *const c_void) -> u32;
     fn gs_flow_plant(f: *mut c_void);
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
@@ -769,9 +770,13 @@ impl<C: Chip> Flow<C> {
 
     /// From now on this is one half of a search (`joint`), and its root is shared with the other half.
     /// While less than `core` of its lines go to pairs of its own it takes more (`took`).
-    /// One line for the other half counts as `grain` more of those that went the same way.
-    pub(crate) fn apart(&mut self, core: f64, grain: f64) {
-        unsafe { gs_flow_apart(self.f, core as f32, grain as f32) };
+    /// One line for the other half counts as `grain` more of those that went the same way, up to `most` in all: as `recall`.
+    pub(crate) fn apart(&mut self, core: f64, grain: f64, most: u32) {
+        unsafe { gs_flow_apart(self.f, core as f32, grain as f32, most) };
+    }
+    /// Position `node` is the `k`th shared one, and counts there as it stands now. To be said again after every change to its counts.
+    pub(crate) fn share(&mut self, k: usize, node: u32) {
+        unsafe { gs_flow_share(self.f, k as u32, node) };
     }
     /// The positions it took since the last call, and the lines they had then. From now on its part is `core`, and it takes only pairs where the other half can't have had more than `little` lines.
     pub(crate) fn took(&mut self, core: f64, little: f64) -> Vec<[u32; 2]> {
@@ -798,9 +803,9 @@ impl<C: Chip> Flow<C> {
     }
     /// How many positions such lines came by.
     pub(crate) fn far(&self) -> u32 { unsafe { gs_flow_far(self.f) } }
-    /// They are not counted here any more.
-    pub(crate) fn recall(&mut self) {
-        unsafe { gs_flow_recall(self.f) };
+    /// They are not counted here any more. Until the next time they count for `most` lines at most, or as many as there are.
+    pub(crate) fn recall(&mut self, most: u32) {
+        unsafe { gs_flow_recall(self.f, most) };
     }
     /// One turn of `run`'s loop, for who has other things to do beside it: answers that are there are taken in, a batch goes if one may, a few
     /// lines go down. Returns how many did; None: there is nothing to do before the next answers.

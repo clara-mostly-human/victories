@@ -99,15 +99,19 @@ void gs_flow_plant(Flow* f) {
     flow_new(*f, NONE, 0);
 }
 // one half of a search (`FlowAbroad`): from now on, with the root shared
-void gs_flow_apart(Flow* f, float core, float grain) {
+void gs_flow_apart(Flow* f, float core, float grain, uint most) {
+    f->most_lent = most;
     f->grain = grain;
     f->apart = true;
     f->core = core;
     f->little = 0.0f;
     f->owned = f->lent = 0;
     f->took.clear();
-    f->nodes[f->root].same = D_SHARED;
+    f->shared.clear();
+    flow_share(*f, 0, f->root);
 }
+// position `node` is shared from now on, as the `k`th. To be said again whenever its counts are changed from outside
+void gs_flow_share(Flow* f, unsigned k, unsigned node) { flow_share(*f, k, node); }
 // what `pair` leads to from position `node`, NONE: nothing yet; with `add` it is asked for then, if there is room
 unsigned gs_flow_kid(Flow* f, unsigned node, unsigned pair, bool add) {
     FlowKid* k = flow_kid(*f, node, pair, false);
@@ -127,7 +131,7 @@ unsigned gs_flow_abroad(const Flow* f, unsigned* node, unsigned* pair, unsigned*
         }
     return n;
 }
-void gs_flow_recall(Flow* f) { flow_recall(*f); }
+void gs_flow_recall(Flow* f, uint most) { flow_recall(*f, most); }
 // how many lines the other half may have had at a pair that this one takes by itself; the positions it took since the last call
 unsigned gs_flow_took(Flow* f, float core, float little, unsigned* out, unsigned most) {
     f->core = core;
