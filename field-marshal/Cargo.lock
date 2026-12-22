@@ -342,6 +342,7 @@ dependencies = [
  "victris-engine",
  "victris-fleet",
  "victris-gpu",
+ "victris-gpunet",
 ]
 
 [[package]]
@@ -780,6 +781,13 @@ name = "victris-gpu"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "victris-engine",
+]
+
+[[package]]
+name = "victris-gpunet"
+version = "0.1.0"
+dependencies = [
  "victris-engine",
 ]
 

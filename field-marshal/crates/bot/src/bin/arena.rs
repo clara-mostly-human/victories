@@ -26,22 +26,23 @@ fn main() {
     };
     let a = load("--a", "A");
     let b = load("--b", "B");
+    // (the ladder bot plays its first moves without the big networks; games here start with them)
+    for dir in [&a.tree_pv_gpu_dir, &b.tree_pv_gpu_dir] {
+        if !dir.is_empty() {
+            marshal::gpu::wait(dir);
+        }
+    }
     let t0 = Instant::now();
     // --b-clone: B is the sparring partner cloned from the ladder's strong bots.
     let clone = args.iter().any(|x| x == "--b-clone");
     let t = marshal::arena::run_match_with(&a, if clone { None } else { Some(&b) }, pairs, seed, threads);
     let dt = t0.elapsed().as_secs_f64();
+    print!("{}", marshal::arena::think_report());
     let (score, half) = t.score();
     println!(
         "A {} - B {} - draws {} of {} games | A scores {:.1}% (95% interval {:.1}% to {:.1}%)",
         t.a_wins, t.b_wins, t.draws, t.games, 100.0 * score, 100.0 * (score - half), 100.0 * (score + half)
     );
-    {
-        let n = marshal::arena::STEPINS.load(std::sync::atomic::Ordering::Relaxed);
-        if n > 0 {
-            println!("step-in shots sent by the test rule: {} ({:.1} a game)", n, n as f64 / t.games.max(1) as f64);
-        }
-    }
     println!(
         "avg {} ticks a game | {:.0} games/s on {threads} threads ({:.0} bot decisions/s, {:.1}M engine ticks/s inside decisions) | tracker mismatches {}",
         t.ticks / t.games.max(1) as u64,
@@ -58,7 +59,9 @@ fn main() {
             v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9)
         );
     }
-    println!("hp left at the end: A {:.1}, B {:.1} (gap {:+.1})", t.hp[0] as f64 / g, t.hp[1] as f64 / g, (t.hp[0] - t.hp[1]) as f64 / g);
+    if let Some(line) = marshal::solvedplay::line() {
+        println!("{line}");
+    }
     if let Some(line) = marshal::storeplay::STATS.line() {
         println!("{line}");
     }

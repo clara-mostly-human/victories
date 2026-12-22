@@ -1012,7 +1012,7 @@ impl Listed {
 
 /// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
 /// step to this tick.
-fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
+pub fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
     if !EVERY.load(std::sync::atomic::Ordering::Relaxed) {
         return listed_turns(e, s, seat, r, out);
     }
@@ -1241,7 +1241,7 @@ fn holds_between(m: &[f64], nr: usize, nc: usize, x: &[f64], y: &[f64]) -> (f64,
 /// The game with our worth `m[a * nc + b]` for our row `a` against their column `b`, neither
 /// seeing the other's choice: its worth, our best mix of rows and their best mix of columns.
 /// Solved exactly as a linear program (simplex on the column side, our mix from the duals).
-fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
+pub fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
     if nr == 1 {
         let (mut b, mut v) = (0, f64::INFINITY);
         for j in 0..nc {
@@ -7143,7 +7143,12 @@ fn main() {
         println!("offsets up to {w}: lines at 1 to 4 ticks {:?}", (1..=4).map(|r| Lines::new(&g.engine, gun, r, w).first.len()).collect::<Vec<_>>());
         return;
     }
-    let list = opt("--list").expect("--list FILES.txt");
+    // --situations FILE.jsonl (in place of --list and --ticks): one position a line, whole: `state`
+    // as `Engine::state_json` writes it, `map`, `x` (the seat, 0 or 1) and `g`, a name for it, as
+    // the bot's list of misses has them (tools/grow3/misslist.py puts the lines in order). Each
+    // line of --out has its `state` again.
+    let given: Vec<serde_json::Value> = opt("--situations").map(|p| std::fs::read_to_string(&p).expect("cannot read --situations").lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default();
+    let list = if given.is_empty() { opt("--list").expect("--list FILES.txt") } else { String::new() };
     let ticks_path = opt("--ticks").unwrap_or_default();
     let vs = opt("--vs");
     let out_path = opt("--out").expect("--out OUT.jsonl");
@@ -7279,7 +7284,7 @@ fn main() {
             order.push((g.to_string(), t));
         }
     }
-    let files: Vec<String> = std::fs::read_to_string(&list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let files: Vec<String> = if given.is_empty() { std::fs::read_to_string(&list).expect("cannot read the list") } else { String::new() }.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
     let mut jobs: Vec<(String, i32)> = Vec::new();
     for f in &files {
         let stem = std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -7296,6 +7301,7 @@ fn main() {
         let path_of: HashMap<String, String> = files.iter().map(|f| (std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), f.clone())).collect();
         jobs = order.iter().filter_map(|(g, t)| path_of.get(g).map(|p| (p.clone(), *t))).collect();
     }
+    jobs.extend((0..given.len()).map(|i| (String::new(), i as i32)));
     jobs.truncate(limit);
     let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&out_path).expect("cannot write --out"));
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -7304,13 +7310,20 @@ fn main() {
             scope.spawn(|| loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((path, tick)) = jobs.get(j) else { break };
-                let Ok(text) = std::fs::read_to_string(path) else { continue };
-                let Ok(r) = parse_replay(&text) else { continue };
-                if r.bots.len() < 2 {
-                    continue;
-                }
-                let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
-                let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let whole = given.get(*tick as usize).filter(|_| path.is_empty());
+                let (r, x, stem) = if let Some(v) = whole {
+                    let engine = victris_engine::Engine::shipped(v["map"].as_str().unwrap_or_default());
+                    let r = victris_engine::replay::Replay { engine, seed: 1, bots: Vec::new(), ticks: Vec::new(), result: None };
+                    (r, v["x"].as_u64().unwrap_or(0) as usize & 1, v["g"].as_str().unwrap_or("?").to_string())
+                } else {
+                    let Ok(text) = std::fs::read_to_string(path) else { continue };
+                    let Ok(r) = parse_replay(&text) else { continue };
+                    if r.bots.len() < 2 {
+                        continue;
+                    }
+                    let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
+                    (r, x, std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+                };
                 let e = kept_engine(&r.engine);
                 #[cfg(feature = "gpu")]
                 let link = pool.as_ref().and_then(|p| match p.world(e) {
@@ -7349,6 +7362,13 @@ fn main() {
                     e.step(&mut s, &t.turns);
                 }
                 found.reverse();
+                if let Some(v) = whole {
+                    let Some(s) = marshal::situation::from_json(e, &v["state"]) else {
+                        eprintln!("{stem}: a situation that cannot be read");
+                        continue;
+                    };
+                    found.push((s, [RawTurn::IDLE; 2]));
+                }
                 // --state FILE: the first situation printed there (`State { .. }`, as a check that
                 // fails prints it) in place of the game's own, on this game's map
                 if let Some(p) = opt("--state") {
@@ -7762,6 +7782,10 @@ fn main() {
                 let checked = if check > 0 && !full { Some(run(true, check)) } else { None };
                 let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked });
                 let mut line = line;
+                if let Some(v) = whole {
+                    line["state"] = v["state"].clone();
+                    line["map"] = v["map"].clone();
+                }
                 if lists > 0 {
                     // all of the situation, and what there is to choose from
                     let mut state = String::new();

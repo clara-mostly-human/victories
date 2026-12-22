@@ -354,7 +354,7 @@ fn shelf(path: &str) -> Option<&'static RwLock<Store>> {
     })
 }
 
-fn note_miss(path: &str, line: String) {
+pub fn note_miss(path: &str, line: String) {
     static FILES: Mutex<Option<HashMap<String, std::fs::File>>> = Mutex::new(None);
     if path.is_empty() {
         return;
@@ -370,7 +370,7 @@ fn note_miss(path: &str, line: String) {
 
 /// A number in 0..1 nobody across the board can foresee: drawn from the match, the tick and a
 /// secret of this process (VICTRIS_STORE_SALT fixes it, to play the same game twice).
-fn draw(seed: i64, tick: i32, me: usize) -> f64 {
+pub fn draw(seed: i64, tick: i32, me: usize) -> f64 {
     use std::hash::{BuildHasher, Hasher};
     static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let salt = *SALT.get_or_init(|| std::env::var("VICTRIS_STORE_SALT").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::collections::hash_map::RandomState::new().build_hasher().finish()));

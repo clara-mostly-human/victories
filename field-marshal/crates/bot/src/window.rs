@@ -425,8 +425,21 @@ impl<'a> Window<'a> {
         flown(self.rays, &self.e.map, p, ticks, see);
     }
 
+    /// Whether each fighter could lose all its hp within `d` ticks, were every hit that can come
+    /// to land: never a false no.
+    pub fn deadly(&self, s: &State, d: u32) -> [bool; 2] {
+        let mut out = [false; 2];
+        self.print_of(s, 0, &self.look(s, d), SYMS[0], &mut out);
+        out
+    }
+
     /// The key in one picture.
     fn print(&self, s: &State, x: usize, look: &Look, t: Sym) -> u128 {
+        self.print_of(s, x, look, t, &mut [false; 2])
+    }
+
+    #[inline(always)]
+    fn print_of(&self, s: &State, x: usize, look: &Look, t: Sym, deadly: &mut [bool; 2]) -> u128 {
         let (d, sides) = (look.d, &look.sides);
         let (e, map, di) = (self.e, &self.e.map, d as i32);
         let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
@@ -613,6 +626,7 @@ impl<'a> Window<'a> {
             let runs = if hits && left != NO_BUFF { (left - s.tick).clamp(0, di - 1) + 1 } else { 0 };
             let gets = map.pads.iter().enumerate().any(|(k, p)| matches!(p.kind, PadKind::Power) && cheb(p.pos, s.fighters[o].pos) <= it.far[d] && (s.pads[k].available || s.pads[k].respawn_tick - s.tick < di));
             let most = if runs > 0 || gets { most[1] } else { most[0] };
+            deadly[1 - o] = f.hp <= most;
             let hp = if f.hp <= most || (heals > 0 && f.hp + heal * heals > e.rules.max_hp) { f.hp.max(0) as u64 + 1 } else { 0 };
             let w = &me.wait;
             let when = |on: bool, v: i32| (if on { v } else { di }) as u64;

@@ -12,6 +12,9 @@
 //! built on without rounding), and `MOVES` turns with their odds. Nearly
 //! every answer is one turn; an answer of more than `MOVES` turns goes on in further records
 //! under the fingerprint plus 1, plus 2, ... (up to `PARTS` records).
+//!
+//! An answer can also say which other turns are exactly as good (`Answer::sure`): they are kept
+//! as turns with no odds, after the mix. Files made before that was known read as "not known".
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -99,6 +102,18 @@ pub fn unpack(w: u32, o: P, sym: Sym) -> RawTurn {
     RawTurn { mv: dir(w & 15), dash: dir((w >> 4) & 15), attack, shout: ShoutIn::None }
 }
 
+/// Which turns make sure of a position's worth by themselves, whatever the other does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Sure {
+    /// nobody asked
+    #[default]
+    Unknown,
+    /// those kept with no odds (none: only the mix is right)
+    Listed,
+    /// every one: nothing is at stake in these ticks
+    All,
+}
+
 /// What the store holds for a position: the ticks it was solved for, what the position is
 /// worth over them (hp lead gained), and the turns to play with their odds.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +124,10 @@ pub struct Answer {
     pub moves: Vec<(u32, f32)>,
     /// the solved mix had more turns than an answer holds; the smallest were dropped
     pub cut: bool,
+    /// what is known of turns as good as the mix (the listed ones come last in `moves`, odds 0)
+    pub sure: Sure,
+    /// solved with a kill counted as winning (else hp alone counted: no answer where one can die)
+    pub kill: bool,
 }
 
 impl Answer {
@@ -128,17 +147,32 @@ impl Answer {
         for m in moves.iter_mut() {
             m.1 /= total;
         }
-        Some(Answer { depth: depth.min(255) as u8, worth: worth as f32, moves, cut })
+        Some(Answer { depth: depth.min(255) as u8, worth: worth as f32, moves, cut, sure: Sure::Unknown, kill: false })
+    }
+
+    /// Adds which turns are as good as the mix: `None` for every turn.
+    pub fn with_sure(mut self, sure: Option<&[RawTurn]>, o: P, sym: Sym) -> Answer {
+        self.sure = if sure.is_none() { Sure::All } else { Sure::Listed };
+        self.moves.retain(|m| m.1 > 0.0);
+        let mut more: Vec<(u32, f32)> = sure.unwrap_or_default().iter().filter_map(|t| pack(t, o, sym)).map(|w| (w, 0.0)).collect();
+        more.dedup();
+        self.moves.extend(more);
+        self
+    }
+
+    /// The turns listed as good as the mix (`Sure::Listed`).
+    pub fn equals(&self, o: P, sym: Sym) -> Vec<RawTurn> {
+        self.moves.iter().filter(|m| m.1 <= 0.0).map(|m| unpack(m.0, o, sym)).collect()
     }
 
     /// The turns to play at this position (fighter at `o`, mirror from `pattern`).
     pub fn mix(&self, o: P, sym: Sym) -> Vec<(RawTurn, f32)> {
-        self.moves.iter().map(|m| (unpack(m.0, o, sym), m.1)).collect()
+        self.moves.iter().filter(|m| m.1 > 0.0).map(|m| (unpack(m.0, o, sym), m.1)).collect()
     }
 
     /// The answer's records: the first under `key`, the rest under the keys after it.
     fn records(&self, key: u128) -> Vec<(u128, [u8; RECORD])> {
-        let parts = self.moves.len().div_ceil(MOVES).clamp(1, PARTS);
+        let parts = self.moves.len().div_ceil(MOVES).max(1);
         let mut all = Vec::with_capacity(parts);
         for j in 0..parts {
             let k = key.wrapping_add(j as u128);
@@ -147,11 +181,13 @@ impl Answer {
             out[..16].copy_from_slice(&k.to_be_bytes());
             out[16] = self.depth;
             out[17] = here.len() as u8 | if j + 1 < parts { 0x80 } else { 0 } | if self.cut { 0x40 } else { 0 };
+            out[18] = self.sure as u8;
+            out[19] = self.kill as u8;
             out[20..24].copy_from_slice(&self.worth.to_le_bytes());
             for (i, (t, p)) in here.iter().enumerate() {
                 let at = 24 + i * 6;
                 out[at..at + 4].copy_from_slice(&t.to_le_bytes());
-                out[at + 4..at + 6].copy_from_slice(&((p.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes());
+                out[at + 4..at + 6].copy_from_slice(&(if *p > 0.0 { ((p.min(1.0) * 65535.0).round() as u16).max(1) } else { 0 }).to_le_bytes());
             }
             all.push((k, out));
         }
@@ -159,14 +195,14 @@ impl Answer {
     }
 
     /// One record's part of an answer, and whether more records follow.
-    fn read(rec: &[u8]) -> (Answer, bool) {
+    pub fn read(rec: &[u8]) -> (Answer, bool) {
         let n = (rec[17] & 0x3F) as usize;
         let mut moves = Vec::with_capacity(n);
         for i in 0..n.min(MOVES) {
             let at = 24 + i * 6;
             moves.push((u32::from_le_bytes(rec[at..at + 4].try_into().unwrap()), u16::from_le_bytes(rec[at + 4..at + 6].try_into().unwrap()) as f32 / 65535.0));
         }
-        (Answer { depth: rec[16], worth: f32::from_le_bytes(rec[20..24].try_into().unwrap()), moves, cut: rec[17] & 0x40 != 0 }, rec[17] & 0x80 != 0)
+        (Answer { depth: rec[16], worth: f32::from_le_bytes(rec[20..24].try_into().unwrap()), moves, cut: rec[17] & 0x40 != 0, sure: [Sure::Unknown, Sure::Listed, Sure::All][rec[18].min(2) as usize], kill: rec[19] == 1 }, rec[17] & 0x80 != 0)
     }
 }
 
@@ -417,6 +453,24 @@ impl Store {
         Ok(Store { path: path.to_path_buf(), runs, seq: later.last().map(|n| n + 1).unwrap_or(1), new, log: None, held: Vec::new(), gather: false, merge_at: 0, cap: 0 })
     }
 
+    /// A whole store of answers given in the order of their fingerprints, as one sorted file.
+    pub fn write_all<'a>(path: &Path, answers: impl Iterator<Item = (u128, &'a Answer)>) -> io::Result<()> {
+        let mut out = io::BufWriter::with_capacity(1 << 20, File::create(path)?);
+        out.write_all(&header())?;
+        // (the further records of an answer come right after its first)
+        let mut last: Option<u128> = None;
+        for (k, a) in answers {
+            for (k, rec) in a.records(k) {
+                if last.is_some_and(|l| l >= k) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("two answers under {k:032x}")));
+                }
+                last = Some(k);
+                out.write_all(&rec)?;
+            }
+        }
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()
+    }
+
     /// Records held (an answer of more than `MOVES` turns is several).
     pub fn len(&self) -> usize {
         self.runs.iter().map(|r| r.count).sum::<usize>() + self.new.len()
@@ -607,7 +661,7 @@ mod tests {
         let path = dir.join("s.store");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(Store::log_path(&path));
-        let ans = |i: u32| Answer { depth: 3, worth: (i % 100) as f32 - 5.5, moves: vec![(i, 0.75), (i + 1, 0.25)], cut: false };
+        let ans = |i: u32| Answer { depth: 3, worth: (i % 100) as f32 - 5.5, moves: vec![(i, 0.75), (i + 1, 0.25)], cut: false, sure: Sure::Unknown, kill: false };
         let key = |i: u32| (i as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
         let mut s = Store::open(&path).unwrap();
         for i in 0..500 {
@@ -638,7 +692,7 @@ mod tests {
         assert!(s.get(key(601)).is_none());
         // an answer of five turns takes three records and comes back whole
         let mut s = s;
-        let long = Answer { depth: 4, worth: 1.25, moves: vec![(11, 0.3), (12, 0.25), (13, 0.2), (14, 0.15), (15, 0.1)], cut: false };
+        let long = Answer { depth: 4, worth: 1.25, moves: vec![(11, 0.3), (12, 0.25), (13, 0.2), (14, 0.15), (15, 0.1)], cut: false, sure: Sure::Unknown, kill: false };
         assert!(s.put(key(700), &long).unwrap());
         assert_eq!(s.len(), 603);
         s.merge().unwrap();
@@ -656,7 +710,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(Store::log_path(&path));
         let key = |i: u32| (i as u128 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
-        let ans = |i: u32| Answer { depth: 2, worth: i as f32 * 0.25, moves: (0..1 + i % 5).map(|j| (i * 8 + j, 1.0 / (1 + i % 5) as f32)).collect(), cut: false };
+        let ans = |i: u32| Answer { depth: 2, worth: i as f32 * 0.25, moves: (0..1 + i % 5).map(|j| (i * 8 + j, 1.0 / (1 + i % 5) as f32)).collect(), cut: false, sure: Sure::Unknown, kill: false };
         let mut s = Store::open(&path).unwrap();
         s.merge_at = 700;
         for i in 0..5000 {
