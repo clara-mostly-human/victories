@@ -7,8 +7,8 @@ kernel void f_dense(TABLES, ASKS, NETIN, device const GPos* pos [[buffer(14)]], 
     seen[v].row = v;
     WORLD;
     c.sums = false;
-    GPos s = pos[asks[(value & 0xffff) + v / 2].id];
-    int n = encode(c, s, (int)(v & 1), idx + v * CAPIN, val + v * CAPIN);
+    Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, false);
+    int n = encode(c, pos[asks[(value & 0xffff) + v / 2].id], (int)(v & 1), o);
     for (int k = 0; k < n; k++) r[idx[v * CAPIN + k]] = (half)val[v * CAPIN + k];
 }
 // the numbers that came out, as `third` leaves them

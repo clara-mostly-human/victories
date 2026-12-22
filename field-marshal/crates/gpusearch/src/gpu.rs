@@ -191,11 +191,12 @@ impl Map {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
         let (cut, hot_n) = (Cut::new(), Cut::new().0[0]);
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("HOT", cut.0[0]), ("SIMDS", cut.0[1]), ("TWO_R", cut.0[2]), ("TWO_C", cut.0[3]), ("THREE_R", cut.0[4]), ("FIXED", cut.0[5]), ("SUM_IS_HALF", cut.0[6])], side)?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("SIDE", side as usize), ("HOT", cut.0[0]), ("SIMDS", cut.0[1]), ("TWO_R", cut.0[2]), ("TWO_C", cut.0[3]), ("THREE_R", cut.0[4]), ("FIXED", cut.0[5]), ("SUM_IS_HALF", cut.0[6])], side)?;
         g.hold(0, &[t.rules])?;
-        for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
+        for (slot, bytes) in [(1, &t.walls), (3, &t.los)] {
             g.hold(slot, bytes)?;
         }
+        g.hold(2, &t.free)?;
         g.hold(4, &t.near)?;
         let (sweeps, dirs) = (g.hold(5, &t.sweeps)?, g.hold(6, &t.dirs)?);
         g.hold(7, &t.reach)?;
@@ -296,8 +297,7 @@ impl Metal {
         let maps = maps.into_iter().enumerate().map(|(i, (net, t))| Map::open(net, t, how, size, side, i)).collect::<Result<Vec<_>, _>>()?;
         let first = maps.first().ok_or("no map")?;
         let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, how.max_acts as usize)?);
-        // (side by side one batch would read what the other writes)
-        let boards = if side { 0 } else { how.known as usize };
+        let boards = how.known as usize;
         assert!(boards == 0 || boards.is_power_of_two(), "the number of boards that are kept must be a power of two");
         let known: Buf<GKnown> = first.g.shared(16, boards.max(1))?;
         let kept = first.g.buffer(17, boards.max(1) * OUT * 2, true)?;

@@ -30,8 +30,18 @@ using std::floor;
 using std::fmax;
 using std::max;
 using std::min;
+inline uint ctz(uint v) { return (uint)__builtin_ctz(v); }
+template <class T> inline T as_type(float v) { T x; memcpy(&x, &v, 4); return x; }
 #else
 typedef char schar;
+#endif
+// The GPU's part is short in arithmetic and long in waiting: a position is a thread, and a thread that reads one thing after
+// another waits for each. So what it needs is read together, as early as it is known, and stands in registers from then on: an
+// array is only one when every index is a number once the loops are written out (`EACH`), else it is memory too.
+#ifdef __clang__
+#define EACH _Pragma("clang loop unroll(full)")
+#else
+#define EACH
 #endif
 
 #define GPADS 4
@@ -86,15 +96,18 @@ struct GPos {
     GArea a[GAREAS];
 };
 
-// one tick of a shot's flight: the tiles it sweeps, in order, and the tile it ends on, all from its origin
+// one tick of a shot's flight, all from the tile it is on before. A tile, never more than 2 away, is 6 bits: 8 * (dy + 3) + dx + 3
 struct GSweep {
-    schar n;
-    schar t[2 * SWT];
-    schar ex, ey;
-    schar pad;
+    uint a;         // the first five tiles it sweeps, in order
+    uint b;         // the sixth; from bit 6 how many (3 bits); from 9 the tile it ends on; from 15 two bits a tile: 1 it is a step
+                    // along x from the one before, 2 along y, 0 neither (a wall there does not throw the shot back)
+    ushort fx, fy;  // the way flown before this tick, in thousandths of a tile, without its sign
 };
 struct GDir {
+    int near;       // a line passes within half a tile of a point that is up to this far off, times the length of (dx, dy)
+    int far[3];     // more than one, two and three ticks away: farther along than this, times the same length
     short dx, dy;
+    int octant;
 };
 
 struct GRules {
@@ -119,7 +132,7 @@ struct GAims {
 struct World {
     constant GRules* R;
     device const uchar* walls;    // w * h
-    device const uchar* blocked;  // w * h, a bit a direction
+    device const uint* free;      // w * h, 4 bits a direction: how many steps can be taken before one is blocked, at most 15
     device const uchar* los;      // w * h * 17 * 17
     device const ulong* near7;    // w * h, the 7 x 7 walls around
     device const GSweep* sweeps;  // direction * kmax
@@ -129,8 +142,9 @@ struct World {
     bool sums;                    // how `encode` lists what hangs on tiles alone
 };
 
-constant int DXS[8] = {0, 1, 1, 1, 0, -1, -1, -1};
-constant int DYS[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+// (0, 1, 1, 1, 0, -1, -1, -1 and -1, -1, 0, 1, 1, 1, 0, -1)
+inline int dxs(int dir) { return (int)((0x01a9u >> (2 * dir)) & 3) - 1; }
+inline int dys(int dir) { return (int)((0x1a90u >> (2 * dir)) & 3) - 1; }
 
 inline int iabs_(int a) { return a < 0 ? -a : a; }
 inline int imin_(int a, int b) { return a < b ? a : b; }
@@ -142,25 +156,23 @@ inline int cheb(int ax, int ay, int bx, int by) { return imax_(iabs_(ax - bx), i
 // ---------------------------------------------------------------- the map
 
 inline bool in_bounds(thread const World& c, int x, int y) { return x >= 0 && y >= 0 && x < c.R->w && y < c.R->h; }
-inline bool is_wall(thread const World& c, int x, int y) { return !in_bounds(c, x, y) || c.walls[y * c.R->w + x] != 0; }
 // (a fighter always stands on the board)
-inline bool step_blocked(thread const World& c, int x, int y, int dir) { return (c.blocked[y * c.R->w + x] >> dir) & 1; }
-// (both on the board; farther apart than 8 is never asked: sight is 8, a frost's square is 1)
-inline bool has_los(thread const World& c, int ax, int ay, int bx, int by) {
-    return c.los[(ay * c.R->w + ax) * LOSS * LOSS + (by - ay + LOSR) * LOSS + (bx - ax + LOSR)] != 0;
-}
-inline bool sees(thread const World& c, int ax, int ay, int bx, int by) {
-    return cheb(ax, ay, bx, by) <= c.R->sight && has_los(c, ax, ay, bx, by);
-}
-inline bool in_blast(thread const World& c, int px, int py, int radius, int x, int y) {
-    return cheb(px, py, x, y) <= radius && !is_wall(c, x, y) && has_los(c, px, py, x, y);
+inline uint free_steps(thread const World& c, int x, int y) { return c.free[y * c.R->w + x]; }
+inline bool step_blocked(thread const World& c, int x, int y, int dir) { return ((free_steps(c, x, y) >> (4 * dir)) & 15) == 0; }
+// whether (bx, by) is at most `within` tiles from (ax, ay), a tile of the board, and in sight from there. (`within`: 8 at most. The
+// table is looked at whatever they are: a load that hangs on nothing goes out together with others)
+inline bool sees(thread const World& c, int ax, int ay, int bx, int by, int within) {
+    int dx = bx - ax, dy = by - ay;
+    bool near = imax_(iabs_(dx), iabs_(dy)) <= within;
+    return c.los[near ? (ay * c.R->w + ax) * LOSS * LOSS + (dy + LOSR) * LOSS + dx + LOSR : 0] != 0 && near;
 }
 
 inline int octant(int dx, int dy) {
     if (dx == 0 && dy == 0) return -1;
-    long ax = iabs_(dx), ay = iabs_(dy);
-    if (ay * 100000000L < ax * 41421356L) return dx > 0 ? 2 : 6;
-    if (ax * 100000000L < ay * 41421356L) return dy > 0 ? 4 : 0;
+    // (in floats this is exact for anything on a board)
+    float ax = (float)iabs_(dx), ay = (float)iabs_(dy);
+    if (ay < ax * 0.41421356f) return dx > 0 ? 2 : 6;
+    if (ax < ay * 0.41421356f) return dy > 0 ? 4 : 0;
     if (dx > 0) return dy > 0 ? 3 : 1;
     return dy > 0 ? 5 : 7;
 }
@@ -173,13 +185,6 @@ inline int dir_flip(int id, bool x, bool y) {
     return ((y ? -dy : dy) + REACHN) * DIRW + (x ? -dx : dx) + REACHN;
 }
 
-inline int damage(thread const World& c, thread GPos& s, int target, int amount, int attacker) {
-    if (attacker >= 0 && s.f[attacker].power != NO_POWER) amount = amount * c.R->power_num / c.R->power_den;
-    int dealt = imin_((int)s.f[target].hp, amount);
-    s.f[target].hp = (uchar)(s.f[target].hp - dealt);
-    if (attacker >= 0) s.f[attacker].dealt = (ushort)(s.f[attacker].dealt + dealt);
-    return dealt;
-}
 inline int hit_damage(int base, int armor) { return imax_(base - armor, 1); }
 
 // who moves when both want to: bit 0 fighter 0, bit 1 fighter 1
@@ -198,45 +203,6 @@ inline int resolve(bool h0, int t0x, int t0y, bool h1, int t1x, int t1y, int p0x
     return (ok0 ? 1 : 0) | (ok1 ? 2 : 0);
 }
 
-inline int stocked_pad(thread const World& c, thread const GPos& s, int x, int y) {
-    for (int i = 0; i < c.R->n_pads; i++) {
-        if (((s.avail >> i) & 1) != 0 && c.R->pad_x[i] == x && c.R->pad_y[i] == y) return i;
-    }
-    return -1;
-}
-inline void grant_power(thread GPos& s, int i, int until) { s.f[i].power = (short)imax_((int)s.f[i].power, until); }
-// fighter i takes pad pi; returns the last tick of the power to give it, -1 for none
-inline int take_pad(thread const World& c, thread GPos& s, int pi, int i, int tick) {
-    s.avail = (uchar)(s.avail & ~(1 << pi));
-    if (c.R->pad_kind[pi] == 0) {
-        s.respawn[pi] = (short)(tick + c.R->health_respawn);
-        s.f[i].hp = (uchar)imin_(c.R->max_hp, (int)s.f[i].hp + c.R->health_amount);
-        return -1;
-    }
-    s.respawn[pi] = (short)(tick + c.R->power_respawn);
-    return tick + c.R->power_dur - 1;
-}
-inline void pads_underfoot(thread const World& c, thread GPos& s, int tick) {
-    if (s.avail == 0) return;
-    for (int i = 0; i < c.R->n_pads; i++) {
-        if (((s.avail >> i) & 1) == 0) continue;
-        int x = c.R->pad_x[i], y = c.R->pad_y[i];
-        int who = s.f[0].px == x && s.f[0].py == y ? 0 : (s.f[1].px == x && s.f[1].py == y ? 1 : -1);
-        if (who < 0) continue;
-        int until = take_pad(c, s, i, who, tick);
-        if (until >= 0) grant_power(s, who, until);
-    }
-}
-inline int slow_penalty(thread const World& c, thread const GPos& s, int i, int tick) {
-    int penalty = 0;
-    for (int j = 0; j < s.n_area; j++) {
-        int slow = c.R->aslow[s.a[j].attack];
-        if (slow <= penalty || tick <= s.a[j].launched || tick > s.a[j].explodes || s.a[j].owner == i) continue;
-        if (!in_blast(c, s.a[j].px, s.a[j].py, c.R->aradius[s.a[j].attack], s.f[i].px, s.f[i].py)) continue;
-        penalty = slow;
-    }
-    return penalty;
-}
 inline int zone_at(thread const World& c, int tick) {
     int cx = c.R->cx, cy = c.R->cy, w = c.R->w, h = c.R->h;
     int full = imax_(imax_(cx, w - 1 - cx), imax_(cy, h - 1 - cy));
@@ -265,295 +231,401 @@ inline uint code_burst(int atk) { return (2u | ((uint)atk << 3)) << 8; }
 #define F_AREAS 2
 #define F_DIR 4
 
-// `s` one tick on, with the turns t0 and t1 (every turn as the turn lists make them)
-inline void step(thread const World& c, thread GPos& s, uint c0, uint c1) {
-    int tick = s.tick;
+// (a position lies on whole words: 0 and 1 the tick to the flags, 2 and 3 the pads, 4 to 12 the fighters, from 13 the shots, from
+// 29 the blasts)
+#define W_SHOTS 13
+#define W_AREAS 29
+#ifdef __METAL_VERSION__
+inline uint word(device const GPos& s, int i) { return ((device const uint*)&s)[i]; }
+inline void set_word(device GPos& s, int i, uint v) { ((device uint*)&s)[i] = v; }
+#else
+inline uint word(const GPos& s, int i) { uint v; memcpy(&v, (const char*)&s + 4 * i, 4); return v; }
+inline void set_word(GPos& s, int i, uint v) { memcpy((char*)&s + 4 * i, &v, 4); }
+#endif
+// (a tile 3 around another as 6 bits: `GSweep`)
+inline int way_x(uint tile) { return (int)(tile & 7) - 3; }
+inline int way_y(uint tile) { return (int)(tile >> 3) - 3; }
+inline uint cooldowns(thread const GF& f) { return (uint)f.cd_atk[0] | (uint)f.cd_atk[1] << 8 | (uint)f.cd_atk[2] << 16; }
+inline int cooldown(uint all, int attack) { return (int)((all >> (8 * attack)) & 255); }
+
+inline void hurt(thread const World& c, thread GF& target, thread GF& by, int amount) {
+    if (by.power != NO_POWER) amount = amount * c.R->power_num / c.R->power_den;
+    int dealt = imin_((int)target.hp, amount);
+    target.hp = (uchar)(target.hp - dealt);
+    by.dealt = (ushort)(by.dealt + dealt);
+}
+// the stocked pad at a tile as a bit, 0 none
+inline uint pad_at(thread const World& c, uint avail, int x, int y) {
+    uint at = 0;
+    EACH for (int p = 0; p < GPADS; p++) at |= (p < c.R->n_pads && c.R->pad_x[p] == x && c.R->pad_y[p] == y ? 1u : 0u) << p;
+    return at & avail;
+}
+// a fighter takes these pads; returns the last tick of the power they give, -1 none
+inline int take(thread const World& c, uint pads, thread GF& f, thread short* respawn, int tick) {
+    int until = -1;
+    EACH for (int p = 0; p < GPADS; p++) {
+        if (((pads >> p) & 1) == 0) continue;
+        bool power = c.R->pad_kind[p] != 0;
+        respawn[p] = (short)(tick + (power ? c.R->power_respawn : c.R->health_respawn));
+        if (power) until = tick + c.R->power_dur - 1;
+        else f.hp = (uchar)imin_(c.R->max_hp, (int)f.hp + c.R->health_amount);
+    }
+    return until;
+}
+inline void grant(thread GF& f, int until) { f.power = (short)imax_((int)f.power, until); }
+inline void pads_underfoot(thread const World& c, thread GF* f, thread uint& avail, thread short* respawn, int tick) {
+    EACH for (int i = 0; i < 2; i++) {
+        uint got = pad_at(c, avail, f[i].px, f[i].py);
+        avail &= ~got;
+        grant(f[i], take(c, got, f[i], respawn, tick));
+    }
+}
+// `to`: `from` one tick on, with the turns of both fighters (every turn as the turn lists make them); another place than `from`.
+// Memory is read in six rounds: the position; the steps free from both tiles; what is thrown and who walks slowed; the steps
+// free for a push; the shots' flights and walls; who a blast reaches.
+inline uint step(thread const World& c, device const GPos& from, device GPos& to, uint c0, uint c1) {
+    int tick = from.tick, zone = from.zone, n_shot = from.n_shot, n_area = from.n_area, result = from.result;
+    uint avail = from.avail, flags = from.flags;
+    short respawn[GPADS];
+    EACH for (int p = 0; p < GPADS; p++) respawn[p] = from.respawn[p];
+    GF f[2];
+    f[0] = from.f[0];
+    f[1] = from.f[1];
+    uint sa[GSHOTS], sb[GSHOTS], ba[GAREAS], bb[GAREAS];
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        sa[j] = word(from, W_SHOTS + 2 * j);
+        sb[j] = word(from, W_SHOTS + 2 * j + 1);
+    }
+    EACH for (int j = 0; j < GAREAS; j++) {
+        ba[j] = word(from, W_AREAS + 2 * j);
+        bb[j] = word(from, W_AREAS + 2 * j + 1);
+    }
+    int gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
+    int ice_radius = ice < 0 ? 0 : c.R->aradius[ice], ice_slow = ice < 0 ? 0 : c.R->aslow[ice];
+
+    // what each may do
     GTurn t[2];
     t[0] = decode(c0);
     t[1] = decode(c1);
     bool invuln[2] = {false, false};
-    // what each may do
-    for (int i = 0; i < 2; i++) {
-        thread const GF& f = s.f[i];
-        if (f.st != ST_IDLE) t[i].mv = t[i].dash = t[i].atk = -1;
-        if (t[i].mv >= 0 && (f.cd_move > 0 || step_blocked(c, f.px, f.py, t[i].mv))) t[i].mv = -1;
-        if (t[i].dash >= 0 && f.cd_dash > 0) t[i].dash = -1;
-        if (t[i].atk >= 0 && f.cd_atk[t[i].atk] > 0) t[i].atk = -1;
+    uint free[2];
+    EACH for (int i = 0; i < 2; i++) free[i] = free_steps(c, f[i].px, f[i].py);
+    EACH for (int i = 0; i < 2; i++) {
+        if (f[i].st != ST_IDLE) t[i].mv = t[i].dash = t[i].atk = -1;
+        if (t[i].mv >= 0 && (f[i].cd_move > 0 || ((free[i] >> (4 * t[i].mv)) & 15) == 0)) t[i].mv = -1;
+        if (t[i].dash >= 0 && f[i].cd_dash > 0) t[i].dash = -1;
+        if (t[i].atk >= 0 && cooldown(cooldowns(f[i]), t[i].atk) > 0) t[i].atk = -1;
     }
-    pads_underfoot(c, s, tick);
+    pads_underfoot(c, f, avail, respawn, tick);
 
     // dashes, a tile at a time
     if (t[0].dash >= 0 || t[1].dash >= 0) {
-        int claim[GPADS];
-        for (int p = 0; p < GPADS; p++) claim[p] = -1;
-        int order[GPADS], n_claims = 0;
+        uint claim[2] = {0, 0};
         bool active[2];
-        for (int i = 0; i < 2; i++) {
-            active[i] = t[i].dash >= 0;
+        int dx[2], dy[2], far[2];
+        EACH for (int i = 0; i < 2; i++) {
+            active[i] = invuln[i] = t[i].dash >= 0;
+            int dir = imax_(t[i].dash, 0);
+            dx[i] = dxs(dir);
+            dy[i] = dys(dir);
+            far[i] = (int)((free[i] >> (4 * dir)) & 15);
             if (active[i]) {
-                s.f[i].st = ST_DASHING;
-                invuln[i] = true;
-                s.f[i].cd_dash = (uchar)c.R->dash_cd;
+                f[i].st = ST_DASHING;
+                f[i].cd_dash = (uchar)c.R->dash_cd;
             }
         }
         for (int k = 0; k < c.R->dash_dist && (active[0] || active[1]); k++) {
-            int tx[2] = {-9, -9}, ty[2] = {-9, -9};
-            for (int i = 0; i < 2; i++) {
-                if (!active[i]) continue;
-                if (step_blocked(c, s.f[i].px, s.f[i].py, t[i].dash)) {
-                    active[i] = false;
-                    continue;
-                }
-                tx[i] = s.f[i].px + DXS[t[i].dash];
-                ty[i] = s.f[i].py + DYS[t[i].dash];
+            int tx[2], ty[2];
+            EACH for (int i = 0; i < 2; i++) {
+                active[i] = active[i] && k < far[i];
+                tx[i] = active[i] ? f[i].px + dx[i] : -9;
+                ty[i] = active[i] ? f[i].py + dy[i] : -9;
             }
-            int ok = resolve(active[0], tx[0], ty[0], active[1], tx[1], ty[1], s.f[0].px, s.f[0].py, s.f[1].px, s.f[1].py);
-            for (int i = 0; i < 2; i++) {
+            int ok = resolve(active[0], tx[0], ty[0], active[1], tx[1], ty[1], f[0].px, f[0].py, f[1].px, f[1].py);
+            EACH for (int i = 0; i < 2; i++) {
+                active[i] = active[i] && ((ok >> i) & 1) != 0;
                 if (!active[i]) continue;
-                if (((ok >> i) & 1) == 0) {
-                    active[i] = false;
-                    continue;
-                }
-                s.f[i].px = (uchar)tx[i];
-                s.f[i].py = (uchar)ty[i];
-                int pi = stocked_pad(c, s, tx[i], ty[i]);
-                if (pi >= 0) {
-                    s.avail = (uchar)(s.avail & ~(1 << pi));
-                    claim[pi] = i;
-                    order[n_claims++] = pi;
-                }
+                f[i].px = (uchar)tx[i];
+                f[i].py = (uchar)ty[i];
+                uint got = pad_at(c, avail, tx[i], ty[i]);
+                avail &= ~got;
+                claim[i] |= got;
             }
         }
-        for (int q = 0; q < n_claims; q++) {
-            int who = claim[order[q]];
-            int until = take_pad(c, s, order[q], who, tick);
-            if (until >= 0) grant_power(s, who, until);
-        }
+        EACH for (int i = 0; i < 2; i++) grant(f[i], take(c, claim[i], f[i], respawn, tick));
     }
 
-    // steps
+    // steps; an enemy's blast that has not gone off yet slows them
     {
-        int tx[2] = {-9, -9}, ty[2] = {-9, -9};
-        for (int i = 0; i < 2; i++) {
-            if (t[i].mv < 0) continue;
-            s.f[i].cd_move = (uchar)(c.R->move_cd + slow_penalty(c, s, i, tick));
-            tx[i] = s.f[i].px + DXS[t[i].mv];
-            ty[i] = s.f[i].py + DYS[t[i].mv];
-        }
-        int ok = resolve(t[0].mv >= 0, tx[0], ty[0], t[1].mv >= 0, tx[1], ty[1], s.f[0].px, s.f[0].py, s.f[1].px, s.f[1].py);
-        for (int i = 0; i < 2; i++) {
-            if ((ok >> i) & 1) {
-                s.f[i].px = (uchar)tx[i];
-                s.f[i].py = (uchar)ty[i];
+        int slow[2] = {0, 0};
+        EACH for (int j = 0; j < GAREAS; j++) {
+            uint a = j < n_area ? ba[j] : 0u;
+            int o = 1 - (int)(a & 1), launched = (short)(bb[j] & 0xffff), explodes = (short)(bb[j] >> 16);
+            bool in = sees(c, (int)((a >> 16) & 255), (int)(a >> 24), o != 0 ? f[1].px : f[0].px, o != 0 ? f[1].py : f[0].py, ice_radius);
+            if (j < n_area && in && tick > launched && tick <= explodes) {
+                if (o == 0) slow[0] = ice_slow;
+                else slow[1] = ice_slow;
             }
         }
+        int tx[2], ty[2];
+        EACH for (int i = 0; i < 2; i++) {
+            bool goes = t[i].mv >= 0;
+            int dir = imax_(t[i].mv, 0);
+            if (goes) f[i].cd_move = (uchar)(c.R->move_cd + slow[i]);
+            tx[i] = goes ? f[i].px + dxs(dir) : -9;
+            ty[i] = goes ? f[i].py + dys(dir) : -9;
+        }
+        int ok = resolve(t[0].mv >= 0, tx[0], ty[0], t[1].mv >= 0, tx[1], ty[1], f[0].px, f[0].py, f[1].px, f[1].py);
+        EACH for (int i = 0; i < 2; i++) {
+            if (((ok >> i) & 1) == 0) continue;
+            f[i].px = (uchar)tx[i];
+            f[i].py = (uchar)ty[i];
+        }
     }
-    pads_underfoot(c, s, tick);
+    pads_underfoot(c, f, avail, respawn, tick);
 
     // attacks: judged from where the fighter ended its movement
-    int aimx[2] = {0, 0}, aimy[2] = {0, 0};
-    for (int i = 0; i < 2; i++) {
+    int aimx[2], aimy[2];
+    EACH for (int i = 0; i < 2; i++) {
         int ai = t[i].atk;
-        if (ai < 0) continue;
-        int x = s.f[i].px, y = s.f[i].py;
-        if (c.R->ak[ai] != AK_BURST) {
-            bool bad = t[i].tx == x && t[i].ty == y;
-            if (c.R->ak[ai] == AK_AREA) {
-                bad = bad || cheb(x, y, t[i].tx, t[i].ty) > c.R->arange[ai] || is_wall(c, t[i].tx, t[i].ty) || !sees(c, x, y, t[i].tx, t[i].ty);
-            }
-            if (bad) {
-                t[i].atk = -1;
-                continue;
-            }
-            aimx[i] = t[i].tx - x;
-            aimy[i] = t[i].ty - y;
+        aimx[i] = t[i].tx - f[i].px;
+        aimy[i] = t[i].ty - f[i].py;
+        bool on = in_bounds(c, t[i].tx, t[i].ty), wall = c.walls[on ? t[i].ty * c.R->w + t[i].tx : 0] != 0 || !on;
+        bool seen = sees(c, f[i].px, f[i].py, t[i].tx, t[i].ty, imin_(c.R->arange[imax_(ice, 0)], c.R->sight));
+        if (ai >= 0 && ai == ice && (wall || !seen)) ai = -1;
+        if (ai >= 0 && ai != ring && aimx[i] == 0 && aimy[i] == 0) ai = -1;
+        t[i].atk = ai;
+        EACH for (int k = 0; k < GATK; k++) {
+            if (ai == k) f[i].cd_atk[k] = (uchar)c.R->acd[k];
         }
-        s.f[i].cd_atk[ai] = (uchar)c.R->acd[ai];
     }
+    // bursts: every ring is fixed before any push moves anyone
     {
-        // every burst's ring is fixed before any push moves anyone
-        bool hit[2] = {false, false};
+        bool hit[2];
+        uint way[2];
         int later[2] = {-1, -1};
-        for (int i = 0; i < 2; i++) {
-            if (t[i].atk >= 0 && c.R->ak[t[i].atk] == AK_BURST) {
-                hit[i] = !invuln[1 - i] && cheb(s.f[i].px, s.f[i].py, s.f[1 - i].px, s.f[1 - i].py) == 1;
-            }
+        EACH for (int i = 0; i < 2; i++) {
+            hit[i] = ring >= 0 && t[i].atk == ring && !invuln[1 - i] && cheb(f[i].px, f[i].py, f[1 - i].px, f[1 - i].py) == 1;
+            way[i] = free_steps(c, f[1 - i].px, f[1 - i].py);
         }
-        for (int i = 0; i < 2; i++) {
+        EACH for (int i = 0; i < 2; i++) {
             if (!hit[i]) continue;
-            int o = 1 - i, ai = t[i].atk;
-            damage(c, s, o, hit_damage(c.R->ad[ai], c.R->armor), i);
-            int dir = octant((int)s.f[o].px - s.f[i].px, (int)s.f[o].py - s.f[i].py);
+            thread GF& me = f[i];
+            thread GF& it = f[1 - i];
+            hurt(c, it, me, hit_damage(c.R->ad[ring], c.R->armor));
+            int dir = octant((int)it.px - me.px, (int)it.py - me.py);
             if (dir < 0) continue;
-            for (int k = 0; k < c.R->apush[ai]; k++) {
-                if (step_blocked(c, s.f[o].px, s.f[o].py, dir)) {
-                    damage(c, s, o, c.R->slam_dmg, i);
+            int far = (int)((way[i] >> (4 * dir)) & 15), dx = dxs(dir), dy = dys(dir);
+            for (int k = 0; k < c.R->apush[ring]; k++) {
+                if (k >= far) {
+                    hurt(c, it, me, c.R->slam_dmg);
                     int until = tick + c.R->slam_stun;
-                    s.f[o].st_end = (short)(s.f[o].st == ST_IDLE ? until : imax_((int)s.f[o].st_end, until));
-                    s.f[o].st = ST_STUNNED;
+                    it.st_end = (short)(it.st == ST_IDLE ? until : imax_((int)it.st_end, until));
+                    it.st = ST_STUNNED;
                     break;
                 }
-                int nx = s.f[o].px + DXS[dir], ny = s.f[o].py + DYS[dir];
-                if (s.f[i].px == nx && s.f[i].py == ny) {
-                    damage(c, s, o, c.R->coll_dmg, i);
+                int nx = it.px + dx, ny = it.py + dy;
+                if (me.px == nx && me.py == ny) {
+                    hurt(c, it, me, c.R->coll_dmg);
                     // (a weapon does not hurt its owner)
                     break;
                 }
-                s.f[o].px = (uchar)nx;
-                s.f[o].py = (uchar)ny;
-                if (s.f[o].hp > 0) {
-                    int pi = stocked_pad(c, s, nx, ny);
-                    if (pi >= 0) {
-                        int until = take_pad(c, s, pi, o, tick);
-                        if (until >= 0) later[o] = imax_(later[o], until);
-                    }
+                it.px = (uchar)nx;
+                it.py = (uchar)ny;
+                if (it.hp > 0) {
+                    uint got = pad_at(c, avail, nx, ny);
+                    avail &= ~got;
+                    later[1 - i] = imax_(later[1 - i], take(c, got, it, respawn, tick));
                 }
             }
         }
-        for (int i = 0; i < 2; i++) {
-            if (later[i] >= 0) grant_power(s, i, later[i]);
-        }
+        EACH for (int i = 0; i < 2; i++) grant(f[i], later[i]);
     }
-    for (int i = 0; i < 2; i++) {
+    // what is thrown or shot
+    EACH for (int i = 0; i < 2; i++) {
         int ai = t[i].atk;
         if (ai < 0) continue;
-        if (c.R->ak[ai] == AK_AREA) {
-            if (s.n_area >= GAREAS) {
-                s.flags |= F_AREAS;
+        if (ai == ice) {
+            if (n_area >= GAREAS) {
+                flags |= F_AREAS;
                 continue;
             }
-            thread GArea& b = s.a[s.n_area++];
-            b.owner = (uchar)i;
-            b.attack = (uchar)ai;
-            b.px = (uchar)t[i].tx;
-            b.py = (uchar)t[i].ty;
-            b.launched = (short)tick;
-            b.explodes = (short)(tick + c.R->afuse[ai]);
-        } else if (c.R->ak[ai] == AK_PROJ) {
-            if (s.n_shot >= GSHOTS) {
-                s.flags |= F_SHOTS;
+            uint a = (uint)i | (uint)ai << 8 | (uint)t[i].tx << 16 | (uint)t[i].ty << 24, b = (uint)tick | (uint)(tick + c.R->afuse[ai]) << 16;
+            EACH for (int j = 0; j < GAREAS; j++) {
+                if (j != n_area) continue;
+                ba[j] = a;
+                bb[j] = b;
+            }
+            n_area++;
+        } else if (ai == gun) {
+            if (n_shot >= GSHOTS) {
+                flags |= F_SHOTS;
                 continue;
             }
             if (iabs_(aimx[i]) > REACHN || iabs_(aimy[i]) > REACHN) {
-                s.flags |= F_DIR;
+                flags |= F_DIR;
                 continue;
             }
             // knockback moves where the shot starts, not its direction
-            thread GShot& p = s.s[s.n_shot++];
-            p.meta = (uchar)(i | (c.R->abounce[ai] << 1) | (ai << 3));
-            p.k = 0;
-            p.px = p.ox = s.f[i].px;
-            p.py = p.oy = s.f[i].py;
-            p.dir = (ushort)((aimy[i] + REACHN) * DIRW + aimx[i] + REACHN);
+            uint at = (uint)f[i].px | (uint)f[i].py << 8;
+            uint a = (uint)(i | (c.R->abounce[ai] << 1) | (ai << 3)) | at << 16, b = at | (uint)((aimy[i] + REACHN) * DIRW + aimx[i] + REACHN) << 16;
+            EACH for (int j = 0; j < GSHOTS; j++) {
+                if (j != n_shot) continue;
+                sa[j] = a;
+                sb[j] = b;
+            }
+            n_shot++;
         }
     }
 
     // shots, in the order they were fired
-    if (s.n_shot > 0) {
-        int n = s.n_shot, kept = 0;
-        for (int j = 0; j < n; j++) {
-            GShot p = s.s[j];
-            int o = 1 - (p.meta & 1), ai = (p.meta >> 3) & 7;
-            if (p.k >= c.R->kmax) {
-                s.flags |= F_DIR;
-                continue;
-            }
-            device const GSweep& w = c.sweeps[(int)p.dir * c.R->kmax + p.k];
-            int lx = p.px, ly = p.py;
-            bool flies = true;
-            for (int k = 0; k < w.n; k++) {
-                int tx = p.ox + w.t[2 * k], ty = p.oy + w.t[2 * k + 1];
-                if (is_wall(c, tx, ty)) {
-                    int wx = tx - lx, wy = ty - ly;
-                    if ((p.meta & 6) != 0 && iabs_(wx) + iabs_(wy) == 1) {
-                        p.dir = (ushort)dir_flip(p.dir, wx != 0, wy != 0);
-                        p.px = p.ox = (uchar)lx;
-                        p.py = p.oy = (uchar)ly;
-                        p.k = 0;
-                        p.meta = (uchar)(p.meta - 2);
-                        s.s[kept++] = p;
-                    }
-                    flies = false;
-                    break;
-                }
-                if (!invuln[o] && s.f[o].px == tx && s.f[o].py == ty) {
-                    damage(c, s, o, hit_damage(c.R->ad[ai], c.R->armor), 1 - o);
-                    flies = false;
-                    break;
-                }
-                lx = tx;
-                ly = ty;
-            }
-            if (!flies) continue;
-            p.px = (uchar)(p.ox + w.ex);
-            p.py = (uchar)(p.oy + w.ey);
-            p.k = (uchar)(p.k + 1);
-            s.s[kept++] = p;
-        }
-        s.n_shot = (uchar)kept;
+    uint fa[GSHOTS], fb[GSHOTS], past[GSHOTS];
+    ulong walls[GSHOTS];
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        bool there = j < n_shot;
+        device const GSweep& w = c.sweeps[there ? (int)(sb[j] >> 16) * c.R->kmax + imin_((int)((sa[j] >> 8) & 255), c.R->kmax - 1) : 0];
+        fa[j] = w.a;
+        fb[j] = w.b;
+        // (a shot that flies along the edge of the board may be on the tile past it: `past` is the way from the last tile there)
+        int px = (int)((sa[j] >> 16) & 255), py = (int)(sa[j] >> 24), ix = imin_(px, c.R->w - 1), iy = imin_(py, c.R->h - 1);
+        past[j] = (uint)(8 * (py - iy) + px - ix);
+        walls[j] = c.near7[there ? iy * c.R->w + ix : 0];
     }
-    // blasts
-    if (s.n_area > 0) {
-        int n = s.n_area, kept = 0;
-        for (int j = 0; j < n; j++) {
-            GArea b = s.a[j];
-            if (b.explodes == tick) {
-                int o = 1 - b.owner;
-                if (!invuln[o] && in_blast(c, b.px, b.py, c.R->aradius[b.attack], s.f[o].px, s.f[o].py)) damage(c, s, o, hit_damage(c.R->ad[b.attack], c.R->armor), b.owner);
-            }
-        }
-        for (int j = 0; j < n; j++) {
-            GArea b = s.a[j];
-            if (b.explodes > tick) s.a[kept++] = b;
-        }
-        s.n_area = (uchar)kept;
+    bool blast[GAREAS];
+    EACH for (int j = 0; j < GAREAS; j++) {
+        uint a = j < n_area ? ba[j] : 0u;
+        int o = 1 - (int)(a & 1);
+        blast[j] = sees(c, (int)((a >> 16) & 255), (int)(a >> 24), o != 0 ? f[1].px : f[0].px, o != 0 ? f[1].py : f[0].py, ice_radius) && j < n_area && !(o != 0 ? invuln[1] : invuln[0]);
     }
-    // the zone
-    for (int i = 0; i < 2; i++) {
-        if (cheb(s.f[i].px, s.f[i].py, c.R->cx, c.R->cy) > s.zone) {
-            int amount = c.R->z_dbase + c.R->z_dstep * (s.f[i].outside / c.R->z_dticks);
-            s.f[i].outside = (short)(s.f[i].outside + 1);
-            damage(c, s, i, amount, -1);
-        } else {
-            s.f[i].outside = 0;
-        }
-    }
-    s.zone = (uchar)zone_at(c, tick);
-    // deaths and timers
-    bool alive[2];
-    for (int i = 0; i < 2; i++) {
-        thread GF& f = s.f[i];
-        alive[i] = f.hp > 0;
-        if (!alive[i]) {
-            f.st = ST_DEAD;
+    int kept = 0, hits[2] = {0, 0};
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        if (j >= n_shot) continue;
+        uint a = sa[j], b = sb[j];
+        int px = (int)((a >> 16) & 255), py = (int)(a >> 24);
+        bool mine = (a & 1) != 0;  // fighter 1's: it hits fighter 0
+        if ((int)((a >> 8) & 255) >= c.R->kmax) {
+            flags |= F_DIR;
             continue;
         }
-        f.cd_move = (uchar)imax_((int)f.cd_move - 1, 0);
-        f.cd_dash = (uchar)imax_((int)f.cd_dash - 1, 0);
-        for (int k = 0; k < GATK; k++) f.cd_atk[k] = (uchar)imax_((int)f.cd_atk[k] - 1, 0);
-        if ((f.st == ST_RECOVERING || f.st == ST_STUNNED) && f.st_end <= tick) f.st = ST_IDLE;
-        if (f.st == ST_DASHING) {
-            f.st = c.R->dash_rec > 0 ? ST_RECOVERING : ST_IDLE;
-            if (c.R->dash_rec > 0) f.st_end = (short)(tick + c.R->dash_rec);
+        uint hx = (uint)((mine ? f[0].px : f[1].px) - px + 3), hy = (uint)((mine ? f[0].py : f[1].py) - py + 3);
+        uint target = hx < 7 && hy < 7 && !(mine ? invuln[0] : invuln[1]) ? hy << 3 | hx : 64u;
+        uint n = (fb[j] >> 6) & 7, stops = 0, met = 0;
+        EACH for (int i = 0; i < SWT; i++) {
+            uint tile = i < 5 ? (fa[j] >> (6 * i)) & 63 : fb[j] & 63, there = (uint)i < n ? 1u : 0u, at = tile + past[j];
+            stops |= ((uint)(walls[j] >> (at - (at >> 3))) & there) << i;
+            met |= (tile == target ? there : 0u) << i;
         }
-        if (f.power != NO_POWER && f.power <= tick) f.power = NO_POWER;
+        if ((stops | met) != 0) {
+            int i = (int)ctz(stops | met);
+            if (((stops >> i) & 1) == 0) {
+                if (mine) hits[0]++;
+                else hits[1]++;
+                continue;
+            }
+            uint turn = (fb[j] >> (15 + 2 * i)) & 3;
+            if ((a & 6) == 0 || turn == 0) continue;
+            uint back = i == 0 ? 27u : (fa[j] >> (6 * (i - 1))) & 63;
+            uint at = (uint)(px + way_x(back)) | (uint)(py + way_y(back)) << 8;
+            a = ((a & 255) - 2) | at << 16;
+            b = at | (uint)dir_flip((int)(b >> 16), turn == 1, turn == 2) << 16;
+        } else {
+            uint end = (fb[j] >> 9) & 63;
+            a = (a & 255) | ((a & 0xff00) + 0x100) | (uint)(px + way_x(end)) << 16 | (uint)(py + way_y(end)) << 24;
+        }
+        set_word(to, W_SHOTS + 2 * kept, a);
+        set_word(to, W_SHOTS + 2 * kept + 1, b);
+        kept++;
     }
-    for (int i = 0; i < c.R->n_pads; i++) {
-        if (((s.avail >> i) & 1) == 0 && s.respawn[i] <= tick + 1) s.avail = (uchar)(s.avail | (1 << i));
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        if (j < kept) continue;
+        set_word(to, W_SHOTS + 2 * j, 0);
+        set_word(to, W_SHOTS + 2 * j + 1, 0);
+    }
+    n_shot = kept;
+    // (every hit does the same, and only up to what is left: they can be added up)
+    if (gun >= 0) {
+        int each = hit_damage(c.R->ad[gun], c.R->armor);
+        EACH for (int i = 0; i < 2; i++) {
+            int amount = f[1 - i].power != NO_POWER ? each * c.R->power_num / c.R->power_den : each, dealt = imin_((int)f[i].hp, hits[i] * amount);
+            f[i].hp = (uchar)(f[i].hp - dealt);
+            f[1 - i].dealt = (ushort)(f[1 - i].dealt + dealt);
+        }
+    }
+    // blasts
+    int left = 0;
+    EACH for (int j = 0; j < GAREAS; j++) {
+        if (j >= n_area) continue;
+        int explodes = (short)(bb[j] >> 16);
+        if (explodes == tick && blast[j]) {
+            int amount = hit_damage(c.R->ad[ice], c.R->armor);
+            if ((ba[j] & 1) != 0) hurt(c, f[0], f[1], amount);
+            else hurt(c, f[1], f[0], amount);
+        }
+        if (explodes > tick) {
+            set_word(to, W_AREAS + 2 * left, ba[j]);
+            set_word(to, W_AREAS + 2 * left + 1, bb[j]);
+            left++;
+        }
+    }
+    EACH for (int j = 0; j < GAREAS; j++) {
+        if (j < left) continue;
+        set_word(to, W_AREAS + 2 * j, 0);
+        set_word(to, W_AREAS + 2 * j + 1, 0);
+    }
+    n_area = left;
+
+    // the zone, deaths and timers
+    bool alive[2];
+    EACH for (int i = 0; i < 2; i++) {
+        if (cheb(f[i].px, f[i].py, c.R->cx, c.R->cy) > zone) {
+            int amount = c.R->z_dbase + c.R->z_dstep * (f[i].outside / c.R->z_dticks);
+            f[i].outside = (short)(f[i].outside + 1);
+            f[i].hp = (uchar)(f[i].hp - imin_((int)f[i].hp, amount));
+        } else {
+            f[i].outside = 0;
+        }
+        alive[i] = f[i].hp > 0;
+        if (!alive[i]) {
+            f[i].st = ST_DEAD;
+            continue;
+        }
+        f[i].cd_move = (uchar)imax_((int)f[i].cd_move - 1, 0);
+        f[i].cd_dash = (uchar)imax_((int)f[i].cd_dash - 1, 0);
+        EACH for (int k = 0; k < GATK; k++) f[i].cd_atk[k] = (uchar)imax_((int)f[i].cd_atk[k] - 1, 0);
+        if ((f[i].st == ST_RECOVERING || f[i].st == ST_STUNNED) && f[i].st_end <= tick) f[i].st = ST_IDLE;
+        if (f[i].st == ST_DASHING) {
+            f[i].st = c.R->dash_rec > 0 ? ST_RECOVERING : ST_IDLE;
+            if (c.R->dash_rec > 0) f[i].st_end = (short)(tick + c.R->dash_rec);
+        }
+        if (f[i].power != NO_POWER && f[i].power <= tick) f[i].power = NO_POWER;
+    }
+    zone = zone_at(c, tick);
+    EACH for (int p = 0; p < GPADS; p++) {
+        if (p < c.R->n_pads && ((avail >> p) & 1) == 0 && respawn[p] <= tick + 1) avail |= 1u << p;
     }
     if (alive[0] != alive[1]) {
-        s.result = alive[0] ? 1 : 2;
+        result = alive[0] ? 1 : 2;
     } else if (!alive[0]) {
-        s.result = 3;
+        result = 3;
     } else if (tick + 1 >= c.R->max_ticks) {
-        int a = s.f[0].hp, b = s.f[1].hp;
+        int a = f[0].hp, b = f[1].hp;
         if (a == b) {
-            a = s.f[0].dealt;
-            b = s.f[1].dealt;
+            a = f[0].dealt;
+            b = f[1].dealt;
         }
-        s.result = a == b ? 3 : (a > b ? 1 : 2);
+        result = a == b ? 3 : (a > b ? 1 : 2);
     }
-    s.tick = (short)(tick + 1);
+    to.tick = (short)(tick + 1);
+    to.zone = (uchar)zone;
+    to.n_shot = (uchar)n_shot;
+    to.n_area = (uchar)n_area;
+    to.avail = (uchar)avail;
+    to.result = (uchar)result;
+    to.flags = (uchar)flags;
+    EACH for (int p = 0; p < GPADS; p++) to.respawn[p] = respawn[p];
+    to.f[0] = f[0];
+    to.f[1] = f[1];
+    return (uint)result | (flags != 0 ? 256u : 0u);
 }
 
 // A position's name: positions that go on alike, turn for turn, and look alike to the network have the same one. What no
@@ -618,194 +690,208 @@ inline GName name_of(thread const GPos& s) {
 #define B_RING_ (B_CTX_ + 3)
 #define B_SOON_ (B_RING_ + 24)
 
+// The inputs that are not zero, as they are found. With `named` they get a name on the way.
 struct Out {
     device ushort* idx;
     device float* val;
     int n;
+    bool named;
+    GName name;
 };
 inline void put(thread Out& o, int i, float v) {
-    if (v != 0.0f && o.n < CAPIN) {
-        o.idx[o.n] = (ushort)i;
-        o.val[o.n] = v;
-        o.n++;
+    if (v == 0.0f || o.n >= CAPIN) return;
+    o.idx[o.n] = (ushort)i;
+    o.val[o.n] = v;
+    o.n++;
+    if (o.named) {
+        uint x = as_type<uint>(v);
+        o.name.a = (o.name.a ^ x ^ (uint)i * 0xc2b2ae35u) * 0x9e3779b1u;
+        o.name.a ^= o.name.a >> 15;
+        o.name.b = (o.name.b + x + (uint)i * 0x27d4eb2fu) * 0x85ebca77u;
+        o.name.b = (o.name.b << 13 | o.name.b >> 19) ^ (o.name.b >> 7);
     }
 }
 inline void on(thread Out& o, int i) { put(o, i, 1.0f); }
 
-inline void fighter_inputs(thread const World& c, thread const GPos& s, int x, int b, thread Out& o) {
-    thread const GF& f = s.f[x];
+inline void fighter_inputs(thread const World& c, thread const GF& f, int tick, int zone, int b, thread Out& o) {
     put(o, b, (float)f.hp / (float)c.R->max_hp);
-    int buff = f.power == NO_POWER ? 0 : imax_((int)f.power - s.tick, 0);
+    int buff = f.power == NO_POWER ? 0 : imax_((int)f.power - tick, 0);
     put(o, b + 1, (float)buff / 50.0f);
     if (buff > 0) on(o, b + 2);
-    if (f.st == ST_IDLE) on(o, b + 3);
-    if (f.st == ST_STUNNED) on(o, b + 4);
-    if (f.st == ST_RECOVERING || f.st == ST_DASHING) on(o, b + 5);
-    if (f.st != ST_IDLE) put(o, b + 6, (float)iclamp_((int)f.st_end - s.tick, 0, 12) / 12.0f);
+    // (one of three states, or dead)
+    if (f.st != ST_DEAD) on(o, b + (f.st == ST_IDLE ? 3 : (f.st == ST_STUNNED ? 4 : 5)));
+    if (f.st != ST_IDLE) put(o, b + 6, (float)iclamp_((int)f.st_end - tick, 0, 12) / 12.0f);
     on(o, b + 7 + imin_((int)f.cd_move, 4));
     put(o, b + 12, (float)imin_((int)f.cd_dash, 12) / 12.0f);
-    if (f.cd_dash == 0) on(o, b + 13);
-    if (f.cd_dash > 0 && f.cd_dash <= 2) on(o, b + 14);
-    for (int want = 0; want < 3; want++) {
+    if (f.cd_dash <= 2) on(o, b + (f.cd_dash == 0 ? 13 : 14));
+    uint all = cooldowns(f);
+    EACH for (int want = 0; want < 3; want++) {
         int ai = c.R->kind_of[want];
         if (ai < 0) continue;
-        int cd = f.cd_atk[ai], m = imax_(c.R->acd[ai], 1);
+        int cd = cooldown(all, ai), m = imax_(c.R->acd[ai], 1);
         put(o, b + 15 + want, (float)imin_(cd, m) / (float)m);
-        if (cd == 0) on(o, b + 18 + want);
-        if (cd > 0 && cd <= 2) on(o, b + 21 + want);
+        if (cd <= 2) on(o, b + (cd == 0 ? 18 : 21) + want);
     }
     int far = cheb(f.px, f.py, c.R->cx, c.R->cy);
     if (!c.sums) put(o, b + 24, (float)imin_(far, 15) / 15.0f);
-    if (far > s.zone) on(o, b + 25);
-    put(o, b + 26, (float)iclamp_((int)s.zone - far, -5, 10) / 10.0f);
-}
-
-inline int round_div(int a, int b) {
-    int q = a / b, r = a - q * b;
-    return 2 * iabs_(r) >= b ? q + isign_(a) : q;
-}
-
-// what fighter `a` has on its way to the fighter standing at (vx, vy)
-inline void threat_inputs(thread const World& c, thread const GPos& s, int a, int vx, int vy, int b, thread Out& o) {
-    int soonest = 99, near_d = 999, near_dir = -1;
-    uint seen[3] = {0, 0, 0};
-    for (int k = 0; k < s.n_shot; k++) {
-        thread const GShot& p = s.s[k];
-        if ((p.meta & 1) != a) continue;
-        int dx = (int)p.px - vx, dy = (int)p.py - vy;
-        if (iabs_(dx) <= 4 && iabs_(dy) <= 4) {
-            int cell = (dy + 4) * 9 + dx + 4;
-            if (((seen[cell >> 5] >> (cell & 31)) & 1) == 0) {
-                seen[cell >> 5] |= 1u << (cell & 31);
-                on(o, b + cell);
-            }
-        }
-        int d = imax_(iabs_(dx), iabs_(dy));
-        int lx = c.dirs[p.dir].dx, ly = c.dirs[p.dir].dy;
-        if (d < near_d) {
-            near_d = d;
-            near_dir = octant(lx, ly);
-        }
-        // on course: its line passes within half a tile of the fighter, ahead of it. In whole numbers: `along` and `off`
-        // are both over the length of (lx, ly), so their squares are compared.
-        int per = c.R->aspeed[(p.meta >> 3) & 7] * 1000, major = imax_(iabs_(lx), iabs_(ly));
-        int ex = p.ox * 1000 + round_div(lx * (int)p.k * per, major), ey = p.oy * 1000 + round_div(ly * (int)p.k * per, major);
-        long rx = vx * 1000 - ex, ry = vy * 1000 - ey;
-        long along = rx * lx + ry * ly, off = rx * ly - ry * lx, len2 = (long)lx * lx + (long)ly * ly;
-        if (along >= 0 && off * off < 250000L * len2) {
-            int ticks = 1;
-            while (ticks < 4 && along * along > (long)per * per * ticks * ticks * len2) ticks++;
-            soonest = imin_(soonest, ticks);
-        }
-    }
-    int at = b + 81;
-    if (soonest < 99) {
-        on(o, at);
-        on(o, at + soonest);
-    }
-    at += 5;
-    if (near_dir >= 0) on(o, at + ((near_dir + 6) & 7));
-    at += 8;
-    int fuse = 99, bd = 999, bx = 0, by = 0;
-    for (int k = 0; k < s.n_area; k++) {
-        thread const GArea& r = s.a[k];
-        if (r.owner != a) continue;
-        if (in_blast(c, r.px, r.py, c.R->aradius[r.attack], vx, vy)) fuse = imin_(fuse, iclamp_((int)r.explodes - s.tick, 0, 6));
-        int d = cheb(r.px, r.py, vx, vy);
-        if (d < bd) {
-            bd = d;
-            bx = (int)r.px - vx;
-            by = (int)r.py - vy;
-        }
-    }
-    if (fuse < 99) {
-        on(o, at);
-        on(o, at + 1 + fuse);
-    }
-    at += 8;
-    if (bd <= 2) on(o, at + (by + 2) * 5 + bx + 2);
+    if (far > zone) on(o, b + 25);
+    put(o, b + 26, (float)iclamp_(zone - far, -5, 10) / 10.0f);
 }
 
 // The board as fighter `x` stands in it; returns how many inputs are not zero.
 // `c.sums`: the inputs that hang on one fighter's tile alone, or on the way from one to the other alone, are not listed one by
 // one; three inputs past the network's own stand for them (`Tables::rows` has the weights of each such group added up).
-inline int encode(thread const World& c, thread const GPos& s, int x, device ushort* idx, device float* val) {
-    Out o;
-    o.idx = idx;
-    o.val = val;
-    o.n = 0;
-    thread const GF& f = s.f[x];
-    thread const GF& q = s.f[1 - x];
-    fighter_inputs(c, s, x, 0, o);
-    fighter_inputs(c, s, 1 - x, FS_, o);
-    int dx = (int)q.px - f.px, dy = (int)q.py - f.py;
+// Memory is read in two rounds: the position; then the lines of sight, the shots' directions and how far they have flown.
+inline int encode(thread const World& c, device const GPos& s, int x, thread Out& o) {
+    int tick = s.tick, zone = s.zone, n_shot = s.n_shot, n_area = s.n_area;
+    uint avail = s.avail;
+    int respawn[GPADS];
+    EACH for (int p = 0; p < GPADS; p++) respawn[p] = s.respawn[p];
+    GF f = s.f[x], q = s.f[1 - x];
+    uint sa[GSHOTS], sb[GSHOTS], ba[GAREAS], bb[GAREAS];
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        sa[j] = word(s, W_SHOTS + 2 * j);
+        sb[j] = word(s, W_SHOTS + 2 * j + 1);
+    }
+    EACH for (int j = 0; j < GAREAS; j++) {
+        ba[j] = word(s, W_AREAS + 2 * j);
+        bb[j] = word(s, W_AREAS + 2 * j + 1);
+    }
+    int dx = (int)q.px - f.px, dy = (int)q.py - f.py, w = c.R->w, h = c.R->h, gap = imax_(iabs_(dx), iabs_(dy));
+
+    // the second round. Of every shot: which of the two it is meant for (0: `f`), where it stands from there and how it flies;
+    // of every blast the same, and whether it reaches the one it is meant for
+    bool in_sight = sees(c, f.px, f.py, q.px, q.py, c.R->sight);
+    int side[GSHOTS], sx[GSHOTS], sy[GSHOTS], ticks[GSHOTS], octants[GSHOTS];
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        bool there = j < n_shot;
+        uint a = sa[j], b = sb[j];
+        int dir = there ? (int)(b >> 16) : 0;
+        device const GDir& d = c.dirs[dir];
+        device const GSweep& g = c.sweeps[dir * c.R->kmax + (there ? imin_((int)((a >> 8) & 255), c.R->kmax - 1) : 0)];
+        side[j] = there ? ((int)(a & 1) == x ? 1 : 0) : -1;
+        int vx = side[j] != 0 ? q.px : f.px, vy = side[j] != 0 ? q.py : f.py, lx = d.dx, ly = d.dy;
+        sx[j] = (int)((a >> 16) & 255) - vx;
+        sy[j] = (int)(a >> 24) - vy;
+        // on course: its line passes within half a tile of the fighter, ahead of it. `along` and `off` are both times the length of
+        // (lx, ly), and so is what they are held against
+        int rx = (vx - (int)(b & 255)) * 1000 - (lx < 0 ? -(int)g.fx : (int)g.fx), ry = (vy - (int)((b >> 8) & 255)) * 1000 - (ly < 0 ? -(int)g.fy : (int)g.fy);
+        int along = rx * lx + ry * ly, off = iabs_(rx * ly - ry * lx);
+        ticks[j] = along >= 0 && off <= d.near ? 1 + (along > d.far[0] ? 1 : 0) + (along > d.far[1] ? 1 : 0) + (along > d.far[2] ? 1 : 0) : 99;
+        octants[j] = d.octant;
+    }
+    int area_side[GAREAS];
+    bool reaches[GAREAS];
+    EACH for (int j = 0; j < GAREAS; j++) {
+        uint a = j < n_area ? ba[j] : 0u;
+        area_side[j] = j < n_area ? ((int)(a & 1) == x ? 1 : 0) : -1;
+        reaches[j] = sees(c, (int)((a >> 16) & 255), (int)(a >> 24), area_side[j] != 0 ? q.px : f.px, area_side[j] != 0 ? q.py : f.py, c.R->aradius[imax_(c.R->kind_of[1], 0)]);
+    }
+
+    fighter_inputs(c, f, tick, zone, 0, o);
+    fighter_inputs(c, q, tick, zone, FS_, o);
+    if (in_sight) on(o, B_SEE_);
     if (c.sums) {
-        if (sees(c, f.px, f.py, q.px, q.py)) on(o, B_SEE_);
-        int w = c.R->w, h = c.R->h;
         on(o, NET_IN + f.py * w + f.px);
         on(o, NET_IN + w * h + q.py * w + q.px);
         on(o, NET_IN + 2 * w * h + (dy + h - 1) * (2 * w - 1) + dx + w - 1);
     } else {
-        if (iabs_(dx) <= 6 && iabs_(dy) <= 6) on(o, B_OPP_ + (dy + 6) * 13 + dx + 6);
+        if (gap <= 6) on(o, B_OPP_ + (dy + 6) * 13 + dx + 6);
         put(o, B_OFF_, (float)dx / 20.0f);
         put(o, B_OFF_ + 1, (float)dy / 20.0f);
-        int d = imax_(iabs_(dx), iabs_(dy));
-        if (d >= 1) on(o, B_DIST_ + imin_(d, 13) - 1);
-        if (sees(c, f.px, f.py, q.px, q.py)) on(o, B_SEE_);
+        if (gap >= 1) on(o, B_DIST_ + imin_(gap, 13) - 1);
         on(o, B_SIDE_ + isign_(dx) + 1);
         on(o, B_SIDE_ + 3 + isign_(dy) + 1);
         on(o, B_SIDE_ + 6 + isign_(iabs_(dx) - iabs_(dy)) + 1);
-    }
-    ulong mine = c.sums ? 0 : c.near7[f.py * c.R->w + f.px], around = c.sums ? 0 : c.near7[q.py * c.R->w + q.px];
-    if (mine != 0) {
+        ulong mine = c.near7[f.py * w + f.px], around = c.near7[q.py * w + q.px];
         for (int k = 0; k < 49; k++) {
             if ((mine >> k) & 1) on(o, B_WALL_ + k);
         }
-    }
-    if (around != 0) {
-        for (int k = 0; k < 25; k++) {
-            if ((around >> ((k / 5 + 1) * 7 + 1 + k % 5)) & 1) on(o, B_WALL_T_ + k);
-        }
-    }
-    threat_inputs(c, s, 1 - x, f.px, f.py, B_THREAT_, o);
-    threat_inputs(c, s, x, q.px, q.py, B_THREAT_ + THN, o);
-    for (int i = 0; i < c.R->n_pads; i++) {
-        int b = B_PADS_ + 8 * i, px = c.R->pad_x[i], py = c.R->pad_y[i];
-        bool out = ((s.avail >> i) & 1) != 0;
-        if (!c.sums) {
-            put(o, b, (float)(px - f.px) / (float)c.R->w);
-            put(o, b + 1, (float)(py - f.py) / (float)c.R->h);
-        }
-        if (!out) put(o, b + 2, (float)iclamp_((int)s.respawn[i] - s.tick, 0, 200) / 200.0f);
-        if (!c.sums) put(o, b + 3, c.R->pad_kind[i] == 1 ? 1.0f : -1.0f);
-        if (out) on(o, b + 4);
-        int m = cheb(px, py, f.px, f.py), t = cheb(px, py, q.px, q.py);
-        if (!c.sums) {
-            put(o, b + 5, (float)imin_(m, 20) / 20.0f);
-            put(o, b + 6, (float)imin_(t, 20) / 20.0f);
-        }
-        if (m < t) on(o, b + 7);
-    }
-    put(o, B_CTX_, (float)s.tick / 600.0f);
-    put(o, B_CTX_ + 1, (float)iclamp_((int)s.zone, 0, 15) / 15.0f);
-    if (!c.sums) on(o, B_CTX_ + 2);
-    if (around != 0) {
-        // the outer ring of the 7 x 7, row by row
+        // around the other: the 5 x 5 in the middle, and the ring around that, row by row
         int at = 0;
         for (int k = 0; k < 49; k++) {
             int r = k / 7, l = k % 7;
-            if (r > 0 && r < 6 && l > 0 && l < 6) continue;
-            if ((around >> k) & 1) on(o, B_RING_ + at);
-            at++;
+            bool inner = r > 0 && r < 6 && l > 0 && l < 6;
+            if ((around >> k) & 1) on(o, inner ? B_WALL_T_ + (r - 1) * 5 + l - 1 : B_RING_ + at);
+            if (!inner) at++;
         }
     }
-    for (int i = 0; i < c.R->n_pads; i++) {
-        if ((s.avail >> i) & 1) continue;
-        int left = imax_((int)s.respawn[i] - s.tick, 0);
-        put(o, B_SOON_ + 2 * i, (float)imax_(10 - left, 0) / 10.0f);
-        put(o, B_SOON_ + 2 * i + 1, (float)imax_(40 - left, 0) / 40.0f);
+
+    // what each has on its way to the other: first the tiles of the shots, a tile once
+    EACH for (int j = 0; j < GSHOTS; j++) {
+        if (side[j] < 0 || iabs_(sx[j]) > 4 || iabs_(sy[j]) > 4) continue;
+        bool had = false;
+        EACH for (int i = 0; i < GSHOTS; i++) had = had || (i < j && side[i] == side[j] && sx[i] == sx[j] && sy[i] == sy[j]);
+        if (!had) on(o, B_THREAT_ + side[j] * THN + (sy[j] + 4) * 9 + sx[j] + 4);
     }
+    EACH for (int a = 0; a < 2; a++) {
+        int at = B_THREAT_ + a * THN + 81, soonest = 99, near_d = 999, near_dir = -1;
+        EACH for (int j = 0; j < GSHOTS; j++) {
+            if (side[j] != a) continue;
+            int d = imax_(iabs_(sx[j]), iabs_(sy[j]));
+            near_dir = d < near_d ? octants[j] : near_dir;
+            near_d = imin_(d, near_d);
+            soonest = imin_(soonest, ticks[j]);
+        }
+        if (soonest < 99) {
+            on(o, at);
+            on(o, at + soonest);
+        }
+        at += 5;
+        if (near_dir >= 0) on(o, at + ((near_dir + 6) & 7));
+        at += 8;
+        int fuse = 99, bd = 999, bx = 0, by = 0;
+        EACH for (int j = 0; j < GAREAS; j++) {
+            if (area_side[j] != a) continue;
+            if (reaches[j]) fuse = imin_(fuse, iclamp_((int)(short)(bb[j] >> 16) - tick, 0, 6));
+            int rx = (int)((ba[j] >> 16) & 255) - (a != 0 ? q.px : f.px), ry = (int)(ba[j] >> 24) - (a != 0 ? q.py : f.py);
+            int d = imax_(iabs_(rx), iabs_(ry));
+            if (d < bd) {
+                bd = d;
+                bx = rx;
+                by = ry;
+            }
+        }
+        if (fuse < 99) {
+            on(o, at);
+            on(o, at + 1 + fuse);
+        }
+        at += 8;
+        if (bd <= 2) on(o, at + (by + 2) * 5 + bx + 2);
+    }
+    EACH for (int i = 0; i < GPADS; i++) {
+        if (i >= c.R->n_pads) continue;
+        int b = B_PADS_ + 8 * i, px = c.R->pad_x[i], py = c.R->pad_y[i], left = respawn[i] - tick;
+        int m = cheb(px, py, f.px, f.py), t = cheb(px, py, q.px, q.py);
+        if (!c.sums) {
+            put(o, b, (float)(px - f.px) / (float)w);
+            put(o, b + 1, (float)(py - f.py) / (float)h);
+            put(o, b + 3, c.R->pad_kind[i] == 1 ? 1.0f : -1.0f);
+            put(o, b + 5, (float)imin_(m, 20) / 20.0f);
+            put(o, b + 6, (float)imin_(t, 20) / 20.0f);
+        }
+        if (((avail >> i) & 1) != 0) {
+            on(o, b + 4);
+        } else {
+            put(o, b + 2, (float)iclamp_(left, 0, 200) / 200.0f);
+            put(o, B_SOON_ + 2 * i, (float)imax_(10 - imax_(left, 0), 0) / 10.0f);
+            put(o, B_SOON_ + 2 * i + 1, (float)imax_(40 - imax_(left, 0), 0) / 40.0f);
+        }
+        if (m < t) on(o, b + 7);
+    }
+    put(o, B_CTX_, (float)tick / 600.0f);
+    put(o, B_CTX_ + 1, (float)iclamp_(zone, 0, 15) / 15.0f);
+    if (!c.sums) on(o, B_CTX_ + 2);
     return o.n;
+}
+inline Out inputs_at(device ushort* idx, device float* val, bool named) {
+    Out o;
+    o.idx = idx;
+    o.val = val;
+    o.n = 0;
+    o.named = named;
+    o.name = GName{0x243f6a88u, 0x13198a2eu};
+    return o;
 }
 
 // ---------------------------------------------------------------- turn lists (pvnet.rs `turns_full`, pvsearch.rs `lists_at`)
@@ -817,87 +903,77 @@ inline int kind_of_turn(uint code) {
     return m * 4 + ((a & 7) >= 2 ? 1 + imin_((int)((a >> 3) & 7), 2) : 0);
 }
 
-// the shot from (x, y) that reaches (tx, ty) past a corner, or off a wall: 0 none
-inline uint corner_shot(thread const World& c, int gun, int x, int y, int tx, int ty, int corner) {
-    if (x == tx && y == ty) return 0;
-    int i = 2 * ((y * c.R->w + x) * c.R->w * c.R->h + ty * c.R->w + tx);
-    int dx = c.reach[i], dy = c.reach[i + 1];
-    if (dx != 0 || dy != 0) return dx * (ty - y) == dy * (tx - x) ? code_attack(gun, tx, ty) : code_attack(gun, x + dx, y + dy);
-    if (corner > 1 && c.R->abounce[gun] > 0 && c.R->aspeed[gun] == 2) {
-        dx = c.bounce[i];
-        dy = c.bounce[i + 1];
-        if (dx != 0 || dy != 0) return code_attack(gun, x + dx, y + dy);
-    }
-    return 0;
-}
-
-// The turns fighter `x` may take, one way of moving at a time (`m`: 0 stays, 1 to 8 a step, 9 to 16 a dash), so that every way
-// can have a thread of its own. `f` is that fighter, `o` the other one. Returns how many, at most MOVE_TURNS, in the engine's order.
+// The turns fighter `f` may take, one way of moving at a time (`m`: 0 stays, 1 to 8 a step, 9 to 16 a dash), so that every way
+// can have a thread of its own; `o` is the other fighter. Each turn has a place of its own in `out`, in the engine's order: 0 only
+// moves, 1 to 3 shoot at a tile, 4 is the shot past a corner or off a wall that reaches the other, 5 the burst, 6 to 8 throw at a
+// tile. Returns which places hold a turn, a bit each. Memory is read once, all of it together.
 #define MOVES 17
 #define MOVE_TURNS 9
-inline int turns_of(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, int m, thread uint* out) {
-    if (f.st != ST_IDLE) {
-        out[0] = 0;
-        return m == 0 ? 1 : 0;
+#define BY_GUN 0x1eu
+#define BY_RING 0x20u
+#define BY_ICE 0x1c0u
+inline uint turns_of(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, int m, thread uint* out) {
+    int w = c.R->w, h = c.R->h, gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
+    bool dash = m > 8, steps = m > 0 && !dash;
+    int dir = steps ? m - 1 : 0;
+    // where it would shoot from (a step off the board is blocked: then this is not used)
+    int fx = iclamp_(f.px + (steps ? dxs(dir) : 0), 0, w - 1), fy = iclamp_(f.py + (steps ? dys(dir) : 0), 0, h - 1);
+    int gap = cheb(f.px, f.py, o.px, o.py);
+    bool sight = sees(c, f.px, f.py, o.px, o.py, c.R->sight);
+    bool blocked = step_blocked(c, f.px, f.py, dir);
+    int way = 2 * ((fy * w + fx) * w * h + o.py * w + o.px);
+    int ax = c.reach[way], ay = c.reach[way + 1], bx = c.bounce[way], by = c.bounce[way + 1];
+
+    bool idle = f.st == ST_IDLE;
+    uint mv = !idle || m == 0 ? 0u : (dash ? (uint)(m - 7) << 4 : (uint)(m + 1));
+    out[0] = mv;
+    if (!idle) return m == 0 ? 1 : 0;
+    if (dash && f.cd_dash != 0) return 0;
+    if (steps && (f.cd_move != 0 || blocked || (fx == o.px && fy == o.py))) return 0;
+    uint cds = cooldowns(f), have = 1;
+    bool shoots = gun >= 0 && cooldown(cds, gun) == 0, throws = ice >= 0 && cooldown(cds, ice) == 0;
+    // what it aims at: the other, or where that one may be
+    int tx[3], ty[3];
+    uint aims = 0;
+    EACH for (int k = 0; k < 3; k++) {
+        tx[k] = sight ? o.px : aim.x[x][k];
+        ty[k] = sight ? o.py : aim.y[x][k];
+        bool had = tx[k] == f.px && ty[k] == f.py;
+        EACH for (int j = 0; j < 3; j++) had = had || (j < k && tx[j] == tx[k] && ty[j] == ty[k]);
+        aims |= (sight ? k == 0 : k < aim.n[x] && !had) ? 1u << k : 0u;
     }
-    uint mv = 0;
-    int fx = f.px, fy = f.py;
-    bool dash = m > 8;
-    if (dash) {
-        if (f.cd_dash != 0) return 0;
-        mv = (uint)(m - 7) << 4;
-    } else if (m > 0) {
-        if (f.cd_move != 0) return 0;
-        fx += DXS[m - 1];
-        fy += DYS[m - 1];
-        if (step_blocked(c, f.px, f.py, m - 1) || (fx == o.px && fy == o.py)) return 0;
-        mv = (uint)(m + 1);
+    EACH for (int k = 0; k < 3; k++) {
+        if (((aims >> k) & 1) == 0) continue;
+        out[1 + k] = mv | code_attack(gun, tx[k], ty[k]);
+        out[6 + k] = mv | code_attack(ice, tx[k], ty[k]);
+        if (shoots) have |= 2u << k;
+        if (throws && cheb(f.px, f.py, tx[k], ty[k]) <= c.R->arange[ice]) have |= 64u << k;
     }
-    bool sight = sees(c, f.px, f.py, o.px, o.py);
-    int tx[3], ty[3], nt = 0;
-    if (sight) {
-        tx[0] = o.px;
-        ty[0] = o.py;
-        nt = 1;
-    } else {
-        for (int k = 0; k < aim.n[x]; k++) {
-            int ax = aim.x[x][k], ay = aim.y[x][k];
-            bool had = ax == f.px && ay == f.py;
-            for (int j = 0; j < nt; j++) had = had || (tx[j] == ax && ty[j] == ay);
-            if (!had) {
-                tx[nt] = ax;
-                ty[nt] = ay;
-                nt++;
-            }
-        }
-    }
-    int d = cheb(f.px, f.py, o.px, o.py);
-    int gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
     int corner = aim.corner[x];
-    int n = 0;
-    out[n++] = mv;
-    if (gun >= 0 && f.cd_atk[gun] == 0) {
-        for (int k = 0; k < nt; k++) out[n++] = mv | code_attack(gun, tx[k], ty[k]);
-        if (corner > 0 && !dash && !sight && cheb(fx, fy, o.px, o.py) <= c.R->sight) {
-            uint a = corner_shot(c, gun, fx, fy, o.px, o.py, corner);
-            bool had = a == 0;
-            for (int k = 0; k < nt; k++) had = had || a == code_attack(gun, tx[k], ty[k]);
-            if (!had) out[n++] = mv | a;
-        }
+    if (shoots && corner > 0 && !dash && !sight && cheb(fx, fy, o.px, o.py) <= c.R->sight && !(fx == o.px && fy == o.py)) {
+        // the shot that reaches the other past a corner (at its own tile when it points there), or off a wall
+        uint a = 0;
+        if (ax != 0 || ay != 0) a = ax * (o.py - fy) == ay * (o.px - fx) ? code_attack(gun, o.px, o.py) : code_attack(gun, fx + ax, fy + ay);
+        else if (corner > 1 && c.R->abounce[gun] > 0 && c.R->aspeed[gun] == 2 && (bx != 0 || by != 0)) a = code_attack(gun, fx + bx, fy + by);
+        out[4] = mv | a;
+        bool had = a == 0;
+        EACH for (int k = 0; k < 3; k++) had = had || (((aims >> k) & 1) != 0 && out[1 + k] == out[4]);
+        if (!had) have |= 16;
     }
-    if (ring >= 0 && f.cd_atk[ring] == 0 && (d <= 3 || (dash && d <= 3 + c.R->dash_dist))) out[n++] = mv | code_burst(ring);
-    if (ice >= 0 && f.cd_atk[ice] == 0) {
-        for (int k = 0; k < nt; k++) {
-            if (cheb(f.px, f.py, tx[k], ty[k]) <= c.R->arange[ice]) out[n++] = mv | code_attack(ice, tx[k], ty[k]);
-        }
-    }
-    return n;
+    out[5] = mv | code_burst(ring);
+    if (ring >= 0 && cooldown(cds, ring) == 0 && (gap <= 3 || (dash && gap <= 3 + c.R->dash_dist))) have |= BY_RING;
+    return have;
 }
 // all of them, one way of moving after another
-inline int turns(thread const World& c, thread const GPos& s, int x, constant GAims& aim, thread uint* out) {
+inline int turns(thread const World& c, device const GPos& s, int x, constant GAims& aim, thread uint* out) {
     GF f = s.f[x], o = s.f[1 - x];
     int n = 0;
-    for (int m = 0; m < MOVES; m++) n += turns_of(c, f, o, x, aim, m, out + n);
+    for (int m = 0; m < MOVES; m++) {
+        uint code[MOVE_TURNS], have = turns_of(c, f, o, x, aim, m, code);
+        for (int i = 0; i < MOVE_TURNS; i++) {
+            if ((have >> i) & 1) out[n++] = code[i];
+        }
+    }
     return n;
 }
 

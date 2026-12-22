@@ -10,7 +10,8 @@
 #define packed_float4 float4
 #define packed_half4 half4
 #define as_uint_ as_uint
-template <class T> inline T as_type(float v) { return (T)as_uint(v); }
+template <class T, class U> inline T as_type(U v) { return *(__private T*)&v; }
+#define packed_ushort4 ushort4
 #define atomic_fetch_add_explicit(p, v, o) fake_add(p, v)
 inline uint fake_add(__global atomic_uint* p, uint v) { return 0; }
 inline float fake_add(__global atomic_float* p, float v) { return 0; }
@@ -27,3 +28,10 @@ inline float simd_max(float v) { return v; }
 inline uint simd_broadcast_first(uint v) { return v; }
 struct mem_flags { enum { mem_threadgroup }; };
 inline void threadgroup_barrier(int f) {}
+
+// (Metal makes vectors of one kind from another by their names)
+inline half2 fake_half2(half a, half b) { half2 r; r.x = a; r.y = b; return r; }
+#define half2(a, b) fake_half2(a, b)
+inline float4 fake_float4(float4 v) { return v; }
+inline float4 fake_float4(half4 v) { return convert_float4(v); }
+#define float4(v) fake_float4(v)
