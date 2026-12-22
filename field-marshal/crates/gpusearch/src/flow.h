@@ -134,6 +134,31 @@ static inline uint flow_best(const GAct* a, uint len, uint hi, float c_root, flo
 static inline FlowKid* flow_home(const Flow& f, uint node) { return f.table + (size_t)(mix(node + 1) & (f.buckets - 1)) * BUCKET; }
 static inline bool flow_free(const Flow& f, const FlowKid& k) { return k.from >> NODE_BITS != f.round; }
 static inline bool flow_is(const Flow& f, const FlowKid& k, uint node, uint pair) { return k.from == (node | f.round << NODE_BITS) && (k.acts[0] >> 24) == pair >> 16 && (k.acts[1] >> 24) == (pair & 0xffff); }
+// where the child stands in a bucket, BUCKET when it does not: all eight places at once, with no jump on where it is
+static inline uint flow_look(const Flow& f, const FlowKid* b, uint node, uint pair) {
+#ifdef __ARM_NEON
+    uint32x4_t from = vdupq_n_u32(node | f.round << NODE_BITS), i = vdupq_n_u32(pair >> 16), j = vdupq_n_u32(pair & 0xffff);
+    uint32x4x4_t v = vld4q_u32((const uint32_t*)b), w = vld4q_u32((const uint32_t*)(b + 4));
+    uint32x4_t x = vandq_u32(vceqq_u32(v.val[0], from), vandq_u32(vceqq_u32(vshrq_n_u32(v.val[2], 24), i), vceqq_u32(vshrq_n_u32(v.val[3], 24), j)));
+    uint32x4_t y = vandq_u32(vceqq_u32(w.val[0], from), vandq_u32(vceqq_u32(vshrq_n_u32(w.val[2], 24), i), vceqq_u32(vshrq_n_u32(w.val[3], 24), j)));
+    uint64_t at = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vcombine_u16(vmovn_u32(x), vmovn_u32(y)))), 0);
+    return at ? (uint)__builtin_ctzll(at) / 8 : BUCKET;
+#else
+    for (uint k = 0; k < BUCKET; k++)
+        if (flow_is(f, b[k], node, pair)) return k;
+    return BUCKET;
+#endif
+}
+// the child's place in the table, NULL: none
+static inline FlowKid* flow_next(const Flow& f, uint node, uint pair) {
+    FlowKid* b = flow_home(f, node);
+    for (uint h = key_of(node, pair);; h++) {
+        uint k = flow_look(f, b, node, pair);
+        if (k < BUCKET) return b + k;
+        if (flow_free(f, b[BUCKET - 1])) return NULL;  // (a bucket fills from the front)
+        b = f.table + (size_t)(h & (f.buckets - 1)) * BUCKET;
+    }
+}
 // the child's place in the table; with `add`, a free place for it. NULL: none
 static inline FlowKid* flow_kid(const Flow& f, uint node, uint pair, bool add) {
     FlowKid* b = flow_home(f, node);
@@ -253,7 +278,7 @@ static inline int flow_on(Flow& f, uint slot, float& v) {
     b->w += gb;
     if (d.hi[0] <= i) d.hi[0] = i + 1;
     if (d.hi[1] <= j) d.hi[1] = j + 1;
-    FlowKid* k = flow_kid(f, node, pair, false);
+    FlowKid* k = flow_next(f, node, pair);
     if (k == NULL) {
         if (flow_full(f)) return L_FULL;
         uint to = flow_new(f, node, pair);
@@ -502,7 +527,37 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
     }
     f.settled += n;
     for (uint i = 0; i < n; i++) {
-        if (i + 8 < n) fetch(f.nodes + asks[i + 8].id);
+        // (which lines end here and where they went is known: their memory is asked for a few answers ahead)
+        if (i + 12 < n) {
+            fetch(f.nodes + asks[i + 12].id);
+            fetch(got + i + 12);
+        }
+        if (i + 8 < n) {
+            const GNode& t = f.nodes[asks[i + 8].id];
+            if (t.parent != NONE) fetch(f.table + t.spare);
+            if (t.place != 0) {
+                fetch_line(f.lines.data() + t.place - 1);
+                fetch_line((const char*)(f.lines.data() + t.place - 1) + 128);
+            }
+            // its lists and the place of its children: the next line that comes here goes there
+            if (f.H.kids > 0) {
+                fetch(f.acts + got[i + 8].acts[0]);
+                fetch(f.acts + got[i + 8].acts[1]);
+                fetch_line(flow_home(f, asks[i + 8].id));
+            }
+        }
+        if (i + 5 < n && f.nodes[asks[i + 5].id].place != 0) {
+            const FlowLine& t = f.lines[f.nodes[asks[i + 5].id].place - 1];
+            for (uint k = 1; k < t.len; k++) fetch(f.nodes + t.step[k].at);
+        }
+        if (i + 2 < n && f.nodes[asks[i + 2].id].place != 0) {
+            const FlowLine& t = f.lines[f.nodes[asks[i + 2].id].place - 1];
+            for (uint k = 1; k < t.len; k++) {
+                const GNode& u = f.nodes[t.step[k].at];
+                fetch(f.acts + u.acts[0] + (t.step[k].pair >> 16));
+                fetch(f.acts + u.acts[1] + (t.step[k].pair & 0xffff));
+            }
+        }
         uint id = asks[i].id;
         GNode& d = f.nodes[id];
         const GGot& g = got[i];
