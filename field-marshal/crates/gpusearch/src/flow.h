@@ -128,6 +128,13 @@ static inline bool flow_full(const Flow& f) {
     for (uint p = 0; p < PARTS; p++) most = std::max(most, f.tops[p] - p * f.part);
     return f.n_nodes >= f.H.max_nodes || most + (size_t)(f.n_nodes - f.settled + 1) * 2 * TURNS_MAX > f.part;
 }
+// (with GPUSEARCH_APART=1 in the environment of the build the parts of a line stay functions of their own, for a look at where
+// the time goes)
+#ifdef APART
+#define PART __attribute__((noinline))
+#else
+#define PART
+#endif
 static inline void fetch(const void* p) { __builtin_prefetch(p, 1, 3); }
 static inline void read_soon(const void* p) { __builtin_prefetch(p, 0, 3); }
 static inline void fetch_line(const void* p) {
@@ -138,7 +145,7 @@ static inline void fetch_line(const void* p) {
 }
 
 // the best turn of a list. Turns stand by their share, so no untried one but the first can win: that is at `hi` at the latest
-static inline uint flow_best(const GAct* a, uint len, uint hi, float c_root, float unseen) {
+PART static inline uint flow_best(const GAct* a, uint len, uint hi, float c_root, float unseen) {
     uint most = hi < len ? hi + 1 : len;
 #ifdef __ARM_NEON
     float32x4_t top = vdupq_n_f32(-1e30f), cr = vdupq_n_f32(c_root), un = vdupq_n_f32(unseen), one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
@@ -188,7 +195,7 @@ static inline uint flow_look(const Flow& f, const FlowKid* b, uint node, uint pa
 #endif
 }
 // the child's place in the table, NULL: none
-static inline FlowKid* flow_next(const Flow& f, uint node, uint pair) {
+PART static inline FlowKid* flow_next(const Flow& f, uint node, uint pair) {
     FlowKid* b = flow_home(f, node);
     for (uint h = key_of(node, pair);; h++) {
         uint k = flow_look(f, b, node, pair);
@@ -250,7 +257,7 @@ static inline uint flow_same(Flow& f, GName name, uint id) {
         if (t.name.a == name.a && t.name.b == name.b) return t.id;
     }
 }
-static uint flow_new(Flow& f, uint from, uint pair) {
+PART static uint flow_new(Flow& f, uint from, uint pair) {
     uint id = f.n_nodes++;
     GNode& d = f.nodes[id];
     memset((void*)&d, 0, sizeof d);
@@ -279,7 +286,7 @@ static inline void flow_as(Flow& f, FlowStep& s, float a, float b) {
 }
 // the line's result is `v`: every position on its way counts it. With `join` 2 a position that several ways lead to hands on
 // the average of all its lines instead of this one's result, so that the ones before it hear of the lines that came by others.
-static inline void flow_count(Flow& f, FlowLine& l, float v) {
+PART static inline void flow_count(Flow& f, FlowLine& l, float v) {
     for (uint k = l.len; k-- > 0;) {
         flow_as(f, l.step[k], v, -v);
         const GNode& d = f.nodes[l.step[k].at];
@@ -296,7 +303,7 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) 
     fetch_line(flow_home(f, node));
 }
 // a line from the top, when one may start
-static bool flow_begin(Flow& f) {
+PART static bool flow_begin(Flow& f) {
     if (f.waiting + f.walking >= f.H.most || f.tired >= 256 || f.room.empty() || f.told.lines + f.waiting + f.walking >= f.goal) return false;
     uint slot = f.room.back();
     f.room.pop_back();
@@ -326,7 +333,7 @@ static uint flow_reply(Flow& f) {
     return at;
 }
 // one position on; `v`: the result when the line is done
-static inline int flow_on(Flow& f, uint slot, float& v) {
+PART static inline int flow_on(Flow& f, uint slot, float& v) {
     FlowLine& l = f.lines[slot];
     uint node = l.node;
     GNode& d = f.nodes[node];
@@ -382,7 +389,7 @@ static inline int flow_on(Flow& f, uint slot, float& v) {
     return L_ON;
 }
 // the line that `flow_on` has brought to a position with lists: whether it ends there after all
-static inline int flow_there(Flow& f, uint slot, float& v) {
+PART static inline int flow_there(Flow& f, uint slot, float& v) {
     FlowLine& l = f.lines[slot];
     GNode& t = f.nodes[l.node];
     if (t.q == N_READY) {
@@ -397,7 +404,7 @@ static inline int flow_there(Flow& f, uint slot, float& v) {
     }
     return L_ON;
 }
-static void flow_end(Flow& f, uint slot, int how, float v) {
+PART static void flow_end(Flow& f, uint slot, int how, float v) {
     FlowLine& l = f.lines[slot];
     if (how == L_DONE) {
         flow_count(f, l, v);
@@ -462,7 +469,7 @@ static int flow_walk(Flow& f, int lines) {
 }
 
 // the lines that were stopped take their visits back
-static void flow_unstop(Flow& f) {
+PART static void flow_unstop(Flow& f) {
     for (uint slot : f.ghosts) {
         FlowLine& l = f.lines[slot];
         for (uint k = 0; k < l.len; k++) {
@@ -732,7 +739,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
 }
 
 // the line that waited for position `id` has its result
-static void flow_result(Flow& f, uint id, float v) {
+PART static void flow_result(Flow& f, uint id, float v) {
     uint slot = f.nodes[id].place - 1;
     FlowLine& l = f.lines[slot];
     f.nodes[id].place = 0;

@@ -6,12 +6,13 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-env-changed=GPUSEARCH_APART");
     println!("cargo:rustc-check-cfg=cfg(gpusearch)");
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mac = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     let ran = |c: &mut Command| c.status().map(|s| s.success()).unwrap_or(false);
     let (cpp, objc, lib) = (out.join("cpu.o"), out.join("shim.o"), out.join("libgsearch.a"));
-    assert!(ran(Command::new(if mac { "clang++" } else { "c++" }).args(["-std=c++17", "-O2", "-Wall", "-Wno-unknown-pragmas", "-Wno-unused-function", "-c", "src/cpu.cpp", "-o"]).arg(&cpp)), "src/cpu.cpp did not compile");
+    assert!(ran(Command::new(if mac { "clang++" } else { "c++" }).args(["-std=c++17", "-O2", "-Wall", "-Wno-unknown-pragmas", "-Wno-unused-function", "-c", "src/cpu.cpp", "-o"]).arg(&cpp).args(std::env::var_os("GPUSEARCH_APART").map(|_| "-DAPART"))), "src/cpu.cpp did not compile");
     let _ = std::fs::remove_file(&lib);
     let mut ar = Command::new("ar");
     ar.arg("rcs").arg(&lib).arg(&cpp);
