@@ -8,8 +8,8 @@ all=$(mktemp -d)/all.clcpp
     printf '#define H1 512\n#define H2 256\n#define OUT 72\n#define NV 4096\n#define ROWS 3206\n'
     cat src/gs.h
     sed -n '/^#define ACT/,/^#define WORLD/p' src/net.metal
-    cat src/tree.h src/lists.metal src/flow.h src/flow.metal
+    cat src/tree.h src/lists.metal src/flow.h src/flow.metal src/ane.metal
 } | sed "s/^    threadgroup uint codes.TURNS_MAX.;/    threadgroup uint* codes = 0;/; s/^    threadgroup float4 pool.TURNS_MAX . 4.;/    threadgroup float4* pool = 0;/" > "$all"
 clang -x clcpp -cl-std=clc++2021 -Xclang -finclude-default-header -fsyntax-only -target spir64-unknown-unknown -Wno-unknown-attributes -Wno-ignored-attributes "$all" && echo "kernels read without a fault"
 # shim.m, by the parts of Apple's headers it uses
-clang -x objective-c -fobjc-arc -fobjc-runtime=macosx-15.0 -fsyntax-only -Wall -Icheck/apple src/shim.m && echo "shim.m read without a fault"
+clang -x objective-c -fobjc-arc -fobjc-runtime=macosx-15.0 -fblocks -fsyntax-only -Wall -Icheck/apple src/shim.m && echo "shim.m read without a fault"
