@@ -6,6 +6,7 @@
 //! waits counts as the average of the turns it took, and few may wait below one position.
 
 use crate::tree::{root, GAct, GNode, NONE};
+use crate::turns::Sharing;
 use crate::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -335,6 +336,13 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// Holds back while others have the GPU's time before it.
+    pub sharing: Option<Sharing>,
+    /// batches handed over while it did (part of `batches`)
+    pub held: u64,
+    holding: bool,
+    /// lines that may wait at once when it does not (`under_way`)
+    most: u32,
 }
 
 // The C++ side is owned by the `Flow` alone.
@@ -361,7 +369,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -379,7 +387,8 @@ impl<C: Chip> Flow<C> {
     }
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {
-        unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
+        self.most = most.clamp(1, self.how.most);
+        unsafe { gs_flow_most(self.f, self.most) };
     }
 
     /// Whether the GPU fell silent. Nothing runs then until `recover`; the root can still be read.
@@ -407,6 +416,7 @@ impl<C: Chip> Flow<C> {
         self.out.push_back((slot, n));
         self.next = (slot + 1) % SLOTS;
         self.batches += 1;
+        self.held += self.holding as u64;
         self.worked += n as u64;
         true
     }
@@ -582,7 +592,16 @@ impl<C: Chip> Flow<C> {
     }
     /// (`more`: seconds that the tree is searched on after this)
     fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
-        assert!((1..=SLOTS).contains(&ahead));
+        let r = self.go_on(lines, until, more, ahead, lead);
+        if self.sharing.is_some() {
+            unsafe { gs_flow_most(self.f, self.most) };
+            self.holding = false;
+        }
+        r
+    }
+    fn go_on(&mut self, lines: u32, until: Option<Instant>, more: f64, most: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+        assert!((1..=SLOTS).contains(&most));
+        let (mut ahead, mut batches) = (most, None);
         if !self.closed(until)? {
             return Ok(0);
         }
@@ -603,6 +622,14 @@ impl<C: Chip> Flow<C> {
             }
             if until.is_some_and(|u| Instant::now() >= u) || self.told().0.lines >= to {
                 break;
+            }
+            // (once a batch: the others begin and end their moves in the middle of ours)
+            if let Some(s) = self.sharing.filter(|_| batches != Some(self.batches)) {
+                batches = Some(self.batches);
+                let less = s.now();
+                ahead = less.map_or(most, |l| (l.0.max(1) as usize).min(most));
+                unsafe { gs_flow_most(self.f, less.map_or(self.most, |l| l.1.clamp(1, self.most))) };
+                self.holding = less.is_some();
             }
             if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
                 let n = self.visits();

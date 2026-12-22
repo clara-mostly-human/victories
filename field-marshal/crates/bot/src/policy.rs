@@ -507,6 +507,15 @@ pub struct Playbook {
     /// With `tree_pv_flow`: so many batches wait on the GPU ahead of time, written down by a thread of its own, and the search
     /// only gives the word for each (`FlowHow::armed`, up to 24; 12 is what was measured). 0, the default: none.
     pub tree_pv_flow_armed: u32,
+    /// With `tree_pv_flow`: a small file, the same for all the machine's bots, in which each says when it is on the clock and how
+    /// much hangs on its move (`stake`), so that others hold back on the GPU they share (`gpusearch::turns`). A bot that
+    /// waits for its next tick while another is on the clock keeps to `tree_pv_flow_turns_wait`, batches out and lines waiting ([1, 512]);
+    /// one that is on the clock itself keeps to `tree_pv_flow_turns_less` ([2, 1024]) while `tree_pv_flow_turns_by` (40) more hangs on another's
+    /// move. Alone, or with nothing more at stake elsewhere, it has its own settings. "", the default: nobody holds back.
+    pub tree_pv_flow_turns: String,
+    pub tree_pv_flow_turns_wait: [u32; 2],
+    pub tree_pv_flow_turns_less: [u32; 2],
+    pub tree_pv_flow_turns_by: u16,
     /// With `tree_pv_flow`: batches out at once (1 to 4), and whether the GPU may work on two of them
     /// side by side. Which is fastest depends on the machine, and a wrong one costs more than half
     /// of the lines: `cargo run --release -p victris-gpusearch --example speed` tells them apart.
@@ -764,6 +773,10 @@ impl Default for Playbook {
             tree_pv_flow_together: 1,
             tree_pv_flow_heavy: 128,
             tree_pv_flow_armed: 0,
+            tree_pv_flow_turns: String::new(),
+            tree_pv_flow_turns_wait: [1, 512],
+            tree_pv_flow_turns_less: [2, 1024],
+            tree_pv_flow_turns_by: 40,
             tree_pv_flow_out: 2,
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
@@ -808,7 +821,10 @@ impl Playbook {
 
     /// The settings of `tree_pv_flow`.
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed }
+        let pair = |w: [u32; 2]| (w[0], w[1]);
+        let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
+        let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, sharing }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1126,6 +1142,20 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_armed").and_then(Value::as_u64) {
             p.tree_pv_flow_armed = x.min(24) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_turns").and_then(Value::as_str) {
+            p.tree_pv_flow_turns = x.to_string();
+        }
+        // batches out and lines waiting
+        let pair = |k: &str, to: &mut [u32; 2]| {
+            if let Some([out, lines]) = v.get(k).and_then(Value::as_array).and_then(|a| Some([a.first()?.as_u64()?, a.get(1)?.as_u64()?])) {
+                *to = [out.clamp(1, 4) as u32, lines.clamp(16, crate::gpuflow::MOST as u64) as u32];
+            }
+        };
+        pair("tree_pv_flow_turns_wait", &mut p.tree_pv_flow_turns_wait);
+        pair("tree_pv_flow_turns_less", &mut p.tree_pv_flow_turns_less);
+        if let Some(x) = v.get("tree_pv_flow_turns_by").and_then(Value::as_u64) {
+            p.tree_pv_flow_turns_by = x.min(1000) as u16;
         }
         if let Some(x) = v.get("tree_pv_flow_waiting").and_then(Value::as_u64) {
             p.tree_pv_flow_waiting = x.clamp(16, crate::gpuflow::MOST as u64) as u32;
@@ -2391,6 +2421,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
                 let lines = if pb.tree_iters > 0 { pb.tree_iters } else { u32::MAX };
+                seat.weight = stake(t, &s);
                 let from = flown.filter(|k| k.tick + 1 == s.tick).map(|k| k.root);
                 let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
                 silent = matches!(found, Err(crate::gpuflow::Nothing::Silent));
@@ -3611,6 +3642,24 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
     Some((turn, q))
 }
 
+/// How much hangs on this move beside another bot's, for `tree_pv_flow_turns`: up to 100 for an opponent in sight and near, up to
+/// 50 for being even or behind on hp (nothing from 20 ahead). The first two rules of the router for the processor's cores (Mike, 2026-12-22).
+fn stake(t: &Tracker, s: &State) -> u16 {
+    let [us, them] = [&s.fighters[t.me], &s.fighters[1 - t.me]];
+    let near = if t.enemy_visible {
+        match chebyshev(us.pos, them.pos) {
+            0..=3 => 100,
+            4..=6 => 60,
+            _ => 40,
+        }
+    } else if t.enemy_last_seen.is_some_and(|(tick, _)| s.tick - tick <= 5) {
+        25
+    } else {
+        0
+    };
+    near + (50 - (us.hp as i32 - them.hp as i32).clamp(0, 20) * 5 / 2) as u16
+}
+
 /// The learned search's decision on a tick with the opponent out of sight (`tree_pv_fog_ticks`).
 ///
 /// A guess is the position with the opponent's fighter set down somewhere it could be. The
@@ -3717,8 +3766,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     let (mut done, mut spent) = (0u32, 0.0f32);
     // everything but the tree on the GPU
     let mut flow = if flow_on(pb) && pb.tree_pv_gpu_guess { crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, None) } else { None };
-    if let Some(f) = flow.as_mut().filter(|_| pb.tree_iters == 0) {
-        f.by = Some(started + std::time::Duration::from_millis(deadline));
+    if let Some(f) = flow.as_mut() {
+        f.weight = stake(t, s);
+        if pb.tree_iters == 0 {
+            f.by = Some(started + std::time::Duration::from_millis(deadline));
+        }
     }
     // the big network on the GPU, when this map has one and the GPU is well
     let mut seat = if flow.is_some() || pb.tree_pv_known || !pb.tree_pv_model_dir.is_empty() || !pb.tree_pv_gpu_guess { None } else { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) };

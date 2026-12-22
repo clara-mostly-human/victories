@@ -10,8 +10,10 @@ use marshal::arena::play;
 use marshal::gpuflow::{wait, COUNTS, SILENT, STAND_IN, STORES};
 use marshal::policy::{pv_forget, pv_kept, Playbook, PV_GUESS_STATS};
 use serde_json::json;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use victris_engine::Engine;
+use victris_gpusearch::turns::Turns;
 
 fn counts() -> [u64; 5] {
     [0, 1, 2, 3, 4].map(|i| COUNTS[i].load(Relaxed))
@@ -51,6 +53,32 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     }
     assert!(PV_GUESS_STATS[0].load(Relaxed) > hidden + 50, "hardly a tick was decided over guesses");
     assert_eq!(PV_GUESS_STATS[7].load(Relaxed), 0, "a guess put the opponent on a tile we could see");
+
+    // another of the machine's bots is on the clock with more at stake: every search holds back, and none does when that is over
+    let file = std::env::temp_dir().join(format!("victris-pvflow-turns-{}", std::process::id()));
+    let sharing = Playbook { tree_pv_flow_turns: file.to_str().unwrap().into(), tree_pv_flow_turns_wait: [1, 16], tree_pv_flow_turns_less: [1, 16], ..with.clone() };
+    let other = Turns::open(&file).unwrap();
+    let held = || [5, 6].map(|i| COUNTS[i].load(Relaxed));
+    let (was, over) = (held(), AtomicBool::new(false));
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            while !over.load(Relaxed) {
+                other.on_clock(1000, Instant::now() + Duration::from_millis(900));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other.off();
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let g = play(&Engine::shipped("columns-21"), 15, [&sharing, &sharing]);
+        over.store(true, Relaxed);
+        assert_eq!(g.mismatches, 0);
+    });
+    let then = held();
+    println!("held back for another: {} of {} batches", then[1] - was[1], then[0] - was[0]);
+    assert!(then[0] > was[0] + 100 && then[1] - was[1] == then[0] - was[0], "a search did not hold back");
+    let g = play(&Engine::shipped("columns-21"), 15, [&sharing, &sharing]);
+    assert!(g.mismatches == 0 && held()[0] > then[0] + 100 && held()[1] == then[1], "a search held back for nobody");
+    let _ = std::fs::remove_file(file);
 
     // the GPU falls silent: the bot plays on without it, and with it again once it is back
     SILENT.store(true, Relaxed);

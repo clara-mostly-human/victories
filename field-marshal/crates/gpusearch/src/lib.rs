@@ -17,6 +17,7 @@ pub mod game;
 #[cfg(gpusearch)]
 pub mod gpu;
 pub mod tree;
+pub mod turns;
 
 pub const SHOTS: usize = 8;
 pub const AREAS: usize = 2;
