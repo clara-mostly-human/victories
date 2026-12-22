@@ -129,6 +129,7 @@ struct WvHead {
     atomic_uint xgiven;     // room for shots looked at by themselves (`extras`): given out, and in all
     uint xmax;
     uint rosy, tell;        // (for trying out)
+    uint jobs[3], plans[3], jmax;   // groups on the list, of `wave_shots` and `wave_plan`, and the room
 };
 
 // How near a floor and a ceiling are to be with `d` ticks to go. What is known of the positions after adds up on the way up, so they

@@ -483,8 +483,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
 kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device float2* bounds [[buffer(7)]], device const WvCell* cells [[buffer(12)]], device const uint* act [[buffer(17)]],
                        device float* ests [[buffer(18)]], device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]],
-                       device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], device const uint* turns [[buffer(13)]], device const uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort rest[WX];
+                       device const WvAims* aims [[buffer(27)]], device WvJob* jobs [[buffer(8)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];
@@ -523,17 +522,12 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         likely = min(simd_min(likely), all_else.likely);
         // Better than what is known: then the chances are those of this mix.
         if (r < h.depth && sure > (z == 0 ? out.x : -out.y)) {
-            // (the shots whose plans it rests on)
-            uint many = 0;
-            for (uint k = 0; k < all_else.n; k += 32) {
-                const uint c = k + lane;
-                const uint is = c < all_else.n && (extras[q.xat[1 - z] + c] & XREST) != 0 ? 1 : 0;
-                const uint to = many + simd_prefix_exclusive_sum(is);
-                if (is) rest[to] = c;
-                many += simd_sum(is);
+            const uint n = r * (FW * FW / 32 + 1);
+            const uint at = lane == 0 ? atomic_fetch_add_explicit((device atomic_uint*)&h.plans[0], n, memory_order_relaxed) : 0;
+            if (lane == 0) {
+                if (at + n > h.jmax) atomic_fetch_or_explicit(&h.full, 512, memory_order_relaxed);
+                for (uint k = 0; k < n && at + n <= h.jmax; k++) jobs[at + k] = WvJob{place * 2 + z, (1 + k / (FW * FW / 32 + 1)) << 8 | k % (FW * FW / 32 + 1), 0, 0, 0, 0, 0, 0};
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            fl_plan(fields, h, id, z, states[id].pic, (int)r, p, whole, strip, few, rest, many, turns + q.list[1 - z], cells, lane);
         }
         if (z == 0) {
             out.x = max(out.x, sure);

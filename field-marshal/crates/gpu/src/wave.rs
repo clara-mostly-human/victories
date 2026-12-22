@@ -3,7 +3,7 @@
 //! side needs there; one wave asks from the top down to the last tick and brings the answers up.
 //! The CPU puts the positions there, starts waves and reads what they are worth.
 
-use crate::last::{as_told, kernel, LastGpu};
+use crate::last::{at_place, as_told, kernel, LastGpu};
 use crate::trio::places;
 use crate::*;
 
@@ -31,6 +31,10 @@ const V_TODO: i32 = 111;
 const V_AIMS: i32 = 80;
 const V_FIELDS: i32 = 81;
 const V_EXTRAS: i32 = 84;
+/// groups for the shots of the positions worked on, and what was found for each shot; and room for them, for each position asked for
+const V_JOBS: i32 = 89;
+const V_FOUND: i32 = 38;
+const JOBS: usize = 4;
 /// A side's chances for one tick, 2 bytes each (field.metal).
 const TILES: usize = 228;
 const HEAD: i32 = 26;
@@ -202,6 +206,9 @@ struct Head {
     xmax: u32,
     rosy: u32,
     tell: u32,
+    jobs: [u32; 3],
+    plans: [u32; 3],
+    jmax: u32,
 }
 const _: () = assert!(std::mem::size_of::<Layer>() == 112);
 #[repr(C)]
@@ -289,7 +296,7 @@ pub struct Room {
 impl Room {
     pub fn bytes(&self, depth: u32) -> usize {
         let all = self.nodes + self.lasts;
-        all * (std::mem::size_of::<WvState>() + 8 + 4 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 32) + self.cells * 17 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
+        all * (std::mem::size_of::<WvState>() + 8 + 4 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 64 + 160 * JOBS) + self.cells * 17 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
     }
 }
 
@@ -361,6 +368,8 @@ impl LastGpu {
         self.buf_of::<u32>(0, V_EXTRAS, room.cells / 4);
         self.buf_of::<[u32; 2]>(0, V_TODO, room.todo);
         self.buf_of::<[u32; 8]>(0, V_AIMS, room.asked * 2);
+        self.buf_of::<[u32; 8]>(0, V_JOBS, room.asked * JOBS);
+        self.buf_of::<[f32; 32]>(0, V_FOUND, room.asked * JOBS);
         self.buf_of::<u16>(0, V_FIELDS, 2 * TILES * (room.nodes * (depth as usize - 1) + room.lasts));
         self.buf_of::<u32>(0, V_TURNS, room.turns);
         self.buf_of::<[u64; 4]>(0, V_MISSES, room.misses);
@@ -406,6 +415,7 @@ impl LastGpu {
             eps,
             tries,
             xmax: room.cells as u32 / 4,
+            jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             ..Default::default()
@@ -458,7 +468,11 @@ impl LastGpu {
     }
     pub fn wave_up(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
-        l.extend([kernel("wave_aims%"), as_told(112 * r + 96), kernel("wave_worth%"), as_told(112 * r + 96)]);
+        l.extend([at_place(8), V_JOBS as u32, at_place(9), V_FOUND as u32]);
+        let each = as_told(112 * r + 96);
+        let told = |at: usize| as_told(at as u32);
+        l.extend([kernel("wave_zero%"), 1, kernel("wave_row%"), each, kernel("wave_shots%"), told(std::mem::offset_of!(Head, jobs)), kernel("wave_tell%"), each, kernel("wave_worth%"), each]);
+        l.extend([kernel("wave_plan%"), told(std::mem::offset_of!(Head, plans))]);
         l
     }
     /// Has the GPU run these, and waits: its time in ms.
