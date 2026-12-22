@@ -213,7 +213,7 @@ pub struct Found {
     /// how many of them, from the list's start, it was asked about
     pub asked: [usize; 2],
     /// whether it ruled out the turn of each that had the most lines by then (`Flow::turned`)
-    pub turned: [bool; 2],
+    pub turned: [Option<usize>; 2],
     /// for fighter 0
     pub value: f32,
     /// lines run, and lines the kept tree had already

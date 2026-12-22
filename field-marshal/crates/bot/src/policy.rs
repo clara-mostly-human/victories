@@ -2390,6 +2390,8 @@ impl Guided {
 pub struct SolverSaid {
     pub last: Option<(u32, f64, f64, [usize; 4])>,
     pub changed: bool,
+    /// that turn
+    pub was: Option<RawTurn>,
     /// the turn most lines took of those left was there only as an answer (`guide::Said::only`), and another was played
     pub answer: bool,
     /// the turn played joined the search's list after the solver's last question
@@ -2719,7 +2721,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref(), &only)) else { return idle };
                     if let Some(b) = &beside {
                         let last = b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]));
-                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me], answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]) })));
+                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me].is_some(), was: f.turned[me].map(|i| f.root[me][i].0), answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]) })));
                         LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: Some(b.said()), lengths: vec![f.lines as u64], reused: f.reused, held: [0; 2], passed: Default::default(), found: Default::default(), recalled: Default::default() }));
                     }
                     if let Some(stamp) = f.stamp {
@@ -4320,7 +4322,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // (the solver got as far as this on all of them)
         let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
         let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
-        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, answer: false, unasked: false })));
+        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, was, answer: false, unasked: false })));
         note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
     }
     let took = started.elapsed().as_millis() as u64;

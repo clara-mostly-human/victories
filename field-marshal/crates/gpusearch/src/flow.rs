@@ -618,8 +618,8 @@ impl<C: Chip> Flow<C> {
         self.guide = Some(g);
     }
     /// Whether the solver beside the search has ruled out the turn of fighter `x` that had the most lines by then.
-    pub fn turned(&self, x: usize) -> bool {
-        self.liked[x].is_some_and(|i| self.ruled.out(x, i))
+    pub fn turned(&self, x: usize) -> Option<usize> {
+        self.liked[x].filter(|i| self.ruled.out(x, *i))
     }
     /// The root's turns of fighter `x` that the solver beside the search has left standing (`pvsearch::Search::settled`).
     pub fn settled(&mut self, x: usize) -> Option<Vec<bool>> {

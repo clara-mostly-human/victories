@@ -34,6 +34,18 @@ fn note_think(book: &str, note: &str, ms: f64, lines: u32) {
     THINK.lock().unwrap_or_else(|e| e.into_inner()).entry((book.to_string(), note.to_string())).or_default().push((ms, lines));
 }
 
+/// ARENA_THINK=1: what the solver beside the search did, by playbook and by whether the opponent was in sight: turns by the ticks it got to
+/// (the last: 7 or more), turns where it refused some of ours, and turns where it ruled out the one with the most lines.
+static SOLVED: std::sync::Mutex<std::collections::BTreeMap<(String, bool), ([u32; 8], u32, u32)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn note_solved(book: &str, seen: bool, said: &crate::policy::SolverSaid) {
+    let mut all = SOLVED.lock().unwrap_or_else(|e| e.into_inner());
+    let n = all.entry((book.to_string(), seen)).or_default();
+    n.0[said.last.map_or(0, |l| l.0.min(7)) as usize] += 1;
+    n.1 += said.last.is_some_and(|l| l.3[2] < l.3[0]) as u32;
+    n.2 += said.changed as u32;
+}
+
 /// What ARENA_THINK gathered, a line for each playbook and note.
 pub fn think_report() -> String {
     let mut out = String::new();
@@ -43,6 +55,10 @@ pub fn think_report() -> String {
         let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
         let lines: u64 = v.iter().map(|x| x.1 as u64).sum::<u64>() / v.len() as u64;
         out.push_str(&format!("{book} {note}: {} times, median {:.1} ms, 99% {:.1} ms, longest {:.1} ms, {lines} lines\n", ms.len(), at(0.5), at(0.99), at(1.0)));
+    }
+    for ((book, seen), (ticks, some, changed)) in SOLVED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let what = if *seen { "in sight" } else { "out of sight" };
+        out.push_str(&format!("SOLVER {book} {what}: {} turns, by ticks {ticks:?}, refused some in {some}, changed {changed}\n", ticks.iter().sum::<u32>()));
     }
     out
 }
@@ -162,6 +178,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
+    let changed = std::env::var_os("ARENA_CHANGED").is_some();
     // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
     // timing decisions, not for scores.
     let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
@@ -212,6 +229,16 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let thinking = std::time::Instant::now();
             let d = decide(&trackers[i], &view, book);
+            // ARENA_CHANGED=1: a line for each turn the solver changed, with the true position, to be graded (`guided --grade`)
+            if let Some(said) = crate::policy::SOLVER_SAID.with(|l| l.take()) {
+                if timing {
+                    note_solved(&book.name, view.enemy.is_some(), &said);
+                }
+                if let (true, true, Some(was)) = (changed, said.changed, said.was) {
+                    let named = |t: &RawTurn| crate::session::turn_json(s.tick, t, engine);
+                    println!("CHANGED {}", serde_json::json!({ "map": engine.map.name, "game": seed, "x": i, "sight": view.enemy.is_some(), "ticks": said.last.map_or(0, |l| l.0), "was": named(&was), "now": named(&d.turn), "state": crate::situation::to_json(engine, &s) }));
+                }
+            }
             if timing {
                 note_think(&book.name, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
             }

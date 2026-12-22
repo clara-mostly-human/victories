@@ -23,6 +23,7 @@ use std::io::Write;
 use std::time::Instant;
 use victris_engine::pvsearch::{PvConfig, Search};
 use victris_engine::observe::View;
+use victris_engine::turn::RawTurn;
 use victris_engine::Engine;
 
 fn main() {
@@ -33,6 +34,7 @@ fn main() {
         Some(args.remove(i))
     };
     let judge = take("--judge").is_some();
+    let grade: Option<u32> = take("--grade").map(|v| v.parse().expect("--grade"));
     let margin: f64 = take("--margin").map_or(2.0, |v| v.parse().expect("--margin"));
     let ways: Vec<u32> = take("--ways").unwrap_or("0,1,2".into()).split(',').map(|v| v.parse().expect("--ways")).collect();
     let (part, parts): (usize, usize) = take("--part").map_or((0, 1), |v| v.split_once('/').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).expect("--part I/N"));
@@ -47,6 +49,23 @@ fn main() {
         let e = engines.entry(map.to_string()).or_insert_with(|| Engine::shipped(map));
         let s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
         let x = v["x"].as_u64().expect("a seat") as usize;
+        // the list has a turn that `was` meant and the one sent `now` (arena, ARENA_CHANGED=1): what each gives up at the true position over 1 to
+        // TICKS ticks, and what it leaves at their end (`endworth`)
+        if let Some(most) = grade {
+            let mut live = solver::Live::new(e, &s, x, 40.0, None, false);
+            let turns = ["was", "now"].map(|k| RawTurn::from_json(Some(&v[k]), &e.rules));
+            let mut up = Vec::new();
+            for d in 1..=most {
+                let Some(w) = live.worth(d) else { break };
+                let gives = turns.map(|t| live.gives_up(d, t, w));
+                if gives.iter().any(|g| g.is_none()) {
+                    break;
+                }
+                up.push(json!({ "ticks": d, "gives_up": gives, "ends": live.ends(d, 0, &turns) }));
+            }
+            writeln!(file, "{}", json!({ "map": map, "game": v["game"], "tick": s.tick, "x": x, "sight": v["sight"], "got": v["ticks"], "hp": s.fighters.each_ref().map(|f| f.hp), "was": v["was"], "now": v["now"], "by": up })).and_then(|_| file.flush()).expect("cannot write");
+            continue;
+        }
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
         if judge {
             let mut search = Search::new(e, net, PvConfig { lead_at: 256, corner: pb.corner_for(x, map), even_root: pb.wide_root(), ..Default::default() });
