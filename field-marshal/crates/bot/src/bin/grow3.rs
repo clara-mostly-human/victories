@@ -600,7 +600,7 @@ fn keep(c: &mut Ctx, s: &State, r: u32, v: f64, xs: &[(RawTurn, f32)], ys: &[(Ra
 /// `seat`'s turns, the likeliest best for it first (by its lead after the tick if the other
 /// idles), or the other's turns, the worst for `seat` first.
 fn ordered(c: &mut Ctx, s: &State, seat: usize, whose: usize) -> Vec<RawTurn> {
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(256);
     turns(c.e, s, whose, &mut v);
     let mut scored: Vec<(i32, RawTurn)> = v
         .into_iter()
@@ -646,17 +646,32 @@ fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i
     let here = lead(s, seat);
     let (mut best, mut best_turn, mut a) = (-INF, None, alpha);
     let mut seen: std::collections::HashSet<u128> = std::collections::HashSet::new();
+    let mut kids: Vec<State> = Vec::with_capacity(if r == 1 { 0 } else { theirs.len() });
+    let mut by_lead: Vec<(i32, u32)> = Vec::with_capacity(theirs.len());
     for m in mine {
-        let mut kids: Vec<State> = theirs.iter().map(|t| if seat == c.x { step(c, s, m, *t) } else { step(c, s, *t, m) }).collect();
-        kids.sort_by_key(|st| lead(st, seat));
         let mut v = INF;
-        seen.clear();
-        for st in &kids {
-            let d = lead(st, seat) - here;
-            if r == 1 {
-                v = d;
-                break;
+        if r == 1 {
+            // the last tick: only the worst answer's lead counts, no situation is kept
+            for t in &theirs {
+                let st = if seat == c.x { step(c, s, m, *t) } else { step(c, s, *t, m) };
+                v = v.min(lead(&st, seat) - here);
             }
+        }
+        kids.clear();
+        by_lead.clear();
+        if r > 1 {
+            for t in &theirs {
+                let st = if seat == c.x { step(c, s, m, *t) } else { step(c, s, *t, m) };
+                by_lead.push((lead(&st, seat), kids.len() as u32));
+                kids.push(st);
+            }
+            // lowest lead first, equal leads in the turns' order
+            by_lead.sort();
+        }
+        seen.clear();
+        for &(_, at) in &by_lead {
+            let st = &kids[at as usize];
+            let d = lead(st, seat) - here;
             if !seen.insert(key(st, r - 1)) {
                 continue;
             }
@@ -683,42 +698,64 @@ fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i
     best
 }
 
+/// A pair in 64 bits twice: where it leads and its gain with fighter `x`'s timers, and the
+/// same with the other fighter's. Pairs that differ give different digests (but for chance).
+#[inline]
+fn pair_digest(p: &Pair, x: usize) -> (u64, u64) {
+    let base = ((p.k >> 64) as u64 ^ (p.k as u64).rotate_left(32).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.g as u32 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x1656_67B1_9E37_79F9);
+    let with = |c: &Cds| {
+        let mut h = base;
+        for half in c.chunks_exact(4) {
+            let w = (half[0] as u16 as u64) | (half[1] as u16 as u64) << 16 | (half[2] as u16 as u64) << 32 | (half[3] as u16 as u64) << 48;
+            h = (h.rotate_left(27) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        h ^ (h >> 29)
+    };
+    (with(&p.c[x]), with(&p.c[1 - x]))
+}
+
 /// The lines (rows, or columns) worth keeping: one of each set that lead to the same
 /// situations against everything across, and with `waste` none that leads to the same
 /// situations as another line only with the owner's timers no shorter. `own`: whose lines.
 /// Returns the kept lines and, for every line, the kept line that stands for it.
-fn reduce(lines: usize, across: &[usize], at: &dyn Fn(usize, usize) -> Pair, own: usize, merge: bool, waste: bool) -> (Vec<usize>, Vec<usize>) {
+/// `pairs` is the table (`nc` columns); the lines are its rows (`by_rows`) or its columns.
+/// `dig` holds, for every pair, `pair_digest` of it with the timers of the fighter that is not the
+/// lines' owner.
+#[allow(clippy::too_many_arguments)]
+fn reduce(lines: usize, across: &[usize], pairs: &[Pair], nc: usize, by_rows: bool, dig: &[u64], own: usize, merge: bool, waste: bool) -> (Vec<usize>, Vec<usize>) {
     if !merge {
         return ((0..lines).collect(), (0..lines).collect());
     }
-    // group by everything but the owner's timers
-    let mut groups: HashMap<u128, Vec<usize>> = HashMap::new();
-    let mut order: Vec<u128> = Vec::new();
+    let at = |i: usize, j: usize| if by_rows { i * nc + j } else { j * nc + i };
+    // group by everything but the owner's timers: lines with one signature, in the lines' order
+    let mut sigs: Vec<(u128, usize)> = Vec::with_capacity(lines);
     for i in 0..lines {
         let mut h = Hsh(0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321);
         for j in across {
-            let p = at(i, *j);
-            h.add((p.k >> 64) as i64);
-            h.add(p.k as i64);
-            h.add(p.g as i64);
-            for v in &p.c[1 - own] {
-                h.add(*v as i64);
-            }
+            h.add(dig[at(i, *j)] as i64);
         }
-        let sig = h.out();
-        let g = groups.entry(sig).or_default();
-        if g.is_empty() {
-            order.push(sig);
-        }
-        g.push(i);
+        sigs.push((h.out(), i));
     }
+    sigs.sort_unstable();
+    // the groups, in the order of their first lines
+    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+    let mut a = 0;
+    while a < sigs.len() {
+        let mut b = a + 1;
+        while b < sigs.len() && sigs[b].0 == sigs[a].0 {
+            b += 1;
+        }
+        groups.push((sigs[a].1, a, b));
+        a = b;
+    }
+    groups.sort_unstable();
     let mut stands = vec![usize::MAX; lines];
     let mut kept = Vec::new();
     // -1: i's timers are all no longer than j's (i at least as good), 1: the reverse, 0: the same, 2: mixed
     let cmp = |i: usize, j: usize| -> i32 {
         let (mut le, mut ge) = (true, true);
         for a in across {
-            let (p, q) = (at(i, *a), at(j, *a));
+            let (p, q) = (&pairs[at(i, *a)], &pairs[at(j, *a)]);
             for k in 0..NCD {
                 if p.c[own][k] < q.c[own][k] {
                     ge = false;
@@ -735,10 +772,17 @@ fn reduce(lines: usize, across: &[usize], at: &dyn Fn(usize, usize) -> Pair, own
             _ => 2,
         }
     };
-    for sig in &order {
-        let g = &groups[sig];
-        let mut local: Vec<usize> = Vec::new();
-        for &i in g {
+    let mut local: Vec<usize> = Vec::new();
+    for &(_, from, to) in &groups {
+        if to - from == 1 {
+            // a line alone in its group stands for itself
+            let i = sigs[from].1;
+            stands[i] = i;
+            kept.push(i);
+            continue;
+        }
+        local.clear();
+        for &(_, i) in &sigs[from..to] {
             let mut placed = false;
             for slot in local.iter_mut() {
                 let r = cmp(i, *slot);
@@ -784,7 +828,7 @@ fn reduce(lines: usize, across: &[usize], at: &dyn Fn(usize, usize) -> Pair, own
             }
             local = keep;
         }
-        kept.extend(local);
+        kept.extend(local.iter().copied());
     }
     kept.sort_unstable();
     (kept, stands)
@@ -966,7 +1010,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
             return lo as f64;
         }
     }
-    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, &mut ours);
     turns(c.e, s, 1 - c.x, &mut theirs);
     let (nr, nc) = (ours.len(), theirs.len());
@@ -982,8 +1026,19 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         }
     }
     let all_cols: Vec<usize> = (0..nc).collect();
-    let (rows, row_of) = reduce(nr, &all_cols, &|a, b| pairs[a * nc + b], c.x, c.merge, c.waste);
-    let (cols, col_of) = reduce(nc, &rows, &|b, a| pairs[a * nc + b], 1 - c.x, c.merge, c.waste);
+    // every pair's digest with their timers (to merge our rows) and with ours (their columns)
+    let (mut dig_r, mut dig_c): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    if c.merge {
+        dig_r.reserve_exact(pairs.len());
+        dig_c.reserve_exact(pairs.len());
+        for p in &pairs {
+            let (a, b) = pair_digest(p, c.x);
+            dig_r.push(b);
+            dig_c.push(a);
+        }
+    }
+    let (rows, row_of) = reduce(nr, &all_cols, &pairs, nc, true, &dig_r, c.x, c.merge, c.waste);
+    let (cols, col_of) = reduce(nc, &rows, &pairs, nc, false, &dig_c, 1 - c.x, c.merge, c.waste);
     let (mr, mc) = (rows.len(), cols.len());
     c.n.nodes += 1;
     c.n.rows += nr as u64;
