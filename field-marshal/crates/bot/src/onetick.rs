@@ -356,8 +356,9 @@ pub struct Slab {
     /// for every pair of bodies what side 0 loses, the other's best shot with it included
     pub loses: Vec<i16>,
     /// the turns of side 0 none of which does as well as another against every body: the body,
-    /// and what each body of the other loses to it
-    pub rows: Vec<(u16, Vec<i16>)>,
+    pub rows: Vec<u16>,
+    /// and what each body of the other loses to it, turn after turn
+    pub lost: Vec<i16>,
     /// something this has no room for
     pub bad: bool,
 }
@@ -495,7 +496,8 @@ impl<'a> OneTick<'a> {
             rows.push((*a as u16, row));
         }
         let all = [0, 1].map(|z| at[z].iter().filter(|v| **v != NO).fold(0u128, |a, v| a | 1 << v));
-        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, bad }
+        let lost = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
+        Slab { at, powered: power, bodies: [na, nb], all, loses, rows: rows.iter().map(|r| r.0).collect(), lost, bad }
     }
 }
 
