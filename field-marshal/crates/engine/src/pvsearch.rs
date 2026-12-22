@@ -135,6 +135,8 @@ struct Node {
     n: u32,
     /// the results of those lines for fighter 0, added up (as `Act::w` over its turns)
     sum: f32,
+    /// of those lines, the ones under way
+    fly: u32,
     /// the network's value of this position for fighter 0
     v: f32,
     kids: Vec<(u32, u32)>,
@@ -334,8 +336,8 @@ impl<'r> Batches<'r> {
             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
             // alone, a thread leaves the turn lists until a line is played on from the position
             let child = match &h.s {
-                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
-                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, v, kids: Vec::new(), state: None, rest: None, known: None },
+                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
+                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
             };
             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
         }
@@ -420,6 +422,10 @@ pub struct Batching<'a> {
     /// once that position is there. Otherwise it goes on down from the new position, and the
     /// lines that waited there spread over its turns by the network's odds alone.
     pub again: bool,
+    /// the entry limit: no more than 1 + `cap` x its lines so far are under way through a position
+    /// (the root apart). A line that comes to a full one waits, and starts again from the root
+    /// when the next batch is back. 0: no limit.
+    pub cap: f32,
     /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
     /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
     /// and there are never more than the search was started with. None: all of those.
@@ -428,7 +434,7 @@ pub struct Batching<'a> {
 
 impl Default for Batching<'_> {
     fn default() -> Self {
-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cores: None }
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, cores: None }
     }
 }
 
@@ -446,7 +452,7 @@ pub struct Batched {
     pub cut: bool,
     /// how long the tree's owner had nothing to do but wait for a batch
     pub waited: std::time::Duration,
-    /// how often a line had to wait for a position another line was having read
+    /// how often a line had to wait: for a position another line was having read, or at a full one
     pub waits: u32,
     /// by chip: how long it had a batch out, and batches sent to it
     pub had: [std::time::Duration; CHIPS],
@@ -563,7 +569,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
+    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
 }
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
@@ -743,9 +749,12 @@ struct Flight {
     loss: f32,
     by_pair: bool,
     again: bool,
-    /// the turns at the root are given (`Batching::again` keeps them)
+    cap: f32,
+    /// lines that wait because of `cap`
+    held: Vec<u32>,
+    /// the turns at the root are given (`Batching::again` and `cap` keep them)
     fixed: bool,
-    /// how often a line had to wait for a position another line was having read
+    /// how often a line had to wait: for a position another line was having read, or at a full one
     waits: u32,
     free: Vec<u32>,
     waiting: HashMap<u64, Vec<u32>, BuildHasherDefault<KeyHasher>>,
@@ -1436,7 +1445,7 @@ impl<'a> Search<'a> {
             // with up to 17 others' results still out lost no more a decision than one
             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
             let limit = 8 * (threads - 1) + 1;
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, held: Vec::new(), fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             loop {
@@ -1532,7 +1541,7 @@ impl<'a> Search<'a> {
         use std::sync::Mutex;
         assert!(!self.cfg.known && self.model.is_none());
         let mut first = first;
-        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cores } = how;
+        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cap, cores } = how;
         // whether thread `i` (the owner is 0) may work now
         let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
         self.room(self.cfg.max_nodes / 4 * 3);
@@ -1573,9 +1582,11 @@ impl<'a> Search<'a> {
                     }
                 }).thread().clone()
             }).collect();
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, cap, held: Vec::new(), fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
+            // answers since the held lines were last let go
+            let mut landed = 0;
             let mut idle = 0u32;
             // the tree is full: no new line until those out are back, then room is made
             let mut full = false;
@@ -1592,8 +1603,11 @@ impl<'a> Search<'a> {
                     if let Some(t) = quiet.take() { waited += t.elapsed(); }
                     // (the other threads take the answers up too: this is how the owner hears of those)
                     if threads > 1 { heard = std::time::Instant::now(); strikes = 0; }
+                    landed += taken.len();
                     for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
                 }
+                // (once a batch, or when the held ones are all there is: each try costs a walk down)
+                if !fl.held.is_empty() && (landed >= least || fl.held.len() == fl.active) { landed = 0; done += self.let_go(root, &mut fl); }
                 let mut some = 0;
                 if full && fl.active == 0 {
                     self.room(self.cfg.max_nodes);
@@ -1671,6 +1685,7 @@ impl<'a> Search<'a> {
         for (&(n, i0, i1), m) in path.iter().zip(marks) {
             let nd = &mut self.nodes[n as usize];
             nd.n -= 1;
+            nd.fly -= 1;
             nd.sum = if nd.n == 0 { 0.0 } else { nd.sum - m[0] };
             for (x, i) in [(0, i0), (1, i1)] {
                 let a = &mut nd.acts[x][i as usize];
@@ -1678,6 +1693,23 @@ impl<'a> Search<'a> {
                 a.w = if a.n == 0 { 0.0 } else { a.w - m[x] };
             }
         }
+    }
+
+    /// The lines the entry limit stopped start again from the root. Returns the lines that ended.
+    fn let_go(&mut self, root: &State, fl: &mut Flight) -> u32 {
+        let held = std::mem::take(&mut fl.held);
+        // (all of them out of the counts first: they would stop each other)
+        let firsts: Vec<_> = held.iter().map(|&line| {
+            let o = line as usize;
+            let first = fl.fixed.then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
+            self.take_back(&fl.paths[o], &fl.marks[o]);
+            fl.paths[o].clear();
+            fl.marks[o].clear();
+            first
+        }).collect();
+        let mut ended = 0;
+        for (line, first) in held.into_iter().zip(firsts) { ended += self.descend(root, line, 0, first, fl); }
+        ended
     }
 
     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
@@ -1717,6 +1749,7 @@ impl<'a> Search<'a> {
             path.push((node as u32, i0 as u16, i1 as u16));
             let nd = &mut self.nodes[node];
             nd.n += 1;
+            nd.fly += 1;
             let (v, loss, fpu) = (nd.v, fl.loss, self.cfg.fpu);
             let mark = |a: &mut Act, unseen: f32| {
                 let so_far = if a.n > 0 { a.w / a.n as f32 } else { unseen };
@@ -1743,6 +1776,12 @@ impl<'a> Search<'a> {
                     node = child as usize;
                     if path.len() as u32 >= self.cfg.depth {
                         break Some(self.nodes[node].v);
+                    }
+                    let nd = &self.nodes[node];
+                    if fl.cap > 0.0 && nd.fly as f32 >= 1.0 + fl.cap * (nd.n - nd.fly) as f32 {
+                        fl.held.push(line);
+                        fl.waits += 1;
+                        break None;
                     }
                 }
                 None => {
@@ -1794,6 +1833,7 @@ impl<'a> Search<'a> {
         for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
             let nd = &mut self.nodes[n as usize];
             nd.sum += value - m[0];
+            nd.fly -= 1;
             nd.acts[0][i0 as usize].w += value - m[0];
             nd.acts[1][i1 as usize].w += -value - m[1];
         }
