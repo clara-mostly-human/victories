@@ -507,8 +507,11 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
                 out.push(mv.with_attack(a, *t));
             }
         }
-        if let (Some(a), Some(t)) = (gun, from.and_then(|p| past_corner(p))) {
-            out.push(mv.with_attack(a, t));
+        // (which ray to aim along is only worked out for a gun that is loaded)
+        if let Some(a) = gun {
+            if let Some(t) = from.and_then(|p| past_corner(p)) {
+                out.push(mv.with_attack(a, t));
+            }
         }
         if let Some(a) = burst {
             out.push(mv.with_burst(a));
