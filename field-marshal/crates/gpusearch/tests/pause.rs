@@ -16,7 +16,7 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 fn a_search_after_a_pause_is_like_any_other() {
     let net = PvNet::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/pv/arena-21.json"))).unwrap().widened();
     let e = Engine::shipped("arena-21");
-    let how = FlowHow::with_room(60_000);
+    let how = FlowHow { armed: 12, ..FlowHow::with_room(60_000) };
     let (s, cfg) = (e.new_match(1), PvConfig::default());
     let made = || open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, false, &NEVER);
     let chip = match made() {

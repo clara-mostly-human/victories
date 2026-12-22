@@ -42,8 +42,6 @@ const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.meta
 /// The kernels in the order a batch goes through them, and the one of `gm_beat`.
 const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
 const STEPS: usize = 6;
-/// Batches that are with the GPU before the core knows what is in them, on each map (`shim.m`).
-const AHEAD: i32 = 12;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
@@ -268,7 +266,8 @@ impl Metal {
         }
         let known = (boards > 0).then_some(known);
         let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, spared: (0, 0), maps, last: Instant::now(), silent: None };
-        let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(AHEAD, |v| v.parse().unwrap());
+        // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
+        let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
         for map in 0..m.maps.len() {
             m.now = map;
             let c = m.steps(0, 1);

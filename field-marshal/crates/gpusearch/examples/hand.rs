@@ -31,7 +31,7 @@ fn main() {
     let (batches, out, pause) = (a[1].parse::<usize>().unwrap(), a[2].parse::<usize>().unwrap(), a.get(3).map_or(60.0, |v| v.parse::<f64>().unwrap()) * 1e-6);
     let net = PvNet::load(std::path::Path::new(&format!("{}/columns-21.json", a[0]))).unwrap().widened();
     let e = Engine::shipped("columns-21");
-    let mut chip = Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow::with_room(100_000), 1024, false).unwrap();
+    let mut chip = Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow { armed: 12, ..FlowHow::with_room(100_000) }, 1024, false).unwrap();
     chip.clear();
     let (mut start, mut look, mut looks, mut idle) = ([0u64; 2], 0u64, 0u64, 0f64);
     let from = Instant::now();

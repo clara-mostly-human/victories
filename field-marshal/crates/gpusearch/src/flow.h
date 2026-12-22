@@ -63,6 +63,7 @@ struct FlowHow {
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
     uint known;           // boards whose numbers from the network the chip keeps, a power of two; 0: none (`net.metal`)
     uint together, heavy; // up to so many lines go down as one, one for every `heavy` lines that both turns have had; 1: each by itself
+    uint armed;           // hand-overs written down ahead (the chip's part, `shim.m`)
 };
 struct FlowStep {
     uint at, x, y;        // the position, and where the two turns taken there lie in the store of lists

@@ -44,6 +44,9 @@ pub struct FlowHow {
     /// few that start together take the same turns anyway, or nearly so. 1: each by itself
     pub together: u32,
     pub heavy: u32,
+    /// So many batches (24 at most) wait on the GPU before anybody knows what will be in them, written down by a thread of
+    /// their own, and the core only gives the word: 10,000 cycles of its time a batch and not 50,000. 0: it writes each down
+    pub armed: u32,
 }
 
 impl FlowHow {
@@ -51,7 +54,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 128 }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 128, armed: 0 }
     }
 }
 

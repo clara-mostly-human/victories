@@ -1,5 +1,5 @@
 //! A bot hands the GPU some two thousand batches a move for days: nothing of a batch may stay behind.
-//! Ten seconds. Says so and passes where there is no such GPU.
+//! Twenty seconds. Says so and passes where there is no such GPU.
 
 use std::sync::atomic::AtomicBool;
 use victris_engine::pvnet::PvNet;
@@ -39,29 +39,31 @@ fn held() -> f64 {
 fn nothing_of_a_batch_stays_behind() {
     let net = PvNet::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/pv/arena-21.json"))).unwrap().widened();
     let e = Engine::shipped("arena-21");
-    let how = FlowHow::with_room(20_000);
-    let chip = match open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, false, &NEVER) {
-        Ok(chip) => chip,
-        Err(why) => return println!("nothing to check on this machine: {why}"),
-    };
-    // (a search first, so that everything there is has been touched)
-    let mut f = Flow::new(chip, &how);
-    f.plant(0, &e.new_match(1), &PvConfig::default()).unwrap();
-    f.run(10_000, None, 3, None).unwrap();
-    let mut batches = |count: usize| {
-        for i in 0..count {
-            // (the last asks once more, whose lists would fill the store after a while)
-            if i % 100 == 0 {
-                f.chip.clear();
+    for armed in [0, 12] {
+        let how = FlowHow { armed, ..FlowHow::with_room(20_000) };
+        let chip = match open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, false, &NEVER) {
+            Ok(chip) => chip,
+            Err(why) => return println!("nothing to check on this machine: {why}"),
+        };
+        // (a search first, so that everything there is has been touched)
+        let mut f = Flow::new(chip, &how);
+        f.plant(0, &e.new_match(1), &PvConfig::default()).unwrap();
+        f.run(10_000, None, 3, None).unwrap();
+        let mut batches = |count: usize| {
+            for i in 0..count {
+                // (the last asks once more, whose lists would fill the store after a while)
+                if i % 100 == 0 {
+                    f.chip.clear();
+                }
+                f.chip.start(i % SLOTS, 1);
+                assert_eq!(f.chip.done(i % SLOTS, PATIENT), Ok(true));
             }
-            f.chip.start(i % SLOTS, 1);
-            assert_eq!(f.chip.done(i % SLOTS, PATIENT), Ok(true));
-        }
-        held()
-    };
-    let before = batches(3000);
-    let after = batches(20_000);
-    println!("20,000 batches: {before:.1} MB before them, {after:.1} MB after");
-    // (a command buffer that is kept is 1.6 kB: 32 MB)
-    assert!(after - before < 8.0, "{:.0} bytes stay behind a batch", (after - before) * 1e6 / 20_000.0);
+            held()
+        };
+        let before = batches(3000);
+        let after = batches(20_000);
+        println!("20,000 batches, {armed} written down ahead: {before:.1} MB before them, {after:.1} MB after");
+        // (a command buffer that is kept is 1.6 kB: 32 MB)
+        assert!(after - before < 8.0, "{:.0} bytes stay behind a batch", (after - before) * 1e6 / 20_000.0);
+    }
 }

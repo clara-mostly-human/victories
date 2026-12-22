@@ -8,6 +8,7 @@
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
 //! ways), `t` lines at most that go down as one (1), one for every `h` that both turns have had (128; `FlowHow::together`).
 //! As in 2,3k3,3x1w2048,3n512,2t8h64. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! GPUSEARCH_AHEAD=12: so many batches wait on the GPU ahead of time (0; `FlowHow::armed`).
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
@@ -62,6 +63,11 @@ fn main() {
     let t0 = Instant::now();
     let games: Vec<_> = std::thread::scope(|t| {
         let all: Vec<_> = (0..3).map(|m| { let (e, net) = (&engines[m], &nets[m]); t.spawn(move || game(e, net, cfg, ticks as usize)) }).collect();
+        // (meanwhile the GPU's memory is kept at hand, as the bot does between matches: where it is short it is gone after seconds)
+        while !all.iter().all(|g| g.is_finished()) {
+            f.chip.stay_ready();
+            std::thread::sleep(Duration::from_millis(500));
+        }
         all.into_iter().map(|g| g.join().unwrap()).collect()
     });
     println!("the games played after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
