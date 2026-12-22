@@ -346,7 +346,11 @@ impl Drop for LastGpu {
 
 impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
-        let src = CString::new(SHADER2).unwrap();
+        // (WAVE_METAL=FOLDER: the kernels as they are in that folder now, to try a change without building)
+        let now = std::env::var("WAVE_METAL").ok().map(|d| {
+            ["step", "last", "cells", "chain", "stand", "sides", "ones", "stands", "mixed", "holds", "duo", "trio", "twos", "wave", "field", "wave2"].iter().map(|n| std::fs::read_to_string(format!("{d}/{n}.metal")).unwrap()).collect::<String>()
+        });
+        let src = CString::new(now.as_deref().unwrap_or(SHADER2)).unwrap();
         let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots", "trio_birth"].contains(&k) || k.contains(['@', '#', '%']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
         let mut err = vec![0u8; 8192];
         let h = unsafe { vlast_open(src.as_ptr(), entries.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };

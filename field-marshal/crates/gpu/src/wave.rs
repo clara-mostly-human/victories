@@ -98,6 +98,55 @@ pub struct WvState {
 }
 const _: () = assert!(std::mem::size_of::<WvState>() == 104 + 12 * SHOTS);
 
+/// The table of lines goes up to this many tiles across and down (`SPAN` in cells.metal), and a shot is on it for this many ticks.
+const SPAN: i32 = 72;
+const LEGS: i64 = 24;
+
+/// A line that is on the table and crosses the same tiles in the same ticks as `d`, which may be aimed much farther (some bots aim
+/// hundreds of tiles away). None: there is none.
+fn near_line(d: [i32; 2], speed: i32) -> Option<[i32; 2]> {
+    use victris_engine::geom::{ray_point, shot_tiles, sub_to_tile, Ray, ShotBuf};
+    if d[0].abs() <= SPAN && d[1].abs() <= SPAN {
+        return Some(d);
+    }
+    static MET: std::sync::Mutex<Option<std::collections::HashMap<([i32; 2], i32), Option<[i32; 2]>>>> = std::sync::Mutex::new(None);
+    let mut met = MET.lock().unwrap();
+    let met = met.get_or_insert_with(Default::default);
+    *met.entry((d, speed)).or_insert_with(|| {
+        // (turned round by a wall it goes on along the same line mirrored: all four are to be the same)
+        let way = |d: [i32; 2]| -> Vec<[i64; 2]> {
+            let mut buf = ShotBuf::new();
+            let mut all = Vec::new();
+            for m in [[1, 1], [-1, 1], [1, -1], [-1, -1]] {
+                let ray = Ray::new([0, 0], [d[0] * m[0], d[1] * m[1]]);
+                for k in 0..LEGS {
+                    let at = k * speed as i64 * SUB;
+                    shot_tiles(&ray, at, at + speed as i64 * SUB, &mut buf);
+                    all.push(sub_to_tile(ray_point(&ray, at)));
+                    all.extend(buf.as_slice().iter().map(|t| t.tile.map(|v| v as i64)));
+                    all.push([i64::MAX; 2]);
+                }
+            }
+            all
+        };
+        let is = way(d);
+        let (x, y) = (d[0].abs() as f64, d[1].abs() as f64);
+        let mut near: Vec<(f64, [i32; 2])> = Vec::new();
+        for n in 1..=SPAN {
+            let o = if x >= y { [n, (n as f64 * y / x).round() as i32] } else { [(n as f64 * x / y).round() as i32, n] };
+            for by in [0, -1, 1] {
+                let o = if x >= y { [o[0], o[1] + by] } else { [o[0] + by, o[1]] };
+                if o[0] < 0 || o[1] < 0 || o[0] > SPAN || o[1] > SPAN {
+                    continue;
+                }
+                near.push(((o[0] as f64 * y - o[1] as f64 * x).abs() / (o[0] as f64).hypot(o[1] as f64), [o[0] * d[0].signum(), o[1] * d[1].signum()]));
+            }
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.iter().map(|n| n.1).find(|o| way(*o) == is)
+    })
+}
+
 impl WvState {
     /// None: it does not fit.
     pub fn of(e: &Engine, s: &State, world: u32, x: usize) -> Option<WvState> {
@@ -126,7 +175,8 @@ impl WvState {
             if leg <= 0 || p.traveled % leg != 0 || p.max_travel < 100_000_000 {
                 return None;
             }
-            *o = WvP { d: [short(p.target[0] - p.origin[0])?, short(p.target[1] - p.origin[1])?], o: [small(p.origin[0])?, small(p.origin[1])?], p: [small(p.pos[0])?, small(p.pos[1])?], k: u8::try_from(p.traveled / leg).ok()?, bounces: u8::try_from(p.bounces_left).ok()?, owner: p.owner, attack: p.attack };
+            let d = near_line([p.target[0] - p.origin[0], p.target[1] - p.origin[1]], p.speed)?;
+            *o = WvP { d: [short(d[0])?, short(d[1])?], o: [small(p.origin[0])?, small(p.origin[1])?], p: [small(p.pos[0])?, small(p.pos[1])?], k: u8::try_from(p.traveled / leg).ok()?, bounces: u8::try_from(p.bounces_left).ok()?, owner: p.owner, attack: p.attack };
         }
         for (a, o) in s.areas().iter().zip(&mut w.a) {
             *o = WvA { launched: short(a.launched_tick)?, explodes: short(a.explodes_tick)?, p: [small(a.pos[0])?, small(a.pos[1])?], o: [small(a.origin[0])?, small(a.origin[1])?], owner: a.owner, attack: a.attack };

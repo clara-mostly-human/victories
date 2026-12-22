@@ -265,7 +265,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             for l in (2..=depth).rev().flat_map(|r| gpu.wave_worked(r, 3)) {
                 eprintln!("  {l}");
             }
-            if went.waves % 10 == 0 {
+            if went.waves % 10 == 0 || idle == 4 {
                 eprintln!("{:?}\n{}", all[0].s, gpu.wave_node(0));
                 eprintln!("table\n{}", gpu.wave_table(std::env::var("WAVE_ID").map_or(0, |v| v.parse().unwrap())));
             }

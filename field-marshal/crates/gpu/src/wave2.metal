@@ -322,6 +322,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
                 if (!untried(raw.y)) to.y = z == 0 ? max(e.y, is.y) : min(e.y, is.y);
                 if (z == 1 && untried(e.x)) to.x = e.x;
                 if (z == 0 && untried(e.y)) to.y = e.y;
+                // (ours has no more than theirs lets it have)
+                if (!untried(to.x) && !untried(to.y) && to.x > to.y) to = z == 0 ? to.x : to.y;
                 if (!untried(to.x)) to.x = clamp(to.x, v.x, v.y);
                 if (!untried(to.y)) to.y = clamp(to.y, v.x, v.y);
                 if (any(to != e)) ests[g.child] = to;
