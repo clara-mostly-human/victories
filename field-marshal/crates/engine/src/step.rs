@@ -851,6 +851,64 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     rec.sum
 }
 
+/// What a fighter does with its feet in a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Go {
+    Stay,
+    Step(u8),
+    Dash(u8),
+}
+
+/// Where both stand after the dashes and steps of a tick (phases 2 and 3 of `step`), before any
+/// push. `enter` is told every tile a dash enters.
+pub fn walked(rules: &Rules, map: &MapData, mut pos: [P; 2], go: &[Go; 2], mut enter: impl FnMut(usize, P)) -> [P; 2] {
+    let dash = |i: usize| match go[i] {
+        Go::Dash(d) => Some(d),
+        _ => None,
+    };
+    let mut active = [dash(0).is_some(), dash(1).is_some()];
+    let mut k = 0;
+    while k < rules.dash_distance && (active[0] || active[1]) {
+        let mut to: [Option<P>; 2] = [None, None];
+        for i in 0..2 {
+            if active[i] {
+                let dir = dash(i).unwrap();
+                if map.step_blocked(pos[i], dir) {
+                    active[i] = false;
+                } else {
+                    to[i] = Some(add(pos[i], DIR_VEC[dir as usize]));
+                }
+            }
+        }
+        let ok = resolve_simultaneous(&to, &pos);
+        for i in 0..2 {
+            if let Some(dest) = to[i] {
+                if ok[i] {
+                    pos[i] = dest;
+                    enter(i, dest);
+                } else {
+                    active[i] = false;
+                }
+            }
+        }
+        k += 1;
+    }
+    let step = |i: usize| match go[i] {
+        Go::Step(d) if !map.step_blocked(pos[i], d) => Some(add(pos[i], DIR_VEC[d as usize])),
+        _ => None,
+    };
+    let to = [step(0), step(1)];
+    if to[0].is_some() || to[1].is_some() {
+        let ok = resolve_simultaneous(&to, &pos);
+        for i in 0..2 {
+            if ok[i] {
+                pos[i] = to[i].unwrap();
+            }
+        }
+    }
+    pos
+}
+
 /// The open tiles a shot in the air crosses this tick when no fighter stops it.
 pub fn swept(map: &MapData, p: &Projectile, out: &mut Vec<P>) {
     let mut q = *p;
@@ -861,11 +919,12 @@ pub fn swept(map: &MapData, p: &Projectile, out: &mut Vec<P>) {
     });
 }
 
-/// Does a shot of `attack` fired this tick from `from` along `dir` hit a fighter on `at` before
-/// the tick ends?
-pub fn first_flight(rules: &Rules, map: &MapData, attack: usize, from: P, dir: P, at: P) -> bool {
-    let AttackKind::Projectile { range, speed, bounces } = rules.attacks[attack].kind else { return false };
-    let mut p = Projectile {
+/// The open tiles a shot of `attack` fired this tick from `from` along `dir` crosses this tick
+/// when no fighter stops it.
+pub fn first_tiles(rules: &Rules, map: &MapData, attack: usize, from: P, dir: P, out: &mut Vec<P>) {
+    out.clear();
+    let AttackKind::Projectile { range, speed, bounces } = rules.attacks[attack].kind else { return };
+    let p = Projectile {
         origin: from,
         target: add(from, dir),
         max_travel: range.map_or(UNLIMITED_TRAVEL as i32, |r| r * SUB as i32),
@@ -875,5 +934,5 @@ pub fn first_flight(rules: &Rules, map: &MapData, attack: usize, from: P, dir: P
         bounces_left: bounces,
         ..EMPTY_PROJECTILE
     };
-    matches!(advance_projectile(map, &mut p, &mut ShotBuf::new(), |t| t == at), Flight::Hit(_))
+    swept(map, &p, out);
 }

@@ -7,8 +7,8 @@
 //!
 //! - `OneTick::key`: everything that can change what one tick is worth, and nothing else. Two
 //!   situations with one key have the same gains for the same turns.
-//! - `OneTick::table`: the gains of every pair of turns from far fewer engine ticks. The engine
-//!   plays each pair of moves (with and without the repulsor); a gun only adds its hit.
+//! - `OneTick::table`: the gains of every pair of turns from far fewer engine ticks: only the
+//!   pairs of moves where a repulsor hits or a pad is taken are played by the engine.
 //! - `Cache`: the games already worked out, shared by every thread, of a fixed size.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -17,7 +17,7 @@ use victris_engine::map::PadKind;
 use victris_engine::observe::can_see;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
-use victris_engine::step::{first_flight, swept};
+use victris_engine::step::{first_tiles, swept, walked, Go};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, FState, State};
 
@@ -62,6 +62,9 @@ pub struct OneTick<'a> {
     /// tiles a shot covers in a tick, and the repulsor's push
     fly: i32,
     push: i32,
+    /// the walls within 0 to `wide` tiles of every tile
+    wide: i32,
+    walls: Vec<Sum>,
 }
 
 /// `v` hp of a weapon's damage from a powered fighter.
@@ -146,24 +149,45 @@ impl<'a> OneTick<'a> {
                 AttackKind::Area { .. } => {}
             }
         }
-        OneTick { e, rules, map: h.0 ^ h.1, shot, burst, fly, push }
+        let wide = e.rules.dash_distance.max(1) + push + fly;
+        let map = &e.map;
+        let mut walls = Vec::with_capacity((map.w * map.h * (wide + 1)) as usize);
+        for y in 0..map.h {
+            for x in 0..map.w {
+                for r in 0..=wide {
+                    let mut sum = Sum::default();
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if map.is_wall([x + dx, y + dy]) {
+                                sum.add(WALL, [dx, dy], 0);
+                            }
+                        }
+                    }
+                    walls.push(sum);
+                }
+            }
+        }
+        OneTick { e, rules, map: h.0 ^ h.1, shot, burst, fly, push, wide, walls }
     }
 
     /// Everything that can change what the next tick alone is worth, seen from fighter `x`.
     pub fn key(&self, s: &State, x: usize) -> u128 {
         let (e, map) = (self.e, &self.e.map);
-        let ready = |i: usize, burst: bool| {
+        let mut has = [[false; 2]; 2];
+        for i in 0..2 {
             let f = &s.fighters[i];
-            f.state == FState::Idle
-                && e.rules.attacks.iter().enumerate().any(|(j, a)| {
-                    f.cd_attack[j] <= 0
-                        && match a.kind {
-                            AttackKind::Projectile { .. } => !burst,
-                            AttackKind::Burst { .. } => burst,
-                            _ => false,
+            if f.state == FState::Idle {
+                for (j, a) in e.rules.attacks.iter().enumerate() {
+                    if f.cd_attack[j] <= 0 {
+                        match a.kind {
+                            AttackKind::Projectile { .. } => has[i][0] = true,
+                            AttackKind::Burst { .. } => has[i][1] = true,
+                            AttackKind::Area { .. } => {}
                         }
-                })
-        };
+                    }
+                }
+            }
+        }
         // how far each can go by itself; whether they can come to touch; how far a push adds
         let own = |i: usize| {
             let f = &s.fighters[i];
@@ -178,95 +202,86 @@ impl<'a> OneTick<'a> {
         let own = [own(0), own(1)];
         let apart = cheb(s.fighters[0].pos, s.fighters[1].pos);
         let meet = apart <= own[0] + own[1] + 1;
-        let burst = [ready(0, true) && meet, ready(1, true) && meet];
+        let burst = [has[0][1] && meet, has[1][1] && meet];
         let far = [own[0] + if burst[1] { self.push } else { 0 }, own[1] + if burst[0] { self.push } else { 0 }];
         // a shot fired now covers `fly` tiles this tick
         let near = apart <= far[0] + far[1] + self.fly + 1;
-        let gun = [ready(0, false) && near, ready(1, false) && near];
+        let gun = [has[0][0] && near, has[1][0] && near];
         let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.rules, 0x27D4_EB2F_1656_67C5);
-        h.add(x as i64);
         if meet || gun[0] || gun[1] {
             let (a, b) = (s.fighters[x].pos, s.fighters[1 - x].pos);
-            h.add((b[0] - a[0]) as i64);
-            h.add((b[1] - a[1]) as i64);
+            h.add((x as i64) << 40 | ((b[0] - a[0] + 512) as i64) << 20 | (b[1] - a[1] + 512) as i64);
             // out of sight the shots on offer depend on the walls between: this very place only
             if (gun[0] || gun[1]) && !can_see(&e.rules, map, s.fighters[0].pos, s.fighters[1].pos) {
                 h.add(self.map as i64);
-                h.add(a[0] as i64);
-                h.add(a[1] as i64);
+                h.add((a[0] as i64) << 20 | a[1] as i64);
             }
         } else {
-            h.add(i64::MIN);
+            h.add((x as i64) << 40 | 1 << 41);
         }
         let mut tiles: Vec<P> = Vec::new();
-        let mut shots: Vec<Vec<i64>> = Vec::new();
+        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|k| k.amount).unwrap_or(0);
         for i in [x, 1 - x] {
             let (f, o) = (&s.fighters[i], 1 - i);
             let idle = f.state == FState::Idle;
-            h.add((idle && f.cd_move <= 0) as i64 | ((idle && f.cd_dash <= 0) as i64) << 1 | (burst[i] as i64) << 2 | (gun[i] as i64) << 3 | (f.invulnerable as i64) << 4);
             let r = far[i];
-            let mut most = 0;
-            // shots in the air: the tiles they cross this tick that it can stand on
-            shots.clear();
+            // what can hurt it where: shots in the air (the tiles they cross this tick) and
+            // frost going off now, tile by tile that it can stand on
+            let mut sum = Sum::default();
+            let (mut most, mut hurt) = (0, false);
+            let harm = |sum: &mut Sum, p: P, damage: i32| {
+                let to = [p[0] - f.pos[0], p[1] - f.pos[1]];
+                if to[0].abs().max(to[1].abs()) > r {
+                    return false;
+                }
+                sum.add(HARM, to, damage);
+                true
+            };
             for p in s.projectiles().iter().filter(|p| p.owner as usize == o) {
-                swept(map, p, &mut tiles);
-                let mut on: Vec<i64> = tiles.iter().filter(|t| cheb(**t, f.pos) <= r).map(|t| ((t[0] - f.pos[0]) * 64 + t[1] - f.pos[1]) as i64).collect();
-                if on.is_empty() {
+                // too far to come near this tick
+                if cheb(p.pos, f.pos) > r + p.speed.max(1) + 1 {
                     continue;
                 }
-                on.sort_unstable();
-                on.push(p.damage as i64);
-                most += powered(e, dealt(e, p.damage));
-                shots.push(on);
-            }
-            shots.sort_unstable();
-            h.add(shots.len() as i64);
-            for l in &shots {
-                h.add(l.len() as i64);
-                for v in l {
-                    h.add(*v);
+                swept(map, p, &mut tiles);
+                let mut on = false;
+                for t in &tiles {
+                    on |= harm(&mut sum, *t, p.damage);
+                }
+                if on {
+                    hurt = true;
+                    most += powered(e, dealt(e, p.damage));
                 }
             }
-            // the tiles it can stand on (and, for its gun, the walls a little farther off)
-            let blasts: Vec<_> = s.areas().iter().filter(|a| a.owner as usize == o && a.explodes_tick == s.tick && cheb(a.pos, f.pos) <= r + a.radius).collect();
+            for a in s.areas().iter().filter(|a| a.owner as usize == o && a.explodes_tick == s.tick && cheb(a.pos, f.pos) <= r + a.radius) {
+                for dy in -a.radius..=a.radius {
+                    for dx in -a.radius..=a.radius {
+                        let p = [a.pos[0] + dx, a.pos[1] + dy];
+                        if cheb(p, f.pos) <= r && map.in_blast(a.pos, a.radius, p) {
+                            harm(&mut sum, p, a.damage);
+                        }
+                    }
+                }
+                hurt = true;
+                most += powered(e, dealt(e, a.damage));
+            }
+            // the walls around it (for its gun, a little farther off)
             let wide = r + if gun[i] { self.fly } else { 0 };
-            h.add((r * 64 + wide) as i64);
-            let (mut pads, mut outside) = (0, false);
-            for dy in -wide..=wide {
-                for dx in -wide..=wide {
-                    let p = [f.pos[0] + dx, f.pos[1] + dy];
-                    let mut code = map.is_wall(p) as i64;
-                    if code == 0 && dx.abs().max(dy.abs()) <= r {
-                        if cheb(p, map.center) > s.zone_radius {
-                            code |= 2;
-                            outside = true;
-                        }
-                        for (k, pad) in map.pads.iter().enumerate() {
-                            if pad.pos == p && s.pads[k].available {
-                                code |= if matches!(pad.kind, PadKind::Health) {
-                                    pads += 1;
-                                    4
-                                } else {
-                                    8
-                                };
-                            }
-                        }
-                        for (n, a) in blasts.iter().enumerate() {
-                            if map.in_blast(a.pos, a.radius, p) {
-                                code |= (a.damage as i64) << (8 + 8 * n);
-                            }
-                        }
-                    }
-                    if code != 0 {
-                        h.add(((dy + 32) * 64 + dx + 32) as i64);
-                        h.add(code);
-                    }
+            debug_assert!(wide <= self.wide && map.in_bounds(f.pos));
+            sum.join(&self.walls[((f.pos[1] * map.w + f.pos[0]) * (self.wide + 1) + wide) as usize]);
+            let mut pads = 0;
+            for (k, pad) in map.pads.iter().enumerate() {
+                if s.pads[k].available && cheb(pad.pos, f.pos) <= r {
+                    let health = matches!(pad.kind, PadKind::Health);
+                    pads += health as i32;
+                    sum.add(PAD, [pad.pos[0] - f.pos[0], pad.pos[1] - f.pos[1]], health as i32);
                 }
             }
-            most += blasts.iter().map(|a| powered(e, dealt(e, a.damage))).sum::<i32>();
-            if outside {
-                let zone = e.rules.zone.damage_base + e.rules.zone.damage_step * f.ticks_outside.div_euclid(e.rules.zone.damage_step_ticks);
-                h.add(zone as i64);
+            // how far off the zone's four edges are, where it can get past one
+            let edge = [f.pos[0] - map.center[0] + s.zone_radius, map.center[0] + s.zone_radius - f.pos[0], f.pos[1] - map.center[1] + s.zone_radius, map.center[1] + s.zone_radius - f.pos[1]];
+            let mut zone = 0;
+            if edge.iter().any(|v| *v < r) {
+                zone = e.rules.zone.damage_base + e.rules.zone.damage_step * f.ticks_outside.div_euclid(e.rules.zone.damage_step_ticks);
+                h.add(edge.iter().fold(zone as i64, |a, v| a << 8 | ((*v).clamp(-r - 1, r) + 64) as i64));
                 most += zone;
             }
             if gun[o] {
@@ -275,104 +290,243 @@ impl<'a> OneTick<'a> {
             if burst[o] {
                 most += self.burst;
             }
-            // whether the other's hits are powered, when it can hit at all
-            let hit = !shots.is_empty() || !blasts.is_empty() || gun[o] || burst[o];
-            h.add((hit && s.fighters[o].power_until != NO_BUFF) as i64);
-            // its hp, when it can die or be healed to the full
-            let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|k| k.amount).unwrap_or(0);
-            h.add(if f.hp <= most || (pads > 0 && f.hp + heal * pads > e.rules.max_hp) { f.hp as i64 } else { -1 });
+            // whether the other's hits are powered, when it can hit at all; its hp, when it can
+            // die or be healed to the full
+            let hit = hurt || gun[o] || burst[o];
+            let hp = if f.hp <= most || (pads > 0 && f.hp + heal * pads > e.rules.max_hp) { f.hp as i64 + 1 } else { 0 };
+            h.add(
+                (idle && f.cd_move <= 0) as i64
+                    | ((idle && f.cd_dash <= 0) as i64) << 1
+                    | (burst[i] as i64) << 2
+                    | (gun[i] as i64) << 3
+                    | (f.invulnerable as i64) << 4
+                    | ((hit && s.fighters[o].power_until != NO_BUFF) as i64) << 5
+                    | ((zone != 0) as i64) << 6
+                    | (r as i64) << 8
+                    | (wide as i64) << 16
+                    | hp << 24,
+            );
+            h.add(sum.0 as i64);
+            h.add(sum.1 as i64);
         }
         ((h.0 as u128) << 64) | h.1 as u128
     }
 
     /// The change in fighter `x`'s hp lead over one tick for every pair of turns, row by row
     /// (`ours[a]` against `theirs[b]` is at `a * theirs.len() + b`), and the engine ticks it
-    /// took. Frost thrown now hurts nobody this tick: those turns are the same as their move
-    /// alone and are taken out of the lists first.
+    /// took. Turns that are the same as their move alone are taken out of the lists first:
+    /// frost thrown now hurts nobody this tick, nor does a shot that meets nobody.
+    ///
+    /// Most pairs of moves only bring both to a tile, and what a tile costs is worked out once.
+    /// The engine plays the pairs where more happens: a repulsor that hits, a pad taken.
     pub fn table(&self, s: &State, x: usize, ours: &mut Vec<RawTurn>, theirs: &mut Vec<RawTurn>) -> (Vec<i32>, u64) {
-        let e = self.e;
-        let is = |t: &RawTurn, want: fn(&AttackKind) -> bool| matches!(t.attack, AttackIn::Named { attack, .. } if want(&e.rules.attacks[attack as usize].kind));
-        let area = |k: &AttackKind| matches!(k, AttackKind::Area { fuse, .. } if *fuse > 0);
-        let gun = |k: &AttackKind| matches!(k, AttackKind::Projectile { .. });
-        ours.retain(|t| !is(t, area));
-        theirs.retain(|t| !is(t, area));
-        // each turn: a body (the move, with the repulsor or nothing) and maybe a shot
+        let (e, map) = (self.e, &self.e.map);
+        let (us, them) = (x, 1 - x);
+        let kind = |t: &RawTurn| match t.attack {
+            AttackIn::Named { attack, .. } => Some(&e.rules.attacks[attack as usize].kind),
+            _ => None,
+        };
+        /// a turn: its body (the move, with the repulsor or nothing) and maybe a shot
         type Shot = Option<(usize, P)>;
-        let split = |l: &[RawTurn]| {
-            let mut bodies: Vec<RawTurn> = Vec::with_capacity(40);
+        #[derive(Clone, Copy)]
+        struct Body {
+            turn: RawTurn,
+            go: Go,
+            burst: bool,
+            /// the same move without the repulsor
+            bare: usize,
+        }
+        let split = |l: &mut Vec<RawTurn>| {
+            l.retain(|t| !matches!(kind(t), Some(AttackKind::Area { fuse, .. }) if *fuse > 0));
+            let mut bodies: Vec<Body> = Vec::with_capacity(40);
             let mut of: Vec<(usize, Shot)> = Vec::with_capacity(l.len());
-            for t in l {
-                let (body, shot) = match t.attack {
-                    AttackIn::Named { attack, target: TargetIn::Tile(p) } if is(t, gun) => (RawTurn { attack: RawTurn::IDLE.attack, ..*t }, Some((attack as usize, p))),
+            for t in l.iter() {
+                let (body, shot) = match (t.attack, kind(t)) {
+                    (AttackIn::Named { attack, target: TargetIn::Tile(p) }, Some(AttackKind::Projectile { .. })) => (RawTurn { attack: RawTurn::IDLE.attack, ..*t }, Some((attack as usize, p))),
                     _ => (*t, None),
                 };
-                let at = bodies.iter().rposition(|b| *b == body).unwrap_or_else(|| {
-                    bodies.push(body);
+                let at = bodies.iter().rposition(|b| b.turn == body).unwrap_or_else(|| {
+                    let go = match (body.mv, body.dash) {
+                        (_, DirIn::Dir(d)) => Go::Dash(d),
+                        (DirIn::Dir(d), _) => Go::Step(d),
+                        _ => Go::Stay,
+                    };
+                    // (the move alone comes before the same move with an attack on every list)
+                    let bare = bodies.iter().rposition(|b| b.go == go && !b.burst).unwrap_or(bodies.len());
+                    bodies.push(Body { turn: body, go, burst: matches!(kind(&body), Some(AttackKind::Burst { .. })), bare });
                     bodies.len() - 1
                 });
                 of.push((at, shot));
             }
-            // the body's move alone, which is always on the list too
-            let bare: Vec<usize> = bodies.iter().map(|b| bodies.iter().position(|q| *q == RawTurn { attack: RawTurn::IDLE.attack, ..*b }).unwrap_or(usize::MAX)).collect();
-            (bodies, of, bare)
+            (bodies, of)
         };
-        let (ba, oa, na) = split(ours);
-        let (bb, ob, nb) = split(theirs);
-        /// after the tick: hp and tile of each, and whether its shot of this tick was powered
+        let (ba, mut oa) = split(ours);
+        let (bb, mut ob) = split(theirs);
+        /// after the tick: hp (before this tick's shots) and tile of each, and whether its shot
+        /// of this tick was powered
         #[derive(Clone, Copy)]
         struct End {
             hp: [i32; 2],
             at: [P; 2],
             powered: [bool; 2],
         }
-        let (us, them) = (x, 1 - x);
-        let mut ends: Vec<End> = Vec::with_capacity(ba.len() * bb.len());
-        for a in &ba {
-            for b in &bb {
-                let mut st = *s;
-                let mut pair = [RawTurn::IDLE; 2];
-                pair[us] = *a;
-                pair[them] = *b;
-                e.step(&mut st, &pair);
-                // a buff that ran this tick shows before it or after it
-                let power = |i: usize| s.fighters[i].power_until != NO_BUFF || st.fighters[i].power_until != NO_BUFF;
-                ends.push(End { hp: [st.fighters[us].hp, st.fighters[them].hp], at: [st.fighters[us].pos, st.fighters[them].pos], powered: [power(us), power(them)] });
+        let who = [us, them];
+        let start = [s.fighters[us].pos, s.fighters[them].pos];
+        let runs = [s.fighters[us].power_until != NO_BUFF, s.fighters[them].power_until != NO_BUFF];
+        // the pads that can be taken by foot
+        let reach = e.rules.dash_distance.max(1);
+        let pads: Vec<P> = if e.rules.pickups.is_some() { map.pads.iter().enumerate().filter(|(k, p)| s.pads[*k].available && start.iter().any(|q| cheb(*q, p.pos) <= reach)).map(|k| k.1.pos).collect() } else { Vec::new() };
+        // on a stocked pad, or something this does not know: the engine plays every pair
+        let plain = !pads.contains(&start[0]) && !pads.contains(&start[1]) && reach <= NEAR && !s.fighters.iter().any(|f| f.invulnerable || !f.alive || f.hp <= 0);
+        // what standing on a tile costs side `z` by the end of the tick, worked out when asked
+        let mut tiles: Vec<P> = Vec::new();
+        let mut harm: [Vec<(Vec<P>, i32)>; 2] = [Vec::new(), Vec::new()];
+        for z in 0..2 {
+            for p in s.projectiles().iter().filter(|p| p.owner as usize == who[1 - z] && cheb(p.pos, start[z]) <= reach + p.speed.max(1) + 1) {
+                swept(map, p, &mut tiles);
+                harm[z].push((tiles.clone(), p.damage));
             }
         }
-        let steps = ends.len() as u64;
-        let here = s.fighters[us].hp.max(0) - s.fighters[them].hp.max(0);
-        let dashes = |t: &RawTurn| matches!(t.dash, DirIn::Dir(_));
-        // the hp side `z`'s shot takes: aimed from `from` (where its move ended), fired from
-        // where a push left it; a dashing fighter cannot be hit
-        let takes = |shot: Shot, end: &End, from: P, z: usize, dashing: bool| -> i32 {
-            let Some((k, aim)) = shot else { return 0 };
-            if dashing || aim == from || cheb(end.at[z], end.at[1 - z]) > self.fly + 1 {
-                return 0;
+        let mut cost = [[i32::MIN; ((2 * NEAR + 1) * (2 * NEAR + 1)) as usize]; 2];
+        let hit = |damage: i32, z: usize| if runs[z] { powered(e, dealt(e, damage)) } else { dealt(e, damage) };
+        let mut standing = |z: usize, p: P, dashing: bool| -> i32 {
+            let zone = if cheb(p, map.center) > s.zone_radius { e.rules.zone.damage_base + e.rules.zone.damage_step * s.fighters[who[z]].ticks_outside.div_euclid(e.rules.zone.damage_step_ticks) } else { 0 };
+            if dashing {
+                return zone;
             }
-            if !first_flight(&e.rules, &e.map, k, end.at[z], [aim[0] - from[0], aim[1] - from[1]], end.at[1 - z]) {
-                return 0;
+            let c = &mut cost[z][((p[1] - start[z][1] + NEAR) * (2 * NEAR + 1) + p[0] - start[z][0] + NEAR) as usize];
+            if *c == i32::MIN {
+                *c = zone
+                    + harm[z].iter().filter(|h| h.0.contains(&p)).map(|h| hit(h.1, 1 - z)).sum::<i32>()
+                    + s.areas().iter().filter(|a| a.owner as usize == who[1 - z] && a.explodes_tick == s.tick && map.in_blast(a.pos, a.radius, p)).map(|a| hit(a.damage, 1 - z)).sum::<i32>();
             }
-            let d = dealt(e, e.rules.attacks[k].damage);
-            if end.powered[z] {
-                powered(e, d)
-            } else {
-                d
-            }
+            *c
         };
-        let mut gains = Vec::with_capacity(ours.len() * theirs.len());
-        for (i, sa) in &oa {
-            for (j, sb) in &ob {
-                let end = &ends[i * bb.len() + j];
-                let mut hp = end.hp;
-                if sa.is_some() || sb.is_some() {
-                    let from = &ends[na[*i] * bb.len() + nb[*j]].at;
-                    hp[1] -= takes(*sa, end, from[0], 0, dashes(&bb[*j]));
-                    hp[0] -= takes(*sb, end, from[1], 1, dashes(&ba[*i]));
+        let dashes = |b: &Body| matches!(b.go, Go::Dash(_));
+        let hp = [s.fighters[us].hp, s.fighters[them].hp];
+        let mut steps = 0;
+        let mut ends: Vec<End> = Vec::with_capacity(ba.len() * bb.len());
+        // where a pair of moves alone brings both, and whether a pad is taken on the way
+        let mut feet: Vec<([P; 2], bool)> = Vec::with_capacity(ba.len() * bb.len());
+        for (i, a) in ba.iter().enumerate() {
+            for (j, b) in bb.iter().enumerate() {
+                let (at, pad) = if plain && (a.bare != i || b.bare != j) {
+                    feet[a.bare * bb.len() + b.bare]
+                } else if plain {
+                    let mut go = [Go::Stay; 2];
+                    let mut from = [start[0]; 2];
+                    (go[us], go[them], from[us], from[them]) = (a.go, b.go, start[0], start[1]);
+                    let mut pad = false;
+                    let at = walked(&e.rules, map, from, &go, |_, p| pad |= pads.contains(&p));
+                    ([at[us], at[them]], pad || pads.contains(&at[0]) || pads.contains(&at[1]))
+                } else {
+                    (start, true)
+                };
+                feet.push((at, pad));
+                let touch = cheb(at[0], at[1]) == 1 && ((a.burst && !dashes(b)) || (b.burst && !dashes(a)));
+                if pad || touch {
+                    let mut st = *s;
+                    let mut pair = [RawTurn::IDLE; 2];
+                    pair[us] = a.turn;
+                    pair[them] = b.turn;
+                    e.step(&mut st, &pair);
+                    steps += 1;
+                    // a buff that ran this tick shows before it or after it
+                    let power = |i: usize| s.fighters[i].power_until != NO_BUFF || st.fighters[i].power_until != NO_BUFF;
+                    ends.push(End { hp: [st.fighters[us].hp, st.fighters[them].hp], at: [st.fighters[us].pos, st.fighters[them].pos], powered: [power(us), power(them)] });
+                } else {
+                    ends.push(End { hp: [hp[0] - standing(0, at[0], dashes(a)), hp[1] - standing(1, at[1], dashes(b))], at, powered: runs });
                 }
-                gains.push(hp[0].max(0) - hp[1].max(0) - here);
+            }
+        }
+        // the shots of this tick: aimed from where the shooter's move ended, fired from where a
+        // push left it; a dashing fighter cannot be hit. What each takes against every body of
+        // the other side; one that takes nothing from any is left out.
+        let mut shots = |z: usize, turns: &mut Vec<RawTurn>, of: &mut Vec<(usize, Shot)>, mine: &[Body], other: &[Body]| -> Vec<i32> {
+            let n = other.len();
+            let mut takes: Vec<i32> = Vec::with_capacity(of.len() * n);
+            let mut kept = 0;
+            for t in 0..of.len() {
+                let (b, shot) = of[t];
+                let from = takes.len();
+                takes.resize(from + n, 0);
+                let mut any = shot.is_none();
+                if let Some((k, aim)) = shot {
+                    let mut last = None;
+                    for (o, body) in other.iter().enumerate() {
+                        let cell = |p: usize, q: usize| if z == 0 { p * bb.len() + q } else { q * bb.len() + p };
+                        let end = &ends[cell(b, o)];
+                        let (me, you) = (end.at[z], end.at[1 - z]);
+                        if dashes(body) || cheb(me, you) > self.fly + 1 {
+                            continue;
+                        }
+                        let moved = ends[cell(mine[b].bare, body.bare)].at[z];
+                        if aim == moved {
+                            continue;
+                        }
+                        let dir = [aim[0] - moved[0], aim[1] - moved[1]];
+                        if last != Some((me, dir)) {
+                            first_tiles(&e.rules, map, k, me, dir, &mut tiles);
+                            last = Some((me, dir));
+                        }
+                        if tiles.contains(&you) {
+                            let d = dealt(e, e.rules.attacks[k].damage);
+                            takes[from + o] = if end.powered[z] { powered(e, d) } else { d };
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    of[kept] = of[t];
+                    turns[kept] = turns[t];
+                    kept += 1;
+                } else {
+                    takes.truncate(from);
+                }
+            }
+            of.truncate(kept);
+            turns.truncate(kept);
+            takes
+        };
+        let ta = shots(0, ours, &mut oa, &ba, &bb);
+        let tb = shots(1, theirs, &mut ob, &bb, &ba);
+        let here = hp[0].max(0) - hp[1].max(0);
+        let mut gains = Vec::with_capacity(ours.len() * theirs.len());
+        for (i, (a, _)) in oa.iter().enumerate() {
+            for (j, (b, _)) in ob.iter().enumerate() {
+                let end = &ends[a * bb.len() + b];
+                gains.push((end.hp[0] - tb[j * ba.len() + a]).max(0) - (end.hp[1] - ta[i * bb.len() + b]).max(0) - here);
             }
         }
         (gains, steps)
+    }
+}
+
+/// what an item in a `Sum` is
+const WALL: u64 = 1;
+const HARM: u64 = 2;
+const PAD: u64 = 3;
+/// the farthest a fighter can go by itself in a tick that `table` has room for
+const NEAR: i32 = 6;
+
+/// Things at tiles, in 128 bits: the same things in any order give the same sum.
+#[derive(Clone, Copy, Default)]
+struct Sum(u64, u64);
+impl Sum {
+    #[inline]
+    fn add(&mut self, what: u64, at: P, v: i32) {
+        let x = what << 56 | ((at[0] + 512) as u64) << 44 | ((at[1] + 512) as u64) << 32 | v as u32 as u64;
+        let a = (x ^ 0x2545_F491_4F6C_DD1D).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let a = (a ^ a >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        let b = (x ^ 0xA076_1D64_78BD_642F).wrapping_mul(0xE703_7ED1_A0B4_28DB);
+        let b = (b ^ b >> 29).wrapping_mul(0x8EBC_6AF0_9C88_C6E3);
+        self.0 = self.0.wrapping_add(a ^ a >> 32);
+        self.1 = self.1.wrapping_add(b ^ b >> 32);
+    }
+    #[inline]
+    fn join(&mut self, o: &Sum) {
+        self.0 = self.0.wrapping_add(o.0);
+        self.1 = self.1.wrapping_add(o.1);
     }
 }
 
