@@ -272,7 +272,7 @@ impl Metal {
         [
             step(0, [n.div_ceil(32), 1, 1], simd),
             step(1, [views.div_ceil(32), 1, 1], simd),
-            step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
+            step(2, [1, views.div_ceil(4), 1], [32, 4, 1]),
             step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
             step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
             step(5, [views, 1, 1], simd),
