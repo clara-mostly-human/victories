@@ -67,6 +67,12 @@ impl<'a> OneTick<'a> {
     /// Most pairs of moves only bring both to a tile, and what a tile costs is worked out once.
     /// The engine plays the pairs where more happens: a repulsor that hits, a pad taken.
     pub fn table(&self, s: &State, x: usize, ours: &mut Vec<RawTurn>, theirs: &mut Vec<RawTurn>) -> (Vec<i32>, u64) {
+        let t = self.play(s, x, ours, theirs);
+        (t.gains(), t.steps)
+    }
+
+    /// `table` before every pair's gain is written out: enough for the floor and the ceiling.
+    pub fn play(&self, s: &State, x: usize, ours: &mut Vec<RawTurn>, theirs: &mut Vec<RawTurn>) -> Tick {
         let (e, map) = (self.e, &self.e.map);
         let (us, them) = (x, 1 - x);
         let kind = |t: &RawTurn| match t.attack {
@@ -270,15 +276,88 @@ impl<'a> OneTick<'a> {
         };
         let ta = shots(0, ours, &mut oa, &ba, &bb);
         let tb = shots(1, theirs, &mut ob, &bb, &ba);
-        let here = hp[0].max(0) - hp[1].max(0);
-        let mut gains = Vec::with_capacity(ours.len() * theirs.len());
-        for (i, (a, _)) in oa.iter().enumerate() {
-            for (j, (b, _)) in ob.iter().enumerate() {
-                let end = &ends[a * bb.len() + b];
-                gains.push((end.hp[0] - tb[j * ba.len() + a]).max(0) - (end.hp[1] - ta[i * bb.len() + b]).max(0) - here);
+        let of = |l: &[(usize, Shot)]| l.iter().map(|k| k.0 as u32).collect();
+        Tick { rows: of(&oa), cols: of(&ob), nb: [ba.len(), bb.len()], hp: ends.iter().map(|k| k.hp).collect(), ta, tb, here: hp[0].max(0) - hp[1].max(0), steps }
+    }
+}
+
+/// One tick played for every pair of bodies (a move, with the repulsor or nothing), and what
+/// each turn's shot takes from each body of the other side.
+pub struct Tick {
+    /// the body of each of our turns, and of theirs
+    rows: Vec<u32>,
+    cols: Vec<u32>,
+    /// bodies: ours, theirs
+    nb: [usize; 2],
+    /// hp of both after the tick before this tick's shots, for each of our bodies against each
+    /// of theirs
+    hp: Vec<[i32; 2]>,
+    /// what our turn takes from each of their bodies, and theirs from each of ours
+    ta: Vec<i32>,
+    tb: Vec<i32>,
+    here: i32,
+    /// the engine ticks it took
+    pub steps: u64,
+}
+
+impl Tick {
+    /// Every pair's gain, row by row.
+    pub fn gains(&self) -> Vec<i32> {
+        let [na, nb] = self.nb;
+        let mut gains = Vec::with_capacity(self.rows.len() * self.cols.len());
+        for (i, a) in self.rows.iter().enumerate() {
+            for (j, b) in self.cols.iter().enumerate() {
+                let hp = &self.hp[*a as usize * nb + *b as usize];
+                gains.push((hp[0] - self.tb[j * na + *a as usize]).max(0) - (hp[1] - self.ta[i * nb + *b as usize]).max(0) - self.here);
             }
         }
-        (gains, steps)
+        gains
+    }
+
+    /// The best of our turns' least gains, and the least of their turns' most: against one
+    /// turn, the best answer among the turns of one body is the one that takes the most.
+    pub fn bounds(&self) -> (i32, i32) {
+        let [na, nb] = self.nb;
+        // what the best turn of each body takes from each body of the other side (-1: the
+        // body has no turn left)
+        let most = |of: &[u32], takes: &[i32], n: usize, m: usize| {
+            let mut out = vec![-1i32; n * m];
+            for (t, b) in of.iter().enumerate() {
+                let to = &mut out[*b as usize * m..(*b as usize + 1) * m];
+                for (o, v) in to.iter_mut().zip(&takes[t * m..(t + 1) * m]) {
+                    *o = (*o).max(*v);
+                }
+            }
+            out
+        };
+        let (ma, mb) = (most(&self.rows, &self.ta, na, nb), most(&self.cols, &self.tb, nb, na));
+        let mut floor = i32::MIN;
+        for (i, a) in self.rows.iter().enumerate() {
+            let a = *a as usize;
+            let mut least = i32::MAX;
+            for b in 0..nb {
+                let t = mb[b * na + a];
+                if t >= 0 {
+                    let hp = &self.hp[a * nb + b];
+                    least = least.min((hp[0] - t).max(0) - (hp[1] - self.ta[i * nb + b]).max(0));
+                }
+            }
+            floor = floor.max(least);
+        }
+        let mut ceiling = i32::MAX;
+        for (j, b) in self.cols.iter().enumerate() {
+            let b = *b as usize;
+            let mut best = i32::MIN;
+            for a in 0..na {
+                let t = ma[a * nb + b];
+                if t >= 0 {
+                    let hp = &self.hp[a * nb + b];
+                    best = best.max((hp[0] - self.tb[j * na + a]).max(0) - (hp[1] - t).max(0));
+                }
+            }
+            ceiling = ceiling.min(best);
+        }
+        (floor - self.here, ceiling - self.here)
     }
 }
 
@@ -421,6 +500,10 @@ mod tests {
             let (mut ours, mut theirs) = (turns(e, s, 0), turns(e, s, 1));
             let (g, _) = OneTick::new(e).table(s, 0, &mut ours, &mut theirs);
             assert_eq!(g, played(e, s, 0, &ours, &theirs), "tick {} of {}", s.tick, e.map.name);
+            let (nr, nc) = (ours.len(), theirs.len());
+            let lo = (0..nr).map(|i| *g[i * nc..(i + 1) * nc].iter().min().unwrap()).max().unwrap();
+            let hi = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).min().unwrap();
+            assert_eq!(OneTick::new(e).play(s, 0, &mut ours, &mut theirs).bounds(), (lo, hi));
             n += g.len();
         });
         assert!(n > 100_000, "{n}");
