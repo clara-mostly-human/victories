@@ -1,8 +1,8 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over;
-//!          else a way of `speed`, such as 2t8h128w2048n512.
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25;
+//!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one.
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
 //! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
 //! A line a game as it ends (GAME, twice its start's number and one more with the seats swapped, A's points, how much more hp A had
@@ -20,7 +20,7 @@ fn main() {
     use victris_engine::{Engine, RawTurn, State};
     use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead};
     use victris_gpusearch::ocean::Ocean;
-    use victris_gpusearch::wave::{WaveHow, Waves};
+    use victris_gpusearch::wave::{Sea, WaveHow, Waves};
     use victris_gpusearch::Tables;
 
     enum Side<'a> {
@@ -36,9 +36,10 @@ fn main() {
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // (a way: a number, then letters with a number each, as `speed` reads them)
     let set = |w: &str, c: char, or: u32| w.split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("a number in a way"));
-    let mut by: Vec<Side> = a[5..].iter().map(|w| match w.strip_prefix('w') {
+    let times: Vec<Duration> = a[5..].iter().map(|w| w.split_once('@').map_or(think, |(_, v)| Duration::from_millis(v.parse().expect("ms")))).collect();
+    let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.strip_prefix('w') {
         Some(_) => {
-            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), ..WaveHow::with_room(rooms[0]) };
+            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 0), share: set(w, 's', 5) as f32 / 100.0, ..WaveHow::with_room(rooms[0]) };
             Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
         }
         None => {
@@ -72,6 +73,36 @@ fn main() {
         };
         (root, lines, (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3)
     };
+    // PLAY_SEATS=40:300: no games, but what each search thinks of so many positions after so many ms, and of the same ones with the two
+    // fighters exchanged. The two have to be opposite: what they come to together is how much the search leans to the first fighter.
+    if let Some((many, long)) = std::env::var("PLAY_SEATS").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<usize>().unwrap(), Duration::from_millis(b.parse::<u64>().unwrap())))) {
+        let game = victris_gpusearch::game::game(&e, &net, cfg, 4 * many);
+        let mut all = vec![Vec::new(); by.len()];
+        for k in 0..many {
+            let s = game[4 * k + 1].0;
+            let mut t = s;
+            t.fighters.swap(0, 1);
+            for p in &mut t.projectiles { p.owner = 1 - p.owner; }
+            for p in &mut t.areas { p.owner = 1 - p.owner; }
+            let mut line = format!("{k}:");
+            for (p, q) in by.iter_mut().enumerate() {
+                let v = [&s, &t].map(|s| {
+                    let l = ask(q, None, s, long).1;
+                    (match q { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value() } as f64, l)
+                });
+                all[p].push((v[0].0 + v[1].0) / 2.0);
+                line += &format!("  {} {:.4} and {:.4} ({} lines)", a[5 + p], v[0].0, v[1].0, v[0].1);
+            }
+            println!("{line}");
+        }
+        for (p, v) in all.iter().enumerate() {
+            let n = v.len() as f64;
+            let m = v.iter().sum::<f64>() / n;
+            let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0)).sqrt();
+            println!("{} leans to the first fighter by {m:+.4} +- {:.4}, more than 0 in {} of {}", a[5 + p], 1.96 * sd / n.sqrt(), v.iter().filter(|x| **x > 0.0).count(), v.len());
+        }
+        return;
+    }
     // PLAY_LOOK=20:2000: no games, but what both choose at so many positions of one, with a new tree and with one kept from the tick
     // before, held against B's choice after so many ms: how much of the lines of each fighter goes to other turns, and the value.
     if let Some((ticks, long)) = std::env::var("PLAY_LOOK").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<u64>().unwrap()))) {
@@ -127,33 +158,87 @@ fn main() {
         for (i, a) in all.iter().enumerate() { println!("{}: {:.3} of the lines elsewhere, value off by {:.3}, {:.0} lines", ["A new", "A kept", "B new", "B kept"][i], a[0], a[1], a[2]); }
         return;
     }
+    // PLAY_JUDGE=6:1500 and more searches named after B: every sixth move each of those looks at the position with a new tree for so
+    // many ms and tells what the turns of A and of B give up against its own choice (its means), and what the two think the position is
+    // worth for the one who is A.
+    let judged = std::env::var("PLAY_JUDGE").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<u32>().unwrap(), Duration::from_millis(b.parse::<u64>().unwrap()))));
+    let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f32) { match by { Side::Waves(w) => (w.root(), w.value()), Side::Flow(f, _) => (f.root(), f.value()) } };
+    let say = std::env::var("PLAY_SAY").ok().map(|v| v.parse::<f64>().unwrap());
+    let anew = std::env::var_os("PLAY_NEW").is_some();
     let mut got = Vec::new();
     for k in first..first + pairs {
         let mut both = 0.0;
         for swap in 0..2 {
             let (mut s, mut rng) = (e.new_match(9000 + k as i64), Rng::new(177 + k as u64));
             let (mut before, mut moves, mut lines, mut late): (Option<State>, u32, [f64; 2], [f64; 2]) = (None, 0, [0.0; 2], [0.0; 2]);
+            let mut sums = vec![[0f64; 6]; by.len()];
             while s.result.is_none() {
                 let mut pair = [RawTurn::IDLE; 2];
                 if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
                     moves += 1;
-                    for (p, q) in by.iter_mut().enumerate() {
+                    let mut lines_of = [0f64; 2];
+                    for (p, q) in by.iter_mut().take(2).enumerate() {
                         let seat = p ^ swap;
-                        let (root, l, ms) = ask(q, before.as_ref(), &s, think);
+                        let (root, l, ms) = ask(q, before.as_ref(), &s, times[p]);
+                        lines_of[p] = l as f64;
+                        // PLAY_SAY=0.3 in the environment: a move with fewer lines than that part of the ones before it on average is told
+                        if say.is_some_and(|f| moves > 1 && (l as f64) < f * lines[p] / (moves - 1) as f64) {
+                            let how = match q {
+                                Side::Waves(w) => { let t = w.told(); format!("moved {:?}, {:?}", w.moved, t) }
+                                Side::Flow(..) => String::new(),
+                            };
+                            println!("FEW {} tick {} {}: {l} new lines on top of {}, {ms:.1} ms late; {how}", 2 * k + swap, s.tick, ["A", "B"][p], root[0].iter().map(|t| t.1 as u64).sum::<u64>() - l as u64);
+                        }
                         (lines[p], late[p]) = (lines[p] + l as f64, late[p].max(ms));
                         pair[seat] = pick(&root[seat], if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);
                     }
+                    // (memory that nothing asked for a second is not at hand any more)
+                    for q in by.iter_mut().skip(2) { match q { Side::Waves(w) => w.sea.stay_ready(), Side::Flow(f, _) => f.chip.stay_ready() } }
+                    if let Some((_, long)) = judged.filter(|j| s.tick >= 12 && moves % j.0 == 0) {
+                        let sign = [1.0, -1.0][swap] as f64;
+                        let own = [0, 1].map(|p| worth(&mut by[p]).1 as f64 * sign);
+                        let mut odd = String::new();
+                        let mut line = format!("JUDGE {} tick {} hp {} {}, A thinks {:.3}, B {:.3};", 2 * k + swap, s.tick, s.fighters[swap].hp, s.fighters[1 - swap].hp, own[0], own[1]);
+                        for j in 2..by.len() {
+                            ask(&mut by[j], None, &s, long);
+                            let (root, v) = worth(&mut by[j]);
+                            let v = v as f64 * sign;
+                            let gave = [0, 1].map(|p| {
+                                let l = &root[p ^ swap];
+                                if !(s.fighters[p ^ swap].alive && s.fighters[p ^ swap].state == FState::Idle) { return (0.0, 1.0); }
+                                let (best, all) = (l.iter().max_by_key(|t| t.1).unwrap(), l.iter().map(|t| t.1 as f64).sum::<f64>());
+                                let gave = l.iter().find(|t| t.0 == pair[p ^ swap]).map_or((9.0, 0.0), |t| ((best.2 - t.2) as f64, t.1 as f64 / all));
+                                // (a move it thinks little of: what the one who played it had for it and for the judge's own)
+                                if gave.1 < 0.05 && gave.0 > 0.004 {
+                                    let own = worth(&mut by[p]).0;
+                                    let (o, had) = (&own[p ^ swap], lines_of[p]);
+                                    let say = |t: &RawTurn| o.iter().position(|u| u.0 == *t).map_or("not on its list".into(), |i| format!("{} lines at {:.4}, {i} of {}, by the judge {:?}", o[i].1, o[i].2, o.len(), l.iter().find(|u| u.0 == *t).map(|u| (u.1, u.2))));
+                                    odd += &format!("\n   {} had {} lines, {had:.0} of them new; played {:?}: {}; the judge's {:?}: {}", ["A", "B"][p], o.iter().map(|t| t.1 as u64).sum::<u64>(), pair[p ^ swap], say(&pair[p ^ swap]), best.0, say(&best.0));
+                                }
+                                gave
+                            });
+                            line += &format!(" {}: {v:.3}, A gives up {:.4} (has {:.2}), B {:.4} ({:.2});", a[5 + j], gave[0].0, gave[0].1, gave[1].0, gave[1].1);
+                            for (t, x) in sums[j].iter_mut().zip([1.0, gave[0].0, gave[1].0, own[0] - v, own[1] - v, (own[0] - v).abs() - (own[1] - v).abs()]) { *t += x; }
+                        }
+                        println!("{line}{odd}");
+                    }
                 } else {
                     // (nobody can do anything this tick: the trees go along)
-                    for q in &mut by { ask(q, before.as_ref(), &s, Duration::ZERO); }
+                    if !anew {
+                    for q in by.iter_mut().take(2) { ask(q, before.as_ref(), &s, Duration::ZERO); }
+                    }
                 }
-                before = Some(s);
+                // (PLAY_NEW in the environment: a new tree for every move)
+                before = if anew { None } else { Some(s) };
                 e.step(&mut s, &pair);
             }
             let z = outcome(&s).unwrap_or(0.0) as f64;
             let points = (1.0 + if swap == 0 { z } else { -z }) / 2.0;
             let each = lines.map(|l| l / moves.max(1) as f64);
             println!("GAME {} {points} {} ticks {} lines {:.0} {:.0} late {:.1} {:.1}", 2 * k + swap, (s.fighters[swap].hp - s.fighters[1 - swap].hp).clamp(-100, 100), s.tick, each[0], each[1], late[0], late[1]);
+            for (j, t) in sums.iter().enumerate().filter(|t| t.1[0] > 0.0) {
+                println!("JUDGED {} by {}: {} moves, A gives up {:.4} a move, B {:.4}; A thinks {:+.4} more of A's place than the judge, B {:+.4}; A is off by {:+.4} more", 2 * k + swap, a[5 + j], t[0], t[1] / t[0], t[2] / t[0], t[3] / t[0], t[4] / t[0], t[5] / t[0]);
+            }
             both += points / 2.0;
         }
         got.push(both);

@@ -107,6 +107,7 @@ struct WCfg {
     uint known_mask, kid_mask, round;
     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
     uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
+    uint fill;                    // 1: lines that a pair of turns has no room for go to other pairs; 0: there are fewer of them
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -646,41 +647,47 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
         EACH for (uint r = 0; r < R; r++) sum += simd_sum(vu(add[2 * r + o]));
         got[o] = max(sum, 1u);
     }
+    // The turns of fighter `o` are gone through one after another, and what a pair has no room for goes to other turns of the other
+    // one, who answers worse for it. So the two take turns at that, or the search would lean to one of them.
+    uint o = given ? 0 : ((t.N->now + I.way) & 1), z = 1 - o;
     vf before[R];
-    float all = (float)got[1];
+    float all = (float)got[z];
     {
         uint sum = 0;
         EACH for (uint r = 0; r < R; r++) {
-            vu a = vu(add[2 * r + 1]);
+            vu a = vu(add[2 * r + z]);
             before[r] = to_f(simd_prefix_exclusive_sum(a) + vu(sum));
             sum += simd_sum(a);
         }
     }
     uint parts = parts_of(q), row = 0;
     EACH for (uint r = 0; r < R; r++) {
-        uint left = LANE_BITS(add[2 * r] > vf(0.0f));
+        uint left = LANE_BITS(add[2 * r + o] > vf(0.0f));
         while (left != 0) {
             uint i = ctz(left);
             left &= left - 1;
             if ((row++ & (parts - 1)) != part) continue;
-            float lines = share_out(add[2 * r], i), off = frac(0.618034f * (float)i + salt);
-            vu many[R];
+            float lines = share_out(add[2 * r + o], i), off = frac(0.618034f * (float)i + salt);
+            vu many[R], one = vu(32 * r + i);
             Pairs p[R];
             uint lost = 0;
             EACH for (uint s = 0; s < R; s++) {
-                vf a = vf(lines) * before[s] / vf(all) + vf(off), b = vf(lines) * (before[s] + add[2 * s + 1]) / vf(all) + vf(off);
+                vf a = vf(lines) * before[s] / vf(all) + vf(off), b = vf(lines) * (before[s] + add[2 * s + z]) / vf(all) + vf(off);
                 many[s] = vu(floor(b) - floor(a));
                 no_pairs(p[s]);
                 if (!lanes_any(many[s] > vu(0u))) continue;
-                look_up(t, node, vu(32 * r + i), me + vu(32 * s), many[s] > vu(0u), p[s]);
+                look_up(t, node, o == 0 ? one : me + vu(32 * s), o == 0 ? me + vu(32 * s) : one, many[s] > vu(0u), p[s]);
                 lost += simd_sum(select(vu(0u), many[s] - p[s].room, many[s] > p[s].room));
             }
-            if (lost != 0) {
+            if (lost != 0 && t.C->fill == 0) {
+                EACH for (uint s = 0; s < R; s++) many[s] = select(many[s], p[s].room, many[s] > p[s].room);
+                ONE_LANE aadd(&t.N->capped, lost);
+            } else if (lost != 0) {
                 // some have no room for all that would come: the others that lines of this wave were meant for take them, the first ones first
                 uint at = 0;
                 EACH for (uint s = 0; s < R; s++) {
-                    vb wanted = add[2 * s + 1] > vf(0.0f);
-                    look_up(t, node, vu(32 * r + i), me + vu(32 * s), wanted && many[s] == vu(0u), p[s]);
+                    vb wanted = add[2 * s + z] > vf(0.0f);
+                    look_up(t, node, o == 0 ? one : me + vu(32 * s), o == 0 ? me + vu(32 * s) : one, wanted && many[s] == vu(0u), p[s]);
                     vu more = select(vu(0u), p[s].room - many[s], many[s] < p[s].room && (wanted || many[s] > vu(0u)));
                     more = select(more, vu(lost), more > vu(lost));
                     vu from = simd_prefix_exclusive_sum(more) + vu(at);
@@ -689,7 +696,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
                 }
                 if (at < lost) ONE_LANE aadd(&t.N->capped, lost - at);
             }
-            EACH for (uint s = 0; s < R; s++) go_on(t, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many[s], p[s], deeper, m);
+            EACH for (uint s = 0; s < R; s++) go_on(t, item, I.way, node, at0, at1, o == 0 ? one : me + vu(32 * s), o == 0 ? me + vu(32 * s) : one, many[s], p[s], deeper, m);
         }
     }
 }
