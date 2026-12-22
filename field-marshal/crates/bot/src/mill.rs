@@ -22,7 +22,7 @@ pub(crate) use index::soon;
 use crate::feed::class_of_work;
 use crate::flight::Rays;
 use crate::onetick::{Cache, Worth};
-use crate::window::Window;
+use crate::window::{counts, Window, KILL};
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use std::cell::{Cell, RefCell};
@@ -534,7 +534,7 @@ impl<'a> Mill<'a> {
         let mut gpu = LastGpu::open()?;
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
         gpu.make_room(NODES, 1 << 23);
-        (gpu.tiles, gpu.depth) = (p.tiles > 0, p.depth);
+        (gpu.tiles, gpu.depth, gpu.kill) = (p.tiles > 0, p.depth, KILL.load(std::sync::atomic::Ordering::Relaxed));
         if p.rounds > 0 {
             gpu.duo_room(NODES, 12 * p.duos);
         }
@@ -1136,7 +1136,7 @@ impl<'a> Mill<'a> {
         if let Some(v) = much {
             return self.put_worth(u, v);
         }
-        let lead = |s: &State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
+        let lead = |s: &State| counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp);
         u.g = (lead(&s) - lead(&was)) as i16;
         if s.result.is_some() {
             return if deep { self.put_worth(u, u.g as f64) } else { self.fill(u, 0.0) };
@@ -1599,7 +1599,7 @@ mod tests {
                 for l in &lines {
                     let (e, s) = &part[l.node as usize];
                     let win = Window::new(e);
-                    let lead = |s: &victris_engine::State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
+                    let lead = |s: &victris_engine::State| counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp);
                     for k in 0..l.cells as usize {
                         let c = back.cell(first + k);
                         let (a, b) = if l.theirs { (k, l.turn as usize) } else { (l.turn as usize, k) };

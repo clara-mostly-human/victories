@@ -178,6 +178,8 @@ pub struct GRules {
     pub gun: i32,
     /// how many shots a side can have fired by the end of the longest solve
     pub hits: i32,
+    /// what a kill is worth on top of the hp it takes, and dying costs
+    pub kill: i32,
     /// where each shot attack's sweep table starts in the shared sweep buffer (-1: none)
     pub sweep_off: [i32; 4],
 }

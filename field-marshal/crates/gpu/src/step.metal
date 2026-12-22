@@ -134,6 +134,7 @@ struct GRules {
     int w, h, cx, cy, n_pads;
     int pad_x[NPADS], pad_y[NPADS], pad_kind[NPADS];
     int walls_off, los_off, gun, hits;   // (hits: how many shots a side can have fired by the end of the longest solve)
+    int kill;   // what a kill is worth on top of the hp it takes, and dying costs (`window::KILL`)
     int sweep_off[NATK];
 };
 
@@ -1010,9 +1011,9 @@ inline void hadd(thread Hsh& h, long xv) {
 }
 inline int iclamp(int v, int lo, int hi) { return imax_(lo, imin_(hi, v)); }
 
-inline int lead(thread const TState& s, int x) {
-    return imax_(s.f[x].hp, 0) - imax_(s.f[1 - x].hp, 0);
-}
+// What a fighter with `hp` left counts for (`window::counts`).
+inline int counts(constant GRules& R, int hp) { return hp > 0 ? hp : -R.kill; }
+inline int lead(thread const Ctx& c, int x) { return counts(*c.R, c.s.f[x].hp) - counts(*c.R, c.s.f[1 - x].hp); }
 
 inline void parts(thread const TState& s, int r, thread GOut& o) {
     Hsh h = {0x243F6A8885A308D3UL, 0x13198A2E03707344UL};
@@ -1152,12 +1153,12 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
     o.k_lo = 0;
     for (int k = 0; k < 16; k++) o.c[k] = 0;
     if (c.flags == 0) {
-        int before = lead(c.s, x);
+        int before = lead(c, x);
         Turn t0 = decode(c, q.t0);
         Turn t1 = decode(c, q.t1);
         if (c.flags == 0 && (mode & 2) == 0) step(c, t0, t1, mode);
         if (c.flags == 0) {
-            o.g = lead(c.s, x) - before;
+            o.g = lead(c, x) - before;
             if ((q.meta >> 16) & 1) {
                 // lead only: no fingerprint, and only the gain and flags are written
                 outs[gid].g = o.g;

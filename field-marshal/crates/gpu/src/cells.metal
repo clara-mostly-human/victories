@@ -266,7 +266,7 @@ inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLoo
         }
         on[i] = 1u << to;
         if (best < stay && l.meet) return false;
-        lost[i] = imin_(best, f.hp);
+        lost[i] = best < f.hp ? best : f.hp + c.R->kill;
     }
     gain = lost[1 - x] - lost[x];
     return true;
@@ -435,6 +435,7 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
         int2 v = turned(t, s.f[1 - x].px - s.f[x].px, s.f[1 - x].py - s.f[x].py);
         hadd(h, (long)((ulong)(long)(v.x + 512) << 16 | (ulong)(long)(v.y + 512)));
     }
+    bool dies = false;
     for (int z = 0; z < 2; z++) {
         int i = z == 0 ? x : 1 - x, o = 1 - i;
         thread Near& a = both[z];
@@ -482,7 +483,9 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
         hadd(h, (long)(v | (ulong)runs << 25 | hp << 30 | (ulong)(long)wide << 40 | (ulong)(f.alive != 0) << 50 | (ulong)(f.invulnerable != 0) << 51));
         hadd(h, (long)a.sum.a);
         hadd(h, (long)a.sum.b);
+        dies = dies || f.hp <= most;
     }
+    if (dies && c.R->kill != 0) hadd(h, (long)(7UL << 56 | (ulong)(uint)c.R->kill));
     return h;
 }
 
@@ -1030,7 +1033,7 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     o.floor[0] = 0;
     o.floor[1] = 0;
     o.what = C_CPU;
-    int before = lead(c.s, x);
+    int before = lead(c, x);
     uint t[2], run = first_turn(ln) + gid - ln.first, stay = ln.turn & 0x3FFFFFFF;
     bool theirs = (ln.turn >> 31) != 0;
     t[x] = codes[q.codes[0] + (theirs ? run : stay)];
@@ -1088,7 +1091,7 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
             step(c, t0, t1, 0);
         }
     }
-    int here = lead(c.s, x);
+    int here = lead(c, x);
     o.g = (short)(here - before);
     if (c.flags != 0) {
         o.v = c.flags;

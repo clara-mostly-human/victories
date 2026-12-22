@@ -235,6 +235,7 @@ struct Last {
     device const GTurn* turns;
     device const GEnd* ends;
     device const uint2* hits;
+    constant GRules* R;
     int hurt[2];
     uint nt[2];
 };
@@ -247,7 +248,7 @@ inline int tick_gain(thread const Last& l, uint i, uint j) {
     int us = end.hp[0], them = end.hp[1];
     if ((l.hits[q.first[0] + i][b >> 5] >> (b & 31)) & 1) them = imax_(them - l.hurt[end.powered & 1], 0);
     if ((l.hits[q.first[1] + j][a >> 5] >> (a & 31)) & 1) us = imax_(us - l.hurt[(end.powered >> 1) & 1], 0);
-    return imax_(us, 0) - imax_(them, 0);
+    return counts(*l.R, us) - counts(*l.R, them);
 }
 
 // The tiles a mix of side `z` (turns `on`, `odds`) is on, as `tiles_put` has them, where a hit there could give
@@ -268,10 +269,10 @@ inline uint tiles_mixed(thread const Last& l, uint z, thread const uint* on, thr
                 if (go == 0) {
                     int own = end.hp[1 - z];
                     if ((l.hits[q.first[z] + on[j]][a >> 5] >> (a & 31)) & 1) own -= l.hurt[(end.powered >> z) & 1];
-                    s += odds[j] * (float)(imax_(own, 0) - imax_(end.hp[z], 0));
+                    s += odds[j] * (float)(counts(*l.R, own) - counts(*l.R, end.hp[z]));
                     continue;
                 }
-                float hit = odds[j] * (float)(hits * l.hurt[(end.powered >> (1 - z)) & 1]);
+                float hit = odds[j] * (float)(counts(*l.R, end.hp[z]) - counts(*l.R, end.hp[z] - hits * l.hurt[(end.powered >> (1 - z)) & 1]));
                 if (bodies[q.bodies[z] + b].dash) continue;
                 if (hit <= left) {
                     left -= hit;
@@ -367,6 +368,7 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
     l.turns = turns;
     l.ends = ends;
     l.hits = hits;
+    l.R = &R;
     l.hurt[0] = R.gun >= 0 ? shot_damage(R, R.gun, false) : 0;
     l.hurt[1] = R.gun >= 0 ? shot_damage(R, R.gun, true) : 0;
     l.nt[0] = q.first[1] - q.first[0];

@@ -32,10 +32,16 @@ pub(super) type Far = (P, [i32; LONG]);
 pub(super) struct Way {
     pub(super) on: On,
     path: Option<Vec<u32>>,
+    fires: bool,
 }
 impl Way {
     pub(super) fn known(&self) -> bool {
         self.path.is_some()
+    }
+    /// Is there a shot? Not when it is aimed at the tile its fighter ends the tick on (against some turns of the
+    /// other only): that is the move alone, and the gun stays ready.
+    pub(super) fn fires(&self) -> bool {
+        self.fires
     }
     /// Those of its tiles that are in `on`.
     pub(super) fn touch<'a>(&'a self, on: &'a On) -> Option<impl Iterator<Item = u32> + 'a> {
@@ -225,12 +231,12 @@ impl Mill<'_> {
         let dir = [(a >> 6 & 255) as i32 - 64 - from[0], (a >> 14 & 255) as i32 - 64 - from[1]];
         if dir == [0, 0] {
             // (it is no shot: the move alone)
-            return Way { on, path: Some(path) };
+            return Way { on, path: Some(path), fires: false };
         }
         let ticks = q.d as usize;
         match q.e.rules.attacks.get((a >> 3 & 7) as usize).map(|a| &a.kind) {
             Some(AttackKind::Projectile { range: None, speed, bounces, .. }) => {
-                let Some(rays) = far_rays(*speed) else { return Way { on: [!0; LONG], path: None } };
+                let Some(rays) = far_rays(*speed) else { return Way { on: [!0; LONG], path: None, fires: true } };
                 let mut s = Shot::fired(from, dir, *bounces);
                 for t in 0..ticks {
                     match s.tick(rays, &q.e.map, |p| {
@@ -245,13 +251,13 @@ impl Mill<'_> {
                         Tick::Ends => break,
                         Tick::Unknown => {
                             on[t..].fill(!0);
-                            return Way { on, path: None };
+                            return Way { on, path: None, fires: true };
                         }
                     }
                 }
-                Way { on, path: Some(path) }
+                Way { on, path: Some(path), fires: true }
             }
-            _ => Way { on: [!0; LONG], path: None },
+            _ => Way { on: [!0; LONG], path: None, fires: true },
         }
     }
 

@@ -322,6 +322,8 @@ pub struct LastGpu {
     /// even when their worth is known; and how many ticks the longest solve has
     pub tiles: bool,
     pub depth: u32,
+    /// what a kill is worth on top of the hp it takes (of the worlds told of from now on)
+    pub kill: i32,
     /// how far the tables for lists of turns go (`twos`)
     pub(crate) twos: usize,
 }
@@ -344,7 +346,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, depth: 1, twos: 0 })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, kill: 0, depth: 1, twos: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {
@@ -382,6 +384,7 @@ impl LastGpu {
         if let (Ok(mut g), true) = (g_rules(e, self.walls.len() as i32, self.los.len() as i32), guns <= 1 && slow && small && self.rules.len() < 127) {
             g.sweep_off = [-1; 4];
             let cooldown = e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. })).map_or(1, |a| a.cooldown.max(1));
+            g.kill = self.kill;
             g.hits = 1 + (self.depth.max(1) as i32 - 1) / cooldown;
             for (i, a) in e.rules.attacks.iter().enumerate() {
                 if let AttackKind::Projectile { range, speed, .. } = a.kind {

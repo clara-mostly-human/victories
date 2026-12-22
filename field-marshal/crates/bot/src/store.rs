@@ -42,6 +42,10 @@ impl Sym {
         let m = &self.0;
         [m[0] * p[0] + m[1] * p[1], m[2] * p[0] + m[3] * p[1]]
     }
+    /// A number of its own for each.
+    pub fn id(&self) -> u8 {
+        self.0.iter().fold(0, |a, v| a * 3 + (v + 1) as u8)
+    }
     /// From the picture back to the map.
     pub fn back(&self) -> Sym {
         let m = &self.0;

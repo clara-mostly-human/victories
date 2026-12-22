@@ -1659,7 +1659,8 @@ impl<'a> Mill<'a> {
                     let ways = &rests[j].as_ref().unwrap().0;
                     let mine = &ways[i];
                     for (a, p, on) in &proofs[j] {
-                        if p.most >= val {
+                        // (without a shot its gun stays ready: what a move with a shot comes to says nothing of it)
+                        if p.most >= val || !mine.fires() {
                             continue;
                         }
                         // (a hit less is never better, but where the game ends before the one who fires is healed.

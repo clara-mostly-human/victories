@@ -145,21 +145,20 @@ inline void table_put(device ulong4* table, uint mask, ulong a, ulong b, ulong v
 
 // One of last ticks, with its floors and the tiles each side's answer rests on (`Cache::get`).
 inline void last_put(device ulong4* table, uint mask, ulong a, ulong b, ulong v, int lo, int hi, uint2 on) {
-    #define SHORT7(f) ((ulong)(uint)(iabs_(f) < 64 ? (f) : -64) & 127)
+    #define SHORT7(f) ((ulong)(uint)clamp(f, -64, 63) & 127)
     ulong l = SHORT7(lo) << 7 | SHORT7(hi) | (ulong)on.x << 14 | (ulong)on.y << 39;
     table[a & (ulong)mask] = ulong4(a ^ v, b ^ rotl(l, 17) ^ v, v, l);
 }
 
 // The tiles body `b` of side `z` is on against each body of the other side, as `tiles_put` has them.
 // `most`: what the other side gets at most; `hurt`: what one more shot of it takes.
-inline uint tiles_of(device const GGame& q, device const GBody* bodies, device const GEnd* ends, uint z, uint b, int2 from, int most, thread const int* hurt) {
+inline uint tiles_of(device const GGame& q, device const GBody* bodies, device const GEnd* ends, constant GRules& R, uint z, uint b, int2 from, int most, thread const int* hurt) {
     if (bodies[q.bodies[z] + b].dash) return 0;
     uint m = 0, n = q.nb[1 - z];
     for (uint a = 0; a < n; a++) {
         device const GEnd& end = ends[q.ends + (z == 0 ? b * q.nb[1] + a : a * q.nb[1] + b)];
         // (where that is so bad for the other that a hit more does not make up for it, it does not matter)
-        int own = imax_(end.hp[1 - z], 0) - imax_(end.hp[z], 0);
-        if (own + hurt[(end.powered >> (1 - z)) & 1] <= most) continue;
+        if (counts(R, end.hp[1 - z]) - counts(R, end.hp[z] - hurt[(end.powered >> (1 - z)) & 1]) <= most) continue;
         uint k = tiles_put((int)end.at[2 * z] - from.x, (int)end.at[2 * z + 1] - from.y);
         if (k == TILES_ALL) return TILES_ALL;
         m |= k;
@@ -218,7 +217,7 @@ kernel void ones_put(constant GRules* worlds [[buffer(0)]],
                     if (b == had) continue;
                     had = b;
                     tried++;
-                    uint m = tiles_of(q, bodies, ends, z, b, int2(f.px, f.py), -want, hurt);
+                    uint m = tiles_of(q, bodies, ends, R, z, b, int2(f.px, f.py), -want, hurt);
                     if (popcount(m) >= best) continue;
                     best = popcount(m);
                     on[z] = m;
