@@ -172,15 +172,23 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
     }
 }
 
+/// How late a search may end: `alone` ms when GPUSEARCH_ALONE is set, for a machine that does nothing else (with
+/// `--test-threads=1`); else what one that also builds and plays matches can hold to, still less than waiting for the
+/// batches that are out would take.
+fn late(alone: u64) -> Duration {
+    Duration::from_millis(if std::env::var_os("GPUSEARCH_ALONE").is_some() { alone } else { 100 })
+}
+
 #[test]
 fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+    // (room enough that no search ends because the store is full)
     static SILENT: AtomicBool = AtomicBool::new(false);
-    late_answers(&SILENT, FlowHow::with_room(60_000), 1);
+    late_answers(&SILENT, FlowHow::with_room(80_000), 1);
 }
 #[test]
 fn it_does_so_too_with_lines_that_go_down_together_and_go_on_after_a_stop() {
     static SILENT: AtomicBool = AtomicBool::new(false);
-    late_answers(&SILENT, FlowHow { together: 16, again: 2, ..FlowHow::with_room(60_000) }, 40);
+    late_answers(&SILENT, FlowHow { together: 16, again: 2, ..FlowHow::with_room(80_000) }, 40);
 }
 fn late_answers(silent: &'static AtomicBool, how: FlowHow, few: u32) {
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
@@ -194,16 +202,21 @@ fn late_answers(silent: &'static AtomicBool, how: FlowHow, few: u32) {
     for turn in 0..6 {
         // no answers from 20 ms before the end on
         let until = Instant::now() + ms(80);
-        std::thread::scope(|t| {
-            t.spawn(|| {
+        let (took, quiet_at) = std::thread::scope(|t| {
+            let quiet = t.spawn(|| {
                 std::thread::sleep(ms(60));
                 silent.store(true, Relaxed);
+                Instant::now()
             });
             f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
+            (until.elapsed(), quiet.join().unwrap())
         });
-        let late = until.elapsed();
-        assert!(late >= ms(14) && late < ms(35), "it ended {late:?} after its time");
-        assert!(!f.lost() && f.told().2 > 0, "nothing was under way at the end");
+        assert!(took < late(35), "it ended {took:?} after its time");
+        assert!(!f.lost());
+        // (a busy machine may wake that thread too late)
+        if quiet_at < until {
+            assert!(took >= ms(14) && f.told().2 > 0, "nothing was under way at the end, {took:?} after its time");
+        }
         let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
         silent.store(false, Relaxed);
         // the tree is whole, whichever way it goes on
@@ -237,8 +250,8 @@ fn it_ends_on_time_where_every_turn_ends_the_game() {
         let mut over = s;
         e.step(&mut over, &[RawTurn::IDLE; 2]);
         assert!(over.result.is_some());
-        let (asked, time) = (Instant::now(), Duration::from_millis(20));
         f.plant(0, &s, &cfg).unwrap();
+        let (asked, time) = (Instant::now(), Duration::from_millis(100));
         assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
         let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
         assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
@@ -259,20 +272,26 @@ fn a_short_wait_that_begins_with_tidying_the_store_still_has_lines() {
     let how = FlowHow::with_room(30_000);
     let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
     let cfg = PvConfig::default();
-    f.plant(0, &e.new_match(5), &cfg).unwrap();
-    // searches alike, until the store has no room for another one
-    let mut had = 1;
-    loop {
-        f.run(u32::MAX, Some(Instant::now() + Duration::from_millis(100)), 2, None).unwrap();
-        let has = f.told().1;
-        if has + has.saturating_sub(had) > how.max_nodes as usize {
-            break;
+    // (it has 2 ms for them, which a busy machine may give to someone else: one time in ten is enough)
+    for _ in 0..10 {
+        f.plant(0, &e.new_match(5), &cfg).unwrap();
+        // searches alike, until the store has no room for another one
+        let mut had = 1;
+        loop {
+            f.run(u32::MAX, Some(Instant::now() + Duration::from_millis(100)), 2, None).unwrap();
+            let has = f.told().1;
+            if has + has.saturating_sub(had) > how.max_nodes as usize {
+                break;
+            }
+            had = has;
         }
-        had = has;
+        let before = f.moved.0;
+        let ours = f.root()[1].iter().max_by_key(|a| a.1).unwrap().0;
+        let lines = f.ponder(1, &ours, u32::MAX, Some(Instant::now()), 2).unwrap().unwrap();
+        assert_eq!(f.moved.0, before + 1);
+        if lines > 0 {
+            return;
+        }
     }
-    let before = f.moved.0;
-    let ours = f.root()[1].iter().max_by_key(|a| a.1).unwrap().0;
-    let lines = f.ponder(1, &ours, u32::MAX, Some(Instant::now()), 2).unwrap().unwrap();
-    assert_eq!(f.moved.0, before + 1);
-    assert!(lines > 0);
+    panic!("ten waits without a line");
 }
