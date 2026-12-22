@@ -58,6 +58,10 @@ fn main() {
             v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9)
         );
     }
+    println!("hp left at the end: A {:.1}, B {:.1} (gap {:+.1})", t.hp[0] as f64 / g, t.hp[1] as f64 / g, (t.hp[0] - t.hp[1]) as f64 / g);
+    if let Some(line) = marshal::storeplay::STATS.line() {
+        println!("{line}");
+    }
     // with `tree_pv_fog_ticks`: how good the guesses at the hidden opponent were
     let gs: Vec<f64> = marshal::policy::PV_GUESS_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64).collect();
     if gs[0] > 0.0 {

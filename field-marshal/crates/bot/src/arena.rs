@@ -24,6 +24,8 @@ pub struct GameResult {
     /// per seat: damage dealt by ranged, area, burst, wall slam; zone damage taken;
     /// bursts thrown (areas); dashes; shots fired; power pads taken; health pads taken
     pub stats: [[u32; 10]; 2],
+    /// hp left at the end, per seat
+    pub hp: [i32; 2],
 }
 
 /// How many turns ARENA_STEPIN replaced (all games of the process).
@@ -401,6 +403,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     }
     out.winner = r.winner.map(|w| (w - 1) as usize);
     out.ticks = r.final_tick + 1;
+    out.hp = [0, 1].map(|i| s.fighters[i].hp.max(0));
     out
 }
 
@@ -415,6 +418,8 @@ pub struct Tally {
     pub sims: u64,
     /// the game statistics of `GameResult::stats`, summed for A and for B
     pub stats: [[u64; 10]; 2],
+    /// hp left at the end, summed for A and for B
+    pub hp: [i64; 2],
 }
 
 impl Tally {
@@ -427,6 +432,7 @@ impl Tally {
         self.mismatches += o.mismatches;
         self.sims += o.sims;
         for x in 0..2 {
+            self.hp[x] += o.hp[x];
             for k in 0..10 {
                 self.stats[x][k] += o.stats[x][k];
             }
@@ -482,8 +488,17 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
                         t.ticks += g.ticks as u64;
                         t.mismatches += g.mismatches;
                         t.sims += g.sims;
+                        // ARENA_GAMES=file: a line a game as it ends (a run cut short is not lost)
+                        if let Some(path) = std::env::var_os("ARENA_GAMES") {
+                            let (a, b) = if swapped { (1, 0) } else { (0, 1) };
+                            let who = match g.winner { None => "draw", Some(w) if w == a => "A", Some(_) => "B" };
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                let _ = std::io::Write::write_all(&mut f, format!("{} {seed} seat {} won {who} ticks {} hp {} {}\n", engines[m].map.name, a + 1, g.ticks, g.hp[a], g.hp[b]).as_bytes());
+                            }
+                        }
                         for seat in 0..2 {
                             let side = if (seat == 0) != swapped { 0 } else { 1 };
+                            t.hp[side] += g.hp[seat] as i64;
                             for k in 0..10 {
                                 t.stats[side][k] += g.stats[seat][k] as u64;
                             }

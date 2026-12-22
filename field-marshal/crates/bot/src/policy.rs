@@ -451,6 +451,27 @@ pub struct Playbook {
     /// Gate only: this bot's own simulation (tracker and search) uses engine 0.23.0's pickups
     /// (`Rules::legacy_pickups`), as every release before the 0.24.0 port did.
     pub engine_023: bool,
+    /// Play from the store of solved positions (`storeplay`): with the opponent in sight and near,
+    /// the stored answer is played; off: none of the `store_*` settings below does anything.
+    pub store_play: bool,
+    /// the store of the fill (read only), and the bot's own, where its live solves go ("": none)
+    pub store_path: String,
+    pub store_own: String,
+    /// where misses are written, a line each ("": nowhere)
+    pub store_misses: String,
+    /// ticks deep: the deepest answer looked up or solved, and the shallowest worth playing
+    pub store_depth: u32,
+    pub store_least: u32,
+    /// only with the opponent within so many tiles (the fill's --maxdist)
+    pub store_dist: i32,
+    /// a position the store does not have: "net" (the learned search), "solve" (here and now, in
+    /// hp over `store_depth` ticks) or "net-end" (every pair of turns of one tick, each worth
+    /// what the network makes of the position it leads to)
+    pub store_miss: String,
+    pub store_solve_ms: u64,
+    /// "store": the answer is played as it is; "net": the learned search's own turn instead where
+    /// it is for certain exactly as good over the answer's ticks
+    pub store_ties: String,
     /// Opening book (part 5): per "<map>/<seat>", the turn to play at a tick when we stand on
     /// the book's tile then (written by `openbook`); off the line, the search decides.
     pub book: std::collections::HashMap<String, Vec<(i32, P, Value)>>,
@@ -674,6 +695,16 @@ impl Default for Playbook {
             tree_pv_nodes: 400_000,
             tree_iters: 0,
             engine_023: false,
+            store_play: false,
+            store_path: String::new(),
+            store_own: String::new(),
+            store_misses: String::new(),
+            store_depth: 3,
+            store_least: 2,
+            store_dist: 6,
+            store_miss: "net".to_string(),
+            store_solve_ms: 400,
+            store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
             tree_quiet: 6,
@@ -866,6 +897,26 @@ impl Playbook {
         }
         if let Some(x) = v.get("engine_023").and_then(Value::as_bool) {
             p.engine_023 = x;
+        }
+        if let Some(x) = v.get("store_play").and_then(Value::as_bool) {
+            p.store_play = x;
+        }
+        for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
+            if let Some(x) = v.get(name).and_then(Value::as_str) {
+                *to = x.to_string();
+            }
+        }
+        if let Some(x) = v.get("store_depth").and_then(Value::as_u64) {
+            p.store_depth = (x as u32).clamp(1, 16);
+        }
+        if let Some(x) = v.get("store_least").and_then(Value::as_u64) {
+            p.store_least = (x as u32).clamp(1, 16);
+        }
+        if let Some(x) = v.get("store_dist").and_then(Value::as_i64) {
+            p.store_dist = x as i32;
+        }
+        if let Some(x) = v.get("store_solve_ms").and_then(Value::as_u64) {
+            p.store_solve_ms = x;
         }
         if let Some(x) = v.get("tree_raw_dir").and_then(Value::as_str) {
             p.tree_raw_dir = x.to_string();
@@ -1980,9 +2031,38 @@ pub struct GuessSeen {
 
 pub fn decide(t: &Tracker, view: &View, pb: &Playbook) -> Decision {
     let started = Instant::now();
-    let d = decide_inner(t, view, pb, started);
+    let d = if pb.store_play && pb.search { store_decide(t, view, pb, started) } else { decide_inner(t, view, pb, started) };
     t.charge_think(started.elapsed());
     d
+}
+
+/// `store_play`: the store's answer where there is one, else the usual decision (`storeplay`).
+fn store_decide(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
+    let (Some(s), true) = (t.belief, t.belief.is_some_and(|s| s.fighters[t.me].state == FState::Idle)) else { return decide_inner(t, view, pb, started) };
+    let truth = PV_TRUTH.with(|o| *o.borrow());
+    if view.enemy.is_none() {
+        crate::storeplay::unseen(t.me, pb, truth.as_ref());
+        return decide_inner(t, view, pb, started);
+    }
+    let Some(said) = crate::storeplay::ask(&t.engine, &s, t.me, t.seed, pb, truth.as_ref()) else { return decide_inner(t, view, pb, started) };
+    if pb.store_ties != "net" {
+        return Decision { turn: said.turn, sims: 0, score: said.worth, note: said.note };
+    }
+    let (score, sims) = (said.worth, 0);
+    LAST_ROOT.with(|l| *l.borrow_mut() = None);
+    let usual = decide_inner(t, view, pb, started);
+    // the search's own choice, then what else it looked at, most first
+    let mut liked = vec![usual.turn];
+    LAST_ROOT.with(|l| {
+        if let Some(r) = l.borrow().as_ref() {
+            let mut acts: Vec<(RawTurn, u32)> = r.acts[t.me].iter().map(|a| (a.0, a.1)).collect();
+            let all: u32 = acts.iter().map(|a| a.1).sum();
+            acts.sort_by_key(|a| std::cmp::Reverse(a.1));
+            liked.extend(acts.iter().filter(|a| a.0 != usual.turn && a.1 * 100 >= all).take(7).map(|a| a.0));
+        }
+    });
+    let (turn, note) = crate::storeplay::among_equals(&t.engine, &s, t.me, pb, said, &liked);
+    Decision { turn, sims: usual.sims.max(sims), score, note }
 }
 
 fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
@@ -2997,7 +3077,7 @@ fn raw_net(path: &str) -> Option<&'static victris_engine::rawnet::RawNet> {
 }
 
 /// The learned search's network at `path`, read once and kept (`None` when there is none).
-fn pv_net(path: &str) -> Option<&'static victris_engine::pvnet::PvNet> {
+pub(crate) fn pv_net(path: &str) -> Option<&'static victris_engine::pvnet::PvNet> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static NETS: OnceLock<Mutex<HashMap<String, Option<&'static victris_engine::pvnet::PvNet>>>> = OnceLock::new();

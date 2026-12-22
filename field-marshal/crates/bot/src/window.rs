@@ -141,6 +141,14 @@ pub struct Look {
     act: bool,
 }
 
+impl Look {
+    /// One of them can hit the other within the ticks (never a false no; what is already in the
+    /// air, pads and the zone are not counted).
+    pub fn act(&self) -> bool {
+        self.act
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Wait {
     step: i32,

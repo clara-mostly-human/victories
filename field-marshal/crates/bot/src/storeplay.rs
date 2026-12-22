@@ -1,0 +1,487 @@
+//! Playing from the store: "what is the best move for this position? x. play x".
+//!
+//! On a tick with the opponent in sight and near:
+//! 1. the position's fingerprint (`Window::key`) is looked up in the stores, deepest first; a
+//!    stored answer is played (a mix of turns is drawn by its odds);
+//! 2. a position the store does not have (a miss) goes, by `store_miss`, to the learned search
+//!    ("net") or is solved here and now by the solver that fills the store ("solve"), as deep as
+//!    `store_solve_ms` allows and never deeper than `store_depth`. A solve that does not finish
+//!    even `store_least` ticks leaves the tick to the learned search. What was solved is added to
+//!    the bot's own store file (`store_own`), so it is met only once;
+//! 3. every miss is written to `store_misses`, for the night's fill.
+//!
+//! What a stored answer says is the best play over the next few ticks, counted in hp. Where
+//! neither fighter can hit the other in that time (`Look::act`) every turn is as good as any
+//! other and the stored one is just the first of them: those ticks are the learned search's
+//! ("quiet"). `store_ties` "net" goes one step further: whenever the learned search's own turn
+//! is exactly as good over those ticks as the stored answer, it is played.
+//!
+//! With the opponent out of sight there is no position to look up (its tile and timers are part
+//! of the fingerprint): those ticks stay with whatever the playbook does when it sees nobody.
+
+use crate::policy::Playbook;
+use crate::store::Store;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, RwLock};
+use victris_engine::turn::RawTurn;
+use victris_engine::{Engine, State};
+
+/// The solver of `src/bin/grow3.rs`, as it is there (see `build.rs`).
+#[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+mod solver {
+    include!(concat!(env!("OUT_DIR"), "/grow3_solver.rs"));
+
+    /// What the solves of one process share: per map its rules, for all maps the tables.
+    struct Kit {
+        e: &'static Engine,
+        win: Window<'static>,
+        rules: OneTick<'static>,
+    }
+    struct Tables {
+        games: Cache,
+        worths: Cache,
+        bounds: Cache,
+    }
+
+    fn kit(e: &Engine) -> &'static Kit {
+        static ALL: std::sync::Mutex<Vec<&'static Kit>> = std::sync::Mutex::new(Vec::new());
+        let e = kept_engine(e);
+        let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(k) = all.iter().find(|k| std::ptr::eq(k.e, e)) {
+            return k;
+        }
+        let k: &'static Kit = Box::leak(Box::new(Kit { e, win: Window::new(e), rules: OneTick::new(e) }));
+        all.push(k);
+        k
+    }
+
+    fn tables() -> &'static Tables {
+        static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
+        // 32 bytes an entry; VICTRIS_STORE_BITS=22: 1 << 22 one-tick games, half as many of the others
+        T.get_or_init(|| {
+            let bits = std::env::var("VICTRIS_STORE_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(21u32).clamp(10, 26);
+            Tables { games: Cache::new(bits), worths: Cache::new(bits - 1), bounds: Cache::new(bits - 1) }
+        })
+    }
+
+    /// The fingerprint, and whether either fighter can hit the other within the `d` ticks.
+    pub fn look(e: &Engine, s: &State, x: usize, d: u32) -> (u128, Sym, bool) {
+        let k = kit(e);
+        let look = k.win.look(s, d);
+        let (key, sym) = k.win.key_of(s, x, &look);
+        (key, sym, look.act())
+    }
+
+    /// The game of this one tick with the network's judgement of where each pair of turns leads
+    /// as its worth (-1 lost to 1 won): solved with its true odds over every turn of both. Only
+    /// the pairs the solution hangs on are played: from one turn a side, whatever does better
+    /// against the other's mix is put in until nothing does.
+    pub fn net_end(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, x: usize) -> (f64, Vec<(RawTurn, f32)>) {
+        let list = |seat: usize| {
+            let mut out = Vec::with_capacity(256);
+            turns(e, s, seat, 3, &mut out);
+            // frost too, which a solve of three ticks has no use for
+            let mut all = Vec::with_capacity(256);
+            turns_full(e, s, seat, &[None; 3], 2, &mut all);
+            for t in all {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            out
+        };
+        let (ours, theirs) = (list(x), list(1 - x));
+        let (nr, nc) = (ours.len(), theirs.len());
+        let mut cell = vec![f64::NAN; nr * nc];
+        let mut at = |i: usize, j: usize| {
+            if cell[i * nc + j].is_nan() {
+                let mut st = *s;
+                let mut pair = [RawTurn::IDLE; 2];
+                (pair[x], pair[1 - x]) = (ours[i], theirs[j]);
+                e.step(&mut st, &pair);
+                let v = match st.result {
+                    Some(r) => r.winner.map_or(0.0, |w| if w as usize == x + 1 { 1.0 } else { -1.0 }),
+                    None => net.eval(e, &st).v0 as f64 * if x == 0 { 1.0 } else { -1.0 },
+                };
+                cell[i * nc + j] = v;
+            }
+            cell[i * nc + j]
+        };
+        let (mut rr, mut cc) = (vec![0usize], vec![0usize]);
+        loop {
+            let mut m = Vec::with_capacity(rr.len() * cc.len());
+            for i in &rr {
+                for j in &cc {
+                    m.push(at(*i, *j));
+                }
+            }
+            let (v, gx, gy) = lp_game(&m, rr.len(), cc.len());
+            let mut best = [(None, v + 1e-6), (None, -v + 1e-6)];
+            for i in 0..nr {
+                let u: f64 = cc.iter().zip(&gy).filter(|k| *k.1 > 1e-12).map(|(j, w)| w * at(i, *j)).sum();
+                if u > best[0].1 && !rr.contains(&i) {
+                    best[0] = (Some(i), u);
+                }
+            }
+            for j in 0..nc {
+                let u: f64 = rr.iter().zip(&gx).filter(|k| *k.1 > 1e-12).map(|(i, w)| -w * at(*i, j)).sum();
+                if u > best[1].1 && !cc.contains(&j) {
+                    best[1] = (Some(j), u);
+                }
+            }
+            if best[0].0.is_none() && best[1].0.is_none() {
+                return (v, rr.iter().zip(&gx).filter(|k| *k.1 > 1e-9).map(|k| (ours[*k.0], *k.1 as f32)).collect());
+            }
+            rr.extend(best[0].0);
+            cc.extend(best[1].0);
+        }
+    }
+
+    /// One position being solved, or whose answer is being compared with other turns.
+    pub struct Live {
+        c: Ctx<'static>,
+        s: State,
+        comparing: bool,
+    }
+
+    pub struct Solved {
+        pub depth: u32,
+        pub worth: f64,
+        pub mix: Vec<(RawTurn, f32)>,
+    }
+
+    impl Live {
+        /// `budget` in seconds, from now.
+        pub fn new(e: &Engine, s: &State, x: usize, budget: f64, shelf: Option<&'static std::sync::RwLock<Store>>, keep: bool) -> Live {
+            let k = kit(e);
+            let t = tables();
+            let c = Ctx {
+                e: k.e, win: &k.win, x, full: false, merge: true, waste: true, bound: true, plain: false,
+                pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 1_500_000, stop: false,
+                keep: keep.then(Vec::new), keep_min: 2, keep_states: false, shelf, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None,
+                last: Some(Last { rules: &k.rules, games: &t.games }), kill: Default::default(), near: Some(Near { worths: &t.worths, bounds: &t.bounds }), depth: 0,
+            };
+            Live { c, s: *s, comparing: false }
+        }
+
+        /// Solves one tick deeper at a time up to `max`; the deepest answer finished in time.
+        pub fn solve(&mut self, max: u32) -> Option<Solved> {
+            let mut best = None;
+            for d in 1..=max {
+                self.c.depth = d;
+                let worth = value(&mut self.c, &self.s, d);
+                if self.c.stop {
+                    break;
+                }
+                let Some(mix) = self.c.memo.get(&key(&self.s, d)).map(|n| n.xs.clone()).filter(|m| !m.is_empty()) else { break };
+                best = Some(Solved { depth: d, worth, mix });
+            }
+            best
+        }
+
+        /// Is `t` for certain worth `need` over `d` ticks, whatever the other does? None: not
+        /// settled in time.
+        /// (Its time is counted from the first such question.)
+        pub fn holds_turn(&mut self, t: RawTurn, d: u32, need: f64) -> Option<bool> {
+            if !std::mem::replace(&mut self.comparing, true) {
+                (self.c.stop, self.c.t0) = (false, Instant::now());
+            }
+            let (c, s) = (&mut self.c, &self.s);
+            c.depth = d + 1;
+            let here = lead(s, c.x);
+            let mut theirs = Vec::with_capacity(256);
+            turns(c.e, s, 1 - c.x, d, &mut theirs);
+            // the turns that hurt at once first: most turns that fail fail against those
+            let mut met: Vec<(i32, State)> = theirs
+                .iter()
+                .map(|o| {
+                    let st = step(c, s, t, *o);
+                    (lead(&st, c.x) - here, st)
+                })
+                .collect();
+            met.sort_by_key(|m| m.0);
+            for (g, st) in &met {
+                // the least it is sure of there is far cheaper to find than its worth
+                let want = need - *g as f64;
+                let low = (want - 1e-6).ceil() as i32;
+                if pure(c, c.x, st, d - 1, low - 1, low) >= low && !c.stop {
+                    continue;
+                }
+                let v = value(c, st, d - 1);
+                if c.stop {
+                    return None;
+                }
+                if (*g as f64) + v < need {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+
+        /// The answers found on the way, for a store: fingerprint and answer.
+        pub fn kept(&mut self) -> Vec<(u128, Answer)> {
+            self.c.keep.take().unwrap_or_default().into_iter().map(|k| (k.0, k.1)).collect()
+        }
+
+        pub fn secs(&self) -> f64 {
+            self.c.t0.elapsed().as_secs_f64()
+        }
+    }
+}
+
+/// What became of the ticks we could act on (summed over the process): see `Stats::line`.
+#[derive(Default)]
+pub struct Stats {
+    /// opponent out of sight, and of those (offline only) the ticks it was within `store_dist`
+    pub hidden: AtomicU64,
+    pub hidden_near: AtomicU64,
+    /// in sight but farther than `store_dist`
+    pub far: AtomicU64,
+    /// near, but nobody can hit anybody in time
+    pub quiet: AtomicU64,
+    /// the store had it: by depth 0..=7
+    pub hit: [AtomicU64; 8],
+    pub own_hit: AtomicU64,
+    /// misses solved here, by depth reached (0: not even `store_least` ticks), and their time
+    pub solved: [AtomicU64; 8],
+    pub solve_us: AtomicU64,
+    pub solve_worst_us: AtomicU64,
+    pub to_net: AtomicU64,
+    /// played answers that were a mix of turns
+    pub mixed: AtomicU64,
+    /// `store_ties` net: the search's turn was as good, was not, was not settled in time
+    pub same: AtomicU64,
+    pub other: AtomicU64,
+    pub unsure: AtomicU64,
+    /// offline only: the fingerprint of what the bot believes differs from the true position's
+    pub wrong_belief: AtomicU64,
+    pub asked: AtomicU64,
+}
+
+pub static STATS: std::sync::LazyLock<Stats> = std::sync::LazyLock::new(Stats::default);
+
+impl Stats {
+    /// For the arena: what happened, per 100 ticks we could act on.
+    pub fn line(&self) -> Option<String> {
+        let g = |a: &AtomicU64| a.load(Relaxed) as f64;
+        let hits: f64 = self.hit.iter().map(g).sum();
+        let solved: f64 = self.solved[1..].iter().map(g).sum();
+        let failed = g(&self.solved[0]);
+        let net = g(&self.to_net);
+        let asked = hits + solved + failed + net;
+        let all = asked + g(&self.hidden) + g(&self.far) + g(&self.quiet);
+        if all == 0.0 {
+            return None;
+        }
+        let p = |v: f64| 100.0 * v / all;
+        let q = |v: f64| 100.0 * v / asked.max(1.0);
+        let by = |l: &[AtomicU64; 8]| (1..8).filter(|d| g(&l[*d]) > 0.0).map(|d| format!("{d} ticks {:.1}%", q(g(&l[d])))).collect::<Vec<_>>().join(", ");
+        let n = (solved + failed).max(1.0);
+        Some(format!(
+            "store play, of {all:.0} ticks it could act on: out of sight {:.1}% (really within reach {:.1}%), too far {:.1}%, nobody can hit anybody {:.1}%, asked the store {:.1}%\n\
+             of the {asked:.0} asked: the store had {:.1}% ({}; {:.0} from its own file), solved live {:.1}% ({}; mean {:.0} ms, worst {:.0} ms), solve not finished {:.1}%, to the network {:.1}%; answers that were a mix {:.1}%\n\
+             the network's own turn: just as good {:.0}, worse {:.0}, not settled {:.0} | believed position not the true one {:.2}% of {:.0}",
+            p(g(&self.hidden)), p(g(&self.hidden_near)), p(g(&self.far)), p(g(&self.quiet)), p(asked),
+            q(hits), by(&self.hit), g(&self.own_hit), q(solved), by(&self.solved), g(&self.solve_us) / n / 1e3, g(&self.solve_worst_us) / 1e3, q(failed), q(net), q(g(&self.mixed)),
+            g(&self.same), g(&self.other), g(&self.unsure), 100.0 * g(&self.wrong_belief) / g(&self.asked).max(1.0), g(&self.asked),
+        ))
+    }
+}
+
+/// The store files this process has open, by path; opened once and kept.
+fn shelf(path: &str) -> Option<&'static RwLock<Store>> {
+    static ALL: Mutex<Option<HashMap<String, Option<&'static RwLock<Store>>>>> = Mutex::new(None);
+    if path.is_empty() {
+        return None;
+    }
+    let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
+    *all.get_or_insert_with(HashMap::new).entry(path.to_string()).or_insert_with(|| match Store::open(Path::new(path)) {
+        Ok(mut st) => {
+            st.merge_at = 200_000;
+            Some(Box::leak(Box::new(RwLock::new(st))))
+        }
+        Err(e) => {
+            eprintln!("store {path} cannot be used: {e}");
+            None
+        }
+    })
+}
+
+fn note_miss(path: &str, line: String) {
+    static FILES: Mutex<Option<HashMap<String, std::fs::File>>> = Mutex::new(None);
+    if path.is_empty() {
+        return;
+    }
+    let mut all = FILES.lock().unwrap_or_else(|p| p.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if !all.contains_key(path) {
+        let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+        all.insert(path.to_string(), f);
+    }
+    let _ = writeln!(all.get_mut(path).unwrap(), "{line}");
+}
+
+/// A number in 0..1 nobody across the board can foresee: drawn from the match, the tick and a
+/// secret of this process (VICTRIS_STORE_SALT fixes it, to play the same game twice).
+fn draw(seed: i64, tick: i32, me: usize) -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let salt = *SALT.get_or_init(|| std::env::var("VICTRIS_STORE_SALT").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::collections::hash_map::RandomState::new().build_hasher().finish()));
+    let mut z = salt ^ (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((tick as u64) << 1 | me as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    for _ in 0..2 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+    }
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn drawn(mix: &[(RawTurn, f32)], u: f64) -> Option<RawTurn> {
+    let total: f64 = mix.iter().map(|m| m.1 as f64).sum();
+    let mut left = u * total;
+    for (t, p) in mix {
+        left -= *p as f64;
+        if left <= 0.0 {
+            return Some(*t);
+        }
+    }
+    mix.last().map(|m| m.0)
+}
+
+/// What the store (or a live solve) says to play.
+pub struct Said {
+    pub turn: RawTurn,
+    pub worth: f64,
+    pub note: &'static str,
+    depth: u32,
+    live: Option<solver::Live>,
+}
+
+/// The answer for `s`, the position fighter `me` believes in, with the opponent in sight. None:
+/// the learned search plays this tick.
+pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Option<&State>) -> Option<Said> {
+    let st = &*STATS;
+    let add = |a: &AtomicU64| {
+        a.fetch_add(1, Relaxed);
+    };
+    let (a, b) = (s.fighters[me].pos, s.fighters[1 - me].pos);
+    let dist = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+    if dist > pb.store_dist {
+        add(&st.far);
+        return None;
+    }
+    let (top, sym, act) = solver::look(e, s, me, pb.store_depth);
+    // nobody can hit anybody and nothing of theirs is in the air: unless a pad or the zone makes
+    // the answer worth something, every turn is as good as any other
+    let still = !act && !s.projectiles().iter().any(|p| p.owner as usize != me) && !s.areas().iter().any(|a| a.owner as usize != me);
+    if let Some(t) = truth {
+        add(&st.asked);
+        if solver::look(e, t, me, pb.store_depth).0 != top {
+            add(&st.wrong_belief);
+        }
+    }
+    let (big, own) = (shelf(&pb.store_path), shelf(&pb.store_own));
+    for d in (pb.store_least.max(1)..=pb.store_depth).rev() {
+        let (key, sym) = if d == pb.store_depth { (top, sym) } else { let k = solver::look(e, s, me, d); (k.0, k.1) };
+        for (which, sh) in [big, own].into_iter().enumerate() {
+            let Some(a) = sh.and_then(|sh| sh.read().unwrap_or_else(|p| p.into_inner()).get(key)) else { continue };
+            let mix = a.mix(s.fighters[me].pos, sym);
+            let Some(turn) = drawn(&mix, draw(seed, s.tick, me)) else { continue };
+            if still && a.worth.abs() < 1e-3 {
+                add(&st.quiet);
+                return None;
+            }
+            add(&st.hit[(a.depth as usize).min(7)]);
+            if which == 1 {
+                add(&st.own_hit);
+            }
+            if mix.len() > 1 {
+                add(&st.mixed);
+            }
+            return Some(Said { turn, worth: a.worth as f64, note: "store", depth: a.depth as u32, live: None });
+        }
+    }
+    let mut said = None;
+    let mut line = serde_json::json!({ "map": e.map.name, "seed": seed, "tick": s.tick, "seat": me + 1, "dist": dist, "key": format!("{top:032x}") });
+    if pb.store_miss == "solve" {
+        let mut live = solver::Live::new(e, s, me, pb.store_solve_ms as f64 / 1e3, big, own.is_some());
+        let got = live.solve(pb.store_depth).filter(|g| g.depth >= pb.store_least);
+        let us = (live.secs() * 1e6) as u64;
+        let quiet = still && got.as_ref().is_some_and(|g| g.worth.abs() < 1e-3);
+        st.solve_us.fetch_add(us, Relaxed);
+        st.solve_worst_us.fetch_max(us, Relaxed);
+        add(if quiet { &st.quiet } else { &st.solved[got.as_ref().map(|g| g.depth as usize).unwrap_or(0).min(7)] });
+        line["solved"] = serde_json::json!(got.as_ref().map(|g| g.depth).unwrap_or(0));
+        line["ms"] = serde_json::json!(us / 1000);
+        if let Some(own) = own {
+            let mut w = own.write().unwrap_or_else(|p| p.into_inner());
+            w.gather = true;
+            for (k, a) in live.kept() {
+                let _ = w.put(k, &a);
+            }
+            let _ = w.log_out();
+        }
+        if quiet {
+            return None;
+        }
+        if let Some(g) = got {
+            if let Some(turn) = drawn(&g.mix, draw(seed, s.tick, me)) {
+                if g.mix.len() > 1 {
+                    add(&st.mixed);
+                }
+                said = Some(Said { turn, worth: g.worth, note: "solve", depth: g.depth, live: Some(live) });
+            }
+        }
+    } else if let Some(net) = (pb.store_miss == "net-end").then(|| crate::policy::pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name))).flatten() {
+        let t0 = std::time::Instant::now();
+        let (worth, mix) = solver::net_end(e, net, s, me);
+        let us = t0.elapsed().as_micros() as u64;
+        st.solve_us.fetch_add(us, Relaxed);
+        st.solve_worst_us.fetch_max(us, Relaxed);
+        add(&st.solved[1]);
+        if mix.len() > 1 {
+            add(&st.mixed);
+        }
+        said = drawn(&mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth, note: "net-end", depth: 1, live: None });
+    } else {
+        add(&st.to_net);
+    }
+    note_miss(&pb.store_misses, line.to_string());
+    said
+}
+
+/// `store_ties` net: of the learned search's turns, most looked at first, the first that is for
+/// certain worth as much over the answer's ticks as the answer; else the answer itself.
+pub fn among_equals(e: &Engine, s: &State, me: usize, pb: &Playbook, said: Said, liked: &[RawTurn]) -> (RawTurn, &'static str) {
+    let st = &*STATS;
+    let mut live = said.live.unwrap_or_else(|| solver::Live::new(e, s, me, pb.store_solve_ms as f64 / 1e3, shelf(&pb.store_path), false));
+    for t in liked {
+        match live.holds_turn(*t, said.depth, said.worth - 0.01) {
+            Some(true) => {
+                st.same.fetch_add(1, Relaxed);
+                return (*t, "store-net");
+            }
+            Some(false) => {}
+            None => {
+                st.unsure.fetch_add(1, Relaxed);
+                return (said.turn, said.note);
+            }
+        }
+    }
+    st.other.fetch_add(1, Relaxed);
+    (said.turn, said.note)
+}
+
+/// A tick with the opponent out of sight that we could act on (for the counts only).
+pub fn unseen(me: usize, pb: &Playbook, truth: Option<&State>) {
+    STATS.hidden.fetch_add(1, Relaxed);
+    if let Some(t) = truth {
+        let (a, b) = (t.fighters[me].pos, t.fighters[1 - me].pos);
+        if (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) <= pb.store_dist {
+            STATS.hidden_near.fetch_add(1, Relaxed);
+        }
+    }
+}
