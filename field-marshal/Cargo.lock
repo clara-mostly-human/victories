@@ -341,6 +341,7 @@ dependencies = [
  "tungstenite",
  "victris-engine",
  "victris-fleet",
+ "victris-gpunet",
 ]
 
 [[package]]
@@ -771,6 +772,13 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tungstenite",
+ "victris-engine",
+]
+
+[[package]]
+name = "victris-gpunet"
+version = "0.1.0"
+dependencies = [
  "victris-engine",
 ]
 

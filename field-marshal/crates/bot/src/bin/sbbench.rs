@@ -194,7 +194,7 @@ fn main() {
                             }
                             LAST_ROOT.with(|l| *l.borrow_mut() = None);
                             let d = decide(&tracker, &view, book);
-                            if book.tree_pv_ponder > 0 && d.note == "pv" {
+                            if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
                                 pv_ponder(&tracker, book, book.tree_pv_ponder, None);
                             }
                             if !marked[k] {

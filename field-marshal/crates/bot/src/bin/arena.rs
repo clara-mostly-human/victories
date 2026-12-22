@@ -26,11 +26,18 @@ fn main() {
     };
     let a = load("--a", "A");
     let b = load("--b", "B");
+    // (the ladder bot plays its first moves without the big networks; games here start with them)
+    for dir in [&a.tree_pv_gpu_dir, &b.tree_pv_gpu_dir] {
+        if !dir.is_empty() {
+            marshal::gpu::wait(dir);
+        }
+    }
     let t0 = Instant::now();
     // --b-clone: B is the sparring partner cloned from the ladder's strong bots.
     let clone = args.iter().any(|x| x == "--b-clone");
     let t = marshal::arena::run_match_with(&a, if clone { None } else { Some(&b) }, pairs, seed, threads);
     let dt = t0.elapsed().as_secs_f64();
+    print!("{}", marshal::arena::think_report());
     let (score, half) = t.score();
     println!(
         "A {} - B {} - draws {} of {} games | A scores {:.1}% (95% interval {:.1}% to {:.1}%)",
