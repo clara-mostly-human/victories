@@ -14,7 +14,7 @@
 struct GFresh {     // of a batch
     uint now;       // its number, 0: nothing is looked up or kept, every view has the row of its own number
     uint n, had;    // views that are new, views that are known
-    uint spare;
+    uint lists;     // views whose list of turns is written: a batch counts when that is all of them
 };
 struct GSeen {      // of a view
     uint a, b;      // the name of its inputs
