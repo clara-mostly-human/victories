@@ -87,12 +87,13 @@ struct WStep { uint node, x, y; };
 struct WSum { uint n; float w; };
 
 struct WCfg {
-    float c, fpu, even, cap;      // `cap`: at most 1 + cap * lines-so-far of a wave go on from a position
+    float c, fpu, even, cap;      // `cap`: a turn gets at most 1 + cap * lines-so-far of a wave,
     float share;                  // a wave has at most this part of the lines so far
     uint first;                   // and at least so many
     uint pair_n, seq;             // positions with fewer lines, and any with no more than `seq` of this wave, pick one after another
     uint max_nodes, max_grown, max_acts, ring;  // ring: boards whose numbers are kept, a power of two
-    uint known_mask, kid_mask, round, spare;
+    uint known_mask, kid_mask, round;
+    float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -284,7 +285,7 @@ inline void wave_open(thread const Wave& t) {
 }
 
 // Pairs of turns, a thread each: the child + 1 or 0, where its lists are, and how many lines of a wave may go there: one where
-// there is nothing yet, 1 + cap * the lines it had, or any number where the game is over.
+// there is nothing yet, none while its board is with the Neural Engine, 1 + grow * the lines it had, or any number where the game is over.
 struct Pairs {
     vu id, k0, k1, room;
 };
@@ -295,7 +296,7 @@ inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread 
         AT(p.id) = k.id;
         AT(p.k0) = at;
         AT(p.k1) = k.at[1] & 0xffffffu;
-        AT(p.room) = at == ENDED ? 1u << 20 : (k.id == 0 ? 1u : (at == 0 ? (t.nodes[k.id - 1].state == W_AWAY ? 0u : 1u) : 1u + (uint)(t.C->cap * (float)t.nodes[k.id - 1].n)));
+        AT(p.room) = at == ENDED ? 1u << 20 : (k.id == 0 ? 1u : (at == 0 ? (t.nodes[k.id - 1].state == W_AWAY ? 0u : 1u) : 1u + (uint)(t.C->grow * (float)t.nodes[k.id - 1].n)));
     }
 }
 // Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
