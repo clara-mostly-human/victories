@@ -78,6 +78,7 @@ int main(int argc, char** argv) { @autoreleasepool {
         }
         old = med(all + 2, 8); old_play = med(play + 2, 8);
         uint32_t* c = buf[26].contents; uint32_t ones = c[5], mixed = c[27];
+        if (getenv("REF")) { snprintf(name, sizeof name, "%s/ref.bin", argv[t]); f = fopen(name, "wb"); fwrite(buf[where[27]].contents, 64, c[21], f); fclose(f); snprintf(name, sizeof name, "%s/which.bin", argv[t]); f = fopen(name, "wb"); fwrite(at[22].contents, 4, ones, f); fclose(f); printf("%u misses, %u ones\n", c[0], ones); continue; }
         const uint32_t* game_miss = at[22].contents;
         id<MTLBuffer> world_x = room(4 * buf[where[4]].length / 1472 + 64);
         { id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];

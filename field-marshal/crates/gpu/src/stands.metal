@@ -67,7 +67,7 @@ kernel void ones_need(constant GRules* worlds [[buffer(0)]],
     }
     // (only so many are made in a round; the games of the others are asked for again)
     uint me = atomic_fetch_add_explicit(&n.n_stands, 1, memory_order_relaxed);
-    if (me >= CAP_STANDS) return;
+    if (me >= n.cap_need / 2) return;
     made[me].game = gid;
     for (uint z = 0; z < 2; z++) {
         uint4 l;
@@ -96,7 +96,7 @@ kernel void need_groups(device Trip& n [[buffer(26)]], uint gid [[thread_positio
     uint k = min(atomic_load_explicit(&n.n_need, memory_order_relaxed), n.cap_need);
     groups(n.g_need, k);
     groups(n.g_need_bodies, 32 * k * SB);  // (a group for each)
-    groups(n.g_stands, min(atomic_load_explicit(&n.n_stands, memory_order_relaxed), CAP_STANDS));
+    groups(n.g_stands, min(atomic_load_explicit(&n.n_stands, memory_order_relaxed), n.cap_need / 2));
 }
 
 // Room for a stand's pairs of bodies, and all of them on the lists of what is to be played.
@@ -115,7 +115,7 @@ kernel void stands_make(device GStandGame* made [[buffer(10)]],
                         device Trip& n [[buffer(26)]],
                         device const GMiss* misses [[buffer(27)]],
                         uint gid [[thread_position_in_grid]]) {
-    if (gid >= min(atomic_load_explicit(&n.n_stands, memory_order_relaxed), CAP_STANDS)) return;
+    if (gid >= min(atomic_load_explicit(&n.n_stands, memory_order_relaxed), n.cap_need / 2)) return;
     device GStandGame& q = made[gid];
     q.nb[0] = 0;
     uint nb[2];
@@ -336,7 +336,7 @@ kernel void stands_put(device const GStandGame* made [[buffer(10)]],
                        device Trip& n [[buffer(26)]],
                        device const GMiss* misses [[buffer(27)]],
                        uint gid [[thread_position_in_grid]]) {
-    if (gid >= min(atomic_load_explicit(&n.n_stands, memory_order_relaxed), CAP_STANDS)) return;
+    if (gid >= min(atomic_load_explicit(&n.n_stands, memory_order_relaxed), n.cap_need / 2)) return;
     device const GStandGame& q = made[gid];
     if (q.nb[0] == 0) return;
     uint4 l[2];

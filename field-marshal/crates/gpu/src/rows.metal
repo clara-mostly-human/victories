@@ -23,7 +23,7 @@ struct GReady {
     uchar hp[2], hurt[2];
     ushort zone[2];
     char from[4];
-    uchar pack, most, pad[2];
+    uchar pack, most, can[2];        // (`wave_can`)
     uint plain;                     // where what its bodies come to is
     GOver over[RSHOTS];
 };
@@ -38,20 +38,23 @@ struct Wave {
     uint cap_new, cap_open, cap_wide, known_mask;
     atomic_uint n_new, n_open, n_wide, n_left;
     uint g_all[3], g_new[3], g_open[3], g_wide[3];
+    // stands that are not there yet: how many are asked for and there is room for, done with, in the round before and in
+    // this one, and the last slot of the table that keeps them apart
+    atomic_uint n_want;
+    uint cap_want, done, from, want_mask;
+    uint g_clear[3], g_plain[3];
 };
 
+// A stand is kept as if everything was ready for both (`wave_dress`): what is not only takes turns away. So all that
+// is left of a key is where the two are, who has power and which pads are near: some 6,000 ways in a wave of 217,000
+// last ticks, not 120,000. What is ready goes with the game, a number a side: 1 a step, 2 a dash, 4 the gun, 8 the repulsor.
+constant uint CAN_STEP = 1, CAN_DASH = 2, CAN_SHOOT = 4, CAN_BURST = 8;
 inline ulong wave_key(constant GRules& R, device const GState& s, uint world_x) {
     uint x = (world_x >> 8) & 1;
     ulong k = 0;
     for (uint z = 0; z < 2; z++) {
         device const GFighter& f = s.f[z == 0 ? x : 1 - x];
-        k = k << 8 | (ulong)(uchar)f.px;
-        k = k << 8 | (ulong)(uchar)f.py;
-        k = k << 1 | (ulong)(f.alive != 0);
-        k = k << 1 | (ulong)(f.state == IDLE);
-        k = k << 1 | (ulong)(f.cd_move <= 0);
-        k = k << 1 | (ulong)(f.cd_dash <= 0);
-        for (int a = 0; a < 4; a++) k = k << 1 | (ulong)(f.cd_attack[a] <= 0);
+        k = k << 24 | (ulong)(uchar)f.px << 16 | (ulong)(uchar)f.py << 8 | 255;
     }
     k |= (ulong)(world_x & 127) << 48;
     if (s.f[x].power_until != NO_BUFF) k |= 1UL << 47;
@@ -68,9 +71,26 @@ inline ulong wave_key(constant GRules& R, device const GState& s, uint world_x) 
     }
     return k;
 }
+inline uint wave_can(constant GRules& R, device const GFighter& f, thread uint& why) {
+    if (f.state != IDLE) return 0;
+    uint can = (f.cd_move <= 0 ? CAN_STEP : 0) | (f.cd_dash <= 0 ? CAN_DASH : 0);
+    if (R.gun >= 0 && f.cd_attack[R.gun] <= 0) can |= CAN_SHOOT;
+    bool first = true;
+    for (int k = 0; k < R.n_attacks; k++) {
+        if (R.atk_kind[k] != 2) continue;
+        if (f.cd_attack[k] <= 0) {
+            // (the list has the first repulsor there is)
+            if (!first) why |= F_INPUT;
+            can |= CAN_BURST;
+            break;
+        }
+        first = false;
+    }
+    return can;
+}
 
 constant uint E_OTHER = 1u << 29;   // (in `one`: the other has power)
-constant uint PHEAD = 13;
+constant uint PHEAD = 99;
 constant int BODS = 40;             // bodies a side, at the most
 struct Plain {
     device const uint* w;
@@ -78,13 +98,24 @@ struct Plain {
     inline ulong two(uint at) const thread { return (ulong)w[at] | (ulong)w[at + 1] << 32; }
     inline ulong odd_ours() const thread { return two(0); }
     inline ulong odd_theirs() const thread { return two(2); }
-    inline uint reach(uint z, uint i) const thread { return w[4 + 3 * z + i]; }
-    inline char4 box(uint z) const thread { return as_type<char4>(w[10 + z]); }
-    inline uint lost(uint z) const thread { return (w[12] >> (8 * z)) & 255; }
-    inline bool packs(uint z) const thread { return ((w[12] >> (16 + z)) & 1) != 0; }
+    inline ulong name() const thread { return two(4); }
+    inline uint has(uint z) const thread { return (w[18] >> (4 * z)) & 15; }
+    // the bodies there are with what is ready
+    inline ulong bodies(uint z, uint can) const thread {
+        ulong m = ~0ul;
+        if ((can & CAN_STEP) == 0) m &= ~two(6 + 6 * z);
+        if ((can & CAN_DASH) == 0) m &= ~two(8 + 6 * z);
+        if ((can & CAN_BURST) == 0) m &= ~two(10 + 6 * z);
+        return m;
+    }
+    // where a side gets with what both have ready
+    inline uint place(uint z, uint own, uint other) const thread { return 19 + 5 * (8 * z + (own & 3) + ((other & CAN_BURST) != 0 ? 4 : 0)); }
+    inline uint reach(uint at, uint i) const thread { return w[at + i]; }
+    inline char4 box(uint at) const thread { return as_type<char4>(w[at + 3]); }
+    inline uint lost(uint at) const thread { return w[at + 4] & 255; }
+    inline bool packs(uint at) const thread { return (w[at + 4] & 256) != 0; }
     inline uint one(uint z, uint a) const thread { return w[PHEAD + (z == 0 ? a : nb0 + a)]; }
-    inline ulong by(uint z, uint a) const thread { return two(PHEAD + nb0 + nb1 + 2 * (z == 0 ? a : nb0 + a)); }
-    inline ulong odd(uint a) const thread { return two(PHEAD + 3 * (nb0 + nb1) + 2 * a); }
+    inline ulong odd(uint a) const thread { return two(PHEAD + nb0 + nb1 + 2 * a); }
 };
 
 // Lays what differs from game to game over the stand. 0, or why it cannot be played here.
@@ -103,9 +134,11 @@ inline uint wave_lay(thread GReady& o, constant GRules& R, device const uchar* w
     o.pack = (uchar)R.health_amount;
     o.most = (uchar)R.max_hp;
     for (int k = 0; k < 2; k++) o.hurt[k] = R.gun >= 0 ? (uchar)shot_damage(R, R.gun, k == 1) : 0;
+    for (uint z = 0; z < 2; z++) o.can[z] = (uchar)(wave_can(R, s.f[z == 0 ? x : 1 - x], why) & P.has(z));
     int nw = imin_(imax_(s.n_proj, 0), GP), na = imin_(imax_(s.n_areas, 0), GA), n = 0;
     for (uint z = 0; z < 2; z++) {
         device const GFighter& f = s.f[z == 0 ? x : 1 - x];
+        const uint place = P.place(z, o.can[z], o.can[1 - z]);
         o.hp[z] = (uchar)f.hp;
         o.from[2 * z] = (char)(f.px - R.cx);
         o.from[2 * z + 1] = (char)(f.py - R.cy);
@@ -124,7 +157,7 @@ inline uint wave_lay(thread GReady& o, constant GRules& R, device const uchar* w
             }
             // (where nobody of that side can end it does not matter)
             uint any = 0;
-            for (uint i = 0; i < 3; i++) any |= v.on[i] &= P.reach(z, i);
+            for (uint i = 0; i < 3; i++) any |= v.on[i] &= P.reach(place, i);
             if (any == 0) continue;
             if (n == RSHOTS) { why |= F_MANY; break; }
             int d = hit_damage(w.damage, R.armor);
@@ -137,7 +170,6 @@ inline uint wave_lay(thread GReady& o, constant GRules& R, device const uchar* w
             if (s.a[j].explodes != s.tick) continue;
             GArea b = s.a[j];
             if ((b.owner == (int)x ? 1u : 0u) != z) continue;
-            if (n == RSHOTS) { why |= F_MANY; break; }
             if (b.radius > LOSR) { why |= F_SIGHT; break; }
             GOver v{};
             int d = hit_damage(b.damage, R.armor);
@@ -152,7 +184,10 @@ inline uint wave_lay(thread GReady& o, constant GRules& R, device const uchar* w
                     v.on[at >> 5] |= 1u << (at & 31);
                 }
             }
-            for (uint i = 0; i < 3; i++) v.on[i] &= P.reach(z, i);
+            uint any = 0;
+            for (uint i = 0; i < 3; i++) any |= v.on[i] &= P.reach(place, i);
+            if (any == 0) continue;
+            if (n == RSHOTS) { why |= F_MANY; break; }
             o.over[n++] = v;
         }
         if (z == 0) o.over0 = (uchar)n;
@@ -198,47 +233,88 @@ template <typename G> inline int cell_of(G g, uint2 e, GTurn t, GTurn u, thread 
 // (`odd`). A game lays its hp, shots and zone over 25 bodies instead of 130 pairs, a cell is a difference of two, and
 // what a turn is sure of comes from sets: which of the other's bodies can hit it (`by`), whom its shot hits, and
 // which bodies are left with how much.
-// In `plain`, from `plain_at[slot of the stand]`, 32-bit words: odd bodies of ours (2), of theirs (2); the tiles ours
-// can be hit on (3), theirs (3); how far each gets, left, right, up, down (1 each); the most they lose (8 bits each) and
-// whether they get to a pack (bits 16, 17); one of each of ours, of theirs; by of each of ours (2 each), of theirs; odd
-// of each of ours (2 each).
-inline uint plain_words(uint nb0, uint nb1) { return PHEAD + 3 * (nb0 + nb1) + 2 * nb0; }
+// In `plain`, from `plain_at[slot of the stand]` (0: not there), 32-bit words: 0 odd bodies of ours (2), 2 of theirs
+// (2); 4 a name that two stands share when all they come to is the same, wherever they are (2); 6 which of our bodies
+// need a step, a dash, the repulsor (2 each), 12 theirs; 18 what a side can use at all (4 bits each); 19 for each side,
+// by whether it has a step (1), a dash (2) and the other the repulsor (4): the tiles it can be hit on (3), how far it
+// gets left, right, up, down (1), the most it loses, and whether it gets to a pack (256) (1). Then `one` of each of
+// ours, of theirs; `odd` of each of ours (2 each).
+inline uint plain_words(uint nb0, uint nb1) { return PHEAD + nb0 + nb1 + 2 * nb0; }
 inline uint plain_of(uint2 e, uint z) { return z == 0 ? e.x | ((e.y & E_POWER) != 0 ? E_OTHER : 0) : e.y | ((e.x & E_POWER) != 0 ? E_OTHER : 0); }
-kernel void plain_make(device const GTurn* turns [[buffer(9)]],
-                       device const uint2* ends [[buffer(10)]],
-                       device const GStand* stands [[buffer(11)]],
-                       device uint* plain [[buffer(17)]],
-                       device uint* plain_at [[buffer(18)]],
-                       device atomic_uint* n [[buffer(19)]],     // words taken, and how many there are
-                       uint slot [[thread_position_in_grid]]) {
-    GStand s = stands[slot];
-    plain_at[slot] = NONE32;
-    if ((s.a | s.w) == 0) return;
+inline ulong stir(ulong a, ulong b) {
+    // (each stirred on its own first: parts of the one must not make up for parts of the other)
+    a = rotl(a * 0x9E3779B97F4A7C15UL, 31) ^ (b + 1) * 0xC2B2AE3D27D4EB4FUL;
+    a = (a ^ (a >> 32)) * 0xD6E8FEB86659FD93UL;
+    return a ^ (a >> 32);
+}
+struct Gets { uint reach[3]; int4 box; uint lost; };
+inline void gets_too(thread Gets& a, thread const Gets& b) {
+    for (int i = 0; i < 3; i++) a.reach[i] |= b.reach[i];
+    a.box = int4(min(a.box.x, b.box.x), max(a.box.y, b.box.y), min(a.box.z, b.box.z), max(a.box.w, b.box.w));
+    a.lost = max(a.lost & 255, b.lost & 255) | ((a.lost | b.lost) & 256);
+}
+// (32 lanes a stand: one alone takes a thousandth of a second)
+struct PlainRoom { uint most[2][BODS]; };
+inline uint plain_put(GStand s, ulong key, device const GBody* bodies, device const GTurn* turns, device const uint2* ends, device uint* plain, device atomic_uint* n, threadgroup PlainRoom& T, uint lane) {
     device const uint2* e = ends + ((uint)s.a - 1);
-    uint nb[2] = {(uint)(s.a >> 32) & 255, (uint)(s.a >> 40) & 255}, nt[2] = {(uint)(s.a >> 48), (uint)(s.b >> 48)};
-    if (nt[0] == 0 || nt[1] == 0 || max(nb[0], nb[1]) > (uint)BODS) return;
-    // where they get to
-    uint reach[2][3] = {{0, 0, 0}, {0, 0, 0}}, lost[2] = {0, 0}, packs = 0;
-    int4 box[2] = {int4(0), int4(0)};
-    for (uint c = 0; c < nb[0] * nb[1]; c++) {
-        for (uint z = 0; z < 2; z++) {
-            uint v = z == 0 ? e[c].x : e[c].y;
-            int2 to = went_to(v);
-            box[z] = int4(min(box[z].x, to.x), max(box[z].y, to.x), min(box[z].z, to.y), max(box[z].w, to.y));
-            lost[z] = max(lost[z], v & 255);
-            if ((v & (3u << 8 | E_LATE)) != 0) packs |= 1u << z;
-            if ((v & E_DASH) != 0) continue;
-            if (max(abs(to.x), abs(to.y)) > NEAR) return;
-            uint i = (uint)((to.y + NEAR) * NEARS + to.x + NEAR);
-            reach[z][i >> 5] |= 1u << (i & 31);
-        }
-    }
-    uint words = plain_words(nb[0], nb[1]), at = atomic_fetch_add_explicit(&n[0], words, memory_order_relaxed);
-    if (at + words > atomic_load_explicit(&n[1], memory_order_relaxed)) return;
-    device uint* o = plain + at;
-    uint most[2][BODS], hits[2][BODS];
+    const uint nb[2] = {(uint)(s.a >> 32) & 255, (uint)(s.a >> 40) & 255}, nt[2] = {(uint)(s.a >> 48), (uint)(s.b >> 48)};
+    if (nt[0] == 0 || nt[1] == 0 || max(nb[0], nb[1]) > (uint)BODS) return 0;
+    device const GBody* body[2] = {bodies + ((uint)s.b & 0xFFFFFF), bodies + ((uint)s.c & 0xFFFFFF)};
+    device const GTurn* list[2] = {turns + ((uint)(s.b >> 24) & 0xFFFFFF), turns + ((uint)(s.c >> 24) & 0xFFFFFF)};
+    // what each body needs
+    ulong needs[2][3] = {{0, 0, 0}, {0, 0, 0}};
+    uint has = 0;
+    ulong name = 0;
     for (uint z = 0; z < 2; z++) {
         for (uint a = 0; a < nb[z]; a++) {
+            uint code = body[z][a].code;
+            if ((code & 15) >= 2) needs[z][0] |= 1ul << a;
+            if ((code >> 4 & 15) >= 2) needs[z][1] |= 1ul << a;
+            if (code > 255) needs[z][2] |= 1ul << a;
+            if ((a & 31) == lane) name ^= stir(code, 1000 * z + a);
+        }
+        for (uint i = 0; i < 3; i++) if (needs[z][i] != 0) has |= (i == 2 ? CAN_BURST : 1u << i) << (4 * z);
+        if (nt[z] > nb[z]) has |= CAN_SHOOT << (4 * z);
+        for (uint i = nb[z] + lane; i < nt[z]; i += 32) name ^= stir((ulong)list[z][i].body << 32 | mask_of(list[z][i]), 1000 * z + 100 + i);
+    }
+    // where they get to: standing, with a step, with a dash; the other without the repulsor, with it
+    Gets gets[2][3][2];
+    for (uint i = 0; i < 12; i++) gets[i / 6][i / 2 % 3][i & 1] = Gets{{0, 0, 0}, int4(0), 0};
+    bool far = false;
+    for (uint c = lane; c < nb[0] * nb[1]; c += 32) {
+        const uint2 v = e[c];
+        const uint at[2] = {c / nb[1], c % nb[1]};
+        name ^= stir((ulong)v.x | (ulong)v.y << 32, 10000 + c);
+        for (uint z = 0; z < 2; z++) {
+            const uint u = z == 0 ? v.x : v.y, own = at[z], other = at[1 - z];
+            const int2 to = went_to(u);
+            Gets g{{0, 0, 0}, int4(to.x, to.x, to.y, to.y), (u & 255) | ((u & (3u << 8 | E_LATE)) != 0 ? 256 : 0)};
+            if ((u & E_DASH) == 0) {
+                if (max(abs(to.x), abs(to.y)) > NEAR) { far = true; continue; }
+                const uint i = (uint)((to.y + NEAR) * NEARS + to.x + NEAR);
+                g.reach[i >> 5] = 1u << (i & 31);
+            }
+            const uint how = ((needs[z][0] >> own) & 1) != 0 ? 1 : ((needs[z][1] >> own) & 1) != 0 ? 2 : 0;
+            gets_too(gets[z][how][(needs[1 - z][2] >> other) & 1], g);
+        }
+    }
+    if (simd_any(far)) return 0;
+    for (uint i = 0; i < 12; i++) {
+        thread Gets& g = gets[i / 6][i / 2 % 3][i & 1];
+        for (int k = 0; k < 3; k++) g.reach[k] = simd_or(g.reach[k]);
+        const int4 lo = simd_min(g.box), hi = simd_max(g.box);
+        g.box = int4(lo.x, hi.y, lo.z, hi.w);
+        g.lost = simd_max(g.lost & 255) | (simd_or(g.lost) & 256);
+    }
+    name = stir((ulong)simd_xor((uint)name) | (ulong)simd_xor((uint)(name >> 32)) << 32, (ulong)nb[0] | (ulong)nb[1] << 8 | (ulong)nt[0] << 16 | (ulong)nt[1] << 32 | (key >> 48 & 127) << 48);
+    const uint words = plain_words(nb[0], nb[1]);
+    uint at = 0;
+    if (lane == 0) at = atomic_fetch_add_explicit(&n[0], words, memory_order_relaxed) + 1;
+    at = simd_broadcast_first(at);
+    if (at + words > atomic_load_explicit(&n[1], memory_order_relaxed)) return 0;
+    device uint* o = plain + at;
+    for (uint z = 0; z < 2; z++) {
+        for (uint a = lane; a < nb[z]; a += 32) {
             // (the one of more than half, if any is)
             uint best = 0; int lead = 0;
             for (uint b = 0; b < nb[1 - z]; b++) {
@@ -246,42 +322,48 @@ kernel void plain_make(device const GTurn* turns [[buffer(9)]],
                 if (lead == 0) best = v;
                 lead += v == best ? 1 : -1;
             }
-            most[z][a] = best;
+            T.most[z][a] = best;
             o[PHEAD + (z == 0 ? a : nb[0] + a)] = best;
-            hits[z][a] = 0;
-        }
-        device const GTurn* l = turns + ((uint)((z == 0 ? s.b : s.c) >> 24) & 0xFFFFFF);
-        for (uint i = 0; i < nt[z]; i++) if (l[i].shot >= 0) hits[z][l[i].body] |= mask_of(l[i]);
-    }
-    for (uint z = 0; z < 2; z++) {
-        for (uint a = 0; a < nb[z]; a++) {
-            ulong m = 0;
-            if (a < 32) for (uint b = 0; b < nb[1 - z]; b++) m |= (ulong)((hits[1 - z][b] >> a) & 1) << b;
-            uint to = PHEAD + nb[0] + nb[1] + 2 * (z == 0 ? a : nb[0] + a);
-            o[to] = (uint)m;
-            o[to + 1] = (uint)(m >> 32);
         }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     ulong ours = 0, theirs = 0;
-    for (uint a = 0; a < nb[0]; a++) {
+    for (uint a = lane; a < nb[0]; a += 32) {
         ulong m = 0;
         for (uint b = 0; b < nb[1]; b++) {
             uint2 v = e[a * nb[1] + b];
-            if (plain_of(v, 0) != most[0][a] || plain_of(v, 1) != most[1][b]) m |= 1ul << b;
+            if (plain_of(v, 0) != T.most[0][a] || plain_of(v, 1) != T.most[1][b]) m |= 1ul << b;
         }
-        uint to = PHEAD + 3 * (nb[0] + nb[1]) + 2 * a;
+        uint to = PHEAD + nb[0] + nb[1] + 2 * a;
         o[to] = (uint)m;
         o[to + 1] = (uint)(m >> 32);
         if (m != 0) ours |= 1ul << a;
         theirs |= m;
     }
-    for (uint z = 0; z < 2; z++) {
-        for (uint i = 0; i < 3; i++) o[4 + 3 * z + i] = reach[z][i];
-        o[10 + z] = as_type<uint>(char4(box[z]));
+    const uint2 of0 = uint2(simd_or((uint)ours), simd_or((uint)(ours >> 32))), of1 = uint2(simd_or((uint)theirs), simd_or((uint)(theirs >> 32)));
+    if (lane < 16) {
+        const uint z = lane >> 3, v = lane & 7;
+        Gets g = gets[z][0][0];
+        for (uint how = 0; how < 3; how++) {
+            if (how != 0 && (v & how) == 0) continue;
+            gets_too(g, gets[z][how][0]);
+            if ((v & 4) != 0) gets_too(g, gets[z][how][1]);
+        }
+        device uint* w = o + 19 + 5 * lane;
+        for (uint i = 0; i < 3; i++) w[i] = g.reach[i];
+        w[3] = as_type<uint>(char4(g.box));
+        w[4] = g.lost;
     }
-    o[12] = lost[0] | lost[1] << 8 | packs << 16;
-    o[0] = (uint)ours, o[1] = (uint)(ours >> 32), o[2] = (uint)theirs, o[3] = (uint)(theirs >> 32);
-    plain_at[slot] = at;
+    if (lane == 0) {
+        for (uint i = 0; i < 6; i++) {
+            o[6 + 2 * i] = (uint)needs[i / 3][i % 3];
+            o[7 + 2 * i] = (uint)(needs[i / 3][i % 3] >> 32);
+        }
+        o[0] = of0.x, o[1] = of0.y, o[2] = of1.x, o[3] = of1.y;
+        o[4] = (uint)name, o[5] = (uint)(name >> 32);
+        o[18] = has;
+    }
+    return at;
 }
 inline bool stand_slot_find(device const GStand* stands, uint mask, ulong key, thread GStand& o, thread uint& slot) {
     uint at = stand_slot(key);
@@ -315,11 +397,6 @@ struct Asked {                      // what a last tick is waiting for
     int shift;                      // what to add to the worth there
 };
 constant uint KNOWN_TRIES = 32;
-inline ulong stir(ulong a, ulong b) {
-    a = (a ^ b) * 0x9E3779B97F4A7C15UL;
-    a = (a ^ (a >> 32)) * 0xD6E8FEB86659FD93UL;
-    return a ^ (a >> 32);
-}
 
 kernel void wave_begin(device Wave& n [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
     groups(n.g_all, n.n);
@@ -327,6 +404,133 @@ kernel void wave_begin(device Wave& n [[buffer(15)]], uint gid [[thread_position
     atomic_store_explicit(&n.n_open, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_wide, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_left, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_want, 0, memory_order_relaxed);
+    n.done = 0;
+    groups(n.g_clear, n.want_mask + 1);
+}
+
+// ---- stands that are not there yet
+//
+// `wave_want` lists them, each once. Then so many a round: `wave_round`, `wave_dress` (the games they are made with, as
+// if everything was ready), the kernels that make stands for the search (`ones_need` to `stands_put`), `wave_plain`.
+kernel void wave_want(constant GRules* worlds [[buffer(0)]],
+                      device const GState* states [[buffer(4)]],
+                      device const uint* which [[buffer(7)]],
+                      device const uint* world_x [[buffer(8)]],
+                      device const GStand* stands [[buffer(11)]],
+                      device atomic_uint* asked [[buffer(13)]],
+                      device Wave& n [[buffer(15)]],
+                      device Asked* out [[buffer(16)]],
+                      device const uint* plain_at [[buffer(18)]],
+                      device uint* want [[buffer(20)]],
+                      uint id [[thread_position_in_grid]]) {
+    if (id >= n.n) return;
+    const uint m = which[id], wx = world_x[m];
+    const ulong key = wave_key(worlds[wx & 127], states[m], wx);
+    GStand p;
+    uint slot;
+    out[id].at = NONE32;
+    if (stand_slot_find(stands, STAND_MASK, key, p, slot) && plain_at[slot] != 0) {
+        out[id].at = slot;
+        return;
+    }
+    // (over is no last tick)
+    if (states[m].f[0].alive == 0 || states[m].f[1].alive == 0) return;
+    uint at = (uint)((key * 0x9E3779B97F4A7C15UL) >> 36);
+    for (uint go = 0; go < 256; go++, at++) {
+        device atomic_uint& s = asked[at & n.want_mask];
+        uint was = atomic_load_explicit(&s, memory_order_relaxed);
+        while (was == 0) {
+            if (atomic_compare_exchange_weak_explicit(&s, &was, m + 1, memory_order_relaxed, memory_order_relaxed)) {
+                uint q = atomic_fetch_add_explicit(&n.n_want, 1, memory_order_relaxed);
+                if (q < n.cap_want) want[q] = m;
+                return;
+            }
+        }
+        const uint o = world_x[was - 1];
+        if (wave_key(worlds[o & 127], states[was - 1], o) == key) return;
+    }
+}
+
+kernel void wave_round(device Wave& n [[buffer(15)]], device Trip& t [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
+    const uint all = min(atomic_load_explicit(&n.n_want, memory_order_relaxed), n.cap_want), k = min(all - n.done, t.cap_need / 2);
+    n.from = n.done;
+    n.done += k;
+    atomic_store_explicit(&t.n_ones, k, memory_order_relaxed);
+    groups(t.g_ones, k);
+    // (a group each)
+    n.g_plain[0] = k;
+    n.g_plain[1] = 1;
+    n.g_plain[2] = 1;
+    groups(n.g_clear, k == 0 ? 0 : t.need_mask + 1);
+    atomic_store_explicit(&t.n_ends, 0, memory_order_relaxed);
+    atomic_store_explicit(&t.n_any, 0, memory_order_relaxed);
+    atomic_store_explicit(&t.n_need, 0, memory_order_relaxed);
+    atomic_store_explicit(&t.n_hard, 0, memory_order_relaxed);
+    atomic_store_explicit(&t.n_stands, 0, memory_order_relaxed);
+}
+
+kernel void wave_dress(device const GState* states [[buffer(4)]],
+                       device const uint* world_x [[buffer(8)]],
+                       device const Wave& n [[buffer(15)]],
+                       device GNode* nodes [[buffer(16)]],
+                       device GLine* lines [[buffer(18)]],
+                       device uint* cell_line [[buffer(19)]],
+                       device const uint* want [[buffer(20)]],
+                       device GState* dressed [[buffer(21)]],
+                       device uint* game_miss [[buffer(22)]],
+                       device const Trip& t [[buffer(26)]],
+                       device GMiss* misses [[buffer(27)]],
+                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= atomic_load_explicit(&t.n_ones, memory_order_relaxed)) return;
+    const uint m = want[n.from + gid], wx = world_x[m], x = (wx >> 8) & 1;
+    device const GState& s = states[m];
+    device GState& d = dressed[gid];
+    d.tick = s.tick;
+    d.n_proj = 0;
+    d.n_areas = 0;
+    d.zone_radius = s.zone_radius;
+    d.res_set = 0;
+    ulong tile[2];
+    for (uint i = 0; i < 2; i++) {
+        GFighter f = s.f[i];
+        f.state = IDLE;
+        f.cd_move = 0;
+        f.cd_dash = 0;
+        for (int a = 0; a < NATK; a++) f.cd_attack[a] = 0;
+        d.f[i] = f;
+        tile[i] = (ulong)(uchar)f.px << 16 | (ulong)(uchar)f.py << 8 | 255;
+    }
+    for (int p = 0; p < NPADS; p++) {
+        d.pad_avail[p] = s.pad_avail[p];
+        d.pad_respawn[p] = s.pad_respawn[p];
+    }
+    misses[gid].side[0] = tile[x] << 24 | tile[1 - x];
+    misses[gid].side[1] = tile[1 - x] << 24 | tile[x];
+    misses[gid].cell = gid;
+    cell_line[gid] = gid;
+    lines[gid].node = gid;
+    nodes[gid].world_x = wx;
+    game_miss[gid] = gid;
+}
+
+kernel void wave_plain(device const GBody* bodies [[buffer(8)]],
+                       device const GTurn* turns [[buffer(9)]],
+                       device const uint2* ends [[buffer(10)]],
+                       device const GStand* stands [[buffer(11)]],
+                       device const ulong* keys [[buffer(12)]],
+                       device uint* plain [[buffer(17)]],
+                       device uint* plain_at [[buffer(18)]],
+                       device atomic_uint* n [[buffer(19)]],     // words taken, and how many there are
+                       uint gid [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup PlainRoom T;
+    GStand p;
+    uint slot;
+    if (!stand_slot_find(stands, STAND_MASK, keys[gid], p, slot)) return;
+    if (simd_any(plain_at[slot] != 0)) return;
+    const uint at = plain_put(p, keys[gid], bodies, turns, ends, plain, n, T, lane);
+    if (lane == 0) plain_at[slot] = at;
 }
 
 kernel void wave_look(constant GRules* worlds [[buffer(0)]],
@@ -348,11 +552,11 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
     if (id >= n.n) return;
     uint m = which[id], wx = world_x[m];
     constant GRules& R = worlds[wx & 127];
-    ulong key = wave_key(R, states[m], wx);
     GStand p;
-    uint slot;
+    uint slot = asked[id].at;
     asked[id].at = NONE32;
-    if (!stand_slot_find(stands, STAND_MASK, key, p, slot) || plain_at[slot] == NONE32) {
+    if (slot != NONE32) p = stands[slot];
+    else if (!stand_slot_find(stands, STAND_MASK, wave_key(R, states[m], wx), p, slot) || plain_at[slot] == 0) {
         whys[id] = F_NO_ROOM;
         return;
     }
@@ -375,15 +579,16 @@ kernel void wave_look(constant GRules* worlds [[buffer(0)]],
         most[v.side] += max(v.d, v.p);
     }
     int shift = 0;
-    ulong k = stir(key, shots);
+    ulong k = stir(P.name(), shots + ((ulong)(o.can[0] | o.can[1] << 4) << 56));
     for (uint z = 0; z < 2; z++) {
-        int4 b = int4(P.box(z));
+        const uint place = P.place(z, o.can[z], o.can[1 - z]);
+        int4 b = int4(P.box(place));
         int2 at = int2(o.from[2 * z], o.from[2 * z + 1]);
         bool out = max(max(abs(at.x + b.x), abs(at.x + b.y)), max(abs(at.y + b.z), abs(at.y + b.w))) > o.radius;
-        uint lost = most[z] + P.lost(z) + max(o.hurt[0], o.hurt[1]) + (out ? o.zone[z] : 0);
-        bool lives = o.hp[z] > lost && !P.packs(z);
+        uint lost = most[z] + P.lost(place) + max(o.hurt[0], o.hurt[1]) + (out ? o.zone[z] : 0);
+        bool lives = o.hp[z] > lost && !P.packs(place);
         if (lives) shift += z == 0 ? o.hp[z] : -(int)o.hp[z];
-        k = stir(k, (lives ? 0 : (ulong)o.hp[z] + 1) | (out ? (ulong)(ushort)o.radius << 16 | (ulong)o.zone[z] << 32 | 1ul << 48 : 0));
+        k = stir(k, (lives ? 0 : (ulong)o.hp[z]) | (out ? (ulong)(uchar)o.radius << 8 | (ulong)(uchar)at.x << 16 | (ulong)(uchar)at.y << 24 | (ulong)o.zone[z] << 32 | 1ul << 48 : 0));
     }
     const uint tag = max((uint)(k >> 32), 1u), more = max((uint)k, 1u);
     whys[id] = 0;
@@ -473,15 +678,17 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
     short2 u0[BODS], u1[BODS];
     for (int k = 0; k < o.nb0; k++) u0[k] = plain_worth(g, P.one(0, k), 0, odd);
     for (int k = 0; k < nb1; k++) u1[k] = plain_worth(g, P.one(1, k), 1, odd);
-    const ulong rows = P.odd_ours(), cols = P.odd_theirs();
+    const ulong rows = P.odd_ours(), cols = P.odd_theirs(), ok0 = P.bodies(0, o.can[0]), ok1 = P.bodies(1, o.can[1]);
+    const bool gun0 = (o.can[0] & CAN_SHOOT) != 0, gun1 = (o.can[1] & CAN_SHOOT) != 0;
     int i = 0, was = -1;
     for (int go = 0; go < GOES; go++) {
         GTurn t = ours[i];
         const uint a = t.body, hits = t.shot < 0 ? 0 : mask_of(t);
-        const ulong other = ((rows >> a) & 1) != 0 ? P.odd(a) : 0;
+        const ulong other = ((rows >> a) & 1) != 0 ? P.odd(a) & ok1 : 0;
         int v = FAR_OFF, j = 0;
         for (int k = 0; k < n1; k++) {
             GTurn u = theirs[k];
+            if (((ok1 >> u.body) & 1) == 0 || (u.shot >= 0 && !gun1)) continue;
             int c = u0[a][u.shot >= 0 && a < 32 ? (mask_of(u) >> a) & 1 : 0] - u1[u.body][u.body < 32 ? (hits >> u.body) & 1 : 0];
             if (c < v && ((other >> u.body) & 1) == 0) { v = c; j = k; }
         }
@@ -490,6 +697,7 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
                 while (k < n1 && ((other >> theirs[k].body) & 1) == 0) k++;
                 if (k == n1) break;
                 GTurn u = theirs[k];
+                if (u.shot >= 0 && !gun1) continue;
                 int c = cell_of(g, e[(int)a * nb1 + u.body], t, u, odd);
                 if (c < v) { v = c; j = k; }
             }
@@ -503,6 +711,7 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
         v = -FAR_OFF;
         for (int k = 0; k < n0; k++) {
             GTurn s = ours[k];
+            if (((ok0 >> s.body) & 1) == 0 || (s.shot >= 0 && !gun0)) continue;
             int c = u0[s.body][s.body < 32 ? (by >> s.body) & 1 : 0] - u1[b][s.shot >= 0 && b < 32 ? (mask_of(s) >> b) & 1 : 0];
             if (c > v && !(some && ((P.odd(s.body) >> b) & 1) != 0)) { v = c; i = k; }
         }
@@ -511,6 +720,7 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
                 while (k < n0 && ((P.odd(ours[k].body) >> b) & 1) == 0) k++;
                 if (k == n0) break;
                 GTurn s = ours[k];
+                if (((ok0 >> s.body) & 1) == 0 || (s.shot >= 0 && !gun0)) continue;
                 int c = cell_of(g, e[(int)s.body * nb1 + b], s, u, odd);
                 if (c > v) { v = c; i = k; }
             }
@@ -665,7 +875,7 @@ inline int few(thread const C& a, int m, int n, float low, float top, float nudg
 
 // 2. The others, 32 lanes a game (there are few, and each is much work): the odd pairs too, what every turn is sure
 // of, and a mix where that is not enough. All lanes know the same but for the turns each one looks at.
-constant int TURNS = 128, ODDS = 640;
+constant int TURNS = 128, ODDS = 1184;
 struct Table {
     short2 u[2][BODS];
     ulong odd[BODS];
@@ -697,27 +907,38 @@ kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
     GReady o = w.g;
     thread const GReady* g = &o;
     const Plain P{plain + o.plain, o.nb0, o.nb1};
-    const int m = o.nt[0], n = o.nt[1];
     device Known& to = known[w.game];
-    if (m > TURNS || n > TURNS) {
-        if (lane == 0) to.hi = -1;
-        return;
-    }
+    const ulong ok1 = P.bodies(1, o.can[1]), ok0 = P.bodies(0, o.can[0]);
+    int nt[2];
     bool bad = false;
     for (int z = 0; z < 2; z++) {
         for (int k = (int)lane; k < (z == 0 ? o.nb0 : o.nb1); k += 32) T.u[z][k] = plain_worth(g, P.one(z, k), z, bad);
         device const GTurn* l = turns + o.turns[z];
-        for (int i = (int)lane; i < o.nt[z]; i += 32) {
-            GTurn t = l[i];
-            T.hit[z][i] = t.shot < 0 ? 0 : mask_of(t);
-            T.on[z][i] = (uchar)t.body;
+        const ulong ok = z == 0 ? ok0 : ok1;
+        const int all = (o.can[z] & CAN_SHOOT) != 0 ? o.nt[z] : z == 0 ? o.nb0 : o.nb1;
+        int c = 0;
+        for (int i = 0; i < all; i++) {
+            const uint body = l[i].body;
+            if (((ok >> body) & 1) == 0) continue;
+            if (c < TURNS && (c & 31) == (int)lane) {
+                GTurn t = l[i];
+                T.hit[z][c] = t.shot < 0 ? 0 : mask_of(t);
+                T.on[z][c] = (uchar)body;
+            }
+            c++;
         }
+        nt[z] = c;
+    }
+    const int m = nt[0], n = nt[1];
+    if (m > TURNS || n > TURNS) {
+        if (lane == 0) to.hi = -1;
+        return;
     }
     uchar2 mine[ODDS / 32];
     int c = 0, has = 0;
     ulong rows = P.odd_ours();
     for (int a = 0; a < o.nb0; a++) {
-        ulong q = ((rows >> a) & 1) != 0 ? P.odd(a) : 0;
+        ulong q = ((rows >> a) & 1) != 0 && ((ok0 >> a) & 1) != 0 ? P.odd(a) & ok1 : 0;
         if (lane == 0) {
             T.first[a] = (ushort)c;
             T.odd[a] = q;
