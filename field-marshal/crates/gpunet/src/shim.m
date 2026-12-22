@@ -55,7 +55,7 @@ static NSString* SRC = @
 "  for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) { auto at = c.get_multidimensional_index(i); c[i] += b3[g.x * 24 + at[0]]; }\n"
 "  c.store(mO); }\n"
 "#endif\n";
-@interface Net : NSObject { @public id<MTLDevice> dev; id<MTLCommandQueue> q; id<MTLComputePipelineState> ps[4]; id<MTLBuffer> w[6]; int h1, h2, out, pad, wide; _Atomic long busy; } @end
+@interface Net : NSObject { @public id<MTLDevice> dev; id<MTLCommandQueue> q; id<MTLComputePipelineState> ps[4]; id<MTLBuffer> w[6]; int h1, h2, out, pad, wide; } @end
 @implementation Net @end
 @interface Slot : NSObject { @public id<MTLBuffer> b[6]; id<MTLCommandBuffer> cb; id<MTLSharedEvent> back; uint64_t want; int cap; _Atomic int broken; } @end
 @implementation Slot @end
@@ -102,11 +102,9 @@ void gpunet_go(void* np, void* sp, int n) {
         }
         [e endEncoding]; [cb encodeSignalEvent:s->back value:++s->want];
         // (the handler runs on a thread that has to get a core first: on a busy machine the answers were in long before it)
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { if (c.status != MTLCommandBufferStatusCompleted) atomic_store(&s->broken, 1); else atomic_fetch_add(&g->busy, (long)((c.GPUEndTime - c.GPUStartTime) * 1e9)); }]; [cb commit]; s->cb = cb;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { if (c.status != MTLCommandBufferStatusCompleted) atomic_store(&s->broken, 1); }]; [cb commit]; s->cb = cb;
     }
 }
 // 0: on its way, 1: back, -1: the GPU gave it up
 int gpunet_state(void* sp) { Slot* s = (__bridge Slot*)sp; return atomic_load(&s->broken) ? -1 : s->back.signaledValue >= s->want; }
 void gpunet_clear(void* sp) { Slot* s = (__bridge Slot*)sp; atomic_store(&s->broken, 0); s->want = s->back.signaledValue; }
-// nanoseconds its batches have run on the GPU so far
-long gpunet_busy(void* np) { return atomic_load(&((__bridge Net*)np)->busy); }
