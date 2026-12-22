@@ -27,8 +27,13 @@
 //!   game of one tick is worked out once for every situation where the same can happen in a tick.
 //! --whys 1 (default): what an answer rests on is kept with it (`Why`), and settles every other
 //!   shot that does the same on those few tiles. --why-check 1: each of those is solved too.
+//! --sweep 1 (default): and all shots of a move that do nothing on those tiles in one go.
+//! --holds 1 (default): "this fighter gets no more than v" settles every situation on the same
+//!   tiles where it has no more to play with, and the other no less (`Hold`).
 //! --limits 1 (default): to rule a left-out turn out it is first asked only whether the next
 //!   situation is worth more than a limit to one side (`limit`), before it is solved in full.
+//! --guess R, --first R, --lazy R: in what order a game is solved with `R` ticks to go or more
+//!   (see there); the worths are the same.
 //! --ties 1: also every turn that makes sure of the worth by itself, for both, as places in the
 //!   turn list for that many ticks (2: some of them are checked with `gives_up`).
 //!   --within 1,2: with it, for each of these margins in hp, the turns that by themselves make
@@ -1098,6 +1103,7 @@ struct Count {
     limited: u64,
     plainly: u64,
     guesses: u64,
+    swept: u64,
     guessed: u64,
     /// turns thrown out by another shot of the same move alone
     topped: u64,
@@ -1639,7 +1645,55 @@ fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i
         }
         hint = e.best;
     }
+    if whys && c.kill.uses_holds() {
+        return pure_held(c, seat, s, r, k, hint, alpha);
+    }
+    pure_search(c, seat, s, r, k, hint, alpha, beta)
+}
+
+/// `pure` for "more than `alpha`, or not", by what is known of situations no worse for the one
+/// it holds down.
+fn pure_held(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<RawTurn>, alpha: i32) -> i32 {
+    let on = Stand::at(c, s, r, key(s, r));
+    for at_least in [false, true] {
+        let had = if at_least { c.kill.held(&c.e.map, &on, 1 - seat, -alpha as f64 - 1.0, false, false) } else { c.kill.held(&c.e.map, &on, seat, alpha as f64, true, false) };
+        if let Some((v, why)) = had {
+            BOUNDS_HELD[0][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let v = if at_least { (-v + 1e-7).floor() } else { (v + 1e-7).floor() } as i32;
+            if at_least {
+                hold_check(c, s, r, 1 - seat, -v as f64, "a bound looked up");
+            } else if WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+                let w = pure_search(c, seat, s, r, k, hint, v, v + 1);
+                let wrong = !c.stop && w > v;
+                if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
+                    eprintln!("BOUND HELD WRONG with {r} ticks to go: {} {v} for fighter {}, {w} by itself: {}", if at_least { "at least" } else { "no more than" }, seat + 1, short_state(s));
+                }
+            }
+            c.kill.why = (*why).clone();
+            k.keep(c, seat, s, PEntry { v, flag: if at_least { 1 } else { 2 }, best: hint });
+            return v;
+        }
+    }
+    BOUNDS_HELD[1][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let v = pure_search(c, seat, s, r, k, hint, alpha, alpha + 1);
+    if !c.stop && !c.kill.why.hit.is_empty() {
+        let why = std::rc::Rc::new(c.kill.why.clone());
+        if v > alpha {
+            hold_check(c, s, r, 1 - seat, -v as f64, "a bound");
+            c.kill.hold(&c.e.map, &on, 1 - seat, -v as f64, false, why);
+        } else {
+            c.kill.hold(&c.e.map, &on, seat, v as f64, true, why);
+        }
+    }
+    v
+}
+
+/// How often `pure_held` found an answer, and how often not, by ticks to go.
+static BOUNDS_HELD: [[std::sync::atomic::AtomicU64; 16]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 16] }; 2];
+
+fn pure_search(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<RawTurn>, alpha: i32, beta: i32) -> i32 {
     c.n.pure_nodes += 1;
+    c.kill.why = Why::default();
     if r == 2 && c.last.is_some() {
         if beta == alpha + 1 && SLABS.load(std::sync::atomic::Ordering::Relaxed) {
             c.n.quick += 1;
@@ -2025,9 +2079,236 @@ struct Kill {
     worths: HashMap<u128, Whole, std::hash::BuildHasherDefault<Asis128>>,
     /// by ticks to go: what `limit` was asked, how often it held, and how often it was passed over
     tries: [[u32; 3]; LONG + 1],
+    /// what has been shown one fighter can get at most, by where both are and whose it is
+    holds: HashMap<u128, Vec<Hold>, std::hash::BuildHasherDefault<Asis128>>,
+    n_holds: usize,
+    /// by ticks to go, the situation last looked at so
+    stands: [Option<(u128, std::rc::Rc<Stand>)>; LONG + 1],
+    /// (with --why-check 1) an answer is being checked: solved without `holds` and `guess`
+    checks: bool,
     /// what `limit` has found, by situation
     limits: HashMap<u128, Limit, std::hash::BuildHasherDefault<Asis128>>,
 }
+
+/// "This fighter gets no more than `v`", shown by a way for the other to play. It holds in every
+/// situation where both stand on the same tiles and the one held down has no more than here, and
+/// the other no less: weapons, steps and dashes ready no sooner for the one and no later for the
+/// other, and in the air on the tiles that way of playing leads over no more against it.
+struct Hold {
+    v: f64,
+    /// `Stand::wait` for the one held down
+    wait: [u8; 16],
+    why: std::rc::Rc<Why>,
+    /// what the one held down has in the air on the tiles of `why`
+    against: Vec<u64>,
+    /// what the other has in the air that can meet the one held down
+    with: Vec<u64>,
+    /// can the other die of it
+    dies: bool,
+}
+
+/// A situation as `Hold`s are held against it.
+struct Stand {
+    /// where both are, and all else that has to be the same
+    id: u128,
+    /// for each fighter held down: how long it need not wait for each thing, and how long the
+    /// other has to. No number may be larger than the `Hold`'s.
+    wait: [[u8; 16]; 2],
+    /// what each has in the air: all of it, and what of it can meet the other
+    air: [Air; 2],
+    all: [Vec<u64>; 2],
+    meets: [Vec<u64>; 2],
+    /// can it lose all it has, can it get to a health pad
+    dies: [bool; 2],
+    heals: [bool; 2],
+}
+
+impl Stand {
+    /// `of`, or what it gave when it was last asked for this situation.
+    fn at(c: &mut Ctx, s: &State, r: u32, k: u128) -> std::rc::Rc<Stand> {
+        let n = (r as usize).min(LONG);
+        if let Some((_, v)) = c.kill.stands[n].as_ref().filter(|v| v.0 == k) {
+            return v.clone();
+        }
+        let v = std::rc::Rc::new(Stand::of(c, s, r));
+        c.kill.stands[n] = Some((k, v.clone()));
+        v
+    }
+
+    fn of(c: &Ctx, s: &State, r: u32) -> Stand {
+        let (e, d) = (c.e, r as i32);
+        let mut h = Hsh(0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344);
+        h.add(r as i64 | (s.tick as i64) << 8);
+        let mut wait = [[0u8; 16]; 2];
+        let heals = [0, 1].map(|i| pads_near(e, s, i, r, PadKind::Health));
+        let dies = [0, 1].map(|i| s.fighters[i].hp <= harm(e, s, 1 - i, r).1);
+        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
+        for (i, f) in s.fighters.iter().enumerate() {
+            let hp = if dies[i] || heals[i] > 0 && f.hp + heals[i] * heal > e.rules.max_hp { f.hp + 1 } else { 0 };
+            let power = if f.power_until == victris_engine::state::NO_BUFF { 0 } else { (f.power_until - s.tick).clamp(-1, d) + 2 };
+            let busy = if f.state == FState::Idle { 0 } else { (f.state as i64 + 1) << 32 | (f.state_end - s.tick + 1) as i64 };
+            h.add(f.pos[0] as i64 | (f.pos[1] as i64) << 8 | (hp as i64) << 16 | (power as i64) << 32 | (f.alive as i64) << 48 | (f.invulnerable as i64) << 49);
+            h.add(busy);
+            h.add(f.ticks_outside as i64);
+            for (n, v) in [f.cd_move, f.cd_dash].iter().chain(&f.cd_attack[..e.rules.attacks.len()]).enumerate() {
+                let v = (*v).clamp(0, d);
+                wait[i][n] = (d - v) as u8;
+                wait[1 - i][n + 8] = v as u8;
+            }
+        }
+        for p in &s.pads {
+            h.add(if p.available { 0 } else { (p.respawn_tick - s.tick).clamp(0, d + 1) as i64 + 1 });
+        }
+        for a in s.areas().iter().filter(|a| a.explodes_tick - s.tick < d) {
+            h.add(1 << 62 | a.owner as i64 | (a.pos[0] as i64) << 8 | (a.pos[1] as i64) << 16 | ((a.explodes_tick - s.tick) as i64) << 24 | (a.radius as i64) << 32 | (a.slow as i64) << 40);
+            h.add(a.damage as i64);
+        }
+        let air = [0, 1].map(|i| Air::of(c.win, s, i, r));
+        let all = [0, 1].map(|i| air[i].with(None));
+        let meets = [0, 1].map(|i| air[i].with(Some((s.fighters[1 - i].pos, &|k| strays(e, s, 1 - i, k as i32)))));
+        Stand { id: h.out(), wait, air, all, meets, dies, heals: heals.map(|n| n > 0) }
+    }
+
+    /// Where `Hold`s for fighter `a` are kept; `floor`: those that say only that it cannot
+    /// guarantee more when the other answers knowing its turns.
+    fn key(&self, a: usize, floor: bool) -> u128 {
+        self.id ^ ((a as u128) << 1 | floor as u128 | 1 << 2).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)
+    }
+}
+
+/// The shots and the slowing frost one fighter has in the air, for `Why`s to be held against.
+struct Air {
+    /// for each shot its damage, and the ticks and tiles it crosses
+    shots: Vec<(i32, Vec<(u8, P)>)>,
+    /// place, radius, how much it slows
+    frost: Vec<(P, i32, i32)>,
+}
+
+impl Air {
+    fn of(win: &Window, s: &State, whose: usize, r: u32) -> Air {
+        let shots = s
+            .projectiles()
+            .iter()
+            .filter(|p| p.owner as usize == whose)
+            .map(|p| {
+                let mut on = Vec::with_capacity(16);
+                win.flight(p, r as i32, |k, t| on.push((k as u8, t)));
+                (p.damage, on)
+            })
+            .collect();
+        let frost = s.areas().iter().filter(|a| a.owner as usize == whose && a.explodes_tick - s.tick >= r as i32 && a.slow > 0).map(|a| (a.pos, a.radius, a.slow)).collect();
+        Air { shots, frost }
+    }
+
+    fn add(h: u64, k: usize, t: P) -> u64 {
+        (h ^ ((t[1] as u64) << 8 | t[0] as u64 | (k as u64 + 1) << 16)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23)
+    }
+
+    /// What of it touches the tiles of `why`, and how: a number for each that does, in order.
+    fn against(&self, map: &victris_engine::map::MapData, why: &Why) -> Vec<u64> {
+        let mut all = Vec::new();
+        for (hurts, on) in &self.shots {
+            let h = on.iter().filter(|(k, t)| why.hit.get(*k as usize).is_some_and(|w| Why::has(w, map.w, *t))).fold(0, |h, (k, t)| Air::add(h, *k as usize, *t));
+            if h != 0 {
+                all.push((h ^ *hurts as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ h >> 31);
+            }
+        }
+        for (at, radius, by) in &self.frost {
+            let mut h = 0u64;
+            for (k, on) in why.slow.iter().enumerate() {
+                for (n, v) in on.iter().enumerate() {
+                    let mut v = *v;
+                    while v != 0 {
+                        let t = (n * 64) as i32 + v.trailing_zeros() as i32;
+                        v &= v - 1;
+                        let q = [t % map.w, t / map.w];
+                        if (q[0] - at[0]).abs().max((q[1] - at[1]).abs()) <= *radius && map.in_blast(*at, *radius, q) {
+                            h = Air::add(h, k, q);
+                        }
+                    }
+                }
+            }
+            if h != 0 {
+                all.push((h ^ *by as u64).wrapping_mul(0x1656_67B1_9E37_79F9) ^ h >> 29);
+            }
+        }
+        all.sort_unstable();
+        all
+    }
+
+    /// A number for each of them; with `near` only for those that can meet a fighter on that
+    /// tile, which in tick `k` is no farther from there than that says.
+    #[allow(clippy::type_complexity)]
+    fn with(&self, near: Option<(P, &dyn Fn(usize) -> i32)>) -> Vec<u64> {
+        let mut all = Vec::new();
+        for (hurts, on) in &self.shots {
+            if near.is_none_or(|(you, far)| on.iter().any(|(k, t)| (t[0] - you[0]).abs().max((t[1] - you[1]).abs()) <= far(*k as usize))) {
+                let h = on.iter().fold(0, |h, (k, t)| Air::add(h, *k as usize, *t));
+                all.push((h ^ *hurts as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ h >> 31);
+            }
+        }
+        all.extend(self.frost.iter().map(|(at, radius, by)| ((at[0] as u64) | (at[1] as u64) << 8 | (*radius as u64) << 16 | (*by as u64) << 24 | 1 << 40).wrapping_mul(0x1656_67B1_9E37_79F9)));
+        all.sort_unstable();
+        all
+    }
+}
+
+/// Is all of `a` in `b` (both in order)?
+fn within(a: &[u64], b: &[u64]) -> bool {
+    let mut b = b.iter();
+    a.iter().all(|x| b.by_ref().any(|y| y == x))
+}
+
+impl Kill {
+    fn uses_holds(&self) -> bool {
+        HOLDS.load(std::sync::atomic::Ordering::Relaxed) && !self.checks
+    }
+
+    /// Is it known that fighter `a` gets no more than `need`? With `floor` it is enough that it
+    /// cannot guarantee more. `least`: not the first found but the least it is held to.
+    fn held(&self, map: &victris_engine::map::MapData, on: &Stand, a: usize, mut need: f64, floor: bool, least: bool) -> Option<(f64, std::rc::Rc<Why>)> {
+        let o = 1 - a;
+        let mut found = None;
+        for floor in [false, true].into_iter().take(1 + floor as usize) {
+            let Some(l) = self.holds.get(&on.key(a, floor)) else { continue };
+            for q in l {
+                if q.v > need || !on.wait[a].iter().zip(&q.wait).fold(true, |y, (n, h)| y & (n <= h)) {
+                    continue;
+                }
+                // (more in the air against `a` can end the game sooner, and with it what the
+                // other would still have got from a pad)
+                if !within(&q.with, &on.all[o]) || on.dies[a] && on.heals[o] && !within(&on.meets[o], &q.with) {
+                    continue;
+                }
+                let now = on.air[a].against(map, &q.why);
+                if now == q.against || within(&now, &q.against) && !(q.dies && on.heals[a]) {
+                    found = Some((q.v, q.why.clone()));
+                    if !least {
+                        return found;
+                    }
+                    need = q.v - 1e-9;
+                }
+            }
+        }
+        found
+    }
+
+    /// That fighter `a` gets no more than `v`, as `why` says.
+    fn hold(&mut self, map: &victris_engine::map::MapData, on: &Stand, a: usize, v: f64, floor: bool, why: std::rc::Rc<Why>) {
+        if self.n_holds >= WHYS_KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+            self.holds.clear();
+            self.n_holds = 0;
+        }
+        self.n_holds += 1;
+        let against = on.air[a].against(map, &why);
+        let q = Hold { v, wait: on.wait[a], why, against, with: on.meets[1 - a].clone(), dies: on.dies[1 - a] };
+        self.holds.entry(on.key(a, floor)).or_default().push(q);
+    }
+}
+
+/// --holds 1 (default): what has been shown is used in every situation that is no better for the fighter it
+/// holds down (see `Hold`)
+static HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// How often what an answer rests on was known when the answer was looked up, and how often not.
 static TOLD: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
@@ -2177,7 +2458,7 @@ static WHY_FROM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::ne
 static WHY_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How many of them a solve keeps.
-static WHYS_KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(40_000);
+static WHYS_KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(400_000);
 /// --again R: with up to `R` ticks to go a bound whose reason is not known is searched again.
 static AGAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
 
@@ -2235,6 +2516,9 @@ struct Kids {
     shown: HashMap<u64, Vec<Shown>, std::hash::BuildHasherDefault<Asis>>,
     /// the same from worths: by whose shot it is (`z`), what that side can get at most
     tops: HashMap<u64, Vec<Top>, std::hash::BuildHasherDefault<Asis>>,
+    /// for each side: is less of its own in the air never better for it (more can kill the other,
+    /// which ends the game before this one gets to a health pad)
+    calm: [bool; 2],
 }
 
 /// A situation without the empty places of its lists.
@@ -2293,7 +2577,7 @@ struct Kid {
 }
 
 impl Kids {
-    fn new(c: &Ctx, ours: &[RawTurn], theirs: &[RawTurn], r: u32) -> Kids {
+    fn new(c: &Ctx, s: &State, ours: &[RawTurn], theirs: &[RawTurn], r: u32) -> Kids {
         let fold = Fold::new(c, [ours, theirs], r);
         let arm = [0, 1].map(|z| {
             fold.of[z]
@@ -2304,7 +2588,8 @@ impl Kids {
                 })
                 .collect()
         });
-        Kids { fold, got: HashMap::with_capacity_and_hasher(512, Default::default()), list: Vec::with_capacity(64), arm, shown: Default::default(), tops: Default::default() }
+        let calm = [c.x, 1 - c.x].map(|a| c.kill.uses_holds() && (pads_near(c.e, s, a, r, PadKind::Health) == 0 || s.fighters[1 - a].hp > harm(c.e, s, a, r).1));
+        Kids { calm, fold, got: HashMap::with_capacity_and_hasher(512, Default::default()), list: Vec::with_capacity(64), arm, shown: Default::default(), tops: Default::default() }
     }
 
     /// What the shot or the frost of side `z` in the pair `i`, `j` does on the tiles of `why`:
@@ -2369,6 +2654,116 @@ impl Kids {
         Some(h)
     }
 
+    /// Shot `q` of side `z` has just been ruled out against `on` (odds, turn of the other): so are
+    /// all shots of the same move that do nothing on the tiles that rests on, if there is a
+    /// reason for each of `on` and those come to no more than `need`. Marks them in `out`.
+    /// `floor`: the reasons are what the bound search for that side has shown, else worths.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep(&mut self, c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], z: usize, q: usize, on: &[(f64, usize)], need: f64, floor: Option<bool>, out: &mut [bool], done: &mut Vec<(u16, u8)>, rest: &mut Why) {
+        let arm = self.arm[z][q];
+        if arm.1 != 1 || done.contains(&(arm.0, arm.1)) {
+            return;
+        }
+        let Some(ways) = self.fold.ways else { return };
+        let calm = self.calm[z];
+        let me = if z == 0 { c.x } else { 1 - c.x };
+        let tiles = (c.e.map.w * c.e.map.h) as usize;
+        let words = (ways.lines.first.len() + 1).div_ceil(64);
+        let mut sum = 0.0;
+        // for each of `on`: where the move ends, and the lines that touch
+        let mut met: Vec<(P, Vec<u64>, std::rc::Rc<Why>)> = Vec::with_capacity(on.len());
+        for &(w, o) in on {
+            let (i, j) = if z == 0 { (q, o) } else { (o, q) };
+            let (a, b) = (self.fold.of[0][i].0 as usize, self.fold.of[1][j].0 as usize);
+            let base = self.fold.base(c, s, a, b);
+            if base.over {
+                return;
+            }
+            let Some(f) = self.family(z, i, j) else { return };
+            let mut found: Option<(f64, std::rc::Rc<Why>)> = None;
+            if let Some(at_least) = floor {
+                // (`need`: at least that, or at most)
+                let seat = if at_least { 1 - me } else { me };
+                if let Some(t) = self.shown.get(&f).and_then(|l| l.iter().find(|t| (t.on == 0 || calm) && t.seat == seat && t.at_least == at_least && if at_least { t.v as f64 >= need } else { t.v as f64 <= need })) {
+                    found = Some((need, t.why.clone()));
+                }
+            } else {
+                if let Some(t) = self.tops.get(&f).and_then(|l| l.iter().find(|t| t.on == 0 || calm)) {
+                    found = Some((t.v, std::rc::Rc::new(t.whole[z].clone())));
+                }
+                for t in self.shown.get(&f).into_iter().flatten().filter(|t| (t.on == 0 || calm) && t.seat == 1 - me && t.at_least) {
+                    if found.as_ref().is_none_or(|f| (-t.v as f64) < f.0 - 1e-9) {
+                        found = Some((-t.v as f64, t.why.clone()));
+                    }
+                }
+            }
+            let Some((v, why)) = found else { return };
+            sum += w * v;
+            let (ra, rb) = (self.fold.bare[0][a] as usize, self.fold.bare[1][b] as usize);
+            let moved = if (ra, rb) == (a, b) { base.at[z] } else { self.fold.base(c, s, ra, rb).at[z] };
+            let fan = ways.from(base.at[z]);
+            let mut touch = vec![0u64; words];
+            let mut mark = |k: usize, t: usize| {
+                for l in &fan.by[fan.starts[k * tiles + t] as usize..fan.starts[k * tiles + t + 1] as usize] {
+                    touch[*l as usize >> 6] |= 1 << (l & 63);
+                }
+            };
+            if !base.dash[1 - z] {
+                mark(0, (base.at[1 - z][1] * c.e.map.w + base.at[1 - z][0]) as usize);
+            }
+            for (k, on) in why.hit.iter().enumerate().take(ways.ticks as usize - 1) {
+                for (n, v) in on.iter().enumerate() {
+                    let mut v = *v;
+                    while v != 0 {
+                        mark(k + 1, n * 64 + v.trailing_zeros() as usize);
+                        v &= v - 1;
+                    }
+                }
+            }
+            met.push((moved, touch, why));
+        }
+        if floor.is_none() && sum > need + 1e-9 {
+            return;
+        }
+        done.push((arm.0, arm.1));
+        let mut any = false;
+        let n = self.arm[z].len();
+        let from = (0..q).rev().find(|k| self.arm[z][*k] != arm).map_or(0, |k| k + 1);
+        let to = (q + 1..n).find(|k| self.arm[z][*k] != arm).unwrap_or(n);
+        for k in from..to {
+            let Some(aim) = self.fold.of[z][k].1.filter(|_| !out[k] && k != q) else { continue };
+            let free = met.iter().all(|(moved, touch, _)| {
+                let dir = [aim[0] - moved[0], aim[1] - moved[1]];
+                if dir[0].abs().max(dir[1].abs()) > ways.lines.wide {
+                    return false;
+                }
+                let line = ways.lines.of[ways.lines.at(dir)];
+                line != NONE && touch[line as usize >> 6] >> (line & 63) & 1 == 0
+            });
+            if !free {
+                continue;
+            }
+            out[k] = true;
+            any = true;
+            c.n.swept += 1;
+            if WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+                for (&(_, o), m) in on.iter().zip(&met) {
+                    let (i, j) = if z == 0 { (k, o) } else { (o, k) };
+                    let wrong = self.does(c, s, z, i, j, &m.2) != Some(0);
+                    if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
+                        eprintln!("SWEEP WRONG with {} ticks to go: {:?} {:?} at {}", self.fold.r, lists[0][i], lists[1][j], short_state(s));
+                    }
+                }
+            }
+        }
+        if any {
+            for (&(_, o), m) in on.iter().zip(&met) {
+                let (i, j) = if z == 0 { (q, o) } else { (o, q) };
+                self.under(c, s, lists, 1 - me, i, j, &m.2, rest);
+            }
+        }
+    }
+
     /// `pure` for `seat` on what the pair `i`, `j` leads to, the tick's gain included. `rests`:
     /// what the answer rests on is added to the first for "no more than" and to the second for
     /// "at least".
@@ -2386,7 +2781,7 @@ impl Kids {
             for (at_least, f) in [false, true].into_iter().zip(fams) {
                 let Some(l) = f.and_then(|f| self.shown.remove(&f)) else { continue };
                 let z = if at_least { 1 - mine } else { mine };
-                let had = l.iter().find(|q| q.seat == seat && q.at_least == at_least && (if at_least { q.v >= beta } else { q.v <= alpha }) && self.does(c, s, z, i, j, &q.why) == Some(q.on)).map(|q| (q.v, q.why.clone()));
+                let had = l.iter().find(|q| q.seat == seat && q.at_least == at_least && (if at_least { q.v >= beta } else { q.v <= alpha }) && { let now = self.does(c, s, z, i, j, &q.why); self.fits(z, now, q.on) }).map(|q| (q.v, q.why.clone()));
                 self.shown.insert(f.unwrap(), l);
                 if let Some((v, why)) = had {
                     c.n.alike += 1;
@@ -2431,10 +2826,11 @@ impl Kids {
         if let Some(rests) = rests {
             self.under(c, s, lists, if at_least { seat } else { 1 - seat }, i, j, &why, &mut rests[at_least as usize]);
         }
-        if let Some(f) = fams[at_least as usize] {
-            let z = if at_least { 1 - mine } else { mine };
-            if let Some(on) = self.does(c, s, z, i, j, &why) {
-                self.shown.entry(f).or_default().push(Shown { seat, at_least, v, why, on });
+        let z = if at_least { 1 - mine } else { mine };
+        let bare = self.arm[z][if z == 0 { i } else { j }].1 == 0;
+        for f in self.homes(c, s, z, i, j).into_iter().flatten() {
+            if let Some(on) = if bare { Some(0) } else { self.does(c, s, z, i, j, &why) } {
+                self.shown.entry(f).or_default().push(Shown { seat, at_least, v, why: why.clone(), on });
             }
         }
         v
@@ -2521,6 +2917,20 @@ impl Kids {
         k.near
     }
 
+    /// What a situation not solved yet seems worth to `c.x`: what it is worth with a tick less
+    /// than is asked here where that is known, else with one tick.
+    fn seems(&mut self, c: &mut Ctx, n: usize) -> f64 {
+        let r = self.fold.r;
+        let k = &self.list[n];
+        if k.st.result.is_some() {
+            return 0.0;
+        }
+        match c.near.filter(|_| r > 3).and_then(|t| t.worths.get(c.win.key(&k.st, c.x, r - 2).0)) {
+            Some(w) => w.v,
+            None => self.near(c, n),
+        }
+    }
+
     /// Side `z`'s turns against the other's mix, by what they seem worth: with a tick less than
     /// is asked here where that is known, else with one tick.
     fn likely(&mut self, c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], z: usize, met: &[(f64, usize)]) -> Vec<usize> {
@@ -2586,11 +2996,40 @@ impl Kids {
         k.whole.clone()
     }
 
+    /// Whether what holds for a shot of side `z` that does `on` on the tiles it rests on holds
+    /// for one that does `now` there.
+    fn fits(&self, z: usize, now: Option<u64>, on: u64) -> bool {
+        now == Some(on) || now == Some(0) && self.calm[z]
+    }
+
+    /// The families for which it counts what side `z` gets at most from the pair `i`, `j`: its
+    /// own, and for a move alone all those of the move (with the weapon still ready it can do
+    /// all that it can after a shot that hits nothing).
+    fn homes(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize) -> [Option<u64>; 2] {
+        let t = if z == 0 { i } else { j };
+        let (m, w) = self.arm[z][t];
+        if w > 0 {
+            return [self.family(z, i, j), None];
+        }
+        if !c.kill.uses_holds() || self.fold.bodies[z][m as usize].attack != AttackIn::None {
+            return [None; 2];
+        }
+        let (a, b) = (self.fold.of[0][i].0 as usize, self.fold.of[1][j].0 as usize);
+        if self.fold.base(c, s, a, b).over {
+            return [None; 2];
+        }
+        [1, 2].map(|w| Some(Kids::name(z, m, w, if z == 0 { j } else { i })))
+    }
+
+    fn name(z: usize, m: u16, w: u8, t: usize) -> u64 {
+        (z as u64 | (w as u64) << 1 | (m as u64) << 3 | (t as u64) << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
     /// The family of the pair `i`, `j`: every shot of side `z` with the same move and weapon.
     fn family(&self, z: usize, i: usize, j: usize) -> Option<u64> {
         let (m, w) = self.arm[z][if z == 0 { i } else { j }];
         let t = if z == 0 { j } else { i };
-        (w > 0).then_some((z as u64 | (w as u64) << 1 | (m as u64) << 3 | (t as u64) << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        (w > 0).then_some(Kids::name(z, m, w, t))
     }
 
     /// The worth of the pair `i`, `j`, just found, for the other shots of the same moves; and
@@ -2611,24 +3050,27 @@ impl Kids {
                 self.under(c, s, lists, who, i, j, &w, to);
             }
         }
-        let (Some(f), Some(whole)) = (self.family(z, i, j), whole) else { return };
+        let Some(whole) = whole else { return };
         let v = (self.list[n].g as f64 + self.list[n].worth) * if z == 0 { 1.0 } else { -1.0 };
-        if self.tops.get(&f).is_some_and(|l| l.iter().any(|t| std::rc::Rc::ptr_eq(&t.whole, &whole))) {
-            return;
-        }
-        if let Some(on) = self.does(c, s, z, i, j, &whole[z]) {
-            let l = self.tops.entry(f).or_default();
-            l.insert(l.partition_point(|t| t.v <= v), Top { v, whole, on });
-        }
+        self.top_for(c, s, z, i, j, v, whole);
     }
 
     /// That side `z` gets no more than `v` from the pair `i`, `j`, for the other shots of the
     /// same move. Of `whole` only that side's part counts.
     fn told(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize, v: f64, whole: Whole) {
-        let Some(f) = self.family(z, i, j) else { return };
-        if let Some(on) = self.does(c, s, z, i, j, &whole[z]) {
-            let l = self.tops.entry(f).or_default();
-            l.insert(l.partition_point(|t| t.v <= v), Top { v, whole, on });
+        self.top_for(c, s, z, i, j, v, whole);
+    }
+
+    fn top_for(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize, v: f64, whole: Whole) {
+        let bare = self.arm[z][if z == 0 { i } else { j }].1 == 0;
+        for f in self.homes(c, s, z, i, j).into_iter().flatten() {
+            if self.tops.get(&f).is_some_and(|l| l.iter().any(|t| std::rc::Rc::ptr_eq(&t.whole, &whole) && t.v <= v)) {
+                continue;
+            }
+            if let Some(on) = if bare { Some(0) } else { self.does(c, s, z, i, j, &whole[z]) } {
+                let l = self.tops.entry(f).or_default();
+                l.insert(l.partition_point(|t| t.v <= v), Top { v, whole: whole.clone(), on });
+            }
         }
     }
 
@@ -2642,7 +3084,8 @@ impl Kids {
         if let Some(l) = self.tops.remove(&f) {
             // (the least first)
             for t in l.iter().take_while(|t| t.v <= enough) {
-                if self.does(c, s, z, i, j, &t.whole[z]) == Some(t.on) {
+                let now = self.does(c, s, z, i, j, &t.whole[z]);
+                if self.fits(z, now, t.on) {
                     found = Some((t.v, Reason::Whole(t.whole.clone(), z)));
                     break;
                 }
@@ -2651,7 +3094,11 @@ impl Kids {
         }
         if let Some(l) = self.shown.remove(&f) {
             for q in l.iter().filter(|q| q.seat == who && q.at_least) {
-                if -q.v as f64 <= found.as_ref().map_or(enough, |k| k.0 - 1e-9) && self.does(c, s, z, i, j, &q.why) == Some(q.on) {
+                if -q.v as f64 > found.as_ref().map_or(enough, |k| k.0 - 1e-9) {
+                    continue;
+                }
+                let now = self.does(c, s, z, i, j, &q.why);
+                if self.fits(z, now, q.on) {
                     found = Some((-q.v as f64, Reason::Bound(q.why.clone())));
                 }
             }
@@ -2659,7 +3106,8 @@ impl Kids {
         }
         if let (Some((v, reason)), true) = (&found, self.fold.r as i32 >= WHY_FROM.load(std::sync::atomic::Ordering::Relaxed) && WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
             let n = self.at(c, s, lists[0], lists[1], i, j);
-            let w = (self.list[n].g as f64 + value(c, &self.list[n].st, self.fold.r - 1)) * if z == 0 { 1.0 } else { -1.0 };
+            let st = self.list[n].st;
+            let w = self.list[n].g as f64 * if z == 0 { 1.0 } else { -1.0 } + by_itself(c, &st, self.fold.r - 1, if z == 0 { c.x } else { 1 - c.x });
             let wrong = !c.stop && w > *v + 1e-6;
             if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
                 eprintln!("TOP WRONG with {} ticks to go: no more than {v} from another shot, {w} by itself: {:?} {:?} at {}; it rests on {}", self.fold.r, lists[0][i], lists[1][j], short_state(s), reason.why().show(c.e.map.w));
@@ -2689,6 +3137,10 @@ struct Ways {
 struct Fan {
     ends: Vec<u32>,
     tiles: Vec<[u8; 3]>,
+    /// the other way round: the ways that cross tile `t` in tick `k` are
+    /// `by[starts[k * tiles + t]..starts[k * tiles + t + 1]]`
+    starts: Vec<u32>,
+    by: Vec<u16>,
 }
 
 impl Fan {
@@ -2717,7 +3169,7 @@ impl Ways {
     fn from(&self, p: P) -> &Fan {
         let e = self.e;
         self.of[(p[1] * e.map.w + p[0]) as usize].get_or_init(|| {
-            let mut f = Fan { ends: vec![0], tiles: Vec::new() };
+            let mut f = Fan { ends: vec![0], tiles: Vec::new(), starts: Vec::new(), by: Vec::new() };
             let mut now = Vec::new();
             for d in &self.lines.first {
                 let mut p = victris_engine::step::fired(&e.rules, self.attack, p, *d).unwrap();
@@ -2729,6 +3181,21 @@ impl Ways {
                     }
                 }
                 f.ends.push(f.tiles.len() as u32);
+            }
+            let tiles = (e.map.w * e.map.h) as usize;
+            let mut on: Vec<Vec<u16>> = vec![Vec::new(); self.ticks as usize * tiles];
+            for i in 0..f.ends.len() - 1 {
+                for t in f.way(i as u16) {
+                    let l = &mut on[t[0] as usize * tiles + t[2] as usize * e.map.w as usize + t[1] as usize];
+                    if l.last() != Some(&(i as u16)) {
+                        l.push(i as u16);
+                    }
+                }
+            }
+            f.starts.push(0);
+            for l in on {
+                f.by.extend(l);
+                f.starts.push(f.by.len() as u32);
             }
             f
         })
@@ -3423,7 +3890,7 @@ fn pure_deep(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
     turns(c.e, s, 1 - seat, r, &mut theirs);
     let ours = seat == c.x;
     let sign = if ours { 1 } else { -1 };
-    let mut kids = if ours { Kids::new(c, &mine, &theirs, r) } else { Kids::new(c, &theirs, &mine, r) };
+    let mut kids = if ours { Kids::new(c, s, &mine, &theirs, r) } else { Kids::new(c, s, &theirs, &mine, r) };
     macro_rules! kid {
         ($m:expr, $t:expr) => {
             if ours { kids.at(c, s, &mine, &theirs, $m as usize, $t as usize) } else { kids.at(c, s, &theirs, &mine, $t as usize, $m as usize) }
@@ -4030,7 +4497,7 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
     c.n.rows += nr as u64;
     c.n.cols += nc as u64;
     let mut fold = (r == 2).then(|| Fold::new(c, [&ours, &theirs], 2));
-    let mut kids = (r > 2).then(|| Kids::new(c, &ours, &theirs, r));
+    let mut kids = (r > 2).then(|| Kids::new(c, s, &ours, &theirs, r));
     // the most a shot of ours, and of theirs, adds to its move
     let hit = if r > 2 && GROUPS.load(std::sync::atomic::Ordering::Relaxed) { [shot_worth(c.e, s, c.x, r), shot_worth(c.e, s, 1 - c.x, r)] } else { [None; 2] };
     let mut cell = Cells::new(nr * nc);
@@ -4086,6 +4553,16 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
             on.push(i.unwrap_or(0));
         }
     }
+    let sweeps = kids.is_some() && whys && SWEEP.load(std::sync::atomic::Ordering::Relaxed);
+    let lazy = kids.is_some() && r >= LAZY.load(std::sync::atomic::Ordering::Relaxed);
+    if lazy {
+        // more to begin with costs next to nothing
+        for (seat, l, on) in [(c.x, &ours, &mut rr), (1 - c.x, &theirs, &mut cc)] {
+            for t in c.kill[(r as usize).min(LONG)][seat][0].iter().take(MORE.load(std::sync::atomic::Ordering::Relaxed) as usize) {
+                on.extend(l.iter().position(|q| q == t).filter(|i| !on.contains(i)));
+            }
+        }
+    }
     if let (Some((seat, t)), Some(kids)) = (ask, kids.as_mut()) {
         // first without a guess: one turn of the other that leaves the fighter no more than `t`
         // whatever it does, or one of its own that gives it more. A turn that answers the one
@@ -4113,11 +4590,19 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
             rests[z][1].clear();
             let mut better = None;
             let rest = if r >= ORDER.load(std::sync::atomic::Ordering::Relaxed) { kids.likely(c, s, lists, z, &[(1.0, against)]) } else { (0..lists[z].len()).collect() };
+            let mut out = vec![false; if sweeps { lists[z].len() } else { 0 }];
+            let mut done = Vec::new();
             for q in front[z].iter().copied().chain(rest.into_iter().filter(|q| !front[z].contains(q))) {
+                if sweeps && out[q] {
+                    continue;
+                }
                 let on = [if z == 0 { (1.0, q, against) } else { (1.0, against, q) }];
                 if beats_kids(c, s, lists, kids, if z == 0 { c.x } else { 1 - c.x }, &on, need, Try::Limits, &mut rests[z]).is_some() {
                     better = Some(q);
                     break;
+                }
+                if sweeps && !c.stop {
+                    kids.sweep(c, s, lists, z, q, &[(1.0, against)], need, None, &mut out, &mut done, &mut rests[z][1]);
                 }
                 if c.stop {
                     return None;
@@ -4148,8 +4633,19 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
     }
     loop {
         let mut m = vec![0.0; rr.len() * cc.len()];
+        // (cells not known yet: what they seem worth stands in for them)
+        let mut open = vec![false; if lazy { m.len() } else { 0 }];
         for (a, i) in rr.iter().enumerate() {
             for (b, j) in cc.iter().enumerate() {
+                if lazy && cell.get(i * nc + j).is_nan() {
+                    let k = kids.as_mut().unwrap();
+                    let n = k.at(c, s, &ours, &theirs, *i, *j);
+                    if k.known(c, n).is_none() {
+                        m[a * cc.len() + b] = k.list[n].g as f64 + k.seems(c, n);
+                        open[a * cc.len() + b] = true;
+                        continue;
+                    }
+                }
                 m[a * cc.len() + b] = at!(*i, *j);
                 if c.stop {
                     return None;
@@ -4158,6 +4654,33 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
         }
         c.n.lps += 1;
         let (gv, gx, gy) = lp_game(&m, rr.len(), cc.len());
+        if lazy && ask.is_none() {
+            // the worth hangs on the cells both play: each has to be known, the likeliest first
+            let mut next = (1e-12, None);
+            for (a, i) in rr.iter().enumerate() {
+                for (b, j) in cc.iter().enumerate() {
+                    let w = gx[a] * gy[b];
+                    if open[a * cc.len() + b] && w > next.0 {
+                        next = (w, Some((*i, *j)));
+                    }
+                }
+            }
+            if let Some((i, j)) = next.1 {
+                at!(i, j);
+                if c.stop {
+                    return None;
+                }
+                continue;
+            }
+        }
+        // a turn it was solved with that is only known by what it seems worth is tried too
+        let vague = |z: usize, q: usize| {
+            lazy && if z == 0 {
+                rr.iter().position(|i| *i == q).is_some_and(|a| (0..cc.len()).any(|b| gy[b] > 1e-12 && open[a * cc.len() + b]))
+            } else {
+                cc.iter().position(|j| *j == q).is_some_and(|b| (0..rr.len()).any(|a| gx[a] > 1e-12 && open[a * cc.len() + b]))
+            }
+        };
         // every turn left out, against the other side's mix: put back the best that does better
         let mut best = [(None, gv + 1e-7), (None, -(gv - 1e-7))];
         // (asked about one side: which side has to be tried)
@@ -4192,7 +4715,12 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                 }
                 _ => (0..n).collect(),
             };
+            let mut out = vec![false; if sweeps { n } else { 0 }];
+            let mut done = Vec::new();
             for q in order {
+                if sweeps && out[q] {
+                    continue;
+                }
                 let t = if z == 0 { ours[q] } else { theirs[q] };
                 if let Some(worth) = hit[z] {
                     if t.attack == AttackIn::None {
@@ -4207,7 +4735,7 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                         continue;
                     }
                 }
-                if own.contains(&q) {
+                if own.contains(&q) && !vague(z, q) {
                     continue;
                 }
                 let met = other.iter().zip(odds).filter(|k| *k.1 > 1e-12);
@@ -4223,7 +4751,13 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                     Some(sign * u)
                 } else {
                     let on: Vec<(f64, usize, usize)> = met.map(|(o, w)| if z == 0 { (*w, q, *o) } else { (*w, *o, q) }).collect();
-                    beats_kids(c, s, [&ours, &theirs], kids.as_mut().unwrap(), if z == 0 { c.x } else { 1 - c.x }, &on, best[z].1, Try::Worths, &mut rests[z])
+                    let kids = kids.as_mut().unwrap();
+                    let u = beats_kids(c, s, [&ours, &theirs], kids, if z == 0 { c.x } else { 1 - c.x }, &on, best[z].1, Try::Worths, &mut rests[z]);
+                    if sweeps && !c.stop && u.is_none() {
+                        let on: Vec<(f64, usize)> = on.iter().map(|k| (k.0, if z == 0 { k.2 } else { k.1 })).collect();
+                        kids.sweep(c, s, [&ours, &theirs], z, q, &on, best[z].1, None, &mut out, &mut done, &mut rests[z][1]);
+                    }
+                    u
                 };
                 if c.stop {
                     return None;
@@ -4247,7 +4781,7 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                     if only.is_some_and(|o| o != z) {
                         continue;
                     }
-                    for q in own {
+                    for q in own.iter().filter(|q| !vague(z, **q)) {
                         for (o, _) in other.iter().zip(odds).filter(|k| *k.1 > 1e-12) {
                             let (i, j) = if z == 0 { (*q, *o) } else { (*o, *q) };
                             if let Some(f) = &fold {
@@ -4269,8 +4803,8 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
             };
             return Some((Node { v: gv, xs, ys }, said));
         }
-        rr.extend(best[0].0);
-        cc.extend(best[1].0);
+        rr.extend(best[0].0.filter(|q| !rr.contains(q)));
+        cc.extend(best[1].0.filter(|q| !cc.contains(q)));
         c.n.put_back += best.iter().filter(|b| b.0.is_some()).count() as u64;
     }
 }
@@ -4299,8 +4833,8 @@ struct Limit {
 static ORDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
 
 /// --first R: with `R` ticks to go or more the first turn found to do better is put back, not the
-/// best of them all (0, the default: never)
-static FIRST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// best of them all (default 5; 0: never)
+static FIRST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
 
 /// --least P: `limit` is asked where at least `P` in 100 of the last ones held
 static LEAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(35);
@@ -4322,6 +4856,23 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
             return None;
         }
     }
+    let on = c.kill.uses_holds().then(|| Stand::at(c, s, r, k));
+    if let Some(on) = &on {
+        // (known from a situation no worse for the one held down)
+        if let Some((v, why)) = c.kill.held(&c.e.map, on, seat, t, false, false) {
+            HELD[0][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut whole: [Why; 2] = Default::default();
+            whole[z] = (*why).clone();
+            limit_check(c, s, r, seat, v, false);
+            return Some((v, std::rc::Rc::new(whole)));
+        }
+        if c.kill.held(&c.e.map, on, 1 - seat, -t - 5e-8, false, false).is_some() {
+            HELD[1][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            limit_check(c, s, r, seat, t, true);
+            return None;
+        }
+        HELD[2][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // (an answer "more" is work for nothing where the worth is needed: where most of them were
     // that lately, only one in eight is asked)
     let least = LEAST.load(std::sync::atomic::Ordering::Relaxed);
@@ -4339,7 +4890,9 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
     *asked += 1;
     c.n.limits += 1;
     c.kill.whole = None;
+    let plainly = c.n.plainly;
     let (n, said) = lean(c, s, r, Some((seat, t)))?;
+    let plainly = c.n.plainly > plainly;
     if c.stop {
         return None;
     }
@@ -4347,11 +4900,12 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
         c.kill.limits.clear();
     }
     let whole = c.kill.whole.take();
-    if WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
-        let v = if seat == c.x { value(c, s, r) } else { -value(c, s, r) };
-        let wrong = !c.stop && if said == Asked::More { v < t - 1e-6 } else { v > t + 1e-6 };
-        if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
-            eprintln!("LIMIT WRONG with {r} ticks to go: fighter {} {said:?} than {t}, {v} by itself, at {s:?}", seat + 1);
+    limit_check(c, s, r, seat, t, said == Asked::More);
+    if let (Some(on), Some(w)) = (&on, &whole) {
+        let (a, z, v) = if said == Asked::More { (1 - seat, 1 - z, if plainly { -t - 1e-7 } else { -t }) } else { (seat, z, t) };
+        if !w[z].hit.is_empty() {
+            hold_check(c, s, r, a, v, "a limit");
+            c.kill.hold(&c.e.map, on, a, v, false, std::rc::Rc::new(w[z].clone()));
         }
     }
     let q = c.kill.limits.entry(k).or_insert_with(|| Limit { most: [(f64::INFINITY, None), (f64::INFINITY, None)], over: [f64::NEG_INFINITY; 2], with: Default::default(), held: Default::default() });
@@ -4366,6 +4920,43 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
     q.most[z] = (t, Some(whole.clone()));
     q.held[z] = if z == 0 { n.ys } else { n.xs };
     Some((t, whole))
+}
+
+/// How often `limit` was answered by a `Hold` with "no more", with "more", and not, and how often
+/// a worth was, and not, by ticks to go.
+static HELD: [[std::sync::atomic::AtomicU64; 16]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 16] }; 5];
+
+/// With --why-check 1: solves it without `Hold`s, and says when it is not so that fighter `a` gets
+/// no more than `v`. `from`: what has shown it.
+fn hold_check(c: &mut Ctx, s: &State, r: u32, a: usize, v: f64, from: &str) {
+    if !WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) || c.stop {
+        return;
+    }
+    let w = by_itself(c, s, r, a);
+    let wrong = !c.stop && w > v + 1e-6;
+    if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
+        eprintln!("HOLD WRONG with {r} ticks to go: from {from}, fighter {} no more than {v}, {w} by itself, at {}", a + 1, short_state(s));
+    }
+}
+
+/// What fighter `a` gets from `s` over `r` ticks, for a check.
+fn by_itself(c: &mut Ctx, s: &State, r: u32, a: usize) -> f64 {
+    let had = (c.kill.whole.take(), c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true));
+    let v = value(c, s, r);
+    (c.kill.whole, c.kill.why, c.kill.checks) = had;
+    if a == c.x { v } else { -v }
+}
+
+/// With --why-check 1: solves it, and says when an answer of `limit` is not so.
+fn limit_check(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, more: bool) {
+    if !WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) || c.stop {
+        return;
+    }
+    let v = by_itself(c, s, r, seat);
+    let wrong = !c.stop && if more { v < t - 1e-6 } else { v > t + 1e-6 };
+    if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
+        eprintln!("LIMIT WRONG with {r} ticks to go: fighter {} {} than {t}, {v} by itself, at {s:?}", seat + 1, if more { "more" } else { "no more" });
+    }
 }
 
 /// How good the turns of one side are, by their places in the turn list.
@@ -4394,7 +4985,7 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
     turns(c.e, s, c.x, r, &mut ours);
     turns(c.e, s, 1 - c.x, r, &mut theirs);
     let lists = [&ours[..], &theirs[..]];
-    let mut kids = Kids::new(c, &ours, &theirs, r);
+    let mut kids = Kids::new(c, s, &ours, &theirs, r);
     let node = c.memo.get(&key(s, r));
     let played = node.map(|n| [n.xs.clone(), n.ys.clone()]).unwrap_or_default();
     let late = |c: &Ctx| c.stop || c.t0.elapsed().as_secs_f64() > c.budget;
@@ -4478,9 +5069,19 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
     })
 }
 
+/// --lazy R: with `R` ticks to go or more a game is solved with what its cells seem worth, and
+/// only those that count are worked out (default 3; 0: never)
+static LAZY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+/// --more N: and it begins with up to `N` turns more that did well lately
+static MORE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+
+/// --sweep 1 (default): once a shot is ruled out, all others of its move that do nothing where that counts
+/// are too, without looking at each
+static SWEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// --guess R: with `R` ticks to go or more it is first asked whether the worth is that with a tick
-/// less to go (0, the default: never)
-static GUESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// less to go (default 5; 0: never)
+static GUESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
 
 /// The answer for `s` over `r` ticks when its worth is what it is with a tick less to go, as it is
 /// more often than not: neither side gets more than that, which takes no worth of anything after.
@@ -4489,10 +5090,11 @@ fn guess(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
     c.n.guesses += 1;
     let k = key(s, r);
     let (_, a) = limit(c, s, r, c.x, t, false)?;
-    let ys = c.kill.limits.get(&k)?.held[0].clone();
+    let ys = c.kill.limits.get(&k).map(|q| q.held[0].clone()).unwrap_or_default();
     let (_, b) = limit(c, s, r, 1 - c.x, -t, false)?;
-    let xs = c.kill.limits.get(&k)?.held[1].clone();
-    if xs.is_empty() || ys.is_empty() {
+    let xs = c.kill.limits.get(&k).map(|q| q.held[1].clone()).unwrap_or_default();
+    // (the turns themselves are only asked for of the position to be solved)
+    if r == c.depth && (xs.is_empty() || ys.is_empty()) {
         return None;
     }
     c.n.guessed += 1;
@@ -4542,7 +5144,37 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         }
     }
     if r > 1 && c.last.is_some() && c.gpu.is_none() {
-        let found = if r >= GUESS.load(std::sync::atomic::Ordering::Relaxed) { guess(c, s, r) } else { None };
+        let on = (r < c.depth && c.kill.uses_holds()).then(|| Stand::at(c, s, r, k));
+        if let Some(on) = &on {
+            // (each held to what the other makes sure of)
+            let most = c.kill.held(&c.e.map, on, c.x, f64::INFINITY, false, true);
+            let theirs = most.as_ref().and_then(|m| c.kill.held(&c.e.map, on, 1 - c.x, -m.0 + 1e-7, false, true));
+            if let (Some((v, a)), Some((_, b))) = (most, theirs) {
+                HELD[3][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.kill.checks = true;
+                    let w = lean(c, s, r, None).map_or(0.0, |n| n.0.v);
+                    c.kill.checks = false;
+                    let wrong = !c.stop && (v - w).abs() > 1e-6;
+                    if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
+                        eprintln!("HELD WRONG with {r} ticks to go: {v}, {w} by itself, at {s:?}");
+                    }
+                }
+                let whole = std::rc::Rc::new([(*a).clone(), (*b).clone()]);
+                if let Some((k, sym)) = id {
+                    c.kill.note_whole((k, sym.id()), s, r, whole.clone());
+                }
+                if let Some((near, wk)) = shared {
+                    near.worths.put(wk, Worth { v, floor: [0; 2] });
+                    near.worths.put(c.win.key(s, 1 - c.x, r).0, Worth { v: -v, floor: [0; 2] });
+                }
+                c.memo.insert(k, Node { v, xs: Vec::new(), ys: Vec::new() });
+                c.kill.whole = Some(whole);
+                return v;
+            }
+            HELD[4][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let found = if r >= GUESS.load(std::sync::atomic::Ordering::Relaxed) && !c.kill.checks { guess(c, s, r) } else { None };
         if c.stop {
             return 0.0;
         }
@@ -4557,6 +5189,13 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         let whole = c.kill.whole.take();
         if let (Some((k, sym)), Some(w)) = (id, &whole) {
             c.kill.note_whole((k, sym.id()), s, r, w.clone());
+        }
+        if let (Some(on), Some(w)) = (&on, &whole) {
+            for (a, z, v) in [(c.x, 0, v), (1 - c.x, 1, -v)] {
+                if !w[z].hit.is_empty() {
+                    c.kill.hold(&c.e.map, on, a, v, false, std::rc::Rc::new(w[z].clone()));
+                }
+            }
         }
         keep(c, s, r, v, &n.xs, &n.ys);
         if let Some((near, wk)) = shared {
@@ -5494,7 +6133,7 @@ fn main() {
     FOLD_CHECK.store(num("--fold-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     SLABS.store(num("--slabs", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     WHYS.store(num("--whys", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
-    WHYS_KEPT.store(num("--whys-kept", 40000.0) as usize, std::sync::atomic::Ordering::Relaxed);
+    WHYS_KEPT.store(num("--whys-kept", 400000.0) as usize, std::sync::atomic::Ordering::Relaxed);
     let with_ties = num("--ties", 0.0) > 0.0;
     let tie_check = num("--ties", 0.0) > 1.0;
     let within: Vec<f64> = opt("--within").map(|l| l.split(',').map(|v| v.parse().expect("--within")).collect()).unwrap_or_default();
@@ -5504,8 +6143,12 @@ fn main() {
     let lists = num("--lists", 0.0) as u32;
     ORDER.store(num("--order", 5.0) as u32, std::sync::atomic::Ordering::Relaxed);
     LEAST.store(num("--least", 35.0) as u32, std::sync::atomic::Ordering::Relaxed);
-    FIRST.store(match num("--first", 0.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
-    GUESS.store(match num("--guess", 0.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    FIRST.store(match num("--first", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    LAZY.store(match num("--lazy", 3.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    MORE.store(num("--more", 3.0) as u32, std::sync::atomic::Ordering::Relaxed);
+    HOLDS.store(num("--holds", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    SWEEP.store(num("--sweep", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    GUESS.store(match num("--guess", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     LIMITS.store(num("--limits", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     AGAIN.store(num("--again", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
     WHY_FROM.store(num("--why-from", 0.0) as i32, std::sync::atomic::Ordering::Relaxed);
@@ -5773,7 +6416,7 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "idle": n.idle - p.idle, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new, "slabs": [n.quick - p.quick, n.slabs_new - p.slabs_new, n.duels - p.duels, n.needs - p.needs, n.slab_played - p.slab_played, n.alike - p.alike, n.topped - p.topped, n.limits - p.limits, n.limited - p.limited, n.plainly - p.plainly, n.guesses - p.guesses, n.guessed - p.guessed],
+                            "put_back": n.put_back - p.put_back, "idle": n.idle - p.idle, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new, "slabs": [n.quick - p.quick, n.slabs_new - p.slabs_new, n.duels - p.duels, n.needs - p.needs, n.slab_played - p.slab_played, n.alike - p.alike, n.topped - p.topped, n.limits - p.limits, n.limited - p.limited, n.plainly - p.plainly, n.guesses - p.guesses, n.guessed - p.guessed, n.swept - p.swept],
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
@@ -6075,6 +6718,8 @@ fn main() {
         let n: Vec<u64> = LISTED.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
         eprintln!("lists checked at {max} ticks: {} positions, {} turns played, {} outcomes of their own, {} of them not on the list, {} that nothing on the list stands for", n[0], n[1], n[2], n[3], n[4]);
     }
+    eprintln!("bounds taken from a position no better for the one held down, and searched, by ticks to go: {:?}", [0, 1].map(|k| (2..9).map(|r| BOUNDS_HELD[k][r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
+    eprintln!("answered by a position no better for the one held down, by ticks to go: no more, more, searched, worths, searched: {:?}", HELD.each_ref().map(|k| (2..9).map(|r| k[r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
     if tie_check {
         eprintln!("turns checked with --ties 2: {} neither marked nor said to give up more than some margin, {} marked, {} said to give up more, {} both; {} played against the best mix", NEARS[0].load(std::sync::atomic::Ordering::Relaxed), NEARS[1].load(std::sync::atomic::Ordering::Relaxed), NEARS[2].load(std::sync::atomic::Ordering::Relaxed), NEARS[3].load(std::sync::atomic::Ordering::Relaxed), NEARS[4].load(std::sync::atomic::Ordering::Relaxed));
     }

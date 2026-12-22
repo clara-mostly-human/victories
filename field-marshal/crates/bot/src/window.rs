@@ -412,6 +412,11 @@ impl<'a> Window<'a> {
         best
     }
 
+    /// The tiles shot `p` crosses in the next `ticks` ticks, with no fighter in the way.
+    pub fn flight(&self, p: &victris_engine::state::Projectile, ticks: i32, see: impl FnMut(i32, P)) {
+        flown(self.rays, &self.e.map, p, ticks, see);
+    }
+
     /// The key in one picture.
     fn print(&self, s: &State, x: usize, look: &Look, t: Sym) -> u128 {
         let (d, sides) = (look.d, &look.sides);
