@@ -21,6 +21,8 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let map = a.get(1).map_or("arena-21", |m| m.as_str());
     let net = PvNet::load(std::path::Path::new(&format!("{}/{map}.json", a[0]))).expect("the map's network").widened();
+    // DOUBLE=1: a network twice as wide in both layers that says the same, each unit there twice with half of its weight
+    let net = if std::env::var_os("DOUBLE").is_some() { doubled(&net) } else { net };
     let e = Engine::shipped(map);
     let side = std::env::var_os("GPUSEARCH_SIDE").is_some();
     let how = FlowHow::with_room(400_000);
@@ -53,6 +55,28 @@ fn main() {
     }
     println!("{map}, network {}x{}, positions of a search of {held}, batches {}", net.h1, net.h2, if side { "side by side" } else { "one after another" });
 
+    // CUT_ONLY=1: a line with the network's three steps alone, for GPUSEARCH_CUT
+    if std::env::var_os("CUT_ONLY").is_some() {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(400) {
+            chip.clear();
+            chip.time(0..6, 512, 8).unwrap();
+        }
+        let mut line = format!("{:44}", std::env::var("GPUSEARCH_CUT").unwrap_or_default());
+        for n in [64usize, 256, 512, 1024, 2048] {
+            let times = (4096 / n).clamp(2, 32);
+            let mut best = [f64::MAX; 4];
+            for _ in 0..12 {
+                for (k, best) in [2..3, 3..4, 4..5, 2..5].into_iter().zip(&mut best) {
+                    *best = best.min(chip.time(k, n, times).unwrap() / times as f64 * 1e6);
+                }
+            }
+            line += &format!(" |{n:5}: {:4.0} {:4.0} {:4.0} ={:5.0}", best[0], best[1], best[2], best[3]);
+        }
+        println!("{line}");
+        return;
+    }
+
     // from here on lists are written past the tree's, which is not used any more
     let sizes = [64usize, 128, 256, 512, 1024, 2048];
     println!("microseconds of the GPU a step by positions at once (and nanoseconds a position), after half a second of work");
@@ -70,14 +94,28 @@ fn main() {
         for k in 0..=names.len() {
             let which = if k < names.len() { k..k + 1 } else { 0..names.len() };
             let times = (4096 / n).clamp(2, 32);
-            let mut best = f64::MAX;
+            let mut best = [f64::MAX; 2];
             for _ in 0..8 {
-                chip.clear();
-                best = best.min(chip.time(which.clone(), n, times).unwrap() / times as f64);
+                // (the first layer by turns, its inputs shared among the views and each view by itself)
+                for (shared, best) in [true, false].into_iter().zip(&mut best) {
+                    if k != 2 && !shared {
+                        continue;
+                    }
+                    chip.shared = shared;
+                    chip.clear();
+                    *best = best.min(chip.time(which.clone(), n, times).unwrap() / times as f64);
+                }
             }
-            line += &format!("  {} {:.0} ({:.0})", names.get(k).unwrap_or(&"all"), best * 1e6, best * 1e9 / n as f64);
+            chip.shared = true;
+            line += &format!("  {} {:.0} ({:.0})", names.get(k).unwrap_or(&"all"), best[0] * 1e6, best[0] * 1e9 / n as f64);
+            if k == 2 {
+                line += &format!(", each view by itself {:.0}", best[1] * 1e6);
+            }
         }
         println!("{line}");
+    }
+    if std::env::var_os("QUICK").is_some() {
+        return;
     }
 
     println!("microseconds a batch, and positions a second, with 1 to {SLOTS} out at once, right after full load");
@@ -166,4 +204,28 @@ fn main() {
         }
         println!("{line}");
     }
+}
+
+#[cfg(gpusearch)]
+fn doubled(net: &victris_engine::pvnet::PvNet) -> victris_engine::pvnet::PvNet {
+    let (mut big, l) = (net.clone(), net.layout());
+    (big.h1, big.h2) = (2 * net.h1, 2 * net.h2);
+    let to = big.layout();
+    big.w = vec![0.0; to.len];
+    // a layer of `n` rows, its units there twice
+    let mut twice = |from: usize, at: usize, n: usize, units: usize| for r in 0..n { for c in 0..2 { big.w[at + (2 * r + c) * units..][..units].copy_from_slice(&net.w[from + r * units..][..units]); } };
+    twice(l.t1, to.t1, net.n_in, net.h1);
+    twice(l.b1, to.b1, 1, net.h1);
+    twice(l.b2, to.b2, 1, net.h2);
+    for r in 0..net.h1 { for c in 0..2 { for u in 0..net.h2 { for d in 0..2 { big.w[to.t2 + (r + c * net.h1) * 2 * net.h2 + u + d * net.h2] = 0.5 * net.w[l.t2 + r * net.h2 + u]; } } } }
+    let kinds = victris_engine::pvnet::CLASSES;
+    for u in 0..net.h2 {
+        for d in 0..2 {
+            big.w[to.vw + u + d * net.h2] = 0.5 * net.w[l.vw + u];
+            for k in 0..kinds { big.w[to.tp + (u + d * net.h2) * kinds + k] = 0.5 * net.w[l.tp + u * kinds + k]; }
+        }
+    }
+    big.w[to.vb] = net.w[l.vb];
+    big.w[to.pb..to.pb + kinds].copy_from_slice(&net.w[l.pb..l.pb + kinds]);
+    big
 }
