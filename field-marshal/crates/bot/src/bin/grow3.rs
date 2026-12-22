@@ -2041,8 +2041,8 @@ impl Fold {
         let mut h = ((a as u64) << 32 | (b as u64) << 16 | (aim.is_some() as u64) << 1 | bim.is_some() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         for (z, t) in [aim, bim].into_iter().enumerate() {
             let does = match t {
-                Some(p) if q.over => 2 | (p[0] as u16 as u64) << 48 | (p[1] as u16 as u64) << 32,
-                Some(p) => self.does(c, s, &q, z, a, b, p),
+                // (where the game ends without it, it can still hit in this tick, and that is all)
+                Some(p) => Some(self.does(c, s, &q, z, a, b, p)).filter(|h| !q.over || h & 4 == 0).unwrap_or(0),
                 None => 0,
             };
             h = (h ^ does).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
@@ -5615,6 +5615,10 @@ static GUESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5
 /// more often than not: neither side gets more than that, which takes no worth of anything after.
 fn guess(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
     let t = c.memo.get(&key(s, r - 1)).map(|n| n.v).or_else(|| c.near.and_then(|n| n.worths.get(c.win.key(s, c.x, r - 1).0)).map(|w| w.v))?;
+    // (the worth of a mix all but never stays the same)
+    if (t - t.round()).abs() > 1e-6 {
+        return None;
+    }
     c.n.guesses += 1;
     let k = key(s, r);
     let (_, a) = limit(c, s, r, c.x, t, false)?;
