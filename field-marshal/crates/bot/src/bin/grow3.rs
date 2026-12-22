@@ -20,6 +20,8 @@
 //! --bound 1: a left-out turn is thrown out without solving it when, against the one turn the
 //!   other side answers with, its ceiling (we know their turns from there on) is not over the
 //!   answer; the same for their turns with the floor (they know ours).
+//! --one-tick 1 (default): the last tick of a solve, nearly all of its work, is a lookup: a
+//!   game of one tick is worked out once for every situation where the same can happen in a tick.
 //! --plain 1: where floor and ceiling of a situation agree, that is its worth; no game is solved.
 //! --vary D [--vary-set small]: the pattern test. Each position is solved D ticks deep, then one
 //!   detail is changed at a time (the map's mirrors and turns, the whole fight shifted, hp, each
@@ -36,6 +38,7 @@ use victris_engine::rules::AttackKind;
 use victris_engine::geom::{DIR_VEC, SUB};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
+use marshal::onetick::{Cache, OneTick, Worth};
 use marshal::store::{self, Answer, Store};
 
 struct Hsh(u64, u64);
@@ -372,6 +375,9 @@ struct Count {
     gpu_unfit: u64,
     /// one-tick bound tests answered from GPU tables
     gpu_tests: u64,
+    /// last ticks looked up, and those not met before (worked out)
+    ones: u64,
+    ones_new: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -415,6 +421,15 @@ struct Ctx<'a> {
     fold_hits: u64,
     /// --gpu 1: the move-pair tables played on the GPU
     gpu: Option<GpuLink<'a>>,
+    /// --one-tick 1: the last tick of a solve is looked up (`one_tick`), not solved again
+    last: Option<Last<'a>>,
+}
+
+/// The one-tick games already worked out, by every thread, and this map's rules for them.
+#[derive(Clone, Copy)]
+struct Last<'a> {
+    rules: &'a OneTick<'a>,
+    games: &'a Cache,
 }
 
 /// The GPU's side of a solve: the pool every thread shares, this map's world on it, and the
@@ -617,6 +632,62 @@ fn ordered(c: &mut Ctx, s: &State, seat: usize, whose: usize) -> Vec<RawTurn> {
     scored.into_iter().map(|k| k.1).collect()
 }
 
+/// The game of one tick from `s`, looked up, or worked out once. None when this solve does not
+/// look its last tick up.
+fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
+    let l = c.last?;
+    if s.result.is_some() {
+        return Some(Worth { v: 0.0, floor: [0, 0] });
+    }
+    c.n.ones += 1;
+    let k = l.rules.key(s, c.x);
+    if let Some(w) = l.games.get(k) {
+        return Some(w);
+    }
+    c.n.ones_new += 1;
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    turns(c.e, s, c.x, &mut ours);
+    turns(c.e, s, 1 - c.x, &mut theirs);
+    let (g, steps) = l.rules.table(s, c.x, &mut ours, &mut theirs);
+    let (nr, nc) = (ours.len(), theirs.len());
+    if ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        let here = lead(s, c.x);
+        for (q, had) in g.iter().enumerate() {
+            let st = step(c, s, ours[q / nc], theirs[q % nc]);
+            if lead(&st, c.x) - here != *had && ONE_WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                eprintln!("ONE TICK WRONG: {had} v {} for {:?} {:?} at tick {}: {:?}", lead(&st, c.x) - here, ours[q / nc], theirs[q % nc], s.tick, s);
+            }
+        }
+    }
+    let floor = (0..nr).map(|i| g[i * nc..(i + 1) * nc].iter().copied().min().unwrap()).max().unwrap();
+    let ceiling = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).min().unwrap();
+    let v = if floor == ceiling {
+        floor as f64
+    } else {
+        // equal rows and equal columns once
+        let mut seen = std::collections::HashSet::new();
+        let rows: Vec<usize> = (0..nr).filter(|i| seen.insert(g[i * nc..(i + 1) * nc].to_vec())).collect();
+        seen.clear();
+        let cols: Vec<usize> = (0..nc).filter(|j| seen.insert(rows.iter().map(|i| g[i * nc + j]).collect())).collect();
+        let m: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |j| (i, *j))).map(|(i, j)| g[i * nc + j] as f64).collect();
+        lp_game(&m, rows.len(), cols.len()).0
+    };
+    let mut w = Worth { v, floor: [floor; 2] };
+    w.floor[1 - c.x] = -ceiling;
+    l.games.put(k, w);
+    // the stop check `step` would have made
+    let before = c.n.steps;
+    c.n.steps += steps;
+    if before >> 14 != c.n.steps >> 14 && (c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries) {
+        c.stop = true;
+    }
+    Some(w)
+}
+
+/// --one-check 1: every one-tick table is also played pair by pair by the engine
+static ONE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ONE_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The change in its hp lead `seat` can guarantee from `s` over `r` ticks when the other
 /// answers each tick knowing its turn. Every turn of both is tried; an answer is skipped only
 /// when it cannot change the result. Exact inside (alpha, beta); at or under alpha it says
@@ -625,6 +696,11 @@ fn ordered(c: &mut Ctx, s: &State, seat: usize, whose: usize) -> Vec<RawTurn> {
 fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i32 {
     if r == 0 || s.result.is_some() || c.stop {
         return 0;
+    }
+    if r == 1 {
+        if let Some(w) = one_tick(c, s) {
+            return w.floor[seat];
+        }
     }
     let k = key(s, r);
     let mut hint = None;
@@ -963,7 +1039,7 @@ fn gpu_tests(c: &mut Ctx, s: &State, pairs: &[Pair], nc: usize, rows: &[usize], 
         for ((side, _), (st, best)) in pre.iter() {
             let Some((v, _)) = best else { continue };
             let seat = if *side == 0 { 1 - c.x } else { c.x };
-            let mut d = Ctx { e: c.e, x: c.x, full: false, merge: c.merge, waste: c.waste, bound: c.bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: f64::MAX, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None };
+            let mut d = Ctx { e: c.e, x: c.x, full: false, merge: c.merge, waste: c.waste, bound: c.bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: f64::MAX, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None };
             let cpu = pure(&mut d, seat, st, 1, -INF, INF);
             GPU_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if cpu != *v && GPU_WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -1064,7 +1140,11 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                         None => {
                             let st = step(c, s, ours[rows[i]], theirs[cols[j]]);
                             c.n.kids += 1;
-                            value(c, &st, r - 1)
+                            // (a last tick is not kept in this solve's own table: the lookup has it)
+                            match if r == 2 { one_tick(c, &st) } else { None } {
+                                Some(w) => w.v,
+                                None => value(c, &st, r - 1),
+                            }
                         }
                     };
                     p.g as f64 + below
@@ -1126,6 +1206,9 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                 cc.push(0);
             }
         }
+        // a turn is tested by a bound only where that is cheaper than the answer itself: with the
+        // last tick looked up it is not, one tick from it
+        let bound = c.bound && !(r == 2 && c.last.is_some());
         loop {
             let mut m = vec![0.0; rr.len() * cc.len()];
             for (a, i) in rr.iter().enumerate() {
@@ -1139,14 +1222,14 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
             c.n.lps += 1;
             let (gv, gx, gy) = lp_game(&m, rr.len(), cc.len());
             // the one-tick bound tests below, all played on the GPU in one trip (r 2 only)
-            let mut pre = if c.bound && !c.plain && r == 2 { gpu_tests(c, s, &pairs, nc, &rows, &cols, &rr, &cc, &gx, &gy, &ours, &theirs, &cell) } else { HashMap::new() };
+            let mut pre = if bound && !c.plain && r == 2 { gpu_tests(c, s, &pairs, nc, &rows, &cols, &rr, &cc, &gx, &gy, &ours, &theirs, &cell) } else { HashMap::new() };
             // every turn left out, against the other side's mix: put back the best that does better
             let (mut best_r, mut gain_r) = (None, gv + 1e-7);
             for i in 0..mr {
                 if rr.contains(&i) {
                     continue;
                 }
-                if c.bound {
+                if bound {
                     // against one turn of theirs: if even knowing their turns from here on we
                     // could not do better than the answer, this turn of ours is out
                     let supp: Vec<usize> = (0..cc.len()).filter(|b| gy[*b] > 1e-12).collect();
@@ -1195,7 +1278,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                 if cc.contains(&j) {
                     continue;
                 }
-                if c.bound {
+                if bound {
                     // against one turn of ours: if even with them knowing our turns from here on
                     // we lose no more than the answer, this turn of theirs is out
                     let supp: Vec<usize> = (0..rr.len()).filter(|a| gx[*a] > 1e-12).collect();
@@ -1401,7 +1484,7 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// and solved again. For each change: the new worth, and what the first position's answer
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
-    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None };
+    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -1710,6 +1793,13 @@ fn main() {
     let agree = std::sync::Mutex::new((0u64, 0u64, 0f64, 0f64, 0u64, 0u64));
     // --stack 1 (default): a situation the store already has is not solved again.
     let stack = num("--stack", 1.0) > 0.0;
+    // --one-tick 1 (default): the last tick of every solve is looked up in a table of one-tick
+    // games all threads share (`marshal::onetick`), 1 << --one-bits games of 32 bytes. Not with
+    // --mode full or --plain (they are the check), nor when one-tick answers go into the store.
+    // --one-check 1: every one-tick game worked out is also played pair by pair.
+    let one_on = num("--one-tick", 1.0) > 0.0 && !full && !plain && (opt("--store").is_none() || store_min > 1);
+    let games = Cache::new(if one_on { num("--one-bits", 22.0) as u32 } else { 0 });
+    ONE_CHECK.store(num("--one-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     // --fold 1: inside one solve too, situations with one fingerprint are solved once.
     let fold = num("--fold", 0.0) > 0.0;
     // --all-ticks STEP: no --ticks file; every STEP-th tick of each game in --list where the
@@ -1812,6 +1902,8 @@ fn main() {
                     let _ = (&pool, gpu_min, gpu_tests_on, gpu_backlog);
                     None
                 };
+                let rules = OneTick::new(e);
+                let last = one_on.then_some(Last { rules: &rules, games: &games });
                 let mut s = e.new_match(r.seed);
                 let apart = |s: &State| {
                     let (pa, pb) = (s.fighters[x].pos, s.fighters[1 - x].pos);
@@ -1885,7 +1977,7 @@ fn main() {
                     let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
                     if let Some((a, sym)) = hit {
                         let d = a.depth as u32;
-                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None };
+                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None };
                         let v = value(&mut c, &start, d);
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
@@ -1916,7 +2008,7 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
-                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link };
+                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last };
                     let mut rows = Vec::new();
                     let mut last = (0.0, Count::default());
                     for d in 1..=max {
@@ -1938,7 +2030,7 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "gpu_tests": n.gpu_tests - p.gpu_tests,
+                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "gpu_tests": n.gpu_tests - p.gpu_tests, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new,
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
@@ -2125,6 +2217,9 @@ fn main() {
     }
     if GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         eprintln!("gpu check: {} pairs played on both, {} differ", GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed), GPU_WRONG.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    if ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("one-tick tables: {} pairs differ from the engine", ONE_WRONG.load(std::sync::atomic::Ordering::Relaxed));
     }
     eprintln!("games solved by the simplex {}, needed a second way {}, not right by any way {} (largest gap left {:.6} hp)", LP_COUNT[0].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[1].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[2].load(std::sync::atomic::Ordering::Relaxed), LP_WORST.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     if let Some(shelf) = &shelf {

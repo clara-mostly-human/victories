@@ -3,14 +3,15 @@
 //! The fingerprint (`pattern`) keeps what an answer for the solved ticks can depend on, seen
 //! from the fighter that is to move:
 //!   - where the other fighter stands relative to it,
-//!   - each fighter's hits left (not its exact hp), state and timers (a timer that cannot
-//!     come ready within the solved ticks is one value),
+//!   - each fighter's state and timers (a timer that cannot come ready within the solved ticks
+//!     is one value), and its hp only when it can matter in them (`onetick::hp_matters`: it can
+//!     die, and a kill counts the hp that was left, or be healed to the full),
 //!   - walls, map edge and zone edge around each fighter as far as it can be moved in the
 //!     solved ticks (`reach`: its steps, a dash and a push when their timers allow), and a
 //!     tick's worth farther when a shot can be in the air,
 //!   - pads a fighter can get onto in that time, shots that can meet a fighter in that time
 //!     (with the walls near them), frost a fighter can be in.
-//! Where the fight is on the map, exact hp, and whatever is out of reach are left out. The four
+//! Where the fight is on the map, hp that cannot matter, and whatever is out of reach are left out. The four
 //! mirror images of a position (as it is, mirrored in x, in y, in both) share one fingerprint;
 //! `pattern` also returns the mirror that was used, and the answer's turns are kept in that
 //! mirrored frame (`pack` / `unpack`).
@@ -23,6 +24,7 @@
 //! every answer is one turn; an answer of more than `MOVES` turns goes on in further records
 //! under the fingerprint plus 1, plus 2, ... (up to `PARTS` records).
 
+use crate::onetick::hp_matters;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -36,7 +38,7 @@ use victris_engine::step::zone_radius_at;
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, ShoutIn, TargetIn};
 use victris_engine::{Engine, State};
 
-/// hp one shot takes: hp is kept as hits left.
+/// hp one shot takes: with a fixed `near` (counting only) hp is kept as hits left.
 pub const HIT: i32 = 12;
 /// Turns in one record, and the most records one answer takes.
 pub const MOVES: usize = 2;
@@ -44,7 +46,7 @@ pub const PARTS: usize = 8;
 pub const RECORD: usize = 36;
 const MAGIC: &[u8; 8] = b"VSTORE01";
 /// Changes whenever `pattern` does, so an old file is never read with a new fingerprint.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// A mirror of the map about a fighter: the signs of x and y.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,7 +128,7 @@ pub mod part {
     pub const FROST: u32 = 32;
     /// every cooldown
     pub const TIMERS: u32 = 64;
-    /// hits left
+    /// hp, where it can matter
     pub const HITS: u32 = 128;
     pub const POWER: u32 = 256;
     /// the game's last tick
@@ -164,7 +166,8 @@ fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym, leave: u32, near: i32)
         let rel = t.v(sub(f.pos, o));
         let until = |v: i32| (v - s.tick).clamp(-1, di + 1);
         let power = if f.power_until == NO_BUFF { -2 } else { until(f.power_until) };
-        let hits = (f.hp.max(0) + HIT - 1) / HIT;
+        // exact hp only where it can matter: a kill counts the hp that was left
+        let hits = if near >= 0 { (f.hp.max(0) + HIT - 1) / HIT } else if hp_matters(e, s, i, di, far_as) { f.hp } else { -1 };
         if leave == 0 {
             for v in [rel[0], rel[1], hits, f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32, f.alive as i32, power] {
                 h.add(v as i64);

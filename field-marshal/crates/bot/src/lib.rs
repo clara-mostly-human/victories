@@ -5,6 +5,7 @@
 
 pub mod arena;
 pub mod fleet_hook;
+pub mod onetick;
 pub mod policy;
 pub mod session;
 pub mod store;

@@ -850,3 +850,30 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     s.tick += 1;
     rec.sum
 }
+
+/// The open tiles a shot in the air crosses this tick when no fighter stops it.
+pub fn swept(map: &MapData, p: &Projectile, out: &mut Vec<P>) {
+    let mut q = *p;
+    out.clear();
+    advance_projectile(map, &mut q, &mut ShotBuf::new(), |t| {
+        out.push(t);
+        false
+    });
+}
+
+/// Does a shot of `attack` fired this tick from `from` along `dir` hit a fighter on `at` before
+/// the tick ends?
+pub fn first_flight(rules: &Rules, map: &MapData, attack: usize, from: P, dir: P, at: P) -> bool {
+    let AttackKind::Projectile { range, speed, bounces } = rules.attacks[attack].kind else { return false };
+    let mut p = Projectile {
+        origin: from,
+        target: add(from, dir),
+        max_travel: range.map_or(UNLIMITED_TRAVEL as i32, |r| r * SUB as i32),
+        pos: from,
+        exact_pos: [from[0] * SUB as i32, from[1] * SUB as i32],
+        speed,
+        bounces_left: bounces,
+        ..EMPTY_PROJECTILE
+    };
+    matches!(advance_projectile(map, &mut p, &mut ShotBuf::new(), |t| t == at), Flight::Hit(_))
+}
