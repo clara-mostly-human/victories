@@ -7329,7 +7329,7 @@ fn main() {
     let mut order: Vec<(String, i32)> = Vec::new();
     // (a line of --ticks may end in seat0 or seat1: whose worth is asked for, whatever --vs says)
     let mut seats: HashMap<(String, i32), usize> = HashMap::new();
-    let ticks_text = if all_ticks > 0 { String::new() } else { std::fs::read_to_string(&ticks_path).expect("cannot read --ticks (or give --all-ticks STEP)") };
+    let ticks_text = if all_ticks > 0 || !given.is_empty() { String::new() } else { std::fs::read_to_string(&ticks_path).expect("cannot read --ticks (or give --all-ticks STEP)") };
     for l in ticks_text.lines() {
         let mut it = l.split_whitespace();
         if let (Some(g), Some(t)) = (it.next(), it.next().and_then(|t| t.parse().ok())) {

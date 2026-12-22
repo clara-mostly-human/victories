@@ -19,7 +19,7 @@
 
 use crate::netsolve::{solve, Asked, Solve};
 use crate::policy::Playbook;
-use crate::solved::{Book, Equals, Found};
+use crate::solved::{Book, Choice, Found};
 use crate::storeplay::{draw, note_miss, solver};
 use crate::tracker::Tracker;
 use serde_json::json;
@@ -33,8 +33,6 @@ use victris_engine::{Engine, State};
 /// and the time kept for that.
 const CHECK: u32 = 4;
 const CHECK_MS: u64 = 120;
-/// Worths this near are one worth.
-const SAME: f32 = 0.005;
 
 pub struct Play {
     pub turn: RawTurn,
@@ -183,24 +181,12 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
         (None, None) => Vec::new(),
     };
     if let Some(f) = found {
-        let nothing = f.worth.abs() < SAME;
-        let (among, note): (Option<Option<Vec<RawTurn>>>, _) = match &f.equals {
-            Equals::These(l) if l.is_empty() || l.len() == 1 && f.mix.len() == 1 => (None, "store"),
-            Equals::These(l) => {
-                let mut l = l.clone();
-                l.extend(f.mix.iter().map(|m| m.0).filter(|t| f.mix.len() == 1 && !l.contains(t)).collect::<Vec<_>>());
-                (Some(Some(l)), "store-equal")
-            }
-            Equals::All => (Some(None), "store-free"),
-            // (worth nothing over 7 ticks, and which turns lose nothing over 5 or 6 is known)
-            Equals::Unknown if nothing && f.mix.len() == 1 && matches!(&f.hint, Some((_, Equals::These(l))) if !l.is_empty()) => match &f.hint {
-                Some((_, Equals::These(l))) => (Some(Some(l.clone())), "store-free"),
-                _ => (None, "store"),
-            },
-            Equals::Unknown if nothing && f.mix.len() == 1 => (Some(None), "store-free"),
-            Equals::Unknown => (None, "store"),
+        let (among, note) = match f.choice() {
+            Choice::Drawn => (None, "store"),
+            Choice::Among(l) => (Some(Some(l)), "store-equal"),
+            Choice::Free { .. } => (Some(None), "store-free"),
         };
-        let unsure = note == "store-free" && f.equals == Equals::Unknown && f.hint.is_none();
+        let unsure = f.choice() == Choice::Free { known: false };
         let from = Instant::now();
         let chosen = among.and_then(|l| live(l.as_deref(), if unsure { CHECK_MS } else { 0 }));
         let mut play = Play { turn: f.draw(u), worth: f.worth as f64, note, reads: 0, theirs: Vec::new() };

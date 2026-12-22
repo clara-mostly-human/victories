@@ -60,7 +60,39 @@ pub struct Found {
     pub hint: Option<(u32, Equals)>,
 }
 
+/// What an answer leaves to the one who plays it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Choice {
+    /// nothing: a turn of `mix`, by its odds (`Found::draw`)
+    Drawn,
+    /// each of these turns is exactly as good
+    Among(Vec<RawTurn>),
+    /// nothing is at stake in the ticks solved, every turn does. `known` false: only one such turn
+    /// has been found and nobody has looked at the others
+    Free { known: bool },
+}
+
 impl Found {
+    pub fn choice(&self) -> Choice {
+        let one = self.mix.len() == 1;
+        let nothing = self.worth.abs() < 0.005 && one;
+        match (&self.equals, &self.hint) {
+            (Equals::These(l), _) if l.is_empty() || l.len() == 1 && one => Choice::Drawn,
+            (Equals::These(l), _) => {
+                let mut l = l.clone();
+                if one && !l.contains(&self.mix[0].0) {
+                    l.push(self.mix[0].0);
+                }
+                Choice::Among(l)
+            }
+            (Equals::All, _) => Choice::Free { known: true },
+            // (worth nothing over 7 ticks, and which turns lose nothing over 5 or 6 is known)
+            (Equals::Unknown, Some((_, Equals::These(l)))) if nothing && !l.is_empty() => Choice::Among(l.clone()),
+            (Equals::Unknown, hint) if nothing => Choice::Free { known: hint.is_some() },
+            (Equals::Unknown, _) => Choice::Drawn,
+        }
+    }
+
     /// The turn to play for a number `u` in 0..1.
     pub fn draw(&self, u: f64) -> RawTurn {
         let mut left = u * self.mix.iter().map(|m| m.1 as f64).sum::<f64>();

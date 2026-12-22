@@ -1,4 +1,4 @@
-//! The live solve: the next one, two and three ticks as a game in which neither fighter sees the
+//! The live solve: the next one to five ticks as a game in which neither fighter sees the
 //! other's turn, with the network judging the positions they end in.
 //!
 //! For a position the store does not have. It is solved a tick at a time, each time with more to
@@ -7,7 +7,8 @@
 //!           included;
 //!   2 ticks the turns the network likes best and those that did best a tick shallower, first
 //!           a few of them, then more;
-//!   3 ticks the same again.
+//!   3 ticks the same again;
+//!   4 and 5 ticks where that leaves time (few turns to choose from, or most positions met before).
 //! Inside, a position's turns are the `inner` ones the network likes best. Every such game is
 //! solved for its true odds (`lp_game`), and only the pairs of turns its solution hangs on are
 //! played: from the best guess of both, whatever does better against the other's mix is put in
@@ -32,7 +33,10 @@ const TOGETHER: usize = 16;
 const PARTS: usize = 64;
 
 /// How wide each solve is: ticks, turns of each fighter now, turns of each fighter inside.
-pub const STAGES: [(u32, usize, usize); 10] = [(1, 16, 0), (1, 0, 0), (2, 8, 6), (2, 16, 8), (2, 24, 12), (3, 6, 5), (3, 8, 6), (3, 12, 8), (3, 16, 10), (3, 24, 12)];
+pub const STAGES: [(u32, usize, usize); 15] = [
+    (1, 16, 0), (1, 0, 0), (2, 8, 6), (2, 16, 8), (2, 24, 12), (3, 6, 5), (3, 8, 6), (3, 12, 8), (3, 16, 10), (3, 24, 12),
+    (4, 12, 5), (4, 16, 6), (4, 24, 8), (5, 12, 4), (5, 16, 5),
+];
 
 pub struct Asked<'a> {
     /// the turns to choose from (those the store says are equally good); None: all

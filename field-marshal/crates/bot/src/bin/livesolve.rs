@@ -3,7 +3,7 @@
 //!
 //!   livesolve NET.json LIST.jsonl[.gz] [--count 40] [--skip 0] [--ms 450] [--threads 4] [--stages 2:8:6,3:6:5] [--right 1] [--say 1]
 //!
-//! LIST: joined answers (`state`, `us`), as in solver-race/answers-for-nets. --right 1 also solves
+//! LIST: joined answers (`state`, `us`), as in solver-race/answers-for-nets, or misses (`state`, `x`). --right 1 also solves
 //! each position by trying every pair of turns, for the small stages, and compares the worths.
 
 use marshal::netsolve::{solve_by, Asked, STAGES};
@@ -75,7 +75,7 @@ fn main() {
     for l in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()).skip(skip).take(count) {
         let v: serde_json::Value = serde_json::from_slice(l).expect("a line");
         let (e, s) = maps.iter().filter(|e| e.map.name == net.map).find_map(|e| marshal::situation::from_json(e, &v["state"]).map(|s| (e, s))).expect("a situation of the network's map");
-        let x = v["us"].as_u64().unwrap() as usize;
+        let x = v.get("us").or(v.get("x")).and_then(serde_json::Value::as_u64).expect("a seat (us, x)") as usize;
         let ask = Asked { among: None, until: Instant::now() + Duration::from_millis(ms), threads, most: 9 };
         let mut at = 0;
         let mut told = Vec::new();
@@ -87,7 +87,7 @@ fn main() {
         let Some(g) = got else { continue };
         (n, reads, secs) = (n + 1, reads + g.reads, secs + g.secs);
         if say {
-            println!("{} {} seat {} ({:.0} ms, {} positions read)", v["game"].as_str().unwrap_or("?"), s.tick, x + 1, g.secs * 1e3, g.reads);
+            println!("{} {} seat {} ({:.0} ms, {} positions read)", v.get("game").or(v.get("g")).and_then(serde_json::Value::as_str).unwrap_or("?"), s.tick, x + 1, g.secs * 1e3, g.reads);
             for t in &told {
                 let mix: Vec<String> = t.mix.iter().map(|m| format!("{} {:.2}", marshal::session::turn_json(s.tick, &m.0, e), m.1)).collect();
                 println!("   {} ticks, {} turns: {:+.4} at {:.0} ms: {}", t.depth, t.wide, t.worth, t.at * 1e3, mix.join("  "));
