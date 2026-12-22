@@ -1954,6 +1954,11 @@ impl Why {
         Why { hit: vec![[0; 7]; r as usize], slow: vec![[0; 7]; r as usize] }
     }
 
+    fn show(&self, w: i32) -> String {
+        let l = |on: &[Tiles]| on.iter().map(|t| (0..448).filter(|n| t[n >> 6] >> (n & 63) & 1 != 0).map(|n| format!("{},{}", n as i32 % w, n as i32 / w)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ");
+        format!("tiles hit [{}] stepped from [{}]", l(&self.hit), l(&self.slow))
+    }
+
     fn clear(&mut self) {
         self.hit.iter_mut().chain(&mut self.slow).for_each(|t| *t = [0; 7]);
     }
@@ -2032,6 +2037,9 @@ impl Why {
 /// --whys 0: every shot is searched by itself
 static WHYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// --why-from R: only with that many ticks to go or more.
+static WHY_FROM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// --why-check 1: every answer taken from another shot of the same move is also searched
 static WHY_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2093,6 +2101,11 @@ struct Kids {
     shown: HashMap<u64, Vec<Shown>, std::hash::BuildHasherDefault<Asis>>,
     /// the same from worths: by whose shot it is (`z`), what that side can get at most
     tops: HashMap<u64, Vec<Top>, std::hash::BuildHasherDefault<Asis>>,
+}
+
+/// A situation without the empty places of its lists.
+fn short_state(s: &State) -> String {
+    format!("tick {} {:?} {:?} {:?} pads {:?} zone {}", s.tick, s.fighters, s.projectiles(), s.areas(), s.pads, s.zone_radius)
 }
 
 /// What an answer rests on.
@@ -2176,9 +2189,17 @@ impl Kids {
         let t = if z == 0 { i } else { j };
         if self.arm[z][t].1 == 2 {
             let AttackIn::Named { attack, target: TargetIn::Tile(at) } = self.fold.bodies[z][if z == 0 { a } else { b }].attack else { return None };
-            let AttackKind::Area { fuse, radius, .. } = c.e.rules.attacks[attack as usize].kind else { return None };
+            let AttackKind::Area { fuse, radius, range, .. } = c.e.rules.attacks[attack as usize].kind else { return None };
             // (going off within the ticks solved it does more than slow)
             if fuse < self.fold.r as i32 {
+                return None;
+            }
+            // thrown from where the move ended, before any push: where the rules refuse that
+            // there is no frost, and it is still ready
+            let (ra, rb) = (self.fold.bare[0][a] as usize, self.fold.bare[1][b] as usize);
+            let from = if (ra, rb) == (a, b) { q.at[z] } else { self.fold.base(c, s, ra, rb).at[z] };
+            let far = (from[0] - at[0]).abs().max((from[1] - at[1]).abs());
+            if far == 0 || far > range.min(c.e.rules.sight_radius) || c.e.map.is_wall(at) || !c.e.map.has_line_of_sight(from, at) {
                 return None;
             }
             for (k, on) in why.slow.iter().enumerate().filter(|k| k.1.iter().any(|v| *v != 0)) {
@@ -2242,7 +2263,7 @@ impl Kids {
                         let n = self.at(c, s, lists[0], lists[1], i, j);
                         let d = if seat == c.x { self.list[n].g } else { -self.list[n].g };
                         let w = d + pure(c, seat, &self.list[n].st, self.fold.r - 1, v - d - at_least as i32, v - d + !at_least as i32);
-                        let wrong = !c.stop && (if at_least { w < v } else { w > v });
+                        let wrong = !c.stop && self.fold.r as i32 >= WHY_FROM.load(std::sync::atomic::Ordering::Relaxed) && (if at_least { w < v } else { w > v });
                         if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
                             eprintln!("WHY WRONG with {} ticks to go: {} {v} for fighter {} from another shot, {w} by itself: {:?} {:?} at {s:?}", self.fold.r, if at_least { "at least" } else { "no more than" }, seat + 1, lists[0][i], lists[1][j]);
                         }
@@ -2470,12 +2491,12 @@ impl Kids {
             }
             self.shown.insert(f, l);
         }
-        if let (Some((v, _)), true) = (&found, WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
+        if let (Some((v, reason)), true) = (&found, self.fold.r as i32 >= WHY_FROM.load(std::sync::atomic::Ordering::Relaxed) && WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
             let n = self.at(c, s, lists[0], lists[1], i, j);
             let w = (self.list[n].g as f64 + value(c, &self.list[n].st, self.fold.r - 1)) * if z == 0 { 1.0 } else { -1.0 };
             let wrong = !c.stop && w > *v + 1e-6;
             if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
-                eprintln!("TOP WRONG with {} ticks to go: no more than {v} from another shot, {w} by itself: {:?} {:?} at {s:?}", self.fold.r, lists[0][i], lists[1][j]);
+                eprintln!("TOP WRONG with {} ticks to go: no more than {v} from another shot, {w} by itself: {:?} {:?} at {}; it rests on {}", self.fold.r, lists[0][i], lists[1][j], short_state(s), reason.why().show(c.e.map.w));
             }
         }
         found
@@ -4931,6 +4952,7 @@ fn main() {
     WHYS.store(num("--whys", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     WHYS_KEPT.store(num("--whys-kept", 40000.0) as usize, std::sync::atomic::Ordering::Relaxed);
     AGAIN.store(num("--again", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
+    WHY_FROM.store(num("--why-from", 0.0) as i32, std::sync::atomic::Ordering::Relaxed);
     WHY_CHECK.store(num("--why-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     SLAB_CHECK.store(num("--slab-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     GROUPS.store(num("--groups", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
