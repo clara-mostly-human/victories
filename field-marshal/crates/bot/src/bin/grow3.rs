@@ -31,6 +31,10 @@
 //!   situation is worth more than a limit to one side (`limit`), before it is solved in full.
 //! --ties 1: also every turn that makes sure of the worth by itself, for both, as places in the
 //!   turn list for that many ticks (2: some of them are checked with `gives_up`).
+//!   --within 1,2: with it, for each of these margins in hp, the turns that by themselves make
+//!   sure of the worth less that much (`within_us`, `within_them`: a list for every margin), and
+//!   those that get no less than that against the other's best mix (`gives_us`, `gives_them`). So
+//!   a turn on the first list gives up no more than the margin, and one not on the second more.
 //! --lists R: every line also gets the whole situation and all turns of both for R ticks (with
 //!   --max 0 nothing is solved).
 //! --plain 1: where floor and ceiling of a situation agree, that is its worth; no game is solved.
@@ -4363,10 +4367,24 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
     Some((t, whole))
 }
 
-/// For both sides, ours first: the places in the turn list for `r` ticks of the turns that by
-/// themselves make sure of the worth `v` of `s`, whatever the other plays, so each of them is as
-/// good as the best. None where time ran out. (No turn does where it takes a mix.)
-fn ties(c: &mut Ctx, s: &State, r: u32, v: f64) -> [Option<Vec<usize>>; 2] {
+/// How good the turns of one side are, by their places in the turn list.
+struct Close {
+    /// for every margin asked, the turns that by themselves make sure of the worth less that much,
+    /// whatever the other plays
+    sure: Vec<Vec<usize>>,
+    /// for every margin, the turns that against the other's best mix get the worth less that much
+    /// or more (None: only the first margin was asked)
+    mixed: Option<Vec<Vec<usize>>>,
+}
+
+/// For both sides, ours first: which turns for `r` ticks at `s`, whose worth is `v`, give up no
+/// more than each of `margins` (from the least on; the first is 0: as good as the best). None
+/// where time ran out.
+/// With --ties 2, how many turns were checked: neither marked nor said to give up more, marked, said
+/// to give up more, both.
+static NEARS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option<Close>; 2] {
     let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, r, &mut ours);
     turns(c.e, s, 1 - c.x, r, &mut theirs);
@@ -4374,37 +4392,82 @@ fn ties(c: &mut Ctx, s: &State, r: u32, v: f64) -> [Option<Vec<usize>>; 2] {
     let mut kids = Kids::new(c, &ours, &theirs, r);
     let node = c.memo.get(&key(s, r));
     let played = node.map(|n| [n.xs.clone(), n.ys.clone()]).unwrap_or_default();
+    let late = |c: &Ctx| c.stop || c.t0.elapsed().as_secs_f64() > c.budget;
     [0, 1].map(|z| {
-        let who = if z == 0 { 1 - c.x } else { c.x };
-        let need = if z == 0 { -v } else { v } + 1e-6;
+        let (me, who) = if z == 0 { (c.x, 1 - c.x) } else { (1 - c.x, c.x) };
+        // what the worth is to this side
+        let worth = if z == 0 { v } else { -v };
+        let mix: Vec<(f64, usize)> = played[1 - z].iter().filter_map(|t| lists[1 - z].iter().position(|q| *q == t.0).map(|i| (t.1 as f64, i))).collect();
         // the answer that has beaten a turn lately is tried first
         let mut answers: Vec<usize> = (0..lists[1 - z].len()).collect();
-        for t in &played[1 - z] {
-            if let Some(i) = answers.iter().position(|q| lists[1 - z][*q] == t.0) {
+        for (_, i) in &mix {
+            if let Some(i) = answers.iter().position(|q| q == i) {
                 answers[..=i].rotate_right(1);
             }
         }
-        let mut good = Vec::new();
+        let mut sure = vec![Vec::new(); margins.len()];
         for q in 0..lists[z].len() {
-            let mut rests = [Why::of(r), Why::of(r)];
-            let mut by = None;
-            for (i, a) in answers.iter().enumerate() {
-                let on = [if z == 0 { (1.0, q, *a) } else { (1.0, *a, q) }];
-                let better = beats_kids(c, s, lists, &mut kids, who, &on, need, Try::Limits, &mut rests).is_some();
-                if c.stop || c.t0.elapsed().as_secs_f64() > c.budget {
-                    return None;
+            // (most turns give up more than the most that is asked: that is asked first)
+            let mut from = margins.len();
+            for m in std::iter::once(margins.len() - 1).chain(0..margins.len() - 1) {
+                let mut rests = [Why::of(r), Why::of(r)];
+                let mut by = None;
+                for (i, a) in answers.iter().enumerate() {
+                    let on = [if z == 0 { (1.0, q, *a) } else { (1.0, *a, q) }];
+                    let better = beats_kids(c, s, lists, &mut kids, who, &on, margins[m] - worth + 1e-6, Try::Limits, &mut rests).is_some();
+                    if late(c) {
+                        return None;
+                    }
+                    if better {
+                        by = Some(i);
+                        break;
+                    }
                 }
-                if better {
-                    by = Some(i);
-                    break;
+                match by {
+                    Some(i) => {
+                        answers[..=i].rotate_right(1);
+                        if m == margins.len() - 1 {
+                            break;
+                        }
+                    }
+                    None => {
+                        from = m;
+                        if m != margins.len() - 1 {
+                            break;
+                        }
+                    }
                 }
             }
-            match by {
-                Some(i) => answers[..=i].rotate_right(1),
-                None => good.push(q),
-            }
+            sure[from.min(margins.len())..].iter_mut().for_each(|l| l.push(q));
         }
-        Some(good)
+        // against the other's best mix: one that makes sure of it gets it there too
+        let all: f64 = mix.iter().map(|k| k.0).sum();
+        let mut mixed = None;
+        if margins.len() > 1 && (all - 1.0).abs() < 1e-3 {
+            // (for a single answer it is enough to ask on which side of the margin it is)
+            let how = if mix.len() == 1 { Try::Limits } else { Try::Worths };
+            let mut l = vec![Vec::new(); margins.len()];
+            for q in 0..lists[z].len() {
+                let known = sure.iter().position(|l| l.contains(&q)).unwrap_or(margins.len());
+                let on: Vec<(f64, usize, usize)> = mix.iter().map(|(w, a)| if z == 0 { (w / all, q, *a) } else { (w / all, *a, q) }).collect();
+                let mut from = known;
+                while from > 0 {
+                    let mut rests = [Why::of(r), Why::of(r)];
+                    let gets = beats_kids(c, s, lists, &mut kids, me, &on, worth - margins[from - 1] - 1e-5, how, &mut rests);
+                    if late(c) {
+                        return None;
+                    }
+                    let Some(u) = gets else { break };
+                    from = if how == Try::Limits { from - 1 } else { margins.iter().position(|m| u >= worth - m - 1e-5).unwrap_or(from - 1) };
+                    if how == Try::Worths {
+                        break;
+                    }
+                }
+                l[from..].iter_mut().for_each(|l| l.push(q));
+            }
+            mixed = Some(l);
+        }
+        Some(Close { sure, mixed })
     })
 }
 
@@ -5427,6 +5490,9 @@ fn main() {
     WHYS_KEPT.store(num("--whys-kept", 40000.0) as usize, std::sync::atomic::Ordering::Relaxed);
     let with_ties = num("--ties", 0.0) > 0.0;
     let tie_check = num("--ties", 0.0) > 1.0;
+    let within: Vec<f64> = opt("--within").map(|l| l.split(',').map(|v| v.parse().expect("--within")).collect()).unwrap_or_default();
+    let margins: Vec<f64> = std::iter::once(0.0).chain(within.iter().copied()).collect();
+    assert!(margins.windows(2).all(|w| w[0] < w[1]), "--within: from the least on");
     // --lists R: every line also gets the whole situation and all turns of both for R ticks
     let lists = num("--lists", 0.0) as u32;
     ORDER.store(num("--order", 5.0) as u32, std::sync::atomic::Ordering::Relaxed);
@@ -5708,32 +5774,54 @@ fn main() {
                         if with_ties && d == max && d > 2 && !full {
                             let t0 = Instant::now();
                             c.t0 = t0;
-                            let found = ties(&mut c, &start, d, v);
+                            let found = near_best(&mut c, &start, d, v, &margins);
+                            let secs = t0.elapsed().as_secs_f64();
                             c.stop = false;
                             if tie_check {
                                 let mut l = Vec::new();
                                 turns(e, &start, x, d, &mut l);
                                 let (mut seen, mut n) = ([0u32; 4], 0u64);
                                 if let Some(f) = &found[0] {
+                                    // by turn: a margin it is said to stay within, and one it is
+                                    // said to go over
+                                    let at = |l: &[Vec<usize>], i: usize| l.iter().position(|l| l.contains(&i));
                                     for (i, t) in l.iter().enumerate() {
                                         n = n.wrapping_mul(6364136223846793005).wrapping_add(i as u64 + 11);
-                                        let tie = f.contains(&i);
-                                        if (n >> 40) % if tie { (f.len() as u64 / 8).max(1) } else { (l.len() as u64 / 8).max(1) } != 0 {
+                                        let most = at(&f.sure, i).map(|m| margins[m]);
+                                        let least = f.mixed.as_ref().and_then(|l| match at(l, i) {
+                                            Some(m) => m.checked_sub(1).map(|m| margins[m]),
+                                            None => margins.last().copied(),
+                                        });
+                                        let tie = most == Some(0.0);
+                                        let marked = f.sure.last().map_or(0, |l| l.len()) as u64;
+                                        if (n >> 40) % if most.is_some() { (marked / 8).max(1) } else { (l.len() as u64 / 8).max(1) } != 0 {
                                             continue;
                                         }
                                         c.t0 = Instant::now();
                                         if let Some(u) = gives_up(&mut c, &start, d, *t, v) {
                                             seen[tie as usize * 2 + (u.abs() * SHARE < 1e-4) as usize] += 1;
-                                            if tie && u.abs() * SHARE >= 1e-4 {
-                                                eprintln!("TIE WRONG: {stem} tick {} turn {i} {t:?} gives up {}", start.tick, u * SHARE);
+                                            if most.is_some_and(|m| (u - m) * SHARE > 1e-4) || least.is_some_and(|m| (m - u) * SHARE > 1e-4) {
+                                                eprintln!("TIE WRONG: {stem} tick {} turn {i} {t:?} gives up {u}, said at most {most:?}, more than {least:?}", start.tick);
                                             }
+                                            NEARS[most.is_some() as usize + 2 * least.is_some() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         c.stop = false;
                                     }
                                 }
                                 eprintln!("TIES {stem} {}: not marked and gives something up {}, not marked and gives nothing up {}, marked and gives something up {}, marked and gives nothing up {}", start.tick, seen[0], seen[1], seen[2], seen[3]);
                             }
-                            rows.push(json!({ "ties": d, "ours": found[0], "theirs": found[1], "ties_secs": t0.elapsed().as_secs_f64() }));
+                            let [us, them] = &found;
+                            let sure = |f: &Option<Close>| f.as_ref().map(|f| f.sure[1..].to_vec());
+                            let mixed = |f: &Option<Close>| f.as_ref().and_then(|f| f.mixed.as_ref()).map(|l| l[1..].to_vec());
+                            let mut row = json!({ "ties": d, "ours": us.as_ref().map(|f| &f.sure[0]), "theirs": them.as_ref().map(|f| &f.sure[0]), "ties_secs": secs });
+                            if !within.is_empty() {
+                                row["within"] = json!(within);
+                                row["within_us"] = json!(sure(us));
+                                row["within_them"] = json!(sure(them));
+                                row["gives_us"] = json!(mixed(us));
+                                row["gives_them"] = json!(mixed(them));
+                            }
+                            rows.push(row);
                         }
                         // --grade N: what the turns both really played give up, at the deepest
                         if grade > 0 && start.tick % grade == 0 && d == max && d > 1 && !full {
@@ -5963,6 +6051,9 @@ fn main() {
     if list_checks > 0 {
         let n: Vec<u64> = LISTED.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
         eprintln!("lists checked at {max} ticks: {} positions, {} turns played, {} outcomes of their own, {} of them not on the list, {} that nothing on the list stands for", n[0], n[1], n[2], n[3], n[4]);
+    }
+    if tie_check {
+        eprintln!("turns checked with --ties 2: {} neither marked nor said to give up more than some margin, {} marked, {} said to give up more, {} both", NEARS[0].load(std::sync::atomic::Ordering::Relaxed), NEARS[1].load(std::sync::atomic::Ordering::Relaxed), NEARS[2].load(std::sync::atomic::Ordering::Relaxed), NEARS[3].load(std::sync::atomic::Ordering::Relaxed));
     }
     eprintln!("answers looked up with what they rest on, and without it, by ticks to go: bounds {:?}, worths {:?}", [0, 8].map(|k| (1..8).map(|r| TOLD[k + r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()), [16, 24].map(|k| (1..8).map(|r| TOLD[k + r].load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()));
     if FOLD_CHECK.load(std::sync::atomic::Ordering::Relaxed) || SLAB_CHECK.load(std::sync::atomic::Ordering::Relaxed) || WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
