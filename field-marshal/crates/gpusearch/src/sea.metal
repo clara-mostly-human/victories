@@ -1,5 +1,6 @@
 // What `wave.h` takes from the machine it runs on, as Metal has it.
-inline bool acas(device uint* p, uint was, uint v) { return atomic_compare_exchange_weak_explicit((device atomic_uint*)p, &was, v, memory_order_relaxed, memory_order_relaxed); }
+// `was` becomes what is there: a plain load may go on giving an old copy.
+inline bool acas(device uint* p, thread uint& was, uint v) { return atomic_compare_exchange_weak_explicit((device atomic_uint*)p, &was, v, memory_order_relaxed, memory_order_relaxed); }
 inline uint amax(device uint* p, uint v) { return atomic_fetch_max_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
 inline void faddd(device float* p, float v) { atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed); }
 inline float4 as_floats(uint4 v) { return as_type<float4>(v); }

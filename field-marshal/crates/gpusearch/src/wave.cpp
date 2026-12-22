@@ -23,7 +23,7 @@ template <> inline float as_type<float>(float v) { return v; }
 template <class T> static inline T as_type(uint v) { T x; memcpy(&x, &v, 4); return x; }
 static inline uint amax(uint* p, uint v) { uint o = *p; if (v > o) *p = v; return o; }
 static inline uint aswap(uint* p, uint v) { uint o = *p; *p = v; return o; }
-static inline bool acas(uint* p, uint was, uint v) { if (*p != was) return false; *p = v; return true; }
+static inline bool acas(uint* p, uint& was, uint v) { if (*p != was) { was = *p; return false; } *p = v; return true; }
 static inline void faddd(float* p, float v) { *p += v; }
 #include "lanes.h"
 #define ONE_LANE

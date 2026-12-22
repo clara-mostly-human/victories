@@ -209,7 +209,7 @@ inline uint add_kid(thread const Wave& t, uint node, uint pair, uint id, bool ov
         for (uint k = 0; k < KIDS; k++) {
             uint at = h * KIDS + k;
             device WKid& e = t.kids[at];
-            for (uint was = e.from; kid_free(t, was); was = e.from) {
+            for (uint was = e.from; kid_free(t, was);) {
                 if (!acas(&e.from, was, own)) continue;
                 e.id = id + 1;
                 e.at[0] = (pair >> 16) << 24 | (over ? ENDED : 0);
@@ -222,6 +222,8 @@ inline uint add_kid(thread const Wave& t, uint node, uint pair, uint id, bool ov
 // whether the network's numbers for a board are still there
 inline bool row_kept(thread const Wave& t, uint row) { return t.N->rows - row <= t.C->ring - 4 * WMAX; }
 inline float frac(float x) { return x - floor(x); }
+// A line's result, in whole 4096ths: sums of some thousands of them are exact, so they don't hang on the order the threads add in.
+inline float whole(float v) { return floor(v * 4096.0f + 0.5f) * (1.0f / 4096.0f); }
 
 // ---------------------------------------------------------------- down the tree
 
@@ -417,7 +419,7 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
             if (!again) look_up(t, node, i, j, mine, p);
             if (k + 1 == q) break;
             WKid kid = find_kid(t, node, to[0], to[1]);
-            bool there = false, full = lanes_any(i == vu(to[0]) && j == vu(to[1]) && many >= p.room);
+            bool there = false;
             float mean = 0.0f;
             if (kid.id != 0) {
                 device const WNode& s = t.nodes[kid.id - 1];
@@ -429,7 +431,7 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
                     uint a = 2 * r + x;
                     vb one = me + vu(32 * r) == vu(to[x]);
                     vf own = select(vf(un[x]), w[a] / to_f(had[a]), had[a] > vu(0u));
-                    w[a] = select(w[a], w[a] + (full ? vf(-1.0f) : (there ? vf(x == 0 ? mean : -mean) : own)), one);
+                    w[a] = select(w[a], w[a] + (there ? vf(x == 0 ? mean : -mean) : own), one);
                     had[a] = select(had[a], had[a] + vu(1u), one);
                 }
             }
@@ -548,12 +550,12 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
                 lost += simd_sum(select(vu(0u), many[s] - p[s].room, many[s] > p[s].room));
             }
             if (lost != 0) {
-                // some have no room for all that would come: the others that were tried before take them, the first ones first
+                // some have no room for all that would come: the others that lines of this wave were meant for take them, the first ones first
                 uint at = 0;
                 EACH for (uint s = 0; s < R; s++) {
-                    vb tried = had[2 * s + 1] > vu(0u);
-                    look_up(t, node, vu(32 * r + i), me + vu(32 * s), tried && many[s] == vu(0u), p[s]);
-                    vu more = select(vu(0u), p[s].room - many[s], many[s] < p[s].room && (tried || many[s] > vu(0u)));
+                    vb wanted = add[2 * s + 1] > vf(0.0f);
+                    look_up(t, node, vu(32 * r + i), me + vu(32 * s), wanted && many[s] == vu(0u), p[s]);
+                    vu more = select(vu(0u), p[s].room - many[s], many[s] < p[s].room && (wanted || many[s] > vu(0u)));
                     more = select(more, vu(lost), more > vu(lost));
                     vu from = simd_prefix_exclusive_sum(more) + vu(at);
                     at += simd_sum(more);
@@ -628,7 +630,7 @@ inline void wave_walk(thread const Wave& t, uint me) {
             on1 = on1 && q[7].z > 0 && from + 8 < len1;
         }
         if (len >= TAIL - 1) {
-            v = (own + w) / (float)(1 + n);
+            v = whole((own + w) / (float)(1 + n));
             state = L_VALUE;
             break;
         }
@@ -738,7 +740,7 @@ inline void wave_leaf(thread const Wave& t, thread const World& c, uint k) {
     L.id = id;
     // (what it counts as while its boards are with the Neural Engine: the average of the one before it)
     device const WNode& b = t.nodes[node];
-    L.v = state == L_AGAIN ? t.nodes[id].v : (result != 0 ? outcome_of(result) : (b.v + b.w) / (float)(1 + b.n));
+    L.v = state == L_AGAIN ? t.nodes[id].v : (result != 0 ? outcome_of(result) : whole((b.v + b.w) / (float)(1 + b.n)));
     t.leaf_row[2 * k] = result != 0 ? NONE : 0u;
 }
 // One fighter's sight of a new position: what the network is told, and whether it was told the same before. `v`: twice the
@@ -807,7 +809,7 @@ inline void wave_late(thread const Wave& t, thread const WAway& w) {
     b.row = w.row;
 }
 inline float value_of(thread const Wave& t, uint a, uint b) {
-    return tanh((row_score(t.rows + (size_t)(a & (t.C->ring - 1)) * OUT) - row_score(t.rows + (size_t)(b & (t.C->ring - 1)) * OUT)) * 0.5f);
+    return whole(tanh((row_score(t.rows + (size_t)(a & (t.C->ring - 1)) * OUT) - row_score(t.rows + (size_t)(b & (t.C->ring - 1)) * OUT)) * 0.5f));
 }
 // Then what a position is worth more or less than it was counted for is added to all before it.
 inline void wave_mend(thread const Wave& t, uint i) {
