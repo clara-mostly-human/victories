@@ -10,6 +10,9 @@
 //! 1000 more: bursts that land after the solved ticks are allowed for; 2000: and past four ticks only turns with lines are asked about.
 //! OUT, one line a position: for each way the turn, the lines and their average length, how the
 //! root's lists were cut down and what was looked up and solved inside the tree.
+//! --between MS (0: none): the list has the position a tick later as `next`. Once the search has decided the first, our turn
+//! of the game is taken as sent and the solver goes on for MS (`guide::between`, on `--on` threads); then `next` is
+//! played, which is what OUT tells of. Every way needs a run of its own: solvers share what they found.
 //! --judge 1: only the solver's part: for 3, 4 and 5 ticks how many of the search's own turns
 //! stand for each side, and what it takes.
 
@@ -21,7 +24,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::time::Instant;
-use victris_engine::pvsearch::{PvConfig, Search};
+use victris_engine::pvsearch::{same_position, PvConfig, Search};
 use victris_engine::observe::View;
 use victris_engine::Engine;
 
@@ -33,6 +36,8 @@ fn main() {
         Some(args.remove(i))
     };
     let judge = take("--judge").is_some();
+    let between: Option<u64> = take("--between").map(|v| v.parse().expect("--between"));
+    let on: usize = take("--on").map_or(1, |v| v.parse().expect("--on"));
     let margin: f64 = take("--margin").map_or(2.0, |v| v.parse().expect("--margin"));
     let ways: Vec<u32> = take("--ways").unwrap_or("0,1,2".into()).split(',').map(|v| v.parse().expect("--ways")).collect();
     let (part, parts): (usize, usize) = take("--part").map_or((0, 1), |v| v.split_once('/').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).expect("--part I/N"));
@@ -45,7 +50,7 @@ fn main() {
         let v: Value = serde_json::from_str(l).expect("a position");
         let map = v["map"].as_str().expect("a map");
         let e = engines.entry(map.to_string()).or_insert_with(|| Engine::shipped(map));
-        let s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
+        let mut s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
         let x = v["x"].as_u64().expect("a seat") as usize;
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
         if judge {
@@ -72,7 +77,7 @@ fn main() {
             writeln!(file, "{}", json!({ "key": v["key"], "g": v["g"], "x": x, "rows": rows })).expect("cannot write");
         }
         else {
-            let view = View::from_state(e, &s, x);
+            let mut view = View::from_state(e, &s, x);
             if view.enemy.is_none() {
                 continue;
             }
@@ -82,7 +87,34 @@ fn main() {
                 let mut t = Tracker::for_engine(e.clone(), x, (n * 100 + *w as usize) as i64 + 1);
                 t.belief = Some(s);
                 LAST_GUIDED.with(|l| *l.borrow_mut() = None);
-                let d = decide(&t, &view, &Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 % 10 * 7, store_guide_ahead: *w >= 1000, store_guide_busy: *w >= 2000, store_guide_lines: if *w / 10 % 10 > 0 { 4 } else { pb.store_guide_lines }, ..pb.clone() });
+                let pb = Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 % 10 * 7, store_guide_ahead: *w >= 1000, store_guide_busy: *w >= 2000, store_guide_lines: if *w / 10 % 10 > 0 { 4 } else { pb.store_guide_lines }, ..pb.clone() };
+                let mut d = decide(&t, &view, &pb);
+                if let Some(ms) = between {
+                    let n = marshal::situation::from_json(e, &v["next"]).expect("the position after it");
+                    let acts = marshal::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| r.acts.clone())).expect("a search");
+                    let to = same_position(&n);
+                    let sent = acts[x].iter().find_map(|a| {
+                        acts[1 - x].iter().find_map(|b| {
+                            let mut q = s;
+                            e.step(&mut q, &if x == 0 { [a.0, b.0] } else { [b.0, a.0] });
+                            (same_position(&q) == to).then_some((a.0, b.0))
+                        })
+                    });
+                    let Some((ours, theirs)) = sent else { continue };
+                    let replies: Vec<_> = acts[1 - x].iter().map(|a| (a.0, a.1 as f32)).collect();
+                    let all: f32 = replies.iter().map(|r| r.1).sum();
+                    row["share"] = json!(replies.iter().filter(|r| r.0 == theirs).map(|r| r.1).sum::<f32>() / all);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    if ms > 0 {
+                        let end = Instant::now() + std::time::Duration::from_millis(ms);
+                        let _b = marshal::guide::between(e, &s, x, ours, &replies, pb.store_guide_ticks.max(pb.store_guide_further), on, end);
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    (s, view) = (n, View::from_state(e, &n, x));
+                    t.belief = Some(s);
+                    LAST_GUIDED.with(|l| *l.borrow_mut() = None);
+                    d = decide(&t, &view, &pb);
+                }
                 let Some(g) = LAST_GUIDED.with(|l| l.borrow_mut().take()) else { continue };
                 let (lines, depth) = g.depth();
                 let said = g.said.map(|k| json!({

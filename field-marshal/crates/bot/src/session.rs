@@ -158,6 +158,8 @@ struct Match {
     last_budget: Option<i64>,
     /// damage by source ("taken:ranged", "dealt:wall_slam", ...) and pickups, from events
     damage: std::collections::BTreeMap<String, i64>,
+    /// moves with the solver beside the search, by the ticks it got to, and how many it changed
+    solver: std::collections::BTreeMap<String, u32>,
 }
 
 pub enum Out {
@@ -444,6 +446,10 @@ impl Session {
                     None
                 }
             };
+            if let (true, Some(t)) = (playbook.store_guide > 0, &tracker) {
+                let e = t.engine.clone();
+                std::thread::spawn(move || crate::guide::warm(&e));
+            }
             self.log(json!({
                 "t": "hello", "match": id, "opponent": opponent, "playbook": playbook.name, "map": map,
                 "seat": msg.get("bot_id"), "seed": msg.get("seed_public"),
@@ -478,6 +484,7 @@ impl Session {
                 charges: Vec::new(),
                 last_budget: None,
                 damage: Default::default(),
+                solver: Default::default(),
             });
         }
         vec![Out::Send(json!({ "type": "ready" }).to_string())]
@@ -590,12 +597,13 @@ impl Session {
             // the kept tree, for the tick line (cleared first, so a decision without a search
             // shows none).
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
+            crate::policy::LAST_SOLVER.with(|l| *l.borrow_mut() = None);
             let d = decide(tracker, &view, &playbook);
             let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused)));
-            (sync, d, seen)
+            (sync, d, seen, crate::policy::LAST_SOLVER.with(|l| l.borrow_mut().take()))
         }));
         self.early = early;
-        let (sync, decision, root_seen) = match result {
+        let (sync, decision, root_seen, solver) = match result {
             Ok(x) => x,
             Err(_) => {
                 m.panics += 1;
@@ -669,6 +677,14 @@ impl Session {
             m.fresh_sum += fresh as u64;
             m.reused_sum += reused as u64;
         }
+        if let Some(k) = solver {
+            line["solver"] = k.short();
+            // (a turn ruled out over a few ticks may come back over more)
+            let changed = !k.turned.is_empty() && k.turned.iter().all(|t| t.2 != decision.turn);
+            line["solver"]["changed"] = json!(changed);
+            *m.solver.entry(format!("{} ticks", k.root.last().map_or(0, |r| r.ticks))).or_default() += 1;
+            *m.solver.entry("changed".into()).or_default() += changed as u32;
+        }
         let net_cap = tracker.net_cap_ms.get();
         if net_cap > 0 {
             line["net_cap_ms"] = json!(net_cap);
@@ -729,6 +745,7 @@ impl Session {
                 "slow_connection": slow,
                 "tracking": m.tracker.as_ref().map(|t| t.stats.to_json()),
                 "damage": m.damage,
+                "solver": m.solver,
                 "truth": if m.truth_checked > 0 {
                     json!({ "checked": m.truth_checked, "exact": m.truth_exact,
                             "diffs": diffs.iter().take(12).map(|(k, n)| json!([k, n])).collect::<Vec<_>>() })

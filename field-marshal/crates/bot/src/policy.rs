@@ -516,6 +516,8 @@ pub struct Playbook {
     pub store_guide_ahead: bool,
     /// `guide::How::busy`
     pub store_guide_busy: bool,
+    /// threads of `tree_pv_threads` the solver takes while the search ponders (`guide::between`)
+    pub store_guide_between: u32,
     /// where the solver's answers of a move and the positions the search spent most lines on are
     /// written, a line each ("": nowhere; `gather`)
     pub store_found: String,
@@ -777,6 +779,7 @@ impl Default for Playbook {
             store_guide_line: 0,
             store_guide_ahead: false,
             store_guide_busy: false,
+            store_guide_between: 0,
             store_found: String::new(),
             store_busy: String::new(),
             store_searched: String::new(),
@@ -994,7 +997,7 @@ impl Playbook {
         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
             p.store_check_ticks = x.min(7) as u32;
         }
-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines)] {
+        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_guide_between", &mut p.store_guide_between)] {
             if let Some(x) = v.get(name).and_then(Value::as_u64) {
                 *to = x as u32;
             }
@@ -2036,6 +2039,8 @@ struct PvKept {
     /// searched with the big network of `tree_pv_gpu_dir` (the two networks' values do not mix)
     big: bool,
     tree: victris_engine::pvsearch::Tree,
+    /// `store_guide_between`: the solver at work on what may come next, from the first pondering on
+    between: Option<crate::guide::Between>,
 }
 
 /// One guess at the hidden opponent (`tree_pv_fog_ticks`): the position as it would be with the
@@ -2167,6 +2172,8 @@ impl Guided {
 }
 
 thread_local! {
+    /// What the solver did beside the last search, for the session's log.
+    pub static LAST_SOLVER: std::cell::RefCell<Option<crate::guide::Said>> = const { std::cell::RefCell::new(None) };
     pub static LAST_GUIDED: std::cell::RefCell<Option<Guided>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -2461,7 +2468,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             };
             pv_model(&mut search, pb, &e.map.name, me);
             let mut reused = 0u32;
-            if let Some(k) = kept {
+            if let Some(mut k) = kept {
+                k.between = None;
                 if k.tick + 1 == s.tick && k.big == big {
                     search.start_from(k.tree);
                     if search.advance_to(&k.root, &s) {
@@ -2474,7 +2482,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let (plain_iters, plain_until) = (((pb.tree_iters as f64) * (1.0 - hold)).round() as u32, ((deadline as f64) * (1.0 - hold)) as u64);
             let shelf = if big { None } else { crate::searched::shelf(e, &pb.store_searched, net) };
             // `store_guide`: the exact solver beside it, on some of its threads
-            let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide + 1).then(|| {
+            let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
                 let among = crate::solvedplay::among();
                 let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, shelf, started, end };
@@ -2509,7 +2517,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
             }
             if finished {
-            } else if threads > 1 {
+            } else if threads > 1 || beside.is_some() {
                 // the threads stop at the count or the time themselves
                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
                 done += search.iterate_threads(&s, count, threads, Some(started + std::time::Duration::from_millis(plain_until)));
@@ -2533,6 +2541,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let busy = if pb.store_busy.is_empty() && shelf.is_none() { Vec::new() } else { search.busiest(BUSIEST, BUSY) };
                 crate::gather::note(crate::gather::Move { e: crate::storeplay::solver::lasting(e), s, me, seed: t.seed, settled, busy, result: search.result().filter(|r| r.lines >= BUSY), shelf, found_to: pb.store_found.clone(), busy_to: pb.store_busy.clone() });
             }
+            LAST_SOLVER.with(|l| *l.borrow_mut() = beside.as_ref().map(|b| b.said()));
             LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: beside.as_ref().map(|b| b.said()), lengths, reused, held: search.held(), passed: search.passed, found: search.found, recalled: search.recalled }));
             if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
                 (turn, q) = (root[me][i].0, root[me][i].2);
@@ -2573,7 +2582,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 // matches go now (they used to stay until 16 had piled up, each a finished
                 // match's last tree, hundreds of megabytes together)
                 k.retain(|other, _| other.0 == key.0);
-                k.insert(key, PvKept { tick: s.tick, root: s, ours: turn, big, tree });
+                k.insert(key, PvKept { tick: s.tick, root: s, ours: turn, big, tree, between: None });
             });
             return Decision { turn, sims: done + reused, score: q as f64, note };
         }
@@ -3920,20 +3929,30 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
     pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
+    // `store_guide_between`: the solver goes on beside it, on some of the threads
+    let mut between = k.between;
+    let aside = if pb.store_guide > 0 { pb.store_guide_between.min(pb.tree_pv_threads.saturating_sub(1)) } else { 0 };
+    if aside > 0 && between.is_none() {
+        let replies: Vec<(RawTurn, f32)> = search.root()[1 - t.me].iter().map(|a| (a.0, a.1 as f32)).collect();
+        // (the live loop asks for slices of this and says when the next turn is there, by deciding it)
+        let end = until.unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(1500));
+        between = Some(crate::guide::between(e, &k.root, t.me, k.ours, &replies, pb.store_guide_ticks.max(pb.store_guide_further), aside as usize, end));
+    }
+    let threads = pb.tree_pv_threads.saturating_sub(aside);
     let mut done = 0u32;
     if let Some(b) = &seat {
         // the live loop asks for a slice of a few lines at a time and looks for the next frame in
         // between; a batch takes longer than such a slice, so here it is 5 ms of batches instead
         let live = lines <= 512 && until.is_none();
         let (count, until) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
-        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, pb.tree_pv_threads.max(1) as usize, until, b.gpu(), gpu_batching(pb)) {
+        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, threads.max(1) as usize, until, b.gpu(), gpu_batching(pb)) {
             done = r.lines;
             if r.gave_up {
                 b.stalled();
             }
         }
-    } else if pb.tree_pv_threads > 1 {
-        done = search.ponder_threads(&k.root, t.me, &k.ours, lines, pb.tree_pv_threads as usize, until).unwrap_or(0);
+    } else if threads > 1 {
+        done = search.ponder_threads(&k.root, t.me, &k.ours, lines, threads as usize, until).unwrap_or(0);
     } else {
         while done < lines && until.map(|u| Instant::now() < u).unwrap_or(true) {
             let chunk = (lines - done).min(200);
@@ -3944,7 +3963,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         }
     }
     let tree = search.into_tree();
-    PV_KEPT.with(|m| m.borrow_mut().insert(key, PvKept { tick: k.tick, root: k.root, ours: k.ours, big: k.big, tree }));
+    PV_KEPT.with(|m| m.borrow_mut().insert(key, PvKept { tick: k.tick, root: k.root, ours: k.ours, big: k.big, tree, between }));
     done
 }
 

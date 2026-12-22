@@ -72,6 +72,12 @@ pub mod solver {
         })
     }
 
+    /// What the first solve on a map would have to make first.
+    pub fn warm(e: &Engine) {
+        kit(e);
+        tables();
+    }
+
     /// The fingerprint, and whether either fighter can hit the other within the `d` ticks.
     pub fn look(e: &Engine, s: &State, x: usize, d: u32) -> (u128, Sym, bool) {
         let k = kit(e);

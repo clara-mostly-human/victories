@@ -13,14 +13,17 @@
 //! - the positions that many lines pass through, up to four ticks ahead, are solved here, over the
 //!   ticks that are left of those the root is solved for: with `How::line` what both play there is
 //!   then settled, else the turns are cut down as at the root, over three ticks at least.
+//!
+//! After our answer it goes on with what may come next (`between`), until the next turn is there.
 
 use crate::solved::{Book, Choice, Found, View};
 use crate::storeplay::solver::{self, Judged, Live};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::{same_position, shares, Guide, Keep, Look, PvConfig, Recall, Told};
+use victris_engine::pvsearch::{same_position, shares, Guide, Keep, Look, PvConfig, Rank, Recall, Told};
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 
@@ -53,6 +56,22 @@ pub struct Said {
     pub inside: [u32; 2],
     /// the position on the board as it was solved, tick by tick
     pub settled: Vec<crate::gather::Settled>,
+    /// each time our turn with most lines was ruled out: over how many ticks, when (ms), and the turn
+    pub turned: Vec<(u32, f64, RawTurn)>,
+}
+
+impl Said {
+    /// In a few words, for the log line of a tick: ticks solved, its worth, turns left of those
+    /// asked about for us and for the other, and the turns in front that were ruled out (over
+    /// so many ticks, so many ms into the move).
+    pub fn short(&self) -> serde_json::Value {
+        let Some(r) = self.root.last() else { return serde_json::json!({ "ticks": 0 }) };
+        serde_json::json!({
+            "ticks": r.ticks, "ms": r.at.round(), "worth": (r.worth * 100.0).round() / 100.0,
+            "ours": [r.left[0], r.of[0]], "theirs": [r.left[1], r.of[1]],
+            "turned": self.turned.iter().map(|t| serde_json::json!([t.0, t.1.round()])).collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// A position waiting to be solved.
@@ -121,6 +140,103 @@ pub struct How {
     pub end: Instant,
 }
 
+/// Makes what the solver needs once for a map and once for the process (its tables), ahead of the
+/// first move that needs it.
+pub fn warm(e: &Engine) {
+    solver::warm(e);
+}
+
+/// The solver between our answer and the next turn: from the moment our turn is sent it goes on with
+/// the positions the next turn may stand on, the likeliest first, so that then it gets deeper in the
+/// same time (what it settles stays in the tables all solvers of the process share). Dropping
+/// this ends it.
+pub struct Between {
+    over: Arc<AtomicBool>,
+}
+
+impl Drop for Between {
+    fn drop(&mut self) {
+        self.over.store(true, Relaxed);
+    }
+}
+
+/// How much longer a tick more takes, for what to solve next.
+const TICK_COSTS: f32 = 6.0;
+/// Turns of the other less likely than this are left out.
+const RARE: f32 = 0.01;
+/// The solver looks this often whether the next turn has come, in seconds.
+const SLICE: f64 = 0.015;
+
+/// Starts `threads` solvers on what follows from `s` when `me` plays `ours` and the other one of
+/// `replies` (with how likely each is), up to `ticks` ticks, until the time `end` at the latest.
+#[allow(clippy::too_many_arguments)]
+pub fn between(e: &Engine, s: &State, me: usize, ours: RawTurn, replies: &[(RawTurn, f32)], ticks: u32, threads: usize, end: Instant) -> Between {
+    let e = solver::lasting(e);
+    let over = Arc::new(AtomicBool::new(false));
+    let all: f32 = replies.iter().map(|r| r.1).sum::<f32>().max(1e-9);
+    // (many turns of the other lead to the same position)
+    let mut next: HashMap<u64, Following> = HashMap::new();
+    for (t, share) in replies {
+        let mut n = *s;
+        e.step(&mut n, &if me == 0 { [ours, *t] } else { [*t, ours] });
+        if n.result.is_none() {
+            next.entry(same_position(&n)).or_insert(Following { at: n, share: 0.0, done: 0, busy: false }).share += share / all;
+        }
+    }
+    let mut list: Vec<Following> = next.into_values().filter(|n| n.share >= RARE).collect();
+    list.sort_by(|a, b| b.share.total_cmp(&a.share));
+    let list = Arc::new(Mutex::new(list));
+    let rank = Rank::mine();
+    for _ in 0..threads {
+        let (list, over) = (list.clone(), over.clone());
+        std::thread::spawn(move || {
+            rank.take();
+            let late = || over.load(Relaxed) || Instant::now() >= end;
+            let mut live: Option<Live> = None;
+            while !late() {
+                let gain = |n: &Following| n.share / TICK_COSTS.powi(n.done as i32);
+                let Some((i, at, d)) = ({
+                    let mut l = held(&list);
+                    let best = (0..l.len()).filter(|i| !l[*i].busy && l[*i].done < ticks).max_by(|a, b| gain(&l[*a]).total_cmp(&gain(&l[*b])));
+                    best.map(|i| {
+                        l[i].busy = true;
+                        (i, l[i].at, l[i].done + 1)
+                    })
+                }) else { return };
+                let live = match &mut live {
+                    Some(l) if !l.full() => l,
+                    l => l.insert(Live::new(e, &at, me, SLICE, None, false)),
+                };
+                live.turn_to(&at);
+                let done = loop {
+                    if late() {
+                        return;
+                    }
+                    live.go_on(SLICE);
+                    if live.worth(d).is_some() {
+                        break true;
+                    }
+                    if live.full() {
+                        break false;
+                    }
+                };
+                let n = &mut held(&list)[i];
+                (n.busy, n.done) = (false, if done { d } else { ticks });
+            }
+        });
+    }
+    Between { over }
+}
+
+/// A position the next turn may stand on.
+struct Following {
+    at: State,
+    share: f32,
+    /// ticks it is solved for
+    done: u32,
+    busy: bool,
+}
+
 /// Starts the solver on `s`, seen by fighter `me`, on threads of its own. They end by themselves
 /// when the time is up; nobody waits for them.
 pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net: &'static PvNet, cfg: PvConfig, how: How) -> Beside {
@@ -137,9 +253,13 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
     guide.recall = how.shelf.map(|l| Box::new(|s: &State| l.find(s)) as Recall);
     let guide = Arc::new(guide);
     let shared = Arc::new(Shared { guide: guide.clone(), view, waiting: Default::default(), said: Default::default() });
+    let rank = Rank::mine();
     for n in 0..how.threads.max(1) {
         let (sh, s, how) = (shared.clone(), *s, how.clone());
-        std::thread::spawn(move || work(e, s, me, (net, cfg), how, &sh, n == 0));
+        std::thread::spawn(move || {
+            rank.take();
+            work(e, s, me, (net, cfg), how, &sh, n == 0)
+        });
     }
     Beside { guide, shared }
 }
@@ -265,7 +385,13 @@ impl Top {
         }
         sh.guide.tell(word);
         let left = [0, 1].map(|z| j[z].open.iter().filter(|o| **o).count() + j[z].more.len());
+        // the turn in front (the search says so every few hundred lines), when it is out now
+        let lines = ours_first(sh.guide.lines(), me);
+        let front = lines[0].iter().enumerate().filter(|l| *l.1 > 0).max_by_key(|l| *l.1).map(|l| l.0).filter(|i| j[0].open.get(*i) == Some(&false));
         let mut s = held(&sh.said);
+        if let Some(t) = front.and_then(|i| self.lists[0].get(i)).filter(|t| s.turned.last().is_none_or(|l| l.2 != **t)) {
+            s.turned.push((self.depth, how.started.elapsed().as_secs_f64() * 1e3, *t));
+        }
         if let (false, Some(r)) = (new, s.root.last_mut()) {
             r.left = left;
             return;

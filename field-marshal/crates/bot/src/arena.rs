@@ -162,6 +162,9 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
+    // ARENA_WAIT=ms: both bots ponder that long after each of their turns, as a live one does until
+    // the next turn is there (`tree_pv_ponder` does it by lines).
+    let wait: u64 = std::env::var("ARENA_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     while s.result.is_none() {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
         // where each teaching fighter's search put the other when it could not see it
@@ -237,9 +240,13 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = None);
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = None);
-            if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
+            if (book.tree_pv_ponder > 0 || wait > 0) && (d.note == "pv" || d.note == "guided" || d.note.starts_with("pv-gpu")) {
                 let thinking = std::time::Instant::now();
-                let n = crate::policy::pv_ponder(&trackers[i], book, book.tree_pv_ponder, None);
+                let n = if wait > 0 {
+                    crate::policy::pv_ponder(&trackers[i], book, u32::MAX, Some(thinking + std::time::Duration::from_millis(wait)))
+                } else {
+                    crate::policy::pv_ponder(&trackers[i], book, book.tree_pv_ponder, None)
+                };
                 if timing {
                     note_think(&book.name, if n > 0 { "(pondered)" } else { "(pondered nothing)" }, thinking.elapsed().as_secs_f64() * 1e3, n);
                 }

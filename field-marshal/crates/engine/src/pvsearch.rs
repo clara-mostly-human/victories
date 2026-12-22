@@ -402,6 +402,27 @@ pub fn same_position(s: &State) -> u64 {
     k ^ k >> 32
 }
 
+/// A thread's place in the Mac's queue for the cores. A thread started by another gets the
+/// ordinary one, not its starter's: the bot's search would wait for helpers that anything else
+/// on the machine can push off their cores.
+#[derive(Clone, Copy)]
+pub struct Rank(u32);
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn qos_class_self() -> u32;
+    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+}
+impl Rank {
+    #[cfg(target_os = "macos")]
+    pub fn mine() -> Rank { Rank(unsafe { qos_class_self() }) }
+    #[cfg(target_os = "macos")]
+    pub fn take(self) { if self.0 != 0 { unsafe { pthread_set_qos_class_self_np(self.0, 0); } } }
+    #[cfg(not(target_os = "macos"))]
+    pub fn mine() -> Rank { Rank(0) }
+    #[cfg(not(target_os = "macos"))]
+    pub fn take(self) {}
+}
+
 /// Reads many positions at once on another part of the chip, the GPU (`Search::iterate_batched`).
 /// A slot holds the views of one batch (two a position) from `put` until its answers are taken.
 pub trait Reader: Sync {
@@ -1991,6 +2012,10 @@ impl<'a> Search<'a> {
             let mut done = 0u32;
             while done < count && !late(done) {
                 self.room(self.cfg.max_nodes);
+                if done % 32 == 0 {
+                    // (a store is not asked here: `Guide::look` belongs to the helpers)
+                    self.listen();
+                }
                 if first.is_none() {
                     self.lead_when_due(root);
                 }
@@ -2013,9 +2038,11 @@ impl<'a> Search<'a> {
         let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
         let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         let mut done = 0u32;
+        let rank = Rank::mine();
         std::thread::scope(|sc| {
             for _ in 1..threads {
                 sc.spawn(|| {
+                    rank.take();
                     let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
                     let mut idle = 0u32;
                     loop {
@@ -2152,9 +2179,11 @@ impl<'a> Search<'a> {
         let b = Batches::new(reader, least, deep, threads <= 1);
         let mut done = 0u32;
         let (mut gave_up, mut cut) = (false, false);
+        let rank = Rank::mine();
         std::thread::scope(|sc| {
             for _ in 1..threads {
                 sc.spawn(|| {
+                    rank.take();
                     let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
                     let mut idle = 0u32;
                     while !stop.load(Ordering::Relaxed) {
@@ -2468,6 +2497,12 @@ impl<'a> Search<'a> {
                     self.nodes[node].state = Some(std::sync::Arc::new(s));
                     kept = (self.path.len(), Some(node));
                 }
+            }
+            if self.guide.is_some() {
+                self.ask(node, self.path.len());
+                let p = &mut self.passed[self.path.len().min(15)];
+                p[0] += 1;
+                p[1] += (self.nodes[node].held > 0) as u64;
             }
             let (i0, i1) = match first {
                 Some(pair) if node == 0 => pair,
