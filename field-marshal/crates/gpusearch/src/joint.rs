@@ -36,9 +36,11 @@ pub struct JointHow {
     pub given: usize,
     /// it takes a pair by itself where the waves have had no more than this part of all lines
     pub little: f64,
+    /// the core's batches out at once: more of them where the Neural Engine runs their network (`flow::open_beside`), which takes them longer
+    pub out: usize,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 60, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01 } }
+    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 60, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01, out: 2 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -509,7 +511,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 went = Instant::now();
                 continue;
             }
-            if self.flow.turn(2)?.is_some() {
+            if self.flow.turn(self.how.out)?.is_some() {
                 went = now;
             } else if now.duration_since(went).as_secs_f64() > 0.1 {
                 // (nothing came for a long time: whether the GPU is silent is found by who waits for it)

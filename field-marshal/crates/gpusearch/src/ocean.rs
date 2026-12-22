@@ -93,14 +93,14 @@ struct Map {
 }
 
 extern "C" {
-    fn gm_nine(gs: *const *mut c_void, paths: *const *const c_char, maps: i32, n_in: i32, out: i32, views: i32, places: i32, threads: i32, filled: *const u32) -> *mut c_void;
-    fn gm_nine_at(q: *mut c_void, place: i32, side: i32) -> u64;
-    fn gm_nine_row(q: *mut c_void, side: i32) -> i32;
+    pub(crate) fn gm_nine(gs: *const *mut c_void, paths: *const *const c_char, maps: i32, n_in: i32, out: i32, views: i32, places: i32, threads: i32, filled: *const u32) -> *mut c_void;
+    pub(crate) fn gm_nine_at(q: *mut c_void, place: i32, side: i32) -> u64;
+    pub(crate) fn gm_nine_row(q: *mut c_void, side: i32) -> i32;
     fn gm_nine_put(q: *mut c_void, g: *mut c_void, map: i32, at: i32, place: i32);
-    fn gm_nine_state(q: *mut c_void, place: i32) -> i32;
+    pub(crate) fn gm_nine_state(q: *mut c_void, place: i32) -> i32;
     fn gm_nine_free(q: *mut c_void, place: i32);
-    fn gm_nine_drop(q: *mut c_void) -> i32;
-    fn gm_nine_did(q: *mut c_void, t: *mut f64);
+    pub(crate) fn gm_nine_drop(q: *mut c_void) -> i32;
+    pub(crate) fn gm_nine_did(q: *mut c_void, t: *mut f64);
     fn gm_nine_take(q: *mut c_void, map: *mut i32, n: *mut i32) -> i32;
     fn gm_nine_done(q: *mut c_void, place: i32);
     fn gm_nine_ptr(q: *mut c_void, place: i32, side: i32) -> *mut u16;

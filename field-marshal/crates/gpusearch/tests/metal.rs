@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lost};
+use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lost};
 use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, NONE};
 use victris_gpusearch::{cpu, Tables, CAPIN, LISTS, OUT};
 
@@ -16,12 +16,17 @@ static SILENT: AtomicBool = AtomicBool::new(false);
 
 #[test]
 fn the_gpu_works_positions_out_as_the_processor_does() {
-    check(false);
+    check(false, None);
     println!("two batches side by side:");
-    check(true);
+    check(true, None);
+    // GPUSEARCH_MODELS: the folder of the Neural Engine's models of the same networks
+    if let Ok(models) = std::env::var("GPUSEARCH_MODELS") {
+        println!("the Neural Engine runs the network:");
+        check(true, Some(models.as_ref()));
+    }
 }
 
-fn check(side: bool) {
+fn check(side: bool, models: Option<&std::path::Path>) {
     let maps = ["arena-21", "columns-21", "pillars-21"];
     // GPUSEARCH_NETS: another folder of networks, the big ones say
     let dir = std::env::var("GPUSEARCH_NETS").unwrap_or(format!("{}/../../models/pv", env!("CARGO_MANIFEST_DIR")));
@@ -30,7 +35,11 @@ fn check(side: bool) {
     // (few boards kept, so that they take each other's places all the time)
     let how = FlowHow { join: 1, known: 16_384, armed: 12, ..FlowHow::with_room(40_000) };
     let parts = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
-    let mut f = match open(parts, &how, 512, side, &SILENT) {
+    let chip = match models {
+        Some(models) => open_beside(parts, &how, 512, models, &SILENT),
+        None => open(parts, &how, 512, side, &SILENT),
+    };
+    let mut f = match chip {
         Ok(chip) => Flow::new(chip, &how),
         Err(why) => return println!("nothing to check on this machine: {why}"),
     };
@@ -103,7 +112,8 @@ fn check(side: bool) {
                 s = e.new_match(looked as i64);
             }
         }
-        let spared = f.chip.spared();
+        let (spared, [runs, boards, _]) = (f.chip.spared(), f.chip.engine_did());
+        assert!(models.is_none() || (runs > 0.0 && boards > 10_000.0), "{}: the Neural Engine read {boards} boards in {runs} runs", maps[m]);
         println!("{}: {:.0}% of the boards were known to the network", maps[m], 100.0 * spared);
         assert!(spared > 0.02, "{}: next to no board skipped the network", maps[m]);
         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);

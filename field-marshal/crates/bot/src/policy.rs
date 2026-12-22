@@ -524,7 +524,8 @@ pub struct Playbook {
     /// then (`victris_gpusearch::wave`).
     pub tree_pv_waves: u32,
     /// With `tree_pv_waves`: who reads the network beside the GPU. 0: nobody, 1: the search's core while it would only wait, 2 (the
-    /// default): the Neural Engine too, if its models are in `tree_pv_gpu_dir` (`MAP.whole.v512.mlmodelc`).
+    /// default): the Neural Engine too, if its models are in `tree_pv_gpu_dir` (`MAP.whole.v512.mlmodelc`). With `tree_pv_waves_core` the
+    /// Neural Engine reads the boards of the core's half then, and with 3 those of the waves as well.
     pub tree_pv_waves_beside: u32,
     /// With `tree_pv_waves`: the next wave goes down the tree while the last one is worked out (`WaveHow::both`). Off by default.
     pub tree_pv_waves_both: bool,
@@ -1199,7 +1200,7 @@ impl Playbook {
             p.tree_pv_waves = x.min(victris_gpusearch::wave::WIDEST as u64) as u32;
         }
         if let Some(x) = v.get("tree_pv_waves_beside").and_then(Value::as_u64) {
-            p.tree_pv_waves_beside = x.min(2) as u32;
+            p.tree_pv_waves_beside = x.min(3) as u32;
         }
         if let Some(x) = v.get("tree_pv_waves_both").and_then(Value::as_bool) {
             p.tree_pv_waves_both = x;

@@ -24,15 +24,14 @@ inline uint kept_word(uint i, uint w) {
     return (w ^ w >> 15) * 0xc2b2ae35u;
 }
 inline uint kept_sum(uint sum, uint a, uint b, float v) { return kept_word(a, sum) ^ kept_word(b, as_type<uint>(v)); }
-kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buffer(16)]], device const half* kept [[buffer(17)]], device float* out [[buffer(29)]], device const GPos* pos [[buffer(14)]], uint v [[thread_position_in_grid]]) {
-    if (v / 2 >= value >> 16) return;
-    WORLD;
-    device GFresh& f = fresh[PLACE];
+#define READING TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buffer(16)]], device const half* kept [[buffer(17)]], device float* out [[buffer(29)]], device const GPos* pos [[buffer(14)]], uint v [[thread_position_in_grid]]
+// The view's inputs; `row`: where in the network's layers it stands. False: the network has said before what it says of it.
+inline bool read_view(thread const World& c, device const GAsk* asks, uint value, device ushort* idx, device float* val, device ushort* cnt, device GFresh& f, device GSeen* seen, device const GKnown* known, device const half* kept, device float* out, device const GPos* pos, uint v, thread uint& row) {
     bool named = f.now != 0;
     Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, named);
     o.name.a += SALT;
     cnt[v] = (ushort)encode(c, pos[asks[(value & 0xffff) + v / 2].id], (int)(v & 1), o);
-    uint row = v;
+    row = v;
     if (named) {
         GName k = o.name;
         seen[v].a = k.a;
@@ -56,12 +55,45 @@ kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buff
             seen[v].row = row;
             EACH for (uint i = 0; i < OUT / 4; i++) ((device packed_float4*)(out + row * OUT))[i] = packed_float4(float4(as_type<half4>(from[i])));
             out[row * OUT] = e.v;
-            return;
+            return false;
         }
         row = aadd(&f.n, 1);
     }
     seen[v].row = row;
     seen[row].view = v;
+    return true;
+}
+kernel void f_read(READING) {
+    if (v / 2 >= value >> 16) return;
+    WORLD;
+    uint row;
+    read_view(c, asks, value, idx, val, cnt, fresh[PLACE], seen, known, kept, out, pos, v, row);
+}
+// The Neural Engine runs the network (`gm_split`): it reads all of a view's inputs, zeros too, in half floats, and has none of the sums
+// that the first layer here goes by. A batch has the places `x`, `VIEWS` rows each, and the answers come into `y`.
+struct GNine {
+    device half* x[NINE_EACH];
+    device const half* y[NINE_EACH];
+    uint x_row, y_row;      // half floats from one row to the next
+    uint pad[2];
+};
+#define NINE constant GNine* nine [[buffer(20)]]
+kernel void f_look(READING, NINE) {
+    if (v / 2 >= value >> 16) return;
+    WORLD;
+    c.sums = false;
+    uint row;
+    if (!read_view(c, asks, value, idx, val, cnt, fresh[PLACE], seen, known, kept, out, pos, v, row)) return;
+    constant GNine& n = nine[PLACE];
+    device half* r = n.x[row / VIEWS] + (row % VIEWS) * n.x_row;
+    for (uint k = 0; k < NET_IN; k++) r[k] = 0.0h;
+    for (uint k = 0; k < cnt[v]; k++) r[idx[v * CAPIN + k]] = (half)val[v * CAPIN + k];
+}
+kernel void f_late(FRESH, NINE, constant uint& value [[buffer(30)]], device float* out [[buffer(29)]], uint row [[thread_position_in_grid]]) {
+    if (row >= NEW_ROWS(fresh[PLACE])) return;
+    constant GNine& n = nine[PLACE];
+    device const half* r = n.y[row / VIEWS] + (row % VIEWS) * n.y_row;
+    EACH for (uint i = 0; i < OUT / 4; i++) ((device packed_float4*)(out + row * OUT))[i] = packed_float4(float4(half4(((device const packed_half4*)r)[i])));
 }
 // next to nothing: see `gm_beat`
 kernel void f_beat(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i; }

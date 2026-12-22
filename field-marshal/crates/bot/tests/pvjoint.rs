@@ -28,7 +28,7 @@ fn whole_games_in_two_halves() {
     for map in ["columns-21", "pillars-21", "arena-21"] {
         std::fs::copy(format!("{nets}/{map}.json"), gpu.join(format!("{map}.json"))).unwrap();
     }
-    let with = Playbook::from_json("test", &json!({ "tree_ms": 5000, "hard_ms": 60_000, "tree_iters": 200, "tree_pv_dir": nets, "tree_pv_gpu_dir": dir, "tree_pv_fog_ticks": 10, "tree_pv_lead": 64, "tree_pv_ponder": 520, "tree_pv_nodes": 2000, "tree_pv_flight": 64, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true, "tree_pv_flow": true, "tree_pv_flow_nodes": 100_000, "tree_pv_flow_known": 1 << 17, "tree_pv_waves": 32, "tree_pv_waves_core": true, "tree_pv_waves_nodes": 150_000, "tree_pv_carry": true }));
+    let with = Playbook::from_json("test", &json!({ "tree_ms": 5000, "hard_ms": 60_000, "tree_iters": 200, "tree_pv_dir": nets, "tree_pv_gpu_dir": dir, "tree_pv_fog_ticks": 10, "tree_pv_lead": 64, "tree_pv_ponder": 520, "tree_pv_nodes": 2000, "tree_pv_flight": 64, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true, "tree_pv_flow": true, "tree_pv_flow_nodes": 100_000, "tree_pv_flow_known": 1 << 17, "tree_pv_waves": 32, "tree_pv_waves_core": true, "tree_pv_waves_nodes": 150_000, "tree_pv_waves_beside": 3, "tree_pv_carry": true }));
     assert_eq!((Playbook::default().tree_pv_waves_core, with.tree_pv_waves_core, with.tree_pv_waves_nodes), (false, true, 150_000));
     STAND_IN.store(true, Relaxed);
     STORES.store(2, Relaxed);

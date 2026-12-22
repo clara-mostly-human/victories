@@ -202,6 +202,11 @@ pub trait Chip {
     fn worked(&mut self) -> f64 {
         0.0
     }
+    /// For measuring: what the Neural Engine did since the last call, if it runs the network (`open_beside`): runs, boards in them, and
+    /// the seconds they took.
+    fn engine_did(&mut self) -> [f64; 3] {
+        [0.0; 3]
+    }
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -256,6 +261,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn worked(&mut self) -> f64 {
         (**self).worked()
     }
+    fn engine_did(&mut self) -> [f64; 3] {
+        (**self).engine_did()
+    }
 }
 
 /// For tests: while it is set the GPU gets batches with nothing to do, and says at once that they are done.
@@ -270,6 +278,26 @@ pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool,
     #[cfg(not(gpusearch))]
     {
         let _ = (maps, how, size, side, silent);
+        Err("built without Metal 4".into())
+    }
+}
+
+/// The same with the Neural Engine running the network for the batches (`gpu::Metal::engine`), if its models `MAP.whole.v512.mlmodelc` are in
+/// folder `models`; without them the GPU does that too.
+pub fn open_beside(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, models: &std::path::Path, silent: &'static std::sync::atomic::AtomicBool) -> Result<Box<dyn Chip + Send>, String> {
+    #[cfg(gpusearch)]
+    {
+        let paths: Vec<String> = maps.iter().map(|m| models.join(format!("{}.whole.v{}.mlmodelc", m.0.map, crate::wave::PLACE_VIEWS)).to_string_lossy().to_string()).collect();
+        let mut m = gpu::Metal::open(maps, &FlowHow { armed: 0, ..*how }, size, true)?;
+        match paths.iter().find(|p| !std::path::Path::new(p).exists()) {
+            Some(p) => eprintln!("gpu search: {p} is not there: the Neural Engine is left alone"),
+            None => m.engine(&paths)?,
+        }
+        Ok(Box::new(m.silent_while(silent)))
+    }
+    #[cfg(not(gpusearch))]
+    {
+        let _ = (maps, how, size, models, silent);
         Err("built without Metal 4".into())
     }
 }

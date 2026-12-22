@@ -2,7 +2,8 @@
 //! searches the rest in waves, both on the same position.
 //!   joint NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTH] [ROOM OF THE WAVES] [ROOM OF THE CORE] [MAPS]
 //! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
-//! the Neural Engine works out boards too (`wave::open`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_CHECK=1: after every move
+//! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
+//! that while it would only wait. JOINT_NEW=1: every move with a new tree and no waiting. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
 //! runs on the processor, far slower.
 
@@ -39,20 +40,22 @@ fn main() {
             "both" => wide.both = v != "0",
             "out" => out = v.parse().unwrap(),
             "waiting" => waiting = v.parse().unwrap(),
+            "batches" => how.out = v.parse().unwrap(),
             _ => panic!("no setting {k}"),
         }
     }
-    let (new, check) = (std::env::var_os("JOINT_NEW").is_some(), std::env::var_os("JOINT_CHECK").is_some());
     let beside = std::env::var("JOINT_BESIDE").map_or(0, |v| v.parse().unwrap());
+    let (new, check) = (std::env::var_os("JOINT_NEW").is_some(), std::env::var_os("JOINT_CHECK").is_some());
     let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let one = FlowHow { most: waiting, known: 512 << 10, ..FlowHow::with_room(number(6, 1_200_000)) };
-    let chip: Box<dyn Chip + Send> = flow::open(parts.clone(), &one, 1024, false, &NEVER).unwrap_or_else(|why| {
+    let chip = if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
+    let chip: Box<dyn Chip + Send> = chip.unwrap_or_else(|why| {
         println!("on this processor: {why}");
         Box::new(flow::Slow::new(parts.clone(), &one, 128, 2))
     });
-    let sea: Box<dyn Sea + Send> = wave::open(parts.clone(), &wide, beside, models.as_ref()).unwrap_or_else(|why| {
+    let sea: Box<dyn Sea + Send> = wave::open(parts.clone(), &wide, [0, 1, 0, 2][beside], models.as_ref()).unwrap_or_else(|why| {
         println!("on this processor: {why}");
         Box::new(wave::Slow::new(parts, &wide))
     });
@@ -77,6 +80,8 @@ fn main() {
         // sums over the moves: all lines, the core's, the waves', lines kept, more while waiting, waves, dropped, times told, ms that took, over time
         let mut sum = [0f64; 10];
         let (mut late, mut fewest) = (0f64, u32::MAX);
+        q.flow.chip.engine_did();
+        let mut nine = [0f64; 3];
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && !new && q.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
@@ -84,6 +89,7 @@ fn main() {
             let (had, was) = (q.visits(), q.waves.told());
             let lines = q.run(u32::MAX, Some(begun + think), out, &Lead { e: &engines[m], cfg: &cfg, root: s }).unwrap();
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
+            for (s, v) in nine.iter_mut().zip(q.flow.chip.engine_did()) { *s += v / ticks as f64; }
             let is = q.waves.told();
             let waves = (is.lines - is.lent) as f64 - if kept { (was.lines - was.lent) as f64 } else { 0.0 };
             (late, fewest) = (late.max(over), fewest.min(lines));
@@ -102,6 +108,7 @@ fn main() {
         }
         println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0}, the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times, {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most",
             think.as_millis(), sum[0], sum[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], sum[8], sum[9]);
+        if nine[0] > 0.0 { println!("{map}: the Neural Engine read {:.0} boards a move for the core's half in {:.0} runs, {:.0} ms of work", nine[1], nine[0], nine[2] * 1e3); }
     }
     if check { println!("{wrong} wrong"); }
     std::process::exit((wrong > 0) as i32);

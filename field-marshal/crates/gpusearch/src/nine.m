@@ -5,6 +5,9 @@
 // Engine read them, one place after another; a later wave takes the answers in. Nobody waits for anybody: the core looks at
 // `gm_nine_state` when it hands a wave over, and gives it the places that are done and the ones that are free. While the core only
 // waits for the GPU it takes places out of the same queue (`gm_nine_take`) and works them out itself (corenet.c).
+//
+// The core's own batches (gpu.rs) can have a queue like it (`gm_split`): the GPU has a batch in two parts, and the Neural Engine runs
+// the network between them.
 #import <CoreML/CoreML.h>
 #import <CoreVideo/CoreVideo.h>
 
@@ -22,9 +25,9 @@
     MLPredictionOptions* o[NINE_MOST];
     const volatile uint32_t* filled;              // boards in each place, by the GPU's count
     _Atomic int state[NINE_MOST];
-    // the tasks: a place, once its wave has said `value` in `e`
-    struct { int map, place; uint64_t value; unsigned round; } line[NINE_LINE];
-    id<MTLSharedEvent> said[NINE_LINE];
+    // the tasks: `boards` boards from place `place` on, once the GPU has said `value` in `said`; then `next`, if there is one, is told `value` too
+    struct { int map, place; uint64_t value; unsigned round; const volatile uint32_t* boards; } line[NINE_LINE];
+    id<MTLSharedEvent> said[NINE_LINE], next[NINE_LINE];
     unsigned head, tail;
     pthread_mutex_t lock;
     dispatch_semaphore_t some;
@@ -47,24 +50,26 @@ static void* nine_serve(void* p) {
         unsigned k = a->tail++ % NINE_LINE, round = a->line[k].round;
         int map = a->line[k].map, place = a->line[k].place;
         uint64_t value = a->line[k].value;
-        id<MTLSharedEvent> e = a->said[k];
-        a->said[k] = nil;
+        const volatile uint32_t* boards = a->line[k].boards;
+        id<MTLSharedEvent> e = a->said[k], next = a->next[k];
+        a->said[k] = a->next[k] = nil;
         pthread_mutex_unlock(&a->lock);
         while (e.signaledValue < value && atomic_load(&a->round) == round) [e waitUntilSignaledValue:value timeoutMS:20];
-        uint32_t n = a->filled[place];
-        if (atomic_load(&a->round) == round && n != 0) {
+        uint32_t n = *boards, views = (uint32_t)a->views;
+        for (uint32_t i = 0; i * views < n && place + (int)i < a->places && atomic_load(&a->round) == round; i++) {
             NSError* err = nil;
             uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            id<MLFeatureProvider> r = [a->models[map] predictionFromFeatures:a->in[place] options:a->o[place] error:&err];
+            id<MLFeatureProvider> r = [a->models[map] predictionFromFeatures:a->in[place + i] options:a->o[place + i] error:&err];
             atomic_fetch_add(&a->ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t);
             atomic_fetch_add(&a->runs, 1);
-            atomic_fetch_add(&a->boards, n);
+            atomic_fetch_add(&a->boards, n - i * views < views ? n - i * views : views);
             if (!r) {
                 fprintf(stderr, "neural engine: %s\n", err.description.UTF8String);
                 atomic_store(&a->broken, 1);
             }
         }
         atomic_store(&a->state[place], NINE_DONE);
+        if (next) next.signaledValue = value;
     }
 }
 static CVPixelBufferRef nine_plane(int w, int h) {
@@ -146,20 +151,46 @@ void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int view
 // where the GPU finds a place's memory, in or out; half floats from one board to the next there
 uint64_t gm_nine_at(void* q, int place, int side) { return (side ? ((__bridge Nine*)q)->y[place] : ((__bridge Nine*)q)->x[place]).gpuAddress; }
 int gm_nine_row(void* q, int side) { return (int)((__bridge Nine*)q)->row[side]; }
-// The place is to be read once the wave that `p` handed over last, with event `at`, is over.
-void gm_nine_put(void* q, void* p, int map, int at, int place) {
-    Nine* a = (__bridge Nine*)q;
-    Search* g = (__bridge Search*)p;
+static void nine_ask(Nine* a, int map, int place, const volatile uint32_t* boards, id<MTLSharedEvent> said, uint64_t value, id<MTLSharedEvent> next) {
     atomic_store(&a->state[place], NINE_SENT);
     pthread_mutex_lock(&a->lock);
     unsigned k = a->head++ % NINE_LINE;
     a->line[k].map = map;
     a->line[k].place = place;
-    a->line[k].value = g->sent[at];
+    a->line[k].value = value;
     a->line[k].round = atomic_load(&a->round);
-    a->said[k] = g->events[at];
+    a->line[k].boards = boards;
+    a->said[k] = said;
+    a->next[k] = next;
     pthread_mutex_unlock(&a->lock);
     dispatch_semaphore_signal(a->some);
+}
+// The place is to be read once the wave that `p` handed over last, with event `at`, is over.
+void gm_nine_put(void* q, void* p, int map, int at, int place) {
+    Search* g = (__bridge Search*)p;
+    nine_ask((__bridge Nine*)q, map, place, &((__bridge Nine*)q)->filled[place], g->events[at], g->sent[at], nil);
+}
+// A batch of the core's, in place `place` of the GPU's: its first `half` steps on the GPU, then the Neural Engine reads the `boards`
+// boards (as the GPU has counted them by then) from its place `from` on, then the GPU does the other steps. Several may be out: a
+// batch's second part waits for the Neural Engine alone, and the next batch's first part for nothing.
+void gm_split(void* p, const Cmd* c, int n, int half, int place, void* q, int map, int from, const uint32_t* boards) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        uint64_t value = ++g->halves[place];
+        id<MTLCommandBuffer> a = [g->queue commandBufferWithUnretainedReferences];
+        encode(g, a, c, half, place);
+        [a encodeSignalEvent:g->asked[place] value:value];
+        [a commit];
+        nine_ask((__bridge Nine*)q, map, from, boards, g->asked[place], value, g->read[place]);
+        id<MTLCommandBuffer> b = [g->after commandBufferWithUnretainedReferences];
+        [b encodeWaitForEvent:g->read[place] value:value];
+        encode(g, b, c + half, n - half, place);
+        [b encodeSignalEvent:g->events[place] value:++g->sent[place]];
+        [b commit];
+        g->places[g->out.count] = place;
+        g->first[g->out.count] = a;
+        [g->out addObject:b];
+    }
 }
 // For the core: the place that waits longest, if its wave is over; whoever takes it says `gm_nine_done`. -1: none does. `map`, `n`: whose
 // network, and the boards in it.
@@ -174,7 +205,7 @@ int gm_nine_take(void* q, int* map, int* n) {
         a->said[k] = nil;
         place = a->line[k].place;
         *map = a->line[k].map;
-        *n = (int)a->filled[place];
+        *n = (int)*a->line[k].boards;
     }
     pthread_mutex_unlock(&a->lock);
     if (place < 0) dispatch_semaphore_signal(a->some);
@@ -196,7 +227,9 @@ int gm_nine_drop(void* q) {
     while (dispatch_semaphore_wait(a->some, DISPATCH_TIME_NOW) == 0) {
         pthread_mutex_lock(&a->lock);
         unsigned k = a->tail++ % NINE_LINE;
-        a->said[k] = nil;
+        // (a batch's second part waits for it on the GPU)
+        if (a->next[k]) a->next[k].signaledValue = a->line[k].value;
+        a->said[k] = a->next[k] = nil;
         atomic_store(&a->state[a->line[k].place], NINE_DONE);
         pthread_mutex_unlock(&a->lock);
     }

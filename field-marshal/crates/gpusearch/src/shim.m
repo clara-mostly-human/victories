@@ -50,6 +50,12 @@ typedef struct {
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
     double last;
+    // batches that the Neural Engine has a part in (`gm_split`): the second parts' queue, the first parts of those that are out, the
+    // GPU's word that a first part is done and the Neural Engine's that the network is
+    id<MTLCommandQueue> after;
+    id<MTLCommandBuffer> first[PLACES];
+    id<MTLSharedEvent> asked[PLACES], read[PLACES];
+    uint64_t halves[PLACES];
     id<MTLCommandQueue> beside;                   // for `gm_beat`: its last hand-over, and when that was
     id<MTLBuffer> waste;
     id<MTLCommandBuffer> beat;
@@ -96,9 +102,15 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         [g->queue addResidencySet:g->set];
         g->beside = [g->dev newCommandQueue];
         [g->beside addResidencySet:g->set];
+        g->after = [g->dev newCommandQueue];
+        [g->after addResidencySet:g->set];
         g->waste = [g->dev newBufferWithLength:256 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
         [g->set addAllocation:g->waste];
-        for (int i = 0; i < PLACES; i++) g->events[i] = [g->dev newSharedEvent];
+        for (int i = 0; i < PLACES; i++) {
+            g->events[i] = [g->dev newSharedEvent];
+            g->asked[i] = [g->dev newSharedEvent];
+            g->read[i] = [g->dev newSharedEvent];
+        }
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
         g->out = [NSMutableArray new];
@@ -438,18 +450,25 @@ static void taken(Search* g) {
 }
 // the oldest is out no longer; 1, or -1 when it broke
 static int back(Search* g) {
-    id<MTLCommandBuffer> cb = oldest(g);
+    id<MTLCommandBuffer> cb = oldest(g), first = nil;
     if (g->ahead) {
         taken(g);
     } else {
+        first = g->first[0];
         [g->out removeObjectAtIndex:0];
-        for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
+        for (NSUInteger i = 0; i < g->out.count; i++) {
+            g->places[i] = g->places[i + 1];
+            g->first[i] = g->first[i + 1];
+        }
+        g->first[g->out.count] = nil;
     }
-    if (cb.status == MTLCommandBufferStatusError) {
-        fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
+    id<MTLCommandBuffer> bad = first.status == MTLCommandBufferStatusError ? first : cb.status == MTLCommandBufferStatusError ? cb : nil;
+    if (bad) {
+        fprintf(stderr, "gpu search: %s\n", bad.error.description.UTF8String);
         return -1;
     }
     g->seen = cb;
+    if (first) [g->past addObject:first];
     [g->past addObject:cb];
     return 1;
 }
@@ -470,9 +489,11 @@ int gm_anew(void* p) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
         if (out(g)) return 0;
-        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue];
-        if (!queue || !beside) return 0;
+        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue], after = [g->dev newCommandQueue];
+        if (!queue || !beside || !after) return 0;
         [queue addResidencySet:g->set];
+        [after addResidencySet:g->set];
+        g->after = after;
         [beside addResidencySet:g->set];
         [g->set requestResidency];
         if (g->ahead) {  // (none is left waiting in the old one, and none is written down meanwhile)

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
+use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
@@ -87,7 +87,8 @@ pub struct Ways {
     pub armed: u32,
     /// lines of a wave at most, 0: not in waves. Of the settings above only `nodes`, `out` and `known` are for a search in waves too.
     pub waves: u32,
-    /// what works beside the GPU in it (`wave::open`)
+    /// what works beside the GPU in it (`wave::open`); with `core` 2 is the Neural Engine for the core's half (`flow::open_beside`), 3 for
+    /// both halves
     pub beside: u32,
     /// two waves at once, and the part of the lines so far that a wave may have (`WaveHow::both`, `share`)
     pub both: bool,
@@ -267,6 +268,9 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
     // (a wave needs room for all its lines, whatever they come to)
     let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };
     let wide = WaveHow { width: ways.waves.clamp(1, wave::WIDEST as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(if ways.core { ways.wave_nodes } else { ways.nodes }.max(100_000)) };
+    // (with both halves the Neural Engine has the core's boards, and the waves' only with 3)
+    let nine = ways.waves > 0 && ways.core && ways.beside > 1;
+    let beside = if nine { if ways.beside > 2 { 2 } else { 0 } } else { ways.beside };
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
         let parts = parts.clone();
@@ -274,10 +278,10 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             let sea: Box<dyn Sea + Send> = if STAND_IN.load(Relaxed) {
                 let mut slow = wave::Slow::new(parts.clone(), &wide);
                 slow.silent = Some(&SILENT);
-                slow.engine = (ways.beside > 1).then_some((1, 3));
+                slow.engine = (beside > 1).then_some((1, 3));
                 Box::new(slow)
             } else {
-                wave::open(parts.clone(), &wide, ways.beside, dir.as_ref())?
+                wave::open(parts.clone(), &wide, beside, dir.as_ref())?
             };
             let waves = Waves::new(sea, &wide);
             if !ways.core {
@@ -292,12 +296,14 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             let mut slow = Slow::new(parts, &how, 128, 2);
             slow.silent = Some(&SILENT);
             Box::new(slow)
+        } else if nine {
+            open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
         } else {
             open(parts, &how, BATCH, ways.side, &SILENT)?
         };
         let flow = Flow::new(chip, &how);
         let tree = match sea {
-            Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow::default())),
+            Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow { out: if nine { 4 } else { 2 }, ..JointHow::default() })),
             None => Tree::Flow(flow),
         };
         stores.push(Mutex::new(Store { tree, stamp: 0 }));
