@@ -8,10 +8,14 @@ typedef unsigned long ulong;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
+typedef std::thread Worker;  // (`thread` is a word of Metal's below)
 #include "gs.h"
 #define OUT 72
+#define aadd aadd_alone
 #include "tree.h"
+#undef aadd
 struct uint4 {
     uint x, y, z, w;
     uint4() {}
@@ -21,10 +25,25 @@ struct float4 { float x, y, z, w; };
 static inline float4 as_floats(uint4 v) { float4 r; memcpy(&r, &v, 16); return r; }
 template <> inline float as_type<float>(float v) { return v; }
 template <class T> static inline T as_type(uint v) { T x; memcpy(&x, &v, 4); return x; }
-static inline uint amax(uint* p, uint v) { uint o = *p; if (v > o) *p = v; return o; }
-static inline uint aswap(uint* p, uint v) { uint o = *p; *p = v; return o; }
-static inline bool acas(uint* p, uint& was, uint v) { if (*p != was) { was = *p; return false; } *p = v; return true; }
-static inline void faddd(float* p, float v) { *p += v; }
+// (real ones: a step may be shared out among threads here too, see `each`)
+static inline uint aload(const uint* p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void astore(uint* p, uint v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline uint aadd(uint* p, uint v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+static inline uint aswap(uint* p, uint v) { return __atomic_exchange_n(p, v, __ATOMIC_RELAXED); }
+static inline bool acas(uint* p, uint& was, uint v) { return __atomic_compare_exchange_n(p, &was, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED); }
+static inline uint amax(uint* p, uint v) { uint o = aload(p); while (v > o && !acas(p, o, v)) {} return o; }
+static inline void faddd(float* p, float v) {
+    uint o = aload((uint*)p);
+    for (;;) {
+        float f;
+        memcpy(&f, &o, 4);
+        f += v;
+        uint n;
+        memcpy(&n, &f, 4);
+        if (acas((uint*)p, o, n)) return;
+    }
+}
+#define FENCE __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #include "lanes.h"
 #define ONE_LANE
 static inline uint from_one(uint v) { return v; }
@@ -36,7 +55,7 @@ struct GSeen { uint a, b, row, view; };
 extern "C" { uint gs_wave_h2 = 256, gs_wave_salt = 0; }
 #define H2 gs_wave_h2
 #define SALT gs_wave_salt
-#define ITEM_BITS 12
+#define WAVE_BITS 13
 #include "wave.h"
 
 struct Tables {
@@ -57,7 +76,8 @@ static World world(const Tables* t) { return World{t->R, t->walls, t->free, t->l
 static void wave_plant(const Wave& t) {
     WCount& N = *t.N;
     N.rows += t.fresh->n + min(N.away, N.may);
-    N.now += 1;
+    N.now = t.A->now;
+    N.begun += 1;
     N.away = N.may = 0;
     *t.fresh = GFresh{N.now, 0, 0, 0};
     memset(N.args, 0, sizeof N.args);
@@ -72,23 +92,57 @@ static void wave_plant(const Wave& t) {
     t.leaf_pos[0] = t.pos[0];
     t.leaf_row[0] = 0;
 }
-// SIMD group `g`: the lists of fighter `g & 1` at a position that a second line came to
+// SIMD group `g`: a position that a second line came to, and both fighters' lists there
 static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) {
-    uint x = g & 1;
-    if (g / 2 >= t.N->growing) return;
-    uint node = t.lines[t.grow[g / 2]].node, code[TURNS_MAX];
-    float prior[TURNS_MAX];
+    if (g >= t.N->growing) return;
+    wave_grow(t, c, g);
+    uint node = t.lines[t.grow[g]].node;
     WNode& d = t.nodes[node];
-    int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
-    shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
-    uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
-    for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
-    lists_at(t, node, x, at, (uint)n);
+    for (uint x = 0; x < 2; x++) {
+        uint code[TURNS_MAX];
+        float prior[TURNS_MAX];
+        int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
+        shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
+        uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
+        for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
+        lists_at(t, node, x, at, (uint)n);
+    }
+}
+
+// The items of a step, in the order they come or, with `mixed`, in another one each time: nothing may hang on it.
+struct Order {
+    uint n, step, at;
+    Order(uint n, uint& mixed) : n(n), step(1), at(0) {
+        if (mixed == 0 || n < 3) return;
+        mixed = mixed * 1664525u + 1013904223u;
+        at = (mixed >> 8) % n;
+        step = 1 + (mixed >> 4) % (n - 1);
+        for (;; step = step % (n - 1) + 1) {
+            uint a = step, b = n;
+            while (b) { uint r = a % b; a = b; b = r; }
+            if (a == 1) break;
+        }
+    }
+    uint operator()(uint i) const { return (uint)(((unsigned long long)i * step + at) % n); }
+};
+// `how`: 0 or the number that mixes the order, and how many threads share a step
+template <class F> static void each(uint many, uint* how, F body) {
+    Order o(many, how[0]);
+    if (how[1] < 2) {
+        for (uint i = 0; i < o.n; i++) body(o(i));
+        return;
+    }
+    uint next = 0;
+    auto work = [&] { for (uint i; (i = aadd(&next, 1)) < o.n;) body(o(i)); };
+    std::vector<Worker> all;
+    for (uint k = 1; k < how[1]; k++) all.emplace_back(work);
+    work();
+    for (auto& a : all) a.join();
 }
 
 extern "C" {
 unsigned gs_wave_sizes(int k) {
-    const unsigned z[16] = {sizeof(WNode), sizeof(WKid), sizeof(WBoard), sizeof(WCfg), sizeof(WAsk), sizeof(WCount), WMAX, SC_ALL, LEVELS, A_ALL, sizeof(GFresh), sizeof(GRow) * OUT, sizeof(WAway), PLACES_, PLACE_VIEWS, PLACES_MOST};
+    const unsigned z[16] = {sizeof(WNode), sizeof(WKid), sizeof(WBoard), sizeof(WCfg), sizeof(WAsk), sizeof(WCount), WMAX, SC_ALL, WAVE_BITS, A_ALL, sizeof(GFresh), sizeof(GRow) * OUT, sizeof(WAway), PLACES_, PLACE_VIEWS, PLACES_MOST};
     return z[k];
 }
 struct WaveAt {  // (as `RawWave` in wave.rs)
@@ -112,25 +166,8 @@ struct WaveAt {  // (as `RawWave` in wave.rs)
 };
 static Wave wave_at(const WaveAt* w, const WAsk* a) {
     char* s = w->scratch;
-    return Wave{w->C, a, w->N, w->nodes, w->pos, w->acts, w->kids, w->boards, w->rows, w->fresh, w->seen, w->away, w->filled, (WItem*)(s + SC_ITEMS), (WSum*)(s + SC_SUMS), (WLine*)(s + SC_LINES), (WStep*)(s + SC_TAILS), (uint*)(s + SC_LEAF), (uint*)(s + SC_GROW), (GPos*)(s + SC_POS), (uint*)(s + SC_ROW), (uint*)(s + SC_AWAY)};
+    return Wave{w->C, a, w->N, w->nodes, w->pos, w->acts, w->kids, w->boards, w->rows, w->fresh, w->seen, w->away, w->filled, (WItem*)(s + SC_ITEMS), (WSum*)(s + SC_SUMS), (uint*)(s + SC_TODO), (WLine*)(s + SC_LINES), (WStep*)(s + SC_TAILS), (uint*)(s + SC_LEAF), (uint*)(s + SC_GROW), (GPos*)(s + SC_POS), (uint*)(s + SC_ROW), (uint*)(s + SC_AWAY)};
 }
-// The items of a step, in the order they come or, with `mixed`, in another one each time: nothing may hang on it.
-struct Order {
-    uint n, step, at;
-    Order(uint n, uint& mixed) : n(n), step(1), at(0) {
-        if (mixed == 0 || n < 3) return;
-        mixed = mixed * 1664525u + 1013904223u;
-        at = (mixed >> 8) % n;
-        step = 1 + (mixed >> 4) % (n - 1);
-        for (;; step = step % (n - 1) + 1) {
-            uint a = step, b = n;
-            while (b) { uint r = a % b; a = b; b = r; }
-            if (a == 1) break;
-        }
-    }
-    uint operator()(uint i) const { return (uint)(((unsigned long long)i * step + at) % n); }
-};
-#define ALL(many, body) { Order o_((many), *mixed); for (uint i_ = 0; i_ < o_.n; i_++) { uint i = o_(i_); body; } }
 // where a board that goes to the Neural Engine stands there; its view, NONE: there is none
 unsigned gs_wave_view(const WaveAt* at, const WAsk* a, uint i) {
     Wave t = wave_at(at, a);
@@ -139,8 +176,8 @@ unsigned gs_wave_view(const WaveAt* at, const WAsk* a, uint i) {
     return v;
 }
 // the Neural Engine's answers `y`, OUT a board, in the places to be emptied
-static void answers(const Wave& t, const float* y, uint* mixed) {
-    ALL(t.A->late * PLACE_VIEWS, {
+static void answers(const Wave& t, const float* y, uint* how) {
+    each(t.A->late * PLACE_VIEWS, how, [&](uint i) {
         WAway w;
         uint k;
         if (late_at(t, i, w, k)) {
@@ -148,10 +185,10 @@ static void answers(const Wave& t, const float* y, uint* mixed) {
             wave_late(t, w);
         }
     });
-    ALL(t.A->late * PLACE_VIEWS, wave_mend(t, i));
+    each(t.A->late * PLACE_VIEWS, how, [&](uint i) { wave_mend(t, i); });
 }
 // a wave as far as the network; `plant`: the first position of all instead
-void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, int plant, const float* y, uint* mixed) {
+void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, int plant, const float* y, uint* how) {
     Wave t = wave_at(at, a);
     World c = world(w);
     WCount& N = *t.N;
@@ -160,35 +197,26 @@ void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, int plant, c
         for (uint v = 0; v < 2; v++) wave_read(t, c, v, at->idx, at->val, at->cnt);
         return;
     }
-    wave_open(t);
-    answers(t, y, mixed);
-    for (uint l = 0; l < LEVELS; l++) ALL(N.args[A_SPLIT + l][0], wave_split(t, l, i, 0));
-    ALL(32 * N.args[A_WALK][0], wave_walk(t, i));
-}
-// between the two: the positions that get their lists, the turns played, what the network is told
-void gs_wave_leaves(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, uint* mixed) {
-    Wave t = wave_at(at, a);
-    World c = world(w);
-    WCount& N = *t.N;
-    ALL(32 * N.args[A_GROW][0], wave_grow(t, c, i));
-    ALL(N.args[A_LISTS][0], wave_lists(t, c, *aim, i));
-    ALL(32 * N.args[A_LEAF][0], wave_leaf(t, c, i));
-    ALL(32 * N.args[A_READ][0], wave_read(t, c, i, at->idx, at->val, at->cnt));
+    answers(t, y, how);
+    // (as many SIMD groups as there are threads: those that find nothing wait for the first one)
+    if (how[1] < 2) wave_split(t, 0, 0);
+    else each(how[1], how, [&](uint i) { wave_split(t, i, 0); });
+    each(32 * N.args[A_WALK][0], how, [&](uint i) { wave_walk(t, i); });
+    each(N.args[A_LISTS][0], how, [&](uint i) { wave_lists(t, c, *aim, i); });
+    each(32 * N.args[A_LEAF][0], how, [&](uint i) {
+        wave_leaf(t, c, i);
+        for (uint x = 0; x < 2; x++) wave_read(t, c, 2 * i + x, at->idx, at->val, at->cnt);
+    });
 }
 // `out`: the network's numbers for the new boards, OUT a board
-void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, int plant, const float* out, uint* mixed) {
+void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, int plant, const float* out, uint* how) {
     Wave t = wave_at(at, a);
-    World c = world(w);
-    WCount& N = *t.N;
     if (plant) {
-        for (uint r = 0; r < t.fresh->n; r++) wave_learn(t, out, r);
-        wave_back(t, 0);
+        World c = world(w);
+        wave_back(t, out, 0);
         wave_lists(t, c, *aim, 0);
-        wave_lists(t, c, *aim, 1);
         return;
     }
-    ALL(32 * N.args[A_LEARN][0], wave_learn(t, out, i));
-    ALL(32 * N.args[A_BACK][0], wave_back(t, i));
-    for (uint l = LEVELS; l-- > 0;) ALL(32 * N.args[A_UP + l][0], wave_up(t, l, i));
+    each(32 * t.N->args[A_BACK][0], how, [&](uint i) { wave_back(t, out, i); });
 }
 }

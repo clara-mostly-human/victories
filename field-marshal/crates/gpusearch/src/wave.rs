@@ -10,13 +10,13 @@ use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
 use victris_engine::RawTurn;
 
-pub const LEVELS: usize = 12;
 /// Most lines of a wave.
-pub const WMAX: usize = 8192;
+pub const WMAX: usize = 1 << WAVE_BITS;
+pub(crate) const WAVE_BITS: usize = 13;
 const ACT_STEP: usize = 8;
 const NODE_BITS: u32 = 23;
 const KIDS: usize = 4;
-const STEPS: usize = 22 + LEVELS;
+const STEPS: usize = 8;
 /// The Neural Engine's places, the boards of each, and how many of them a wave fills or empties at most.
 pub const PLACES: usize = 32;
 pub const PLACE_VIEWS: usize = 512;
@@ -40,7 +40,7 @@ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub spare: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST] }
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WCount {
@@ -48,15 +48,15 @@ pub struct WCount {
     pub lines: u32, pub waves: u32, pub full: u32, pub bad: u32,
     pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
     pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
-    pub now: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub away: u32, pub may: u32, pub gone: u32,
-    pub items: [u32; LEVELS], pub args: [[u32; 3]; STEPS],
+    pub now: u32, pub begun: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub away: u32, pub may: u32, pub gone: u32,
+    pub items: u32, pub head: u32, pub tail: u32, pub busy: u32, pub args: [[u32; 3]; STEPS],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
 
 impl WAsk {
-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, away: 0, late: 0, x_row: 0, y_row: 0, spare: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST] } }
+    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST] } }
 }
 /// A board with the Neural Engine.
 #[repr(C)]
@@ -223,7 +223,7 @@ impl<C: Sea> Waves<C> {
         k.pos[0] = p;
         k.nodes[0] = WNode { parent: NONE, place: NONE, grown: 1, ..WNode::default() };
         // (0 says "no lists" in the table of children)
-        *k.count = WCount { nodes: 1, grown: 1, acts: 1, rows: k.count.rows, now: k.count.now, ..unsafe { std::mem::zeroed() } };
+        *k.count = WCount { nodes: 1, grown: 1, acts: 1, rows: k.count.rows, now: k.count.now, begun: k.count.begun, ..unsafe { std::mem::zeroed() } };
         let ask = self.ask(1);
         self.sea.go(&ask, true);
         self.out += 1;
@@ -598,15 +598,14 @@ extern "C" {
     static mut gs_wave_h2: u32;
     static mut gs_wave_salt: u32;
     fn gs_wave_sizes(k: i32) -> u32;
-    fn gs_wave_down(w: *const RawTables, at: *const WaveAt, a: *const WAsk, plant: i32, y: *const f32, mixed: *mut u32);
+    fn gs_wave_down(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, plant: i32, y: *const f32, how: *mut u32);
     fn gs_wave_view(at: *const WaveAt, a: *const WAsk, i: u32) -> u32;
-    fn gs_wave_leaves(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, mixed: *mut u32);
-    fn gs_wave_up(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, plant: i32, out: *const f32, mixed: *mut u32);
+    fn gs_wave_up(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, plant: i32, out: *const f32, how: *mut u32);
 }
 /// A place's bytes in each buffer, as C++ has them.
 pub(crate) fn sizes_agree() -> bool {
     let z = [std::mem::size_of::<WNode>(), std::mem::size_of::<WKid>(), std::mem::size_of::<WBoard>(), std::mem::size_of::<WCfg>(), std::mem::size_of::<WAsk>(), std::mem::size_of::<WCount>(), WMAX];
-    z.iter().enumerate().all(|(k, z)| unsafe { gs_wave_sizes(k as i32) } as usize == *z) && unsafe { gs_wave_sizes(8) as usize == LEVELS && gs_wave_sizes(9) as usize == STEPS && [12, 13, 14, 15].map(|k| gs_wave_sizes(k) as usize) == [std::mem::size_of::<WAway>(), PLACES, PLACE_VIEWS, PLACES_MOST] }
+    z.iter().enumerate().all(|(k, z)| unsafe { gs_wave_sizes(k as i32) } as usize == *z) && unsafe { gs_wave_sizes(8) as usize == WAVE_BITS && gs_wave_sizes(9) as usize == STEPS && [12, 13, 14, 15].map(|k| gs_wave_sizes(k) as usize) == [std::mem::size_of::<WAway>(), PLACES, PLACE_VIEWS, PLACES_MOST] }
 }
 
 /// Bytes of a wave's own memory (`SC_ALL`).
@@ -634,8 +633,8 @@ pub struct Slow<'a> {
     out: Vec<f32>,
     x: Inputs,
     p: Pass,
-    /// not 0: the items of every step are taken in another order each time
-    pub mixed: u32,
+    /// [0] not 0: the items of every step are taken in another order each time; [1]: so many threads share a step
+    pub mixed: [u32; 2],
     /// For holding the GPU's tree against this one: what its network said of each board, by the board's name (`GSeen`), in place
     /// of this processor's own. A board that is not there is a fault.
     pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
@@ -657,7 +656,7 @@ impl<'a> Slow<'a> {
             maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
             nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
             boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: 0, told: None, engine: None, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
         }
     }
 }
@@ -672,7 +671,7 @@ impl Sea for Slow<'_> {
     fn tables(&mut self) -> &mut Tables { &mut self.maps[self.now].1 }
     fn aims(&mut self) -> &mut GAims { &mut self.aim }
     fn go(&mut self, ask: &WAsk, plant: bool) {
-        let mut ask = *ask;
+        let mut ask = WAsk { now: self.count.now.wrapping_add(1), ..*ask };
         self.wave += 1;
         if let (Some((most, late)), false) = (self.engine, plant) {
             for p in 0..PLACES {
@@ -691,8 +690,7 @@ impl Sea for Slow<'_> {
         let w = tables.raw();
         unsafe {
             (gs_wave_h2, gs_wave_salt) = (net.h2 as u32, self.now as u32);
-            gs_wave_down(&w, &at, &ask, plant as i32, self.y.as_ptr(), &mut self.mixed);
-            if !plant { gs_wave_leaves(&w, &at, &ask, &self.aim, &mut self.mixed); }
+            gs_wave_down(&w, &at, &ask, &self.aim, plant as i32, self.y.as_ptr(), self.mixed.as_mut_ptr());
         }
         // the network: `v` the view, `to` where its numbers go
         let (idx, val, cnt, seen, told, x, p) = (&self.idx, &self.val, &self.cnt, &self.seen, &self.told, &mut self.x, &mut self.p);
@@ -718,7 +716,7 @@ impl Sea for Slow<'_> {
             let place = ask.into[i as usize / PLACE_VIEWS] as usize * PLACE_VIEWS + i as usize % PLACE_VIEWS;
             read(v as usize, &mut self.y[place * OUT..][..OUT]);
         }
-        unsafe { gs_wave_up(&w, &at, &ask, &self.aim, plant as i32, self.out.as_ptr(), &mut self.mixed) };
+        unsafe { gs_wave_up(&w, &at, &ask, &self.aim, plant as i32, self.out.as_ptr(), self.mixed.as_mut_ptr()) };
         for p in &ask.from[..ask.late as usize] { self.due[*p as usize] = 0; }
     }
     fn away(&self) -> bool { self.due.iter().any(|d| *d != 0) }

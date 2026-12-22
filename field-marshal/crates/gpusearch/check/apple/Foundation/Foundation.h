@@ -21,6 +21,7 @@ __attribute__((objc_root_class)) @interface NSObject
 typedef struct { unsigned long state; id __unsafe_unretained* itemsPtr; unsigned long* mutationsPtr; unsigned long extra[5]; } NSFastEnumerationState;
 @interface NSMutableArray<T> : NSObject
 @property(readonly) NSUInteger count;
+@property(readonly) T lastObject;
 - (void)addObject:(T)o;
 - (void)removeObjectAtIndex:(NSUInteger)i;
 - (void)removeAllObjects;

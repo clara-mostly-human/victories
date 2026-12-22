@@ -1,6 +1,10 @@
 // What `wave.h` takes from the machine it runs on, as Metal has it.
 // `was` becomes what is there: a plain load may go on giving an old copy.
 inline bool acas(device uint* p, thread uint& was, uint v) { return atomic_compare_exchange_weak_explicit((device atomic_uint*)p, &was, v, memory_order_relaxed, memory_order_relaxed); }
+inline uint aload(device uint* p) { return atomic_load_explicit((device atomic_uint*)p, memory_order_relaxed); }
+inline void astore(device uint* p, uint v) { atomic_store_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
+// what was written before it is there for whoever reads, after a fence of their own, something written after it
+#define FENCE atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device)
 inline uint amax(device uint* p, uint v) { return atomic_fetch_max_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
 inline void faddd(device float* p, float v) { atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed); }
 inline float4 as_floats(uint4 v) { return as_type<float4>(v); }

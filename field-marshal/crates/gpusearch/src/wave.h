@@ -1,32 +1,34 @@
 // The search in waves, all of it on the graphics chip: the tree lies in memory both chips see, and the chip makes its own lines.
 //
 // A wave sends up to `WAsk::width` lines down from the root at once, works out the new positions they end at, and counts what
-// came of them; then the next one begins. Nobody but the chip has to do anything for that. The steps, each over many at once:
-//   wave_open            one thread      how many lines, and everything of the last wave back to none
-//   wave_split (level)   a SIMD group    a position that several lines came to: how many of them go on to each of the positions
-//                                        after it. Down to `LEVELS` positions; by then nearly all go by themselves
+// came of them; then the next one begins. Nobody but the chip has to do anything for that. A step over many things at once costs
+// some 15 microseconds before it does any work, so there are few of them:
+//   wave_late, _mend     a board         what the Neural Engine said since then
+//   wave_split           a SIMD group    how many lines the wave has; then positions that several lines came to, one after another
+//                                        out of one queue: how many of them go on to each of the positions after it, which join it
 //   wave_walk            a line          on by itself to the end of its way
 //   wave_grow, _lists    a position      where a second line comes to: its place in the store, its lists of turns
 //   wave_leaf, _read     a new position  the turns played; the board as each fighter sees it, and whether the network knows it
 //   wave_send            a board         some of the new boards go to the Neural Engine
 //   (the network, for the other boards that are new)
-//   wave_learn           a board         the network's numbers are kept
-//   wave_back            a line          its result, counted at the positions it went by alone
-//   wave_up (level)      a position      and at those where lines went together, added up on the way
-// The tree has no crossings, so in a wave a position is met by one item of `wave_split` or by one line of `wave_walk` and by
-// nothing else: what is read there needs no lock, and only the sums on the way back do.
+//   wave_back            a line          the network's numbers are kept; its result, counted at all the positions it went by
+// The tree has no crossings, so in a wave a position is met by one item of the queue or by one line of `wave_walk` and by nothing
+// else: what is read there needs no lock, and only the sums on the way back do.
 //
 // Most new positions are never seen again. So a position gets its lists of turns, by far the largest part of it, only when a
 // second line comes there; until then it says where the network's numbers for its two boards are (`rows`).
 //
 // A line whose board is still with the Neural Engine does not wait, nor does anybody for it: it counts at once with the average
 // of the position before it, and what the board is worth more or less than that is added all the way up when it is known
-// (`wave_late`, `wave_mend`: the first steps of a later wave). Its position is `W_AWAY` until then, and lines that come there meanwhile are dropped.
+// (`wave_late`, `wave_mend`). Its position is `W_AWAY` until then, and lines that come there meanwhile are dropped.
+//
+// Threads of one step that hear from each other do it by atomics alone, with `FENCE` between what is said and the word that it is.
 
-#define LEVELS 12
 #define TAIL 48          /* positions a line goes by itself, at most */
-#define ITEMS (1u << ITEM_BITS) /* places for the items of a level: half of WMAX, the most lines of a wave */
-#define WMAX (2 * ITEMS)
+#define WMAX (1u << WAVE_BITS) /* most lines of a wave */
+#define ITEMS (4 * WMAX) /* positions of a wave where several lines come to, at most */
+#define ITEMS_LEFT 8192  /* kept free: every SIMD group may be about to add 32 */
+#define TODO (2 * ITEMS) /* places in the queue: a position with many lines has several, one for each part of its work */
 #define SEQ_MOST 16      /* lines of a position picked one after another, at most */
 #define NODE_BITS_ 23
 #define KIDS 4           /* places in a bucket of the table of children: 64 bytes */
@@ -65,6 +67,7 @@ struct WAway {          // a board there: whose it is, where its numbers will be
     uint node, row, a, b;
 };
 #define AWAY_ROW 0x80000000u /* `leaf_row`: the board's number among those that went away, not a row */
+#define FRESH_ROW 0x40000000u /* its number among those that are new to the network */
 
 struct WItem {          // several lines at one position
     uint node, q, at[2];
@@ -84,7 +87,11 @@ struct WLine {
 };
 enum { L_ON = 0, L_NEW = 1, L_GROW = 2, L_AGAIN = 3, L_VALUE = 4, L_STOP = 5 };
 struct WStep { uint node, x, y; };
-struct WSum { uint n; float w; };
+struct WSum {           // of an item: the lines that came back and their results, and how many parts and ways on are not done yet
+    uint n;
+    float w;
+    uint left, spare;
+};
 
 struct WCfg {
     float c, fpu, even, cap;      // `cap`: a turn gets at most 1 + cap * lines-so-far of a wave,
@@ -102,35 +109,31 @@ struct WAsk {
     uint width, stop, root;       // lines at most; none once so many went through the root
     int first_x;                  // the fighter whose first turn is given, -1 none
     uint first_turn;
-    uint level;                   // (of `wave_split` and `wave_up`)
+    uint level;                   // (of `wave_send` and `wave_late`: which of the places)
+    uint now;                     // the wave's number, not that of the one before
     uint away, late;              // the Neural Engine's places to fill, and to empty
-    uint x_row, y_row, spare;     // numbers from one board to the next there, in and out
+    uint x_row, y_row;            // numbers from one board to the next there, in and out
     uint into[PLACES_MOST], from[PLACES_MOST];
 };
-#define A_SPLIT 0                 /* and one for every level more */
-#define A_WALK 12
-#define A_GROW 13
-#define A_LISTS 14
-#define A_LEAF 15
-#define A_READ 16
-#define A_FIRST 17
-#define A_SECOND 18
-#define A_THIRD 19
-#define A_LEARN 20
-#define A_BACK 21
-#define A_UP 22                   /* and one for every level more */
-#define A_ALL (A_UP + LEVELS)
+#define A_WALK 0
+#define A_LISTS 1
+#define A_LEAF 2
+#define A_FIRST 3
+#define A_SECOND 4
+#define A_THIRD 5
+#define A_BACK 6
+#define A_ALL 8
 struct WCount {
     // the store
     uint nodes, grown, acts, rows;       // `rows`: boards the network has read since the start; the last `ring` of them are there
     // what the search did since the tree was planted
     uint lines, waves, full, bad;        // full: 1, the store had no room for the next wave
-    uint stopped, met, capped, deep;     // lines dropped at a position that is away; those that ended where another did; over the limit
+    uint stopped, met, capped, deep;     // lines dropped at a position that is away; those that ended where another did; over the limit; the longest way of one alone
     uint steps, alone, grows, again;     // steps by lines alone; lines that went alone; positions that got their lists; boards read twice
-    // the wave
-    uint now, wide, lines_now, leaves, growing;
+    // the wave: its number, how many were ever begun, the lines it was to have, and what came of them
+    uint now, begun, wide, lines_now, leaves, growing;
     uint away, may, gone;                // boards that would go to the Neural Engine, that may; all that ever went
-    uint items[LEVELS];
+    uint items, head, tail, busy;        // positions with several lines; the queue: taken, put in, put in and not done
     uint args[A_ALL][3];
 };
 
@@ -149,8 +152,9 @@ struct Wave {
     device WAway* away;        // PLACE_VIEWS a place of the Neural Engine
     device uint* filled;       // boards there
     // of the wave
-    device WItem* items;       // ITEMS a level
+    device WItem* items;
     device WSum* sums;
+    device uint* todo;         // the queue (`TODO_OF`)
     device WLine* lines;
     device WStep* tails;       // TAIL a line
     device uint* leaf;         // the line of each new position
@@ -161,8 +165,9 @@ struct Wave {
 };
 // bytes of the wave's own memory, and where each part of it begins
 #define SC_ITEMS 0
-#define SC_SUMS (SC_ITEMS + LEVELS * ITEMS * sizeof(WItem))
-#define SC_LINES (SC_SUMS + LEVELS * ITEMS * sizeof(WSum))
+#define SC_SUMS (SC_ITEMS + ITEMS * sizeof(WItem))
+#define SC_TODO (SC_SUMS + ITEMS * sizeof(WSum))
+#define SC_LINES (SC_TODO + TODO * sizeof(uint))
 #define SC_TAILS (SC_LINES + WMAX * sizeof(WLine))
 #define SC_LEAF (SC_TAILS + WMAX * TAIL * sizeof(WStep))
 #define SC_GROW (SC_LEAF + WMAX * sizeof(uint))
@@ -171,9 +176,6 @@ struct Wave {
 #define SC_AWAY (SC_ROW + 2 * WMAX * sizeof(uint))
 #define SC_ALL (SC_AWAY + PLACES_MOST * PLACE_VIEWS * sizeof(uint))
 
-inline device WItem& item_at(thread const Wave& t, uint l, uint i) { return t.items[(l << ITEM_BITS) + i]; }
-inline device WSum& sum_at(thread const Wave& t, uint item) { return t.sums[item]; }
-
 // `total` more in a list whose kernel takes 1 << `by` of them a thread group: where they go
 inline uint more(device uint* count, device uint* groups, uint total, uint by) {
     uint base = aadd(count, total), all = (1u << by) - 1;
@@ -181,8 +183,8 @@ inline uint more(device uint* count, device uint* groups, uint total, uint by) {
     if (g != 0) aadd(groups, g);
     return base;
 }
-// SIMD groups that work on one item of a level: at the root and next to it there are many pairs of turns to go through
-inline uint parts_of(uint l) { return l == 0 ? 8 : (l == 1 ? 4 : (l == 2 ? 2 : 1)); }
+// SIMD groups that work on a position with `q` lines: where there are many there are many pairs of turns to go through
+inline uint parts_of(uint q) { return q >= 1024 ? 8 : (q >= 256 ? 4 : (q >= 96 ? 2 : 1)); }
 
 inline bool kid_free(thread const Wave& t, uint from) { return from >> NODE_BITS_ != t.C->round; }
 inline WKid kid_of(uint4 e) { WKid k; k.from = e.x; k.id = e.y; k.at[0] = e.z; k.at[1] = e.w; return k; }
@@ -232,17 +234,37 @@ inline void args_to(device uint* a, uint x, uint y) {
     a[1] = y;
     a[2] = 1;
 }
+// An item: written by one SIMD group, read by another of the same step.
+inline void put_item(thread const Wave& t, uint k, thread const WItem& c, uint parts) {
+    device uint* to = (device uint*)(t.items + k);
+    thread const uint* from = (thread const uint*)&c;
+    EACH for (uint i = 0; i < 8; i++) astore(to + i, from[i]);
+    device uint* s = (device uint*)(t.sums + k);
+    astore(s, 0);
+    astore(s + 1, 0);
+    astore(s + 2, parts);
+}
+inline WItem get_item(thread const Wave& t, uint k) {
+    WItem c;
+    device uint* from = (device uint*)(t.items + k);
+    thread uint* to = (thread uint*)&c;
+    EACH for (uint i = 0; i < 8; i++) to[i] = aload(from + i);
+    return c;
+}
+#define TODO_OF(item, part) ((item) << 3 | (part) | 0x80000000u) /* (0: the place in the queue is empty) */
 inline void wave_open(thread const Wave& t) {
     device WCount& N = *t.N;
+    // (the queue is empty but after a wave that broke)
+    if (aload(&N.busy) != 0) for (uint k = 0, all = min(aload(&N.tail), (uint)TODO); k < all; k++) astore(t.todo + k, 0);
+    N.begun += 1;
     uint n = t.nodes[t.A->root].n;
     uint wide = min(min(t.A->width, WMAX), max(t.C->first, (uint)(t.C->share * (float)n)));
     N.rows += t.fresh->n + min(N.away, N.may);
-    N.now += 1;
     N.away = 0;
     N.may = min(t.A->away, (uint)PLACES_MOST) * PLACE_VIEWS;
     EACH for (uint k = 0; k < PLACES_MOST; k++)
         if (k < t.A->away) t.filled[t.A->into[k]] = 0;
-    t.fresh->now = N.now;
+    t.fresh->now = t.A->now;
     t.fresh->n = 0;
     t.fresh->had = 0;
     if (n >= t.A->stop) wide = 0;
@@ -254,36 +276,90 @@ inline void wave_open(thread const Wave& t) {
     N.lines_now = 0;
     N.leaves = 0;
     N.growing = 0;
-    EACH for (uint l = 0; l < LEVELS; l++) {
-        N.items[l] = 0;
-        args_to(N.args[A_SPLIT + l], 0, 1);
-        args_to(N.args[A_UP + l], 0, 1);
-    }
     args_to(N.args[A_WALK], 0, 1);
-    args_to(N.args[A_GROW], 0, 1);
     args_to(N.args[A_LISTS], 0, 1);
     args_to(N.args[A_LEAF], 0, 1);
-    args_to(N.args[A_READ], 0, 1);
     args_to(N.args[A_FIRST], 1, 0);
     args_to(N.args[A_SECOND], H2 / 32, 0);
     args_to(N.args[A_THIRD], OUT / 24, 0);
-    args_to(N.args[A_LEARN], 0, 1);
     args_to(N.args[A_BACK], 0, 1);
-    if (wide == 0) return;
-    device const WNode& d = t.nodes[t.A->root];
-    WItem r;
-    r.node = t.A->root;
-    r.q = wide;
-    r.at[0] = d.at[0];
-    r.at[1] = d.at[1];
-    r.up = NONE;
-    r.x = r.y = r.way = 0;
-    item_at(t, 0, 0) = r;
-    t.sums[0].n = 0;
-    t.sums[0].w = 0.0f;
-    N.items[0] = 1;
-    N.args[A_SPLIT][0] = parts_of(0);
-    N.args[A_UP][0] = 1;
+    uint parts = wide == 0 ? 0 : parts_of(wide);
+    if (wide != 0) {
+        device const WNode& d = t.nodes[t.A->root];
+        WItem r;
+        r.node = t.A->root;
+        r.q = wide;
+        r.at[0] = d.at[0];
+        r.at[1] = d.at[1];
+        r.up = NONE;
+        r.x = r.y = r.way = 0;
+        put_item(t, 0, r, parts);
+        for (uint k = 0; k < parts; k++) astore(t.todo + k, TODO_OF(0, k));
+    }
+    astore(&N.items, 1);
+    astore(&N.head, 0);
+    astore(&N.tail, parts);
+    astore(&N.busy, parts);
+    // (the other SIMD groups of this step wait for this word)
+    FENCE;
+    astore(&N.now, t.A->now);
+}
+// For one thread of a SIMD group: takes the next part of an item out of the queue, NONE: there will be no more. Who has waited long
+// goes too; those that put something in come back for it themselves.
+inline uint next_todo(thread const Wave& t) {
+    device WCount& N = *t.N;
+    for (uint idle = 0; idle < 4096;) {
+        if (aload(&N.now) != t.A->now) {
+            idle++;
+            continue;
+        }
+        FENCE;
+        uint k = aload(&N.head);
+        if (k < aload(&N.tail)) {
+            if (!acas(&N.head, k, k + 1)) continue;
+            // (whoever put it in may still be writing it)
+            uint w = aload(t.todo + k);
+            while (w == 0) w = aload(t.todo + k);
+            FENCE;
+            astore(t.todo + k, 0);
+            return w & 0x7fffffffu;
+        }
+        if (aload(&N.busy) == 0) return NONE;
+        idle++;
+    }
+    return NONE;
+}
+inline void count_at(thread const Wave& t, uint x, uint y, uint n, float w) {
+    aadd(&t.acts[x].n, n);
+    faddd(&t.acts[x].w, w);
+    aadd(&t.acts[y].n, n);
+    faddd(&t.acts[y].w, -w);
+}
+// Something of an item is done: a part of its work, or a way on, from which `n` lines came back with the results `w`. Who was the last
+// counts what came back at the item's position, and goes on to the item before it.
+inline void part_done(thread const Wave& t, uint item, uint n, float w) {
+    for (;;) {
+        device WSum& s = t.sums[item];
+        if (n != 0) {
+            aadd(&s.n, n);
+            faddd(&s.w, w);
+        }
+        FENCE;
+        if (aadd(&s.left, ~0u) != 1) return;
+        FENCE;
+        n = aload(&s.n);
+        w = as_type<float>(aload((device uint*)&s.w));
+        WItem I = get_item(t, item);
+        if (n != 0) {
+            device WNode& d = t.nodes[I.node];
+            d.n += n;
+            d.w += w;
+            if (I.up == NONE) t.N->lines += n;
+            else count_at(t, I.x, I.y, n, w);
+        }
+        if (I.up == NONE) return;
+        item = I.up;
+    }
 }
 
 // Pairs of turns, a thread each: the child + 1 or 0, where its lists are, and how many lines of a wave may go there: one where
@@ -302,19 +378,27 @@ inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread 
     }
 }
 // Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
-inline void go_on(thread const Wave& t, uint l, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, thread const Pairs& p, uint m) {
+inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, thread const Pairs& p, uint m) {
     vu id = p.id, k0 = p.k0, k1 = p.k1;
-    vb some = many > vu(0u), over = k0 == vu(ENDED), down = some && many > vu(1u) && k0 != vu(0u) && !over && vu(l + 1) < vu((uint)LEVELS), line = some && !down;
+    vb some = many > vu(0u), over = k0 == vu(ENDED);
+    if (!lanes_any(some)) return;
+    // (without room for more items those that would go on together are one, by itself)
+    uint had = 0;
+    ONE_LANE had = aload(&t.N->items);
+    vb down = some && many > vu(from_one(had) > ITEMS - ITEMS_LEFT ? NONE : 1u) && k0 != vu(0u) && !over;
+    vb line = some && !down;
     vu one = select(vu(0u), vu(1u), down), two = select(vu(0u), vu(1u), line), three = select(vu(0u), many - vu(1u), line && !over);
     uint n1 = simd_sum(one), n2 = simd_sum(two), n3 = simd_sum(three);
-    if (n1 + n2 == 0) return;
     vu p1 = simd_prefix_exclusive_sum(one), p2 = simd_prefix_exclusive_sum(two);
-    uint b1 = 0, b2 = 0;
+    uint b1 = 0, b2 = 0, b3 = 0;
+    vu parts = select(vu(0u), select(select(select(vu(1u), vu(2u), many >= vu(96u)), vu(4u), many >= vu(256u)), vu(8u), many >= vu(1024u)), down);
+    uint n4 = n1 != 0 ? simd_sum(parts) : 0;
+    vu p4 = simd_prefix_exclusive_sum(parts);
     ONE_LANE {
-        // (a list's thread groups: SIMD groups of `wave_split`, 32 at once in `wave_up` and `wave_walk`)
+        aadd(&t.sums[item].left, n1 + n2);
         if (n1 != 0) {
-            b1 = more(&t.N->items[l + 1], &t.N->args[A_UP + l + 1][0], n1, 5);
-            aadd(&t.N->args[A_SPLIT + l + 1][0], n1 * parts_of(l + 1));
+            b1 = aadd(&t.N->items, n1);
+            aadd(&t.N->busy, n4);
         }
         if (n2 != 0) {
             b2 = more(&t.N->lines_now, &t.N->args[A_WALK][0], n2, 5);
@@ -324,21 +408,25 @@ inline void go_on(thread const Wave& t, uint l, uint item, uint way, uint node, 
     }
     b1 = from_one(b1);
     b2 = from_one(b2);
-    LANES(down) {
-        uint k = b1 + AT(p1);
-        WItem c;
-        c.node = AT(id) - 1;
-        c.q = AT(many);
-        c.at[0] = AT(k0);
-        c.at[1] = AT(k1);
-        c.up = item;
-        c.x = at0 * ACT_STEP + AT(i);
-        c.y = at1 * ACT_STEP + AT(j);
-        c.way = way * 29 + (AT(i) << 5) + AT(i) + AT(j) * 5 + 1;
-        item_at(t, l + 1, k) = c;
-        device WSum& s = sum_at(t, ((l + 1) << ITEM_BITS) + k);
-        s.n = 0;
-        s.w = 0.0f;
+    if (n1 != 0) {
+        LANES(down) {
+            WItem c;
+            c.node = AT(id) - 1;
+            c.q = AT(many);
+            c.at[0] = AT(k0);
+            c.at[1] = AT(k1);
+            c.up = item;
+            c.x = at0 * ACT_STEP + AT(i);
+            c.y = at1 * ACT_STEP + AT(j);
+            c.way = way * 29 + (AT(i) << 5) + AT(i) + AT(j) * 5 + 1;
+            put_item(t, b1 + AT(p1), c, AT(parts));
+        }
+        ONE_LANE b3 = aadd(&t.N->tail, n4);
+        b3 = from_one(b3);
+        FENCE;
+        LANES(down) {
+            for (uint k = 0; k < AT(parts); k++) astore(t.todo + b3 + AT(p4) + k, TODO_OF(b1 + AT(p1), k));
+        }
     }
     LANES(line) {
         device WLine& L = t.lines[b2 + AT(p2)];
@@ -360,9 +448,8 @@ inline void go_on(thread const Wave& t, uint l, uint item, uint way, uint node, 
 
 // The lists of a position, `R` turns of each a thread, and how `q` lines share them.
 template <uint R>
-inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, uint m) {
-    device const WItem& I = item_at(t, l, number);
-    uint node = I.node, q = I.q, at0 = I.at[0], at1 = I.at[1], item = (l << ITEM_BITS) + number;
+inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I, uint part, uint m) {
+    uint node = I.node, q = I.q, at0 = I.at[0], at1 = I.at[1];
     device const WNode& d = t.nodes[node];
     uint n = d.n, len[2] = {d.len & 0xffff, d.len >> 16};
     float value = d.v, un[2] = {value - t.C->fpu, -value - t.C->fpu};
@@ -384,7 +471,7 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
         }
     }
     float c = t.C->c;
-    bool given = l == 0 && t.A->first_x >= 0;
+    bool given = I.up == NONE && t.A->first_x >= 0;
     if (!given && (q <= t.C->seq || (n < t.C->pair_n && q <= SEQ_MOST))) {
         // One after another: a line under way counts as a visit with the average of the pair of turns it took.
         if (part != 0) return;
@@ -439,7 +526,7 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
         vu over = select(vu(0u), many - p.room, many > p.room);
         uint lost = simd_sum(over);
         ONE_LANE if (lost != 0) aadd(&t.N->capped, lost);
-        go_on(t, l, item, I.way, node, at0, at1, i, j, many - over, p, m);
+        go_on(t, item, I.way, node, at0, at1, i, j, many - over, p, m);
         return;
     }
     // All at once: each fighter's turns get the lines that they would one after another, with their averages as they are, but for
@@ -529,7 +616,7 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
             sum += simd_sum(a);
         }
     }
-    uint parts = parts_of(l), row = 0;
+    uint parts = parts_of(q), row = 0;
     EACH for (uint r = 0; r < R; r++) {
         uint left = LANE_BITS(add[2 * r] > vf(0.0f));
         while (left != 0) {
@@ -563,17 +650,28 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
                 }
                 if (at < lost) ONE_LANE aadd(&t.N->capped, lost - at);
             }
-            EACH for (uint s = 0; s < R; s++) go_on(t, l, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many[s], p[s], m);
+            EACH for (uint s = 0; s < R; s++) go_on(t, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many[s], p[s], m);
         }
     }
 }
 // `g`: the SIMD group, `m`: the thread's number in it
-inline void wave_split(thread const Wave& t, uint l, uint g, uint m) {
-    uint number = g >> (l == 0 ? 3 : (l == 1 ? 2 : (l == 2 ? 1 : 0))), part = g & (parts_of(l) - 1);
-    if (number >= t.N->items[l]) return;
-    uint len = t.nodes[item_at(t, l, number).node].len;
-    if (max(len & 0xffff, len >> 16) <= 32) wave_split_by<1>(t, l, number, part, m);
-    else wave_split_by<TURNS_MAX / 32>(t, l, number, part, m);
+inline void wave_split(thread const Wave& t, uint g, uint m) {
+    if (g == 0) ONE_LANE wave_open(t);
+    for (;;) {
+        uint e = NONE;
+        ONE_LANE e = next_todo(t);
+        e = from_one(e);
+        if (e == NONE) return;
+        uint item = e >> 3, part = e & 7;
+        WItem I = get_item(t, item);
+        uint len = t.nodes[I.node].len;
+        if (max(len & 0xffff, len >> 16) <= 32) wave_split_by<1>(t, item, I, part, m);
+        else wave_split_by<TURNS_MAX / 32>(t, item, I, part, m);
+        ONE_LANE {
+            part_done(t, item, 0, 0.0f);
+            aadd(&t.N->busy, ~0u);
+        }
+    }
 }
 
 // The best turn of a list for one more line. The turns stand by their share, and all but a few before the last one that was tried
@@ -656,13 +754,12 @@ inline void wave_walk(thread const Wave& t, uint me) {
     L.v = v;
     if (state == L_NEW || state == L_GROW || state == L_AGAIN) {
         uint k = more(&t.N->leaves, &t.N->args[A_LEAF][0], 1, 5);
-        aadd(&t.N->args[A_READ][0], ((2 * k + 33) >> 5) - ((2 * k + 31) >> 5));
         t.leaf[k] = me;
         L.leaf = k + 1;
     }
     if (state == L_GROW) {
-        uint k = more(&t.N->growing, &t.N->args[A_GROW][0], 1, 5);
-        aadd(&t.N->args[A_LISTS][0], 2);
+        uint k = aadd(&t.N->growing, 1);
+        aadd(&t.N->args[A_LISTS][0], 1);
         t.grow[k] = me;
     }
     if (state == L_STOP) aadd(&t.N->stopped, 1);
@@ -768,14 +865,14 @@ inline void wave_read(thread const Wave& t, thread const World& c, uint v, devic
             return;
         }
     }
-    uint row = more(&t.fresh->n, &t.N->args[A_LEARN][0], 1, 5);
+    uint row = aadd(&t.fresh->n, 1);
     if ((row & 3) == 0) aadd(&t.N->args[A_FIRST][1], 1);
     if ((row & 15) == 0) {
         aadd(&t.N->args[A_SECOND][1], 1);
         aadd(&t.N->args[A_THIRD][1], 1);
     }
     t.seen[row].view = v;
-    t.leaf_row[v] = t.N->rows + row;
+    t.leaf_row[v] = FRESH_ROW | row;
 }
 // A board goes to the Neural Engine: where it stands there (its inputs come there, a row of numbers a board), NONE: there is none.
 // `v` is its view.
@@ -793,7 +890,7 @@ inline uint wave_send(thread const Wave& t, uint a, thread uint& v) {
     aadd(&t.N->gone, 1);
     return at;
 }
-// Its answers: first all are kept, as `wave_learn` does it; `y`: the board's numbers.
+// Its answers: first all are kept, as `row_of` does it; `y`: the board's numbers.
 inline bool late_at(thread const Wave& t, uint i, thread WAway& w, thread uint& at) {
     uint place = t.A->from[i >> PLACE_BITS], k = i & (PLACE_VIEWS - 1);
     at = (place << PLACE_BITS) + k;
@@ -803,7 +900,7 @@ inline bool late_at(thread const Wave& t, uint i, thread WAway& w, thread uint& 
 }
 inline void wave_late(thread const Wave& t, thread const WAway& w) {
     device WBoard& b = t.boards[w.a & t.C->known_mask];
-    if (aswap(&b.now, t.N->now) == t.N->now) return;
+    if (aswap(&b.now, t.A->now) == t.A->now) return;
     b.a = w.a;
     b.b = w.b;
     b.row = w.row;
@@ -831,40 +928,41 @@ inline void wave_mend(thread const Wave& t, uint i) {
         pair = u.pair;
     }
 }
-// The network's numbers for a new board are kept. (Of several that want the same place in the table one gets it, the first.)
-inline void wave_learn(thread const Wave& t, device const float* out, uint r) {
-    if (r >= t.fresh->n) return;
-    uint v = t.seen[r].view, row = t.N->rows + r;
-    row_put(t.rows + (size_t)(row & (t.C->ring - 1)) * OUT, out + r * OUT);
-    device WBoard& b = t.boards[t.seen[v].a & t.C->known_mask];
-    if (aswap(&b.now, t.N->now) == t.N->now) return;
-    b.a = t.seen[v].a;
-    b.b = t.seen[v].b;
-    b.row = row;
-}
-
 // ---------------------------------------------------------------- and back
 
-inline void count_at(thread const Wave& t, uint x, uint y, uint n, float w) {
-    aadd(&t.acts[x].n, n);
-    faddd(&t.acts[x].w, w);
-    aadd(&t.acts[y].n, n);
-    faddd(&t.acts[y].w, -w);
+// The number of a board of a new position, by what `leaf_row` has. If it was new to the network, its numbers are kept now. (Of several
+// that want the same place in the table one gets it, the first.) `score`: what the network says of it.
+inline uint row_of(thread const Wave& t, device const float* out, uint v, thread float& score) {
+    uint r = t.leaf_row[v], first = t.N->rows;
+    if ((r & AWAY_ROW) != 0) return first + t.fresh->n + (r & ~AWAY_ROW);
+    if ((r & FRESH_ROW) == 0) {
+        score = row_score(t.rows + (size_t)(r & (t.C->ring - 1)) * OUT);
+        return r;
+    }
+    device const float* from = out + (size_t)(r & ~FRESH_ROW) * OUT;
+    uint row = first + (r & ~FRESH_ROW);
+    score = from[0];
+    row_put(t.rows + (size_t)(row & (t.C->ring - 1)) * OUT, from);
+    uint a = t.seen[v].a;
+    device WBoard& b = t.boards[a & t.C->known_mask];
+    if (aswap(&b.now, t.A->now) != t.A->now) {
+        b.a = a;
+        b.b = t.seen[v].b;
+        b.row = row;
+    }
+    return row;
 }
-inline void wave_back(thread const Wave& t, uint me) {
+inline void wave_back(thread const Wave& t, device const float* out, uint me) {
     if (me >= t.N->lines_now) return;
     device WLine& L = t.lines[me];
     uint state = L.state;
-    if (state == L_STOP) return;
     float v = L.v;
     if (L.leaf != 0) {
         device WNode& d = t.nodes[L.id];
         if (d.state == W_READY) {
-            device const uint* r = t.leaf_row + 2 * (L.leaf - 1);
-            uint a = r[0], b = r[1], first = t.N->rows + t.fresh->n;
-            if ((a & AWAY_ROW) != 0) a = first + (a & ~AWAY_ROW);
-            if ((b & AWAY_ROW) != 0) b = first + (b & ~AWAY_ROW);
-            if (d.spare == 0) v = value_of(t, a, b);
+            float score[2] = {0.0f, 0.0f};
+            uint a = row_of(t, out, 2 * (L.leaf - 1), score[0]), b = row_of(t, out, 2 * (L.leaf - 1) + 1, score[1]);
+            if (d.spare == 0) v = whole(tanh((score[0] - score[1]) * 0.5f));
             else d.state = W_AWAY;
             d.v = v;
             d.at[0] = a;
@@ -874,34 +972,17 @@ inline void wave_back(thread const Wave& t, uint me) {
     }
     if (L.item == NONE) return;  // (the first position of all)
     device const WStep* tail = t.tails + me * TAIL;
-    uint len = L.len, n = L.many;
+    uint len = L.len, n = state == L_STOP ? 0 : L.many;
     float w = v * (float)n;
-    count_at(t, L.x, L.y, n, w);
-    for (uint k = 0; k < len; k++) {
-        WStep s = tail[k];
-        aadd(&t.nodes[s.node].n, n);
-        faddd(&t.nodes[s.node].w, w);
-        count_at(t, s.x, s.y, n, w);
+    if (n != 0) {
+        count_at(t, L.x, L.y, n, w);
+        for (uint k = 0; k < len; k++) {
+            WStep s = tail[k];
+            aadd(&t.nodes[s.node].n, n);
+            faddd(&t.nodes[s.node].w, w);
+            count_at(t, s.x, s.y, n, w);
+        }
+        amax(&t.N->deep, len + 1);
     }
-    device WSum& s = sum_at(t, L.item);
-    aadd(&s.n, n);
-    faddd(&s.w, w);
-    amax(&t.N->deep, len + (L.item >> ITEM_BITS) + 1);
-}
-inline void wave_up(thread const Wave& t, uint l, uint i) {
-    if (i >= t.N->items[l]) return;
-    device const WItem& I = item_at(t, l, i);
-    WSum s = sum_at(t, (l << ITEM_BITS) + i);
-    if (s.n == 0) return;
-    device WNode& d = t.nodes[I.node];
-    d.n += s.n;
-    d.w += s.w;
-    if (I.up == NONE) {
-        t.N->lines += s.n;
-        return;
-    }
-    count_at(t, I.x, I.y, s.n, s.w);
-    device WSum& up = sum_at(t, I.up);
-    aadd(&up.n, s.n);
-    faddd(&up.w, s.w);
+    part_done(t, L.item, n, w);
 }

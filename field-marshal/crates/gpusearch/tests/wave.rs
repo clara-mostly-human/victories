@@ -34,7 +34,7 @@ fn game(engine: Option<(usize, u32)>) {
         let how = WaveHow { width: 512, nodes: 120_000, grown: 60_000, acts: 700_000, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(1) };
         let mut slow = Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how);
         slow.engine = engine;
-        slow.mixed = 5;
+        slow.mixed = [5, 1];
         let mut w = Waves::new(slow, &how);
         let mut rng = Rng::new(5);
         let cfg = PvConfig::default();
@@ -72,7 +72,7 @@ fn any_order_makes_the_same_tree() {
     let (e, n) = (Engine::shipped("columns-21"), net("columns-21"));
     let how = WaveHow { width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
     let s = start(&e, &n, 3);
-    let trees = [0, 1, 77].map(|mixed| {
+    let trees = [[0, 1], [1, 1], [77, 1], [0, 8], [9, 8]].map(|mixed| {
         let mut slow = Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how);
         slow.mixed = mixed;
         let mut w = Waves::new(slow, &how);
