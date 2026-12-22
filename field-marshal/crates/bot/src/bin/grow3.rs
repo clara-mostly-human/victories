@@ -2007,11 +2007,7 @@ fn one_tick_by_slab(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     let rules = c.last?.rules;
     let who = [c.x, 1 - c.x];
     let hp = who.map(|i| s.fighters[i].hp);
-    let burst = |i: usize| {
-        let mine = c.e.rules.attacks.iter().zip(&s.fighters[i].cd_attack).filter(|(a, cd)| matches!(a.kind, AttackKind::Burst { .. }) && **cd <= 0);
-        mine.map(|(a, _)| rules.hit(a.damage, true) + rules.hit(c.e.rules.fighter_collision_damage, true)).max().unwrap_or(0)
-    };
-    if (0..2).any(|z| hp[z] <= burst(who[1 - z]) && pads_near(c.e, s, who[z], 1, PadKind::Health) > 0) {
+    if (0..2).any(|z| hp[z] <= brittle(c, s, who[z])) {
         return None;
     }
     let slab = slab_of(c, s, c.x);
@@ -2105,6 +2101,17 @@ fn one_tick_by_slab(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
         (v, [a, b])
     };
     Some((Worth { v, floor: [floor, -ceiling] }, on))
+}
+
+/// Up to how many hp a push in the last tick can kill fighter `i` on its way to a health pad, which
+/// would have healed it with more: a slab knows only what both come to together. 0: no such pad.
+fn brittle(c: &Ctx, s: &State, i: usize) -> i32 {
+    if pads_near(c.e, s, i, 1, PadKind::Health) == 0 {
+        return 0;
+    }
+    let rules = c.last.unwrap().rules;
+    let mine = c.e.rules.attacks.iter().zip(&s.fighters[1 - i].cd_attack).filter(|(a, cd)| matches!(a.kind, AttackKind::Burst { .. }) && **cd <= 0);
+    mine.map(|(a, _)| rules.hit(a.damage, true) + rules.hit(c.e.rules.fighter_collision_damage, true)).max().unwrap_or(0)
 }
 
 /// --one-by-slab 0: every one-tick game is worked out from the lists of turns
@@ -4975,6 +4982,8 @@ struct Bare {
     heals: [bool; 2],
     /// a fighter is dead after it, or the game is over
     over: bool,
+    /// see `brittle`
+    brittle: [i32; 2],
     /// `Duel::slab`, by the hp of each side that matter to it (0: they do not) and who has fired
     slabs: std::cell::RefCell<Vec<([i32; 2], usize, std::sync::Arc<Slab>)>>,
 }
@@ -5075,6 +5084,8 @@ struct Duel {
     /// the hp left after it, and whether a pad may heal one to the full in the last tick
     hp: [i32; 2],
     own: [bool; 2],
+    /// whether its slab does not know the last tick if one is hit by a shot in this one
+    wary: [bool; 2],
     /// what each side loses to the shots in the air from before in the last tick, by pair of its
     /// bodies (empty: nothing)
     air: [Vec<i16>; 2],
@@ -5219,6 +5230,7 @@ impl Brink<'_> {
         st.n_projectiles = 0;
         if seat == c.x { step_on(c, &mut st, ta, tb) } else { step_on(c, &mut st, tb, ta) };
         let who = [seat, 1 - seat];
+        let brittle = who.map(|i| brittle(c, &st, i));
         let g = std::rc::Rc::new(Bare {
             fighters: st.fighters,
             pads: st.pads,
@@ -5232,6 +5244,7 @@ impl Brink<'_> {
             power: who.map(|i| [s, &st].iter().any(|s| s.fighters[i].power_until != victris_engine::state::NO_BUFF)),
             heals: who.map(|i| { st.fighters[i].hp = c.e.rules.max_hp; c.last.unwrap().rules.own_hp(&st, i) }),
             over: st.result.is_some(),
+            brittle,
             slabs: Default::default(),
         });
         f.all.push(g.clone());
@@ -5268,19 +5281,20 @@ impl Brink<'_> {
                 *on |= 1 << n;
             }
         }
-        if hp[0] <= 0 || hp[1] <= 0 {
+        if hp[0] <= g.brittle[0] || hp[1] <= g.brittle[1] {
             return None;
         }
         // what else is asked of these moves is asked of where they lead
         let (fa, fb, z) = if self.seat == c.x { (a, b, [0, 1]) } else { (b, a, [1, 0]) };
         self.fold.base_is(fa, fb, || Base { at: z.map(|z| g.at[z]), dash: z.map(|z| g.dash[z]), far: z.map(|z| { let mut far = [0; LONG]; far[0] = g.far[z]; far }), over: false });
         let here = lead(self.s, self.seat);
-        let mut d = Duel { st: None, ground: None, known: false, slab: Default::default(), gain: counts(hp[0]) - counts(hp[1]) - here, at: g.at, hp, own: [false; 2], air: Default::default(), now: [None; 2] };
+        let mut d = Duel { st: None, ground: None, known: false, slab: Default::default(), gain: counts(hp[0]) - counts(hp[1]) - here, at: g.at, hp, own: [false; 2], wary: [false; 2], air: Default::default(), now: [None; 2] };
         let heal = c.e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
         let own = [0, 1].map(|z| g.heals[z] && hp[z] + heal > c.e.rules.max_hp);
         let slab = g.slab(c, self.s, self.seat, hp, own, self.gun, 0);
         if !slab.bad {
             d.own = own;
+            d.wary = [0, 1].map(|z| own[z] || hp[z] - self.hit[1] <= g.brittle[z]);
             for (p, on) in self.flying.as_ref().unwrap().iter().zip(on) {
                 d.fly(&slab, p.z, on, p.takes);
             }
@@ -5301,12 +5315,14 @@ impl Brink<'_> {
         step_on(c, &mut st, first, second);
         self.fold.base_of(c, &st, fa, fb);
         let gain = lead(&st, x) - lead(self.s, x);
-        let mut d = Duel { st: None, ground: None, known: false, slab: Default::default(), gain, at: [st.fighters[x].pos, st.fighters[o].pos], hp: [st.fighters[x].hp, st.fighters[o].hp], own: [false; 2], air: Default::default(), now: [None; 2] };
+        let mut d = Duel { st: None, ground: None, known: false, slab: Default::default(), gain, at: [st.fighters[x].pos, st.fighters[o].pos], hp: [st.fighters[x].hp, st.fighters[o].hp], own: [false; 2], wary: [false; 2], air: Default::default(), now: [None; 2] };
         if st.result.is_none() {
             let rules = c.last.unwrap().rules;
             let slab = slab_of(c, &st, x);
-            if !slab.bad {
+            let brittle = [x, o].map(|i| brittle(c, &st, i));
+            if !slab.bad && (0..2).all(|z| d.hp[z] > brittle[z]) {
                 d.own = [rules.own_hp(&st, x), rules.own_hp(&st, o)];
+                d.wary = [0, 1].map(|z| d.own[z] || d.hp[z] - self.hit[1] <= brittle[z]);
                 for p in st.projectiles() {
                     // the shot of side `z`
                     let z = (p.owner as usize != x) as usize;
@@ -5557,18 +5573,18 @@ impl Brink<'_> {
         }
         let yours = bim.map_or(Does::Never, |p| self.does(c, 1, a as usize, b as usize, p));
         let fired = shot as usize | (!matches!(yours, Does::Never) as usize) << 1;
-        let own = self.duels[n].own;
+        let wary = self.duels[n].wary;
         let (mut hits, mut add) = ([0, 0], [0, 0]);
         match yours {
             Does::Odd => return self.played(c, i, j),
-            Does::Now if own[0] => return self.played(c, i, j),
+            Does::Now if wary[0] => return self.played(c, i, j),
             Does::Now => hits[0] = self.now(c, n, 1, i, j),
             Does::Later(on) => add[1] = on,
             Does::Never => {}
         }
         match mine {
             Does::Odd | Does::Never => self.played(c, i, j),
-            Does::Now if own[1] => self.played(c, i, j),
+            Does::Now if wary[1] => self.played(c, i, j),
             Does::Now => {
                 hits[1] = self.now(c, n, 0, i, j);
                 let l = self.needs(c, n, fired, hits, add, 0);
@@ -5607,11 +5623,11 @@ impl Brink<'_> {
             let slab = self.duels[n].known;
             let mine = if slab { aim.map_or(Does::Never, |p| self.does(c, 0, a, b, p)) } else { Does::Odd };
             let fired = !matches!(mine, Does::Never) as usize;
-            let own = self.duels[n].own;
+            let wary = self.duels[n].wary;
             // the tiles of side 0 in the last tick on which its turn's rows must not be hit
             // once more (None: not known)
             let mut on_me = Some(0u128);
-            let known = slab && !matches!(mine, Does::Odd) && !(matches!(mine, Does::Now) && own[1]);
+            let known = slab && !matches!(mine, Does::Odd) && !(matches!(mine, Does::Now) && wary[1]);
             let found = if let (true, Some(j)) = (known, bare) {
                 let (mut hits, mut add) = ([0, 0], [0, 0]);
                 match mine {
@@ -5640,7 +5656,7 @@ impl Brink<'_> {
                             }
                             Does::Now => {
                                 if hurt.is_none() {
-                                    hurt = Some(if own[0] {
+                                    hurt = Some(if wary[0] {
                                         on_me = None;
                                         !self.played(c, i, *j as usize)
                                     } else {
