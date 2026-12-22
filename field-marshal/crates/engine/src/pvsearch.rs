@@ -1703,27 +1703,24 @@ impl<'a> Search<'a> {
 
     /// The lines the entry limit stopped start again from the root. Returns the lines that ended.
     fn let_go(&mut self, root: &State, fl: &mut Flight) -> u32 {
-        // (one whose position is still full stays where it is. The lines through that position are
-        // further down, the last of them being read: so not all can stay with nothing under way)
-        let mut held = std::mem::take(&mut fl.held);
-        held.retain(|&line| {
-            let &(n, i0, i1) = fl.paths[line as usize].last().unwrap();
-            let at = self.index.get(&((n as u64) << 32 | (i0 as u64) << 16 | i1 as u64)).map(|&c| c as usize);
-            let stays = at.is_some_and(|at| self.full(at, fl.cap));
-            if stays { fl.held.push(line); }
-            !stays
-        });
-        // (all of them out of the counts first: they would stop each other)
-        let firsts: Vec<_> = held.iter().map(|&line| {
+        let mut ended = 0;
+        for line in std::mem::take(&mut fl.held) {
             let o = line as usize;
+            // One whose position is full, still or again since the last one went, stays where it is.
+            // (The lines through that position are further down, the last of them being read: so not
+            // all can stay with nothing under way.)
+            let &(n, i0, i1) = fl.paths[o].last().unwrap();
+            let at = self.index.get(&((n as u64) << 32 | (i0 as u64) << 16 | i1 as u64)).map(|&c| c as usize);
+            if at.is_some_and(|at| self.full(at, fl.cap)) {
+                fl.held.push(line);
+                continue;
+            }
             let first = fl.fixed.then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
             self.take_back(&fl.paths[o], &fl.marks[o]);
             fl.paths[o].clear();
             fl.marks[o].clear();
-            first
-        }).collect();
-        let mut ended = 0;
-        for (line, first) in held.into_iter().zip(firsts) { ended += self.descend(root, line, 0, first, fl); }
+            ended += self.descend(root, line, 0, first, fl);
+        }
         ended
     }
 
