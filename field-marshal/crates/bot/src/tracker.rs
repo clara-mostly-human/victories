@@ -115,7 +115,7 @@ pub struct Tracker {
     /// (`work_out`): its weapons' and its step's timers, and the pads it took. For a bot that
     /// looks positions up, which has to have them right. Playbook `track_unseen` (off by default).
     pub unseen_deeds: bool,
-    /// (`unseen_deeds`) the opponent's hp when last seen, less the damage we were told of since
+    /// (`unseen_deeds`) the opponent's hp when last seen (full until it has been), less the damage we were told of since
     known_hp: i32,
     /// (`unseen_deeds`) it came into view this tick and nothing shows whether by a step of its own
     maybe_stepped: bool,
@@ -233,7 +233,7 @@ impl Tracker {
         if !(1..=2).contains(&id) {
             return Err(format!("hello: bot_id {id} is not 1 or 2"));
         }
-        let n = (engine.map.w * engine.map.h) as usize;
+        let (n, full_hp) = ((engine.map.w * engine.map.h) as usize, engine.rules.max_hp);
         Ok(Tracker {
             engine,
             me: (id - 1) as usize,
@@ -247,7 +247,7 @@ impl Tracker {
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
             unseen_deeds: false,
-            known_hp: 0,
+            known_hp: full_hp,
             maybe_stepped: false,
             stats: TrackStats::default(),
             last_mismatch: None,
@@ -263,7 +263,7 @@ impl Tracker {
 
     /// A tracker for a match run in-process (the arena), where the engine is already built.
     pub fn for_engine(engine: Engine, me: usize, seed: i64) -> Tracker {
-        let n = (engine.map.w * engine.map.h) as usize;
+        let (n, full_hp) = ((engine.map.w * engine.map.h) as usize, engine.rules.max_hp);
         Tracker {
             engine,
             me,
@@ -277,7 +277,7 @@ impl Tracker {
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
             unseen_deeds: false,
-            known_hp: 0,
+            known_hp: full_hp,
             maybe_stepped: false,
             stats: TrackStats::default(),
             last_mismatch: None,
