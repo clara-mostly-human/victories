@@ -19,6 +19,7 @@ extern "C" {
     fn vlast_prof(ms: *mut f64, runs: *mut u64);
     fn vlast_buf(g: *mut c_void, slot: i32, which: i32, bytes: usize) -> *mut c_void;
     fn vlast_wrap(g: *mut c_void, which: i32, at: *const c_void, bytes: usize) -> i32;
+    fn vlast_bytes(g: *mut c_void, out: *mut u64);
     fn vlast_commit(g: *mut c_void, slot: i32, what: *const u32, runs: i32) -> i32;
     fn vlast_ready(g: *mut c_void, slot: i32) -> i32;
     fn vlast_wait(g: *mut c_void, slot: i32, gpu_ms: *mut f64) -> i32;
@@ -34,6 +35,7 @@ mod none {
     pub unsafe fn vlast_buf(_g: *mut c_void, _slot: i32, _which: i32, _bytes: usize) -> *mut c_void {
         std::ptr::null_mut()
     }
+    pub unsafe fn vlast_bytes(_g: *mut c_void, _out: *mut u64) {}
     pub unsafe fn vlast_wrap(_g: *mut c_void, _which: i32, _at: *const c_void, _bytes: usize) -> i32 {
         -1
     }
@@ -341,6 +343,12 @@ impl LastGpu {
             assert!(!p.is_null(), "GPU buffer");
             std::slice::from_raw_parts_mut(p, n)
         }
+    }
+    /// Bytes of the GPU's own buffers, by buffer (without the tables of the caller's).
+    pub fn bytes(&self) -> [u64; 63] {
+        let mut b = [0; 63];
+        unsafe { vlast_bytes(self.h, b.as_mut_ptr()) };
+        b
     }
     pub(crate) fn send<T: Copy>(&self, which: i32, v: &[T]) {
         self.buf::<T>(which, v.len()).copy_from_slice(v);

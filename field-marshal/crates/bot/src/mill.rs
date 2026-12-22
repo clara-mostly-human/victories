@@ -56,6 +56,9 @@ pub struct Plan {
     pub duos: usize,
     /// left-out turns a longer game asks about at first
     pub first_asks: usize,
+    /// bytes for all of it, the GPU's working room too, the shared tables aside: positions that
+    /// do not fit are worked out again
+    pub mem: usize,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -139,6 +142,10 @@ pub struct Report {
     pub passes: u64,
     pub put_in: u64,
     pub idle: u64,
+    /// sleeping positions that had to go, and the most bytes in use here and with the GPU
+    pub dropped: u64,
+    pub held: u64,
+    pub gpu_bytes: u64,
     /// time the GPU worked on lines, on last ticks, and this thread waited for it, and worked
     pub lines_ms: f64,
     pub ones_ms: f64,
@@ -180,6 +187,9 @@ impl Report {
         self.passes += o.passes;
         self.put_in += o.put_in;
         self.idle += o.idle;
+        self.dropped += o.dropped;
+        self.held += o.held;
+        self.gpu_bytes += o.gpu_bytes;
         self.lines_ms += o.lines_ms;
         self.ones_ms += o.ones_ms;
         self.wait_ms += o.wait_ms;
@@ -329,6 +339,11 @@ struct Mill<'a> {
     kids: Vec<deep::Kid>,
     free_kids: Vec<u32>,
     by_key: ByKey<u32>,
+    /// cells of all their lines, bytes there is room for, and those asleep, the longest first
+    cells: usize,
+    room: usize,
+    sleepers: VecDeque<(u32, u64)>,
+    clock: u64,
     infos: HashMap<u32, std::rc::Rc<deep::Info>, BuildHasherDefault<Stir>>,
     /// positions that wait to be opened: of two ticks, and longer ones by ticks left
     duo_kids: VecDeque<u32>,
@@ -368,7 +383,8 @@ impl<'a> Mill<'a> {
         if p.rounds > 0 {
             gpu.duo_room(NODES, 12 * p.duos);
         }
-        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        let room = p.mem / p.threads.max(1);
+        Ok(Mill { p, h, gpu, cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -917,11 +933,17 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
     // (MILL_LOG=1: what goes on, every ten seconds)
     let log = std::env::var("MILL_LOG").is_ok();
     let (mut then, mut was) = (Instant::now(), m.n);
+    let mut next_look = 0;
     loop {
         if log && then.elapsed().as_secs() >= 10 {
             let ms = then.elapsed().as_secs_f64() * 1e3;
             let n = m.n;
-            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}%, {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds; now {:?} by ticks, {} queued, {} positions held", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), n.nodes - n.duos - (was.nodes - was.duos), n.rests - was.rests, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len());
+            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}%, {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), n.nodes - n.duos - (was.nodes - was.duos), n.rests - was.rests, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
+            if was.trips + was.duo_trips == 0 {
+                let mut b: Vec<(u64, usize)> = m.gpu.bytes().into_iter().zip(0..).filter(|b| b.0 >> 22 > 0).collect();
+                b.sort_by(|a, b| b.cmp(a));
+                eprintln!("the GPU's buffers, MB: {}; a position here is {} bytes, its state {}", b.iter().map(|b| format!("{}: {}", b.1, b.0 >> 20)).collect::<Vec<_>>().join(", "), deep::KID, std::mem::size_of::<State>());
+            }
             (then, was) = (Instant::now(), n);
         }
         // solves that have their answer go on, and new ones start
@@ -956,6 +978,15 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
         if !m.woken.is_empty() {
             continue;
         }
+        if m.n.trips + m.n.duo_trips >= next_look {
+            // (the GPU's room grows to what the trips need, and stays)
+            next_look = m.n.trips + m.n.duo_trips + 64;
+            let gpu = m.gpu.bytes().iter().sum::<u64>();
+            m.n.gpu_bytes = gpu;
+            m.room = (m.p.mem / m.p.threads.max(1)).saturating_sub(gpu as usize).max(100 << 20);
+        }
+        m.n.held = m.n.held.max(m.held() as u64);
+        m.make_room();
         m.open_more();
         if !m.ready.is_empty() {
             continue;

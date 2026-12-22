@@ -103,6 +103,7 @@ pub(super) struct Kid {
     guess: u8,
     wait: Vec<u32>,
 }
+pub(super) const KID: usize = std::mem::size_of::<Kid>();
 /// A position with its rules and map, the map's number with the GPU, and our seat.
 type Seen = (&'static Engine, u32, usize, State);
 impl Kid {
@@ -134,6 +135,28 @@ struct Cel {
     tries: u8,
 }
 const NEW_CEL: Cel = Cel { v: f64::NAN, kid: NONE, g: 0, tries: 0 };
+/// A cell in 8 bytes: its worth, or, as a number that is none, the rest.
+#[derive(Clone, Copy)]
+struct Small(u64);
+const NO_WORTH: u64 = 0xFFF8 << 48;
+impl Small {
+    #[inline]
+    fn of(c: Cel) -> Small {
+        if c.v.is_nan() {
+            Small(NO_WORTH | (c.tries.min(3) as u64) << 48 | (c.g as u16 as u64) << 32 | c.kid as u64)
+        } else {
+            Small(c.v.to_bits())
+        }
+    }
+    #[inline]
+    fn get(self) -> Cel {
+        if self.0 & NO_WORTH == NO_WORTH {
+            Cel { v: f64::NAN, kid: self.0 as u32, g: (self.0 >> 32) as i16, tries: (self.0 >> 48 & 3) as u8 }
+        } else {
+            Cel { v: f64::from_bits(self.0), ..NEW_CEL }
+        }
+    }
+}
 
 /// A position being worked on, or asleep until more is asked of it.
 pub(super) struct Deep {
@@ -147,7 +170,9 @@ pub(super) struct Deep {
     /// the most a shot of ours, and of theirs, adds to its move
     worth: [Option<f64>; 2],
     on: [Vec<u32>; 2],
-    lines: [Vec<Vec<Cel>>; 2],
+    lines: [Vec<Vec<Small>>; 2],
+    /// when it fell asleep
+    since: u64,
     /// cells and answers on their way
     open: u32,
     /// left-out turns to ask for at a time
@@ -251,12 +276,13 @@ impl<'a> Mill<'a> {
                 on[z].push(t.unwrap_or(0));
             }
         }
-        let lines = [0, 1].map(|z| on[z].iter().map(|_| vec![NEW_CEL; info[1 - z].codes.len()]).collect());
+        let lines = [0, 1].map(|z| on[z].iter().map(|_| vec![Small::of(NEW_CEL); info[1 - z].codes.len()]).collect());
+        self.cells += (0..2).map(|z| on[z].len() * info[1 - z].codes.len()).sum::<usize>();
         let worth = [(self.h.shot)(e, s, x, d), (self.h.shot)(e, s, 1 - x, d)];
         if self.deeps.len() <= n as usize {
             self.deeps.resize_with(n as usize + 1, || None);
         }
-        self.deeps[n as usize] = Some(Box::new(Deep { e, w, x, d, st: *s, kid: k, info, worth, on, lines, open: 0, ask: 0, asleep: false, root: None }));
+        self.deeps[n as usize] = Some(Box::new(Deep { e, w, x, d, st: *s, kid: k, info, worth, on, lines, since: 0, open: 0, ask: 0, asleep: false, root: None }));
         self.kids[k as usize].node = n;
         self.alive += 1;
         self.n.led[(d as usize).min(7)] += 1;
@@ -268,7 +294,7 @@ impl<'a> Mill<'a> {
     pub(super) fn open_more(&mut self) {
         loop {
             let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty();
-            if !idle && (self.duo_kids.len() > self.p.duos || self.alive > self.p.nodes) {
+            if !idle && (self.duo_kids.len() > self.p.duos || self.alive > self.p.nodes || self.held() > self.room) {
                 return;
             }
             let Some(k) = self.to_open.iter_mut().find_map(|l| l.pop_front()) else { return };
@@ -396,12 +422,31 @@ impl<'a> Mill<'a> {
         self.free_kids.push(k);
     }
 
+    /// What the positions held here take, in bytes, about.
+    pub(super) fn held(&self) -> usize {
+        8 * self.cells + self.kids.len() * std::mem::size_of::<Kid>() + self.by_key.capacity() * 36 + (self.to_open.iter().map(|l| l.len()).sum::<usize>() + self.duo_kids.len()) * std::mem::size_of::<State>()
+    }
+    /// When there is no more room, the positions that have slept longest go: what is known of
+    /// their worth stays.
+    pub(super) fn make_room(&mut self) {
+        while self.held() > self.room {
+            let Some((n, since)) = self.sleepers.pop_front() else { return };
+            if let Some(q) = self.deeps[n as usize].as_ref().filter(|q| q.asleep && q.since == since) {
+                let k = q.kid;
+                self.kids[k as usize].node = NONE;
+                self.close_deep(n);
+                self.n.dropped += 1;
+            }
+        }
+    }
+
     /// Forgets a position's lines.
     fn close_deep(&mut self, n: u32) {
         let q = self.deeps[n as usize].take().unwrap();
         self.free.push(n);
         self.alive -= !q.asleep as usize;
-        for c in q.lines.iter().flatten().flatten().filter(|c| c.kid < ON_WAY) {
+        self.cells -= q.lines.iter().flatten().map(|l| l.len()).sum::<usize>();
+        for c in q.lines.iter().flatten().flatten().map(|c| c.get()).filter(|c| c.kid < ON_WAY) {
             self.kids[c.kid as usize].refs -= 1;
             if self.kids[c.kid as usize].refs == 0 {
                 self.let_go(c.kid);
@@ -518,8 +563,9 @@ impl<'a> Mill<'a> {
 
     fn put(&mut self, u: Up, c: Cel) {
         let q = self.deeps[u.node as usize].as_mut().unwrap();
-        assert_eq!(q.lines[u.side as usize][u.line as usize][u.at as usize].kid, ON_WAY, "a cell that came twice");
-        q.lines[u.side as usize][u.line as usize][u.at as usize] = c;
+        let to = &mut q.lines[u.side as usize][u.line as usize][u.at as usize];
+        assert_eq!(to.get().kid, ON_WAY, "a cell that came twice");
+        *to = Small::of(c);
         q.open -= 1;
         if q.open == 0 {
             self.ready.push(u.node);
@@ -530,7 +576,7 @@ impl<'a> Mill<'a> {
         self.put(u, Cel { v, ..NEW_CEL });
     }
     pub(super) fn waits(&self, u: &Up) -> bool {
-        self.deeps[u.node as usize].as_ref().unwrap().lines[u.side as usize][u.line as usize][u.at as usize].kid == ON_WAY
+        self.deeps[u.node as usize].as_ref().unwrap().lines[u.side as usize][u.line as usize][u.at as usize].get().kid == ON_WAY
     }
     /// The position of `u`'s node, and the pair of turns of its cell.
     pub(super) fn pair_of(&self, u: &Up) -> (&'static Engine, u32, usize, u32, State, [RawTurn; 2]) {
@@ -561,6 +607,11 @@ impl<'a> Mill<'a> {
                 let stays = q.d > 3;
                 self.kids[k as usize].top = [0, 1].map(|z| q.info[z].codes[*q.on[z].last().unwrap() as usize]);
                 q.asleep = stays;
+                if stays {
+                    self.clock += 1;
+                    q.since = self.clock;
+                    self.sleepers.push_back((n, q.since));
+                }
                 self.deeps[n as usize] = Some(q);
                 if stays {
                     self.alive -= 1;
@@ -599,8 +650,8 @@ impl<'a> Mill<'a> {
         let (first, last) = (info.body[from as usize], info.body[(from + cells - 1) as usize]);
         let mut new = 0;
         for c in &mut q.lines[z][l][from as usize..(from + cells) as usize] {
-            if c.kid == NONE && c.v.is_nan() {
-                c.kid = ON_WAY;
+            if c.get().kid == NONE && c.get().v.is_nan() {
+                *c = Small::of(Cel { kid: ON_WAY, ..NEW_CEL });
                 new += 1;
             }
         }
@@ -632,7 +683,7 @@ impl<'a> Mill<'a> {
     fn tally(&self, q: &Deep, z: usize, mix: &[(usize, f64)], t: usize) -> Option<Tally> {
         let mut s = Tally { floor: 0.0, cap: 0.0, near: 0.0 };
         for (l, w) in mix {
-            let c = &q.lines[1 - z][*l][t];
+            let c = &q.lines[1 - z][*l][t].get();
             if c.v.is_nan() && c.kid >= ON_WAY {
                 return None;
             }
@@ -656,7 +707,8 @@ impl<'a> Mill<'a> {
         let guess = k.near;
         let (a, b) = (q.on[0].len(), q.on[1].len());
         // the first time: the moves of the other side against the turns in play
-        if a == 1 && b == 1 && q.lines[0][0][0].kid == NONE && q.lines[0][0][0].v.is_nan() && q.lines[1][0][0].kid == NONE && q.lines[1][0][0].v.is_nan() {
+        let new = |c: Small| c.get().kid == NONE && c.get().v.is_nan();
+        if a == 1 && b == 1 && new(q.lines[0][0][0]) && new(q.lines[1][0][0]) {
             let held = match goal {
                 Want::Exact => 2,
                 Want::Cap(z, t) => {
@@ -674,15 +726,15 @@ impl<'a> Mill<'a> {
         for i in 0..a {
             for j in 0..b {
                 let (ti, tj) = (q.on[0][i] as usize, q.on[1][j] as usize);
-                let (c0, c1) = (q.lines[0][i][tj], q.lines[1][j][ti]);
+                let (c0, c1) = (q.lines[0][i][tj].get(), q.lines[1][j][ti].get());
                 let there = |c: &Cel| !c.v.is_nan() || c.kid < ON_WAY;
                 if there(&c0) && !there(&c1) && c1.kid == NONE {
-                    q.lines[1][j][ti] = c0;
+                    q.lines[1][j][ti] = Small::of(c0);
                     if c0.kid < ON_WAY {
                         self.kids[c0.kid as usize].refs += 1;
                     }
                 } else if there(&c1) && !there(&c0) && c0.kid == NONE {
-                    q.lines[0][i][tj] = c1;
+                    q.lines[0][i][tj] = Small::of(c1);
                     if c1.kid < ON_WAY {
                         self.kids[c1.kid as usize].refs += 1;
                     }
@@ -697,7 +749,7 @@ impl<'a> Mill<'a> {
         let mut m = Vec::with_capacity(a * b);
         for i in 0..a {
             for j in 0..b {
-                m.push(self.view(&q.lines[0][i][q.on[1][j] as usize], 0).near);
+                m.push(self.view(&q.lines[0][i][q.on[1][j] as usize].get(), 0).near);
             }
         }
         self.n.games += 1;
@@ -799,7 +851,8 @@ impl<'a> Mill<'a> {
             for z in 0..2 {
                 if better[z].0 != NONE {
                     q.on[z].push(better[z].0);
-                    q.lines[z].push(vec![NEW_CEL; q.info[1 - z].codes.len()]);
+                    q.lines[z].push(vec![Small::of(NEW_CEL); q.info[1 - z].codes.len()]);
+                    self.cells += q.info[1 - z].codes.len();
                     self.n.put_in += 1;
                 }
             }
@@ -835,7 +888,7 @@ impl<'a> Mill<'a> {
         if d > 3 {
             for (_, z, t, _) in &unsure {
                 for (l, _) in &mix[1 - z] {
-                    let c = q.lines[1 - z][*l][*t as usize];
+                    let c = q.lines[1 - z][*l][*t as usize].get();
                     if c.kid < ON_WAY && self.kids[c.kid as usize].guess < 2 && !self.kids[c.kid as usize].exact() {
                         let pair = pair(q, 1 - z, *l, *t as usize);
                         let (e, w, x, st) = (q.e, q.w, q.x, &q.st);
@@ -853,7 +906,7 @@ impl<'a> Mill<'a> {
             // what is left up to the limit is shared out over what is not known yet
             let (mut open, mut sum) = (0.0, 0.0);
             for (l, w) in &mix[1 - z] {
-                let y = self.view(&q.lines[1 - z][*l][t as usize], z);
+                let y = self.view(&q.lines[1 - z][*l][t as usize].get(), z);
                 sum += w * y.near;
                 if y.cap - y.floor > 0.0 {
                     open += w;
@@ -862,7 +915,7 @@ impl<'a> Mill<'a> {
             let more = (limit - sum) / open;
             let was = q.open;
             for (l, _) in &mix[1 - z] {
-                let c = q.lines[1 - z][*l][t as usize];
+                let c = q.lines[1 - z][*l][t as usize].get();
                 let y = self.view(&c, z);
                 if y.cap - y.floor > 0.0 {
                     let g = if z == 0 { c.g as f64 } else { -c.g as f64 };
@@ -884,7 +937,7 @@ impl<'a> Mill<'a> {
     }
 
     fn want(&mut self, n: u32, q: &mut Deep, z: usize, l: usize, t: usize, want: Want) {
-        let c = q.lines[z][l][t];
+        let c = q.lines[z][l][t].get();
         if c.kid >= ON_WAY {
             return;
         }
@@ -893,7 +946,7 @@ impl<'a> Mill<'a> {
         let (e, w, x, st) = (q.e, q.w, q.x, &q.st);
         if self.ask(By::Node(n), c.kid, if two { Want::Exact } else { want }, || (e, w, x, after(e, st, &pair))) {
             q.open += 1;
-            q.lines[z][l][t].tries += 1;
+            q.lines[z][l][t] = Small::of(Cel { tries: c.tries + 1, ..c });
         }
     }
 }

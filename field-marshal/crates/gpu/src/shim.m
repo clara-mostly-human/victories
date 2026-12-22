@@ -180,6 +180,7 @@ static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 
   @public
     NSArray<id<MTLComputePipelineState>>* psos;
     id<MTLBuffer> bufs[NSLOTS][NBUF2];
+    char wrapped[NBUF2];
     id<MTLCommandBuffer> pending[NSLOTS];
 }
 @end
@@ -252,6 +253,15 @@ void* vlast_buf(void* p, int slot, int which, size_t bytes) {
     return b.contents;
 }
 
+// Bytes of each buffer, all slots together (the caller's own memory is not among them).
+void vlast_bytes(void* p, uint64_t* out) {
+    VLast* g = (__bridge VLast*)p;
+    for (int w = 0; w < NBUF2; w++) {
+        out[w] = 0;
+        for (int s = 0; s < (shared_buf2(w) ? 1 : NSLOTS); s++) if (g->bufs[s][w] && !g->wrapped[w]) out[w] += g->bufs[s][w].length;
+    }
+}
+
 // Memory of the caller's as a shared buffer (whole pages; it must outlive the queue).
 int vlast_wrap(void* p, int which, void* at, size_t bytes) {
     VLast* g = (__bridge VLast*)p;
@@ -259,6 +269,7 @@ int vlast_wrap(void* p, int which, void* at, size_t bytes) {
     id<MTLBuffer> b = [g.dev newBufferWithBytesNoCopy:at length:bytes options:MTLResourceStorageModeShared deallocator:nil];
     if (!b) return -2;
     g->bufs[0][which] = b;
+    g->wrapped[which] = 1;
     return 0;
 }
 
