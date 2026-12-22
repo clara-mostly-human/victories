@@ -18,10 +18,12 @@ its lessons. The other two maps as spy-master, with its networks, plus `track_un
 **Beside spy-master on one GPU:** a search gets GPU time by the lines it has waiting. This one has `tree_pv_flow_out` 1 and
 `tree_pv_flow_waiting` 512 to spy-master's 2 and 2,048. Its store is 800,000 positions, about 0.9 GB.
 
-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c60/`:
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c80/`:
 
-- `columns-21.json`: `isolation/scout/columns-21.json` of the shared folder, generation 60 of the self-play, sha256
-  `3a24dc28a70110736c41328cd2382a04c4672cc8cfe76904ec60b630712e4ec1`
+- `columns-21.json`: `isolation/scout/columns-21-g80.json` of the shared folder, generation 80 of the self-play, sha256
+  `0a1dc75f7e97ad3f96e5a2bad7960a88be1db95ddd1a87b0833a73faf8b29ebc`. Against generation 60 (`isolation/scout/columns-21.json`, sha256
+  `3a24dc28a70110736c41328cd2382a04c4672cc8cfe76904ec60b630712e4ec1`), both from their own view at 800 lines: 178 won, 11 drawn, 111 lost,
+  61.2% +-5.4
 - `arena-21.json` and `pillars-21.json`: copies out of `scout-nets/big-gpu-v11d` (pillars: sha256
   `3abe12815f2fd4fbc463b7d6935169be4304ab44293ab0d921ed3ddcf9dccb75`)
 
@@ -30,7 +32,8 @@ its lessons. The other two maps as spy-master, with its networks, plus `track_un
 **Build** (on the Mac): `fleet release build --ref 74027c25b`, which runs the workspace's tests. A later commit of this branch that only
 changes this file is the same program.
 **Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
-**Way back**: the scout's own release and playbook from before; nothing else is touched.
+**Change of network only**: the new folder, this playbook, a restart of the scout; the program stays 74027c25b.
+**Way back**: the scout's own release and playbook from before (or the folder `isolation-c60` in `tree_pv_dir` and `tree_pv_gpu_dir`); nothing else is touched.
 
 **Checked in the cloud, on the processor (no Mac at hand):**
 
