@@ -491,6 +491,25 @@ mod tests {
         assert_eq!(key(100), key(90));
     }
 
+    /// Where a last tick is answered without a game, the answer is the game's floor and ceiling.
+    #[test]
+    fn a_settled_tick_is_what_its_game_gives() {
+        let (mut n, mut all) = (0, 0);
+        positions(|e, s| {
+            let win = crate::window::Window::new(e);
+            all += 1;
+            if let Some(v) = win.settled(s, 0, &win.look(s, 1)) {
+                let (ours, theirs) = (turns(e, s, 0), turns(e, s, 1));
+                let (g, w) = (played(e, s, 0, &ours, &theirs), theirs.len());
+                let lo = (0..ours.len()).map(|i| *g[i * w..(i + 1) * w].iter().min().unwrap()).max().unwrap();
+                let hi = (0..w).map(|j| (0..ours.len()).map(|i| g[i * w + j]).max().unwrap()).min().unwrap();
+                n += 1;
+                assert_eq!((lo, hi), (v, v), "tick {} of {}: {:?}", s.tick, e.map.name, s);
+            }
+        });
+        assert!(n * 10 > all, "{n} of {all}");
+    }
+
     /// `s` with everything on it turned about the middle of the map.
     fn turned(e: &Engine, s: &State, by: crate::store::Sym) -> State {
         let c = e.map.center;

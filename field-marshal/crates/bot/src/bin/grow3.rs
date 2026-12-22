@@ -674,7 +674,11 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
         return Some(Worth { v: 0.0, floor: [0, 0] });
     }
     c.n.ones += 1;
-    let k = c.win.key(s, c.x, 1).0;
+    let look = c.win.look(s, 1);
+    if let Some(v) = c.win.settled(s, c.x, &look) {
+        return Some(Worth { v: v as f64, floor: [v, -v] });
+    }
+    let k = c.win.key_of(s, c.x, &look).0;
     if let Some(w) = l.games.get(k) {
         return Some(w);
     }
@@ -709,7 +713,7 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
     let w = Worth { v, floor: [floor, -ceiling] };
     l.games.put(k, w);
     // the same game seen from the other side
-    l.games.put(c.win.key(s, 1 - c.x, 1).0, Worth { v: -v, floor: [-ceiling, floor] });
+    l.games.put(c.win.key_of(s, 1 - c.x, &look).0, Worth { v: -v, floor: [-ceiling, floor] });
     // the stop check `step` would have made
     let before = c.n.steps;
     c.n.steps += steps;
