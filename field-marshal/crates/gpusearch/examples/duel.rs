@@ -18,8 +18,13 @@
 //! WOULD game tick setting's-number fighter what-its-choice-gives-up same-as-the-judge's (1/0) share-of-the-judge's-lines-there turn judge's-turn value-by-it value-by-the-judge what-a-turn-drawn-from-its-lines-gives-up its-lines
 //! SHARP=0.012: PLACE start tick value-by-the-judge value-by-A the-turns-so-far, where the two are so far apart: PLACES reads them.
 //! PLACES=FILE: no games. Every setting looks at each of these places with a new tree: WAY place setting's-number value judge's A's.
+//! For searches in waves also DROPPED place setting's-number lines-without-room of new-lines. DEEP=TURN, a turn as in TOPS: DEEP, the positions
+//! from it on down the pairs with most lines, or down the pairs DOWN=7.0,0.3,.. (places in the lists of fighter 0 and 1).
+//! ROOTS=1 with PLACES: TOPS place setting's-number fighter, and its seven turns with most lines, each with them and its mean result.
 //! READ=1: READ game tick setting's-number fighter part-of-its-lines-at-what-the-first-setting-chooses-for-the-other
 //! part-of-the-first-setting's-lines-at-what-it-chooses-itself the-same-choice (1/0).
+//! LOOK=1: LOOK game tick setting's-number fighter its-value its-lines turn-with-most-lines that-one's-part, then the parts of its lines that
+//! stand still, step, dash, and that use attack 0, 1, 2.. (what a search leans to shows in their averages, long before it does in games).
 //! TRIED=1: and where their choices differ, what the judge gives the position after each of them against the turn that was really played by the
 //! other side: TRIED game tick setting's-number fighter value turn (SAME game tick fighter where all choose the same). TRIED=2: only these lines.
 //! FROM=100: no judge before this tick.
@@ -30,6 +35,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{pick, Batching, PvConfig, Reader, Rng, Search};
 use victris_engine::state::FState;
+use victris_engine::turn::{AttackIn, DirIn};
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::wave::{self, WaveHow, Waves};
@@ -102,6 +108,8 @@ fn main() {
     let judged: Option<u32> = std::env::var("JUDGE").ok().map(|v| v.parse().expect("a number"));
     let by_all = a.len() > 7;
     let sharp: Option<f64> = std::env::var("SHARP").ok().map(|v| v.parse().expect("a value"));
+    let tops = std::env::var("ROOTS").is_ok_and(|v| v != "0");
+    let look = std::env::var("LOOK").is_ok_and(|v| v != "0");
     let read = std::env::var("READ").is_ok();
     let tried = std::env::var("TRIED").is_ok_and(|v| v != "0");
     let only = std::env::var("TRIED").is_ok_and(|v| v == "2");
@@ -157,12 +165,50 @@ fn main() {
                                 One::Waves(w, lines, _, _) => {
                                     w.plant(0, &s, &cfg).unwrap();
                                     if let Some(t) = &mut w.toll { t[3] = 0.0; }
-                                    w.run(*lines, None, 1, lead.as_ref()).unwrap();
+                                    let was = w.told();
+                                    let new = w.run(*lines, None, 1, lead.as_ref()).unwrap();
+                                    let is = w.told();
+                                    if let Some(turn) = std::env::var("DEEP").ok().and_then(|v| v.parse::<u32>().ok()) {
+                                        // down the pairs with most lines, from fighter 0's turn `turn` at the root
+                                        let mut id = w.at_root();
+                                        let first: Vec<Option<u32>> = w.root()[0].iter().map(|t| t.0.pack()).collect();
+                                        let (nodes, acts, _) = w.sea.tree();
+                                        let way: Vec<(u32, u32)> = std::env::var("DOWN").map_or(vec![], |v| v.split(',').map(|p| { let (a, b) = p.split_once('.').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }).collect());
+                                        for depth in 0..9 {
+                                            let d = nodes[id as usize];
+                                            println!("DEEP {p} {depth}: {} lines, worth {:.3}, the network {:.3}", d.n, (d.w + d.v) / (d.n + 1) as f32, d.v);
+                                            if d.len == 0 { break; }
+                                            for f in 0..2 {
+                                                let l = &acts[d.at[f] as usize * 8..][..(if f == 0 { d.len & 0xffff } else { d.len >> 16 }) as usize];
+                                                let mut o: Vec<usize> = (0..l.len()).collect();
+                                                o.sort_by_key(|k| std::cmp::Reverse(l[*k].n));
+                                                println!("     {f}: {}", o.iter().take(6).map(|k| format!("#{k} {}:{:.3} p{:.2}", l[*k].n, l[*k].w / l[*k].n.max(1) as f32, l[*k].prior)).collect::<Vec<_>>().join("  "));
+                                            }
+                                            let mut best = (0, 0);
+                                            for (k, c) in nodes.iter().enumerate() {
+                                                if c.parent != id || k as u32 == id { continue; }
+                                                if depth == 0 && first[(c.pair >> 16) as usize] != Some(turn) { continue; }
+                                                if let Some(p) = way.get(depth) { if c.pair != p.0 << 16 | p.1 { continue; } best = (c.n, k as u32); break; }
+                                                if c.n > best.0 { best = (c.n, k as u32); }
+                                            }
+                                            if best.1 == 0 { break; }
+                                            println!("     goes on with pair {} {}", nodes[best.1 as usize].pair >> 16, nodes[best.1 as usize].pair & 0xffff);
+                                            id = best.1;
+                                        }
+                                    }
+                                    println!("DROPPED {i} {p} {} of {new} in {} waves, deepest {}", is.capped - was.capped, is.waves - was.waves, is.deep);
                                     w.root()
                                 }
                             };
                             let mean = r[0].iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / r[0].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
                             println!("WAY {i} {p} {mean:.4} {} {}", v[3], v[4]);
+                            if tops {
+                                for f in 0..2 {
+                                    let mut l = r[f].clone();
+                                    l.sort_by_key(|t| std::cmp::Reverse(t.1));
+                                    println!("TOPS {i} {p} {f} {}", l.iter().take(7).map(|t| format!("{}:{}:{:.3}", t.0.pack().unwrap_or(0), t.1, t.2)).collect::<Vec<_>>().join(" "));
+                                }
+                            }
                         }
                     }
                 });
@@ -237,6 +283,21 @@ fn main() {
                                     }
                                 };
                                 if judged.is_some() || read { roots.push(root.clone()); }
+                                if look {
+                                    for f in 0..2 {
+                                        if root[f].len() < 2 { continue; }
+                                        let all = root[f].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                                        let mean = root[f].iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / all;
+                                        let top = root[f].iter().max_by_key(|t| t.1).unwrap();
+                                        let mut part = [0f64; 11];
+                                        for t in &root[f] {
+                                            let way = if t.0.dash != DirIn::None { 2 } else if t.0.mv != DirIn::None { 1 } else { 0 };
+                                            part[way] += t.1 as f64 / all;
+                                            if let AttackIn::Named { attack, .. } = t.0.attack { part[3 + (attack as usize).min(7)] += t.1 as f64 / all; }
+                                        }
+                                        println!("LOOK {} {} {p} {f} {mean:.5} {all} {} {:.4} {}", 2 * first + g, s.tick, top.0.pack().unwrap_or(0), top.1 as f64 / all, part.map(|v| format!("{v:.4}")).join(" "));
+                                    }
+                                }
                                 if p > 1 { continue; }
                                 // (the first turns are drawn from the lines, so that no two starts are one game)
                                 pair[seat] = pick(&root[seat].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);

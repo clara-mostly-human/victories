@@ -14,6 +14,8 @@ use victris_engine::RawTurn;
 
 /// Most lines of a wave.
 pub const WMAX: usize = 1 << WAVE_BITS;
+/// ... and those it may begin with: many find no room on their way.
+pub const WIDEST: usize = 4 * WMAX;
 pub(crate) const WAVE_BITS: usize = 13;
 const ACT_STEP: usize = 8;
 const NODE_BITS: u32 = 23;
@@ -80,7 +82,7 @@ pub struct WaveHow {
     pub c: f32,
     pub fpu: f32,
     pub even: f32,
-    /// most lines of a wave, up to `WMAX`; `share`: and at most this part of the lines so far; `first`: but at least so many
+    /// lines that a wave begins with at most, up to `WIDEST`; `share`: and at most this part of the lines so far; `first`: but at least so many
     pub width: u32,
     pub share: f32,
     pub first: u32,
@@ -100,7 +102,9 @@ pub struct WaveHow {
     /// a line that finds no room at a position with few lines takes the next best turn of one fighter: 0 never, 1 where a board
     /// is with the Neural Engine, 2 always
     pub other: u32,
-    /// 1: lines that a pair of turns has no room for go to other pairs of the position; 0: the wave has fewer lines
+    /// lines that a turn or a pair of turns has no room for: 2: the wave has fewer lines, 0: those of a turn go to the next best ones,
+    /// 1: and those of a pair to other pairs of the position. (With 0 and 1 a position whose best answer has few lines yet is worth
+    /// what the worse ones are, so that a danger looks small.)
     pub fill: u32,
     /// positions, those of them that have lists of turns, and turns (in eights) there is room for
     pub nodes: u32,
@@ -110,12 +114,15 @@ pub struct WaveHow {
     pub ring: u32,
     pub known: u32,
 }
+/// What a line costs that is dropped, against one that ends at a new position: only the way down (a guess, for `Waves::toll`).
+const DROPPED: f64 = 0.05;
+
 impl WaveHow {
     /// Room for `nodes` positions, of which about two in five get lists.
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.05, first: 32, several: 2, both: false, pieces: [1, 2, 4, 4], cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 0, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.1, first: 32, several: 2, both: false, pieces: [1, 2, 4, 4], cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 2, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -125,7 +132,7 @@ impl WaveHow {
         ((self.grown as usize / 4).max(1), (self.acts as usize / 16 * 5).max(64))
     }
     pub(crate) fn cfg(&self) -> WCfg {
-        assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
+        assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WIDEST);
         WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, fill: self.fill, odds: [0.0; LISTS + 1] }
     }
 }
@@ -356,7 +363,7 @@ impl<C: Sea> Waves<C> {
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
-    pub fn set_width(&mut self, width: u32) { self.how.width = width.clamp(1, WMAX as u32); }
+    pub fn set_width(&mut self, width: u32) { self.how.width = width.clamp(1, WIDEST as u32); }
     /// Waves in a hand-over from now on.
     pub fn set_several(&mut self, waves: u32) { self.how.several = waves.max(1); }
     /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
@@ -535,7 +542,13 @@ impl<C: Sea> Waves<C> {
         let to = from.saturating_add(lines);
         ask.stop = to;
         let mut full = 0;
+        let mut real = self.sea.store().count.lines;
         loop {
+            if self.toll.is_some() && self.out == 0 {
+                let n = unsafe { std::ptr::read_volatile(&self.sea.store().count.lines) };
+                if let Some(t) = &mut self.toll { t[3] += t[1] * n.wrapping_sub(real) as f64; }
+                real = n;
+            }
             // (a wave that is out ends after the time is up by as long as is left of it)
             let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
             // (and with two at once the last one's second half comes after that)
@@ -588,7 +601,7 @@ impl<C: Sea> Waves<C> {
             ask.waves = if part.out >= 2 { self.how.several.min(self.sea.several()).min(fit as u32).max(1) } else { 1 };
             if self.toll.is_some() {
                 let wide = self.wide() as f64;
-                if let Some(t) = &mut self.toll { t[3] += ask.waves as f64 * (t[0] + t[1] * wide); }
+                if let Some(t) = &mut self.toll { t[3] += ask.waves as f64 * (t[0] + DROPPED * t[1] * wide); }
             }
             self.send(&ask, false);
             self.waves += ask.waves as u64;
@@ -775,10 +788,10 @@ impl<C: Sea> Waves<C> {
 
     /// Whether two more waves have room beside `m` positions with lists.
     fn enough(&mut self, m: usize) -> bool {
-        m + 2 * (self.wide() as usize) < self.how.grown as usize
+        m + 2 * (self.wide() as usize).min(WMAX) < self.how.grown as usize
     }
     /// The lines of a wave that goes now (`wave_open`).
-    fn wide(&mut self) -> u32 { ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width).min(WMAX as u32) }
+    fn wide(&mut self) -> u32 { ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
 
     /// `make_room` where the store lies, if that can do it.
     #[cfg(gpusearch)]
@@ -816,6 +829,8 @@ impl<C: Sea> Waves<C> {
     }
     /// Each fighter's turns at the root with their lines and mean result (`pvsearch::Search::root`).
     pub fn root(&mut self) -> [Vec<(RawTurn, u32, f32)>; 2] { self.lists().map(|l| l.iter().map(|a| (a.turn(), a.n, if a.n > 0 { a.w / a.n as f32 } else { 0.0 })).collect()) }
+    /// The network's share for each of these turns.
+    pub fn priors(&mut self) -> [Vec<f32>; 2] { self.lists().map(|l| l.iter().map(|a| a.prior).collect()) }
     /// The root's value for fighter 0 (`pvsearch::Search::value`).
     pub fn value(&mut self) -> f32 {
         let root = self.root as usize;

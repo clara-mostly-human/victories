@@ -39,6 +39,7 @@ fn main() {
             "seq" => how.seq = v.parse().unwrap(),
             "several" => how.several = v.parse().unwrap(),
             "other" => how.other = v.parse().unwrap(),
+            "fill" => how.fill = v.parse().unwrap(),
             "both" => how.both = v != "0",
             "pieces" => for (p, v) in how.pieces.iter_mut().zip(v.split('/')) { *p = v.parse().unwrap(); },
             _ => panic!("no setting {k}"),

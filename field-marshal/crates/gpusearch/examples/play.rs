@@ -43,7 +43,7 @@ fn main() {
     let most: Vec<u32> = a[5..].iter().map(|w| w.split_once('@').and_then(|(_, v)| v.strip_suffix('l')).map_or(u32::MAX, |v| v.parse().expect("lines"))).collect();
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.strip_prefix('w') {
         Some(_) => {
-            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 0), both: set(w, 'b', 0) != 0, share: set(w, 's', 5) as f32 / 100.0, cap: set(w, 'c', 1) as f32, grow: set(w, 'g', 1) as f32, ..WaveHow::with_room(rooms[0]) };
+            let how = WaveHow { width: set(w, 'w', 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: set(w, 's', 10) as f32 / 100.0, cap: set(w, 'c', 1) as f32, grow: set(w, 'g', 1) as f32, ..WaveHow::with_room(rooms[0]) };
             Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
         }
         None => {
