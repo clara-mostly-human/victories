@@ -8,7 +8,8 @@
 //   wave_walk            a line          on by itself to the end of its way
 //   wave_grow, _lists    a position      where a second line comes to: its place in the store, its lists of turns
 //   wave_leaf, _read     a new position  the turns played; the board as each fighter sees it, and whether the network knows it
-//   (the network, for the boards that are new)
+//   wave_send            a board         some of the new boards go to the Neural Engine
+//   (the network, for the other boards that are new)
 //   wave_learn           a board         the network's numbers are kept
 //   wave_back            a line          its result, counted at the positions it went by alone
 //   wave_up (level)      a position      and at those where lines went together, added up on the way
@@ -20,7 +21,7 @@
 //
 // A line whose board is still with the Neural Engine does not wait, nor does anybody for it: it counts at once with the average
 // of the position before it, and what the board is worth more or less than that is added all the way up when it is known
-// (`wave_late`). Its position is `W_AWAY` until then, and lines that come there meanwhile are dropped.
+// (`wave_late`, `wave_mend`: the first steps of a later wave). Its position is `W_AWAY` until then, and lines that come there meanwhile are dropped.
 
 #define LEVELS 12
 #define TAIL 48          /* positions a line goes by itself, at most */
@@ -44,7 +45,7 @@ struct WNode {
     uint spare;
 };
 #define W_READY 0
-#define W_AWAY 4
+#define W_AWAY 4         /* a board of it is with the Neural Engine; `spare` boards */
 
 struct WKid {
     uint from, id;      // the position | the round << NODE_BITS_; the child + 1
@@ -54,6 +55,16 @@ struct WKid {
 struct WBoard {         // a board the network was asked about: its name, the wave that wrote it, where its numbers are
     uint a, b, now, row;
 };
+// The Neural Engine has a queue of its own: `PLACES_` places of `PLACE_VIEWS` boards each. A wave fills the ones it is given, and
+// takes the answers out of the ones that are done.
+#define PLACE_BITS 9
+#define PLACE_VIEWS (1u << PLACE_BITS)
+#define PLACES_ 32
+#define PLACES_MOST 8    /* of a wave, to fill or to empty */
+struct WAway {          // a board there: whose it is, where its numbers will be, its name
+    uint node, row, a, b;
+};
+#define AWAY_ROW 0x80000000u /* `leaf_row`: the board's number among those that went away, not a row */
 
 struct WItem {          // several lines at one position
     uint node, q, at[2];
@@ -91,7 +102,9 @@ struct WAsk {
     int first_x;                  // the fighter whose first turn is given, -1 none
     uint first_turn;
     uint level;                   // (of `wave_split` and `wave_up`)
-    uint spare;
+    uint away, late;              // the Neural Engine's places to fill, and to empty
+    uint spare[3];
+    uint into[PLACES_MOST], from[PLACES_MOST];
 };
 #define A_SPLIT 0                 /* and one for every level more */
 #define A_WALK 12
@@ -105,7 +118,8 @@ struct WAsk {
 #define A_LEARN 20
 #define A_BACK 21
 #define A_UP 22                   /* and one for every level more */
-#define A_ALL (A_UP + LEVELS)
+#define A_SEND (A_UP + LEVELS)
+#define A_ALL (A_SEND + 1)
 struct WCount {
     // the store
     uint nodes, grown, acts, rows;       // `rows`: boards the network has read since the start; the last `ring` of them are there
@@ -115,7 +129,7 @@ struct WCount {
     uint steps, alone, grows, again;     // steps by lines alone; lines that went alone; positions that got their lists; boards read twice
     // the wave
     uint now, wide, lines_now, leaves, growing;
-    uint spare[3];
+    uint away, may, gone;                // boards that would go to the Neural Engine, that may; all that ever went
     uint items[LEVELS];
     uint args[A_ALL][3];
 };
@@ -132,6 +146,8 @@ struct Wave {
     device GRow* rows;
     device GFresh* fresh;
     device GSeen* seen;
+    device WAway* away;        // PLACE_VIEWS a place of the Neural Engine
+    device uint* filled;       // boards there
     // of the wave
     device WItem* items;       // ITEMS a level
     device WSum* sums;
@@ -141,6 +157,7 @@ struct Wave {
     device uint* grow;         // the line of each position that gets its lists
     device GPos* leaf_pos;
     device uint* leaf_row;     // two a new position: the board's number
+    device uint* away_view;    // the view of each board that goes to the Neural Engine
 };
 // bytes of the wave's own memory, and where each part of it begins
 #define SC_ITEMS 0
@@ -151,7 +168,8 @@ struct Wave {
 #define SC_GROW (SC_LEAF + WMAX * sizeof(uint))
 #define SC_POS (SC_GROW + WMAX * sizeof(uint))
 #define SC_ROW (SC_POS + WMAX * sizeof(GPos))
-#define SC_ALL (SC_ROW + 2 * WMAX * sizeof(uint))
+#define SC_AWAY (SC_ROW + 2 * WMAX * sizeof(uint))
+#define SC_ALL (SC_AWAY + PLACES_MOST * PLACE_VIEWS * sizeof(uint))
 
 inline device WItem& item_at(thread const Wave& t, uint l, uint i) { return t.items[(l << ITEM_BITS) + i]; }
 inline device WSum& sum_at(thread const Wave& t, uint item) { return t.sums[item]; }
@@ -216,8 +234,12 @@ inline void wave_open(thread const Wave& t) {
     device WCount& N = *t.N;
     uint n = t.nodes[t.A->root].n;
     uint wide = min(min(t.A->width, WMAX), max(t.C->first, (uint)(t.C->share * (float)n)));
-    N.rows += t.fresh->n;
+    N.rows += t.fresh->n + min(N.away, N.may);
     N.now += 1;
+    N.away = 0;
+    N.may = min(t.A->away, (uint)PLACES_MOST) * PLACE_VIEWS;
+    EACH for (uint k = 0; k < PLACES_MOST; k++)
+        if (k < t.A->away) t.filled[t.A->into[k]] = 0;
     t.fresh->now = N.now;
     t.fresh->n = 0;
     t.fresh->had = 0;
@@ -244,6 +266,7 @@ inline void wave_open(thread const Wave& t) {
     args_to(N.args[A_SECOND], H2 / 32, 0);
     args_to(N.args[A_THIRD], OUT / 24, 0);
     args_to(N.args[A_LEARN], 0, 1);
+    args_to(N.args[A_SEND], 0, 1);
     args_to(N.args[A_BACK], 0, 1);
     if (wide == 0) return;
     device const WNode& d = t.nodes[t.A->root];
@@ -274,7 +297,7 @@ inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread 
         AT(p.id) = k.id;
         AT(p.k0) = at;
         AT(p.k1) = k.at[1] & 0xffffffu;
-        AT(p.room) = at == ENDED ? 1u << 20 : (at == 0 ? 1u : 1u + (uint)(t.C->cap * (float)t.nodes[k.id - 1].n));
+        AT(p.room) = at == ENDED ? 1u << 20 : (k.id == 0 ? 1u : (at == 0 ? (t.nodes[k.id - 1].state == W_AWAY ? 0u : 1u) : 1u + (uint)(t.C->cap * (float)t.nodes[k.id - 1].n)));
     }
 }
 // Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
@@ -714,7 +737,9 @@ inline void wave_leaf(thread const Wave& t, thread const World& c, uint k) {
         t.nodes[id] = d;
     }
     L.id = id;
-    L.v = outcome_of(result);
+    // (what it counts as while its boards are with the Neural Engine: the average of the one before it)
+    device const WNode& b = t.nodes[node];
+    L.v = state == L_AGAIN ? t.nodes[id].v : (result != 0 ? outcome_of(result) : (b.v + b.w) / (float)(1 + b.n));
     t.leaf_row[2 * k] = result != 0 ? NONE : 0u;
 }
 // One fighter's sight of a new position: what the network is told, and whether it was told the same before. `v`: twice the
@@ -733,6 +758,16 @@ inline void wave_read(thread const Wave& t, thread const World& c, uint v, devic
         aadd(&t.fresh->had, 1);
         return;
     }
+    if (t.N->may != 0) {
+        uint a = aadd(&t.N->away, 1);
+        if (a < t.N->may) {
+            if ((a & 31) == 0) aadd(&t.N->args[A_SEND][0], 1);
+            aadd(&t.nodes[t.lines[t.leaf[k]].id].spare, 1);
+            t.away_view[a] = v;
+            t.leaf_row[v] = AWAY_ROW | a;
+            return;
+        }
+    }
     uint row = more(&t.fresh->n, &t.N->args[A_LEARN][0], 1, 5);
     if ((row & 3) == 0) aadd(&t.N->args[A_FIRST][1], 1);
     if ((row & 15) == 0) {
@@ -741,6 +776,60 @@ inline void wave_read(thread const Wave& t, thread const World& c, uint v, devic
     }
     t.seen[row].view = v;
     t.leaf_row[v] = t.N->rows + row;
+}
+// A board goes to the Neural Engine: where it stands there (its inputs come there, a row of numbers a board), NONE: there is none.
+// `v` is its view.
+inline uint wave_send(thread const Wave& t, uint a, thread uint& v) {
+    if (a >= min(t.N->away, t.N->may)) return NONE;
+    uint place = t.A->into[a >> PLACE_BITS], at = (place << PLACE_BITS) + (a & (PLACE_VIEWS - 1));
+    v = t.away_view[a];
+    WAway w;
+    w.node = t.lines[t.leaf[v >> 1]].id;
+    w.row = t.N->rows + t.fresh->n + a;
+    w.a = t.seen[v].a;
+    w.b = t.seen[v].b;
+    t.away[at] = w;
+    aadd(&t.filled[place], 1);
+    aadd(&t.N->gone, 1);
+    return at;
+}
+// Its answers: first all are kept, as `wave_learn` does it; `y`: the board's numbers.
+inline bool late_at(thread const Wave& t, uint i, thread WAway& w, thread uint& at) {
+    uint place = t.A->from[i >> PLACE_BITS], k = i & (PLACE_VIEWS - 1);
+    at = (place << PLACE_BITS) + k;
+    if (k >= t.filled[place]) return false;
+    w = t.away[at];
+    return true;
+}
+inline void wave_late(thread const Wave& t, thread const WAway& w) {
+    device WBoard& b = t.boards[w.a & t.C->known_mask];
+    if (aswap(&b.now, t.N->now) == t.N->now) return;
+    b.a = w.a;
+    b.b = w.b;
+    b.row = w.row;
+}
+inline float value_of(thread const Wave& t, uint a, uint b) {
+    return tanh((row_score(t.rows + (size_t)(a & (t.C->ring - 1)) * OUT) - row_score(t.rows + (size_t)(b & (t.C->ring - 1)) * OUT)) * 0.5f);
+}
+// Then what a position is worth more or less than it was counted for is added to all before it.
+inline void wave_mend(thread const Wave& t, uint i) {
+    WAway w;
+    uint at;
+    if (!late_at(t, i, w, at) || aadd(&t.nodes[w.node].spare, ~0u) != 1) return;
+    device WNode& d = t.nodes[w.node];
+    float v = value_of(t, d.at[0], d.at[1]), more = v - d.v;
+    d.v = v;
+    d.state = W_READY;
+    uint id = w.node, up = d.parent, pair = d.pair;
+    while (id != t.A->root && up != NONE) {
+        device WNode& u = t.nodes[up];
+        faddd(&t.acts[u.at[0] * ACT_STEP + (pair >> 16)].w, more);
+        faddd(&t.acts[u.at[1] * ACT_STEP + (pair & 0xffff)].w, -more);
+        faddd(&u.w, more);
+        id = up;
+        up = u.parent;
+        pair = u.pair;
+    }
 }
 // The network's numbers for a new board are kept. (Of several that want the same place in the table one gets it, the first.)
 inline void wave_learn(thread const Wave& t, device const float* out, uint r) {
@@ -772,8 +861,11 @@ inline void wave_back(thread const Wave& t, uint me) {
         device WNode& d = t.nodes[L.id];
         if (d.state == W_READY) {
             device const uint* r = t.leaf_row + 2 * (L.leaf - 1);
-            uint a = r[0], b = r[1];
-            v = tanh((row_score(t.rows + (size_t)(a & (t.C->ring - 1)) * OUT) - row_score(t.rows + (size_t)(b & (t.C->ring - 1)) * OUT)) * 0.5f);
+            uint a = r[0], b = r[1], first = t.N->rows + t.fresh->n;
+            if ((a & AWAY_ROW) != 0) a = first + (a & ~AWAY_ROW);
+            if ((b & AWAY_ROW) != 0) b = first + (b & ~AWAY_ROW);
+            if (d.spare == 0) v = value_of(t, a, b);
+            else d.state = W_AWAY;
             d.v = v;
             d.at[0] = a;
             d.at[1] = b;

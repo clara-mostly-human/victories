@@ -56,8 +56,9 @@ static World world(const Tables* t) { return World{t->R, t->walls, t->free, t->l
 // the first position of all is in `pos[0]` and `nodes[0]`: it goes through the network, and gets its lists
 static void wave_plant(const Wave& t) {
     WCount& N = *t.N;
-    N.rows += t.fresh->n;
+    N.rows += t.fresh->n + min(N.away, N.may);
     N.now += 1;
+    N.away = N.may = 0;
     *t.fresh = GFresh{N.now, 0, 0, 0};
     memset(N.args, 0, sizeof N.args);
     N.lines_now = N.leaves = N.growing = 1;
@@ -87,7 +88,7 @@ static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) 
 
 extern "C" {
 unsigned gs_wave_sizes(int k) {
-    const unsigned z[12] = {sizeof(WNode), sizeof(WKid), sizeof(WBoard), sizeof(WCfg), sizeof(WAsk), sizeof(WCount), WMAX, SC_ALL, LEVELS, A_ALL, sizeof(GFresh), sizeof(GRow) * OUT};
+    const unsigned z[16] = {sizeof(WNode), sizeof(WKid), sizeof(WBoard), sizeof(WCfg), sizeof(WAsk), sizeof(WCount), WMAX, SC_ALL, LEVELS, A_ALL, sizeof(GFresh), sizeof(GRow) * OUT, sizeof(WAway), PLACES_, PLACE_VIEWS, PLACES_MOST};
     return z[k];
 }
 struct WaveAt {  // (as `RawWave` in wave.rs)
@@ -101,6 +102,8 @@ struct WaveAt {  // (as `RawWave` in wave.rs)
     GRow* rows;
     GFresh* fresh;
     GSeen* seen;
+    WAway* away;
+    uint* filled;
     char* scratch;
     // (the processor's own network reads these: what each new board is told, and which boards are new)
     ushort* idx;
@@ -109,7 +112,7 @@ struct WaveAt {  // (as `RawWave` in wave.rs)
 };
 static Wave wave_at(const WaveAt* w, const WAsk* a) {
     char* s = w->scratch;
-    return Wave{w->C, a, w->N, w->nodes, w->pos, w->acts, w->kids, w->boards, w->rows, w->fresh, w->seen, (WItem*)(s + SC_ITEMS), (WSum*)(s + SC_SUMS), (WLine*)(s + SC_LINES), (WStep*)(s + SC_TAILS), (uint*)(s + SC_LEAF), (uint*)(s + SC_GROW), (GPos*)(s + SC_POS), (uint*)(s + SC_ROW)};
+    return Wave{w->C, a, w->N, w->nodes, w->pos, w->acts, w->kids, w->boards, w->rows, w->fresh, w->seen, w->away, w->filled, (WItem*)(s + SC_ITEMS), (WSum*)(s + SC_SUMS), (WLine*)(s + SC_LINES), (WStep*)(s + SC_TAILS), (uint*)(s + SC_LEAF), (uint*)(s + SC_GROW), (GPos*)(s + SC_POS), (uint*)(s + SC_ROW), (uint*)(s + SC_AWAY)};
 }
 // The items of a step, in the order they come or, with `mixed`, in another one each time: nothing may hang on it.
 struct Order {
@@ -128,8 +131,27 @@ struct Order {
     uint operator()(uint i) const { return (uint)(((unsigned long long)i * step + at) % n); }
 };
 #define ALL(many, body) { Order o_((many), *mixed); for (uint i_ = 0; i_ < o_.n; i_++) { uint i = o_(i_); body; } }
+// where a board that goes to the Neural Engine stands there; its view, NONE: there is none
+unsigned gs_wave_view(const WaveAt* at, const WAsk* a, uint i) {
+    Wave t = wave_at(at, a);
+    uint v = NONE;
+    wave_send(t, i, v);
+    return v;
+}
+// the Neural Engine's answers `y`, OUT a board, in the places to be emptied
+static void answers(const Wave& t, const float* y, uint* mixed) {
+    ALL(t.A->late * PLACE_VIEWS, {
+        WAway w;
+        uint k;
+        if (late_at(t, i, w, k)) {
+            row_put(t.rows + (size_t)(w.row & (t.C->ring - 1)) * OUT, y + k * OUT);
+            wave_late(t, w);
+        }
+    });
+    ALL(t.A->late * PLACE_VIEWS, wave_mend(t, i));
+}
 // a wave as far as the network; `plant`: the first position of all instead
-void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, int plant, uint* mixed) {
+void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, int plant, const float* y, uint* mixed) {
     Wave t = wave_at(at, a);
     World c = world(w);
     WCount& N = *t.N;
@@ -139,6 +161,7 @@ void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, int plant, u
         return;
     }
     wave_open(t);
+    answers(t, y, mixed);
     for (uint l = 0; l < LEVELS; l++) ALL(N.args[A_SPLIT + l][0], wave_split(t, l, i, 0));
     ALL(32 * N.args[A_WALK][0], wave_walk(t, i));
 }

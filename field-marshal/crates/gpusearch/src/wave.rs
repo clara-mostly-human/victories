@@ -16,7 +16,11 @@ pub const WMAX: usize = 8192;
 const ACT_STEP: usize = 8;
 const NODE_BITS: u32 = 23;
 const KIDS: usize = 4;
-const STEPS: usize = 22 + LEVELS;
+const STEPS: usize = 23 + LEVELS;
+/// The Neural Engine's places, the boards of each, and how many of them a wave fills or empties at most.
+pub const PLACES: usize = 32;
+pub const PLACE_VIEWS: usize = 512;
+pub const PLACES_MOST: usize = 8;
 const AWAY: u32 = 4;
 const ENDED: u32 = 0xff_ffff;
 /// Turns the root's lists have room for (`TURNS_MAX`).
@@ -36,7 +40,7 @@ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub spare: u32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub spare: u32 }
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub away: u32, pub late: u32, pub spare: [u32; 3], pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WCount {
@@ -44,12 +48,17 @@ pub struct WCount {
     pub lines: u32, pub waves: u32, pub full: u32, pub bad: u32,
     pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
     pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
-    pub now: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub spare: [u32; 3],
+    pub now: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub away: u32, pub may: u32, pub gone: u32,
     pub items: [u32; LEVELS], pub args: [[u32; 3]; STEPS],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
+
+/// A board with the Neural Engine.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WAway { pub node: u32, pub row: u32, pub name: [u32; 2] }
 
 /// How a search picks, and how much it may hold.
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +126,8 @@ pub trait Sea {
     fn done(&mut self, wait: f64) -> Result<bool, Lost>;
     /// After a loss: whether nothing is out any more.
     fn back(&mut self) -> bool;
+    /// Whether boards are still with the Neural Engine. The next hand-overs with a width of 0 take all of them in.
+    fn away(&self) -> bool { false }
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
     /// For measuring: the seconds the GPU worked since the last call.
@@ -181,12 +192,23 @@ impl<C: Sea> Waves<C> {
         Ok(true)
     }
 
+    /// `wait`, until the Neural Engine has nothing of the tree's any more.
+    fn settle(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        while self.wait(until)? {
+            if !self.sea.away() { return Ok(true); }
+            let ask = self.ask(0);
+            self.sea.go(&ask, false);
+            self.out += 1;
+        }
+        Ok(false)
+    }
+
     /// Forgets the tree and starts one at `s`, a position of map `map`. Attacks at a fighter out of sight are aimed as `cfg` says.
     pub fn plant(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> { self.plant_by(map, s, cfg, None) }
     /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
     pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
         if self.lost { return Err(Not::Lost); }
-        if !self.wait(until)? { return Err(Not::Late); }
+        if !self.settle(until)? { return Err(Not::Late); }
         self.sea.turn_to(map);
         let p = self.sea.tables().pack(s).map_err(Not::Covered)?;
         self.sea.repack();
@@ -214,13 +236,13 @@ impl<C: Sea> Waves<C> {
             k.kids.fill(WKid::default());
             k.cfg.round = 1;
         }
-        // (the count of boards goes round after 4 billion: long before that all is forgotten once)
-        if k.count.rows > 1 << 31 {
+        // (its highest bit means something else in `leaf_row`)
+        if k.count.rows > 1 << 30 {
             k.boards.fill(WBoard::default());
             (k.count.rows, *k.fresh) = (0, GFresh::default());
         }
     }
-    fn ask(&self, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root: self.root, first_x: -1, first_turn: 0, level: 0, spare: 0 } }
+    fn ask(&self, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root: self.root, first_x: -1, first_turn: 0, level: 0, away: 0, late: 0, spare: [0; 3], into: [0; PLACES_MOST], from: [0; PLACES_MOST] } }
     /// The root's lists go where they have room to grow.
     fn new_root(&mut self) {
         let root = self.root as usize;
@@ -297,7 +319,7 @@ impl<C: Sea> Waves<C> {
             }
             // (the GPU may write there)
             if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
-                if !self.wait(until)? { break; }
+                if !self.settle(until)? { break; }
                 full += 1;
                 if full > 8 || !self.make_room(None) { break; }
                 ask.root = self.root;
@@ -380,7 +402,7 @@ impl<C: Sea> Waves<C> {
         // (no room for the root's own lists: the store is moved together for the new root first)
         let tight = k.count.acts as usize + 2 * ROOT_ROOM / ACT_STEP > self.how.acts as usize;
         self.root = id;
-        if tight && !self.make_room(None) { return false; }
+        if tight && !(matches!(self.settle(None), Ok(true)) && self.make_room(None)) { return false; }
         self.led = 0;
         self.new_root();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
@@ -502,6 +524,8 @@ impl<C: Sea> Waves<C> {
     }
     pub fn told(&mut self) -> WCount { *self.sea.store().count }
 
+    /// For tests: nothing is out or with the Neural Engine any more.
+    pub fn quiet(&mut self) -> bool { matches!(self.settle(None), Ok(true)) }
     /// For tests, with nothing out: whether the tree holds together. A position's lines are its turns' lines, and those of the
     /// positions after it no more than the lines of the turns that lead there.
     pub fn adds_up(&mut self) -> Result<(), String> {
@@ -565,19 +589,20 @@ impl<C: Sea> Waves<C> {
 }
 
 #[repr(C)]
-struct WaveAt { cfg: *mut WCfg, count: *mut WCount, nodes: *mut WNode, pos: *mut GPos, acts: *mut GAct, kids: *mut WKid, boards: *mut WBoard, rows: *mut f32, fresh: *mut GFresh, seen: *mut [u32; 4], scratch: *mut u8, idx: *mut u16, val: *mut f32, cnt: *mut u16 }
+struct WaveAt { cfg: *mut WCfg, count: *mut WCount, nodes: *mut WNode, pos: *mut GPos, acts: *mut GAct, kids: *mut WKid, boards: *mut WBoard, rows: *mut f32, fresh: *mut GFresh, seen: *mut [u32; 4], away: *mut WAway, filled: *mut u32, scratch: *mut u8, idx: *mut u16, val: *mut f32, cnt: *mut u16 }
 extern "C" {
     static mut gs_wave_h2: u32;
     static mut gs_wave_salt: u32;
     fn gs_wave_sizes(k: i32) -> u32;
-    fn gs_wave_down(w: *const RawTables, at: *const WaveAt, a: *const WAsk, plant: i32, mixed: *mut u32);
+    fn gs_wave_down(w: *const RawTables, at: *const WaveAt, a: *const WAsk, plant: i32, y: *const f32, mixed: *mut u32);
+    fn gs_wave_view(at: *const WaveAt, a: *const WAsk, i: u32) -> u32;
     fn gs_wave_leaves(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, mixed: *mut u32);
     fn gs_wave_up(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, plant: i32, out: *const f32, mixed: *mut u32);
 }
 /// A place's bytes in each buffer, as C++ has them.
 pub(crate) fn sizes_agree() -> bool {
     let z = [std::mem::size_of::<WNode>(), std::mem::size_of::<WKid>(), std::mem::size_of::<WBoard>(), std::mem::size_of::<WCfg>(), std::mem::size_of::<WAsk>(), std::mem::size_of::<WCount>(), WMAX];
-    z.iter().enumerate().all(|(k, z)| unsafe { gs_wave_sizes(k as i32) } as usize == *z) && unsafe { gs_wave_sizes(8) as usize == LEVELS && gs_wave_sizes(9) as usize == STEPS }
+    z.iter().enumerate().all(|(k, z)| unsafe { gs_wave_sizes(k as i32) } as usize == *z) && unsafe { gs_wave_sizes(8) as usize == LEVELS && gs_wave_sizes(9) as usize == STEPS && [12, 13, 14, 15].map(|k| gs_wave_sizes(k) as usize) == [std::mem::size_of::<WAway>(), PLACES, PLACE_VIEWS, PLACES_MOST] }
 }
 
 /// This processor in the GPU's place.
@@ -607,6 +632,14 @@ pub struct Slow<'a> {
     /// For holding the GPU's tree against this one: what its network said of each board, by the board's name (`GSeen`), in place
     /// of this processor's own. A board that is not there is a fault.
     pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
+    /// A Neural Engine in play: a wave may fill so many of its places, and their answers are there so many waves later.
+    pub engine: Option<(usize, u32)>,
+    away: Vec<WAway>,
+    filled: Vec<u32>,
+    y: Vec<f32>,
+    /// of each place: the wave that takes its answers in, 0: it is free
+    due: [u32; PLACES],
+    wave: u32,
 }
 impl<'a> Slow<'a> {
     pub fn new(maps: Vec<(&'a PvNet, Tables)>, how: &WaveHow) -> Slow<'a> {
@@ -617,7 +650,7 @@ impl<'a> Slow<'a> {
             maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
             nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
             boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: 0, told: None,
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: 0, told: None, engine: None, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
         }
     }
 }
@@ -632,31 +665,56 @@ impl Sea for Slow<'_> {
     fn tables(&mut self) -> &mut Tables { &mut self.maps[self.now].1 }
     fn aims(&mut self) -> &mut GAims { &mut self.aim }
     fn go(&mut self, ask: &WAsk, plant: bool) {
-        let at = WaveAt { cfg: &mut *self.cfg, count: &mut *self.count, nodes: self.nodes.as_mut_ptr(), pos: self.pos.as_mut_ptr(), acts: self.acts.as_mut_ptr(), kids: self.kids.as_mut_ptr(), boards: self.boards.as_mut_ptr(), rows: self.rows.as_mut_ptr(), fresh: &mut *self.fresh, seen: self.seen.as_mut_ptr(), scratch: self.scratch.as_mut_ptr() as *mut u8, idx: self.idx.as_mut_ptr(), val: self.val.as_mut_ptr(), cnt: self.cnt.as_mut_ptr() };
+        let mut ask = *ask;
+        self.wave += 1;
+        if let (Some((most, late)), false) = (self.engine, plant) {
+            for p in 0..PLACES {
+                if self.due[p] != 0 && (self.due[p] <= self.wave || ask.width == 0) && (ask.late as usize) < PLACES_MOST {
+                    ask.from[ask.late as usize] = p as u32;
+                    ask.late += 1;
+                } else if self.due[p] == 0 && ask.width != 0 && (ask.away as usize) < most.min(PLACES_MOST) {
+                    ask.into[ask.away as usize] = p as u32;
+                    ask.away += 1;
+                    self.due[p] = self.wave + late;
+                }
+            }
+        }
+        let at = WaveAt { cfg: &mut *self.cfg, count: &mut *self.count, nodes: self.nodes.as_mut_ptr(), pos: self.pos.as_mut_ptr(), acts: self.acts.as_mut_ptr(), kids: self.kids.as_mut_ptr(), boards: self.boards.as_mut_ptr(), rows: self.rows.as_mut_ptr(), fresh: &mut *self.fresh, seen: self.seen.as_mut_ptr(), away: self.away.as_mut_ptr(), filled: self.filled.as_mut_ptr(), scratch: self.scratch.as_mut_ptr() as *mut u8, idx: self.idx.as_mut_ptr(), val: self.val.as_mut_ptr(), cnt: self.cnt.as_mut_ptr() };
         let (net, tables) = &self.maps[self.now];
         let w = tables.raw();
         unsafe {
             (gs_wave_h2, gs_wave_salt) = (net.h2 as u32, self.now as u32);
-            gs_wave_down(&w, &at, ask, plant as i32, &mut self.mixed);
-            if !plant { gs_wave_leaves(&w, &at, ask, &self.aim, &mut self.mixed); }
+            gs_wave_down(&w, &at, &ask, plant as i32, self.y.as_ptr(), &mut self.mixed);
+            if !plant { gs_wave_leaves(&w, &at, &ask, &self.aim, &mut self.mixed); }
         }
-        for r in 0..self.fresh.n as usize {
-            let v = self.seen[r][3] as usize;
-            if let Some(t) = &self.told {
-                let name = [self.seen[v][0], self.seen[v][1]];
-                self.out[r * OUT..][..OUT].copy_from_slice(t.get(&name).unwrap_or_else(|| panic!("the GPU never asked about board {name:x?}")));
-                continue;
+        // the network: `v` the view, `to` where its numbers go
+        let (idx, val, cnt, seen, told, x, p) = (&self.idx, &self.val, &self.cnt, &self.seen, &self.told, &mut self.x, &mut self.p);
+        let mut read = |v: usize, to: &mut [f32]| {
+            if let Some(t) = told {
+                let name = [seen[v][0], seen[v][1]];
+                to.copy_from_slice(t.get(&name).unwrap_or_else(|| panic!("the GPU never asked about board {name:x?}")));
+                return;
             }
-            let k = self.cnt[v] as usize;
-            (self.x.n, self.x.n0, self.x.n1) = (k, k, k);
-            self.x.idx[..k].copy_from_slice(&self.idx[v * CAPIN..][..k]);
-            self.x.val[..k].copy_from_slice(&self.val[v * CAPIN..][..k]);
-            net.forward(&self.x, &mut self.p);
-            self.out[r * OUT] = self.p.g;
-            self.out[r * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
+            let k = cnt[v] as usize;
+            (x.n, x.n0, x.n1) = (k, k, k);
+            x.idx[..k].copy_from_slice(&idx[v * CAPIN..][..k]);
+            x.val[..k].copy_from_slice(&val[v * CAPIN..][..k]);
+            net.forward(x, p);
+            to[0] = p.g;
+            to[1..][..CLASSES].copy_from_slice(&p.logits);
+        };
+        for r in 0..self.fresh.n as usize {
+            read(seen[r][3] as usize, &mut self.out[r * OUT..][..OUT]);
         }
-        unsafe { gs_wave_up(&w, &at, ask, &self.aim, plant as i32, self.out.as_ptr(), &mut self.mixed) };
+        for i in 0..self.count.away.min(self.count.may) {
+            let v = unsafe { gs_wave_view(&at, &ask, i) };
+            let place = ask.into[i as usize / PLACE_VIEWS] as usize * PLACE_VIEWS + i as usize % PLACE_VIEWS;
+            read(v as usize, &mut self.y[place * OUT..][..OUT]);
+        }
+        unsafe { gs_wave_up(&w, &at, &ask, &self.aim, plant as i32, self.out.as_ptr(), &mut self.mixed) };
+        for p in &ask.from[..ask.late as usize] { self.due[*p as usize] = 0; }
     }
+    fn away(&self) -> bool { self.due.iter().any(|d| *d != 0) }
     fn done(&mut self, _: f64) -> Result<bool, Lost> { Ok(true) }
     fn back(&mut self) -> bool { true }
 }
