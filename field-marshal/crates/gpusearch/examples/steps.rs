@@ -63,7 +63,8 @@ fn main() {
             chip.time(0..6, 512, 8).unwrap();
         }
         let mut line = format!("{:44}", std::env::var("GPUSEARCH_CUT").unwrap_or_default());
-        for n in [64usize, 256, 512, 1024, 2048] {
+        let sizes: Vec<usize> = std::env::var("SIZES").map_or(vec![64, 256, 512, 1024, 2048], |s| s.split(',').map(|n| n.parse().expect("a size")).collect());
+        for n in sizes {
             let times = (4096 / n).clamp(2, 32);
             let mut best = [f64::MAX; 4];
             for _ in 0..12 {

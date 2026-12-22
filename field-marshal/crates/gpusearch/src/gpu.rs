@@ -38,17 +38,17 @@ struct Cmd {
 const HEAD: &str = include_str!("head.metal");
 const KERNELS: &str = concat!("#if SUM_IS_HALF\n#define SUM half\n#else\n#define SUM float\n#endif\n", include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
 /// The kernels in the order a batch goes through them, the one of `gm_beat`, and the release's first layer.
-const KERNEL: [&str; STEPS + 2] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "first_alone"];
+const KERNEL: [&str; STEPS + 4] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "first_alone", "second_few", "third_few"];
 const STEPS: usize = 6;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 /// How the network's work is cut up, for measuring: as in GPUSEARCH_CUT=HOT=64,SIMDS=8 (see `net.metal`).
 #[derive(Clone, Copy)]
-struct Cut([usize; 10]);
+struct Cut([usize; 13]);
 impl Cut {
-    const NAMES: [&str; 10] = ["HOT", "SIMDS", "TWO_R", "TWO_C", "THREE_R", "FIXED", "SUM_IS_HALF", "AT_ONCE", "TWO_K", "THREE_K"];
+    const NAMES: [&str; 13] = ["HOT", "SIMDS", "TWO_R", "TWO_C", "THREE_R", "FIXED", "SUM_IS_HALF", "AT_ONCE", "TWO_K", "THREE_K", "FEW1", "FEW2", "FEW3"];
     fn new() -> Cut {
-        let mut c = [64, 8, 1, 1, 1, 0, 0, 1, 1, 1];
+        let mut c = [64, 8, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0];
         for part in std::env::var("GPUSEARCH_CUT").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {
             let (name, v) = part.split_once('=').expect("NAME=NUMBER");
             c[Cut::NAMES.iter().position(|n| *n == name).expect("a name in `Cut::NAMES`")] = v.parse().expect("a number");
@@ -272,6 +272,8 @@ pub struct Metal {
     pub shared: bool,
     /// views the network was spared, and all of them, since `spared` was last asked
     spared: (u64, u64),
+    /// how much of a batch the network did not know lately, 0 to 1
+    share: f32,
     /// when the last batch came back
     last: Instant,
     /// for tests: while it is set no batch comes back in time, though the GPU does the work
@@ -300,7 +302,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, sizes: [0; SLOTS], shared: std::env::var_os("GPUSEARCH_ALONE_FIRST").is_none(), spared: (0, 0), maps, last: Instant::now(), silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, sizes: [0; SLOTS], shared: std::env::var_os("GPUSEARCH_ALONE_FIRST").is_none(), spared: (0, 0), share: 1.0, maps, last: Instant::now(), silent: None };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
         // here, and every kernel runs, on batches of one position, which is all zeros.
         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
@@ -337,19 +339,21 @@ impl Metal {
         self.silent.is_some_and(|s| s.load(Relaxed))
     }
     /// The steps of a batch of `n` positions, in their order.
-    fn steps(&self, slot: usize, n: usize) -> [Cmd; STEPS] {
+    /// `new`: so many of them the network probably doesn't know yet, which only says how its work is cut up.
+    fn steps(&self, slot: usize, n: usize, new: usize) -> [Cmd; STEPS] {
         let m = &self.maps[self.now];
         let value = (slot * self.size) as u32 | (n as u32) << 16;
         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
         let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
-        let [_, simds, two_r, two_c, three_r, _, _, _, two_k, three_k] = m.cut.0.map(|v| v as u32);
+        let [_, simds, two_r, two_c, three_r, _, _, _, two_k, three_k, few1, few2, few3] = m.cut.0.map(|v| v as u32);
+        let few = |most: u32| new as u32 <= most;
         let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
         [
             step(0, [n.div_ceil(32), 1, 1], simd),
             step(1, [views.div_ceil(32), 1, 1], simd),
-            if self.shared { step(2, [views.div_ceil(TILE), 1, 1], [32 * simds, 1, 1]) } else { step(STEPS as i32 + 1, [1, views.div_ceil(4), 1], [32, 4, 1]) },
-            step(3, [m.h[1] / 32 / two_c, views.div_ceil(TILE * two_r), 1], [32 * two_r * two_c * two_k, 1, 1]),
-            step(4, [views.div_ceil(TILE * three_r), 1, 1], [32 * three_r * 3 * three_k, 1, 1]),
+            if self.shared && !few(few1) { step(2, [views.div_ceil(TILE), 1, 1], [32 * simds, 1, 1]) } else { step(STEPS as i32 + 1, [1, views.div_ceil(4), 1], [32, 4, 1]) },
+            if few(few2) { step(STEPS as i32 + 2, [m.h[1] / 32, views.div_ceil(TILE), 1], [32 * (m.h[0] / 16).min(8), 1, 1]) } else { step(3, [m.h[1] / 32 / two_c, views.div_ceil(TILE * two_r), 1], [32 * two_r * two_c * two_k, 1, 1]) },
+            if few(few3) { step(STEPS as i32 + 3, [OUT as u32 / 24, views.div_ceil(TILE), 1], [32 * (m.h[1] / 16).min(8), 1, 1]) } else { step(4, [views.div_ceil(TILE * three_r), 1, 1], [32 * three_r * 3 * three_k, 1, 1]) },
             step(5, [views, 1, 1], simd),
         ]
     }
@@ -398,13 +402,13 @@ impl Metal {
         self.sizes[slot] = n;
         self.handed = self.handed.wrapping_add(1).max(1);
         self.maps[self.now].fresh[slot] = GFresh { now: if self.known.is_some() && self.look_up { self.handed } else { 0 }, ..GFresh::default() };
-        let c = self.steps(slot, n);
+        let c = self.steps(slot, n, (n as f32 * self.share).ceil() as usize);
         unsafe { gm_go(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, slot as i32) }
     }
     /// For measuring: the steps `which` for the `n` positions in place 0, `times` times over in one
     /// hand-over, with nothing else out. The seconds the GPU worked. (Lists pile up: `clear` first.)
     pub fn time(&mut self, which: std::ops::Range<usize>, n: usize, times: usize) -> Result<f64, Lost> {
-        let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
+        let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n, n)[which.clone()].to_vec()).collect();
         let g = self.maps[self.now].g.0;
         self.lay_out(0);
         self.maps[self.now].fresh[0] = GFresh::default();
@@ -417,7 +421,7 @@ impl Metal {
     /// For measuring, with nothing out: a batch of `n` positions handed over and waited for (see
     /// `gm_trip` for what the six numbers of seconds are).
     pub fn trip(&mut self, n: usize, armed: bool) -> Result<[f64; 6], Lost> {
-        let (c, mut t) = (self.steps(0, n), [0.0; 6]);
+        let (c, mut t) = (self.steps(0, n, n), [0.0; 6]);
         self.maps[self.now].fresh[0] = GFresh::default();
         let r = unsafe { gm_trip(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, armed as i32, t.as_mut_ptr()) };
         if r == 1 { Ok(t) } else { Err(Lost) }
@@ -487,10 +491,11 @@ impl Chip for Metal {
                 self.last = Instant::now();
                 let (m, n) = (&mut self.maps[self.now], self.sizes[slot]);
                 m.since = m.since.saturating_add(1);
-                if std::env::var_os("NOPICK").is_none() && self.shared && n >= 32 && m.since >= 256 {
+                if self.shared && n >= 32 && m.since >= 256 {
                     self.pick(slot, n);
                 }
                 let f = self.maps[self.now].fresh[slot];
+                self.share += 0.1 * (if f.now == 0 { 1.0 } else { f.new as f32 / (f.new + f.had).max(1) as f32 } - self.share);
                 self.spared.0 += f.had as u64;
                 self.spared.1 += (f.new + f.had) as u64;
                 Ok(true)

@@ -257,3 +257,30 @@ kernel void third(device half* w [[buffer(25)]], device const float* b [[buffer(
     c.store(mO);
 #endif
 }
+// Layers 2 and 3 for a small batch. The sum over the units before goes one matrix block after the other, so a tile takes as long
+// alone as among a hundred. Here FEW_K SIMD groups of a group share that sum of one tile, and put the parts together.
+// (a side of a block must be a multiple of 16)
+#define FEW_K (H1 >= 128 ? 8 : H1 / 16)
+#define FEW_L (H2 >= 128 ? 8 : H2 / 16)
+kernel void second_few(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], FRESH, constant uint& value [[buffer(30)]], uint2 g [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]], uint m [[thread_index_in_simdgroup]]) {
+    if (g.y * TILE >= NEW_ROWS(fresh[PLACE])) return;
+    threadgroup float some[FEW_K * TILE * 32];
+    sum_part<H1 / FEW_K, 32>(a1, w + W2, H1, H2, s, g, some + s * TILE * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = s * 32 + m; e < TILE * 32; e += FEW_K * 32) {
+        float z = b[H1 + g.x * 32 + e % 32];
+        for (uint k = 0; k < FEW_K; k++) z += some[k * TILE * 32 + e];
+        a2[(g.y * TILE + e / 32) * H2 + g.x * 32 + e % 32] = half(ACT(z));
+    }
+}
+kernel void third_few(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], FRESH, constant uint& value [[buffer(30)]], uint2 g [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]], uint m [[thread_index_in_simdgroup]]) {
+    if (g.y * TILE >= NEW_ROWS(fresh[PLACE])) return;
+    threadgroup float some[FEW_L * TILE * 24];
+    sum_part<H2 / FEW_L, 24>(a2, w + W3, H2, OUT, s, g, some + s * TILE * 24);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = s * 32 + m; e < TILE * 24; e += FEW_L * 32) {
+        float z = b[H1 + H2 + g.x * 24 + e % 24];
+        for (uint k = 0; k < FEW_L; k++) z += some[k * TILE * 24 + e];
+        out[(g.y * TILE + e / 24) * OUT + g.x * 24 + e % 24] = z;
+    }
+}
