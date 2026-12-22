@@ -2,7 +2,8 @@
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
 //! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25;
-//!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one.
+//!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one; `@250000l`: so many
+//!          new lines a move, however long they take.
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
 //! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
 //! A line a game as it ends (GAME, twice its start's number and one more with the seats swapped, A's points, how much more hp A had
@@ -36,7 +37,8 @@ fn main() {
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // (a way: a number, then letters with a number each, as `speed` reads them)
     let set = |w: &str, c: char, or: u32| w.split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("a number in a way"));
-    let times: Vec<Duration> = a[5..].iter().map(|w| w.split_once('@').map_or(think, |(_, v)| Duration::from_millis(v.parse().expect("ms")))).collect();
+    let times: Vec<Duration> = a[5..].iter().map(|w| w.split_once('@').map_or(think, |(_, v)| if v.ends_with('l') { Duration::from_secs(5) } else { Duration::from_millis(v.parse().expect("ms")) })).collect();
+    let most: Vec<u32> = a[5..].iter().map(|w| w.split_once('@').and_then(|(_, v)| v.strip_suffix('l')).map_or(u32::MAX, |v| v.parse().expect("lines"))).collect();
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.strip_prefix('w') {
         Some(_) => {
             let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 0), share: set(w, 's', 5) as f32 / 100.0, ..WaveHow::with_room(rooms[0]) };
@@ -56,18 +58,18 @@ fn main() {
     }).collect();
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
     // The most tried turns of both fighters after `think` at `s`, the lines and how many ms late; the tree goes on from `old` if it can.
-    let ask = |by: &mut Side, old: Option<&State>, s: &State, think: Duration| -> ([Vec<(RawTurn, u32)>; 2], u32, f64) {
+    let ask = |by: &mut Side, old: Option<&State>, s: &State, think: Duration, most: u32| -> ([Vec<(RawTurn, u32)>; 2], u32, f64) {
         let begun = Instant::now();
         let (until, lead) = (Some(begun + think), Lead { e: &e, cfg: &cfg, root: s });
         let (root, lines) = match by {
             Side::Waves(w) => {
                 if old.is_some_and(|o| w.advance_to(&e, o, s, &cfg)) { w.aim(s, &cfg) } else { w.plant(0, s, &cfg).unwrap() }
-                let lines = w.run(u32::MAX, until, 2, Some(&lead)).expect("the GPU answers");
+                let lines = w.run(most, until, 2, Some(&lead)).expect("the GPU answers");
                 (w.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
             }
             Side::Flow(f, out) => {
                 if old.is_some_and(|o| f.advance_to(&e, o, s, &cfg)) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).unwrap() }
-                let lines = f.run(u32::MAX, until, *out, Some(&lead)).expect("the GPU answers");
+                let lines = f.run(most, until, *out, Some(&lead)).expect("the GPU answers");
                 (f.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
             }
         };
@@ -87,7 +89,7 @@ fn main() {
             let mut line = format!("{k}:");
             for (p, q) in by.iter_mut().enumerate() {
                 let v = [&s, &t].map(|s| {
-                    let l = ask(q, None, s, long).1;
+                    let l = ask(q, None, s, long, u32::MAX).1;
                     (match q { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value() } as f64, l)
                 });
                 all[p].push((v[0].0 + v[1].0) / 2.0);
@@ -122,9 +124,9 @@ fn main() {
                 let now = &long_game[k].0;
                 let judged = k % 8 == 7;
                 let mut line = String::new();
-                let truth = if judged { let r = ask(&mut by[2], None, now, Duration::from_millis(long)).0; line = format!("{k}: value {:.3};", value(&mut by[2])); told += 1.0; Some((r, value(&mut by[2]))) } else { None };
+                let truth = if judged { let r = ask(&mut by[2], None, now, Duration::from_millis(long), u32::MAX).0; line = format!("{k}: value {:.3};", value(&mut by[2])); told += 1.0; Some((r, value(&mut by[2]))) } else { None };
                 for p in 0..2 {
-                    let (root, l, _) = ask(&mut by[p], old.as_ref(), now, think);
+                    let (root, l, _) = ask(&mut by[p], old.as_ref(), now, think, u32::MAX);
                     let Some((t, v)) = &truth else { continue };
                     let (d, w) = (off(t, &root), value(&mut by[p]));
                     // what the turn it would play gets of the judge's lines, against the judge's own
@@ -141,13 +143,13 @@ fn main() {
         let mut all = [[0f64; 3]; 4];
         for k in 0..ticks {
             let (old, now) = (&game[4 * k].0, &game[4 * k + 1].0);
-            let (truth, _, _) = ask(&mut by[1], None, now, Duration::from_millis(long));
+            let (truth, _, _) = ask(&mut by[1], None, now, Duration::from_millis(long), u32::MAX);
             let v = value(&mut by[1]);
             let mut line = format!("{k}: value {v:.3};");
             for (p, q) in by.iter_mut().enumerate() {
                 for kept in 0..2 {
-                    if kept == 1 { ask(q, None, old, think); }
-                    let (root, l, _) = ask(q, if kept == 1 { Some(old) } else { None }, now, think);
+                    if kept == 1 { ask(q, None, old, think, u32::MAX); }
+                    let (root, l, _) = ask(q, if kept == 1 { Some(old) } else { None }, now, think, u32::MAX);
                     let (d, w) = (off(&truth, &root), value(q));
                     line += &format!("  {}{} {l} lines, off {:.2} {:.2}, value {w:.3};", ["A", "B"][p], [" new", " kept"][kept], d[0], d[1]);
                     for (s, v) in all[2 * p + kept].iter_mut().zip([(d[0] + d[1]) / 2.0, (w - v).abs() as f64, l as f64]) { *s += v / ticks as f64; }
@@ -182,7 +184,7 @@ fn main() {
                     let mut lines_of = [0f64; 2];
                     for (p, q) in by.iter_mut().take(2).enumerate() {
                         let seat = p ^ swap;
-                        let (root, l, ms) = ask(q, before.as_ref(), &s, times[p]);
+                        let (root, l, ms) = ask(q, before.as_ref(), &s, times[p], most[p]);
                         lines_of[p] = l as f64;
                         // PLAY_SAY=0.3 in the environment: a move with fewer lines than that part of the ones before it on average is told
                         if say.is_some_and(|f| moves > 1 && (l as f64) < f * lines[p] / (moves - 1) as f64) {
@@ -203,7 +205,7 @@ fn main() {
                         let mut odd = String::new();
                         let mut line = format!("JUDGE {} tick {} hp {} {}, A thinks {:.3}, B {:.3};", 2 * k + swap, s.tick, s.fighters[swap].hp, s.fighters[1 - swap].hp, own[0], own[1]);
                         for j in 2..by.len() {
-                            ask(&mut by[j], None, &s, long);
+                            ask(&mut by[j], None, &s, long, u32::MAX);
                             let (root, v) = worth(&mut by[j]);
                             let v = v as f64 * sign;
                             let gave = [0, 1].map(|p| {
@@ -228,7 +230,7 @@ fn main() {
                 } else {
                     // (nobody can do anything this tick: the trees go along)
                     if !anew {
-                    for q in by.iter_mut().take(2) { ask(q, before.as_ref(), &s, Duration::ZERO); }
+                    for q in by.iter_mut().take(2) { ask(q, before.as_ref(), &s, Duration::ZERO, u32::MAX); }
                     }
                 }
                 // (PLAY_NEW in the environment: a new tree for every move)
