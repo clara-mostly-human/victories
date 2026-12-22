@@ -28,6 +28,7 @@ extern "C" {
     pub(crate) fn gm_anew(g: *mut c_void) -> i32;
     pub(crate) fn gm_out(g: *mut c_void) -> i32;
     pub(crate) fn gm_worked(g: *mut c_void) -> f64;
+    pub(crate) fn gm_spent(g: *mut c_void, n: *mut i32) -> f64;
     fn gm_close(g: *mut c_void);
 }
 

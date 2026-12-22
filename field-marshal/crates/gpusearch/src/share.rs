@@ -7,8 +7,8 @@
 //! shares itself out evenly.
 //!
 //! Before each hand-over a search takes `SHARE.now()`, asks its `Purse` whether a wave may go, keeps `Part::out` waves out at
-//! most and fills them with `Part::lines` lines. (How exactly the parts come out in a queue is tested with the router:
-//! `chip.rs` of the bot.)
+//! most and fills them with `Part::lines` lines (`Waves::go`). (How exactly the parts come out in a queue is tested with the router:
+//! `chip.rs` and `tests/chipwaves.rs` of the bot.)
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -99,9 +99,17 @@ impl Purse {
     pub fn may(&mut self, now: f64, part: &Part) -> bool {
         self.has = (self.has + (now - self.at).max(0.0) * part.gpu as f64).min(Self::MOST);
         self.at = now;
+        if part.first() {
+            // (what it takes beyond its part is what the others leave: it owes nothing for that later)
+            self.has = self.has.max(0.0);
+        }
         !part.holds() && (part.first() || self.has >= 0.0)
     }
-    /// A wave has been handed over that takes the GPU `seconds` (as the last one of its size did).
+    /// Seconds until a wave may go, as things are.
+    pub fn wait(&self, part: &Part) -> f64 {
+        if part.first() { 0.0 } else { -self.has.min(0.0) / part.gpu.max(1e-3) as f64 }
+    }
+    /// A wave has been handed over that takes the GPU `seconds` (as the last one of its size did). Below 0: that was too much.
     pub fn pays(&mut self, seconds: f64) {
         self.has = (self.has - seconds).max(-0.02);
     }

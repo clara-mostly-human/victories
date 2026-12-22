@@ -88,6 +88,8 @@ pub struct Ocean {
     began: u32,
     broke: bool,
     last: Instant,
+    /// seconds the GPU worked, as far as `spent` was told, since `worked` was last asked
+    spent: f64,
 }
 // The buffers are shared memory; while a wave is out the core only looks at the counts and the root.
 unsafe impl Send for Ocean {}
@@ -128,7 +130,7 @@ impl Ocean {
             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
             boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?,
-            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, broke: false, last: Instant::now(), maps,
+            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, broke: false, last: Instant::now(), spent: 0.0, maps,
         };
         for m in &o.maps[1..] {
             for (slot, id) in [(10, o.cfg.id), (11, o.count.id), (12, o.fresh.id), (13, o.seen.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id), (19, o.rows.id), (20, o.boards.id)] {
@@ -155,6 +157,8 @@ impl Ocean {
         }
         eprintln!("gpu waves: ready after {:.0} ms", from.elapsed().as_secs_f64() * 1e3);
         (o.now, o.last) = (0, Instant::now());
+        // (from here on every hand-over's time is kept until `spent` asks)
+        o.worked();
         Ok(o)
     }
     fn counts(&self) -> i32 { self.count.id }
@@ -259,5 +263,15 @@ impl Sea for Ocean {
             if late < 0.0 { unsafe { gm_anew(m.g.0) }; }
         }
     }
-    fn worked(&mut self) -> f64 { unsafe { gm_worked(self.maps[self.now].g.0) } }
+    fn spent(&mut self) -> (usize, f64) {
+        let mut all = (0, 0.0);
+        for m in &self.maps {
+            let mut n = 0;
+            all.1 += unsafe { gm_spent(m.g.0, &mut n) };
+            all.0 += n as usize;
+        }
+        self.spent += all.1;
+        all
+    }
+    fn worked(&mut self) -> f64 { std::mem::take(&mut self.spent) + self.maps.iter().map(|m| unsafe { gm_worked(m.g.0) }).sum::<f64>() }
 }

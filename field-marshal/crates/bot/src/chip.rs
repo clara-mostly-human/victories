@@ -25,7 +25,7 @@ pub fn sock_path(fleet_db: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// The router's part as the search reads it.
-fn as_told(p: Part) -> share::Part {
+pub fn as_told(p: Part) -> share::Part {
     share::Part { gpu: p.gpu as f32, wave: p.wave as f32, out: p.out, ane: p.ane, cores: p.cores }
 }
 
