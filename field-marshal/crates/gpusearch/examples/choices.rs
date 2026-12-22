@@ -27,8 +27,17 @@ fn told(name: &str, p: usize, what: &str, lines: u32, depth: f64, root: &[Vec<(R
     }
     out
 }
-fn waves<C: Sea>(q: &mut Waves<C>, name: &str, p: usize, s: &State, lines: u32, ahead: usize) -> String {
-    q.plant(0, s, &PvConfig::default()).unwrap();
+type Way = [(State, [RawTurn; 2])];
+fn waves<C: Sea>(q: &mut Waves<C>, name: &str, p: usize, way: &Way, s: &State, lines: u32, ahead: usize) -> String {
+    let (cfg, mut on) = (PvConfig::default(), false);
+    for (was, pair) in way {
+        if !on { q.plant(0, was, &cfg).unwrap(); }
+        q.aim(was, &cfg);
+        q.run(lines, None, ahead, None).unwrap();
+        on = q.advance(pair, &cfg);
+    }
+    if !on { q.plant(0, s, &cfg).unwrap(); }
+    q.aim(s, &cfg);
     q.run(lines, None, ahead, None).unwrap();
     q.quiet();
     let (t, root) = (q.told(), q.root());
@@ -42,19 +51,23 @@ fn main() {
     let (at_once, lines): (usize, u32) = (a[2].parse().unwrap(), a[4].parse().unwrap());
     let ps: Vec<usize> = a[3].split(',').flat_map(|r| { let (f, l) = r.split_once('-').unwrap_or((r, r)); f.parse().unwrap()..=l.parse().unwrap() }).collect();
     let next = AtomicUsize::new(0);
+    // (BEFORE=4 in the environment: the tree is kept over the 4 turns that led to the position, with as many lines each)
+    let before: usize = std::env::var("BEFORE").map_or(0, |b| b.parse().unwrap());
     // (as differ.rs has it: the same positions)
-    let start = |p: usize| -> State {
+    let start = |p: usize| -> (State, Vec<(State, [RawTurn; 2])>) {
         let mut rng = Rng::new(4000 + p as u64);
         loop {
+            let mut way = Vec::new();
             let (mut s, to) = (e.new_match(rng.below(100_000) as i64), 10 + rng.below(250) as i32);
             while s.result.is_none() && (s.tick < to || !(0..2).all(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle)) {
                 let mut q = Search::new(&e, &net, PvConfig::default());
                 q.iterate(&s, 60);
                 let r = q.root();
                 let pair = [0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng));
+                way.push((s, pair));
                 e.step(&mut s, &pair);
             }
-            if s.result.is_none() { return s; }
+            if s.result.is_none() { return (s, way.split_off(way.len().saturating_sub(before))); }
         }
     };
     std::thread::scope(|sc| {
@@ -64,7 +77,7 @@ fn main() {
                 let mut oceans = std::collections::HashMap::new();
                 loop {
                 let Some(&p) = ps.get(next.fetch_add(1, SeqCst)) else { break };
-                let s = start(p);
+                let (s, way) = start(p);
                 for set in &a[5..] {
                     let f: Vec<&str> = set.split(':').collect();
                     let n = |i: usize| f[i].parse::<usize>().unwrap();
@@ -75,19 +88,27 @@ fn main() {
                         #[cfg(gpusearch)]
                         if f[1] == "gpuwaves" {
                             let q = oceans.entry(set.clone()).or_insert_with(|| Waves::new(victris_gpusearch::ocean::Ocean::open(vec![(&wide, tables)], &how).unwrap(), &how));
-                            print!("{}", waves(q, f[0], p, &s, lines, 2));
+                            print!("{}", waves(q, f[0], p, &way, &s, lines, 2));
                             continue;
                         }
                         let mut slow = wave::Slow::new(vec![(&wide, tables)], &how);
                         slow.engine = f.get(9).map(|v| (v.parse().unwrap(), n(10) as u32));
-                        print!("{}", waves(&mut Waves::new(slow, &how), f[0], p, &s, lines, 1));
+                        print!("{}", waves(&mut Waves::new(slow, &how), f[0], p, &way, &s, lines, 1));
                         continue;
                     }
                     let nodes = f.get(8).map_or(3 * lines + 9000, |v| v.parse().unwrap()); let room = std::env::var("ROOM").map_or(80, |r| r.parse::<u32>().unwrap());
                     let how = FlowHow { most: n(1) as u32, cap: f[2].parse().unwrap(), kids: n(3) as u32, walkers: n(4) as u32, max_nodes: nodes, max_acts: nodes * room / 8 * 8, together: f.get(9).map_or(1, |v| v.parse().unwrap()), heavy: f.get(10).map_or(128, |v| v.parse().unwrap()), ..FlowHow::with_room(nodes) };
                     let mut q = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 512, n(5)), &how);
                     q.least = f[7].parse().unwrap();
-                    q.plant(0, &s, &PvConfig::default()).unwrap();
+                    let (cfg, mut on) = (PvConfig::default(), false);
+                    for (was, pair) in &way {
+                        if !on { q.plant(0, was, &cfg).unwrap(); }
+                        q.aim(was, &cfg);
+                        q.run(lines, None, n(6), None).unwrap();
+                        on = q.advance(pair, &cfg);
+                    }
+                    if !on { q.plant(0, &s, &cfg).unwrap(); }
+                    q.aim(&s, &cfg);
                     q.run(lines, None, n(6), None).unwrap();
                     let (t, made, _) = q.told();
                     let root = q.root();

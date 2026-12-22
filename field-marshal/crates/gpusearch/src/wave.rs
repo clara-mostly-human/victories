@@ -227,7 +227,7 @@ pub struct Waves<C: Sea> {
     paid: VecDeque<(f64, u32)>,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
-    /// how long that took the last time
+    /// how long that took the last time; before the first: longer than it should
     takes: f64,
     pub waves: u64,
     /// seconds the core stood waiting
@@ -242,7 +242,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.0, waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
