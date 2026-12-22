@@ -17,4 +17,4 @@ start() {
 { start; cat src/flow.h src/flow.metal; } | read_as "kernels"
 { start; cat src/sea.metal src/lanes.h src/wave.h src/wave.metal; } | sed 's/packed_half4(half4(\(.*\)));$/fake_half4(\1);/' | read_as "kernels of the waves"
 # shim.m, by the parts of Apple's headers it uses
-clang -x objective-c -fobjc-arc -fobjc-runtime=macosx-15.0 -fsyntax-only -Wall -Icheck/apple src/shim.m && echo "shim.m read without a fault"
+clang -x objective-c -fblocks -fobjc-arc -fobjc-runtime=macosx-15.0 -fsyntax-only -Wall -Icheck/apple src/shim.m && echo "shim.m read without a fault"

@@ -1,0 +1,190 @@
+// The Neural Engine's part of the search in waves (ocean.rs, wave.h). Part of shim.m.
+//
+// It has a queue of its own: places of `views` boards each, in memory that both chips see. The GPU writes the inputs of a wave's
+// boards into the places the wave was given, as its last word but the network; when the wave is over a thread here has the Neural
+// Engine read them, one place after another; a later wave takes the answers in. Nobody waits for anybody: the core looks at
+// `gm_nine_state` when it hands a wave over, and gives it the places that are done and the ones that are free.
+#import <CoreML/CoreML.h>
+#import <CoreVideo/CoreVideo.h>
+
+#define NINE_MOST 32
+#define NINE_LINE 64       /* tasks that wait, at most: more than there are places */
+
+@interface Nine : NSObject {
+@public
+    NSMutableArray<MLModel*>* models;             // a map each
+    int places, views;
+    CVPixelBufferRef xb[NINE_MOST], yb[NINE_MOST];
+    id<MTLBuffer> x[NINE_MOST], y[NINE_MOST];
+    uint32_t row[2];                              // half floats from one board to the next, in and out
+    id<MLFeatureProvider> in[NINE_MOST];
+    MLPredictionOptions* o[NINE_MOST];
+    const volatile uint32_t* filled;              // boards in each place, by the GPU's count
+    _Atomic int state[NINE_MOST];
+    // the tasks: a place, once its wave has said `value` in `e`
+    struct { int map, place; uint64_t value; unsigned round; } line[NINE_LINE];
+    id<MTLSharedEvent> said[NINE_LINE];
+    unsigned head, tail;
+    pthread_mutex_t lock;
+    dispatch_semaphore_t some;
+    _Atomic unsigned round;                       // what was asked for before the last `gm_nine_drop` is not done any more
+    _Atomic int broken;
+    _Atomic uint64_t runs, boards, ns;            // for measuring: predictions, boards, the time in Core ML
+}
+@end
+@implementation Nine
+@end
+enum { NINE_FREE, NINE_SENT, NINE_DONE };
+
+static void* nine_serve(void* p) {
+    Nine* a = (__bridge Nine*)p;
+    pthread_setname_np("neural engine");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) @autoreleasepool {
+        dispatch_semaphore_wait(a->some, DISPATCH_TIME_FOREVER);
+        pthread_mutex_lock(&a->lock);
+        unsigned k = a->tail++ % NINE_LINE, round = a->line[k].round;
+        int map = a->line[k].map, place = a->line[k].place;
+        uint64_t value = a->line[k].value;
+        id<MTLSharedEvent> e = a->said[k];
+        a->said[k] = nil;
+        pthread_mutex_unlock(&a->lock);
+        while (e.signaledValue < value && atomic_load(&a->round) == round) [e waitUntilSignaledValue:value timeoutMS:20];
+        uint32_t n = a->filled[place];
+        if (atomic_load(&a->round) == round && n != 0) {
+            NSError* err = nil;
+            uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            id<MLFeatureProvider> r = [a->models[map] predictionFromFeatures:a->in[place] options:a->o[place] error:&err];
+            atomic_fetch_add(&a->ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t);
+            atomic_fetch_add(&a->runs, 1);
+            atomic_fetch_add(&a->boards, n);
+            if (!r) {
+                fprintf(stderr, "neural engine: %s\n", err.description.UTF8String);
+                atomic_store(&a->broken, 1);
+            }
+        }
+        atomic_store(&a->state[place], NINE_DONE);
+    }
+}
+static CVPixelBufferRef nine_plane(int w, int h) {
+    CVPixelBufferRef b = NULL;
+    NSDictionary* o = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    if (CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_OneComponent16Half, (__bridge CFDictionaryRef)o, &b)) return NULL;
+    CVPixelBufferLockBaseAddress(b, 0);
+    return b;
+}
+static id<MTLBuffer> nine_shared(id<MTLDevice> dev, CVPixelBufferRef b) {
+    size_t page = (size_t)getpagesize(), len = CVPixelBufferGetBytesPerRow(b) * CVPixelBufferGetHeight(b);
+    void* at = CVPixelBufferGetBaseAddress(b);
+    if ((uintptr_t)at % page) return nil;
+    return [dev newBufferWithBytesNoCopy:at length:(len + page - 1) / page * page options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked deallocator:nil];
+}
+// `paths`: a compiled model for each of the maps `gs`, with one input `x` (views x in) and one output `out` (views x out) in half
+// floats. `filled`: where the GPU counts the boards of each place. NULL when something is not to be had; the reason is on stderr.
+void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int views, int places, int threads, const uint32_t* filled) {
+    @autoreleasepool {
+        Nine* a = [Nine new];
+        a->places = places < NINE_MOST ? places : NINE_MOST;
+        a->views = views;
+        a->filled = filled;
+        a->models = [NSMutableArray new];
+        pthread_mutex_init(&a->lock, NULL);
+        a->some = dispatch_semaphore_create(0);
+        MLModelConfiguration* c = [MLModelConfiguration new];
+        c.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        NSError* e = nil;
+        for (int k = 0; k < maps; k++) {
+            MLModel* m = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:@(paths[k])] configuration:c error:&e];
+            if (!m) {
+                fprintf(stderr, "neural engine: %s: %s\n", paths[k], e.description.UTF8String);
+                return NULL;
+            }
+            [a->models addObject:m];
+        }
+        id<MTLDevice> dev = ((__bridge Search*)gs[0])->dev;
+        for (int i = 0; i < a->places; i++) {
+            a->xb[i] = nine_plane(in, views);
+            a->yb[i] = nine_plane(out, views);
+            if (!a->xb[i] || !a->yb[i] || !(a->x[i] = nine_shared(dev, a->xb[i])) || !(a->y[i] = nine_shared(dev, a->yb[i]))) {
+                fprintf(stderr, "neural engine: no memory that both chips see\n");
+                return NULL;
+            }
+            a->row[0] = (uint32_t)CVPixelBufferGetBytesPerRow(a->xb[i]) / 2;
+            a->row[1] = (uint32_t)CVPixelBufferGetBytesPerRow(a->yb[i]) / 2;
+            MLMultiArray* x = [[MLMultiArray alloc] initWithPixelBuffer:a->xb[i] shape:@[ @(views), @(in) ]];
+            MLMultiArray* y = [[MLMultiArray alloc] initWithPixelBuffer:a->yb[i] shape:@[ @(views), @(out) ]];
+            a->in[i] = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : x} error:&e];
+            a->o[i] = [MLPredictionOptions new];
+            a->o[i].outputBackings = @{@"out" : y};
+            for (int k = 0; k < maps; k++) {
+                [((__bridge Search*)gs[k])->set addAllocation:a->x[i]];
+                [((__bridge Search*)gs[k])->set addAllocation:a->y[i]];
+            }
+        }
+        for (int k = 0; k < maps; k++) {
+            [((__bridge Search*)gs[k])->set commit];
+            [((__bridge Search*)gs[k])->set requestResidency];
+        }
+        // (the first run of a model takes long)
+        for (int k = 0; k < maps; k++)
+            for (int i = 0; i < 4; i++)
+                if (![a->models[k] predictionFromFeatures:a->in[i % a->places] options:a->o[i % a->places] error:&e]) {
+                    fprintf(stderr, "neural engine: %s: %s\n", paths[k], e.description.UTF8String);
+                    return NULL;
+                }
+        void* q = (__bridge_retained void*)a;
+        for (int i = 0; i < threads; i++) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, nine_serve, q)) return NULL;
+            pthread_detach(t);
+        }
+        return q;
+    }
+}
+// where the GPU finds a place's memory, in or out; half floats from one board to the next there
+uint64_t gm_nine_at(void* q, int place, int side) { return (side ? ((__bridge Nine*)q)->y[place] : ((__bridge Nine*)q)->x[place]).gpuAddress; }
+int gm_nine_row(void* q, int side) { return (int)((__bridge Nine*)q)->row[side]; }
+// The place is to be read once the wave that `p` handed over last, with event `at`, is over.
+void gm_nine_put(void* q, void* p, int map, int at, int place) {
+    Nine* a = (__bridge Nine*)q;
+    Search* g = (__bridge Search*)p;
+    atomic_store(&a->state[place], NINE_SENT);
+    pthread_mutex_lock(&a->lock);
+    unsigned k = a->head++ % NINE_LINE;
+    a->line[k].map = map;
+    a->line[k].place = place;
+    a->line[k].value = g->sent[at];
+    a->line[k].round = atomic_load(&a->round);
+    a->said[k] = g->events[at];
+    pthread_mutex_unlock(&a->lock);
+    dispatch_semaphore_signal(a->some);
+}
+// 0: the place is free, 1: it is with the Neural Engine, 2: its answers are there. -1: the Neural Engine failed.
+int gm_nine_state(void* q, int place) {
+    Nine* a = (__bridge Nine*)q;
+    return atomic_load(&a->broken) ? -1 : atomic_load(&a->state[place]);
+}
+void gm_nine_free(void* q, int place) { atomic_store(&((__bridge Nine*)q)->state[place], NINE_FREE); }
+// After a loss, with no wave out: nothing that was asked for is wanted. 1 once the Neural Engine has let go of all of it.
+int gm_nine_drop(void* q) {
+    Nine* a = (__bridge Nine*)q;
+    atomic_fetch_add(&a->round, 1);
+    for (double from = now(); now() < from + 0.05;) {
+        int busy = 0;
+        for (int i = 0; i < a->places; i++) busy += atomic_load(&a->state[i]) == NINE_SENT;
+        if (busy == 0) {
+            for (int i = 0; i < a->places; i++) atomic_store(&a->state[i], NINE_FREE);
+            atomic_store(&a->broken, 0);
+            return 1;
+        }
+        __asm__ volatile("yield");
+    }
+    return 0;
+}
+// For measuring, since the last call: predictions, boards in them, and the seconds in Core ML for them all.
+void gm_nine_did(void* q, double* t) {
+    Nine* a = (__bridge Nine*)q;
+    t[0] = (double)atomic_exchange(&a->runs, 0);
+    t[1] = (double)atomic_exchange(&a->boards, 0);
+    t[2] = (double)atomic_exchange(&a->ns, 0) * 1e-9;
+}

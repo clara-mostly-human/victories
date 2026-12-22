@@ -82,27 +82,26 @@ kernel void w_read(TABLES, SEA, NETIN, uint v [[thread_position_in_grid]]) {
     WAVE;
     if (v < 2) wave_read(t, c, v, idx, val, cnt);
 }
-// Boards go to the Neural Engine: the network's own inputs, all of them, zeros too, in half floats. `level`: which of the wave's places
-// this is for; slot 27 has that place's memory.
-kernel void w_send(TABLES, SEA, NETIN, device half* x [[buffer(27)]], uint u [[thread_position_in_grid]]) {
+// Boards go to the Neural Engine: the network's own inputs, all of them, zeros too, in half floats. PLACE_VIEWS threads a place.
+kernel void w_send(TABLES, SEA, NETIN, uint i [[thread_position_in_grid]]) {
     WORLD;
     WAVE;
     uint v = 0;
-    if (wave_send(t, (ask.level << PLACE_BITS) + u, v) == NONE) return;
-    device half* r = x + u * ask.x_row;
-    for (uint i = 0; i < NET_IN; i++) r[i] = 0.0h;
+    if (wave_send(t, i, v) == NONE) return;
+    device half* r = ask.x_at[i >> PLACE_BITS] + (i & (PLACE_VIEWS - 1)) * ask.x_row;
+    for (uint k = 0; k < NET_IN; k++) r[k] = 0.0h;
     c.sums = false;
     Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, false);
     uint n = (uint)encode(c, t.leaf_pos[v >> 1], (int)(v & 1), o);
     for (uint k = 0; k < n; k++) r[idx[v * CAPIN + k]] = (half)val[v * CAPIN + k];
 }
-// its answers: `level`: which of the places to be emptied; slot 28 has its memory
-kernel void w_late(SEA, device const half* y [[buffer(28)]], uint u [[thread_position_in_grid]]) {
+// its answers
+kernel void w_late(SEA, uint i [[thread_position_in_grid]]) {
     WAVE;
     WAway w;
     uint at;
-    if (!late_at(t, (ask.level << PLACE_BITS) + u, w, at)) return;
-    row_wide(rows + (size_t)(w.row & (cfg.ring - 1)) * OUT, y + u * ask.y_row);
+    if (!late_at(t, i, w, at)) return;
+    row_wide(rows + (size_t)(w.row & (cfg.ring - 1)) * OUT, ask.y_at[i >> PLACE_BITS] + (i & (PLACE_VIEWS - 1)) * ask.y_row);
     wave_late(t, w);
 }
 kernel void w_mend(SEA, uint i [[thread_position_in_grid]]) {

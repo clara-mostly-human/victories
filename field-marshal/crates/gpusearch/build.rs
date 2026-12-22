@@ -24,6 +24,8 @@ fn main() {
             println!("cargo:rustc-cfg=gpusearch");
             println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Foundation");
+            println!("cargo:rustc-link-lib=framework=CoreML");
+            println!("cargo:rustc-link-lib=framework=CoreVideo");
         } else {
             println!("cargo:warning=the GPU search (crates/gpusearch/src/shim.m) did not compile: built without it");
         }

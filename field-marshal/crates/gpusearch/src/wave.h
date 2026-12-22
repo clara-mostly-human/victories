@@ -104,16 +104,23 @@ struct WCfg {
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
+#ifdef __METAL_VERSION__
+#define HALVES device half*
+#else
+#define HALVES ulong
+#endif
 struct WAsk {
     uint value;                   // 0 (the network's kernels look here)
     uint width, stop, root;       // lines at most; none once so many went through the root
     int first_x;                  // the fighter whose first turn is given, -1 none
     uint first_turn;
-    uint level;                   // (of `wave_send` and `wave_late`: which of the places)
+    uint level;                   // (of no use yet)
     uint now;                     // the wave's number, not that of the one before
     uint away, late;              // the Neural Engine's places to fill, and to empty
     uint x_row, y_row;            // numbers from one board to the next there, in and out
     uint into[PLACES_MOST], from[PLACES_MOST];
+    HALVES x_at[PLACES_MOST];     // and where they lie: the inputs of those to fill, the answers of those to empty
+    HALVES y_at[PLACES_MOST];
 };
 #define A_WALK 0
 #define A_LISTS 1
@@ -160,7 +167,7 @@ struct Wave {
     device uint* leaf;         // the line of each new position
     device uint* grow;         // the line of each position that gets its lists
     device GPos* leaf_pos;
-    device uint* leaf_row;     // two a new position: the board's number
+    device uint* leaf_row;     // two a new position: how many boards ago the network read this one (or `AWAY_ROW`, `FRESH_ROW`)
     device uint* away_view;    // the view of each board that goes to the Neural Engine
 };
 // bytes of the wave's own memory, and where each part of it begins
@@ -316,10 +323,13 @@ inline uint next_todo(thread const Wave& t) {
         FENCE;
         uint k = aload(&N.head);
         if (k < aload(&N.tail)) {
-            if (!acas(&N.head, k, k + 1)) continue;
-            // (whoever put it in may still be writing it)
+            // (0: whoever puts it in is still at it, and may not even be running)
             uint w = aload(t.todo + k);
-            while (w == 0) w = aload(t.todo + k);
+            if (w == 0) {
+                idle++;
+                continue;
+            }
+            if (!acas(&N.head, k, k + 1)) continue;
             FENCE;
             astore(t.todo + k, 0);
             return w & 0x7fffffffu;
@@ -852,7 +862,7 @@ inline void wave_read(thread const Wave& t, thread const World& c, uint v, devic
     t.seen[v].a = o.name.a;
     t.seen[v].b = o.name.b;
     if (b.now != 0 && b.a == o.name.a && b.b == o.name.b && row_kept(t, b.row)) {
-        t.leaf_row[v] = b.row;
+        t.leaf_row[v] = t.N->rows - b.row;
         aadd(&t.fresh->had, 1);
         return;
     }
@@ -936,8 +946,8 @@ inline uint row_of(thread const Wave& t, device const float* out, uint v, thread
     uint r = t.leaf_row[v], first = t.N->rows;
     if ((r & AWAY_ROW) != 0) return first + t.fresh->n + (r & ~AWAY_ROW);
     if ((r & FRESH_ROW) == 0) {
-        score = row_score(t.rows + (size_t)(r & (t.C->ring - 1)) * OUT);
-        return r;
+        score = row_score(t.rows + (size_t)((first - r) & (t.C->ring - 1)) * OUT);
+        return first - r;
     }
     device const float* from = out + (size_t)(r & ~FRESH_ROW) * OUT;
     uint row = first + (r & ~FRESH_ROW);

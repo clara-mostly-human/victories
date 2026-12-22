@@ -349,7 +349,7 @@ typedef struct {
 } Step;
 static void wave_steps(Search* g, id<MTLCommandBuffer> cb, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts) {
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    char said[256];
+    char said[512];
     memcpy(said, ask, len < sizeof said ? len : sizeof said);
     for (int i = 0; i < 30; i++)
         if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
@@ -563,3 +563,5 @@ double gm_worked(void* p) {
 // The same without a wait (a hand-over's event is raised some time before its command buffer says it is done, and only then are
 // its times known): the first `n` of them, as many as are done.
 double gm_spent(void* p, int* n) { return worked((__bridge Search*)p, false, n); }
+
+#include "nine.m"
