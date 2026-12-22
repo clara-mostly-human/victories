@@ -65,11 +65,12 @@ inline dd dd_from(ulong b) {
     return (b >> 63) ? dd_neg(r) : r;
 }
 
-constant int MK = 10;
+constant int MK = 10, MORE = 24;
 
 // The game `m` of a rows and b columns: what it is worth and both sides' odds. False: no answer
 // that holds to 1e-7.
-inline bool small_game(thread const dd* m, int a, int b, thread dd& v, thread dd* x, thread dd* y) {
+template <int K>
+[[clang::noinline]] bool small_game(thread const dd* m, int a, int b, thread dd& v, thread dd* x, thread dd* y) {
     if (a == 1 || b == 1) {
         int at = 0, n = a * b;
         for (int i = 1; i < n; i++) {
@@ -81,9 +82,9 @@ inline bool small_game(thread const dd* m, int a, int b, thread dd& v, thread dd
         v = m[at];
         return true;
     }
-    const int W = 2 * MK + 1;
-    dd t[(MK + 1) * (2 * MK + 1)];
-    int basis[MK];
+    const int W = 2 * K + 1;
+    dd t[(K + 1) * (2 * K + 1)];
+    int basis[K];
     dd mn = m[0];
     for (int i = 1; i < a * b; i++) {
         if (dd_lt(m[i], mn)) mn = m[i];
@@ -181,24 +182,13 @@ inline int tick_gain(device const GGame& q, device const GTurn* turns, device co
 }
 
 // (`worst`: what each turn holds against every answer, from `last_bounds`; the smallest number
-// for a turn that is none)
-kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
-                       device const GGame* games [[buffer(7)]],
-                       device const GTurn* turns [[buffer(9)]],
-                       device const GEnd* ends [[buffer(11)]],
-                       device const uint2* hits [[buffer(12)]],
-                       device const GBounds* bounds [[buffer(14)]],
-                       device const int* worst [[buffer(15)]],
-                       device const uint* lim [[buffer(17)]],
-                       device const uint* game_miss [[buffer(22)]],
-                       device ulong4* last_table [[buffer(25)]],
-                       device Trip& n [[buffer(26)]],
-                       device GMiss* misses [[buffer(27)]],
-                       uint gid [[thread_position_in_grid]]) {
-    if (gid >= atomic_load_explicit(&n.n_mixed, memory_order_relaxed)) return;
+// for a turn that is none. `K`: turns in play, a side, there is room for.)
+template <int K>
+inline void mix(constant GRules* worlds, device const GGame* games, device const GTurn* turns, device const GEnd* ends, device const uint2* hits, device const GBounds* bounds, device const int* worst, device const uint* lim, device const uint* game_miss, device ulong4* last_table, device Trip& n, device GMiss* misses, uint gid) {
     uint g = game_miss[n.cap_miss + gid];
     device const GGame& q = games[g];
     device GMiss& r = misses[game_miss[g]];
+    if (K != MK && r.val != 2) return;
     constant GRules& R = worlds[q.world_x & 127];
     int hurt[2] = {0, 0};
     if (R.gun >= 0) {
@@ -206,7 +196,7 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
         hurt[1] = shot_damage(R, R.gun, true);
     }
     uint nt[2] = {q.first[1] - q.first[0], q.nt1};
-    uint on[2][MK];
+    uint on[2][K];
     int k[2] = {1, 1};
     for (int z = 0; z < 2; z++) {
         int best = (int)0x80000000;
@@ -219,12 +209,12 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
             }
         }
     }
-    dd m[MK * MK], x[MK], y[MK], v;
-    for (int go = 0; go < 40; go++) {
+    dd m[K * K], x[K], y[K], v;
+    for (int go = 0; go < 2 * K + 20; go++) {
         for (int i = 0; i < k[0]; i++) {
             for (int j = 0; j < k[1]; j++) m[i * k[1] + j] = dd_of(tick_gain(q, turns, ends, hits, hurt, on[0][i], on[1][j]));
         }
-        if (!small_game(m, k[0], k[1], v, x, y)) {
+        if (!small_game<K>(m, k[0], k[1], v, x, y)) {
             r.val = 1;
             return;
         }
@@ -253,7 +243,7 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
             }
             if (put != 0xFFFFFFFF) {
                 more = true;
-                if (k[z] == MK) {
+                if (k[z] == K) {
                     full = true;
                 } else {
                     on[z][k[z]++] = put;
@@ -270,10 +260,43 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
             r.side[0] = dd_bits(v);
             r.side[1] = (ulong)(uint)lo << 32 | (ulong)(uint)hi;
             r.what = M_DONE;
+            r.val = 0;
             table_put(last_table, lim[0], r.k[0], r.k[1], dd_bits(v), lo, hi);
             table_put(last_table, lim[0], r.o[0], r.o[1], dd_bits(dd_neg(v)), hi, lo);
             return;
         }
     }
     r.val = 3;
+}
+
+kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
+                       device const GGame* games [[buffer(7)]],
+                       device const GTurn* turns [[buffer(9)]],
+                       device const GEnd* ends [[buffer(11)]],
+                       device const uint2* hits [[buffer(12)]],
+                       device const GBounds* bounds [[buffer(14)]],
+                       device const int* worst [[buffer(15)]],
+                       device const uint* lim [[buffer(17)]],
+                       device const uint* game_miss [[buffer(22)]],
+                       device ulong4* last_table [[buffer(25)]],
+                       device Trip& n [[buffer(26)]],
+                       device GMiss* misses [[buffer(27)]],
+                       uint gid [[thread_position_in_grid]]) {
+    if (gid < atomic_load_explicit(&n.n_mixed, memory_order_relaxed)) mix<MK>(worlds, games, turns, ends, hits, bounds, worst, lim, game_miss, last_table, n, misses, gid);
+}
+// The few that need more turns.
+kernel void ones_mixed_more(constant GRules* worlds [[buffer(0)]],
+                            device const GGame* games [[buffer(7)]],
+                            device const GTurn* turns [[buffer(9)]],
+                            device const GEnd* ends [[buffer(11)]],
+                            device const uint2* hits [[buffer(12)]],
+                            device const GBounds* bounds [[buffer(14)]],
+                            device const int* worst [[buffer(15)]],
+                            device const uint* lim [[buffer(17)]],
+                            device const uint* game_miss [[buffer(22)]],
+                            device ulong4* last_table [[buffer(25)]],
+                            device Trip& n [[buffer(26)]],
+                            device GMiss* misses [[buffer(27)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid < atomic_load_explicit(&n.n_mixed, memory_order_relaxed)) mix<MORE>(worlds, games, turns, ends, hits, bounds, worst, lim, game_miss, last_table, n, misses, gid);
 }

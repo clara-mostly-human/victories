@@ -23,6 +23,7 @@ use std::time::Instant;
 use victris_engine::rules::AttackKind;
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
+use victris_gpu::duo::{MOST_TURNS, NEW};
 use victris_gpu::last::LastGpu;
 use victris_gpu::lines::{GWin, Line, List, Miss, Windows, BACK, FULL, MISS, MIXED, OPEN};
 
@@ -46,6 +47,8 @@ pub struct Plan {
     pub misses: usize,
     /// turns that come to the same are played once
     pub fold: bool,
+    /// whole games of two ticks are the GPU's: rounds of them in a trip (0: they are not)
+    pub rounds: usize,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -102,7 +105,18 @@ pub struct Report {
     /// lists of turns made: by the CPU, and by the GPU for last ticks (and how often there was
     /// no more room for those)
     pub lists: u64,
+    /// positions the CPU led, by ticks left, their pairs, and the longest list of turns
+    pub led: [u64; 8],
+    pub led_cells: [u64; 8],
+    pub longest: u64,
     pub ones_lists: u64,
+    /// games of two ticks the GPU did from start to end, those it gave back, rounds it played,
+    /// trips for them, and last ticks it asked for
+    pub duos: u64,
+    pub duos_hard: u64,
+    pub rounds: u64,
+    pub duo_trips: u64,
+    pub helped: u64,
     pub forgot: u64,
     /// time the GPU worked on lines, on last ticks, and this thread waited for it, and worked
     pub lines_ms: f64,
@@ -125,7 +139,15 @@ impl Report {
         (0..6).for_each(|k| self.left[k] += o.left[k]);
         self.whole += o.whole;
         self.lists += o.lists;
+        (0..8).for_each(|k| self.led[k] += o.led[k]);
+        (0..8).for_each(|k| self.led_cells[k] += o.led_cells[k]);
+        self.longest = self.longest.max(o.longest);
         self.ones_lists += o.ones_lists;
+        self.duos += o.duos;
+        self.duos_hard += o.duos_hard;
+        self.rounds += o.rounds;
+        self.duo_trips += o.duo_trips;
+        self.helped += o.helped;
         self.forgot += o.forgot;
         self.lines_ms += o.lines_ms;
         self.ones_ms += o.ones_ms;
@@ -189,6 +211,10 @@ struct Up {
 }
 
 const NONE: u32 = u32::MAX;
+/// positions a thread can hold with the GPU
+const NODES: usize = 1 << 16;
+/// games of two ticks the GPU has going at a time: each keeps its lines there
+const DUOS: usize = 1 << 13;
 
 /// A position being solved.
 struct Node {
@@ -206,6 +232,8 @@ struct Node {
     lines: [Vec<Vec<f64>>; 2],
     /// cells not known yet
     open: u32,
+    /// the GPU does it from start to end
+    duo: bool,
     up: Vec<Up>,
     /// the solve that asked for it
     root: Option<Ask>,
@@ -228,6 +256,7 @@ struct Sent {
 enum Slot {
     Free,
     Lines { asked: Vec<Sent>, cells: u32 },
+    Duos,
 }
 
 struct Mill<'a> {
@@ -253,6 +282,12 @@ struct Mill<'a> {
     slots: Vec<Slot>,
     flying: VecDeque<usize>,
     woken: Vec<u32>,
+    /// for the next trip of the games of two ticks: new ones, and lines that waited for the CPU;
+    /// how many games are with the GPU, and trips
+    to_duos: Vec<u32>,
+    new_duos: VecDeque<u32>,
+    duos: usize,
+    duo_trips: usize,
     n: Report,
     list: Vec<RawTurn>,
     sum: Vec<f64>,
@@ -262,8 +297,11 @@ impl<'a> Mill<'a> {
     fn new(p: Plan, h: &'a Hooks<'a>) -> Result<Mill<'a>, String> {
         let mut gpu = LastGpu::open()?;
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
-        gpu.make_room(4096, 1 << 22);
-        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: HashMap::new(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        gpu.make_room(NODES, 1 << 23);
+        if p.rounds > 0 {
+            gpu.duo_room(NODES, 3 << 15);
+        }
+        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: HashMap::new(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -292,6 +330,7 @@ impl<'a> Mill<'a> {
         let l = self.gpu.put_list(e, self.n_codes, &self.list);
         self.n_codes += l.room();
         self.lists.insert(k, l);
+        self.n.longest = self.n.longest.max(l.n as u64);
         self.n.lists += 1;
         l
     }
@@ -299,17 +338,27 @@ impl<'a> Mill<'a> {
     /// Starts on a position; its number. None: the GPU cannot hold it.
     fn open(&mut self, e: &'static Engine, w: u32, s: &State, x: usize, r: u32, keys: [u128; 2]) -> Option<u32> {
         let l = [self.list_of(w, e, s, x, r), self.list_of(w, e, s, 1 - x, r)];
-        let n = self.free.pop().unwrap_or_else(|| {
-            self.nodes.push(None);
-            self.nodes.len() as u32 - 1
-        });
+        let n = self.slot();
         if !self.gpu.put_node(n, e, s, w, x, r - 1, l) {
             self.free.push(n);
             return None;
         }
-        self.alive += 1;
-        self.nodes[n as usize] = Some(Box::new(Node { e, w, x, r, key: keys[0], other: keys[1], turns: l, on: Default::default(), lines: Default::default(), open: 0, up: Vec::new(), root: None }));
+        self.hold(n, e, w, x, r, keys, l, false);
         Some(n)
+    }
+    /// A free number for a position.
+    fn slot(&mut self) -> u32 {
+        self.free.pop().unwrap_or_else(|| {
+            self.nodes.push(None);
+            assert!(self.nodes.len() <= NODES, "more positions than there is room for");
+            self.nodes.len() as u32 - 1
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hold(&mut self, n: u32, e: &'static Engine, w: u32, x: usize, r: u32, keys: [u128; 2], l: [List; 2], duo: bool) {
+        self.alive += 1;
+        self.n.led[(r as usize).min(7)] += !duo as u64;
+        self.nodes[n as usize] = Some(Box::new(Node { e, w, x, r, key: keys[0], other: keys[1], turns: l, on: Default::default(), lines: Default::default(), open: 0, duo, up: Vec::new(), root: None }));
     }
 
     /// Puts a turn in play: its line is asked for.
@@ -387,6 +436,30 @@ impl<'a> Mill<'a> {
                 self.fill(up, v);
             }
         }
+    }
+
+    /// The same for two ticks, by the GPU alone. False: it cannot.
+    fn duo(&mut self, e: &'static Engine, w: u32, s: &State, x: usize, keys: [u128; 2], up: Up) -> bool {
+        if let Some(k) = self.h.near.get(keys[0]) {
+            self.fill(up, k.v);
+            return true;
+        }
+        let l = [self.list_of(w, e, s, x, 2), self.list_of(w, e, s, 1 - x, 2)];
+        if l[0].n.max(l[1].n) > MOST_TURNS {
+            return false;
+        }
+        let n = self.slot();
+        // (not as the miss is: it does not say what a shot is after its next tick)
+        if !self.gpu.put_node(n, e, s, w, x, 1, l) {
+            self.free.push(n);
+            return false;
+        }
+        self.gpu.put_duo(n, keys[0], keys[1]);
+        self.hold(n, e, w, x, 2, keys, l, true);
+        self.nodes[n as usize].as_mut().unwrap().up.push(up);
+        self.by_key.insert(keys[0], n);
+        self.new_duos.push_back(n | NEW);
+        true
     }
 
     fn know(&self, keys: [u128; 2], v: f64) {
@@ -481,7 +554,24 @@ impl<'a> Mill<'a> {
             self.gpu.forget_lists();
             self.n.forgot += 1;
         }
-        while self.pending > 0 && (self.pending >= self.p.least || self.flying.is_empty()) {
+        // (a second trip of them follows on the first while there is much to do)
+        loop {
+            let room = (DUOS - self.duos).min(self.new_duos.len());
+            let most = if self.duos + room > 512 { 2 } else { 1 };
+            if self.duos + room == 0 || self.duo_trips >= most {
+                break;
+            }
+            let Some(s) = self.slots.iter().position(|s| matches!(s, Slot::Free)) else { break };
+            self.to_duos.extend(self.new_duos.drain(..room));
+            self.duos += room;
+            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds)?;
+            self.to_duos.clear();
+            self.duo_trips += 1;
+            self.n.duo_trips += 1;
+            self.slots[s] = Slot::Duos;
+            self.flying.push_back(s);
+        }
+        while self.pending > 0 && (self.pending >= self.p.least || self.flying.len() == self.duo_trips) {
             let Some(s) = self.slots.iter().position(|s| matches!(s, Slot::Free)) else { break };
             let (mut asked, mut lines, mut cells) = (Vec::new(), Vec::new(), 0u32);
             'all: for r in 0..self.asks.len() {
@@ -497,6 +587,7 @@ impl<'a> Mill<'a> {
                     let q = self.nodes[l.node as usize].as_ref().unwrap();
                     lines.push(Line { node: l.node, theirs: l.side == 1, turn: q.on[l.side as usize][l.line as usize], cells: l.cells, bodies: q.turns[1 - l.side as usize].bodies });
                     cells += l.cells;
+                    self.n.led_cells[(q.r as usize).min(7)] += l.cells as u64;
                     asked.push(l);
                 }
             }
@@ -525,6 +616,54 @@ impl<'a> Mill<'a> {
             Slot::Lines { asked, cells } => {
                 self.n.lines_ms += ms;
                 self.lines_in(s, asked, cells)
+            }
+            Slot::Duos => {
+                self.n.lines_ms += ms;
+                self.duos_in(s);
+                Ok(())
+            }
+        }
+    }
+
+    /// What became of the games of two ticks.
+    fn duos_in(&mut self, s: usize) {
+        self.duo_trips -= 1;
+        let b = self.gpu.duos_back(s);
+        assert!(b.head.rounds > 0 || b.head.waiting == 0, "no room for a single line: {:?}", b.head);
+        self.n.rounds += b.head.rounds as u64;
+        self.n.lines += b.head.lines as u64;
+        self.n.cells += b.head.cells as u64;
+        self.n.played += b.head.played as u64;
+        self.n.ones += b.head.ones as u64;
+        self.n.games += b.head.games as u64;
+        self.n.helped += b.help.len() as u64;
+        self.to_duos.extend(b.again);
+        for h in b.help {
+            let (w, x) = h.world_x();
+            let e = self.worlds.iter().find(|q| q.w == Some(w)).unwrap().e;
+            let v = (self.h.last)(e, &h.state(), x);
+            self.n.ones_cpu += 1;
+            self.h.ones.put(h.key(), v);
+            self.h.ones.put(h.other(), Worth { v: -v.v, floor: [v.floor[1], v.floor[0]] });
+        }
+        let done = b.done.to_vec();
+        for d in done {
+            self.duos -= 1;
+            let Some(v) = d.worth() else {
+                self.n.duos_hard += 1;
+                self.nodes[d.node() as usize].as_mut().unwrap().duo = false;
+                self.start(d.node(), Default::default());
+                continue;
+            };
+            let q = self.nodes[d.node() as usize].take().unwrap();
+            self.n.nodes += 1;
+            self.n.duos += 1;
+            self.best[2] = d.top;
+            self.by_key.remove(&q.key);
+            self.free.push(d.node());
+            self.alive -= 1;
+            for u in &q.up {
+                self.fill(*u, v);
             }
         }
     }
@@ -604,8 +743,10 @@ impl<'a> Mill<'a> {
             } else if let Some(n) = self.by_key.get(&k.key()) {
                 self.nodes[*n as usize].as_mut().unwrap().up.push(a);
             } else {
-                let st = self.gpu.miss_state(s, m as usize);
-                self.child(e, w, &st, x, r - 1, [k.key(), k.other()], a);
+                let (st, keys) = (self.gpu.miss_state(s, m as usize), [k.key(), k.other()]);
+                if r != 3 || self.p.rounds == 0 || !self.duo(e, w, &st, x, keys, a) {
+                    self.child(e, w, &st, x, r - 1, keys, a);
+                }
             }
         }
         for u in by_hand {

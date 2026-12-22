@@ -547,6 +547,7 @@ kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
                         device const GState* states [[buffer(28)]],
                         device const GFlight* flights [[buffer(29)]],
                         uint gid [[thread_position_in_grid]]) {
+    if (base_line[gid] == 0xFFFFFFFF) return;
     device const GLine& ln = lines[base_line[gid]];
     device const GNode& q = nodes[ln.node];
     uint x = (q.world_x >> 8) & 1;
@@ -611,6 +612,7 @@ kernel void line_shots(constant GRules* worlds [[buffer(0)]],
                        constant GWin* wins [[buffer(21)]],
                        device const uchar* legs [[buffer(24)]],
                        uint gid [[thread_position_in_grid]]) {
+    if (cell_line[gid] == 0xFFFFFFFF) return;
     device const GLine& ln = lines[cell_line[gid]];
     device const GNode& q = nodes[ln.node];
     int d = (int)(q.world_x >> 9);
@@ -686,6 +688,7 @@ kernel void line_same(device const ulong* kinds [[buffer(11)]],
                       device const uint* cell_line [[buffer(19)]],
                       device Counts& n [[buffer(26)]],
                       uint gid [[thread_position_in_grid]]) {
+    if (cell_line[gid] == 0xFFFFFFFF) return;
     device const GLine& ln = lines[cell_line[gid]];
     ulong kind = kinds[gid];
     ulong h = kind * 0x9E3779B97F4A7C15UL;

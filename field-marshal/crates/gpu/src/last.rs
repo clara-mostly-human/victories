@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("duo.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -101,14 +101,15 @@ const SHOTS: usize = 64;
 
 /// The kernels, in the order `commit` numbers them.
 #[rustfmt::skip]
-const KERNELS: [&str; 28] = [
+const KERNELS: [&str; 39] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
     "sides_need", "need_groups", "sides_bodies", "ones_make", "ends_groups", "sides_shots", "sides_put", "ones_turns", "turns_groups",
-    "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
+    "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "ones_mixed_more", "cells_fill",
+    "duo_in", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_go", "duo_end",
 ];
-const fn kernel(name: &str) -> u32 {
+pub(crate) const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());
     loop {
         let b = KERNELS[k].as_bytes();
@@ -132,11 +133,11 @@ pub fn by_kernel() -> Vec<(&'static str, f64, u64)> {
     all
 }
 /// a run of `commit`: as many groups as a kernel before it wrote down at that byte of buffer 26
-const fn as_told(byte: u32) -> u32 {
+pub(crate) const fn as_told(byte: u32) -> u32 {
     0xFF << 24 | byte
 }
 /// and one that puts another buffer in a place
-const fn at_place(place: i32) -> u32 {
+pub(crate) const fn at_place(place: i32) -> u32 {
     1 << 31 | place as u32
 }
 
@@ -305,6 +306,8 @@ pub struct LastGpu {
     turns: Vec<GTurn>,
     list: Vec<RawTurn>,
     held: Vec<bool>,
+    /// what `duo_room` made room for
+    pub(crate) n_duos: usize,
 }
 
 unsafe impl Send for LastGpu {}
@@ -325,7 +328,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new() })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {
@@ -525,7 +528,7 @@ impl LastGpu {
         self.buf::<GTurn>(L_TURNS, CAP_TURNS);
         self.buf::<[u64; 4]>(L_SIDES, 1 << SIDE_BITS);
         self.buf::<u32>(L_HEADS, 5)[3..].copy_from_slice(&[CAP_BODIES as u32, CAP_TURNS as u32]);
-        let count = self.buf_of::<u32>(slot, 26, 64);
+        let count = self.buf_of::<u32>(slot, 26, 96);
         count[21..27].copy_from_slice(&[most as u32, CAP_ENDS as u32, CAP_ANY as u32, CAP_FIRST as u32, (1 << SIDE_BITS) - 1, same as u32 - 1]);
         count[38..40].copy_from_slice(&[CAP_NEED as u32, 2 * same as u32 - 1]);
         count[47] = 1;
@@ -560,7 +563,7 @@ impl LastGpu {
             kernel("last_shots"), first, kernel("last_bounds"), first,
             // (the tables' last slots go where the codes were)
             at_place(17), L_TURN_GAME as u32,
-            kernel("ones_put"), ones, kernel("mixed_groups"), 1, kernel("ones_mixed"), mixed,
+            kernel("ones_put"), ones, kernel("mixed_groups"), 1, kernel("ones_mixed"), mixed, kernel("ones_mixed_more"), mixed,
             kernel("cells_fill"), misses,
         ];
         runs.to_vec()

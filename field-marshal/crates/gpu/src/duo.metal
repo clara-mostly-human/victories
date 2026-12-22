@@ -1,0 +1,357 @@
+// ---------------------------------------------------------------- whole games of two ticks
+//
+// A position two ticks from the end stays here from its first two turns to its worth. A round
+// plays the lines waiting, works out the last ticks they lead to, and then, for each game whose
+// lines are all known, solves the game between the turns in play and puts back on each side the
+// turn that does best against it: its line waits for the next round. A trip has several rounds,
+// and what is not done stays for the next trip. The CPU hears of the games that are done, of
+// those it has to do itself (`hard`), and of last ticks it has to work out (`help`).
+
+constant int DT = 16;       // turns in play, a side
+constant int DP = 12;       // pages of a line
+constant uint PAGE = 512;   // cells of a page
+constant uint NO_PAGE = 0xFFFFFFFF;
+
+struct GDuo {
+    ulong key[2], other[2];
+    uint n_on[2];
+    atomic_uint wait;       // lines not known yet
+    atomic_uint hard;
+    uint on[2][DT];
+    uint page[2][DT][DP];
+};
+static_assert(sizeof(GDuo) == 1712, "GDuo");
+struct GPool {              // the pages nobody has
+    atomic_uint n;
+    uint pad[15];
+    uint page[1];
+};
+struct GQueue {             // lines waiting: node | side << 24 | line << 25
+    atomic_uint n;
+    uint pad[15];
+    uint line[1];
+};
+struct GDone {
+    uint node;              // (bit 31: the CPU has to do it)
+    uint top[2];            // the turns played most, as codes
+    uint pad;
+    ulong v;
+};
+struct GHelp {
+    ulong k[2], o[2];
+    uint world_x, pad;
+    GState s;
+};
+struct GHead {              // what a trip has to say
+    atomic_uint n_done, n_help, n_again;
+    uint waiting;           // lines left for the next trip
+    uint cap_help, n_in, best[2];
+    uint cells, lines, played, misses, ones, back_room, back_other, mixed, games, rounds, no_page, pad[13];
+};
+static_assert(sizeof(GHead) == 128, "GHead");
+
+inline uint take(device atomic_uint& n, uint k, uint most) {
+    uint was = atomic_load_explicit(&n, memory_order_relaxed);
+    while (was + k <= most) {
+        if (atomic_compare_exchange_weak_explicit(&n, &was, was + k, memory_order_relaxed, memory_order_relaxed)) return was;
+    }
+    return 0xFFFFFFFF;
+}
+inline void queue(device GQueue& q, uint e) { q.line[atomic_fetch_add_explicit(&q.n, 1, memory_order_relaxed)] = e; }
+
+// What the CPU sends: new games (bit 31), and lines to ask again.
+kernel void duo_in(device const uint* in [[buffer(8)]],
+                   device GHead& head [[buffer(11)]],
+                   device const GNode* nodes [[buffer(16)]],
+                   device const uint* codes [[buffer(17)]],
+                   device GDuo* duos [[buffer(21)]],
+                   device GQueue& now [[buffer(24)]],
+                   uint gid [[thread_position_in_grid]]) {
+    uint e = in[gid];
+    if ((e >> 31) == 0) return queue(now, e);
+    uint n = e & 0xFFFFFF;
+    device GDuo& d = duos[n];
+    device const GNode& q = nodes[n];
+    for (uint z = 0; z < 2; z++) {
+        uint at = 0;
+        for (uint i = 0; i < q.n[z]; i++) {
+            if (codes[q.codes[z] + i] == head.best[z]) {
+                at = i;
+                break;
+            }
+        }
+        d.n_on[z] = 1;
+        d.on[z][0] = at;
+        d.page[z][0][0] = NO_PAGE;
+        queue(now, n | z << 24);
+    }
+    atomic_store_explicit(&d.wait, 2, memory_order_relaxed);
+    atomic_store_explicit(&d.hard, 0, memory_order_relaxed);
+}
+
+kernel void duo_round(device GQueue& now [[buffer(24)]],
+                      device GQueue& next [[buffer(25)]],
+                      device Trip& n [[buffer(26)]],
+                      uint gid [[thread_position_in_grid]]) {
+    groups(n.g_lay, atomic_load_explicit(&now.n, memory_order_relaxed));
+    atomic_store_explicit(&next.n, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_miss, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_play, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_ones, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_ends, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_any, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_first, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_mixed, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_need, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_hard, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_cells, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_lines, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_base, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_slots, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_ready, 0, memory_order_relaxed);
+}
+
+// A line gets pages for its cells and a place in the round, or waits for the next.
+kernel void duo_lay(device uint* base_line [[buffer(10)]],
+                    device GHead& head [[buffer(11)]],
+                    device const GNode* nodes [[buffer(16)]],
+                    device GLine* lines [[buffer(18)]],
+                    device uint* cell_line [[buffer(19)]],
+                    device GDuo* duos [[buffer(21)]],
+                    device GPool& pool [[buffer(23)]],
+                    device const GQueue& now [[buffer(24)]],
+                    device GQueue& next [[buffer(25)]],
+                    device Trip& n [[buffer(26)]],
+                    uint gid [[thread_position_in_grid]]) {
+    if (gid >= atomic_load_explicit(&now.n, memory_order_relaxed)) return;
+    uint e = now.line[gid], node = e & 0xFFFFFF, z = (e >> 24) & 1, l = (e >> 25) & 31;
+    device GDuo& d = duos[node];
+    device const GNode& q = nodes[node];
+    uint cells = q.n[1 - z], nb = q.nb[1 - z];
+    if (d.page[z][l][0] == NO_PAGE) {
+        uint k = (cells + PAGE - 1) / PAGE, was = atomic_load_explicit(&pool.n, memory_order_relaxed);
+        bool got = false;
+        while (!got && was >= k) got = atomic_compare_exchange_weak_explicit(&pool.n, &was, was - k, memory_order_relaxed, memory_order_relaxed);
+        if (!got) {
+            head.no_page = 1;
+            return queue(next, e);
+        }
+        for (uint i = 0; i < k; i++) d.page[z][l][i] = pool.page[was - k + i];
+    }
+    uint first = take(n.n_cells, cells, n.cap_cells);
+    if (first == 0xFFFFFFFF) return queue(next, e);
+    // (as many bodies as cells at the most, so there is room)
+    uint base = atomic_fetch_add_explicit(&n.n_base, nb, memory_order_relaxed);
+    uint room = cells + cells / 2;
+    room = room <= 1 ? 1 : 1u << (32 - clz(room - 1));
+    GLine o;
+    o.node = node;
+    o.first = first;
+    o.turn = d.on[z][l] | z << 31;
+    o.base = base;
+    o.slots = atomic_fetch_add_explicit(&n.n_slots, room, memory_order_relaxed);
+    o.mask = room - 1;
+    o.pad[0] = e;
+    o.pad[1] = 0;
+    uint at = atomic_fetch_add_explicit(&n.n_lines, 1, memory_order_relaxed);
+    lines[at] = o;
+    for (uint i = 0; i < cells; i++) cell_line[first + i] = at;
+    for (uint i = 0; i < nb; i++) base_line[base + i] = at;
+}
+
+kernel void duo_laid(device uint* base_line [[buffer(10)]],
+                     device uint* cell_line [[buffer(19)]],
+                     device Trip& n [[buffer(26)]],
+                     uint gid [[thread_position_in_grid]]) {
+    uint cells = atomic_load_explicit(&n.n_cells, memory_order_relaxed), nb = atomic_load_explicit(&n.n_base, memory_order_relaxed);
+    groups(n.g_cells, cells);
+    groups(n.g_base, nb);
+    groups(n.g_lines, atomic_load_explicit(&n.n_lines, memory_order_relaxed));
+    groups(n.g_slots, atomic_load_explicit(&n.n_slots, memory_order_relaxed));
+    for (uint i = cells; (i & 31) != 0; i++) cell_line[i] = 0xFFFFFFFF;
+    for (uint i = nb; (i & 31) != 0; i++) base_line[i] = 0xFFFFFFFF;
+}
+
+// The cells go to their line's pages. (A line's last number: 1 there was no room for some of
+// it, 2 a last tick of it is the CPU's, 4 a pair of it is.)
+kernel void duo_cells(device const uint* stands [[buffer(12)]],
+                      device atomic_uint* line_words [[buffer(18)]],
+                      device const uint* cell_line [[buffer(19)]],
+                      device const GCell* outs [[buffer(20)]],
+                      device const GDuo* duos [[buffer(21)]],
+                      device dd* cells [[buffer(22)]],
+                      uint gid [[thread_position_in_grid]]) {
+    uint at = cell_line[gid];
+    if (at == 0xFFFFFFFF) return;
+    device const GLine& ln = ((device const GLine*)line_words)[at];
+    GCell c = outs[stands[gid]];
+    dd v;
+    if (c.what == C_HIT) {
+        v = dd_add(dd_of(c.g), dd_from(c.v));
+    } else if (c.what == C_EVEN) {
+        v = dd_of((float)(c.g + (int)(long)c.v));
+    } else {
+        atomic_fetch_or_explicit(&line_words[at * 8 + 7], c.what == C_FULL ? 1 : c.what == C_MISS ? 2 : 4, memory_order_relaxed);
+        return;
+    }
+    uint e = ln.pad[0], i = gid - ln.first;
+    cells[duos[ln.node].page[(e >> 24) & 1][(e >> 25) & 31][i / PAGE] * PAGE + i % PAGE] = v;
+}
+
+// The last ticks that are left are the CPU's.
+kernel void duo_help(device const GState* miss_states [[buffer(4)]],
+                     device GHelp* help [[buffer(9)]],
+                     device GHead& head [[buffer(11)]],
+                     device const GNode* nodes [[buffer(16)]],
+                     device const GLine* lines [[buffer(18)]],
+                     device const uint* cell_line [[buffer(19)]],
+                     device const Trip& n [[buffer(26)]],
+                     device const GMiss* misses [[buffer(27)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= min(atomic_load_explicit(&n.n_miss, memory_order_relaxed), n.cap_miss)) return;
+    device const GMiss& r = misses[gid];
+    if (r.rep != gid || r.what == M_SURE || r.what == M_DONE || (r.what == M_BACK && (r.val & 0x6000) != 0)) return;
+    uint at = atomic_fetch_add_explicit(&head.n_help, 1, memory_order_relaxed);
+    if (at >= head.cap_help) return;
+    device GHelp& h = help[at];
+    for (int k = 0; k < 2; k++) {
+        h.k[k] = r.k[k];
+        h.o[k] = r.o[k];
+    }
+    h.world_x = nodes[lines[cell_line[r.cell]].node].world_x;
+    h.s = miss_states[gid];
+}
+
+kernel void duo_count(device uint* ready [[buffer(7)]],
+                      device GHead& head [[buffer(11)]],
+                      device uint* again [[buffer(13)]],
+                      device const GLine* lines [[buffer(18)]],
+                      device GDuo* duos [[buffer(21)]],
+                      device GQueue& next [[buffer(25)]],
+                      device Trip& n [[buffer(26)]],
+                      uint gid [[thread_position_in_grid]]) {
+    if (gid >= atomic_load_explicit(&n.n_lines, memory_order_relaxed)) return;
+    device const GLine& ln = lines[gid];
+    device GDuo& d = duos[ln.node];
+    uint bad = ln.pad[1];
+    if ((bad & 4) != 0) {
+        atomic_store_explicit(&d.hard, 1, memory_order_relaxed);
+    } else if ((bad & 2) != 0) {
+        again[atomic_fetch_add_explicit(&head.n_again, 1, memory_order_relaxed)] = ln.pad[0];
+        return;
+    } else if ((bad & 1) != 0) {
+        return queue(next, ln.pad[0]);
+    }
+    if (atomic_fetch_sub_explicit(&d.wait, 1, memory_order_relaxed) == 1) ready[atomic_fetch_add_explicit(&n.n_ready, 1, memory_order_relaxed)] = ln.node;
+}
+
+// Also adds up what the round did.
+kernel void duo_ready(device GHead& head [[buffer(11)]],
+                      device Trip& n [[buffer(26)]],
+                      uint gid [[thread_position_in_grid]]) {
+    uint k = atomic_load_explicit(&n.n_ready, memory_order_relaxed), cells = atomic_load_explicit(&n.n_cells, memory_order_relaxed);
+    groups(n.g_ready, k);
+    head.games += k;
+    head.cells += cells;
+    head.lines += atomic_load_explicit(&n.n_lines, memory_order_relaxed);
+    head.played += atomic_load_explicit(&n.n_play, memory_order_relaxed);
+    head.misses += atomic_load_explicit(&n.n_miss, memory_order_relaxed);
+    head.ones += atomic_load_explicit(&n.n_ones, memory_order_relaxed);
+    head.mixed += atomic_load_explicit(&n.n_mixed, memory_order_relaxed);
+    head.rounds += cells != 0 ? 1 : 0;
+}
+
+inline dd cell_of(device const GDuo& d, device const dd* cells, uint z, uint l, uint i) {
+    return cells[d.page[z][l][i / PAGE] * PAGE + i % PAGE];
+}
+
+// The game between the turns in play, and the best turn left out on each side.
+kernel void duo_go(device GDone* done [[buffer(6)]],
+                   device const uint* ready [[buffer(7)]],
+                   device GHead& head [[buffer(11)]],
+                   device const uint* lim [[buffer(15)]],
+                   device const GNode* nodes [[buffer(16)]],
+                   device const uint* codes [[buffer(17)]],
+                   device GDuo* duos [[buffer(21)]],
+                   device const dd* cells [[buffer(22)]],
+                   device GPool& pool [[buffer(23)]],
+                   device GQueue& next [[buffer(25)]],
+                   device Trip& n [[buffer(26)]],
+                   device ulong4* near_table [[buffer(30)]],
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid >= atomic_load_explicit(&n.n_ready, memory_order_relaxed)) return;
+    uint node = ready[gid];
+    device GDuo& d = duos[node];
+    device const GNode& q = nodes[node];
+    int k[2] = {(int)d.n_on[0], (int)d.n_on[1]};
+    bool hard = atomic_load_explicit(&d.hard, memory_order_relaxed) != 0;
+    dd m[DT * DT], odds[2][DT], v = dd_of(0);
+    if (!hard) {
+        for (int i = 0; i < k[0]; i++) {
+            for (int j = 0; j < k[1]; j++) m[i * k[1] + j] = cell_of(d, cells, 0, i, d.on[1][j]);
+        }
+        hard = !small_game<DT>(m, k[0], k[1], v, odds[0], odds[1]);
+    }
+    uint put[2] = {NO_PAGE, NO_PAGE};
+    for (uint z = 0; z < 2 && !hard; z++) {
+        dd best = dd_add(z == 0 ? v : dd_neg(v), dd_of(1e-7f));
+        for (uint i = 0; i < q.n[z]; i++) {
+            dd s = dd_of(0);
+            for (int j = 0; j < k[1 - z]; j++) {
+                dd p = odds[1 - z][j];
+                if (p.h <= 1e-12f) continue;
+                s = dd_add(s, dd_mul(p, cell_of(d, cells, 1 - z, j, i)));
+            }
+            if (z == 1) s = dd_neg(s);
+            if (!dd_lt(best, s)) continue;
+            bool in = false;
+            for (int j = 0; j < k[z]; j++) in = in || d.on[z][j] == i;
+            if (in) continue;
+            best = s;
+            put[z] = i;
+        }
+        hard = put[z] != NO_PAGE && k[z] == DT;
+    }
+    uint more = (put[0] != NO_PAGE ? 1 : 0) + (put[1] != NO_PAGE ? 1 : 0);
+    if (!hard && more != 0) {
+        atomic_store_explicit(&d.wait, more, memory_order_relaxed);
+        for (uint z = 0; z < 2; z++) {
+            if (put[z] == NO_PAGE) continue;
+            d.on[z][k[z]] = put[z];
+            d.page[z][k[z]][0] = NO_PAGE;
+            d.n_on[z] = (uint)k[z] + 1;
+            queue(next, node | z << 24 | (uint)k[z] << 25);
+        }
+        return;
+    }
+    // done, or the CPU's: its pages are free again
+    for (uint z = 0; z < 2; z++) {
+        uint of_line = (q.n[1 - z] + PAGE - 1) / PAGE;
+        for (int l = 0; l < k[z]; l++) {
+            if (d.page[z][l][0] == NO_PAGE) continue;
+            uint at = atomic_fetch_add_explicit(&pool.n, of_line, memory_order_relaxed);
+            for (uint i = 0; i < of_line; i++) pool.page[at + i] = d.page[z][l][i];
+        }
+    }
+    GDone o;
+    o.node = node | (hard ? 0x80000000 : 0);
+    o.v = 0;
+    o.pad = 0;
+    for (uint z = 0; z < 2; z++) {
+        int top = 0;
+        for (int j = 1; j < k[z] && !hard; j++) top = dd_lt(odds[z][top], odds[z][j]) ? j : top;
+        o.top[z] = codes[q.codes[z] + d.on[z][top]];
+    }
+    if (!hard) {
+        o.v = dd_bits(v);
+        table_put(near_table, lim[1], d.key[0], d.key[1], o.v, 0, 0);
+        table_put(near_table, lim[1], d.other[0], d.other[1], dd_bits(dd_neg(v)), 0, 0);
+    }
+    done[atomic_fetch_add_explicit(&head.n_done, 1, memory_order_relaxed)] = o;
+}
+
+kernel void duo_end(device GHead& head [[buffer(11)]],
+                    device const GQueue& now [[buffer(24)]],
+                    uint gid [[thread_position_in_grid]]) {
+    head.waiting = atomic_load_explicit(&now.n, memory_order_relaxed);
+}

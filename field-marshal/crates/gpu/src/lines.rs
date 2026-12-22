@@ -6,30 +6,30 @@
 use crate::last::LastGpu;
 use crate::*;
 
-const B_MISS_STATES: i32 = 4;
-const B_MISS_FLIGHTS: i32 = 6;
-const B_LIM: i32 = 15;
-const B_NODES: i32 = 16;
-const B_CODES: i32 = 17;
-const B_LINES: i32 = 18;
-const B_CELL_LINE: i32 = 19;
-const B_CELLS: i32 = 20;
-const B_WINS: i32 = 21;
-const B_AROUND: i32 = 22;
-const B_REACH: i32 = 23;
-const B_LEGS: i32 = 24;
-const B_LAST: i32 = 25;
-const B_COUNT: i32 = 26;
-const B_MISSES: i32 = 27;
-const B_STATES: i32 = 28;
-const B_FLIGHTS: i32 = 29;
-const B_NEAR: i32 = 30;
-const B_BASES: i32 = 7;
-const B_BASE_LINE: i32 = 10;
-const B_KINDS: i32 = 11;
-const B_STANDS: i32 = 12;
-const B_SLOTS: i32 = 13;
-const B_TO_PLAY: i32 = 14;
+pub(crate) const B_MISS_STATES: i32 = 4;
+pub(crate) const B_MISS_FLIGHTS: i32 = 6;
+pub(crate) const B_LIM: i32 = 15;
+pub(crate) const B_NODES: i32 = 16;
+pub(crate) const B_CODES: i32 = 17;
+pub(crate) const B_LINES: i32 = 18;
+pub(crate) const B_CELL_LINE: i32 = 19;
+pub(crate) const B_CELLS: i32 = 20;
+pub(crate) const B_WINS: i32 = 21;
+pub(crate) const B_AROUND: i32 = 22;
+pub(crate) const B_REACH: i32 = 23;
+pub(crate) const B_LEGS: i32 = 24;
+pub(crate) const B_LAST: i32 = 25;
+pub(crate) const B_COUNT: i32 = 26;
+pub(crate) const B_MISSES: i32 = 27;
+pub(crate) const B_STATES: i32 = 28;
+pub(crate) const B_FLIGHTS: i32 = 29;
+pub(crate) const B_NEAR: i32 = 30;
+pub(crate) const B_BASES: i32 = 7;
+pub(crate) const B_BASE_LINE: i32 = 10;
+pub(crate) const B_KINDS: i32 = 11;
+pub(crate) const B_STANDS: i32 = 12;
+pub(crate) const B_SLOTS: i32 = 13;
+pub(crate) const B_TO_PLAY: i32 = 14;
 const K_LINES: u32 = 3;
 const K_BODIES: u32 = 4;
 const K_SHOTS: u32 = 5;
@@ -37,7 +37,7 @@ const K_CLEAR: u32 = 6;
 const K_SAME: u32 = 7;
 const K_GROUPS: u32 = 8;
 /// bytes of a `GBase`
-const BASE: usize = 30;
+pub(crate) const BASE: usize = 30;
 
 /// `marshal::window::Window` for the GPU.
 #[repr(C)]
@@ -63,16 +63,16 @@ const _: () = assert!(std::mem::size_of::<GWin>() == 104);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct GNode {
-    world_x: u32,
-    pad: u32,
-    codes: [u32; 2],
-    n: [u32; 2],
-    nb: [u32; 2],
+pub(crate) struct GNode {
+    pub world_x: u32,
+    pub pad: u32,
+    pub codes: [u32; 2],
+    pub n: [u32; 2],
+    pub nb: [u32; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct GLine {
+pub(crate) struct GLine {
     node: u32,
     first: u32,
     turn: u32,
@@ -298,7 +298,7 @@ impl LastGpu {
         self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, keys_only as u32]);
         let stands = self.buf_of::<u32>(slot, B_STANDS, n as usize);
         let to_play = self.buf_of::<u32>(slot, B_TO_PLAY, n as usize);
-        let count = self.buf_of::<u32>(slot, B_COUNT, 64);
+        let count = self.buf_of::<u32>(slot, B_COUNT, 96);
         count.fill(0);
         let mut runs = Vec::new();
         if fold {

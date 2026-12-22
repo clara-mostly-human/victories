@@ -18,6 +18,10 @@ struct Trip {
     uint cap_need, need_mask;
     atomic_uint n_hard;
     uint g_any[3], g_hard[3], listed;
+    // (what `duo.metal` counts in a round)
+    atomic_uint n_cells, n_lines, n_base, n_slots, n_ready;
+    uint cap_cells;
+    uint g_lay[3], g_lines[3], g_base[3], g_cells[3], g_slots[3], g_ready[3];
 };
 struct GSide {
     ulong key;   // (with the other two mixed in, so that one half written is none)

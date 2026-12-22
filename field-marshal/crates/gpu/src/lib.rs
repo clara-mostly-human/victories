@@ -21,6 +21,7 @@ use victris_engine::state::*;
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State, TickSummary};
 
+pub mod duo;
 pub mod last;
 pub mod lines;
 pub mod pool;
