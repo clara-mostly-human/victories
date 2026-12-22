@@ -17,6 +17,13 @@ kernel void f_step(TABLES, ASKS, device GPos* pos [[buffer(14)]], device GGot* g
     got[at].name = name_of(s);
 #endif
 }
+// Two batches side by side may write to one board's place at once, or one while the other reads it. So the last two of a board's
+// numbers, which mean nothing, hold a sum over the others and its name: a board that is half one and half another does not count.
+inline uint kept_word(uint i, uint w) {
+    w = (w ^ (i + 1) * 0x9e3779b1u) * 0x85ebca77u;
+    return (w ^ w >> 15) * 0xc2b2ae35u;
+}
+inline uint kept_sum(uint sum, uint a, uint b, float v) { return kept_word(a, sum) ^ kept_word(b, as_type<uint>(v)); }
 kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buffer(16)]], device const half* kept [[buffer(17)]], device float* out [[buffer(29)]], device const GPos* pos [[buffer(14)]], uint v [[thread_position_in_grid]]) {
     if (v / 2 >= value >> 16) return;
     WORLD;
@@ -32,12 +39,23 @@ kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buff
         seen[v].b = k.b;
         uint at = k.a & (KNOWN - 1);
         GKnown e = known[at];
-        if (e.a == k.a && e.b == k.b && e.now != 0) {
+        ushort4 from[OUT / 4];
+        EACH for (uint i = 0; i < OUT / 4; i++) from[i] = ushort4(((device const packed_ushort4*)(kept + at * OUT))[i]);
+        bool there = e.a == k.a && e.b == k.b && e.now != 0;
+#if SIDE
+        uint sum = 0;
+        EACH for (uint i = 0; i < OUT / 4; i++) {
+            uint2 w = as_type<uint2>(from[i]);
+            sum += kept_word(2 * i, w.x) + (i + 1 < OUT / 4 ? kept_word(2 * i + 1, w.y) : 0);
+        }
+        there = there && as_type<uint2>(from[OUT / 4 - 1]).y == kept_sum(sum, e.a, e.b, e.v);
+#endif
+        if (there) {
             // (`third` writes whole tiles, which end before the last rows)
             row = NV + TILE - 1 - aadd(&f.had, 1);
             seen[v].row = row;
+            EACH for (uint i = 0; i < OUT / 4; i++) ((device packed_float4*)(out + row * OUT))[i] = packed_float4(float4(as_type<half4>(from[i])));
             out[row * OUT] = e.v;
-            for (uint i = 1; i < OUT; i++) out[row * OUT + i] = kept[at * OUT + i];
             return;
         }
         row = aadd(&f.n, 1);
@@ -72,12 +90,21 @@ kernel void f_learn(TABLES, constant GAims& aim [[buffer(9)]], constant GCfg& cf
         // new: it is known from now on. (One view of a batch at most writes to a place, the first that comes there.)
         uint at = seen[v].a & (KNOWN - 1);
         if (simd_broadcast_first(m == 0 && aswap(&known[at].now, fr.now) != fr.now ? 1u : 0u) != 0) {
-            if (m == 0) {
-                known[at].a = seen[v].a;
-                known[at].b = seen[v].b;
-                known[at].v = out[row * OUT];
+            GName k = {seen[v].a, seen[v].b};
+            float score = out[row * OUT];
+            uint sum = 0;
+            for (uint i = m; i < OUT / 2 - 1; i += 32) {
+                uint w = as_type<uint>(half2(half(out[row * OUT + 2 * i]), half(out[row * OUT + 2 * i + 1])));
+                ((device uint*)(kept + at * OUT))[i] = w;
+                sum += kept_word(i, w);
             }
-            for (uint i = m; i < OUT; i += 32) kept[at * OUT + i] = (half)out[row * OUT + i];
+            sum = simd_sum(sum);
+            if (m == 0) {
+                known[at].a = k.a;
+                known[at].b = k.b;
+                known[at].v = score;
+                ((device uint*)(kept + at * OUT))[OUT / 2 - 1] = kept_sum(sum, k.a, k.b, score);
+            }
         }
     }
     if (from + TURNS_MAX > (part + 1) * PART_LEN(cfg.max_acts)) return;

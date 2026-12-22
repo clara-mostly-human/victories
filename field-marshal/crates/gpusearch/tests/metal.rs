@@ -105,7 +105,7 @@ fn check(side: bool) {
         }
         let spared = f.chip.spared();
         println!("{}: {:.0}% of the boards were known to the network", maps[m], 100.0 * spared);
-        assert!(side || spared > 0.02, "{}: next to no board skipped the network", maps[m]);
+        assert!(spared > 0.02, "{}: next to no board skipped the network", maps[m]);
         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);
         assert!(worst[0] < 0.01 && worst[1] < 0.01, "{}: values off by up to {}, shares by {}", maps[m], worst[0], worst[1]);
         // all ways to a position share it, by the names that the GPU gives them
