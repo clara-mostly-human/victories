@@ -495,6 +495,78 @@ impl Store {
         self.runs.iter().rev().find_map(|r| r.find(&want))
     }
 
+    /// Where its answers are, for lookups that are nearly all misses. Reads all of the files, so
+    /// that they are in the computer's memory (its page cache) when the first lookup comes.
+    pub fn table(&self) -> io::Result<Table> {
+        let mut at: Vec<(u128, u32)> = Vec::new();
+        for r in &self.runs {
+            let mut buf = vec![0u8; (1 << 20) / RECORD * RECORD];
+            let mut more = false;
+            let mut i = 0;
+            while i < r.count {
+                let n = (buf.len() / RECORD).min(r.count - i);
+                r.file.read_exact_at(&mut buf[..n * RECORD], (16 + i * RECORD) as u64)?;
+                for (j, rec) in buf[..n * RECORD].chunks_exact(RECORD).enumerate() {
+                    // (the further records of an answer come right after its first)
+                    if !more {
+                        at.push((u128::from_be_bytes(rec[..16].try_into().unwrap()), (i + j) as u32));
+                    }
+                    more = rec[17] & 0x80 != 0;
+                }
+                i += n;
+            }
+        }
+        at.extend(self.new.keys().map(|k| (*k, 0)));
+        Ok(Table::of(&at, self.runs.len() == 1 && self.new.is_empty()))
+    }
+
+    /// `get` for a fingerprint that `table` says may be there.
+    pub fn get_at(&self, table: &Table, key: u128) -> Option<Answer> {
+        if !table.whole {
+            return self.get(key);
+        }
+        let (run, want) = (&self.runs[0], key.to_be_bytes());
+        let mut buf = [0u8; 8 * RECORD];
+        for i in table.places(key) {
+            let mut i = i as usize;
+            let n = (run.count - i).min(8);
+            // a read that fails is a miss: the situation is then solved, never answered wrongly
+            run.file.read_exact_at(&mut buf[..n * RECORD], (16 + i * RECORD) as u64).ok()?;
+            if buf[..16] != want {
+                continue;
+            }
+            let (mut a, mut more) = Answer::read(&buf[..RECORD]);
+            let mut long = Vec::new();
+            let mut part = &buf[RECORD..n * RECORD];
+            let mut j = 1u128;
+            i += n;
+            while more {
+                if part.is_empty() {
+                    let n = (run.count - i).min(256);
+                    long.resize(n * RECORD, 0);
+                    if n == 0 || run.file.read_exact_at(&mut long, (16 + i * RECORD) as u64).is_err() {
+                        a.cut = true;
+                        break;
+                    }
+                    i += n;
+                    part = &long;
+                }
+                let (rec, rest) = part.split_at(RECORD);
+                if rec[..16] != key.wrapping_add(j).to_be_bytes() {
+                    a.cut = true;
+                    break;
+                }
+                let (next, m) = Answer::read(rec);
+                a.moves.extend(next.moves);
+                more = m;
+                part = rest;
+                j += 1;
+            }
+            return Some(a);
+        }
+        None
+    }
+
     /// Whether this fingerprint has an answer.
     pub fn has(&self, key: u128) -> bool {
         self.find(key).is_some()
@@ -622,6 +694,56 @@ impl Store {
     }
 }
 
+/// Which fingerprints have an answer, kept in memory (`Store::table`): 19 to 38 bits an answer
+/// that nearly every miss is told by, and a place for each answer's first record.
+pub struct Table {
+    /// a word by the fingerprint's first bits, four bits of it by its next
+    bits: Vec<u64>,
+    shift: u32,
+    /// part of the fingerprint << 32 | number of its record + 1; 0: free. One after another from
+    /// the place the fingerprint says
+    at: Vec<u64>,
+    /// the numbers are those of the store's one file (else only `may` can be used)
+    whole: bool,
+}
+
+impl Table {
+    fn of(all: &[(u128, u32)], whole: bool) -> Table {
+        // (at least 16 bits and two places for each answer)
+        let words = (all.len() / 4).next_power_of_two().max(64);
+        let mut t = Table { bits: vec![0; words], shift: 64 - words.trailing_zeros(), at: vec![0; words * 8], whole };
+        for (k, i) in all {
+            let (w, m) = t.word(*k);
+            t.bits[w] |= m;
+            let mut p = *k as u64 as usize & (t.at.len() - 1);
+            while t.at[p] != 0 {
+                p = (p + 1) & (t.at.len() - 1);
+            }
+            t.at[p] = (*k as u64) & 0xFFFF_FFFF_0000_0000 | (*i as u64 + 1);
+        }
+        t
+    }
+
+    #[inline]
+    fn word(&self, key: u128) -> (usize, u64) {
+        let h = (key >> 64) as u64;
+        (((h >> self.shift) as usize) & (self.bits.len() - 1), 1 << (h & 63) | 1 << (h >> 6 & 63) | 1 << (h >> 12 & 63) | 1 << (h >> 18 & 63))
+    }
+
+    /// False: no answer under this fingerprint.
+    #[inline]
+    pub fn may(&self, key: u128) -> bool {
+        let (w, m) = self.word(key);
+        self.bits[w] & m == m
+    }
+
+    /// The numbers of the records that can be the first under this fingerprint.
+    fn places(&self, key: u128) -> impl Iterator<Item = u32> + '_ {
+        let of = key as u64;
+        (0..self.at.len()).map(move |i| self.at[(of as usize + i) & (self.at.len() - 1)]).take_while(|v| *v != 0).filter(move |v| (*v ^ of) >> 32 == 0).map(|v| v as u32 - 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,12 +774,16 @@ mod tests {
         let path = std::env::temp_dir().join(format!("long-{}.store", std::process::id()));
         let long = Answer { depth: 5, worth: 0.0, moves: (0..1500u32).map(|i| (i, if i == 0 { 1.0 } else { 0.0 })).collect(), cut: false, sure: Sure::Listed, kill: false };
         let short = Answer { depth: 5, worth: 2.0, moves: vec![(7, 1.0)], cut: false, sure: Sure::Unknown, kill: true };
-        let key = |i: u128| i << 64 | 99;
+        let key = |i: u128| i << 116 | (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as u128 * 77 << 20;
         let all: Vec<(u128, &Answer)> = (0..2000u128).map(|i| (key(i), if i % 700 == 300 { &long } else { &short })).collect();
         Store::write_all(&path, all.iter().copied()).unwrap();
         let s = Store::open(&path).unwrap();
+        let t = s.table().unwrap();
+        assert!((2000..4000u128).all(|i| s.get_at(&t, key(i)).is_none()));
         for (k, a) in &all {
-            assert_eq!(s.get(*k).as_ref(), Some(*a), "answer {}", k >> 64);
+            assert!(t.may(*k));
+            assert_eq!(s.get_at(&t, *k).as_ref(), Some(*a), "answer {}", k >> 116);
+            assert_eq!(s.get(*k).as_ref(), Some(*a), "answer {}", k >> 116);
         }
         assert!(s.get(key(5) + 1).is_none() && s.get(3).is_none() && s.get(u128::MAX).is_none());
         std::fs::remove_file(&path).unwrap();

@@ -59,6 +59,10 @@ struct Counts {
     /// live solves by the ticks the exact solver got to beside them, and how many turns it changed
     exact: BTreeMap<u32, u64>,
     changed: u64,
+    /// `guide`, a tick each: length of a line, share past 5 ticks, turns left of ours and theirs, all of them;
+    /// and positions inside the tree by ticks ahead: looked up, found, solved
+    guided: Vec<[f64; 6]>,
+    inside: [[u64; 16]; 3],
     /// offline only: in sight, but the believed position is another than the true one
     wrong: [u64; 2],
 }
@@ -94,13 +98,70 @@ pub fn line() -> Option<String> {
     if !c.exact.is_empty() {
         out += &format!("  the exact solver beside them got to (ticks: solves) {:?} and changed {} turns\n", c.exact, c.changed);
     }
+    if !c.guided.is_empty() {
+        let n = c.guided.len() as f64;
+        let mean = |k: usize| c.guided.iter().map(|g| g[k]).sum::<f64>() / n;
+        let mid = |k: usize| {
+            let mut l: Vec<f64> = c.guided.iter().map(|g| g[k]).collect();
+            l.sort_by(f64::total_cmp);
+            l[l.len() / 2]
+        };
+        out += &format!("  searches with the solver beside them: {n}; a line {:.2} ticks on average, {:.0}% of them past 5; turns left ours {} of {} in the middle, theirs {} of {}\n", mean(0), 100.0 * mean(1), mid(2), mid(4), mid(3), mid(5));
+        for (k, name) in ["looked up", "found in the store", "solved"].iter().enumerate() {
+            out += &format!("  positions inside the search {name}, a move, by ticks ahead: {}\n", c.inside[k][1..13].iter().map(|v| format!("{:.2}", *v as f64 / n)).collect::<Vec<_>>().join(" "));
+        }
+    }
     out += &format!("  turns refused because the solver showed they lose hp: {}; in sight, {} of {} believed positions were not the true one", c.refused, c.wrong[0], c.wrong[1]);
     Some(out)
+}
+
+thread_local! {
+    /// `store_miss` "guide": what is to be written of the tick the search is deciding, and by what
+    /// name it is counted
+    static PENDING: std::cell::RefCell<Option<(serde_json::Value, String)>> = const { std::cell::RefCell::new(None) };
+    /// the turns the store left us for it, all of them equally good
+    static AMONG: std::cell::RefCell<Option<Vec<RawTurn>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The turns the search has to choose among at the root, where the store has named them.
+pub fn among() -> Option<Vec<RawTurn>> {
+    AMONG.with(|a| a.borrow_mut().take())
+}
+
+/// A tick the search decided with the solver beside it (`guide`): counted, and what it did kept.
+fn guided(t: &Tracker, s: &State, pb: &Playbook, mut line: serde_json::Value, name: String) {
+    crate::policy::LAST_GUIDED.with(|l| {
+        let Some(g) = l.borrow_mut().take() else { return };
+        let (lines, depth) = g.depth();
+        let past: u64 = g.lengths.iter().skip(6).sum();
+        line["lines"] = json!(lines);
+        line["depth"] = json!((depth * 100.0).round() / 100.0);
+        line["past5"] = json!((past as f64 / lines.max(1) as f64 * 1e3).round() / 1e3);
+        let Some(k) = g.said else { return };
+        line["root"] = json!(k.root.iter().map(|r| json!([r.ticks, r.at.round(), r.of, r.left, (r.worth * 1e3).round() / 1e3])).collect::<Vec<_>>());
+        line["found"] = json!(g.found);
+        line["solved"] = json!(k.solved);
+        count(|c| {
+            *c.exact.entry(k.root.last().map_or(0, |r| r.ticks)).or_default() += 1;
+            c.guided.push([depth, past as f64 / lines.max(1) as f64, k.root.last().map_or(0, |r| r.left[0]) as f64, k.root.last().map_or(0, |r| r.left[1]) as f64, k.root.last().map_or(0, |r| r.of[0]) as f64, k.root.last().map_or(0, |r| r.of[1]) as f64]);
+            for i in 0..16 {
+                c.inside[0][i] += g.found[i][0];
+                c.inside[1][i] += g.found[i][1];
+                c.inside[2][i] += k.solved[i] as u64;
+            }
+        });
+    });
+    count(|c| *c.by.entry(name).or_default() += 1);
+    tell(t, s, pb, line);
 }
 
 /// A tick the learned search or a hand rule decided: with the opponent out of sight, or where
 /// nothing here had an answer.
 pub fn others(t: &Tracker, s: &State, seen: bool, note: &str, pb: &Playbook) {
+    AMONG.with(|a| a.borrow_mut().take());
+    if let Some((line, name)) = PENDING.with(|p| p.borrow_mut().take()) {
+        return guided(t, s, pb, line, name);
+    }
     count(|c| *c.by.entry(format!("{}{note}", if seen { "in sight, search: " } else { "hidden: " })).or_default() += 1);
     tell(t, s, pb, json!({ "by": if seen { "search" } else { "hidden" }, "note": note }));
 }
@@ -120,7 +181,7 @@ fn tell(t: &Tracker, s: &State, pb: &Playbook, mut line: serde_json::Value) {
 }
 
 /// The stores this process has open, by path and depths.
-fn book(pb: &Playbook) -> Option<&'static Book> {
+pub fn book(pb: &Playbook) -> Option<&'static Book> {
     type Kept = HashMap<(String, u32, u32), Option<&'static Book>>;
     static ALL: Mutex<Option<Kept>> = Mutex::new(None);
     if pb.store_path.is_empty() {
@@ -275,6 +336,32 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
         (Some(f), None) => expected(&f.mix, &[]),
         (None, None) => Vec::new(),
     };
+    if pb.store_miss == "guide" {
+        let (note, among) = match found.as_ref().map(|f| f.choice()) {
+            Some(Choice::Drawn) => {
+                let f = found?;
+                count(|c| *c.by.entry(format!("in sight, store: {} ticks", f.depth)).or_default() += 1);
+                tell(t, s, pb, json!({ "by": "store", "d": f.depth, "worth": f.worth }));
+                return Some(Play { turn: f.draw(u), worth: f.worth as f64, note: "store", reads: 0, theirs: theirs(None) });
+            }
+            Some(Choice::Among(l)) => ("store-equal", Some(l)),
+            Some(Choice::Free { .. }) => ("store-free", None),
+            None => ("solve", None),
+        };
+        let mut line = json!({ "by": note });
+        match &found {
+            Some(f) => (line["d"], line["worth"]) = (json!(f.depth), json!(f.worth)),
+            None if !pb.store_misses.is_empty() => {
+                line["state"] = crate::situation::to_json(e, s);
+                line["key"] = json!(store.map(|b| b.keys(e, s, me)).unwrap_or_default().first().map(|k| format!("{:032x}", k.1)));
+            }
+            None => {}
+        }
+        let name = if let Some(f) = &found { format!("in sight, {note}: {} ticks", f.depth) } else { "in sight, solver and search".into() };
+        AMONG.with(|a| *a.borrow_mut() = among);
+        PENDING.with(|p| *p.borrow_mut() = Some((line, name)));
+        return None;
+    }
     if let Some(f) = found {
         let (among, note) = match f.choice() {
             Choice::Drawn => (None, "store"),

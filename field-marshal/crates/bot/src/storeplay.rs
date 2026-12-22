@@ -186,6 +186,40 @@ pub mod solver {
         comparing: bool,
     }
 
+    /// `Live::judge` for one fighter.
+    #[derive(Default, Clone, Debug)]
+    pub struct Judged {
+        /// for each turn asked about, whether it stands
+        pub open: Vec<bool>,
+        /// turns that were not asked about and belong to them
+        pub more: Vec<RawTurn>,
+        /// of those standing: how many hold against whatever the other plays, and how many are
+        /// there only as the answer to a turn of the other
+        pub sure: usize,
+        pub answers: Vec<RawTurn>,
+        /// (of the first) the time the two parts took
+        pub secs: [f64; 2],
+    }
+
+    impl Judged {
+        /// Lets `t` stand as the answer to a turn of the other.
+        fn join(&mut self, list: &[RawTurn], t: RawTurn) {
+            let new = match list.iter().position(|q| *q == t) {
+                Some(k) => !std::mem::replace(&mut self.open[k], true),
+                None => {
+                    let new = !self.more.contains(&t);
+                    if new {
+                        self.more.push(t);
+                    }
+                    new
+                }
+            };
+            if new {
+                self.answers.push(t);
+            }
+        }
+    }
+
     pub struct Solved {
         pub depth: u32,
         pub worth: f64,
@@ -268,14 +302,186 @@ pub mod solver {
             Some(true)
         }
 
+        /// Does fighter `seat`'s turn `t` make sure of the worth over `d` ticks by itself, whatever
+        /// the other plays (`v`: the worth to the one this was made for)? None: not settled in time.
+        pub fn makes_sure(&mut self, seat: usize, t: RawTurn, d: u32, v: f64) -> Option<bool> {
+            let (c, s) = (&mut self.c, self.s);
+            c.depth = d;
+            let need = if seat == c.x { v } else { -v } - SAME;
+            let here = lead(&s, seat);
+            let mut theirs = Vec::with_capacity(256);
+            turns(c.e, &s, 1 - seat, d, &mut theirs);
+            let mut met: Vec<(i32, State)> = theirs
+                .iter()
+                .map(|o| {
+                    let st = if seat == c.x { step(c, &s, t, *o) } else { step(c, &s, *o, t) };
+                    (lead(&st, seat) - here, st)
+                })
+                .collect();
+            // the replies that hurt at once first: most turns that fail fail against those
+            met.sort_by_key(|m| m.0);
+            for (g, st) in &met {
+                let want = need - *g as f64;
+                if d == 1 {
+                    if want > 0.0 {
+                        return Some(false);
+                    }
+                    continue;
+                }
+                let low = (want - 1e-6).ceil() as i32;
+                if pure(c, seat, st, d - 1, low - 1, low) >= low && !c.stop {
+                    continue;
+                }
+                let u = value(c, st, d - 1);
+                if c.stop {
+                    return None;
+                }
+                if (if seat == c.x { u } else { -u }) < want {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+
+        /// The best mixes of both over `d` ticks (ours first), after `worth(d)`.
+        pub fn best(&self, d: u32) -> Option<[Vec<(RawTurn, f32)>; 2]> {
+            let n = self.c.memo.get(&key(&self.s, d))?;
+            (!n.xs.is_empty() && !n.ys.is_empty()).then(|| [n.xs.clone(), n.ys.clone()])
+        }
+
         /// What `t` gives up over `d` ticks against best play (after `solve` to `d`, its worth `v`).
         pub fn gives_up(&mut self, d: u32, t: RawTurn, v: f64) -> Option<f64> {
             self.c.depth = d;
             gives_up(&mut self.c, &self.s, d, t, v)
         }
 
+        /// The same solver on another position of the same game, seen by the same fighter: what was
+        /// found so far stays.
+        pub fn turn_to(&mut self, s: &State) {
+            self.s = *s;
+            self.comparing = false;
+        }
+
+        /// The worth over `d` ticks, with the best mixes of both kept for `judge`.
+        pub fn worth(&mut self, d: u32) -> Option<f64> {
+            let k = key(&self.s, d);
+            // (met on the way to another position: only its worth was kept)
+            if self.c.memo.get(&k).is_some_and(|n| n.xs.is_empty() || n.ys.is_empty()) {
+                self.c.memo.remove(&k);
+            }
+            self.c.depth = d;
+            let v = value(&mut self.c, &self.s, d);
+            (!self.c.stop).then_some(v)
+        }
+
+        /// For both fighters (ours first) which of the turns `lists` are as good over `d` ticks as
+        /// the best, or give up no more than `margin` hp against the other's best mix (`v`: the
+        /// worth, from `worth(d)`; `d` is 3 or more). With them, turns worth looking at that are not in the
+        /// lists: those of the best mixes, and the answers that make a turn left standing cost
+        /// more than the margin after all. None: not finished in time.
+        /// `before`: the word on the same turns over a tick less. What it ruled out stays out and
+        /// the answers it found stay, so that only the turns left are asked about.
+        pub fn judge(&mut self, d: u32, v: f64, lists: [&[RawTurn]; 2], margin: f64, before: Option<&[Judged; 2]>) -> Option<[Judged; 2]> {
+            let (c, s) = (&mut self.c, self.s);
+            c.depth = d;
+            let node = c.memo.get(&key(&s, d))?;
+            let played = [node.xs.clone(), node.ys.clone()];
+            // the turns of the solver's own list, those asked about and those of the best mixes
+            let mut side = [listed(c.e, &s, c.x, d), listed(c.e, &s, 1 - c.x, d)];
+            let own = [side[0].turns.len(), side[1].turns.len()];
+            let mut at: [Vec<usize>; 2] = Default::default();
+            for z in 0..2 {
+                let mut all: Vec<RawTurn> = Vec::new();
+                for t in lists[z].iter().chain(played[z].iter().map(|m| &m.0)) {
+                    let i = side[z].find(t).or_else(|| all.iter().position(|q| q == t).map(|i| own[z] + i)).unwrap_or_else(|| {
+                        all.push(*t);
+                        own[z] + all.len() - 1
+                    });
+                    at[z].push(i);
+                }
+                if !all.is_empty() {
+                    side[z] = std::rc::Rc::new(Listed::new(c.e, side[z].turns.iter().copied().chain(all).collect()));
+                }
+            }
+            let turns = [&side[0].turns[..], &side[1].turns[..]];
+            let mut kids = Kids::new(c, &s, side.clone(), d);
+            let late = |c: &Ctx| c.stop || c.t0.elapsed().as_secs_f64() > c.budget;
+            let mut out: [Judged; 2] = Default::default();
+            let from = Instant::now();
+            for z in 0..2 {
+                let me = if z == 0 { c.x } else { 1 - c.x };
+                let worth = if z == 0 { v } else { -v };
+                let all: f64 = played[1 - z].iter().map(|m| m.1 as f64).sum();
+                let mix: Vec<(f64, usize)> = played[1 - z].iter().zip(&at[1 - z][lists[1 - z].len()..]).map(|(m, i)| (m.1 as f64 / all, *i)).collect();
+                // (for a single answer it is enough to ask on which side of the margin it is)
+                let how = if mix.len() == 1 { Try::Limits } else { Try::Worths };
+                for (n, q) in at[z].iter().enumerate() {
+                    if n < lists[z].len() && before.is_some_and(|b| b[z].open.get(n) == Some(&false)) && !played[z].iter().any(|m| m.0 == lists[z][n]) {
+                        out[z].open.push(false);
+                        continue;
+                    }
+                    let on: Vec<(f64, usize, usize)> = mix.iter().map(|(w, a)| if z == 0 { (*w, *q, *a) } else { (*w, *a, *q) }).collect();
+                    let mut rests = [Why::of(d), Why::of(d)];
+                    let open = n >= lists[z].len() || beats_kids(c, &s, turns, &mut kids, me, &on, worth - margin - SAME, how, &mut rests).is_some();
+                    if late(c) {
+                        return None;
+                    }
+                    if n < lists[z].len() {
+                        out[z].open.push(open);
+                    } else if !lists[z].contains(&turns[z][*q]) && !out[z].more.contains(&turns[z][*q]) {
+                        out[z].more.push(turns[z][*q]);
+                    }
+                }
+            }
+            out[0].secs[0] = from.elapsed().as_secs_f64();
+            if let Some(b) = before {
+                for z in 0..2 {
+                    for t in &b[z].answers {
+                        out[z].join(lists[z], *t);
+                    }
+                }
+                return Some(out);
+            }
+            // what makes a turn left standing cost more than the margin, where the other's best mix does not
+            for z in 0..2 {
+                let other = if z == 0 { 1 - c.x } else { c.x };
+                let worth = if z == 0 { v } else { -v };
+                let mut answers: Vec<usize> = (0..turns[1 - z].len()).collect();
+                let open: Vec<usize> = at[z].iter().enumerate().filter(|(n, _)| out[z].open.get(*n).copied().unwrap_or(true)).map(|(_, q)| *q).collect();
+                for q in open {
+                    let mut by = None;
+                    for (i, a) in answers.iter().enumerate() {
+                        let on = [if z == 0 { (1.0, q, *a) } else { (1.0, *a, q) }];
+                        let mut rests = [Why::of(d), Why::of(d)];
+                        let better = beats_kids(c, &s, turns, &mut kids, other, &on, margin - worth + SAME, Try::Limits, &mut rests).is_some();
+                        if late(c) {
+                            return None;
+                        }
+                        if better {
+                            by = Some(i);
+                            break;
+                        }
+                    }
+                    let Some(i) = by else {
+                        out[z].sure += 1;
+                        continue;
+                    };
+                    let t = turns[1 - z][answers[i]];
+                    answers[..=i].rotate_right(1);
+                    out[1 - z].join(lists[1 - z], t);
+                }
+            }
+            out[0].secs[1] = from.elapsed().as_secs_f64() - out[0].secs[0];
+            Some(out)
+        }
+
         pub fn stopped(&self) -> bool {
             self.c.stop
+        }
+
+        /// Its tables hold as much as they may: it has to start afresh.
+        pub fn full(&self) -> bool {
+            self.c.memo.len() + self.c.pure[0].len() + self.c.pure[1].len() > self.c.max_entries / 2
         }
 
         /// The answers found on the way, for a store: fingerprint and answer.

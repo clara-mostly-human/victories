@@ -500,6 +500,20 @@ pub struct Playbook {
     /// up more than `store_check_hp` there makes way for the next best. 0: off.
     pub store_check_ticks: u32,
     pub store_check_hp: f64,
+    /// `store_miss` "guide" (`guide`): the exact solver works beside the learned search on this many
+    /// of `tree_pv_threads`, over up to `store_guide_ticks` ticks, and the search keeps to the turns
+    /// of both sides that give up no more than `store_guide_hp`. Positions inside the tree are
+    /// asked about once `store_guide_lines` lines ran through them.
+    pub store_guide: u32,
+    pub store_guide_ticks: u32,
+    pub store_guide_hp: f64,
+    pub store_guide_lines: u32,
+    /// the solved ticks after the root's are played as solved, by both (`guide::How::line`)
+    pub store_guide_line: bool,
+    /// where the solver's answers of a move and the positions the search spent most lines on are
+    /// written, a line each ("": nowhere; `gather`)
+    pub store_found: String,
+    pub store_busy: String,
     /// "store": the answer is played as it is; "net": the learned search's own turn instead where
     /// it is for certain exactly as good over the answer's ticks
     pub store_ties: String,
@@ -746,6 +760,13 @@ impl Default for Playbook {
             store_live_ticks: 3,
             store_check_ticks: 0,
             store_check_hp: 2.0,
+            store_guide: 0,
+            store_guide_ticks: 5,
+            store_guide_hp: 2.0,
+            store_guide_lines: 32,
+            store_guide_line: false,
+            store_found: String::new(),
+            store_busy: String::new(),
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
@@ -943,7 +964,7 @@ impl Playbook {
         if let Some(x) = v.get("store_play").and_then(Value::as_bool) {
             p.store_play = x;
         }
-        for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
+        for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_found", &mut p.store_found), ("store_busy", &mut p.store_busy), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
             if let Some(x) = v.get(name).and_then(Value::as_str) {
                 *to = x.to_string();
             }
@@ -959,6 +980,17 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
             p.store_check_ticks = x.min(7) as u32;
+        }
+        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_lines", &mut p.store_guide_lines)] {
+            if let Some(x) = v.get(name).and_then(Value::as_u64) {
+                *to = x as u32;
+            }
+        }
+        if let Some(x) = v.get("store_guide_line").and_then(Value::as_bool) {
+            p.store_guide_line = x;
+        }
+        if let Some(x) = v.get("store_guide_hp").and_then(Value::as_f64) {
+            p.store_guide_hp = x.max(0.0);
         }
         if let Some(x) = v.get("store_check_hp").and_then(Value::as_f64) {
             p.store_check_hp = x.max(0.0);
@@ -2089,6 +2121,35 @@ pub struct RootSeen {
     pub earned: [Vec<(RawTurn, f32)>; 2],
 }
 
+/// Positions a move puts on the solving list at most, and the lines each needs.
+const BUSIEST: usize = 8;
+const BUSY: u32 = 1000;
+
+/// The latest search with the opponent in sight: what the solver beside it did, and how long its
+/// lines were (by ticks), for the logs.
+pub struct Guided {
+    pub said: Option<crate::guide::Said>,
+    pub lengths: Vec<u64>,
+    pub reused: u32,
+    /// positions held to a solver's word, and all in the tree
+    pub held: [usize; 2],
+    /// `Search::passed` and `Search::found`
+    pub passed: [[u64; 2]; 16],
+    pub found: [[u64; 2]; 16],
+}
+
+impl Guided {
+    /// Lines, and their length in ticks on average.
+    pub fn depth(&self) -> (u64, f64) {
+        let n: u64 = self.lengths.iter().sum();
+        (n, self.lengths.iter().enumerate().map(|(k, n)| k as f64 * *n as f64).sum::<f64>() / n.max(1) as f64)
+    }
+}
+
+thread_local! {
+    pub static LAST_GUIDED: std::cell::RefCell<Option<Guided>> = const { std::cell::RefCell::new(None) };
+}
+
 thread_local! {
     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
@@ -2127,7 +2188,7 @@ pub fn decide(t: &Tracker, view: &View, pb: &Playbook) -> Decision {
 fn store_decide(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
     let (Some(s), true) = (t.belief, t.belief.is_some_and(|s| s.fighters[t.me].state == FState::Idle)) else { return decide_inner(t, view, pb, started) };
     let truth = PV_TRUTH.with(|o| *o.borrow());
-    if pb.store_miss == "live" {
+    if pb.store_miss == "live" || pb.store_miss == "guide" {
         let play = view.enemy.as_ref().and_then(|_| crate::solvedplay::play(t, &s, pb, started, truth.as_ref()));
         let Some(p) = play else {
             let d = decide_inner(t, view, pb, started);
@@ -2391,9 +2452,19 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             // with `tree_pv_weigh`, that share of the lines (or of the time) is held back for it
             let hold = pb.tree_pv_weigh.clamp(0.0, 0.5);
             let (plain_iters, plain_until) = (((pb.tree_iters as f64) * (1.0 - hold)).round() as u32, ((deadline as f64) * (1.0 - hold)) as u64);
-            let threads = pb.tree_pv_threads.max(1) as usize;
+            // `store_guide`: the exact solver beside it, on some of its threads
+            let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide + 1).then(|| {
+                let end = started + std::time::Duration::from_millis(plain_until);
+                let among = crate::solvedplay::among();
+                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, started, end };
+                let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, how);
+                search.guide(b.guide.clone());
+                b
+            });
+            let was = search.depth_hist;
+            let threads = pb.tree_pv_threads.max(1) as usize - if beside.is_some() { pb.store_guide as usize } else { 0 };
             let mut done = 0u32;
-            let mut note = if big { "pv-gpu" } else { "pv" };
+            let mut note = if big { "pv-gpu" } else if beside.is_some() { "guided" } else { "pv" };
             let mut finished = false;
             if let Some(b) = &seat {
                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
@@ -2432,7 +2503,16 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
             }
             let root = search.root();
-            let Some((mut turn, _, mut q)) = root[me].iter().max_by_key(|a| a.1).copied() else { return idle };
+            // (a turn that joined the list after the solver's last word is not one it has settled)
+            let settled = search.settled(me);
+            let Some((mut turn, _, mut q)) = root[me].iter().enumerate().filter(|(i, _)| settled.as_ref().is_none_or(|l| l[*i])).map(|a| a.1).max_by_key(|a| a.1).copied() else { return idle };
+            let lengths: Vec<u64> = search.depth_hist.iter().zip(&was).map(|(a, b)| a - b).collect();
+            if !(pb.store_found.is_empty() && pb.store_busy.is_empty()) {
+                let settled = beside.as_ref().map(|b| b.said().settled).unwrap_or_default();
+                let busy = if pb.store_busy.is_empty() { Vec::new() } else { search.busiest(BUSIEST, BUSY) };
+                crate::gather::note(crate::gather::Move { e: crate::storeplay::solver::lasting(e), s, me, seed: t.seed, settled, busy, found_to: pb.store_found.clone(), busy_to: pb.store_busy.clone() });
+            }
+            LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: beside.as_ref().map(|b| b.said()), lengths, reused, held: search.held(), passed: search.passed, found: search.found }));
             if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
                 (turn, q) = (root[me][i].0, root[me][i].2);
             }

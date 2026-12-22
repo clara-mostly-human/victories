@@ -132,6 +132,119 @@ impl Act {
     pub fn turn(&self) -> RawTurn {
         RawTurn::unpack(self.code)
     }
+
+    /// Whether a solver has ruled the turn out (`Search::hold_to`): no line takes it any more.
+    #[inline]
+    fn shut(&self) -> bool {
+        self.w < 0.5 * SHUT
+    }
+
+    /// Lines through the turn; none for one that is ruled out.
+    #[inline]
+    fn lines(&self) -> u32 {
+        if self.shut() { 0 } else { self.n }
+    }
+
+    /// What those lines brought.
+    #[inline]
+    fn brought(&self) -> f32 {
+        if self.shut() { 0.0 } else { self.w }
+    }
+}
+
+/// The results of a turn that is ruled out: so low that it is never picked, whatever its share.
+/// (It stays in its list, since the positions under it are named by its place there.)
+const SHUT: f32 = -1e30;
+
+/// A turn as it was before a solver's word on it, and whether it was asked about.
+#[derive(Clone, Copy)]
+struct Was {
+    prior: f32,
+    n: u32,
+    w: f32,
+    ruled: bool,
+}
+
+/// A solver at work beside a search (`Search::guide`). The search says which positions many of its
+/// lines pass through (`Ask`), the solver which turns of them, of both fighters, are worth a line
+/// (`Told`), and the search keeps to those from then on. Nobody waits for the other.
+#[derive(Default)]
+pub struct Guide {
+    /// a position is asked about once this many lines ran through it, and again (with the lines it
+    /// has by then) each time they have grown eightfold; those further from the root than `deep` ticks are not
+    pub least: u32,
+    pub deep: u32,
+    /// asked of every new position by the thread that reads it with the network: a stored answer,
+    /// with the ticks it was solved for
+    pub look: Option<Look>,
+    asks: std::sync::Mutex<Vec<Ask>>,
+    told: std::sync::Mutex<Vec<Told>>,
+    news: std::sync::atomic::AtomicUsize,
+    /// the turns of the root as they are now, and how often that list has changed
+    root: std::sync::Mutex<(u32, [Vec<RawTurn>; 2])>,
+}
+
+/// Looks a position up among the solved ones (`Guide::look`).
+pub type Look = Box<dyn Fn(&State) -> Option<(u32, [Keep; 2])> + Send + Sync>;
+
+/// A position the solver is asked about.
+pub struct Ask {
+    pub node: u32,
+    /// ticks below the root
+    pub ticks: u32,
+    pub lines: u32,
+    /// the position and the turns of both fighters there (only the first time)
+    pub at: Option<(std::sync::Arc<State>, [Vec<RawTurn>; 2])>,
+}
+
+/// The solver's word on a position.
+pub struct Told {
+    /// its place in the tree (0: the root)
+    pub node: u32,
+    /// ticks it was solved for: a deeper answer replaces another, a shallower one does not
+    pub ticks: u32,
+    /// per fighter
+    pub keep: [Keep; 2],
+    /// what holds at positions further on, by `same_position`: as soon as a line gets there
+    pub further: Vec<(u64, [Keep; 2])>,
+}
+
+/// What a solver leaves of one fighter's turns at a position.
+#[derive(Clone, Debug, Default)]
+pub enum Keep {
+    /// nothing is said of them
+    #[default]
+    All,
+    /// for the turns in the order they were given whether it is worth a line, and turns that were
+    /// not in the list and belong to it
+    Open(Vec<bool>, Vec<RawTurn>),
+    /// these alone, by the network's shares
+    Among(Vec<RawTurn>),
+    /// these alone, with their shares
+    Only(Vec<(RawTurn, f32)>),
+}
+
+impl Guide {
+    pub fn new(least: u32, deep: u32, look: Option<Look>) -> Guide {
+        Guide { least: least.max(1), deep, look, ..Default::default() }
+    }
+
+    /// The positions asked about since the last call.
+    pub fn asks(&self) -> Vec<Ask> {
+        std::mem::take(&mut *grab(&self.asks))
+    }
+
+    pub fn tell(&self, t: Told) {
+        let mut l = grab(&self.told);
+        l.push(t);
+        self.news.store(l.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The root's turns if that list has changed since it had the number `seen` (0 at first).
+    pub fn root(&self, seen: u32) -> Option<(u32, [Vec<RawTurn>; 2])> {
+        let r = grab(&self.root);
+        (r.0 != seen).then(|| (r.0, r.1.clone()))
+    }
 }
 
 struct Node {
@@ -159,12 +272,22 @@ struct Node {
     ways: u32,
     /// the number of the reading (`Reads`) its turn lists are made from, when `rest` is there but empty
     read: u32,
+    /// `Search::guide`: the lines it had when it was last asked about; the ticks it was solved for,
+    /// and its turns as they were before that
+    asked: u32,
+    held: u32,
+    was: Option<Box<[Vec<Was>; 2]>>,
 }
 
 impl Node {
     /// A new position whose reading is number `id` in `Reads`.
     fn read(g: [f32; 2], id: u32) -> Node {
-        Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(Box::default()), known: None, w: 0.0, key: 0, ways: 1, read: id }
+        Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(Box::default()), known: None, w: 0.0, key: 0, ways: 1, read: id, asked: 0, held: 0, was: None }
+    }
+
+    /// The lines through turns that are not ruled out.
+    fn kept(&self) -> u32 {
+        if self.was.is_some() { self.acts[0].iter().map(|a| a.lines()).sum() } else { self.n }
     }
 
     /// The mean result here, the network's own value counted as one line.
@@ -327,11 +450,11 @@ impl<'r> Batches<'r> {
             }
             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
             let child = if self.lazy {
-                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None, w: 0.0, key: 0, ways: 1, read: 0 }
+                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None, w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None }
             } else {
-                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None, w: 0.0, key: 0, ways: 1, read: 0 }
+                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None, w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None }
             };
-            seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
+            seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between, word: None });
         }
         let m = seen.len();
         grab(outs).append(&mut seen);
@@ -354,7 +477,7 @@ impl<'r> Batches<'r> {
         }
         e.step(&mut s, &job.pairs[1]);
         if let Some(v) = outcome(&s) {
-            grab(outs).push(Seen { line: job.line, key: job.key, value: v, child: None, between });
+            grab(outs).push(Seen { line: job.line, key: job.key, value: v, child: None, between, word: None });
             answered.fetch_add(1, SeqCst);
             return;
         }
@@ -454,6 +577,15 @@ pub struct Search<'a> {
     /// caller before a search from a new root (None: `Known::start`). A root kept from an
     /// earlier search keeps what was known along the line that led to it.
     pub root_known: Option<Known>,
+    /// a solver at work beside this search
+    guide: Option<std::sync::Arc<Guide>>,
+    /// with a solver beside it: lines that passed a position that many ticks ahead, all and those
+    /// where the position was held to its word (the last slot: that many and more)
+    pub passed: [[u64; 2]; 16],
+    /// new positions by ticks ahead, and those the store had (`Guide::look`)
+    pub found: [[u64; 2]; 16],
+    /// `Told::further`
+    further: HashMap<u64, [Keep; 2], BuildHasherDefault<KeyHasher>>,
 }
 
 /// A second network and the seat it gives the turn shares for.
@@ -635,7 +767,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new), w: 0.0, key: 0, ways: 1, read: 0 }
+    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new), w: 0.0, key: 0, ways: 1, read: 0, asked: 0, held: 0, was: None }
 }
 
 /// `sight_at` for a search on one thread: a position whose inputs were read lately is not read again, and `rest` stays empty
@@ -712,6 +844,14 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
         acts[f] = list;
     }
     acts
+}
+
+/// Both fighters' turns at `s` with the network's shares, as a search with `cfg` has them there.
+pub fn shares(e: &Engine, net: &PvNet, cfg: &PvConfig, s: &State) -> [Vec<(RawTurn, f32)>; 2] {
+    let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
+    let nd = sight_at(e, net, None, s, None, &mut x, &mut pass);
+    let rest = nd.rest.unwrap_or_default();
+    lists_at(e, net, None, s, cfg.even, aims(cfg, s), &rest, &mut pass, &mut buf).map(|l| l.iter().map(|a| (a.turn(), a.prior)).collect())
 }
 
 /// A root's lists made as wide as a root's are: from `even` of the shares spread evenly to `wide`.
@@ -808,6 +948,8 @@ struct Seen {
     value: f32,
     child: Option<Node>,
     between: Option<std::sync::Arc<State>>,
+    /// `Guide::look`
+    word: Option<(u32, [Keep; 2])>,
 }
 
 /// The lines under way while several threads search: each one's path so far (slots are used
@@ -825,7 +967,7 @@ struct Flight {
 }
 
 /// What a thread that does not own the tree does with a `Job`.
-fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aims, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
+fn work(e: &Engine, net: &PvNet, model: Model, look: Option<&Look>, root: &State, even: f32, aim: Aims, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
     let mut s = match &job.base {
         Some(state) => **state,
         None => *root,
@@ -836,9 +978,11 @@ fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aim
         between = Some(std::sync::Arc::new(s));
     }
     e.step(&mut s, &job.pairs[1]);
+    let mut word = None;
     let (value, child) = match outcome(&s) {
         Some(v) => (v, None),
         None => {
+            word = look.and_then(|l| l(&s));
             // the turn lists too, at once: this thread has the position and the time, and the
             // tree's owner is the one that must not be kept
             let mut child = sight_at(e, net, model, &s, job.known.map(|k| k.next(e, &s)), x, pass);
@@ -848,7 +992,7 @@ fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aim
             (child.v, Some(child))
         }
     };
-    Seen { line: job.line, key: job.key, value, child, between }
+    Seen { line: job.line, key: job.key, value, child, between, word }
 }
 
 /// Pondering's first pair of turns (`Search::ponder`): ours fixed, theirs spread over their
@@ -907,7 +1051,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, passed: [[0; 2]; 16], found: [[0; 2]; 16], further: Default::default() }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -943,6 +1087,7 @@ impl<'a> Search<'a> {
     }
 
     pub fn clear(&mut self) {
+        self.further.clear();
         self.nodes.clear();
         self.index.clear();
         self.shared = Shared { inputs: Default::default(), ..Default::default() };
@@ -1060,7 +1205,7 @@ impl<'a> Search<'a> {
             let mut shots: Vec<usize> = (0..self.nodes[0].acts[x].len())
                 .filter(|&i| {
                     let a = &self.nodes[0].acts[x][i];
-                    a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
+                    a.lines() > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
                 })
                 .collect();
             if shots.is_empty() {
@@ -1071,7 +1216,7 @@ impl<'a> Search<'a> {
             // the tiles the other fighter can be on after its move, each with the share of its lines that went there
             let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
             let theirs = &self.nodes[0].acts[o];
-            let lines: u32 = theirs.iter().map(|a| a.n).sum();
+            let lines: u32 = theirs.iter().map(|a| a.lines()).sum();
             let mut done: Vec<(RawTurn, [i32; 2])> = Vec::new();
             for a in theirs.iter() {
                 let to = if moves(&a.turn()) {
@@ -1087,7 +1232,7 @@ impl<'a> Search<'a> {
                 } else {
                     at
                 };
-                let share = a.n as f32 / lines.max(1) as f32;
+                let share = a.lines() as f32 / lines.max(1) as f32;
                 match aims.iter_mut().find(|t| t.0 == to) {
                     Some(t) => t.1 += share,
                     None => aims.push((to, share)),
@@ -1139,6 +1284,171 @@ impl<'a> Search<'a> {
                 }
             }
         }
+        self.show_root();
+    }
+
+    /// Has a solver work beside this search from the next lines on (`Guide`).
+    pub fn guide(&mut self, g: std::sync::Arc<Guide>) {
+        self.guide = Some(g);
+    }
+
+    /// The root's turns, for the solver beside the search.
+    fn show_root(&self) {
+        let (Some(g), Some(nd)) = (&self.guide, self.nodes.first()) else { return };
+        let mut r = grab(&g.root);
+        if r.0 == 0 || [0, 1].iter().any(|x| r.1[*x].len() != nd.acts[*x].len()) {
+            *r = (r.0 + 1, [0, 1].map(|x| nd.acts[x].iter().map(|a| a.turn()).collect()));
+        }
+    }
+
+    /// Asks the solver beside the search about `node`, `ticks` below the root, where that is due.
+    #[inline]
+    fn ask(&mut self, node: usize, ticks: usize) {
+        let Some(g) = &self.guide else { return };
+        let nd = &mut self.nodes[node];
+        if ticks == 0 || ticks as u32 > g.deep || nd.n < nd.asked.saturating_mul(8) {
+            return;
+        }
+        let Some(state) = &nd.state else { return };
+        if nd.asked == 0 && nd.held == 0 && !self.further.is_empty() {
+            // (known already from the position before it)
+            if let Some(keep) = self.further.remove(&same_position(state)) {
+                nd.asked = u32::MAX / 8;
+                return self.hold_to(Told { node: node as u32, ticks: 1, keep, further: Vec::new() });
+            }
+        }
+        if nd.n < g.least {
+            return;
+        }
+        // (never waiting: the next line through here asks again)
+        let Ok(mut l) = g.asks.try_lock() else { return };
+        let at = (nd.asked == 0).then(|| (state.clone(), [0, 1].map(|x| nd.acts[x].iter().map(|a| a.turn()).collect())));
+        l.push(Ask { node: node as u32, ticks: ticks as u32, lines: nd.n, at });
+        nd.asked = nd.n;
+    }
+
+    /// Takes in what the solver beside the search has found since.
+    #[inline]
+    fn listen(&mut self) {
+        let Some(g) = &self.guide else { return };
+        if g.news.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let l = {
+            let mut l = grab(&g.told);
+            g.news.store(0, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *l)
+        };
+        for t in l {
+            self.hold_to(t);
+        }
+    }
+
+    /// From here on lines take only the turns `t` leaves at its position. What earlier lines through
+    /// the others brought stays in the counts above; the turns themselves are as they were should
+    /// a later word open them again.
+    fn hold_to(&mut self, t: Told) {
+        let root = t.node == 0;
+        self.further.extend(t.further);
+        let Some(nd) = self.nodes.get_mut(t.node as usize) else { return };
+        if nd.rest.is_some() || t.ticks < nd.held || (0..2).any(|x| matches!(&t.keep[x], Keep::Open(l, _) if l.len() > nd.acts[x].len())) {
+            return;
+        }
+        nd.held = t.ticks;
+        let was = nd.was.get_or_insert_with(Default::default);
+        for (x, keep) in t.keep.into_iter().enumerate() {
+            let (open, more, shares) = match keep {
+                Keep::All => continue,
+                Keep::Open(open, more) => (open, more, Vec::new()),
+                Keep::Among(l) => (vec![false; nd.acts[x].len()], l, Vec::new()),
+                Keep::Only(l) => (vec![false; nd.acts[x].len()], l.iter().map(|m| m.0).collect(), l),
+            };
+            if open.iter().all(|o| !o) && more.is_empty() {
+                continue;
+            }
+            let (acts, was) = (&mut nd.acts[x], &mut was[x]);
+            for (a, w) in acts.iter_mut().zip(was.iter()) {
+                a.prior = w.prior;
+                if a.shut() {
+                    (a.n, a.w) = (w.n, w.w);
+                }
+            }
+            // (turns that joined the list since)
+            for a in &acts[was.len()..] {
+                was.push(Was { prior: a.prior, n: 0, w: 0.0, ruled: false });
+            }
+            let mut open: Vec<Option<bool>> = (0..acts.len()).map(|i| open.get(i).copied()).collect();
+            for m in &more {
+                match acts.iter().position(|a| a.turn() == *m) {
+                    Some(i) => open[i] = Some(true),
+                    None => {
+                        // (the network does not tell aims apart: its share is that of its kind)
+                        let kind = class_of(m);
+                        let prior = acts.iter().filter(|a| class_of(&a.turn()) == kind).map(|a| a.prior).fold(0.0, f32::max).max(0.2 / acts.len() as f32);
+                        let Some(act) = Act::new(m, prior) else { continue };
+                        acts.push(act);
+                        was.push(Was { prior, n: 0, w: 0.0, ruled: false });
+                        open.push(Some(true));
+                    }
+                }
+            }
+            let mut left = 0.0;
+            for ((a, w), o) in acts.iter_mut().zip(was.iter_mut()).zip(&open) {
+                w.ruled = o.is_some();
+                if *o == Some(false) {
+                    (w.n, w.w) = (a.n, a.w);
+                    (a.prior, a.n, a.w) = (0.0, a.n.max(1), SHUT);
+                } else {
+                    if let Some(s) = shares.iter().find(|s| s.0 == a.turn()) {
+                        a.prior = s.1;
+                    }
+                    left += a.prior;
+                }
+            }
+            for a in acts.iter_mut() {
+                a.prior /= left.max(1e-9);
+            }
+        }
+        if root {
+            self.show_root();
+        }
+    }
+
+    /// The root's turns of fighter `x` the solver beside the search has left standing, in the order
+    /// of `root()`; None where it said nothing of them.
+    pub fn settled(&self, x: usize) -> Option<Vec<bool>> {
+        let nd = self.nodes.first()?;
+        let was = &nd.was.as_ref()?[x];
+        let l: Vec<bool> = nd.acts[x].iter().enumerate().map(|(i, a)| !a.shut() && was.get(i).is_some_and(|w| w.ruled)).collect();
+        l.contains(&true).then_some(l)
+    }
+
+    /// The positions inside the tree the most lines went through, among those `least` or more did and
+    /// no stored answer (`Told::ticks` of 5 or more) covers: ticks ahead, lines, the position.
+    pub fn busiest(&self, count: usize, least: u32) -> Vec<(u32, u32, std::sync::Arc<State>)> {
+        let mut out = Vec::new();
+        let mut now = vec![0u32];
+        for ahead in 1..=self.cfg.depth {
+            // (a position has no more lines than the one it came from)
+            now = now.iter().flat_map(|n| self.nodes[*n as usize].kids.iter().map(|k| k.1)).filter(|n| self.nodes[*n as usize].n >= least).collect();
+            if now.is_empty() {
+                break;
+            }
+            for n in &now {
+                let nd = &self.nodes[*n as usize];
+                if let (Some(s), true) = (&nd.state, nd.held < 5) {
+                    out.push((ahead, nd.n, s.clone()));
+                }
+            }
+        }
+        out.sort_by_key(|k| std::cmp::Reverse(k.1));
+        out.truncate(count);
+        out
+    }
+
+    /// Positions a solver's word is held to, and all in the tree.
+    pub fn held(&self) -> [usize; 2] {
+        [self.nodes.iter().filter(|n| n.held > 0).count(), self.nodes.len()]
     }
 
     /// Runs `count` lines from `root`.
@@ -1280,7 +1590,7 @@ impl<'a> Search<'a> {
             return false;
         }
         let Some(mine) = self.nodes[0].acts[me].iter().position(|a| a.turn() == *ours) else { return false };
-        let theirs: Vec<f64> = self.nodes[0].acts[1 - me].iter().map(|a| a.n as f64).collect();
+        let theirs: Vec<f64> = self.nodes[0].acts[1 - me].iter().map(|a| a.lines() as f64).collect();
         let total: f64 = theirs.iter().sum();
         if total <= 0.0 {
             return false;
@@ -1581,7 +1891,7 @@ impl<'a> Search<'a> {
             return None;
         }
         let mine = self.nodes[0].acts[me].iter().position(|a| a.turn() == *ours)?;
-        let theirs: Vec<f64> = self.nodes[0].acts[1 - me].iter().map(|a| a.n as f64).collect();
+        let theirs: Vec<f64> = self.nodes[0].acts[1 - me].iter().map(|a| a.lines() as f64).collect();
         let total: f64 = theirs.iter().sum();
         if total <= 0.0 {
             return None;
@@ -1596,6 +1906,7 @@ impl<'a> Search<'a> {
         use std::sync::Mutex;
         let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
         let mut first = first;
+        self.show_root();
         if threads <= 1 {
             let mut done = 0u32;
             while done < count && !late(done) {
@@ -1617,6 +1928,8 @@ impl<'a> Search<'a> {
         // out is the part of a line that does not touch the tree: playing the last turns on
         // the engine and reading the new position with the network.
         let (e, net, even, model, blind) = (self.e, self.net, self.cfg.even, self.model, self.aim);
+        let beside = self.guide.clone();
+        let look = beside.as_ref().and_then(|g| g.look.as_ref());
         let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
         let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
         let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
@@ -1642,7 +1955,7 @@ impl<'a> Search<'a> {
                         };
                         asked.fetch_sub(1, Ordering::Relaxed);
                         idle = 0;
-                        let seen = work(e, net, model, root, even, blind, job, &mut x, &mut pass, &mut buf);
+                        let seen = work(e, net, model, look, root, even, blind, job, &mut x, &mut pass, &mut buf);
                         grab(&outs).push(seen);
                         answered.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1658,6 +1971,7 @@ impl<'a> Search<'a> {
             let (mut started, mut closing) = (0u32, false);
             loop {
                 let mut moved = false;
+                self.listen();
                 if answered.load(Ordering::Relaxed) > 0 {
                     std::mem::swap(&mut *grab(&outs), &mut taken);
                     answered.fetch_sub(taken.len(), Ordering::Relaxed);
@@ -1702,7 +2016,7 @@ impl<'a> Search<'a> {
                     match job {
                         Some(job) => {
                             asked.fetch_sub(1, Ordering::Relaxed);
-                            let seen = work(e, net, model, root, even, blind, job, &mut self.x[0], &mut self.pass[0], &mut self.buf);
+                            let seen = work(e, net, model, look, root, even, blind, job, &mut self.x[0], &mut self.pass[0], &mut self.buf);
                             done += self.land(root, seen, &mut fl);
                         }
                         None => std::hint::spin_loop(),
@@ -1903,6 +2217,12 @@ impl<'a> Search<'a> {
                     self.nodes[node].state = Some(std::sync::Arc::new(s));
                 }
             }
+            if self.guide.is_some() {
+                self.ask(node, path.len());
+                let p = &mut self.passed[path.len().min(15)];
+                p[0] += 1;
+                p[1] += (self.nodes[node].held > 0) as u64;
+            }
             let (i0, i1) = match first {
                 Some(pair) if node == 0 => pair,
                 _ => (self.select(node, 0), self.select(node, 1)),
@@ -1989,7 +2309,12 @@ impl<'a> Search<'a> {
     /// the line that asked ends with its value, and the lines that waited for the position go
     /// on down from it. Returns the lines that ended.
     fn land(&mut self, root: &State, seen: Seen, fl: &mut Flight) -> u32 {
-        let Seen { line, key, value, child, between } = seen;
+        let Seen { line, key, value, child, between, word } = seen;
+        if child.is_some() && self.guide.is_some() {
+            let f = &mut self.found[fl.paths[line as usize].len().min(15)];
+            f[0] += 1;
+            f[1] += word.is_some() as u64;
+        }
         if let Some(state) = between {
             let nd = &mut self.nodes[(key >> 32) as usize];
             if nd.state.is_none() {
@@ -2004,6 +2329,9 @@ impl<'a> Search<'a> {
                 self.nodes[(key >> 32) as usize].kids.push(((key & 0xffff_ffff) as u32, id));
                 self.nodes.push(child);
                 at = Some(id);
+                if let Some((ticks, keep)) = word {
+                    self.hold_to(Told { node: id, ticks, keep, further: Vec::new() });
+                }
             }
         }
         self.report(line, value, fl);
@@ -2196,7 +2524,7 @@ impl<'a> Search<'a> {
     /// Each fighter's turns at the root with their visits and mean result (from its own side).
     pub fn root(&self) -> [Vec<(RawTurn, u32, f32)>; 2] {
         let list = |x: usize| match self.nodes.first() {
-            Some(nd) => nd.acts[x].iter().map(|a| (a.turn(), a.n, if a.n > 0 { a.w / a.n as f32 } else { 0.0 })).collect(),
+            Some(nd) => nd.acts[x].iter().map(|a| (a.turn(), a.lines(), if a.lines() > 0 { a.w / a.n as f32 } else { 0.0 })).collect(),
             None => vec![(RawTurn::IDLE, 0, 0.0)],
         };
         [list(0), list(1)]
@@ -2253,7 +2581,7 @@ impl<'a> Search<'a> {
             // the share this turn would have anywhere but at the root
             let share = |a: &Act| (1.0 - even) * ((a.prior - wide * flat) / (1.0 - wide).max(1e-6)).max(0.0) + even * flat;
             let root_n = (nd.n.max(1) as f32).sqrt();
-            let top = (0..acts.len()).max_by_key(|i| acts[*i].n).unwrap_or(0);
+            let top = (0..acts.len()).max_by_key(|i| acts[*i].lines()).unwrap_or(0);
             if acts.is_empty() || acts[top].n == 0 {
                 return acts.iter().map(|a| (a.turn(), 0.0)).collect();
             }
@@ -2261,8 +2589,8 @@ impl<'a> Search<'a> {
             acts.iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    if i == top || a.n == 0 {
-                        return (a.turn(), a.n as f32);
+                    if i == top || a.lines() == 0 {
+                        return (a.turn(), a.lines() as f32);
                     }
                     let gap = bound - a.w / a.n as f32;
                     let earned = if gap > 1e-6 { (self.cfg.c * share(a) * root_n / gap - 1.0).clamp(0.0, a.n as f32) } else { a.n as f32 };
@@ -2276,6 +2604,7 @@ impl<'a> Search<'a> {
     /// The search's value of the root for fighter 0: the mean result of every line.
     pub fn value(&self) -> f32 {
         match self.nodes.first() {
+            Some(nd) if nd.was.is_some() => nd.acts[0].iter().map(|a| a.brought()).sum::<f32>() / nd.acts[0].iter().map(|a| a.lines()).sum::<u32>().max(1) as f32,
             Some(nd) if nd.n > 0 => nd.acts[0].iter().map(|a| a.w).sum::<f32>() / nd.n as f32,
             Some(nd) => nd.v,
             None => 0.0,
@@ -2289,7 +2618,7 @@ impl<'a> Search<'a> {
 
     /// The most visited turn of fighter `x`.
     pub fn best(&self, x: usize) -> RawTurn {
-        self.nodes.first().and_then(|nd| nd.acts[x].iter().max_by_key(|a| a.n).map(|a| a.turn())).unwrap_or(RawTurn::IDLE)
+        self.nodes.first().and_then(|nd| nd.acts[x].iter().max_by_key(|a| a.lines()).map(|a| a.turn())).unwrap_or(RawTurn::IDLE)
     }
 
     /// Every position in the tree, for measuring: (ticks below the root, lines through it, the
@@ -2329,8 +2658,8 @@ impl<'a> Search<'a> {
             let c = &self.nodes[child as usize];
             // the line that made the position brought the network's value of it; every line
             // since is in the position's own counts
-            let sum: f32 = c.v + c.acts[0].iter().map(|a| a.w).sum::<f32>();
-            t.cells[i * cols + j] = (side * sum / (1 + c.n) as f32, 1 + c.n);
+            let sum: f32 = c.v + c.acts[0].iter().map(|a| a.brought()).sum::<f32>();
+            t.cells[i * cols + j] = (side * sum / (1 + c.kept()) as f32, 1 + c.n);
         }
         t
     }
@@ -2341,8 +2670,8 @@ impl<'a> Search<'a> {
         match self.index.get(&((i0 as u64) << 16 | i1 as u64)) {
             Some(&child) => {
                 let c = &self.nodes[child as usize];
-                let sum: f32 = c.v + c.acts[0].iter().map(|a| a.w).sum::<f32>();
-                (if x == 0 { sum } else { -sum } / (1 + c.n) as f32, 1 + c.n)
+                let sum: f32 = c.v + c.acts[0].iter().map(|a| a.brought()).sum::<f32>();
+                (if x == 0 { sum } else { -sum } / (1 + c.kept()) as f32, 1 + c.n)
             }
             None => (0.0, 0),
         }
@@ -2696,6 +3025,8 @@ impl<'a> Search<'a> {
         }
         let mut slots: Vec<Option<Node>> = old.into_iter().map(Some).collect();
         self.nodes = order.iter().filter_map(|id| slots[*id as usize].take()).collect();
+        // (their places are others now, and they may stand nearer to the root)
+        self.nodes.iter_mut().for_each(|n| n.asked = 0);
         let_go(slots, order.len());
     }
 

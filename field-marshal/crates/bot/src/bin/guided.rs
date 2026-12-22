@@ -1,0 +1,121 @@
+//! guided: the search held to the moves the exact solver leaves, on listed positions.
+//!
+//!   guided PLAYBOOK.json LIST.jsonl OUT.jsonl [--ways 0,1,2] [--part I/N]
+//!   guided PLAYBOOK.json LIST.jsonl OUT.jsonl --judge 1
+//!
+//! The first plays every position once for each of --ways: with so many of the playbook's
+//! `tree_pv_threads` given to the solver (0: the search alone), in the same time on the clock; 11 and
+//! 12: one and two threads, and the solved ticks after the root's played as solved.
+//! OUT, one line a position: for each way the turn, the lines and their average length, how the
+//! root's lists were cut down and what was looked up and solved inside the tree.
+//! --judge 1: only the solver's part: for 3, 4 and 5 ticks how many of the search's own turns
+//! stand for each side, and what it takes.
+
+use marshal::policy::{decide, Playbook, LAST_GUIDED};
+use marshal::session::turn_json;
+use marshal::storeplay::solver;
+use marshal::tracker::Tracker;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::time::Instant;
+use victris_engine::pvsearch::{PvConfig, Search};
+use victris_engine::observe::View;
+use victris_engine::Engine;
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut take = |name: &str| -> Option<String> {
+        let i = args.iter().position(|a| a == name)?;
+        args.remove(i);
+        Some(args.remove(i))
+    };
+    let judge = take("--judge").is_some();
+    let margin: f64 = take("--margin").map_or(2.0, |v| v.parse().expect("--margin"));
+    let ways: Vec<u32> = take("--ways").unwrap_or("0,1,2".into()).split(',').map(|v| v.parse().expect("--ways")).collect();
+    let (part, parts): (usize, usize) = take("--part").map_or((0, 1), |v| v.split_once('/').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).expect("--part I/N"));
+    let [book, list, out] = &args[..] else { panic!("guided PLAYBOOK.json LIST.jsonl OUT.jsonl") };
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(book).expect("the playbook")).expect("the playbook");
+    let pb = Playbook::from_json("guided", &v);
+    let mut file = std::fs::File::create(out).expect("cannot write");
+    let mut engines: HashMap<String, Engine> = HashMap::new();
+    for (n, l) in std::fs::read_to_string(list).expect("the list").lines().enumerate().filter(|(n, _)| n % parts == part) {
+        let v: Value = serde_json::from_str(l).expect("a position");
+        let map = v["map"].as_str().expect("a map");
+        let e = engines.entry(map.to_string()).or_insert_with(|| Engine::shipped(map));
+        let s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
+        let x = v["x"].as_u64().expect("a seat") as usize;
+        let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
+        if judge {
+            let mut search = Search::new(e, net, PvConfig { lead_at: 256, corner: pb.corner_for(x, map), even_root: pb.wide_root(), ..Default::default() });
+            search.iterate(&s, 2000);
+            let r = search.root();
+            let l = [x, 1 - x].map(|f| r[f].iter().map(|a| a.0).collect::<Vec<_>>());
+            let mut live = solver::Live::new(e, &s, x, 60.0, None, false);
+            let mut rows = Vec::new();
+            let mut before = None;
+            for d in 1..=5 {
+                let from = Instant::now();
+                let Some(w) = live.worth(d) else { break };
+                let solved = from.elapsed().as_secs_f64();
+                if d < 3 {
+                    continue;
+                }
+                let from = Instant::now();
+                let Some(j) = live.judge(d, w, [&l[0], &l[1]], margin, before.as_ref()) else { break };
+                let of = |z: usize| json!([l[z].len(), j[z].open.iter().filter(|o| **o).count(), j[z].more.len(), j[z].sure, j[z].answers.len()]);
+                rows.push(json!({ "ticks": d, "worth": w, "solve": solved, "judge": from.elapsed().as_secs_f64(), "ours": of(0), "theirs": of(1), "parts": j[0].secs }));
+                before = Some(j);
+            }
+            writeln!(file, "{}", json!({ "key": v["key"], "g": v["g"], "x": x, "rows": rows })).expect("cannot write");
+        }
+        else {
+            let view = View::from_state(e, &s, x);
+            if view.enemy.is_none() {
+                continue;
+            }
+            let mut row = json!({ "map": map, "key": v["key"], "g": v["g"], "x": x });
+            for w in &ways {
+                // (a match of its own each time, so that nothing is carried over)
+                let mut t = Tracker::for_engine(e.clone(), x, (n * 100 + *w as usize) as i64 + 1);
+                t.belief = Some(s);
+                LAST_GUIDED.with(|l| *l.borrow_mut() = None);
+                let d = decide(&t, &view, &Playbook { store_guide: *w % 10, store_guide_line: *w >= 10, store_guide_lines: if *w >= 10 { 4 } else { pb.store_guide_lines }, ..pb.clone() });
+                let Some(g) = LAST_GUIDED.with(|l| l.borrow_mut().take()) else { continue };
+                let (lines, depth) = g.depth();
+                let said = g.said.map(|k| json!({
+                    "root": k.root.iter().map(|r| json!([r.ticks, r.at.round(), r.of, r.left, (r.worth * 1e3).round() / 1e3])).collect::<Vec<_>>(),
+                    "looks": g.found.map(|f| f[0]), "hits": g.found.map(|f| f[1]), "solved": k.solved, "inside": k.inside,
+                }));
+                row[format!("way{w}")] = json!({ "turn": [[turn_json(s.tick, &d.turn, e), 1.0]], "score": d.score, "note": d.note, "lines": lines, "depth": (depth * 1e3).round() / 1e3, "lengths": g.lengths[..24], "held": g.held, "passed": g.passed[..12], "said": said });
+                // (what the solver's threads still have under way must not cost the next one)
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            // what the search alone spends on turns the solver rules out, by the hp they may give up
+            let lines = marshal::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| r.acts.clone()));
+            if let (Some(acts), true) = (lines, ways == [0]) {
+                let l = [x, 1 - x].map(|f| acts[f].iter().map(|a| a.0).collect::<Vec<_>>());
+                let mut live = solver::Live::new(e, &s, x, 10.0, None, false);
+                let mut worths = Vec::new();
+                for d in 1..=5 {
+                    let Some(w) = live.worth(d) else { break };
+                    worths.push(w);
+                }
+                if worths.len() == 5 {
+                    for m in [0.0, 0.5, 1.0, 2.0, 4.0] {
+                        live.go_on(10.0);
+                        let Some(j) = live.judge(5, worths[4], [&l[0], &l[1]], m, None) else { break };
+                        let of = |z: usize| {
+                            let a = &acts[if z == 0 { x } else { 1 - x }];
+                            let all: u32 = a.iter().map(|a| a.1).sum();
+                            let out: u32 = a.iter().zip(&j[z].open).filter(|k| !k.1).map(|k| k.0.1).sum();
+                            json!([a.len(), j[z].open.iter().filter(|o| **o).count(), (out as f64 / all.max(1) as f64 * 1e4).round() / 1e4])
+                        };
+                        row["out"][m.to_string()] = json!([of(0), of(1)]);
+                    }
+                }
+            }
+            writeln!(file, "{row}").and_then(|_| file.flush()).expect("cannot write");
+        }
+    }
+}

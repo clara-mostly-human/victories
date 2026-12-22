@@ -22,11 +22,11 @@
 //! It is read from what the seat believes: pass the tracker's belief, never the true state.
 //! The answer knows where both stand, so it is no answer for an opponent out of sight.
 
-use crate::store::{Store, Sure, Sym};
-use crate::window::Window;
+use crate::store::{Answer, Store, Sure, Sym, Table};
+use crate::window::{Keys, Window};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime};
 use victris_engine::geom::{DIR_VEC, P};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
@@ -121,8 +121,67 @@ fn sent(t: RawTurn, o: P) -> RawTurn {
 
 struct Open {
     store: Store,
+    /// where its answers are, in memory
+    table: Table,
     /// the file's time and size when it was opened
     of: Option<(SystemTime, u64)>,
+}
+
+/// A `Book` as it was when `Book::view` was called. Asking it touches nothing that another thread
+/// writes, and a position that is not in the store is told from memory alone.
+#[derive(Clone)]
+pub struct View<'a> {
+    win: &'static Window<'static>,
+    open: Arc<Open>,
+    least: u32,
+    most: u32,
+    left_out: &'a AtomicU64,
+}
+
+impl View<'_> {
+    /// The deepest answer for each fighter in `s`.
+    #[inline]
+    pub fn find_both(&self, s: &State) -> [Option<Found>; 2] {
+        let k = self.win.keys(s, self.least, self.most);
+        let n = (k.most - k.least + 1) as usize;
+        if !k.of[..n].iter().any(|k| self.open.table.may(k[0].0) | self.open.table.may(k[1].0)) {
+            return [None, None];
+        }
+        [0, 1].map(|x| self.answer(&k, s, x))
+    }
+
+    /// The deepest answer for fighter `x`.
+    pub fn find(&self, s: &State, x: usize) -> Option<Found> {
+        self.answer(&self.win.keys(s, self.least, self.most), s, x)
+    }
+
+    fn answer(&self, k: &Keys, s: &State, x: usize) -> Option<Found> {
+        let o: P = s.fighters[x].pos;
+        let at = |d: u32| -> Option<(Answer, Sym)> {
+            let i = (d - k.least) as usize;
+            let (key, sym) = k.of[i][x];
+            if !self.open.table.may(key) {
+                return None;
+            }
+            let a = self.open.store.get_at(&self.open.table, key)?;
+            if !a.kill && k.dies[i] {
+                self.left_out.fetch_add(1, Relaxed);
+                return None;
+            }
+            a.moves.iter().any(|m| m.1 > 0.0).then_some((a, sym))
+        };
+        let equals = |a: &Answer, sym: Sym| match a.sure {
+            Sure::Unknown => Equals::Unknown,
+            Sure::Listed => Equals::These(a.equals(o, sym).into_iter().map(|t| sent(t, o)).collect()),
+            Sure::All => Equals::All,
+        };
+        let (d, (a, sym)) = (k.least..=k.most).rev().find_map(|d| Some((d, at(d)?)))?;
+        let hint = match a.sure {
+            Sure::Unknown => (k.least..d).rev().filter_map(at).find(|h| h.0.sure != Sure::Unknown).map(|(h, sym)| (h.depth as u32, equals(&h, sym))),
+            _ => None,
+        };
+        Some(Found { depth: a.depth as u32, worth: a.worth, mix: a.mix(o, sym).into_iter().map(|m| (sent(m.0, o), m.1)).collect(), equals: equals(&a, sym), hint })
+    }
 }
 
 /// An open store. Safe to share between threads; a file that is replaced on disk (`storeadd`
@@ -131,7 +190,7 @@ pub struct Book {
     path: PathBuf,
     least: u32,
     most: u32,
-    open: RwLock<Open>,
+    open: Arc<RwLock<Arc<Open>>>,
     start: Instant,
     looked: AtomicU64,
     /// answers held but not given out, because one can die and hp alone counted
@@ -145,7 +204,8 @@ fn mark(path: &Path) -> Option<(SystemTime, u64)> {
 
 fn load(path: &Path) -> std::io::Result<Open> {
     let of = mark(path);
-    Ok(Open { store: Store::open(path)?, of })
+    let store = Store::open(path)?;
+    Ok(Open { table: store.table()?, store, of })
 }
 
 /// The window of an engine's map and rules, made once.
@@ -166,7 +226,7 @@ impl Book {
     /// `least` to `most`: the depths looked for, the deepest first.
     pub fn open(path: impl AsRef<Path>, least: u32, most: u32) -> std::io::Result<Book> {
         let path = path.as_ref().to_path_buf();
-        Ok(Book { open: RwLock::new(load(&path)?), path, least: least.max(1), most, start: Instant::now(), looked: AtomicU64::new(0), left_out: AtomicU64::new(0) })
+        Ok(Book { open: Arc::new(RwLock::new(Arc::new(load(&path)?))), path, least: least.max(1), most, start: Instant::now(), looked: AtomicU64::new(0), left_out: AtomicU64::new(0) })
     }
 
     /// Records in the file.
@@ -178,6 +238,8 @@ impl Book {
         self.len() == 0
     }
 
+    /// Takes a file that has replaced the one that is open. The new one is read by a thread of its
+    /// own: until that is done (a tenth of a second) the old one answers.
     fn look_again(&self) {
         let now = self.start.elapsed().as_secs();
         let last = self.looked.load(Relaxed);
@@ -188,37 +250,30 @@ impl Book {
         if of.is_none() || of == self.open.read().unwrap_or_else(|p| p.into_inner()).of {
             return;
         }
-        if let Ok(new) = load(&self.path) {
-            *self.open.write().unwrap_or_else(|p| p.into_inner()) = new;
-        }
+        let (path, open) = (self.path.clone(), self.open.clone());
+        std::thread::spawn(move || {
+            if let Ok(new) = load(&path) {
+                let old = std::mem::replace(&mut *open.write().unwrap_or_else(|p| p.into_inner()), Arc::new(new));
+                drop(old);
+            }
+        });
+    }
+
+    /// The store as it is now, for the map and rules of `e`: to be taken once a move, then asked
+    /// for any number of positions by any number of threads.
+    pub fn view(&self, e: &Engine) -> View<'_> {
+        self.look_again();
+        View { win: window(e), open: self.open.read().unwrap_or_else(|p| p.into_inner()).clone(), least: self.least, most: self.most, left_out: &self.left_out }
     }
 
     /// The deepest answer for fighter `x` (0 or 1) in `s`. None: not solved yet.
     pub fn find(&self, e: &Engine, s: &State, x: usize) -> Option<Found> {
-        self.look_again();
-        let win = window(e);
-        let open = self.open.read().unwrap_or_else(|p| p.into_inner());
-        let at = |d: u32| -> Option<Found> {
-            let (key, sym): (u128, Sym) = win.key(s, x, d);
-            let a = open.store.get(key)?;
-            if !a.kill && win.can_die(s, d) {
-                self.left_out.fetch_add(1, Relaxed);
-                return None;
-            }
-            let o: P = s.fighters[x].pos;
-            let mix: Vec<(RawTurn, f32)> = a.mix(o, sym).into_iter().map(|m| (sent(m.0, o), m.1)).collect();
-            let equals = match a.sure {
-                Sure::Unknown => Equals::Unknown,
-                Sure::Listed => Equals::These(a.equals(o, sym).into_iter().map(|t| sent(t, o)).collect()),
-                Sure::All => Equals::All,
-            };
-            (!mix.is_empty()).then_some(Found { depth: a.depth as u32, worth: a.worth, mix, equals, hint: None })
-        };
-        let mut found = (self.least..=self.most).rev().find_map(at)?;
-        if found.equals == Equals::Unknown {
-            found.hint = (self.least..found.depth).rev().filter_map(at).map(|f| (f.depth, f.equals)).find(|h| h.1 != Equals::Unknown);
-        }
-        Some(found)
+        self.view(e).find(s, x)
+    }
+
+    /// `find` for both fighters.
+    pub fn find_both(&self, e: &Engine, s: &State) -> [Option<Found>; 2] {
+        self.view(e).find_both(s)
     }
 
     /// The position's name in the store for each depth looked for, the deepest first: for a list

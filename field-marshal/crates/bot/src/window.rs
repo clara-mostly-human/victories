@@ -96,6 +96,11 @@ impl Sum {
         self.0 = self.0.wrapping_add(a ^ a >> 32);
         self.1 = self.1.wrapping_add(b ^ b >> 32);
     }
+    #[inline]
+    fn and(&mut self, more: &Sum) {
+        self.0 = self.0.wrapping_add(more.0);
+        self.1 = self.1.wrapping_add(more.1);
+    }
     /// a thing of kind `what` at `at` with a detail `v` (24 bits)
     #[inline]
     fn at(&mut self, what: u64, at: P, v: u64) {
@@ -143,6 +148,32 @@ pub struct Window<'a> {
     /// the same with no dash in the last of the ticks: where it can be hit in that tick
     still: Vec<i32>,
     rays: Option<&'static Rays>,
+    quick: Quick,
+}
+
+/// What `Window::keys` reads instead of working it out for every position.
+struct Quick {
+    /// `[wait for a step][wait for a dash]`: `far` and `still` by ticks
+    reach: Vec<[[i32; TICKS + 1]; 2]>,
+    /// the zone's radius by tick
+    zone: Vec<i32>,
+    /// by how long it has been outside: what the zone adds to the key and the hp it takes, up to
+    /// each of the ticks
+    tolls: Vec<[(Sum, i32); TICKS + 1]>,
+    /// `Window::powered` of the first numbers
+    powered: Vec<i32>,
+    /// by how the other stands (`stands`): the pictures of the first fighter, then those of the
+    /// second, two each, and whether the two are different
+    pictures: Vec<([u8; 4], bool)>,
+    /// for each picture, by how many bits each of the four distances (left, right, up, down) is
+    /// shifted in it
+    shown: [[u32; 4]; 8],
+}
+
+/// How the other stands, as far as it says which pictures are used.
+#[inline]
+fn stands(rel: P) -> usize {
+    ((rel[0].signum() + 1) * 9 + (rel[1].signum() + 1) * 3 + (rel[0].abs() - rel[1].abs()).signum() + 1) as usize
 }
 
 /// A fighter's part of the key before it is put into a picture.
@@ -154,6 +185,19 @@ struct Side {
     gun: bool,
     burst: bool,
     frost: bool,
+}
+
+/// For how many numbers of ticks at a time `Window::keys` can be asked.
+pub const DEPTHS: usize = 8;
+
+/// The keys of a position for `least` to `most` ticks, in that order.
+pub struct Keys {
+    pub least: u32,
+    pub most: u32,
+    /// for each number of ticks, by fighter: `Window::key`
+    pub of: [[(u128, Sym); 2]; DEPTHS],
+    /// for each number of ticks: `Window::can_die`
+    pub dies: [bool; DEPTHS],
 }
 
 /// What can come about between the two in the ticks asked for.
@@ -281,7 +325,68 @@ impl<'a> Window<'a> {
             far
         };
         let (far, still) = (reach(true), reach(false));
-        Window { e, seed: h.0 ^ h.1, gun, burst, frost, fuse: fuse_, late: fuse_.min(r.move_cooldown + 1), slam: r.wall_slam_damage, lo, hi, walls, around: if walls { around(map) } else { Default::default() }, far, still, rays: if gun.at < 0 { None } else { Rays::of(gun.far) } }
+        let mut w = Window {
+            e,
+            seed: h.0 ^ h.1,
+            gun,
+            burst,
+            frost,
+            fuse: fuse_,
+            late: fuse_.min(r.move_cooldown + 1),
+            slam: r.wall_slam_damage,
+            lo,
+            hi,
+            walls,
+            around: if walls { around(map) } else { Default::default() },
+            far,
+            still,
+            rays: if gun.at < 0 { None } else { Rays::of(gun.far) },
+            quick: Quick { reach: Vec::new(), zone: Vec::new(), tolls: Vec::new(), powered: Vec::new(), pictures: Vec::new(), shown: [[0; 4]; 8] },
+        };
+        w.quick = w.quick();
+        w
+    }
+
+    fn quick(&self) -> Quick {
+        let (e, n) = (self.e, TICKS + 1);
+        let reach = (0..n * n).map(|w| [&self.far, &self.still].map(|t| std::array::from_fn(|k| t[k * n * n + w]))).collect();
+        let zone = (0..e.rules.max_ticks.max(0) + n as i32).map(|t| zone_radius_at(&e.rules, &e.map, t)).collect();
+        let z = &e.rules.zone;
+        let toll = |out: i32| {
+            let mut now = (Sum::default(), 0);
+            std::array::from_fn(|k| {
+                if k > 0 {
+                    let v = z.damage_base + z.damage_step * (out + k as i32 - 1).div_euclid(z.damage_step_ticks);
+                    now.0.put(ZONE << 56 | 1 << 55 | (k as u64 - 1) << 32 | v as u64);
+                    now.1 += v;
+                }
+                now
+            })
+        };
+        let mut pictures = vec![([0; 4], false); 27];
+        for y in -2..=2 {
+            for x in -2..=2 {
+                let of = |rel: P| {
+                    let mut l = (0..8).filter(|i| {
+                        let v = SYMS[*i as usize].v(rel);
+                        v[0] >= v[1] && v[1] >= 0
+                    });
+                    let first = l.next().unwrap();
+                    (first, l.next())
+                };
+                if [x, y] != [0, 0] {
+                    let (a, b) = (of([x, y]), of([-x, -y]));
+                    pictures[stands([x, y])] = ([a.0, a.1.unwrap_or(a.0), b.0, b.1.unwrap_or(b.0)], a.1.is_some());
+                }
+            }
+        }
+        let shown = SYMS.map(|t| {
+            [[-1, 0], [1, 0], [0, -1], [0, 1]].map(|u| {
+                let v = t.v(u);
+                24 - 8 * if v[0] < 0 { 0 } else if v[0] > 0 { 1 } else if v[1] < 0 { 2 } else { 3 }
+            })
+        });
+        Quick { reach, zone, tolls: (0..64).map(toll).collect(), powered: (0..64).map(|v| self.powered(v)).collect(), pictures, shown }
     }
 
     /// `v` hp of damage from a powered fighter.
@@ -443,6 +548,332 @@ impl<'a> Window<'a> {
             }
         }
         best
+    }
+
+    /// `key` of `s` for both fighters and every number of ticks from `least` to `most` in one go,
+    /// and what `can_die` says for each: the same numbers for a small part of the work, since
+    /// most of what can happen in 7 ticks is what can happen in 5 and a little more.
+    pub fn keys(&self, s: &State, least: u32, most: u32) -> Keys {
+        let (least, most) = (least.clamp(1, TICKS as u32), most.clamp(1, TICKS as u32));
+        assert!(least <= most && most - least < DEPTHS as u32, "keys for {least} to {most} ticks");
+        let mut out = Keys { least, most, of: [[(0, SYMS[0]); 2]; DEPTHS], dies: [false; DEPTHS] };
+        let (a, b) = (s.fighters[0].pos, s.fighters[1].pos);
+        let rel = [b[0] - a[0], b[1] - a[1]];
+        if rel == [0, 0] || least < 2 {
+            for d in least..=most {
+                let i = (d - least) as usize;
+                out.of[i] = [self.key(s, 0, d), self.key(s, 1, d)];
+                out.dies[i] = self.can_die(s, d);
+            }
+            return out;
+        }
+        let (p, two) = self.quick.pictures[stands(rel)];
+        if two {
+            self.keys_in(s, &p.map(|i| i as usize), &mut out);
+        } else {
+            self.keys_in(s, &[p[0] as usize, p[2] as usize], &mut out);
+        }
+        out
+    }
+
+    #[inline]
+    fn power(&self, v: i32) -> i32 {
+        self.quick.powered.get(v as usize).copied().unwrap_or_else(|| self.powered(v))
+    }
+
+    /// `keys` in the pictures `ts` (places in `SYMS`): the first half are the first fighter's.
+    fn keys_in<const N: usize>(&self, s: &State, ts: &[usize; N], out: &mut Keys) {
+        let (e, map, q) = (self.e, &self.e.map, &self.quick);
+        let (least, n) = (out.least as usize, (out.most - out.least + 1) as usize);
+        let last = out.most as usize;
+        let syms = ts.map(|i| SYMS[i]);
+        let f = &s.fighters;
+        let apart = cheb(f[0].pos, f[1].pos);
+        let t16 = TICKS as i32;
+        let wait = [0, 1].map(|i| {
+            let f = &f[i];
+            let busy = if f.state == FState::Idle { 0 } else { (f.state_end - s.tick + 1).max(1) };
+            let on = |a: Arm| if a.at < 0 { t16 } else { f.cd_attack[a.at as usize].max(busy).clamp(0, t16) };
+            Wait { step: f.cd_move.max(busy).clamp(0, t16), dash: f.cd_dash.max(busy).clamp(0, t16), gun: on(self.gun), burst: on(self.burst), frost: on(self.frost) }
+        });
+        // (a wait of as many ticks as there are, or more, is never over in them: the same reach)
+        let reach = [0, 1].map(|i| &q.reach[wait[i].step as usize * (TICKS + 1) + wait[i].dash as usize]);
+        let mut far = [[[0i32; TICKS + 1]; 2]; 2];
+        let mut hit = [[[0i32; TICKS + 1]; 2]; 2];
+        // from which of the depths on each can be pushed (the longer it takes the more so)
+        let pushed = [0, 1].map(|i| {
+            let o = 1 - i;
+            (0..n).find(|k| { let d = least + k; wait[o].burst < d as i32 && apart <= reach[o][0][d] + reach[i][1][d] + 1 }).unwrap_or(n)
+        });
+        for i in 0..2 {
+            let (own, still) = reach[i].split_at(1);
+            let (own, still) = (&own[0], &still[0]);
+            if pushed[i] > 0 {
+                far[i][0] = *own;
+                far[i][0][1] = own[1].max(still[1]);
+                hit[i][0] = *still;
+            }
+            if pushed[i] < n {
+                for k in 1..=last {
+                    let push = uses(wait[1 - i].burst, self.burst.every, k as i32) * self.burst.far;
+                    hit[i][1][k] = still[k] + push;
+                    far[i][1][k] = if k == 1 { own[1].max(still[1] + push) } else { own[k] + push };
+                }
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct Around<const N: usize> {
+            sum: [Sum; N],
+            most: [i32; 2],
+            hurt: bool,
+            heals: i32,
+            stir: bool,
+        }
+        let none = Around { sum: [Sum::default(); N], most: [0; 2], hurt: false, heals: 0, stir: false };
+        let mut all = [[none; DEPTHS]; 2];
+        let armor = e.rules.armor;
+        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|p| p.amount).unwrap_or(0);
+        for i in 0..2 {
+            let (at, o) = (f[i].pos, 1 - i);
+            for v in 0..2 {
+                // the depths at which it can be pushed, or cannot
+                let (from, to) = if v == 0 { (0, pushed[i]) } else { (pushed[i], n) };
+                if from >= to {
+                    continue;
+                }
+                let (far, hit) = (&far[i][v], &hit[i][v]);
+                let top = least + to - 1;
+                let all = &mut all[i][from..to];
+                let first = least + from;
+                for p in s.projectiles().iter().filter(|p| p.owner as usize == o) {
+                    let near = cheb(p.pos, at);
+                    if near > hit[top] + p.speed.max(1) * top as i32 + 1 {
+                        continue;
+                    }
+                    let mut on = [Sum::default(); N];
+                    let mut any = false;
+                    let mut done = 0;
+                    let mut told = |on: &[Sum; N], any: bool, k: usize| {
+                        if any && near <= hit[first + k] + p.speed.max(1) * (first + k) as i32 + 1 {
+                            let a = &mut all[k];
+                            for (to, on) in a.sum.iter_mut().zip(on) {
+                                to.put(GROUP << 56 ^ on.0 ^ on.1.rotate_left(23) ^ (p.damage as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                            }
+                            let v = (p.damage - armor).max(1);
+                            a.most[0] += v;
+                            a.most[1] += self.power(v);
+                            a.hurt = true;
+                            a.stir = true;
+                        }
+                    };
+                    flown(self.rays, map, p, top as i32, |k, a| {
+                        while k as usize >= first + done {
+                            told(&on, any, done);
+                            done += 1;
+                        }
+                        let r = [a[0] - at[0], a[1] - at[1]];
+                        if r[0].abs().max(r[1].abs()) <= hit[k as usize + 1] {
+                            for (on, t) in on.iter_mut().zip(&syms) {
+                                on.at(SHOT, t.v(r), k as u64);
+                            }
+                            any = true;
+                        }
+                    });
+                    for k in done..to - from {
+                        told(&on, any, k);
+                    }
+                }
+                for a in s.areas().iter().filter(|a| a.owner as usize == o) {
+                    let left = (a.explodes_tick - s.tick).max(0);
+                    let near = cheb(a.pos, at);
+                    for (k, all) in all.iter_mut().enumerate() {
+                        let d = first + k;
+                        let di = d as i32;
+                        let steps = wait[i].step.min(di) + e.rules.move_cooldown < di;
+                        let (blast, slow) = (left < di, a.slow > 0 && steps);
+                        let by = if blast && !slow { hit[left as usize + 1] } else { far[d] };
+                        if !(blast || slow) || near > by + a.radius {
+                            continue;
+                        }
+                        let v = left.min(di) as u64 | (if blast { a.damage as u64 & 0xFF } else { 0 }) << 5 | (if slow { a.slow as u64 & 15 } else { 0 }) << 13 | (a.radius as u64 & 15) << 17;
+                        for (to, t) in all.sum.iter_mut().zip(&syms) {
+                            to.at(FROST, t.v([a.pos[0] - at[0], a.pos[1] - at[1]]), v);
+                        }
+                        if blast {
+                            let v = (a.damage - armor).max(1);
+                            all.most[0] += v;
+                            all.most[1] += self.power(v);
+                            all.hurt = true;
+                            all.stir = true;
+                        }
+                    }
+                }
+                for (k, pad) in map.pads.iter().enumerate() {
+                    let c = cheb(pad.pos, at);
+                    let wait = if s.pads[k].available { 0 } else { (s.pads[k].respawn_tick - s.tick).max(1) };
+                    if c > far[top] || wait >= top as i32 {
+                        continue;
+                    }
+                    let soon = (0..top).find(|k| far[*k + 1] >= c).unwrap_or(top) as i32;
+                    let health = matches!(pad.kind, PadKind::Health);
+                    let v = (if wait <= soon { 0 } else { wait as u64 }) | (health as u64) << 8;
+                    let one = syms.map(|t| { let mut one = Sum::default(); one.at(PAD, t.v([pad.pos[0] - at[0], pad.pos[1] - at[1]]), v); one });
+                    for (k, all) in all.iter_mut().enumerate() {
+                        let d = first + k;
+                        if c <= far[d] && wait < d as i32 {
+                            all.sum.iter_mut().zip(&one).for_each(|(to, one)| to.and(one));
+                            all.heals += health as i32;
+                            all.stir = true;
+                        }
+                    }
+                }
+                // the zone's edges, in each tick it could be outside them
+                let c = map.center;
+                let off = cheb(at, c);
+                let mut zone = [Sum::default(); N];
+                let mut outside = false;
+                for k in 0..top {
+                    let r = if k == 0 { s.zone_radius } else { q.zone.get(s.tick as usize + k - 1).copied().unwrap_or_else(|| zone_radius_at(&e.rules, map, s.tick + k as i32 - 1)).min(s.zone_radius) };
+                    let w = far[k + 1];
+                    if r - off < w {
+                        let l = [at[0] - c[0] + r, c[0] + r - at[0], at[1] - c[1] + r, c[1] + r - at[1]].map(|v| (v.clamp(-w - 1, w) + 100) as u64);
+                        for (to, t) in zone.iter_mut().zip(ts) {
+                            let by = &q.shown[*t];
+                            to.put(ZONE << 56 | (k as u64) << 48 | l[0] << by[0] | l[1] << by[1] | l[2] << by[2] | l[3] << by[3]);
+                        }
+                        outside = true;
+                    }
+                    if outside && k + 1 >= first {
+                        let all = &mut all[k + 1 - first];
+                        let (toll, hp) = self.toll(f[i].ticks_outside, k + 1);
+                        all.sum.iter_mut().zip(&zone).for_each(|(to, z)| { to.and(z); to.and(&toll) });
+                        all.most[0] += hp;
+                        all.most[1] += hp;
+                        all.stir = true;
+                    }
+                }
+            }
+        }
+        for k in 0..n {
+            let d = least + k;
+            let di = d as i32;
+            let v = [(k >= pushed[0]) as usize, (k >= pushed[1]) as usize];
+            let (far, hit) = ([&far[0][v[0]], &far[1][v[1]]], [&hit[0][v[0]], &hit[1][v[1]]]);
+            let burst = [v[1] == 1, v[0] == 1];
+            let meet = apart <= reach[0][0][d] + reach[1][0][d] || burst[0] || burst[1];
+            let gun = [0, 1].map(|i| (wait[i].gun..di).any(|k| apart <= far[i][k as usize + 1] + hit[1 - i][d] + self.gun.far * (di - k) + 1));
+            let frost = [0, 1].map(|i| di - wait[i].frost.min(di) > self.late && apart <= far[0][d] + far[1][d] + self.frost.far);
+            let act = gun[0] || gun[1] || burst[0] || burst[1] || frost[0] || frost[1];
+            let both = [&all[0][k], &all[1][k]];
+            let any = act || both[0].stir || both[1].stir;
+            let touch = any && (act || meet);
+            let mut dies = false;
+            // what of each fighter's part is the same in every picture
+            let mut same = [0u64; 2];
+            let mut wide = [0i32; 2];
+            for i in 0..2 {
+                let (me, o) = (both[i], 1 - i);
+                if !(touch || me.stir) {
+                    continue;
+                }
+                let at = f[i].pos;
+                let mut most = me.most;
+                let mut wall = true;
+                wide[i] = far[i][d] + if gun[0] || gun[1] { self.gun.far * di / 2 + 1 } else { 0 };
+                if self.walls {
+                    if frost[0] || frost[1] {
+                        wide[i] = wide[i].max(far[i][d] + self.frost.far / 2 + 2);
+                    }
+                } else {
+                    wall = [at[0] - self.lo[0], self.hi[0] - at[0], at[1] - self.lo[1], self.hi[1] - at[1]].iter().any(|v| *v < far[i][d]);
+                }
+                let mut lose = |v: i32, times: i32| {
+                    most[0] += v * times;
+                    most[1] += self.power(v) * times;
+                };
+                if gun[o] {
+                    lose(self.gun.damage, uses(wait[o].gun, self.gun.every, di));
+                }
+                if burst[o] {
+                    let times = uses(wait[o].burst, self.burst.every, di);
+                    lose(self.burst.damage, times);
+                    if wall {
+                        lose(self.slam, times);
+                    }
+                }
+                let ices = frost[o] && di - wait[o].frost > self.fuse;
+                if ices {
+                    lose(self.frost.damage, uses(wait[o].frost, self.frost.every, di - self.fuse));
+                }
+                let hits = me.hurt || gun[o] || burst[o] || ices;
+                let left = f[o].power_until;
+                let runs = if hits && left != NO_BUFF { (left - s.tick).clamp(0, di - 1) + 1 } else { 0 };
+                let gets = map.pads.iter().enumerate().any(|(k, p)| matches!(p.kind, PadKind::Power) && cheb(p.pos, f[o].pos) <= far[o][d] && (s.pads[k].available || s.pads[k].respawn_tick - s.tick < di));
+                let most = if runs > 0 || gets { most[1] } else { most[0] };
+                dies |= f[i].hp <= most;
+                let hp = if f[i].hp <= most || (me.heals > 0 && f[i].hp + heal * me.heals > e.rules.max_hp) { f[i].hp.max(0) as u64 + 1 } else { 0 };
+                let w = &wait[i];
+                let when = |on: bool, v: i32| (if on { v.min(di) } else { di }) as u64;
+                same[i] = w.step.min(di) as u64 | (w.dash.min(di) as u64) << 5 | when(gun[i], w.gun) << 10 | when(burst[i], w.burst) << 15 | when(frost[i], w.frost) << 20 | (runs as u64) << 25 | hp << 30 | (wide[i] as u64) << 40 | (f[i].alive as u64) << 50 | (f[i].invulnerable as u64) << 51;
+            }
+            let start = d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16;
+            let mut best = [(u128::MAX, SYMS[0]); 2];
+            for (n, (t, i)) in syms.iter().zip(ts).enumerate() {
+                let x = n / (N / 2);
+                let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
+                h.add(start);
+                if touch {
+                    let (a, b) = (f[x].pos, f[1 - x].pos);
+                    let v = t.v([b[0] - a[0], b[1] - a[1]]);
+                    h.add(((v[0] + 512) as u64) << 16 | (v[1] + 512) as u64);
+                }
+                for i_ in [x, 1 - x] {
+                    if !(touch || both[i_].stir) {
+                        h.add(1 << 63);
+                        continue;
+                    }
+                    let at = f[i_].pos;
+                    let mut sum = both[i_].sum[n];
+                    if self.walls {
+                        h.add(self.around[((*i as i32 * map.h + at[1]) * map.w + at[0]) as usize * RADII + (wide[i_] as usize).min(RADII - 1)]);
+                    } else {
+                        let l = [at[0] - self.lo[0], self.hi[0] - at[0], at[1] - self.lo[1], self.hi[1] - at[1]];
+                        if l.iter().any(|v| *v < wide[i_]) {
+                            let by = &q.shown[*i];
+                            sum.put(EDGE << 56 | (0..4).fold(0u64, |a, k| a | (l[k].min(wide[i_]) as u64) << by[k]));
+                        }
+                    }
+                    h.add(same[i_]);
+                    h.add(sum.0);
+                    h.add(sum.1);
+                }
+                if dies && kill() != 0 {
+                    h.add(KILLS << 56 | kill() as u32 as u64);
+                }
+                let h = ((h.0 as u128) << 64) | h.1 as u128;
+                if h < best[x].0 {
+                    best[x] = (h, *t);
+                }
+            }
+            out.of[k] = best;
+            out.dies[k] = dies;
+        }
+    }
+
+    /// What `ticks` ticks from now on in the zone add to the key when it has been there for `out`, and the hp.
+    #[inline]
+    fn toll(&self, out: i32, ticks: usize) -> (Sum, i32) {
+        if let Some(l) = self.quick.tolls.get(out as usize) {
+            return l[ticks];
+        }
+        let z = &self.e.rules.zone;
+        let mut now = (Sum::default(), 0);
+        for k in 0..ticks as i32 {
+            let v = z.damage_base + z.damage_step * (out + k).div_euclid(z.damage_step_ticks);
+            now.0.put(ZONE << 56 | 1 << 55 | (k as u64) << 32 | v as u64);
+            now.1 += v;
+        }
+        now
     }
 
     /// Can a fighter lose all it has in the next `d` ticks? (Never no when one can.)
