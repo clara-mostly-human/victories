@@ -77,6 +77,7 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->round = 0;
     f->goal = ~0u;
     f->part = PART_LEN(how->max_acts);
+    f->left = f->least = 0.0f;
     return f;
 }
 void gs_flow_close(Flow* f) { delete f; }
@@ -107,6 +108,9 @@ void gs_flow_finish(Flow* f) {
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
+// how many lines are still to come for each that went through the root, and how many of them a position must expect for what
+// comes after it to be worked out ahead (0: all of them are)
+void gs_flow_left(Flow* f, float left, float least) { f->left = left; f->least = least; }
 // no line that was stopped is counted any more
 void gs_flow_unstop(Flow* f) { flow_unstop(*f); }
 // the root

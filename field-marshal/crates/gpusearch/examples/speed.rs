@@ -1,6 +1,9 @@
 //! What a move gets at live speed: games of a network against itself, with the tree kept from tick to
 //! tick and lines while waiting, as the bot plays them.
-//!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP] [BATCHES OUT]
+//!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP] [WAYS]
+//! WAYS, one after the other on the same ticks, with commas between: how many batches are out at once,
+//! then `s` to keep the GPU at work between them, then `x` and the lines a new position must expect for
+//! what comes after it to be worked out ahead. As in 2,3s,3sx1
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
@@ -14,7 +17,10 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ahead = number(5, 2) as usize;
+    let ways: Vec<(String, usize, bool, f32)> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+        let (first, least) = w.split_once('x').unwrap_or((w, "0"));
+        (w.to_string(), first.trim_end_matches('s').parse().expect("batches out"), first.ends_with('s'), least.parse().expect("lines after x"))
+    }).collect();
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
@@ -30,7 +36,9 @@ fn main() {
     };
     let mut f = Flow::new(chip, &how);
     println!("open after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
-    for (m, e) in engines.iter().enumerate() {
+    for (m, e, (name, ahead, spin, least)) in engines.iter().enumerate().flat_map(|(m, e)| ways.iter().map(move |w| (m, e, w))) {
+        let ahead = *ahead;
+        (f.spin, f.least) = (*spin, *least);
         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
         let mut rng = Rng::new(9);
         let mut s = e.new_match(3);
@@ -74,7 +82,7 @@ fn main() {
         }
         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
         println!(
-            "{}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
             maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
         f.moved = (0, 0.0);

@@ -98,6 +98,7 @@ extern "C" {
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
     fn gs_flow_at(f: *const c_void) -> u32;
     fn gs_flow_child(f: *const c_void, i: u32, j: u32) -> u32;
@@ -115,7 +116,7 @@ extern "C" {
 }
 
 /// Batches that may be out at once. The store of lists has a part for each (`PARTS` in `flow.h`).
-pub const SLOTS: usize = 3;
+pub const SLOTS: usize = 4;
 /// Turns the root's lists have room for, and where the other lists begin (as in `flow.h`).
 pub const ROOT_ROOM: usize = 256;
 pub(crate) const LIST0: u32 = 8 + 2 * ROOT_ROOM as u32;
@@ -154,6 +155,9 @@ pub trait Chip {
     fn back(&mut self) -> bool;
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
+    /// With every batch, when `Flow::spin` is set: the GPU always has something to do for the next
+    /// few milliseconds, so that it stays at its full clock.
+    fn keep_busy(&mut self) {}
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -195,6 +199,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn stay_ready(&mut self) {
         (**self).stay_ready()
+    }
+    fn keep_busy(&mut self) {
+        (**self).keep_busy()
     }
 }
 
@@ -251,8 +258,9 @@ pub struct Flow<C: Chip> {
     led: u32,
     /// positions in the store when it was last moved together for the root as it is, 0 not yet
     tidied: u32,
-    /// positions a second and seconds of the last search that went by time
+    /// positions and lines a second and seconds of the last search that went by time
     pace: f64,
+    lines: f64,
     think: f64,
     /// seconds it took to move the store together last
     tidy: f64,
@@ -262,6 +270,11 @@ pub struct Flow<C: Chip> {
     pub idle: f64,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
+    /// Keeps the GPU at work between batches (`Chip::keep_busy`).
+    pub spin: bool,
+    /// What comes after a new position is worked out ahead only where it can expect so many more
+    /// lines before the search ends; 0: always.
+    pub least: f32,
 }
 
 // The C++ side is owned by the `Flow` alone.
@@ -288,7 +301,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, think: 0.0, tidy: 0.0, batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0) }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.0, batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), spin: false, least: 0.0 }
     }
 
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
@@ -316,6 +329,9 @@ impl<C: Chip> Flow<C> {
         let n = unsafe { gs_flow_batch(self.f, self.chip.asks(slot).as_mut_ptr(), most as u32) } as usize;
         if n == 0 {
             return false;
+        }
+        if self.spin {
+            self.chip.keep_busy();
         }
         self.chip.start(slot, n);
         self.out.push_back((slot, n));
@@ -453,14 +469,16 @@ impl<C: Chip> Flow<C> {
     /// it was.
     pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         let (t0, was) = (Instant::now(), self.worked);
-        let r = self.go(lines, until, ahead, lead);
+        let r = self.go(lines, until, 0.0, ahead, lead);
         let took = t0.elapsed().as_secs_f64();
         if until.is_some() && r.is_ok() && took > 0.02 {
             (self.pace, self.think) = ((self.worked - was) as f64 / took, took);
+            self.lines = r.unwrap_or(0) as f64 / took;
         }
         r
     }
-    fn go(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+    /// (`more`: seconds that the tree is searched on after this)
+    fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         assert!((1..=SLOTS).contains(&ahead));
         if self.lost {
             return Err(Lost);
@@ -501,8 +519,14 @@ impl<C: Chip> Flow<C> {
                 }
                 continue;
             }
-            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 && self.hand_over() {
-                continue;
+            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 {
+                if self.least > 0.0 {
+                    let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
+                    unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
+                }
+                if self.hand_over() {
+                    continue;
+                }
             }
             if unsafe { gs_flow_walk(self.f, 8) } == 0 {
                 if self.out.len() < ahead && self.hand_over() {
@@ -544,7 +568,7 @@ impl<C: Chip> Flow<C> {
             until = until.map(|u| u.max(Instant::now() + Duration::from_millis(2)));
         }
         unsafe { gs_flow_first(self.f, me as i32, i as u32) };
-        let r = self.go(lines, until, ahead, None);
+        let r = self.go(lines, until, self.think, ahead, None);
         unsafe { gs_flow_first(self.f, -1, 0) };
         r.map(Some)
     }

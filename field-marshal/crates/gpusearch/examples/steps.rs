@@ -1,6 +1,6 @@
 //! Where a batch's time goes on this Mac's GPU, on positions of a real search:
 //!   steps NETS_FOLDER [MAP]
-//! Half a minute. The GPU is best otherwise idle.
+//! Three quarters of a minute. The GPU is best otherwise idle.
 
 #[cfg(not(gpusearch))]
 fn main() {
@@ -79,7 +79,7 @@ fn main() {
         println!("{line}");
     }
 
-    println!("microseconds a batch, and positions a second, with 1, 2 and 3 out at once");
+    println!("microseconds a batch, and positions a second, with 1 to {SLOTS} out at once, right after full load");
     for n in [128usize, 256, 512, 1024, 2048] {
         let mut line = format!("  {n:5}:");
         for out in 1..=SLOTS {
@@ -111,35 +111,44 @@ fn main() {
         println!("{line}");
     }
 
-    println!("microseconds a batch of 512, two out at once, by the time since the GPU was idle for a second:");
-    for _ in 0..3 {
+    println!("microseconds a batch by the time since the GPU was idle for a second (s: with something else for it to do all the time):");
+    for (n, out, spin) in [(512usize, 1usize, false), (512, 1, true), (512, 2, false), (512, 2, true), (512, 3, false), (512, 3, true), (512, 4, false), (256, 3, false), (256, 3, true), (256, 4, false)] {
         std::thread::sleep(Duration::from_secs(1));
         chip.clear();
         let t0 = Instant::now();
-        let ends = [10u64, 20, 50, 100, 200, 450, 1000];
-        let mut line = String::from("  ");
+        let ends = [10u64, 50, 200, 450, 700];
+        let mut line = format!("  {n} positions, {out}{} out:", if spin { "s" } else { "" });
         let mut at = Instant::now();
         let mut i = 0;
-        chip.start(0, 512);
-        chip.start(1, 512);
+        for k in 0..out {
+            chip.start(k, n);
+        }
         for (k, end) in ends.iter().enumerate() {
             let mut done = 0;
             while t0.elapsed() < Duration::from_millis(*end) {
                 chip.done(0, true).unwrap();
-                if i % 60 == 59 {
-                    chip.done(0, true).unwrap();
-                    chip.clear();
-                    chip.start((i + 1) % SLOTS, 512);
-                    done += 1;
-                }
-                chip.start((i + 2) % SLOTS, 512);
                 (i, done) = (i + 1, done + 1);
+                if spin {
+                    chip.keep_busy();
+                }
+                // (the lists' parts are full after a while: all are waited for, and they start again)
+                if i % 60 == 0 {
+                    for _ in 1..out {
+                        chip.done(0, true).unwrap();
+                    }
+                    chip.clear();
+                    for k in 0..out - 1 {
+                        chip.start((i + k) % SLOTS, n);
+                    }
+                }
+                chip.start((i + out - 1) % SLOTS, n);
             }
-            line += &format!(" {} to {end} ms: {:.0} ", if k == 0 { 0 } else { ends[k - 1] }, at.elapsed().as_secs_f64() * 1e6 / done.max(1) as f64);
+            line += &format!("  {} to {end} ms: {:.0} ", if k == 0 { 0 } else { ends[k - 1] }, at.elapsed().as_secs_f64() * 1e6 / done.max(1) as f64);
             at = Instant::now();
         }
-        chip.done(0, true).unwrap();
-        chip.done(0, true).unwrap();
+        for _ in 0..out {
+            chip.done(0, true).unwrap();
+        }
         println!("{line}");
     }
 }

@@ -16,7 +16,9 @@ extern "C" {
     fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
     fn gm_ready(g: *mut c_void);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
-    fn gm_poll(g: *mut c_void, wait: f64) -> i32;
+    fn gm_spin(g: *mut c_void, kernel: i32);
+    fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
+    fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
     fn gm_out(g: *mut c_void) -> i32;
     fn gm_worked(g: *mut c_void) -> f64;
     fn gm_close(g: *mut c_void);
@@ -34,18 +36,22 @@ struct Cmd {
 
 const HEAD: &str = include_str!("head.metal");
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
-/// The kernels in the order a batch goes through them.
-const STEPS: [&str; 6] = ["f_step", "f_read", "first", "second", "third", "f_learn"];
+/// The kernels in the order a batch goes through them, and the one that only keeps the GPU at work.
+const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_spin"];
+const STEPS: usize = 6;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
 /// Seconds after which a batch counts as lost; one takes 0.3 ms, more when others use the GPU too.
 pub const PATIENCE: f64 = 0.06;
-/// The same for a batch that comes a second or more after the one before it: the GPU may be asleep,
-/// or its memory not at hand.
+/// The same for a batch that is not with the GPU yet, because its memory is still being made ready,
+/// and for one that comes a second or more after the one before it: the GPU may be asleep.
 const COLD: f64 = 0.25;
 /// And for the very first ones, before any match, when all the memory is made ready for the GPU.
 const FIRST: f64 = 20.0;
+/// The GPU counts as ready when an empty batch comes back within so many seconds, on every map, so
+/// many rounds in a row.
+const READY: (f64, u32) = (0.005, 5);
 
 /// A buffer the processor sees too. It goes with the `Gpu` that made it.
 struct Buf<T> {
@@ -77,7 +83,7 @@ impl Gpu {
     fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
         let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
-        let names = STEPS.map(|n| CString::new(n).unwrap());
+        let names = KERNEL.map(|n| CString::new(n).unwrap());
         let names = names.each_ref().map(|n| n.as_ptr());
         let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
@@ -218,20 +224,34 @@ impl Metal {
         }
         let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
-        // here, and every kernel runs once, on a batch of no positions.
-        for map in 0..m.maps.len() {
-            m.now = map;
-            m.stay_ready();
-            m.hand_over(0, 0);
-            if unsafe { gm_poll(m.maps[map].g.0, FIRST) } != 1 {
-                return Err(format!("the GPU gave no first answer in {FIRST} s"));
+        // here, and every kernel runs, on batches of no positions.
+        let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
+        while good < READY.1 {
+            let mut worst = 0f64;
+            for map in 0..m.maps.len() {
+                m.now = map;
+                unsafe { gm_ready(m.maps[map].g.0) };
+                let t = Instant::now();
+                m.hand_over(0, 0);
+                if unsafe { gm_poll(m.maps[map].g.0, FIRST, FIRST) } != 1 {
+                    return Err(format!("the GPU gave no first answer in {FIRST} s"));
+                }
+                worst = worst.max(t.elapsed().as_secs_f64());
+            }
+            good = if worst < READY.0 { good + 1 } else { 0 };
+            if good == 0 {
+                slow.push(format!("{:.0}", worst * 1e3));
+            }
+            if from.elapsed().as_secs_f64() > 2.0 * FIRST {
+                return Err(format!("the GPU's memory does not stay ready: empty batches took {} ms", slow.join(", ")));
             }
         }
+        eprintln!("gpu search: ready after {:.0} ms; rounds of empty batches before that took {} ms", from.elapsed().as_secs_f64() * 1e3, slow.join(", "));
         (m.now, m.last) = (0, Instant::now());
         Ok(m)
     }
     /// The steps of a batch of `n` positions, in their order.
-    fn steps(&self, slot: usize, n: usize) -> [Cmd; STEPS.len()] {
+    fn steps(&self, slot: usize, n: usize) -> [Cmd; STEPS] {
         let m = &self.maps[self.now];
         let value = (slot * self.size) as u32 | (n as u32) << 16;
         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
@@ -259,7 +279,7 @@ impl Metal {
         unsafe {
             gm_worked(g);
             gm_go(g, c.as_ptr(), c.len() as i32, 0);
-            if gm_poll(g, FIRST) == 1 { Ok(gm_worked(g)) } else { Err(Lost) }
+            if gm_poll(g, FIRST, FIRST) == 1 { Ok(gm_worked(g)) } else { Err(Lost) }
         }
     }
     /// Seconds the GPU worked on the batches that came back since the last call.
@@ -307,7 +327,7 @@ impl Chip for Metal {
             (_, true) => COLD,
             _ => PATIENCE,
         };
-        match unsafe { gm_poll(self.maps[self.now].g.0, patience) } {
+        match unsafe { gm_poll(self.maps[self.now].g.0, patience, if wait { COLD } else { 0.0 }) } {
             r if r < 0 => Err(Lost),
             0 => Ok(false),
             _ => {
@@ -316,9 +336,18 @@ impl Chip for Metal {
             }
         }
     }
+    fn keep_busy(&mut self) {
+        unsafe { gm_spin(self.maps[self.now].g.0, STEPS as i32) }
+    }
     fn stay_ready(&mut self) {
         for m in &self.maps {
-            unsafe { gm_ready(m.g.0) }
+            let late = unsafe {
+                gm_ready(m.g.0);
+                gm_beat(m.g.0, STEPS as i32)
+            };
+            if late > 0.02 {
+                eprintln!("gpu search: the GPU's memory was not at hand and took {:.0} ms while nothing was searched", late * 1e3);
+            }
         }
     }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {

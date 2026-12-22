@@ -1,0 +1,60 @@
+#pragma once
+#import <Foundation/Foundation.h>
+typedef struct { NSUInteger width, height, depth; } MTLSize;
+MTLSize MTLSizeMake(NSUInteger w, NSUInteger h, NSUInteger d);
+typedef NSUInteger MTLResourceOptions;
+enum { MTLResourceStorageModeShared = 0, MTLResourceStorageModePrivate = 32, MTLResourceHazardTrackingModeUntracked = 256, MTLResourceHazardTrackingModeTracked = 512 };
+typedef enum { MTLCommandBufferStatusNotEnqueued, MTLCommandBufferStatusEnqueued, MTLCommandBufferStatusCommitted, MTLCommandBufferStatusScheduled, MTLCommandBufferStatusCompleted, MTLCommandBufferStatusError } MTLCommandBufferStatus;
+typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
+@protocol MTLBuffer
+@property(readonly) void* contents;
+@end
+@protocol MTLSharedEvent
+@property(readwrite) uint64_t signaledValue;
+@end
+@protocol MTLFunction
+@end
+@protocol MTLComputePipelineState
+@end
+@protocol MTLLibrary
+- (id<MTLFunction>)newFunctionWithName:(NSString*)n;
+@end
+@interface MTLCompileOptions : NSObject
+@property(readwrite) MTLLanguageVersion languageVersion;
+@end
+@interface MTLResidencySetDescriptor : NSObject
+@end
+@protocol MTLResidencySet
+- (void)addAllocation:(id)a;
+- (void)commit;
+- (void)requestResidency;
+@end
+@protocol MTLComputeCommandEncoder
+- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i;
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)p;
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
+- (void)endEncoding;
+@end
+@protocol MTLCommandBuffer
+@property(readonly) MTLCommandBufferStatus status;
+@property(readonly) NSError* error;
+@property(readonly) double GPUStartTime, GPUEndTime;
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder;
+- (void)encodeSignalEvent:(id<MTLSharedEvent>)e value:(uint64_t)v;
+- (void)commit;
+- (void)waitUntilCompleted;
+@end
+@protocol MTLCommandQueue
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences;
+- (void)addResidencySet:(id<MTLResidencySet>)s;
+@end
+@protocol MTLDevice
+- (id<MTLCommandQueue>)newCommandQueue;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
+- (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor*)d error:(NSError**)e;
+- (id<MTLLibrary>)newLibraryWithSource:(NSString*)s options:(MTLCompileOptions*)o error:(NSError**)e;
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)f error:(NSError**)e;
+@end
+id<MTLDevice> MTLCreateSystemDefaultDevice(void);

@@ -24,6 +24,12 @@ kernel void f_read(TABLES, ASKS, NETIN, device const GPos* pos [[buffer(14)]], u
     GPos s = pos[asks[(value & 0xffff) + v / 2].id];
     cnt[v] = (ushort)encode(c, s, (int)(v & 1), idx + v * CAPIN, val + v * CAPIN);
 }
+// Nothing but work, for `value` rounds on one SIMD group: see `gm_spin`.
+kernel void f_spin(device uint* out [[buffer(0)]], constant uint& value [[buffer(30)]], uint i [[thread_position_in_grid]]) {
+    uint x = i;
+    for (uint k = 0; k < value; k++) x = x * 1664525u + 1013904223u + (x >> 16);
+    out[i] = x;
+}
 // a SIMD group a view
 kernel void f_learn(TABLES, constant GAims& aim [[buffer(9)]], constant GCfg& cfg [[buffer(10)]], device uint* n_acts [[buffer(11)]], ASKS, device const GPos* pos [[buffer(14)]], device GAct* acts [[buffer(15)]], device GGot* got [[buffer(19)]],
                     device const float* out [[buffer(29)]], uint v [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {

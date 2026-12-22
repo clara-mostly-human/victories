@@ -11,3 +11,5 @@ all=$(mktemp -d)/all.clcpp
     cat src/tree.h src/lists.metal src/flow.h src/flow.metal
 } | sed "s/^    threadgroup float pool.TURNS_MAX.;/    threadgroup float* pool = 0;/" > "$all"
 clang -x clcpp -cl-std=clc++2021 -Xclang -finclude-default-header -fsyntax-only -target spir64-unknown-unknown -Wno-unknown-attributes -Wno-ignored-attributes "$all" && echo "kernels read without a fault"
+# shim.m, by the parts of Apple's headers it uses
+clang -x objective-c -fobjc-arc -fobjc-runtime=macosx-15.0 -fsyntax-only -Wall -Icheck/apple src/shim.m && echo "shim.m read without a fault"

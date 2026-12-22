@@ -27,7 +27,7 @@ struct GGot {
 };
 #define LIST_STEP 8   /* turns a list's room is a multiple of */
 // Batches may be worked on side by side, so each of those out at once has a part of the store of lists to itself.
-#define PARTS 3
+#define PARTS 4
 #define PART_LEN(max_acts) ((max_acts) / PARTS / LIST_STEP * LIST_STEP)
 #define FLOW_VALUE(at, n) ((uint)(at) | (uint)(n) << 16)
 
@@ -79,6 +79,7 @@ struct Flow {
     uint goal;                                  // no more lines than this, counted as `FlowTold::lines`
     int first;                                  // the fighter whose first turn is given (`flow_ponder`), -1 none
     uint first_turn, started;                   // that turn; lines begun with it
+    float left, least;                          // lines still to come for each through the root so far; and see `flow_wanted`
     std::vector<double> odds;                   // how often the other fighter's turns go with it
     std::vector<uint> given;
     std::vector<uint> cuts;                     // the first position of every batch that has come back: the lists of a batch
@@ -639,11 +640,20 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
     }
 }
 
+// Whether a line will come to position `d` again, so that what comes after it is worth working out ahead: the lines that the
+// one before it will still get, times the parts of its lines so far that took each of the two turns, are `least` or more.
+static inline bool flow_wanted(const Flow& f, const GNode& d) {
+    if (f.least <= 0.0f || d.parent == NONE) return true;
+    const GNode& u = f.nodes[d.parent];
+    float a = (float)f.acts[u.acts[0] + (d.pair >> 16)].n, b = (float)f.acts[u.acts[1] + (d.pair & 0xffff)].n;
+    return a * b / (float)(u.n > 0 ? u.n : 1) * f.left >= f.least;
+}
 // the next batch, at most `most`: what lines wait for, then what they will likely want next. Returns how many
 static uint flow_batch(Flow& f, GAsk* out, uint most) {
     static const uint order[6] = {0, 1, 1u << 16, 1u << 16 | 1, 2, 2u << 16};
     for (auto& k : f.kids) {
         const GNode& d = f.nodes[k.first];
+        if (!flow_wanted(f, d)) continue;
         for (uint r = 0; r < f.H.kids && r < 6 && f.asks.size() < most && !flow_full(f); r++) {
             uint pair = order[r];
             if ((pair >> 16) >= (d.len & 0xffff) || (pair & 0xffff) >= (d.len >> 16) || flow_kid(f, k.first, pair, false) != NULL) continue;

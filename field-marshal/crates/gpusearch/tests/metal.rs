@@ -32,7 +32,8 @@ fn the_gpu_works_positions_out_as_the_processor_does() {
         for turn in 0..6 {
             let cfg = PvConfig { corner: [2, 1], blind: [true, false], ..PvConfig::default() };
             f.plant(m, &s, &cfg).unwrap();
-            f.run(12_000, None, 2 + turn % 2, None).unwrap();
+            (f.spin, f.least) = (turn % 2 == 1, [0.0, 1.0][turn / 2 % 2]);
+            f.run(12_000, None, 2 + turn % 3, None).unwrap();
             check.pack(&s).unwrap();
             let (told, n, waiting) = f.told();
             assert!(told.bad == 0 && waiting == 0);
