@@ -152,6 +152,8 @@ pub trait Chip {
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]);
     /// After a loss: whether nothing is out any more, so that the store may be used again.
     fn back(&mut self) -> bool;
+    /// Twice a second while nothing is asked: the memory stays at hand.
+    fn stay_ready(&mut self) {}
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -190,6 +192,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn back(&mut self) -> bool {
         (**self).back()
+    }
+    fn stay_ready(&mut self) {
+        (**self).stay_ready()
     }
 }
 

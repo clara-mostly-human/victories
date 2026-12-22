@@ -13,6 +13,7 @@
 @public
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
+    id<MTLResidencySet> set;                      // all the buffers: what the GPU is to have at hand
     NSMutableArray<id<MTLComputePipelineState>>* kernels;
     NSMutableArray<id<MTLBuffer>>* buffers;
     int bound[30];                                // the buffer in each slot, -1 none
@@ -41,6 +42,13 @@ void* gm_open(const char* src, const char** names, int n) {
         g->dev = MTLCreateSystemDefaultDevice();
         if (!g->dev) return NULL;
         g->queue = [g->dev newCommandQueue];
+        NSError* e = nil;
+        g->set = [g->dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+        if (!g->set) {
+            fprintf(stderr, "gpu search: %s\n", e.description.UTF8String);
+            return NULL;
+        }
+        [g->queue addResidencySet:g->set];
         for (int i = 0; i < PLACES; i++) g->events[i] = [g->dev newSharedEvent];
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
@@ -49,7 +57,6 @@ void* gm_open(const char* src, const char** names, int n) {
         for (int i = 0; i < 30; i++) g->bound[i] = -1;
         MTLCompileOptions* o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion4_0;
-        NSError* e = nil;
         id<MTLLibrary> l = [g->dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&e];
         if (!l) {
             fprintf(stderr, "gpu search: %s\n", e.description.UTF8String);
@@ -78,6 +85,7 @@ int gm_buffer(void* p, size_t len, int hidden) {
     Search* g = (__bridge Search*)p;
     id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (getenv("GPUSEARCH_TRACKED") ? MTLResourceHazardTrackingModeTracked : MTLResourceHazardTrackingModeUntracked)];
     if (!b) return -1;
+    [g->set addAllocation:b];
     [g->buffers addObject:b];
     return (int)g->buffers.count - 1;
 }
@@ -88,8 +96,16 @@ void gm_stride(void* p, int slot, size_t bytes) { ((__bridge Search*)p)->stride[
 // binds buffer `b` of one to a slot of another
 void gm_lend(void* from, int b, void* to, int slot) {
     Search* g = (__bridge Search*)to;
+    [g->set addAllocation:((__bridge Search*)from)->buffers[b]];
     [g->buffers addObject:((__bridge Search*)from)->buffers[b]];
     g->bound[slot] = (int)g->buffers.count - 1;
+}
+// All the buffers are made ready for the GPU, which else happens at the first hand-over and takes long for a large store. They
+// do not stay ready by themselves while nothing is handed over: this is to be called again now and then.
+void gm_ready(void* p) {
+    Search* g = (__bridge Search*)p;
+    [g->set commit];
+    [g->set requestResidency];
 }
 // hands the steps over, one after another; nothing else is out in that place
 void gm_go(void* p, const Cmd* c, int n, int place) {
@@ -139,7 +155,13 @@ int gm_poll(void* p, double wait) {
                 if (g->out[0].status == MTLCommandBufferStatusError) return back(g);
                 double t = now();
                 if (from == 0) from = t;
-                if (t - from > wait) return -2;
+                if (t - from > wait) {
+                    MTLCommandBufferStatus s = g->out[0].status;
+                    fprintf(stderr, "gpu search: no answer in %.0f ms; %s\n", wait * 1e3,
+                            s < MTLCommandBufferStatusScheduled ? "the batch is not with the GPU yet (its memory is being made ready)"
+                            : s == MTLCommandBufferStatusScheduled ? "the batch is with the GPU, which works on it or on others' work" : "the batch is done, but nobody said so");
+                    return -2;
+                }
             }
             __asm__ volatile("yield");
         }

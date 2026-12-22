@@ -4,6 +4,7 @@ use crate::flow::{buckets, parts, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
+use std::time::Instant;
 use victris_engine::pvnet::{PvNet, CLASSES};
 
 extern "C" {
@@ -13,6 +14,7 @@ extern "C" {
     fn gm_ptr(g: *mut c_void, b: i32) -> *mut c_void;
     fn gm_bind(g: *mut c_void, slot: i32, b: i32);
     fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
+    fn gm_ready(g: *mut c_void);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
     fn gm_poll(g: *mut c_void, wait: f64) -> i32;
     fn gm_out(g: *mut c_void) -> i32;
@@ -39,6 +41,11 @@ const TILE: u32 = 16;
 
 /// Seconds after which a batch counts as lost; one takes 0.3 ms, more when others use the GPU too.
 pub const PATIENCE: f64 = 0.06;
+/// The same for a batch that comes a second or more after the one before it: the GPU may be asleep,
+/// or its memory not at hand.
+const COLD: f64 = 0.25;
+/// And for the very first ones, before any match, when all the memory is made ready for the GPU.
+const FIRST: f64 = 20.0;
 
 /// A buffer the processor sees too. It goes with the `Gpu` that made it.
 struct Buf<T> {
@@ -188,6 +195,8 @@ pub struct Metal {
     // (the first map's buffers, lent to the others)
     pos: Buf<GPos>,
     acts: Buf<GAct>,
+    /// when the last batch came back
+    last: Instant,
 }
 // The buffers are shared memory; between a batch's `start` and its `done` the GPU alone writes what
 // the batch asks for.
@@ -207,7 +216,36 @@ impl Metal {
                 gm_lend(first.g.0, acts.id, m.g.0, 15);
             }
         }
-        Ok(Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps })
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
+        // No search is to wait for memory or for a kernel's first run: all of the store is made ready
+        // here, and every kernel runs once, on a batch of no positions.
+        for map in 0..m.maps.len() {
+            m.now = map;
+            m.stay_ready();
+            m.hand_over(0, 0);
+            if unsafe { gm_poll(m.maps[map].g.0, FIRST) } != 1 {
+                return Err(format!("the GPU gave no first answer in {FIRST} s"));
+            }
+        }
+        (m.now, m.last) = (0, Instant::now());
+        Ok(m)
+    }
+    /// A batch of `n` positions goes to the GPU.
+    fn hand_over(&mut self, slot: usize, n: usize) {
+        let m = &self.maps[self.now];
+        let value = (slot * self.size) as u32 | (n as u32) << 16;
+        // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
+        let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
+        let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
+        let c = [
+            step(0, [n.div_ceil(32), 1, 1], simd),
+            step(1, [views.div_ceil(32), 1, 1], simd),
+            step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
+            step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
+            step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
+            step(5, [views, 1, 1], simd),
+        ];
+        unsafe { gm_go(m.g.0, c.as_ptr(), c.len() as i32, slot as i32) }
     }
     /// Seconds the GPU worked on the batches that came back since the last call.
     pub fn worked(&self) -> f64 {
@@ -246,24 +284,26 @@ impl Chip for Metal {
         &mut self.maps[self.now].asks[slot * self.size..][..self.size]
     }
     fn start(&mut self, slot: usize, n: usize) {
-        let m = &self.maps[self.now];
-        let (n, views, simd) = (n as u32, 2 * n as u32, [32, 1, 1]);
-        let value = (slot * self.size) as u32 | n << 16;
-        let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
-        let c = [
-            step(0, [n.div_ceil(32), 1, 1], simd),
-            step(1, [views.div_ceil(32), 1, 1], simd),
-            step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
-            step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
-            step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
-            step(5, [views, 1, 1], simd),
-        ];
-        unsafe { gm_go(m.g.0, c.as_ptr(), c.len() as i32, slot as i32) }
+        self.hand_over(slot, n);
     }
     fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
-        match unsafe { gm_poll(self.maps[self.now].g.0, if wait { PATIENCE } else { 0.0 }) } {
+        let patience = match (wait, self.last.elapsed().as_secs_f64() > 1.0) {
+            (false, _) => 0.0,
+            (_, true) => COLD,
+            _ => PATIENCE,
+        };
+        match unsafe { gm_poll(self.maps[self.now].g.0, patience) } {
             r if r < 0 => Err(Lost),
-            r => Ok(r == 1),
+            0 => Ok(false),
+            _ => {
+                self.last = Instant::now();
+                Ok(true)
+            }
+        }
+    }
+    fn stay_ready(&mut self) {
+        for m in &self.maps {
+            unsafe { gm_ready(m.g.0) }
         }
     }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {

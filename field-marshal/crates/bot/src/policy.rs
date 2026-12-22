@@ -485,10 +485,11 @@ pub struct Playbook {
     /// the same think time when the GPU falls silent part-way. Not with `tree_pv_known`,
     /// `tree_pv_model_dir` or `tree_pv_weigh`. Off by default.
     pub tree_pv_flow: bool,
-    /// With `tree_pv_flow`: positions its store has room for, about 1 kB each (2,000,000, the
-    /// default and the most). A tick takes one or two for every line. With less than another tick's
-    /// room left, the 300,000 most lines went through are moved together in the wait for the next
-    /// tick; that takes the search's own time where the store holds fewer than two ticks' worth.
+    /// With `tree_pv_flow`: positions its store has room for, about 1 kB of the GPU's memory each
+    /// (1,000,000, the default: 1 GB for the process). A tick takes one or two for every line. With
+    /// less than another tick's room left, those most lines went through (300,000, at most a quarter
+    /// of the store) are moved together in the wait for the next tick; where the store holds less
+    /// than about one and a half ticks' worth that takes the search's own time too.
     pub tree_pv_flow_nodes: u32,
     /// Fixed search size: stop after this many iterations instead of at `tree_ms` (still never
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
@@ -727,7 +728,7 @@ impl Default for Playbook {
             tree_pv_gpu_threads: 1,
             tree_pv_gpu_guess: true,
             tree_pv_flow: false,
-            tree_pv_flow_nodes: 2_000_000,
+            tree_pv_flow_nodes: 1_000_000,
             tree_iters: 0,
             engine_023: false,
             book: std::collections::HashMap::new(),

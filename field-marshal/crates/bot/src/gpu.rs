@@ -48,8 +48,9 @@ impl Rest {
     pub(crate) fn on(&self) -> bool {
         lock(&self.until).is_some_and(|u| Instant::now() < u)
     }
-    /// `what` gave up on the GPU: it is left alone for a while.
-    pub(crate) fn stalled(&self, what: &str) {
+    /// `what` gave up on the GPU: it is left alone for a while, with `once` only from the second time
+    /// in ten minutes on.
+    pub(crate) fn stalled(&self, what: &str, once: bool) {
         let now = Instant::now();
         // a bot runs for days: a silence now and then does not add up to a broken GPU
         if lock(&self.last_stall).replace(now).is_none_or(|t| now > t + LONG_REST) {
@@ -57,7 +58,7 @@ impl Rest {
         }
         let n = self.stalls.fetch_add(1, Relaxed) + 1;
         let long = n % GIVE_UP == 0;
-        *lock(&self.until) = Some(now + if long { LONG_REST } else { REST });
+        *lock(&self.until) = if once && n == 1 { None } else { Some(now + if long { LONG_REST } else { REST }) };
         eprintln!("gpu: no answer in time on {what} ({n} so far){}", if long { "; off for 10 minutes" } else { "" });
     }
 }
@@ -90,7 +91,7 @@ impl Seat {
     }
     /// The search gave up on the GPU: it is left alone for a while.
     pub fn stalled(&self) {
-        self.big.rest.stalled(&self.big.net.map);
+        self.big.rest.stalled(&self.big.net.map, false);
     }
 }
 

@@ -58,7 +58,7 @@ struct Folder {
 impl Folder {
     fn stalled(&self, what: &str) {
         count(4, 1);
-        self.rest.stalled(&format!("{what} (whole search)"));
+        self.rest.stalled(&format!("{what} (whole search)"), true);
     }
 }
 
@@ -87,6 +87,17 @@ fn folder(dir: &str, nodes: u32) -> &'static OnceLock<Folder> {
             Err(why) => eprintln!("gpu search: {dir} not used: {why}"),
         }
         let _ = f.set(opened.unwrap_or(Folder { maps: Vec::new(), stores: Vec::new(), rest: Rest::default() }));
+        // Between matches nothing is asked of the GPU, and its memory would have to be made ready again
+        // at the first turn of the next one.
+        let Some(f) = f.get().filter(|f| !f.stores.is_empty() && !STAND_IN.load(Relaxed)) else { return };
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            for s in &f.stores {
+                if let Ok(mut s) = s.try_lock() {
+                    s.flow.chip.stay_ready();
+                }
+            }
+        }
     });
     f
 }
