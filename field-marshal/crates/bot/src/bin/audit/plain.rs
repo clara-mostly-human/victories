@@ -17,7 +17,8 @@
 //!   - frost thrown with 3 ticks or fewer left is left out (`frost` checks that it does nothing);
 //!     with 4 to 6 it only slows, and two targets are one turn when they cover the same tiles of
 //!     those the other can step from in time to feel it, and are refused from the same tiles.
-//! Up to 6 ticks: the blast in the 7th is not in the lists.
+//!     From 7 ticks it also goes off, so the tiles the other can be on then count too.
+//! Up to 8 ticks: a second dash or repulsor (12 ticks to load) is not reckoned with.
 
 use std::collections::{HashMap, HashSet};
 use victris_engine::geom::{ray_point, sub_to_tile, Ray, P};
@@ -95,7 +96,7 @@ pub struct Plain<'a> {
     pub ticks: usize,
     /// tiles crossed from a tile along an offset, over `ticks`
     flown: Fast<P, std::rc::Rc<Tile>>,
-    lists: Fast<(Vec<(P, P)>, P, [i32; 6], u32), std::rc::Rc<Vec<P>>>,
+    lists: Fast<(Vec<(P, P)>, P, [i32; 8], u32), std::rc::Rc<Vec<P>>>,
     memo: Fast<(u32, Vec<i32>), f64>,
     /// the offsets of the targets tried, nearest first
     round: Vec<P>,
@@ -322,7 +323,7 @@ impl<'a> Plain<'a> {
     fn targets(&mut self, s: &State, i: usize, m: RawTurn, r: u32) -> std::rc::Rc<Vec<P>> {
         let sites = self.launches(s, i, m);
         let you = s.fighters[1 - i].pos;
-        let mut reach = [0; 6];
+        let mut reach = [0; 8];
         for (k, q) in reach.iter_mut().enumerate().take(r as usize) {
             *q = self.reach(s, 1 - i, k as i32, true);
         }
@@ -359,21 +360,32 @@ impl<'a> Plain<'a> {
         l
     }
 
-    /// The targets for frost worth telling apart after move `m` with 4 to 6 ticks left. It makes
+    /// How far from where the other is now frost thrown by `i` can still matter in `r` ticks.
+    pub fn ice_far(&self, s: &State, i: usize, r: u32) -> i32 {
+        let AttackKind::Area { fuse, .. } = self.e.rules.attacks[self.arms.frost].kind else { unreachable!() };
+        // the farthest it can stand from where it is when it begins that step: what it did up to
+        // the tick before (a dash of that very tick counts here)
+        let k = r as i32 - 4;
+        let dash = if s.fighters[1 - i].cd_dash == k { self.e.rules.dash_distance } else { 0 };
+        let mut far = self.reach(s, 1 - i, k, true) + dash;
+        if r as i32 > fuse {
+            // (the blast, in the tick `fuse` after this one)
+            far = far.max(self.reach(s, 1 - i, fuse, true));
+        }
+        far
+    }
+
+    /// The targets for frost worth telling apart after move `m` with 4 to 8 ticks left. It makes
     /// a step begun inside it (from the tick after the throw) cost 2 ticks more, which shows when
     /// another step could still come after: a step in tick k, the next in k + 2 at the soonest.
     pub fn frosts(&mut self, s: &State, i: usize, m: RawTurn, r: u32) -> Vec<P> {
-        assert!((4..=6).contains(&r));
+        assert!((4..=8).contains(&r));
         let AttackKind::Area { range, radius, .. } = self.e.rules.attacks[self.arms.frost].kind else { unreachable!() };
         let mut from: Vec<P> = self.launches(s, i, m).iter().map(|q| q.0).collect();
         from.sort();
         from.dedup();
         let (map, you) = (&self.e.map, s.fighters[1 - i].pos);
-        // the farthest it can stand from where it is when it begins that step: what it did up to
-        // the tick before (a dash of that very tick counts here)
-        let k = r as i32 - 4;
-        let dash = if s.fighters[1 - i].cd_dash == k { self.e.rules.dash_distance } else { 0 };
-        let far = self.reach(s, 1 - i, k, true) + dash;
+        let far = self.ice_far(s, i, r);
         let mut seen = HashSet::new();
         let mut l = Vec::new();
         for y in 0..map.h {

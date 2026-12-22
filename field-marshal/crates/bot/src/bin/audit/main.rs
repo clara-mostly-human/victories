@@ -30,6 +30,8 @@
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
 //!       pairs of turns the solver counts as one though their fingerprints differ: one worth?
+//!   audit frost --list FILES.txt --r 3
+//!       frost where the lists leave it out: random play with and without it comes to the same
 //!   audit what ...: the positions a run would take
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
@@ -888,7 +890,7 @@ fn main() {
                         }
                     }
                     "frost" => {
-                        // both play at random for 3 ticks; fighter 1 or 2 throws frost at a random tile in the first
+                        // both play at random for --r ticks; fighter 1 or 2 throws frost at a random tile in the first
                         for i in 0..2 {
                             let f = &q.s.fighters[i];
                             if f.state != FState::Idle || f.cd_attack[p.arms.frost] > 0 {
@@ -896,14 +898,18 @@ fn main() {
                             }
                             for _ in 0..200 {
                                 let at = [f.pos[0] + g.below(15) as i32 - 7, f.pos[1] + g.below(15) as i32 - 7];
+                                // past 3 ticks: only where the lists say it cannot matter
+                                if r > 3 && cheb(at, q.s.fighters[1 - i].pos) <= p.ice_far(&q.s, i, r) + 1 {
+                                    continue;
+                                }
                                 let m = p.moves(&q.s, i);
                                 let m = m[g.below(m.len())];
                                 let (mut a, mut b) = (q.s, q.s);
-                                for k in 0..3 {
-                                    let o = p.turns(&a, 1 - i, 3 - k);
+                                for k in 0..r {
+                                    let o = p.turns(&a, 1 - i, (r - k).min(3));
                                     let o = o[g.below(o.len())];
                                     let (ta, tb) = if k == 0 { (m.with_attack(p.arms.frost as u8, at), m) } else {
-                                        let l = p.turns(&a, i, 3 - k);
+                                        let l = p.turns(&a, i, (r - k).min(3));
                                         let t = l[g.below(l.len())];
                                         (t, t)
                                     };
