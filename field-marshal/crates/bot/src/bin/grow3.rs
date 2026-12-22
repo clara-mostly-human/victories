@@ -898,6 +898,102 @@ fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>
     *out = l;
 }
 
+/// A fighter's turns, and each of them without its shot.
+struct Listed {
+    turns: Vec<RawTurn>,
+    /// for each turn: which body, and the tile aimed at
+    of: Vec<(u16, Option<P>)>,
+    /// the turns without the shot
+    bodies: Vec<RawTurn>,
+    /// for each body: the same move without the repulsor or the ice
+    bare: Vec<u16>,
+    /// for each turn its move alone and its weapon: 1 the gun, 2 frost, 0 none that flies
+    arm: Vec<(u16, u8)>,
+    /// for each body its shots: the turn and the tile aimed at
+    shots: Vec<Vec<(u32, P)>>,
+    /// where in the list a turn is, by `Listed::code`
+    place: HashMap<u64, u32, std::hash::BuildHasherDefault<Asis>>,
+}
+
+impl Listed {
+    /// A turn as a number.
+    fn code(t: &RawTurn) -> u64 {
+        let dir = |d: DirIn| match d {
+            DirIn::None => 0,
+            DirIn::Bad => 1,
+            DirIn::Dir(k) => 2 + k as u64,
+        };
+        let (what, at) = match t.attack {
+            AttackIn::None => (0, [0; 2]),
+            AttackIn::Unknown => (1, [0; 2]),
+            AttackIn::Named { attack, target: TargetIn::Tile(p) } => (2 + 3 * attack as u64, p),
+            AttackIn::Named { attack, target } => (3 + 3 * attack as u64 + (target == TargetIn::Bad) as u64, [0; 2]),
+        };
+        (dir(t.mv) | dir(t.dash) << 8 | what << 16 | (at[0] as u16 as u64) << 32 | (at[1] as u16 as u64) << 48).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// Where in the list `t` is.
+    fn find(&self, t: &RawTurn) -> Option<usize> {
+        self.place.get(&Listed::code(t)).map(|i| *i as usize).filter(|i| self.turns[*i] == *t)
+    }
+
+    /// The places of all turns, those of `first` (the ones there are) before the others; and how
+    /// many those are.
+    fn front(&self, first: &[RawTurn]) -> (Vec<u32>, usize) {
+        let mut o: Vec<u32> = Vec::with_capacity(self.turns.len());
+        for i in first.iter().filter_map(|t| self.find(t)) {
+            if !o.contains(&(i as u32)) {
+                o.push(i as u32);
+            }
+        }
+        let n = o.len();
+        for i in 0..self.turns.len() as u32 {
+            if !o[..n].contains(&i) {
+                o.push(i);
+            }
+        }
+        (o, n)
+    }
+
+    fn new(e: &Engine, turns: Vec<RawTurn>) -> Listed {
+        let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap_or(usize::MAX);
+        let (mut of, mut bodies, mut bare) = (Vec::with_capacity(turns.len()), Vec::<RawTurn>::new(), Vec::<u16>::new());
+        for t in &turns {
+            let (body, aim) = match t.attack {
+                AttackIn::Named { attack, target: TargetIn::Tile(p) } if attack as usize == gun => (RawTurn { attack: RawTurn::IDLE.attack, ..*t }, Some(p)),
+                _ => (*t, None),
+            };
+            let mut find = |body: RawTurn| {
+                bodies.iter().rposition(|b| *b == body).unwrap_or_else(|| {
+                    bodies.push(body);
+                    bodies.len() - 1
+                })
+            };
+            let without = find(RawTurn { attack: RawTurn::IDLE.attack, ..body });
+            let b = find(body);
+            bare.resize(bodies.len(), without as u16);
+            bare[b] = without as u16;
+            of.push((b as u16, aim));
+        }
+        let arm = of
+            .iter()
+            .map(|&(b, aim)| {
+                let ice = matches!(bodies[b as usize].attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Area { .. }));
+                if aim.is_some() { (b, 1) } else if ice { (bare[b as usize], 2) } else { (b, 0) }
+            })
+            .collect();
+        let mut shots = vec![Vec::new(); bodies.len()];
+        let mut place: HashMap<u64, u32, _> = HashMap::with_capacity_and_hasher(turns.len(), Default::default());
+        for (i, (t, (b, aim))) in turns.iter().zip(&of).enumerate() {
+            place.entry(Listed::code(t)).or_insert(i as u32);
+            if let Some(p) = aim {
+                shots[*b as usize].push((i as u32, *p));
+            }
+        }
+        Listed { turns, of, bodies, bare, arm, shots, place }
+    }
+}
+
 /// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
 /// step to this tick.
 fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
@@ -921,6 +1017,31 @@ fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
             l.clear();
         }
         l.insert(k, out.as_slice().into());
+    })
+}
+
+/// The same with its parts, for two ticks and more: both are kept, and nothing is copied.
+fn listed(e: &Engine, s: &State, seat: usize, r: u32) -> std::rc::Rc<Listed> {
+    type Lists = HashMap<(usize, u128), std::rc::Rc<Listed>, std::hash::BuildHasherDefault<Asis128>>;
+    thread_local!(static LISTS: std::cell::RefCell<Lists> = Default::default());
+    let mut made = Vec::with_capacity(256);
+    if !EVERY.load(std::sync::atomic::Ordering::Relaxed) {
+        listed_turns(e, s, seat, r, &mut made);
+        return std::rc::Rc::new(Listed::new(e, made));
+    }
+    let k = (e as *const Engine as usize, list_key(e, s, seat, r));
+    LISTS.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(v) = l.get(&k) {
+            return v.clone();
+        }
+        every_turn(e, s, seat, r, &mut made);
+        if l.len() >= 8192 {
+            l.clear();
+        }
+        let v = std::rc::Rc::new(Listed::new(e, made));
+        l.insert(k, v.clone());
+        v
     })
 }
 
@@ -1919,14 +2040,11 @@ impl std::hash::Hasher for Asis {
 /// Shots that do the same after the same two moves are one pair: the engine plays the first
 /// of them, and the rest read its gain and worth.
 struct Fold {
-    /// each turn without its shot: which body, and the tile aimed at
-    of: [Vec<(u16, Option<P>)>; 2],
-    bodies: [Vec<RawTurn>; 2],
-    /// the same move without the repulsor
-    bare: [Vec<u16>; 2],
+    side: [std::rc::Rc<Listed>; 2],
     ways: Option<&'static Ways>,
-    /// for every pair of bodies: where both end
-    base: Vec<Option<Base>>,
+    /// for every pair of bodies: the place in `bases` of where both end, plus one (0: not played)
+    base: Vec<u32>,
+    bases: Vec<Base>,
     got: HashMap<u64, (i32, Worth), std::hash::BuildHasherDefault<Asis>>,
     r: u32,
     /// two ticks from the end: the last-tick games solved, and which of them come of the same
@@ -1959,48 +2077,28 @@ struct Base {
 }
 
 impl Fold {
-    fn new(c: &Ctx, lists: [&[RawTurn]; 2], r: u32) -> Fold {
+    fn new(c: &Ctx, side: [std::rc::Rc<Listed>; 2], r: u32) -> Fold {
         let gun = c.e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap_or(usize::MAX);
-        let (mut of, mut bodies, mut bare): ([Vec<_>; 2], [Vec<RawTurn>; 2], [Vec<u16>; 2]) = Default::default();
-        for z in 0..2 {
-            of[z].reserve_exact(lists[z].len());
-            for t in lists[z] {
-                let (body, aim) = match t.attack {
-                    AttackIn::Named { attack, target: TargetIn::Tile(p) } if attack as usize == gun => (RawTurn { attack: RawTurn::IDLE.attack, ..*t }, Some(p)),
-                    _ => (*t, None),
-                };
-                let mut find = |body: RawTurn| {
-                    bodies[z].iter().rposition(|b| *b == body).unwrap_or_else(|| {
-                        bodies[z].push(body);
-                        bodies[z].len() - 1
-                    })
-                };
-                let without = find(RawTurn { attack: RawTurn::IDLE.attack, ..body });
-                let b = find(body);
-                bare[z].resize(bodies[z].len(), without as u16);
-                bare[z][b] = without as u16;
-                of[z].push((b as u16, aim));
-            }
-        }
-        let n = bodies[0].len() * bodies[1].len();
-        Fold { of, bodies, bare, ways: (gun != usize::MAX).then(|| Ways::over(c.e, gun, r)), r, base: vec![None; n], got: HashMap::with_capacity_and_hasher(512, Default::default()), games: Vec::new(), alike: Default::default() }
+        let n = side[0].bodies.len() * side[1].bodies.len();
+        Fold { side, ways: (gun != usize::MAX).then(|| Ways::over(c.e, gun, r)), r, base: vec![0; n], bases: Vec::with_capacity(64), got: HashMap::with_capacity_and_hasher(512, Default::default()), games: Vec::new(), alike: Default::default() }
     }
 
     /// Where the bodies `a` of the fighter `c.x` and `b` of the other end.
     fn base(&mut self, c: &mut Ctx, s: &State, a: usize, b: usize) -> Base {
-        let n = a * self.bodies[1].len() + b;
-        if let Some(q) = self.base[n] {
-            return q;
+        let n = a * self.side[1].bodies.len() + b;
+        if self.base[n] > 0 {
+            return self.bases[self.base[n] as usize - 1];
         }
-        let st = step(c, s, self.bodies[0][a], self.bodies[1][b]);
+        let st = step(c, s, self.side[0].bodies[a], self.side[1].bodies[b]);
         let (x, o) = (c.x, 1 - c.x);
         let q = Base {
             at: [st.fighters[x].pos, st.fighters[o].pos],
-            dash: [matches!(self.bodies[0][a].dash, DirIn::Dir(_)), matches!(self.bodies[1][b].dash, DirIn::Dir(_))],
+            dash: [matches!(self.side[0].bodies[a].dash, DirIn::Dir(_)), matches!(self.side[1].bodies[b].dash, DirIn::Dir(_))],
             far: [x, o].map(|i| std::array::from_fn(|k| if k + 1 < self.r as usize { strays(c.e, &st, i, k as i32) as i8 } else { 0 })),
             over: st.result.is_some(),
         };
-        self.base[n] = Some(q);
+        self.bases.push(q);
+        self.base[n] = self.bases.len() as u32;
         q
     }
 
@@ -2009,7 +2107,7 @@ impl Fold {
     /// other can be.
     fn does(&mut self, c: &mut Ctx, s: &State, q: &Base, z: usize, a: usize, b: usize, aim: P) -> u64 {
         // the aim is set where the move ended, before any push
-        let (ra, rb) = (self.bare[0][a] as usize, self.bare[1][b] as usize);
+        let (ra, rb) = (self.side[0].bare[a] as usize, self.side[1].bare[b] as usize);
         let moved = if (ra, rb) == (a, b) { q.at[z] } else { self.base(c, s, ra, rb).at[z] };
         let dir = [aim[0] - moved[0], aim[1] - moved[1]];
         let line = self.ways.filter(|w| dir[0].abs().max(dir[1].abs()) <= w.lines.wide).map_or(NONE, |w| w.lines.of[w.lines.at(dir)]);
@@ -2035,7 +2133,7 @@ impl Fold {
     /// A digest of what comes of the pair `i`, `j`: pairs with one digest lead to one situation.
     #[inline]
     fn code(&mut self, c: &mut Ctx, s: &State, i: usize, j: usize) -> u64 {
-        let ((a, aim), (b, bim)) = (self.of[0][i], self.of[1][j]);
+        let ((a, aim), (b, bim)) = (self.side[0].of[i], self.side[1].of[j]);
         let (a, b) = (a as usize, b as usize);
         let q = self.base(c, s, a, b);
         let mut h = ((a as u64) << 32 | (b as u64) << 16 | (aim.is_some() as u64) << 1 | bim.is_some() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2076,7 +2174,7 @@ impl Fold {
     /// in this one, and the tiles it crosses in the last that the other can be on. None: not
     /// known here.
     fn lands(&mut self, c: &mut Ctx, s: &State, q: &Base, z: usize, a: usize, b: usize, aim: P) -> Option<(bool, u128)> {
-        let (ra, rb) = (self.bare[0][a] as usize, self.bare[1][b] as usize);
+        let (ra, rb) = (self.side[0].bare[a] as usize, self.side[1].bare[b] as usize);
         let moved = if (ra, rb) == (a, b) { q.at[z] } else { self.base(c, s, ra, rb).at[z] };
         let dir = [aim[0] - moved[0], aim[1] - moved[1]];
         let ways = self.ways.filter(|w| dir[0].abs().max(dir[1].abs()) <= w.lines.wide)?;
@@ -2106,7 +2204,7 @@ impl Fold {
     /// the shooter. So the game with fewer shots stands for this one when those it lacks cross
     /// none of the tiles that game rests on.
     fn game(&mut self, c: &mut Ctx, s: &State, ours: &[RawTurn], theirs: &[RawTurn], i: usize, j: usize) -> usize {
-        let ((a, aim), (b, bim)) = (self.of[0][i], self.of[1][j]);
+        let ((a, aim), (b, bim)) = (self.side[0].of[i], self.side[1].of[j]);
         let (a, b) = (a as usize, b as usize);
         let q = self.base(c, s, a, b);
         let mut on = [0u128; 2];
@@ -2170,8 +2268,8 @@ impl Fold {
     /// Adds to `to` the tiles side `z` is on in the pair `i`, `j` two ticks from the end when
     /// the other can get no more than the worth of its game `n`.
     fn rests(&self, c: &Ctx, n: usize, i: usize, j: usize, z: usize, to: &mut Why) {
-        let (a, b) = (self.of[0][i].0 as usize, self.of[1][j].0 as usize);
-        let q = self.base[a * self.bodies[1].len() + b].as_ref().unwrap();
+        let (a, b) = (self.side[0].of[i].0 as usize, self.side[1].of[j].0 as usize);
+        let q = self.bases[self.base[a * self.side[1].bodies.len() + b] as usize - 1];
         let (w, h) = (c.e.map.w, c.e.map.h);
         if !q.dash[z] {
             Why::add(&mut to.hit[0], w, q.at[z]);
@@ -2217,6 +2315,8 @@ struct Kill {
     stands: [Option<(u128, std::rc::Rc<Stand>)>; LONG + 1],
     /// (with --why-check 1) an answer is being checked: solved without `holds` and `guess`
     checks: bool,
+    /// turns of both that the next situation solved may start from
+    seed: Option<std::rc::Rc<[Vec<RawTurn>; 2]>>,
     /// what `limit` has found, by situation
     limits: HashMap<u128, Limit, std::hash::BuildHasherDefault<Asis128>>,
 }
@@ -2640,13 +2740,13 @@ struct Kids {
     fold: Fold,
     got: HashMap<u64, u32, std::hash::BuildHasherDefault<Asis>>,
     list: Vec<Kid>,
-    /// for every turn of both sides its move alone and its weapon: 1 the gun, 2 frost, 0 none
-    /// that flies
-    arm: [Vec<(u16, u8)>; 2],
     /// by side, move, weapon and the other's turn: what the bound search has shown for one aim
     shown: HashMap<u64, Vec<Shown>, std::hash::BuildHasherDefault<Asis>>,
     /// the same from worths: by whose shot it is (`z`), what that side can get at most
     tops: HashMap<u64, Vec<Top>, std::hash::BuildHasherDefault<Asis>>,
+    /// by the moves alone of both, what the last situation solved after them was solved with: with
+    /// another shot in the air it mostly takes the same turns
+    starts: HashMap<(u16, u16), std::rc::Rc<[Vec<RawTurn>; 2]>>,
     /// for each side: is less of its own in the air never better for it (more can kill the other,
     /// which ends the game before this one gets to a health pad)
     calm: [bool; 2],
@@ -2691,6 +2791,8 @@ struct Shown {
 
 struct Kid {
     st: State,
+    /// the moves alone that led here
+    moves: (u16, u16),
     /// the tick's gain for the fighter `c.x`
     g: i32,
     /// its worth to `c.x` with the ticks left, and with one: NaN when not asked yet
@@ -2708,26 +2810,17 @@ struct Kid {
 }
 
 impl Kids {
-    fn new(c: &Ctx, s: &State, ours: &[RawTurn], theirs: &[RawTurn], r: u32) -> Kids {
-        let fold = Fold::new(c, [ours, theirs], r);
-        let arm = [0, 1].map(|z| {
-            fold.of[z]
-                .iter()
-                .map(|(b, aim)| {
-                    let ice = matches!(fold.bodies[z][*b as usize].attack, AttackIn::Named { attack, .. } if matches!(c.e.rules.attacks[attack as usize].kind, AttackKind::Area { .. }));
-                    if aim.is_some() { (*b, 1) } else if ice { (fold.bare[z][*b as usize], 2) } else { (*b, 0) }
-                })
-                .collect()
-        });
+    fn new(c: &Ctx, s: &State, side: [std::rc::Rc<Listed>; 2], r: u32) -> Kids {
+        let fold = Fold::new(c, side, r);
         let calm = [c.x, 1 - c.x].map(|a| c.kill.uses_holds() && (pads_near(c.e, s, a, r, PadKind::Health) == 0 || s.fighters[1 - a].hp > harm(c.e, s, a, r).1));
-        Kids { calm, fold, got: HashMap::with_capacity_and_hasher(512, Default::default()), list: Vec::with_capacity(64), arm, shown: Default::default(), tops: Default::default() }
+        Kids { calm, fold, got: HashMap::with_capacity_and_hasher(512, Default::default()), list: Vec::with_capacity(64), shown: Default::default(), tops: Default::default(), starts: Default::default() }
     }
 
     /// What the shot or the frost of side `z` in the pair `i`, `j` does on the tiles of `why`:
     /// two that do the same there are the same to an answer that rests on it. None: it does
     /// something in this very tick, or this does not know.
     fn does(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize, why: &Why) -> Option<u64> {
-        let ((a, aim), (b, bim)) = (self.fold.of[0][i], self.fold.of[1][j]);
+        let ((a, aim), (b, bim)) = (self.fold.side[0].of[i], self.fold.side[1].of[j]);
         let (a, b) = (a as usize, b as usize);
         let q = self.fold.base(c, s, a, b);
         if q.over {
@@ -2737,8 +2830,8 @@ impl Kids {
         let mut h = 0u64;
         let mut add = |k: usize, p: P| h = (h ^ ((p[1] as u64) << 8 | p[0] as u64 | (k as u64 + 1) << 16)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
         let t = if z == 0 { i } else { j };
-        if self.arm[z][t].1 == 2 {
-            let AttackIn::Named { attack, target: TargetIn::Tile(at) } = self.fold.bodies[z][if z == 0 { a } else { b }].attack else { return None };
+        if self.fold.side[z].arm[t].1 == 2 {
+            let AttackIn::Named { attack, target: TargetIn::Tile(at) } = self.fold.side[z].bodies[if z == 0 { a } else { b }].attack else { return None };
             let AttackKind::Area { fuse, radius, range, .. } = c.e.rules.attacks[attack as usize].kind else { return None };
             // (going off within the ticks solved it does more than slow)
             if fuse < self.fold.r as i32 {
@@ -2746,7 +2839,7 @@ impl Kids {
             }
             // thrown from where the move ended, before any push: where the rules refuse that
             // there is no frost, and it is still ready
-            let (ra, rb) = (self.fold.bare[0][a] as usize, self.fold.bare[1][b] as usize);
+            let (ra, rb) = (self.fold.side[0].bare[a] as usize, self.fold.side[1].bare[b] as usize);
             let from = if (ra, rb) == (a, b) { q.at[z] } else { self.fold.base(c, s, ra, rb).at[z] };
             let far = (from[0] - at[0]).abs().max((from[1] - at[1]).abs());
             if far == 0 || far > range.min(c.e.rules.sight_radius) || c.e.map.is_wall(at) || !c.e.map.has_line_of_sight(from, at) {
@@ -2764,7 +2857,7 @@ impl Kids {
             return Some(h);
         }
         let aim = if z == 0 { aim } else { bim }?;
-        let (ra, rb) = (self.fold.bare[0][a] as usize, self.fold.bare[1][b] as usize);
+        let (ra, rb) = (self.fold.side[0].bare[a] as usize, self.fold.side[1].bare[b] as usize);
         let moved = if (ra, rb) == (a, b) { q.at[z] } else { self.fold.base(c, s, ra, rb).at[z] };
         let dir = [aim[0] - moved[0], aim[1] - moved[1]];
         let ways = self.fold.ways.filter(|w| dir[0].abs().max(dir[1].abs()) <= w.lines.wide)?;
@@ -2791,7 +2884,7 @@ impl Kids {
     /// `floor`: the reasons are what the bound search for that side has shown, else worths.
     #[allow(clippy::too_many_arguments)]
     fn sweep(&mut self, c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], z: usize, q: usize, on: &[(f64, usize)], need: f64, floor: Option<bool>, out: &mut [bool], done: &mut Vec<(u16, u8)>, rest: &mut Why) {
-        let arm = self.arm[z][q];
+        let arm = self.fold.side[z].arm[q];
         if arm.1 != 1 || done.contains(&(arm.0, arm.1)) {
             return;
         }
@@ -2805,7 +2898,7 @@ impl Kids {
         let mut met: Vec<(P, Vec<u64>, std::rc::Rc<Why>)> = Vec::with_capacity(on.len());
         for &(w, o) in on {
             let (i, j) = if z == 0 { (q, o) } else { (o, q) };
-            let (a, b) = (self.fold.of[0][i].0 as usize, self.fold.of[1][j].0 as usize);
+            let (a, b) = (self.fold.side[0].of[i].0 as usize, self.fold.side[1].of[j].0 as usize);
             let base = self.fold.base(c, s, a, b);
             if base.over {
                 return;
@@ -2830,7 +2923,7 @@ impl Kids {
             }
             let Some((v, why)) = found else { return };
             sum += w * v;
-            let (ra, rb) = (self.fold.bare[0][a] as usize, self.fold.bare[1][b] as usize);
+            let (ra, rb) = (self.fold.side[0].bare[a] as usize, self.fold.side[1].bare[b] as usize);
             let moved = if (ra, rb) == (a, b) { base.at[z] } else { self.fold.base(c, s, ra, rb).at[z] };
             let fan = ways.from(base.at[z]);
             let mut touch = vec![0u64; words];
@@ -2858,11 +2951,11 @@ impl Kids {
         }
         done.push((arm.0, arm.1));
         let mut any = false;
-        let n = self.arm[z].len();
-        let from = (0..q).rev().find(|k| self.arm[z][*k] != arm).map_or(0, |k| k + 1);
-        let to = (q + 1..n).find(|k| self.arm[z][*k] != arm).unwrap_or(n);
+        let n = self.fold.side[z].arm.len();
+        let from = (0..q).rev().find(|k| self.fold.side[z].arm[*k] != arm).map_or(0, |k| k + 1);
+        let to = (q + 1..n).find(|k| self.fold.side[z].arm[*k] != arm).unwrap_or(n);
         for k in from..to {
-            let Some(aim) = self.fold.of[z][k].1.filter(|_| !out[k] && k != q) else { continue };
+            let Some(aim) = self.fold.side[z].of[k].1.filter(|_| !out[k] && k != q) else { continue };
             let free = met.iter().all(|(moved, touch, _)| {
                 let dir = [aim[0] - moved[0], aim[1] - moved[1]];
                 if dir[0].abs().max(dir[1].abs()) > ways.lines.wide {
@@ -2903,7 +2996,7 @@ impl Kids {
     #[allow(clippy::too_many_arguments)]
     fn volleys(&mut self, c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], z: usize, q: usize, on: &[(f64, usize)], need: f64, how: Shows, out: &mut [bool], done: &mut Vec<u16>, rest: &mut Why) -> f64 {
         let r = self.fold.r;
-        let arm = self.arm[z][q];
+        let arm = self.fold.side[z].arm[q];
         if r < if how == Shows::Limit { &VOLLEYS } else { &VOLLEYS_BOUND }.load(std::sync::atomic::Ordering::Relaxed) || arm.1 == 0 || done.contains(&arm.0) {
             return f64::NEG_INFINITY;
         }
@@ -2944,9 +3037,9 @@ impl Kids {
         if most < 2 {
             return f64::NEG_INFINITY;
         }
-        let n = self.arm[z].len();
-        let from = (0..q).rev().find(|k| self.arm[z][*k] != arm).map_or(0, |k| k + 1);
-        let to = (q + 1..n).find(|k| self.arm[z][*k] != arm).unwrap_or(n);
+        let n = self.fold.side[z].arm.len();
+        let from = (0..q).rev().find(|k| self.fold.side[z].arm[*k] != arm).map_or(0, |k| k + 1);
+        let to = (q + 1..n).find(|k| self.fold.side[z].arm[*k] != arm).unwrap_or(n);
         let none = Why::of(r);
         let pair = |k: usize, o: usize| if z == 0 { (k, o) } else { (o, k) };
         let mut l: Vec<(f64, usize)> = Vec::with_capacity(to - from);
@@ -2960,7 +3053,7 @@ impl Kids {
                 }
                 continue;
             }
-            let Some(aim) = self.fold.of[z][k].1 else { continue };
+            let Some(aim) = self.fold.side[z].of[k].1 else { continue };
             // (one that an answer to another settles costs nothing by itself)
             if how != Shows::Limit && on.iter().all(|(_, o)| { let (i, j) = pair(k, *o); self.settled(c, s, z, i, j, need, how) }) {
                 continue;
@@ -3133,7 +3226,7 @@ impl Kids {
         // (the side whose shots an answer of each kind does not turn on)
         let mine = (seat != c.x) as usize;
         let fam = |z: usize| {
-            let (m, w) = self.arm[z][if z == 0 { i } else { j }];
+            let (m, w) = self.fold.side[z].arm[if z == 0 { i } else { j }];
             let t = if z == 0 { j } else { i };
             (w > 0).then_some((z as u64 | (w as u64) << 1 | (m as u64) << 3 | (t as u64) << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         };
@@ -3188,7 +3281,7 @@ impl Kids {
             self.under(c, s, lists, if at_least { seat } else { 1 - seat }, i, j, &why, &mut rests[at_least as usize]);
         }
         let z = if at_least { 1 - mine } else { mine };
-        let bare = self.arm[z][if z == 0 { i } else { j }].1 == 0;
+        let bare = self.fold.side[z].arm[if z == 0 { i } else { j }].1 == 0;
         for f in self.homes(c, s, z, i, j).into_iter().flatten() {
             if let Some(on) = if bare { Some(0) } else { self.does(c, s, z, i, j, &why) } {
                 self.shown.entry(f).or_default().push(Shown { seat, at_least, v, why: why.clone(), on });
@@ -3216,7 +3309,7 @@ impl Kids {
         let z = (who != c.x) as usize;
         let turn = lists[z][[i, j][z]];
         if !matches!(turn.dash, DirIn::Dir(_)) {
-            let at = self.fold.base(c, s, self.fold.of[0][i].0 as usize, self.fold.of[1][j].0 as usize).at[z];
+            let at = self.fold.base(c, s, self.fold.side[0].of[i].0 as usize, self.fold.side[1].of[j].0 as usize).at[z];
             Why::add(&mut to.hit[0], c.e.map.w, at);
             if matches!(turn.mv, DirIn::Dir(_)) {
                 Why::add(&mut to.slow[0], c.e.map.w, s.fighters[who].pos);
@@ -3251,7 +3344,7 @@ impl Kids {
         let g = lead(&st, c.x) - lead(s, c.x);
         let over = st.result.is_some();
         let (least, most) = if over { ([0; 2], [0; 2]) } else { ([-INF; 2], [INF; 2]) };
-        self.list.push(Kid { st, g, worth: if over { 0.0 } else { f64::NAN }, near: if over { 0.0 } else { f64::NAN }, asked: over, least, most, why: Default::default(), whole: None, key: None });
+        self.list.push(Kid { st, moves: (self.fold.side[0].arm[i].0, self.fold.side[1].arm[j].0), g, worth: if over { 0.0 } else { f64::NAN }, near: if over { 0.0 } else { f64::NAN }, asked: over, least, most, why: Default::default(), whole: None, key: None });
         self.got.insert(h, self.list.len() as u32 - 1);
         self.list.len() - 1
     }
@@ -3348,14 +3441,23 @@ impl Kids {
     fn worth(&mut self, c: &mut Ctx, n: usize) -> f64 {
         if self.list[n].worth.is_nan() {
             c.n.kids += 1;
+            c.kill.seed = self.start(n);
             let v = value(c, &self.list[n].st, self.fold.r - 1);
             if c.stop {
                 return 0.0;
+            }
+            if let Some(q) = c.memo.get(&key(&self.list[n].st, self.fold.r - 1)).filter(|q| !q.xs.is_empty()) {
+                self.starts.insert(self.list[n].moves, std::rc::Rc::new([&q.xs, &q.ys].map(|l| l.iter().map(|t| t.0).collect())));
             }
             self.list[n].worth = v;
             self.list[n].whole = c.kill.whole.take();
         }
         self.list[n].worth
+    }
+
+    /// Turns to start from in the situation `n`.
+    fn start(&self, n: usize) -> Option<std::rc::Rc<[Vec<RawTurn>; 2]>> {
+        SEED.load(std::sync::atomic::Ordering::Relaxed).then(|| self.starts.get(&self.list[n].moves).cloned()).flatten()
     }
 
     /// What the worth of the situation `n` rests on, if that is known.
@@ -3380,14 +3482,14 @@ impl Kids {
     /// all that it can after a shot that hits nothing).
     fn homes(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize) -> [Option<u64>; 2] {
         let t = if z == 0 { i } else { j };
-        let (m, w) = self.arm[z][t];
+        let (m, w) = self.fold.side[z].arm[t];
         if w > 0 {
             return [self.family(z, i, j), None];
         }
-        if !c.kill.uses_holds() || self.fold.bodies[z][m as usize].attack != AttackIn::None {
+        if !c.kill.uses_holds() || self.fold.side[z].bodies[m as usize].attack != AttackIn::None {
             return [None; 2];
         }
-        let (a, b) = (self.fold.of[0][i].0 as usize, self.fold.of[1][j].0 as usize);
+        let (a, b) = (self.fold.side[0].of[i].0 as usize, self.fold.side[1].of[j].0 as usize);
         if self.fold.base(c, s, a, b).over {
             return [None; 2];
         }
@@ -3400,7 +3502,7 @@ impl Kids {
 
     /// The family of the pair `i`, `j`: every shot of side `z` with the same move and weapon.
     fn family(&self, z: usize, i: usize, j: usize) -> Option<u64> {
-        let (m, w) = self.arm[z][if z == 0 { i } else { j }];
+        let (m, w) = self.fold.side[z].arm[if z == 0 { i } else { j }];
         let t = if z == 0 { j } else { i };
         (w > 0).then_some(Kids::name(z, m, w, t))
     }
@@ -3435,7 +3537,7 @@ impl Kids {
     }
 
     fn top_for(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize, v: f64, whole: Whole) {
-        let bare = self.arm[z][if z == 0 { i } else { j }].1 == 0;
+        let bare = self.fold.side[z].arm[if z == 0 { i } else { j }].1 == 0;
         for f in self.homes(c, s, z, i, j).into_iter().flatten() {
             if self.tops.get(&f).is_some_and(|l| l.iter().any(|t| std::rc::Rc::ptr_eq(&t.whole, &whole) && t.v <= v)) {
                 continue;
@@ -3490,6 +3592,11 @@ impl Kids {
     }
 }
 
+/// --seed 0: no situation is started from what it took after the same moves with other shots
+static SEED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// --also N: with the best turn found, the last `N` before it that did better too are put back
+/// (their worths against the other's mix are known by then)
+static ALSO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
 /// --volleys R: with `R` ticks to go or more the shots of a move are ruled out several at a time
 /// (0: never)
 static VOLLEYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(6);
@@ -3594,28 +3701,16 @@ impl Ways {
 /// answers are tried one by one, the ones that hurt most lately first, and none is played
 /// before it is needed.
 fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<RawTurn>, alpha: i32, beta: i32) -> i32 {
-    let (mut mine, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    turns(c.e, s, seat, 2, &mut mine);
-    turns(c.e, s, 1 - seat, 2, &mut theirs);
-    let mut fold = Fold::new(c, if seat == c.x { [&mine, &theirs] } else { [&theirs, &mine] }, 2);
-    // the turns met lately to the front, the latest first
-    let front = |l: &[RawTurn], first: &[RawTurn]| -> Vec<u32> {
-        let mut o: Vec<u32> = (0..l.len() as u32).collect();
-        let mut n = 0;
-        for t in first {
-            if let Some(i) = o[n..].iter().position(|q| l[*q as usize] == *t) {
-                o[n..=n + i].rotate_right(1);
-                n += 1;
-            }
-        }
-        o
-    };
+    let side = [listed(c.e, s, seat, 2), listed(c.e, s, 1 - seat, 2)];
+    let (mine, theirs) = (&side[0].turns[..], &side[1].turns[..]);
+    let mut fold = Fold::new(c, if seat == c.x { side.clone() } else { [side[1].clone(), side[0].clone()] }, 2);
     let mut lately = std::mem::take(&mut c.kill[2][seat]);
     if let Some(h) = hint {
         lately[0].insert(0, h);
     }
-    let on_mine = front(&mine, &lately[0]);
-    let mut on_theirs = front(&theirs, &lately[1]);
+    // the turns met lately to the front, the latest first
+    let on_mine = side[0].front(&lately[0]).0;
+    let mut on_theirs = side[1].front(&lately[1]).0;
     if hint.is_some() {
         lately[0].remove(0);
     }
@@ -3741,8 +3836,8 @@ struct Brink<'b> {
     /// `seat`'s turns and the other's
     l: [&'b [RawTurn]; 2],
     fold: Fold,
-    /// for every body of each side its turns with a shot
-    shots: [Vec<Vec<(u32, P)>>; 2],
+    /// the same with their parts
+    listed: [std::rc::Rc<Listed>; 2],
     duels: Vec<Option<Duel>>,
     t: i32,
     /// what one hit of the gun takes, by a fighter without power and with it
@@ -3796,13 +3891,13 @@ impl Brink<'_> {
     }
 
     fn duel(&mut self, c: &mut Ctx, a: usize, b: usize) -> usize {
-        let n = a * self.shots[1].len() + b;
+        let n = a * self.listed[1].bodies.len() + b;
         if self.duels[n].is_some() {
             return n;
         }
         let (x, o) = (self.seat, 1 - self.seat);
         let (za, zb) = (self.side(c, 0), self.side(c, 1));
-        let (ta, tb) = (self.fold.bodies[za][a], self.fold.bodies[zb][b]);
+        let (ta, tb) = (self.fold.side[za].bodies[a], self.fold.side[zb].bodies[b]);
         let st = if x == c.x { step(c, self.s, ta, tb) } else { step(c, self.s, tb, ta) };
         c.n.duels += 1;
         let gain = lead(&st, x) - lead(self.s, x);
@@ -3860,7 +3955,7 @@ impl Brink<'_> {
         let (fa, fb) = if self.seat == c.x { (a, b) } else { (b, a) };
         let y = self.side(c, z);
         let q = self.fold.base(c, self.s, fa, fb);
-        let (ra, rb) = (self.fold.bare[0][fa] as usize, self.fold.bare[1][fb] as usize);
+        let (ra, rb) = (self.fold.side[0].bare[fa] as usize, self.fold.side[1].bare[fb] as usize);
         let moved = if (ra, rb) == (fa, fb) { q.at[y] } else { self.fold.base(c, self.s, ra, rb).at[y] };
         let dir = [aim[0] - moved[0], aim[1] - moved[1]];
         if dir == [0, 0] {
@@ -3994,9 +4089,9 @@ impl Brink<'_> {
         let Some(rests) = &mut self.rests else { return };
         let z = 1 - kind;
         let (za, zb) = if self.seat == c.x { (0, 1) } else { (1, 0) };
-        let body = if z == 0 { self.fold.bodies[za][a] } else { self.fold.bodies[zb][b] };
+        let body = if z == 0 { self.fold.side[za].bodies[a] } else { self.fold.side[zb].bodies[b] };
         let i = if z == 0 { self.seat } else { 1 - self.seat };
-        let d = self.duels[a * self.shots[1].len() + b].as_ref().unwrap();
+        let d = self.duels[a * self.listed[1].bodies.len() + b].as_ref().unwrap();
         let (w, h) = (c.e.map.w, c.e.map.h);
         let to = &mut rests[kind];
         if !matches!(body.dash, DirIn::Dir(_)) {
@@ -4027,7 +4122,7 @@ impl Brink<'_> {
 
     /// `rest` for "no more than", after `over` has said no to the pair `i`, `j`.
     fn rest_on(&mut self, c: &Ctx, i: usize, j: usize) {
-        let (a, b) = (self.fold.of[self.side(c, 0)][i].0 as usize, self.fold.of[self.side(c, 1)][j].0 as usize);
+        let (a, b) = (self.fold.side[self.side(c, 0)].of[i].0 as usize, self.fold.side[self.side(c, 1)].of[j].0 as usize);
         self.rest(c, 0, a, b, self.at);
     }
 
@@ -4048,7 +4143,7 @@ impl Brink<'_> {
     /// `kept`: the rows for this body and `j` when side 0's shot flies on.
     fn over(&mut self, c: &mut Ctx, i: usize, j: usize, kept: &mut Vec<(u32, u32, bool, Needs)>) -> bool {
         let (za, zb) = (self.side(c, 0), self.side(c, 1));
-        let ((a, aim), (b, bim)) = (self.fold.of[za][i], self.fold.of[zb][j]);
+        let ((a, aim), (b, bim)) = (self.fold.side[za].of[i], self.fold.side[zb].of[j]);
         let n = self.duel(c, a as usize, b as usize);
         self.at = None;
         if self.duels[n].as_ref().unwrap().st.is_none() {
@@ -4099,16 +4194,17 @@ impl Brink<'_> {
     /// The first turn of the other that keeps side 0's turn `i` at `t` or under, if there is one.
     fn answer(&mut self, c: &mut Ctx, i: usize) -> Option<usize> {
         let (za, zb) = (self.side(c, 0), self.side(c, 1));
-        let (a, aim) = self.fold.of[za][i];
+        let (a, aim) = self.fold.side[za].of[i];
         let a = a as usize;
         if let Some(rests) = &mut self.rests {
             rests[1] = Why::of(2);
         }
-        for b in 0..self.shots[1].len() {
+        for b in 0..self.listed[1].bodies.len() {
             // (its turn without a shot, which is on every list)
-            let bare = self.fold.of[zb].iter().position(|q| q.0 as usize == b && q.1.is_none());
+            let bare = self.fold.side[zb].of.iter().position(|q| q.0 as usize == b && q.1.is_none());
             let n = self.duel(c, a, b);
-            let shots = std::mem::take(&mut self.shots[1][b]);
+            let side = self.listed[1].clone();
+            let shots = &side.shots[b];
             let slab = self.duels[n].as_ref().unwrap().st.is_some();
             let mine = if slab { aim.map_or(Does::Never, |p| self.does(c, 0, a, b, p)) } else { Does::Odd };
             let fired = !matches!(mine, Does::Never) as usize;
@@ -4137,7 +4233,7 @@ impl Brink<'_> {
                     // (a hit in this tick is another threshold)
                     let mut hurt: Option<bool> = None;
                     let mut found = None;
-                    for (j, p) in &shots {
+                    for (j, p) in shots {
                         let down = match self.does(c, 1, a, b, *p) {
                             Does::Later(on) => {
                                 unhit(&rows, on, met, &mut on_me);
@@ -4176,7 +4272,6 @@ impl Brink<'_> {
                 on_me = None;
                 bare.into_iter().chain(shots.iter().map(|q| q.0 as usize)).find(|j| !self.played(c, i, *j))
             };
-            self.shots[1][b] = shots;
             if found.is_some() || c.stop {
                 return found;
             }
@@ -4190,27 +4285,17 @@ impl Brink<'_> {
 /// shot does in the last tick is read off the tiles it crosses, on the game of that tick with
 /// nothing in the air (`Slab`), so the shots of one move are answered together.
 fn pure_two_quick(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<RawTurn>, alpha: i32) -> i32 {
-    let (mut mine, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    turns(c.e, s, seat, 2, &mut mine);
-    turns(c.e, s, 1 - seat, 2, &mut theirs);
-    let fold = Fold::new(c, if seat == c.x { [&mine, &theirs] } else { [&theirs, &mine] }, 2);
+    let side = [listed(c.e, s, seat, 2), listed(c.e, s, 1 - seat, 2)];
+    let (mine, theirs) = (&side[0].turns[..], &side[1].turns[..]);
+    let fold = Fold::new(c, if seat == c.x { side.clone() } else { [side[1].clone(), side[0].clone()] }, 2);
     let rules = c.last.unwrap().rules;
     let gun = c.e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap_or(0);
     let hit = [false, true].map(|p| rules.hit(c.e.rules.attacks[gun].damage, p));
-    let mut b = Brink { seat, s, l: [&mine, &theirs], fold, shots: Default::default(), duels: Vec::new(), t: alpha, hit, gun, rests: WHYS.load(std::sync::atomic::Ordering::Relaxed).then(|| [Why::of(2), Why::of(2)]), at: None };
-    for z in 0..2 {
-        let y = b.side(c, z);
-        b.shots[z] = vec![Vec::new(); b.fold.bodies[y].len()];
-        for (i, (body, aim)) in b.fold.of[y].iter().enumerate() {
-            if let Some(p) = aim {
-                b.shots[z][*body as usize].push((i as u32, *p));
-            }
-        }
-    }
-    b.duels.resize_with(b.shots[0].len() * b.shots[1].len(), || None);
+    let mut b = Brink { seat, s, l: [&mine, &theirs], fold, listed: side.clone(), duels: Vec::new(), t: alpha, hit, gun, rests: WHYS.load(std::sync::atomic::Ordering::Relaxed).then(|| [Why::of(2), Why::of(2)]), at: None };
+    b.duels.resize_with(side[0].bodies.len() * side[1].bodies.len(), || None);
     let mut lately = std::mem::take(&mut c.kill[2][seat]);
     // the answers that did it lately, as places in the list
-    let mut down: Vec<usize> = lately[1].iter().filter_map(|t| theirs.iter().position(|q| q == t)).collect();
+    let mut down: Vec<usize> = lately[1].iter().filter_map(|t| side[1].find(t)).collect();
     let note = |l: &mut Vec<RawTurn>, t: RawTurn| {
         if let Some(i) = l.iter().position(|q| *q == t) {
             l[..=i].rotate_right(1);
@@ -4219,7 +4304,7 @@ fn pure_two_quick(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<Raw
             l.insert(0, t);
         }
     };
-    let first: Vec<usize> = hint.iter().chain(&lately[0]).filter_map(|t| mine.iter().position(|q| q == t)).collect();
+    let first: Vec<usize> = hint.iter().chain(&lately[0]).filter_map(|t| side[0].find(t)).collect();
     let mut kept = Vec::new();
     let mut best = None;
     'mine: for (n, i) in first.iter().copied().chain(0..mine.len()).enumerate() {
@@ -4289,35 +4374,23 @@ static SLAB_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// that has refuted a turn lately is tried first; if none does, the answers go in the order of
 /// what they are worth one tick on. The turns too, against the two answers in front.
 fn pure_deep(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<RawTurn>, alpha: i32, beta: i32) -> i32 {
-    let (mut mine, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    turns(c.e, s, seat, r, &mut mine);
-    turns(c.e, s, 1 - seat, r, &mut theirs);
+    let side = [listed(c.e, s, seat, r), listed(c.e, s, 1 - seat, r)];
+    let (mine, theirs) = (&side[0].turns[..], &side[1].turns[..]);
     let ours = seat == c.x;
     let sign = if ours { 1 } else { -1 };
-    let mut kids = if ours { Kids::new(c, s, &mine, &theirs, r) } else { Kids::new(c, s, &theirs, &mine, r) };
+    let mut kids = Kids::new(c, s, if ours { side.clone() } else { [side[1].clone(), side[0].clone()] }, r);
     macro_rules! kid {
         ($m:expr, $t:expr) => {
             if ours { kids.at(c, s, &mine, &theirs, $m as usize, $t as usize) } else { kids.at(c, s, &theirs, &mine, $t as usize, $m as usize) }
         };
     }
     let hint = hint.or_else(|| Spot::of(c, seat, s, r - 1).bound(c, seat, s).and_then(|e| e.best));
-    let front = |l: &[RawTurn], first: &[RawTurn]| -> (Vec<u32>, usize) {
-        let mut o: Vec<u32> = (0..l.len() as u32).collect();
-        let mut n = 0;
-        for t in first {
-            if let Some(i) = o[n..].iter().position(|q| l[*q as usize] == *t) {
-                o[n..=n + i].rotate_right(1);
-                n += 1;
-            }
-        }
-        (o, n)
-    };
     let mut lately = std::mem::take(&mut c.kill[r as usize][seat]);
     if let Some(h) = hint {
         lately[0].insert(0, h);
     }
-    let (mut on_mine, known_mine) = front(&mine, &lately[0]);
-    let (mut on_theirs, mut known_theirs) = front(&theirs, &lately[1]);
+    let (mut on_mine, known_mine) = side[0].front(&lately[0]);
+    let (mut on_theirs, mut known_theirs) = side[1].front(&lately[1]);
     if hint.is_some() {
         lately[0].remove(0);
     }
@@ -4354,7 +4427,7 @@ fn pure_deep(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
             // answer to another shot of that move without being played: `Kids::ask`)
             let mut order: Vec<(i32, u32)> = Vec::with_capacity(on_mine.len() - at);
             for m in &on_mine[at..] {
-                if whys && kids.arm[!ours as usize][*m as usize].1 > 0 {
+                if whys && kids.fold.side[!ours as usize].arm[*m as usize].1 > 0 {
                     order.push((INF, *m));
                     continue;
                 }
@@ -4389,7 +4462,7 @@ fn pure_deep(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
         if by.is_none() {
             rest.clear();
             for i in known_theirs..on_theirs.len() {
-                if whys && kids.arm[ours as usize][on_theirs[i] as usize].1 > 0 {
+                if whys && kids.fold.side[ours as usize].arm[on_theirs[i] as usize].1 > 0 {
                     rest.push((INF, i as u32));
                     continue;
                 }
@@ -4870,9 +4943,13 @@ fn beats_kids(c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], kids: &mut Kids, p
             // no more than leaves the row where it has to stay?
             let t = near + more - g as f64;
             let st = kids.list[n].st;
+            c.kill.seed = kids.start(n);
             let had = limit(c, &st, kids.fold.r - 1, p, t, how == Try::Worths);
             if c.stop {
                 return None;
+            }
+            if let Some(q) = c.kill.limits.get(&key(&st, kids.fold.r - 1)) {
+                kids.starts.insert(kids.list[n].moves, std::rc::Rc::new(q.with.clone()));
             }
             if let Some((v, whole)) = had {
                 kids.under(c, s, lists, 1 - p, cell.0, cell.1, &whole[z], &mut rests[1]);
@@ -4921,15 +4998,14 @@ fn beats_kids(c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], kids: &mut Kids, p
 /// `t` against the other's mix (`Asked::NoMore`), or every turn of the other leaves it more
 /// against its own (`Asked::More`), and that ends it, wherever between the worth lies.
 fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(Node, Asked)> {
-    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    turns(c.e, s, c.x, r, &mut ours);
-    turns(c.e, s, 1 - c.x, r, &mut theirs);
+    let side = [listed(c.e, s, c.x, r), listed(c.e, s, 1 - c.x, r)];
+    let (ours, theirs) = (&side[0].turns[..], &side[1].turns[..]);
     let (nr, nc) = (ours.len(), theirs.len());
     c.n.nodes += 1;
     c.n.rows += nr as u64;
     c.n.cols += nc as u64;
-    let mut fold = (r == 2).then(|| Fold::new(c, [&ours, &theirs], 2));
-    let mut kids = (r > 2).then(|| Kids::new(c, s, &ours, &theirs, r));
+    let mut fold = (r == 2).then(|| Fold::new(c, side.clone(), 2));
+    let mut kids = (r > 2).then(|| Kids::new(c, s, side.clone(), r));
     // the most a shot of ours, and of theirs, adds to its move
     let hit = if r > 2 && GROUPS.load(std::sync::atomic::Ordering::Relaxed) { [shot_worth(c.e, s, c.x, r), shot_worth(c.e, s, 1 - c.x, r)] } else { [None; 2] };
     let mut cell = Cells::new(nr * nc);
@@ -4976,6 +5052,13 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
     } else if let Some(n) = c.memo.get(&key(s, r - 1)) {
         rr.extend(n.xs.iter().filter_map(|t| ours.iter().position(|q| *q == t.0)));
         cc.extend(n.ys.iter().filter_map(|t| theirs.iter().position(|q| *q == t.0)));
+    }
+    if let Some(q) = c.kill.seed.take() {
+        for (l, on, from) in [(&side[0], &mut rr, &q[0]), (&side[1], &mut cc, &q[1])] {
+            for t in from {
+                on.extend(l.find(t).filter(|i| !on.contains(i)));
+            }
+        }
     }
     // else the turn the bound search found best here, or lately
     for (seat, l, on) in [(c.x, &ours, &mut rr), (1 - c.x, &theirs, &mut cc)] {
@@ -5116,6 +5199,8 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
         };
         // every turn left out, against the other side's mix: put back the best that does better
         let mut best = [(None, gv + 1e-7), (None, -(gv - 1e-7))];
+        // those found on the way that did better too
+        let mut also: [Vec<usize>; 2] = Default::default();
         // (asked about one side: which side has to be tried)
         let mut only = None;
         if let Some((seat, t)) = ask {
@@ -5201,6 +5286,7 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                     return None;
                 }
                 if let Some(u) = u.filter(|u| *u > best[z].1) {
+                    also[z].extend(best[z].0);
                     best[z] = (Some(q), u);
                     if r >= FIRST.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
@@ -5241,8 +5327,14 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
             };
             return Some((Node { v: gv, xs, ys }, said));
         }
-        rr.extend(best[0].0.filter(|q| !rr.contains(q)));
-        cc.extend(best[1].0.filter(|q| !cc.contains(q)));
+        for (z, on) in [(0, &mut rr), (1, &mut cc)] {
+            let from = also[z].len().saturating_sub(ALSO.load(std::sync::atomic::Ordering::Relaxed));
+            for q in also[z][from..].iter().copied().chain(best[z].0) {
+                if !on.contains(&q) {
+                    on.push(q);
+                }
+            }
+        }
         c.n.put_back += best.iter().filter(|b| b.0.is_some()).count() as u64;
     }
 }
@@ -5374,6 +5466,7 @@ static LIMITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// seeing the other's turn: then the most it can get as far as shown, and what that rests on.
 /// That takes much less than the worth: it is enough to try the turns of one side.
 fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Option<(f64, Whole)> {
+    let seed = c.kill.seed.take();
     let k = key(s, r);
     let z = (seat != c.x) as usize;
     if let Some(q) = c.kill.limits.get(&k) {
@@ -5419,6 +5512,7 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
     c.n.limits += 1;
     c.kill.whole = None;
     let plainly = c.n.plainly;
+    c.kill.seed = seed;
     let (n, said) = lean(c, s, r, Some((seat, t)))?;
     let plainly = c.n.plainly > plainly;
     if c.stop {
@@ -5509,11 +5603,9 @@ const SAME: f64 = 1e-3;
 /// more than each of `margins` (from the least on; the first is 0: as good as the best). None
 /// where time ran out.
 fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option<Close>; 2] {
-    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    turns(c.e, s, c.x, r, &mut ours);
-    turns(c.e, s, 1 - c.x, r, &mut theirs);
-    let lists = [&ours[..], &theirs[..]];
-    let mut kids = Kids::new(c, s, &ours, &theirs, r);
+    let side = [listed(c.e, s, c.x, r), listed(c.e, s, 1 - c.x, r)];
+    let lists = [&side[0].turns[..], &side[1].turns[..]];
+    let mut kids = Kids::new(c, s, side.clone(), r);
     let node = c.memo.get(&key(s, r));
     let played = node.map(|n| [n.xs.clone(), n.ys.clone()]).unwrap_or_default();
     let late = |c: &Ctx| c.stop || c.t0.elapsed().as_secs_f64() > c.budget;
@@ -5636,6 +5728,7 @@ fn guess(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
 
 /// What `s` is worth to us over `r` ticks when each tick both choose without seeing the other's turn.
 fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
+    let seed = c.kill.seed.take();
     if r == 0 || s.result.is_some() || c.stop {
         return 0.0;
     }
@@ -5713,6 +5806,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         let n = match found {
             Some(n) => n,
             None => {
+                c.kill.seed = seed;
                 let Some((n, _)) = lean(c, s, r, None) else { return 0.0 };
                 n
             }
@@ -6427,10 +6521,10 @@ static MERGED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::A
 /// Every pair of turns of `s` with `r` ticks to go: those with one digest (`Fold::code`) must
 /// lead to the same gain and to situations of the same worth.
 fn merge_check(c: &mut Ctx, s: &State, r: u32) -> Vec<String> {
-    let (mut ours, mut theirs, mut bad) = (Vec::new(), Vec::new(), Vec::new());
-    turns(c.e, s, c.x, r, &mut ours);
-    turns(c.e, s, 1 - c.x, r, &mut theirs);
-    let mut fold = Fold::new(c, [&ours, &theirs], r);
+    let mut bad = Vec::new();
+    let side = [listed(c.e, s, c.x, r), listed(c.e, s, 1 - c.x, r)];
+    let (ours, theirs) = (&side[0].turns[..], &side[1].turns[..]);
+    let mut fold = Fold::new(c, side.clone(), r);
     let mut first: HashMap<u64, (u16, u16, i32, bool, u128)> = HashMap::new();
     let mut held: std::collections::HashSet<(u128, u128)> = Default::default();
     for i in 0..ours.len() {
@@ -6681,6 +6775,8 @@ fn main() {
     HOLDS.store(num("--holds", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     VOLLEYS.store(match num("--volleys", 6.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     VOLLEYS_BOUND.store(match num("--volleys-bound", 6.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    SEED.store(num("--seed", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    ALSO.store(num("--also", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
     WIDE.store(num("--wide", 2.0) as i32, std::sync::atomic::Ordering::Relaxed);
     OFTEN.store(num("--often", 60.0) as u32, std::sync::atomic::Ordering::Relaxed);
     SMALLEST.store(num("--smallest", 2.0) as usize, std::sync::atomic::Ordering::Relaxed);
