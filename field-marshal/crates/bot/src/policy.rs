@@ -276,6 +276,9 @@ pub struct Playbook {
     pub tree_pv_fog_maps: Vec<String>,
     /// With `tree_pv_fog_ticks`: how many guesses at the hidden opponent are searched (1 to 8).
     pub tree_pv_fog_guesses: u32,
+    /// Every guess gets what is known of the hidden opponent's guns and power-up (the tracker's, from its shots and blasts in view
+    /// and with `track_unseen`), in place of those of a fighter that has not attacked since it went out of sight.
+    pub tree_pv_fog_timers: bool,
     /// With `tree_pv_dir`: the learned search also decides the ticks before the opponent is
     /// first seen, over its guesses as under `tree_pv_fog_ticks` (on every map with a network,
     /// whatever `tree_pv_fog_maps` says). The first guess is the opponent on its spawn, which
@@ -807,6 +810,7 @@ impl Default for Playbook {
             track_unseen: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
+            tree_pv_fog_timers: false,
             tree_pv_open: false,
             tree_pv_wander: 0.0,
             tree_pv_wander_seed: 0,
@@ -1169,6 +1173,7 @@ impl Playbook {
         if let Some(x) = v.get("tree_pv_fog_fire").and_then(Value::as_bool) {
             p.tree_pv_fog_fire = x;
         }
+        p.tree_pv_fog_timers = v.get("tree_pv_fog_timers").and_then(Value::as_bool).unwrap_or(p.tree_pv_fog_timers);
         if let Some(x) = v.get("tree_pv_fog_guesses").and_then(Value::as_u64) {
             p.tree_pv_fog_guesses = (x as u32).clamp(1, 8);
         }
@@ -4021,6 +4026,20 @@ fn stake(t: &Tracker, s: &State) -> u16 {
     near + (50 - (us.hp as i32 - them.hp as i32).clamp(0, 20) * 5 / 2) as u16
 }
 
+/// The position with the opponent set down as `o`, a guess at it. What is known of it wherever it stands stays: its hp, from the hits we
+/// saw land, and with `timers` the wait of its guns and its power-up as the tracker has them.
+fn set_down(s: &State, me: usize, o: &victris_engine::state::Fighter, timers: bool) -> State {
+    let known = s.fighters[1 - me];
+    let mut root = *s;
+    let there = &mut root.fighters[1 - me];
+    *there = victris_engine::state::Fighter { hp: known.hp, ..*o };
+    if timers {
+        there.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
+        there.power_until = there.power_until.max(known.power_until);
+    }
+    root
+}
+
 /// The learned search's decision on a tick with the opponent out of sight (`tree_pv_fog_ticks`).
 ///
 /// A guess is the position with the opponent's fighter set down somewhere it could be. The
@@ -4147,15 +4166,10 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         }
     }
     // `store_guide_hidden`: the exact solver goes round the same positions meanwhile
-    let known = s.fighters[1 - me];
     let beside: Vec<crate::guide::Beside> = if pb.store_guide_hidden && pb.store_guide > 0 && flow.is_some() {
         let at: Vec<(State, f32)> = places
             .iter()
-            .map(|(o, w)| {
-                let mut root = *s;
-                root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
-                (root, *w)
-            })
+            .map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w))
             .collect();
         crate::guide::start_round(e, &at, me, guide_how(pb, None, started, started + std::time::Duration::from_millis(deadline)))
     } else {
@@ -4173,10 +4187,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             break;
         }
         let weight = w / sum;
-        let mut root = *s;
-        // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
-        let known = root.fighters[1 - me];
-        root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
+        let root = set_down(s, me, o, pb.tree_pv_fog_timers);
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
@@ -4522,4 +4533,30 @@ pub fn sent_was(seed: i64, me: usize, turn: RawTurn) {
 /// The guesses of the last decision out of sight: tile and weight.
 pub fn guesses_now(seed: i64, me: usize) -> Vec<([i32; 2], f32)> {
     PV_GUESSES.with(|g| g.borrow().get(&(seed, me)).map(|g| g.guesses.iter().map(|p| (p.state.fighters[1 - me].pos, p.weight)).collect()).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod set_down_tests {
+    use super::{set_down, Playbook};
+    use victris_engine::Engine;
+
+    /// `tree_pv_fog_timers` is read from a playbook, and with it a guess has the guns' waits and the power-up the tracker knows of.
+    #[test]
+    fn a_guess_has_the_waits_the_tracker_knows() {
+        let read = |v: serde_json::Value| Playbook::from_json("p", &v).tree_pv_fog_timers;
+        assert!(read(serde_json::json!({ "tree_pv_fog_timers": true })) && !read(serde_json::json!({})));
+        let e = Engine::shipped("columns-21");
+        let mut s = e.new_match(1);
+        let guess = victris_engine::state::Fighter { pos: [5, 5], hp: 100, ..s.fighters[1] };
+        s.fighters[1].hp = 40;
+        s.fighters[1].cd_attack[0] = 3;
+        s.fighters[1].power_until = 17;
+        let [off, on] = [false, true].map(|t| set_down(&s, 0, &guess, t).fighters[1]);
+        assert_eq!((off.pos, off.hp, off.cd_attack[0], off.power_until), ([5, 5], 40, 0, guess.power_until));
+        assert_eq!((on.pos, on.hp, on.cd_attack[0], on.power_until), ([5, 5], 40, 3, 17));
+        // a guess that has fired itself since then keeps its own, longer wait
+        let mut fired = guess;
+        fired.cd_attack[0] = 4;
+        assert_eq!(set_down(&s, 0, &fired, true).fighters[1].cd_attack[0], 4);
+    }
 }
