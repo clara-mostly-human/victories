@@ -6,8 +6,8 @@
 //! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
-//! ways), `t` lines that go down as one (1) where both turns have had `h` lines or more (512; `FlowHow::together`).
-//! As in 2,3k3,3x1w2048,3n512,2t4h1024. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! ways), `t` lines at most that go down as one (1), one for every `h` that both turns have had (128; `FlowHow::together`).
+//! As in 2,3k3,3x1w2048,3n512,2t8h64. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
@@ -25,7 +25,7 @@ fn main() {
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
     let ways: Vec<(String, usize, [f32; 6])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 512.0];
+        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {

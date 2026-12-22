@@ -342,7 +342,7 @@ fn of_many_lines_every_one_comes_back() {
     // (where many have been a few go down as one: each of them has a result all the same, and counts once)
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
     let cfg = PvConfig::default();
-    for (seed, tick, together, heavy) in [(3, 0, 1, 512), (8, 60, 4, 64), (3, 0, 16, 8), (8, 60, 5, 1)] {
+    for (seed, tick, together, heavy) in [(3, 0, 1, 128), (8, 60, 4, 16), (3, 0, 16, 2), (8, 60, 21, 1)] {
         let how = FlowHow { most: 1024, together, heavy, ..FlowHow::with_room(200_000) };
         let mut s = e.new_match(seed);
         for _ in 0..tick {

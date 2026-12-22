@@ -3,7 +3,7 @@
 //! little off its parent's (a quarter of what it is in a small search, so that lines go as deep and stop as seldom as in a real
 //! large one). The same positions and the same tree on every machine and for every
 //! build, as the last number of a round says: two builds that print the same number picked the same lines.
-//!   core NETS_FOLDER [LINES, THOUSANDS] [LINES ON THEIR WAY AT ONCE] [LINES THAT GO DOWN AS ONE] [WHERE SO MANY HAVE BEEN]
+//!   core NETS_FOLDER [LINES, THOUSANDS] [LINES ON THEIR WAY AT ONCE] [LINES THAT GO DOWN AS ONE, AT MOST] [ONE FOR EVERY SO MANY]
 //! Half a minute.
 
 use std::time::Instant;
@@ -141,7 +141,7 @@ impl Chip for MadeUp {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
-    let (lines, walkers, together, heavy) = (1000 * number(1, 700), number(2, 6), number(3, 1), number(4, 512));
+    let (lines, walkers, together, heavy) = (1000 * number(1, 700), number(2, 6), number(3, 1), number(4, 128));
     for map in ["arena-21", "columns-21", "pillars-21"] {
         let net = PvNet::load(std::path::Path::new(&format!("{}/{map}.json", a[0]))).expect("a network for each map").widened();
         let e = Engine::shipped(map);

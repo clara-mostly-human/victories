@@ -40,8 +40,8 @@ pub struct FlowHow {
     /// boards whose numbers from the network the GPU keeps, so that one that looks the same again skips the network: a power
     /// of two, 160 bytes of its memory each. 0: none. Only with batches one after another
     pub known: u32,
-    /// So many lines go down as one, for as long as both turns they take have had `heavy` lines or more: where that many have
-    /// been, a few that start together take the same turns anyway, or nearly so. 1: each by itself
+    /// Up to so many lines go down as one, one for every `heavy` lines that both turns have had: where that many have been, a
+    /// few that start together take the same turns anyway, or nearly so. 1: each by itself
     pub together: u32,
     pub heavy: u32,
 }
@@ -51,7 +51,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 512 }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 128 }
     }
 }
 

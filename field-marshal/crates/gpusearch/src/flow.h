@@ -62,7 +62,7 @@ struct FlowHow {
     uint max_nodes, max_acts;
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
     uint known;           // boards whose numbers from the network the chip keeps, a power of two; 0: none (`net.metal`)
-    uint together, heavy; // so many lines go down as one where both turns have had `heavy` lines or more; 1: each by itself
+    uint together, heavy; // up to so many lines go down as one, one for every `heavy` lines that both turns have had; 1: each by itself
 };
 struct FlowStep {
     uint at, x, y;        // the position, and where the two turns taken there lie in the store of lists
@@ -322,7 +322,7 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) 
 }
 // a line from the top, when one may start
 PART static bool flow_begin(Flow& f) {
-    uint many = f.nodes[f.root].n >= 4 * f.H.heavy && f.H.walkers > 1 ? std::max(f.H.together, 1u) : 1, on = f.waiting + f.walking;
+    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[f.root].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking;
     size_t kept = f.walking - f.walk.size();  // (places for the lines that go down as part of another one)
     if (on + many > f.H.most || f.told.lines + on + many > f.goal || f.room.size() < kept + many) many = 1;
     if (on >= f.H.most || f.tired >= 256 || f.room.size() <= kept || f.told.lines + on >= f.goal) return false;
@@ -353,22 +353,21 @@ static uint flow_reply(Flow& f, uint many) {
     f.given[at] += many;
     return at;
 }
-// Where many lines have been, a few that start together pick the same turns anyway, or nearly so: `together` of them go down as
-// one, and each counts, for as long as both turns have had `heavy` lines or more. From there on each picks for itself.
+// Where many lines have been, a few that start together pick the same turns anyway, or nearly so: up to `together` of them go
+// down as one, and each counts, one for every `heavy` lines that both turns have had. Where that is not enough for all of them
+// half of them stay behind, and pick again after the others.
 static void flow_split(Flow& f, FlowLine& l) {
-    for (uint k = 1; k < l.many; k++) {
-        uint slot = f.room.back();
-        f.room.pop_back();
-        FlowLine& t = f.lines[slot];
-        t.len = l.len;
-        t.node = l.node;
-        t.acts[0] = l.acts[0];
-        t.acts[1] = l.acts[1];
-        t.many = 1;
-        std::copy(l.step, l.step + l.len, t.step);
-        f.walk.push_back(slot);
-    }
-    l.many = 1;
+    uint slot = f.room.back();
+    f.room.pop_back();
+    FlowLine& t = f.lines[slot];
+    t.len = l.len;
+    t.node = l.node;
+    t.acts[0] = l.acts[0];
+    t.acts[1] = l.acts[1];
+    t.many = l.many / 2;
+    l.many -= t.many;
+    std::copy(l.step, l.step + l.len, t.step);
+    f.walk.push_back(slot);
 }
 // One position on; `v`: the result when the line is done.
 // The line counts as one that waits, at every position on its way from the moment it comes by. Until it has its result it counts
@@ -378,7 +377,7 @@ PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
     uint node = l.node, len = l.len;
     GNode& d = f.nodes[node];
     // (a pair of turns may be new where each of them is not)
-    if (l.many > 1 && d.n < f.H.heavy) flow_split(f, l);
+    while (l.many > 1 && d.n < f.H.heavy * l.many) flow_split(f, l);
     if (len > 0) {
         if ((d.q == N_READY) | (len >= f.H.depth)) {
             // (the line ends here after all)
@@ -410,11 +409,11 @@ PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
     b += j;
     FlowKid* k = flow_next(f, node, pair);
     bool leads = k != NULL && ((k->acts[0] | k->acts[1]) & 0xffffff) != 0;
-    if (l.many > 1 && !(leads && a->n >= f.H.heavy && b->n >= f.H.heavy && len + 1 < f.H.depth)) {
+    while (l.many > 1 && !(leads && std::min(a->n, b->n) >= f.H.heavy * l.many && len + 1 < f.H.depth)) {
         if (f.first >= 0 && node == f.root) {
             // (the others ask again)
-            f.given[f.first == 0 ? j : i] -= l.many - 1;
-            f.started -= l.many - 1;
+            f.given[f.first == 0 ? j : i] -= l.many / 2;
+            f.started -= l.many / 2;
         }
         flow_split(f, l);
     }
