@@ -439,6 +439,21 @@ pub struct Playbook {
     /// with its turn lists made and 0.5 kB without, on several threads all are made. When
     /// it is full the half the fewest lines ran through is dropped.
     pub tree_pv_nodes: u32,
+    /// A folder of bigger networks (`<map>.json`) for the learned search with the opponent in
+    /// sight, read on the GPU in batches (`Search::iterate_batched`, `crate::gpu`). On a map it
+    /// has none for, until it is open, and whenever the GPU does not answer in time, the search
+    /// is today's with the network of `tree_pv_dir`, inside the same think time. One thread, as
+    /// before. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the default): off.
+    pub tree_pv_gpu_dir: String,
+    /// With `tree_pv_gpu_dir`: lines under way at once (each is chosen without the results of
+    /// the others); a batch goes to the GPU at a quarter of them.
+    pub tree_pv_flight: u32,
+    /// With `tree_pv_gpu_dir`: what a line under way counts as for the turns it took, from 1 (a
+    /// lost game, the default) to 0 (their result so far) (`Batching::loss`).
+    pub tree_pv_flight_loss: f64,
+    /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
+    /// about as many new ones a tick as it runs lines, 100,000 and more.
+    pub tree_pv_gpu_nodes: u32,
     /// Fixed search size: stop after this many iterations instead of at `tree_ms` (still never
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
     /// every time from the same seed.
@@ -666,6 +681,10 @@ impl Default for Playbook {
             tree_pv_plan_places: 6,
             tree_pv_plan_maps: Vec::new(),
             tree_pv_nodes: 400_000,
+            tree_pv_gpu_dir: String::new(),
+            tree_pv_flight: 512,
+            tree_pv_flight_loss: 1.0,
+            tree_pv_gpu_nodes: 300_000,
             tree_iters: 0,
             engine_023: false,
             book: std::collections::HashMap::new(),
@@ -975,6 +994,18 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_nodes").and_then(Value::as_u64) {
             p.tree_pv_nodes = (x as u32).clamp(1_000, 4_000_000);
+        }
+        if let Some(x) = v.get("tree_pv_gpu_dir").and_then(Value::as_str) {
+            p.tree_pv_gpu_dir = x.to_string();
+        }
+        if let Some(x) = v.get("tree_pv_flight_loss").and_then(Value::as_f64) {
+            p.tree_pv_flight_loss = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_flight").and_then(Value::as_u64) {
+            p.tree_pv_flight = (x as u32).clamp(16, 1024);
+        }
+        if let Some(x) = v.get("tree_pv_gpu_nodes").and_then(Value::as_u64) {
+            p.tree_pv_gpu_nodes = (x as u32).clamp(10_000, 4_000_000);
         }
         if let Some(x) = v.get("tree_turn_model").and_then(Value::as_str) {
             p.tree_turn_model = x.to_string();
@@ -1840,12 +1871,24 @@ thread_local! {
     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// A search on the GPU starts no new line in the last milliseconds of its think time: those
+/// under way take this long to come back.
+const GPU_LANDING_MS: u64 = 5;
+
+/// How the playbook's searches on the GPU run.
+fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching {
+    let flight = pb.tree_pv_flight as usize;
+    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, ..Default::default() }
+}
+
 /// The learned search's tree kept between ticks, per match (seed) and seat.
 struct PvKept {
     tick: i32,
     root: State,
     /// the turn we sent from `root`
     ours: RawTurn,
+    /// searched with the big network of `tree_pv_gpu_dir` (the two networks' values do not mix)
+    big: bool,
     tree: victris_engine::pvsearch::Tree,
 }
 
@@ -1985,6 +2028,10 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     let en = s.fighters[1 - me];
     if pb.tree_pv_known {
         pv_seen_note(t, &s, view.enemy.is_some());
+    }
+    if !pb.tree_pv_gpu_dir.is_empty() {
+        // (starts opening the networks at the match's first decision, seen or not)
+        let _ = crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name);
     }
     // standing in the opponent's frostburst before it goes off
     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
@@ -2170,11 +2217,18 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             }
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
-            let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+            // the big network on the GPU, when this map has one and the GPU is well
+            let seat = if pb.tree_pv_known || !pb.tree_pv_model_dir.is_empty() { None } else { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) };
+            let search_with = |net: &'static victris_engine::pvnet::PvNet, nodes: u32| victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+            let mut big = seat.is_some();
+            let mut search = match &seat {
+                Some(b) => search_with(b.net(), pb.tree_pv_gpu_nodes),
+                None => search_with(net, pb.tree_pv_nodes),
+            };
             pv_model(&mut search, pb, &e.map.name, me);
             let mut reused = 0u32;
             if let Some(k) = kept {
-                if k.tick + 1 == s.tick {
+                if k.tick + 1 == s.tick && k.big == big {
                     search.start_from(k.tree);
                     if search.advance_to(&k.root, &s) {
                         reused = search.visits();
@@ -2186,13 +2240,38 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let (plain_iters, plain_until) = (((pb.tree_iters as f64) * (1.0 - hold)).round() as u32, ((deadline as f64) * (1.0 - hold)) as u64);
             let threads = pb.tree_pv_threads.max(1) as usize;
             let mut done = 0u32;
-            if threads > 1 {
+            let mut note = if big { "pv-gpu" } else { "pv" };
+            let mut finished = false;
+            if let Some(b) = &seat {
+                let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
+                // the lines still out when no more are started take a few milliseconds to come back
+                let until = started + std::time::Duration::from_millis(plain_until.saturating_sub(GPU_LANDING_MS));
+                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), gpu_batching(pb));
+                done = r.lines;
+                finished = !r.gave_up;
+                if r.cut {
+                    note = "pv-gpu-cut";
+                }
+                if r.gave_up {
+                    b.stalled();
+                    // The tree is whole. With enough of the think time left, today's search starts
+                    // afresh; with little left, a few more lines in this tree are worth more.
+                    if (started.elapsed().as_millis() as u64) + 100 < plain_until || search.visits() < 1000 {
+                        search = search_with(net, pb.tree_pv_nodes);
+                        (big, reused, done, note) = (false, 0, 0, "pv-gpu-lost");
+                    } else {
+                        note = "pv-gpu-late";
+                    }
+                }
+            }
+            if finished {
+            } else if threads > 1 {
                 // the threads stop at the count or the time themselves
                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
-                done = search.iterate_threads(&s, count, threads, Some(started + std::time::Duration::from_millis(plain_until)));
+                done += search.iterate_threads(&s, count, threads, Some(started + std::time::Duration::from_millis(plain_until)));
             } else {
                 loop {
-                    let chunk = if pb.tree_iters > 0 { (plain_iters.max(1) - done).min(500) } else { 500 };
+                    let chunk = if pb.tree_iters > 0 { (plain_iters.max(1).saturating_sub(done)).min(500) } else if note == "pv-gpu-late" { 50 } else { 500 };
                     search.iterate(&s, chunk);
                     done += chunk;
                     if (pb.tree_iters > 0 && done >= plain_iters) || started.elapsed().as_millis() as u64 >= plain_until {
@@ -2241,9 +2320,9 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 // matches go now (they used to stay until 16 had piled up, each a finished
                 // match's last tree, hundreds of megabytes together)
                 k.retain(|other, _| other.0 == key.0);
-                k.insert(key, PvKept { tick: s.tick, root: s, ours: turn, tree });
+                k.insert(key, PvKept { tick: s.tick, root: s, ours: turn, big, tree });
             });
-            return Decision { turn, sims: done + reused, score: q as f64, note: "pv" };
+            return Decision { turn, sims: done + reused, score: q as f64, note };
         }
         if pb.tree_reuse && pb.tree_threads <= 1 && per_thread == 1 && visible {
             // One search, seeded with the branch of last tick's tree that the game went into.
@@ -3541,11 +3620,32 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) else { return 0 };
     let key = (t.seed, t.me);
     let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) else { return 0 };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: pb.tree_pv_nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+    // a tree of the big network grows on the GPU or not at all
+    let seat = if k.big { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) } else { None };
+    if k.big && seat.is_none() {
+        PV_KEPT.with(|m| m.borrow_mut().insert(key, k));
+        return 0;
+    }
+    let (net, nodes) = match &seat {
+        Some(b) => (b.net(), pb.tree_pv_gpu_nodes),
+        None => (net, pb.tree_pv_nodes),
+    };
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
     pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;
-    if pb.tree_pv_threads > 1 {
+    if let Some(b) = &seat {
+        // the live loop asks for a slice of a few lines at a time and looks for the next frame in
+        // between; a batch takes longer than such a slice, so here it is 5 ms of batches instead
+        let live = lines <= 512 && until.is_none();
+        let (count, until) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
+        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, pb.tree_pv_threads.max(1) as usize, until, b.gpu(), gpu_batching(pb)) {
+            done = r.lines;
+            if r.gave_up {
+                b.stalled();
+            }
+        }
+    } else if pb.tree_pv_threads > 1 {
         done = search.ponder_threads(&k.root, t.me, &k.ours, lines, pb.tree_pv_threads as usize, until).unwrap_or(0);
     } else {
         while done < lines && until.map(|u| Instant::now() < u).unwrap_or(true) {
@@ -3557,7 +3657,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         }
     }
     let tree = search.into_tree();
-    PV_KEPT.with(|m| m.borrow_mut().insert(key, PvKept { tick: k.tick, root: k.root, ours: k.ours, tree }));
+    PV_KEPT.with(|m| m.borrow_mut().insert(key, PvKept { tick: k.tick, root: k.root, ours: k.ours, big: k.big, tree }));
     done
 }
 
