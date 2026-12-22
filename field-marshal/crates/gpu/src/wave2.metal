@@ -54,7 +54,7 @@ inline float2 wv_cell(device const WvCell* cells, device const float2* bounds, u
 // (and what it is likely to be)
 inline float wv_est(device const WvCell* cells, device const float2* bounds, device const float* ests, uint at) {
     WvCell o = cells[at];
-    if (o.child == LATER) o = cells[o.where];
+    if (o.child == LATER) o = cells[at - o.where];
     float g = o.gain;
     if (o.child == NONE) return g;
     if (o.child >= LATER) return g;
@@ -87,7 +87,8 @@ struct WvMix {
     float p[WG];        // the mix, all of it 1
     float holds;        // the least it gets
     uint reply[WG];     // the turns of the other side it is held down by, and more that hold it down as much
-    int replies;
+    float weight[WG];   // and how much of each of the first `duals` the other side needs to hold it there
+    int replies, duals;
 };
 inline float wv_side(device const WvCell* cells, device const float2* bounds, device const float* ests, uint at, float sign) {
     return sign * wv_est(cells, bounds, ests, at);
@@ -119,7 +120,8 @@ inline void wv_best(thread WvMix& out, thread const uint* strip, int n, uint man
     out.p[best] = 1;
     out.holds = least[best];
     out.reply[0] = where[best];
-    out.replies = 1;
+    out.replies = out.duals = 1;
+    out.weight[0] = 1;
     steps = 0;
     if (n == 1 || top - low < 1e-6f) return;
     // (every number of the table 1 to 2)
@@ -213,9 +215,11 @@ inline void wv_best(thread WvMix& out, thread const uint* strip, int n, uint man
         int l = 0;
         for (int i = 0; i < n; i++) {
             float q = simd_broadcast(c[i], 31);
-            if (row[i] < SLACK && q > 1e-5f) out.reply[l++] = row[i];
+            if (row[i] >= SLACK || q <= 1e-5f) continue;
+            out.weight[l] = q;
+            out.reply[l++] = row[i];
         }
-        out.replies = l;
+        out.replies = out.duals = l;
         const float value = low + (1.0f / sum - 1.0f) / scale;
         if (w >= value - tol) return;
         // one more column
@@ -270,38 +274,11 @@ inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uin
     q.fresh[z] |= 1u << at;
 }
 
-// Puts a shot of side `z` among those that have cells of their own.
-inline void wv_shot(device WvNode& q, int z, uint t, uint wave) {
-    int at = q.nx[z];
-    for (int i = 0; i < at; i++) {
-        if (q.x[z][i] == t) return;
-    }
-    if (at == WX) {
-        int old = 1;
-        at = -1;
-        for (int i = 0; i < WX; i++) {
-            int age = (int)((wave - q.xused[z][i]) & 255);
-            if (age > old) {
-                old = age;
-                at = i;
-            }
-        }
-        if (at < 0) return;
-    } else {
-        q.nx[z] = at + 1;
-    }
-    q.x[z][at] = t;
-    q.xused[z][at] = wave & 255;
-    q.xfresh[z][at / 32] |= 1u << (at & 31);
-    q.xneed[z][at / 32] |= 1u << (at & 31);
-    q.xfull[z][at / 32] &= ~(1u << (at & 31));
-}
-
 // ---- what a game asks of those after it, and the turns that hold each side's guess down
 kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                      device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device const WvCell* cells [[buffer(12)]],
                      device uint* asked [[buffer(16)]], device const uint* act [[buffer(17)]], device const float* ests [[buffer(18)]],
-                     device float* mixes [[buffer(19)]], device const uint* turns [[buffer(13)]], device const WvStrip* strips [[buffer(11)]], device WvAims* aims [[buffer(27)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                     device float* mixes [[buffer(19)]], device const uint* turns [[buffer(13)]], device const WvStrip* strips [[buffer(11)]], device WvAims* aims [[buffer(27)]], device uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float shared[WG + 1];
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
@@ -316,6 +293,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         const float sign = z == 0 ? 1.0f : -1.0f;
         const int n = q.n[z];
         const uint few = q.few[1 - z], many = few + q.nx[1 - z];
+        device uint* ex = extras + q.xat[1 - z];
         uint strip[WG];
         for (int i = 0; i < n; i++) strip[i] = strips[q.strip[z][i]].at;
         int steps;
@@ -372,8 +350,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         for (int i = 0; i < mix[z].replies; i++) {
             uint k = mix[z].reply[i];
             if (k >= few) {
-                if (lane == 0) q.xused[1 - z][k - few] = h.wave & 255;
-                mix[z].reply[i] = q.x[1 - z][k - few];
+                mix[z].reply[i] = ex[k - few] & XSHOT;
             }
         }
         const float goal = min(mix[z].holds, z == 0 ? q.b : -q.a);
@@ -385,8 +362,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         for (uint k = lane; k < many; k += 32) {
             float lo = 0, is = 0;
             // (what is said about other shots takes more: `wave_aims`; and of the shots only those there is a use for)
-            const bool full = k >= few ? (q.xfull[1 - z][(k - few) / 32] >> ((k - few) & 31)) & 1 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
-            if (k >= few && !full && ((h.wave - q.xused[1 - z][k - few]) & 255) > 1) continue;
+            const bool full = k >= few ? (ex[k - few] & XFULL) != 0 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
+            if (k >= few && !full && ((h.wave - (ex[k - few] >> XWAVE)) & 255) > 1) continue;
             bool there = true;
             for (int i = 0; i < n; i++) there = there && (mix[z].p[i] == 0 || cells[strip[i] + k].child != LATER);
             if (!there && !full) continue;
@@ -414,6 +391,63 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             }
         }
     }
+    // What answers those that hold a side down: of its own turns the best against that mix of the other side's (whose own guess may
+    // be content with less). All of them have to be guessed turns of the other side with their cells there.
+    int answers[2] = {0, 0};
+    uint answer[2][3];
+    for (int z = 0; z < 2; z++) {
+        const int y = 1 - z;
+        if (work != 7 || mix[z].duals == 0 || mix[z].holds >= (z == 0 ? q.b : -q.a) - eps) continue;
+        uint at[WG];
+        bool all_there = true;
+        for (int i = 0; i < mix[z].duals && all_there; i++) {
+            device const uint* list = turns + q.list[y];
+            const uint t = mix[z].reply[i];
+            const bool any = ((list[t] >> 5) & 7) == 4;
+            int k = q.n[y] - 1;
+            while (k >= 0 && (((q.fresh[y] >> k) & 1) != 0 || !(any ? (list[q.on[y][k]] & 255) == ((list[t] & 31) | 1 << 5) : q.on[y][k] == t))) k--;
+            all_there = k >= 0;
+            if (k >= 0) at[i] = strips[q.strip[y][k]].at;
+        }
+        if (lane == 0) aims[place * 2 + z].duals = mix[z].duals | (all_there ? 1u << 16 : 0);
+        if (!all_there) continue;
+        device const uint* list = turns + q.list[z];
+        const uint few = q.few[z];
+        float sum = 0, best = -INFINITY;
+        for (int i = 0; i < mix[z].duals; i++) sum += mix[z].weight[i];
+        uint who = 0;
+        for (uint k = lane; k < few + q.xdone[z]; k += 32) {
+            float v = 0;
+            for (int i = 0; i < mix[z].duals; i++) v += mix[z].weight[i] * wv_side(cells, bounds, ests, at[i] + k, z == 0 ? 1.0f : -1.0f);
+            v /= sum;
+            const uint t = k < few ? k : extras[q.xat[z] + k - few] & XSHOT;
+            bool has = false;
+            for (int i = 0; i < q.n[z]; i++) has = has || q.on[z][i] == t;
+            if (has || v <= mix[z].holds + 0.1f * eps || v <= best) continue;
+            best = v;
+            who = t;
+        }
+        while (answers[z] < 3) {
+            const float m = simd_max(best);
+            if (m == -INFINITY) break;
+            const uint l = simd_min(best == m ? lane : 99u);
+            uint t = simd_max(lane == l ? who : 0u);
+            if (lane == l) best = -INFINITY;
+            if (((list[t] >> 5) & 7) == 4) {
+                // (what all shots of that body do at least: one of them, each time another)
+                const uint body = list[t] & 31;
+                uint many = 0, at = 0xFFFFFFFF;
+                for (uint k = lane; k < q.nt[z]; k += 32) many += (list[k] & 255) == (body | 1 << 5);
+                many = simd_sum(many);
+                if (many == 0) continue;
+                // (they stand together, those of a body)
+                for (uint k = lane; k < q.nt[z] && at == 0xFFFFFFFF; k += 32) at = (list[k] & 255) == (body | 1 << 5) ? k : at;
+                t = min(simd_min(at) + (h.wave * 7) % many, (uint)q.nt[z] - 1);
+            }
+            answer[z][answers[z]++] = t;
+        }
+        if (lane == 0) aims[place * 2 + z].answers = answers[z];
+    }
     // (what all shots of a body have in common is no turn of its own: a shot of that body in its place)
     for (int z = 0; z < 2; z++) {
         for (int i = 0; i < mix[z].replies; i++) {
@@ -437,6 +471,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     }
     for (int z = 0; z < 2; z++) {
         for (int i = 0; i < mix[z].replies; i++) wv_new(q, 1 - z, mix[z].reply[i], mix[1 - z].p, h.wave);
+        for (int i = 0; i < answers[z]; i++) wv_new(q, z, answer[z][i], mix[z].p, h.wave);
     }
 }
 
@@ -444,7 +479,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
 kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device float2* bounds [[buffer(7)]], device const WvCell* cells [[buffer(12)]], device const uint* act [[buffer(17)]],
                        device float* ests [[buffer(18)]], device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]],
-                       device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], device const uint* turns [[buffer(13)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                       device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], device const uint* turns [[buffer(13)]], device const uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort rest[WX];
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];
@@ -464,7 +500,7 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         for (int i = 0; i < WG; i++) strip[i] = p[i] == 0 ? 0 : strips[q.strip[z][i]].at;
         // (the other's shots are all in `aims`)
         const uint few = q.few[1 - z];
-        for (uint k = lane; k < few + q.nx[1 - z]; k += 32) {
+        for (uint k = lane; k < few; k += 32) {
             float s = 0, size = 0, e = 0;
             for (int i = 0; i < WG; i++) {
                 if (p[i] == 0) continue;
@@ -475,30 +511,35 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
                 e += p[i] * wv_side(cells, bounds, ests, strip[i] + k, sign);
             }
             // (all that was rounded, taken against it)
-            if (k < few) sure = min(sure, (s - (WG + 6) * 1.2e-7f * size) / whole);
+            sure = min(sure, (s - (WG + 6) * 1.2e-7f * size) / whole);
             likely = min(likely, e / whole);
         }
         device const WvAims& all_else = aims[place * 2 + z];
         sure = min(simd_min(sure), all_else.least);
+        likely = min(simd_min(likely), all_else.likely);
         // Better than what is known: then the chances are those of this mix.
         if (r < h.depth && sure > (z == 0 ? out.x : -out.y)) {
-            fl_plan(fields, h, id, z, states[id].pic, (int)r, p, whole, strip, few, q.nx[1 - z], turns + q.list[1 - z], cells, lane);
+            // (the shots whose plans it rests on)
+            uint many = 0;
+            for (uint k = 0; k < all_else.n; k += 32) {
+                const uint c = k + lane;
+                const uint is = c < all_else.n && (extras[q.xat[1 - z] + c] & XREST) != 0 ? 1 : 0;
+                const uint to = many + simd_prefix_exclusive_sum(is);
+                if (is) rest[to] = c;
+                many += simd_sum(is);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            fl_plan(fields, h, id, z, states[id].pic, (int)r, p, whole, strip, few, rest, many, turns + q.list[1 - z], cells, lane);
         }
         if (z == 0) {
             out.x = max(out.x, sure);
         } else {
             out.y = min(out.y, -sure);
         }
-        is += sign * simd_min(likely);
+        is += sign * likely;
         sides++;
     }
     if (lane != 0) return;
-    // (the shots that are worst get cells of their own)
-    for (int z = 0; z < 2; z++) {
-        if (!((q.made >> (1 + z)) & 1)) continue;
-        device const WvAims& a = aims[place * 2 + z];
-        for (uint i = 0; i < a.n; i++) wv_shot(q, 1 - z, a.turn[i], h.wave);
-    }
     bounds[id] = out;
     ests[id] = clamp(is / sides, out.x, out.y);
 }
