@@ -5,7 +5,11 @@
 //!   grow3 --list FILES.txt --ticks TICKS.txt --vs NAME --out OUT.jsonl [--max 15] [--budget 100]
 //!         [--mode drop|full] [--merge 1] [--waste 1] [--check D] [--threads T] [--maxdist 99]
 //!
-//! Worth = the change in hp lead over the window, nothing after.
+//! Worth = the change in hp lead over the window, nothing after. A kill counts for --win hp more
+//! than it takes (default 130, full hp), dying costs the same, and both in one tick neither.
+//! Lines solved so have `"kill": true`; --win 0: only the hp. `dies_in`: within how many ticks
+//! one of them could lose all it has (none: not within --max, or --dies D: with --max 0 nothing
+//! else is worked out).
 //! --mode full: every pair of turns at every situation.
 //! --mode drop: moves that are certain never to be chosen are left out, three ways:
 //!   1. --merge: two turns of one fighter that lead to the same situation against every turn
@@ -65,7 +69,7 @@ use marshal::onetick::{Slab, NO, Cache, OneTick, Worth};
 use victris_engine::geom::P;
 use victris_engine::map::PadKind;
 use marshal::store::{self, Answer, Store, Sym};
-use marshal::window::Window;
+use marshal::window::{counts, loses, Window, KILL};
 
 struct Hsh(u64, u64);
 impl Hsh {
@@ -146,7 +150,7 @@ fn key(s: &State, r: u32) -> u128 {
 }
 
 fn lead(s: &State, x: usize) -> i32 {
-    s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0)
+    counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp)
 }
 
 /// --every 0: the short list of aims the solver had before Dec 22 (it misses shots: only to compare)
@@ -4361,7 +4365,7 @@ impl Brink<'_> {
         t[other] = if t[other].attack == AttackIn::None || !shoots(c.e, &t[other]) { t[other] } else { RawTurn { attack: AttackIn::None, ..t[other] } };
         let st = if self.seat == c.x { step(c, self.s, t[0], t[1]) } else { step(c, self.s, t[1], t[0]) };
         let d = self.duels[n].as_mut().unwrap();
-        let v = (lead(&st, self.seat) - lead(self.s, self.seat) - d.gain).abs();
+        let v = d.hp[other] - st.fighters[if other == 0 { self.seat } else { 1 - self.seat }].hp;
         d.now[z] = Some(v);
         v
     }
@@ -4376,11 +4380,12 @@ impl Brink<'_> {
         let d = self.duels[n].as_ref().unwrap();
         let s = d.slab[fired].as_ref().unwrap();
         let hp = [d.hp[0] - hits[0], d.hp[1] - hits[1]];
-        let t = self.t - d.gain + hits[0] - hits[1];
         if hp[0] <= 0 || hp[1] <= 0 {
-            // (the game is over: they have lost what they had)
-            return Needs { rows: Vec::new(), more: 0, stays: t + hp[1].min(0) - hp[0].min(0) < 0 };
+            // (the game is over)
+            let v = d.gain - loses(hits[0], d.hp[0]) + loses(hits[1], d.hp[1]);
+            return Needs { rows: Vec::new(), more: 0, stays: v > self.t };
         }
+        let t = self.t - d.gain + hits[0] - hits[1];
         let nb = s.bodies[1];
         let mut all: Vec<u128> = Vec::new();
         let mut more_on = 0u128;
@@ -4399,8 +4404,8 @@ impl Brink<'_> {
                     if add[1] >> s.at[0][k] & 1 != 0 {
                         v += took;
                     }
-                    mine[b] = v.min(hp[0]);
-                    hurt[b] = (v + took).min(hp[0]);
+                    mine[b] = loses(v, hp[0]);
+                    hurt[b] = loses(v + took, hp[0]);
                     let mut v = d.air[1].get(k).map_or(0, |v| *v as i32);
                     let takes = self.hit[s.powered[0][k] as usize];
                     if add[0] >> s.at[1][k] & 1 != 0 {
@@ -4412,14 +4417,14 @@ impl Brink<'_> {
             }
             let (mut need, mut twice) = (0u128, 0u128);
             for b in 0..nb {
-                let v = (g[b] as i32 + theirs[b]).min(hp[1]) - mine[b];
+                let v = loses(g[b] as i32 + theirs[b], hp[1]) - mine[b];
                 if open == 0 {
                     if v <= t {
                         let you = s.at[1][from + b];
-                        if you == NO || hp[1] - mine[b] <= t {
+                        if you == NO || loses(hp[1], hp[1]) - mine[b] <= t {
                             continue 'rows;
                         }
-                        if (g[b] as i32 + more[b]).min(hp[1]) - mine[b] <= t {
+                        if loses(g[b] as i32 + more[b], hp[1]) - mine[b] <= t {
                             more_on |= 1 << you;
                             continue 'rows;
                         }
@@ -4430,7 +4435,7 @@ impl Brink<'_> {
                         continue 'rows;
                     }
                     let me = s.at[0][from + b];
-                    if me != NO && v + mine[b] - hp[0] <= t {
+                    if me != NO && v + mine[b] - loses(hp[0], hp[0]) <= t {
                         if v + mine[b] - hurt[b] <= t {
                             need |= 1 << me;
                         } else {
@@ -7194,6 +7199,8 @@ fn main() {
     // answers from another is played, and held against that other (`merge_check`)
     let merge_checks = num("--merge-check", 0.0) > 0.0;
     let budget = num("--budget", 100.0);
+    let dies = num("--dies", max as f64) as u32;
+    KILL.store(num("--win", 130.0) as i32, std::sync::atomic::Ordering::Relaxed);
     // --growth N: a depth is not begun when N times what the one before it took is more than the
     // time left (each takes 8 to 10 times the last)
     let growth = num("--growth", 0.0);
@@ -7297,6 +7304,7 @@ fn main() {
     let pool = if num("--gpu", 0.0) > 0.0 {
         let p = victris_gpu::pool::Pool::start_deep(num("--gpu-tg", 64.0) as u32, num("--gpu-batch", 1_000_000.0) as usize, num("--gpu-depth", 2.0) as usize).expect("cannot open the GPU");
         eprintln!("gpu: {}", p.name);
+        assert!(num("--win", 130.0) == 0.0, "the GPU counts hp only: --win 0");
         Some(p)
     } else {
         None
@@ -7811,6 +7819,8 @@ fn main() {
                 let checked = if check > 0 && !full { Some(run(true, check)) } else { None };
                 let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked });
                 let mut line = line;
+                line["kill"] = json!(KILL.load(std::sync::atomic::Ordering::Relaxed) != 0);
+                line["dies_in"] = json!((1..=dies).find(|d| win.can_die(&start, *d)));
                 if lists > 0 {
                     // all of the situation, and what there is to choose from
                     let mut state = String::new();

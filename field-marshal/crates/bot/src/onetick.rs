@@ -14,6 +14,7 @@ use victris_engine::geom::P;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
 use crate::flight::{flown, Rays};
+use crate::window::counts;
 use victris_engine::step::{fired, walked, Go};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
@@ -98,7 +99,7 @@ impl<'a> OneTick<'a> {
         OneTick { e, fly, rays: if fly > 0 { Rays::of(fly) } else { None } }
     }
 
-    /// The change in fighter `x`'s hp lead over one tick for every pair of turns, row by row
+    /// The change in fighter `x`'s lead (`counts`) over one tick for every pair of turns, row by row
     /// (`ours[a]` against `theirs[b]` is at `a * theirs.len() + b`), and the engine ticks it
     /// took. Turns that are the same as their move alone are taken out of the lists first:
     /// frost thrown now hurts nobody this tick, nor does a shot that meets nobody.
@@ -116,12 +117,12 @@ impl<'a> OneTick<'a> {
         let nb = t.dashes[1].len();
         let na = t.dashes[0].len();
         let hp = [s.fighters[x].hp, s.fighters[1 - x].hp];
-        let here = hp[0].max(0) - hp[1].max(0);
+        let here = counts(hp[0]) - counts(hp[1]);
         let mut gains = Vec::with_capacity(ours.len() * theirs.len());
         for (i, a) in t.of[0].iter().enumerate() {
             for (j, b) in t.of[1].iter().enumerate() {
                 let end = &t.ends[a * nb + b];
-                gains.push((end.hp[0] - t.takes[1][j * na + a]).max(0) - (end.hp[1] - t.takes[0][i * nb + b]).max(0) - here);
+                gains.push(counts(end.hp[0] - t.takes[1][j * na + a]) - counts(end.hp[1] - t.takes[0][i * nb + b]) - here);
             }
         }
         let from = [s.fighters[x].pos, s.fighters[1 - x].pos];
@@ -344,7 +345,7 @@ impl<'a> OneTick<'a> {
 /// added: which tiles they cross in that tick is all it takes to know what they change.
 ///
 /// It is made of what each side loses, so it serves fighters with any hp: who loses all it has
-/// loses no more. Only one that a pad may heal to the full has its own hp in it (`own_hp`).
+/// loses no more (and what dying costs: `window::loses`). Only one that a pad may heal to the full has its own hp in it (`own_hp`).
 pub struct Slab {
     /// for every pair of bodies: the tiles both end on, as `Slab::spot` of each; `NO` for a
     /// fighter that dashes and cannot be hit; and whether each one's shots are powered
@@ -645,7 +646,7 @@ mod tests {
 
     /// The gains of every pair, played by the engine, frost turns left out.
     fn played(e: &Engine, s: &State, x: usize, ours: &[RawTurn], theirs: &[RawTurn]) -> Vec<i32> {
-        let lead = |s: &State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
+        let lead = |s: &State| counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp);
         let mut out = Vec::new();
         for a in ours {
             for b in theirs {
