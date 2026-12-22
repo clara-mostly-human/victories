@@ -34,6 +34,8 @@
 //!       frost where the lists leave it out: random play with and without it comes to the same
 //!   audit say --list FILES.txt --r 4 --budget 20
 //!       the solver's worth from both seats, a line each: run two builds on one seed, then compare
+//!   audit turns --list FILES.txt --r 5
+//!       a line for each list of turns the solver tries, to compare two builds on one seed
 //!   audit what ...: the positions a run would take
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
@@ -803,6 +805,24 @@ fn main() {
                             let t = std::time::Instant::now();
                             let v = solver::audit_value_in(&desk, &shelves, &q.s, x, r, budget).map(|v| format!("{:.4}", v.0));
                             println!("SAY r{r} job {j} {} {} seat {} | {} | {:.2}", q.at, e.map.name, x + 1, v.unwrap_or("late".into()), t.elapsed().as_secs_f64());
+                        }
+                    }
+                    "turns" => {
+                        // the solver's lists of turns at 1 to --r ticks, as a count and a sum over the turns
+                        // that does not depend on their order, and one that does
+                        use std::hash::{Hash, Hasher};
+                        for seat in 0..2 {
+                            for d in 1..=r {
+                                let l = solver::audit_turns(e, &q.s, seat, d);
+                                let (mut any, mut one) = (0u64, 0u64);
+                                for t in &l {
+                                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                                    show(e, t).hash(&mut h);
+                                    any = any.wrapping_add(h.finish());
+                                    one = one.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(h.finish());
+                                }
+                                println!("TURNS job {j} {} {} seat {} d{d} | {} {any:016x} | {one:016x}", q.at, e.map.name, seat + 1, l.len());
+                            }
                         }
                     }
                     "what" => println!("job {j} {} {}: {}", q.at, e.map.name, describe(e, &q.s)),
