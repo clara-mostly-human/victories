@@ -565,19 +565,28 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
     bool joined = f.H.join != 0;
     uint n = f.n_nodes, m = 0, root = f.root, from = joined ? 0 : root;
     std::vector<uint>& to = f.to;
-    if (to.size() < n) to.resize(f.H.max_nodes);
+    if (to.size() <= n) to.resize((size_t)f.H.max_nodes + 1);
     if (joined) {
         flow_reach(f, x, turn, most);
     } else {
-        // how many lines each has that lies under the root
+        // How many lines each has that lies under the root. (One in four or five does, in no order that the core could guess,
+        // so there is nothing to guess here: all are counted, the others where nobody looks.)
         std::vector<uint> with(1 << 12);
-        uint many = (uint)with.size() - 1;
-        for (uint i = from; i < n; i++) {
+        uint many = (uint)with.size() - 1, sums[4][(1 << 12) + 1] = {};
+        std::fill(to.begin(), to.begin() + from, NONE);
+        to[n] = NONE;
+        to[root] = std::min(f.nodes[root].n, many);
+        with[to[root]]++;
+        bool all = x < 0;
+        uint by = x == 0 ? 16 : 0;
+        for (uint i = from + 1; i < n; i++) {
             const GNode& d = f.nodes[i];
-            bool under = i == root || (d.parent != NONE && d.parent >= from && to[d.parent] != NONE && (d.parent != root || x < 0 || (x == 0 ? d.pair >> 16 : d.pair & 0xffff) == turn));
-            to[i] = under ? (d.n < many ? d.n : many) : NONE;
-            if (under) with[to[i]]++;
+            uint c = std::min(d.n, many), up = to[std::min(d.parent, n)];
+            bool under = (up != NONE) & ((d.parent != root) | all | ((d.pair >> by & 0xffff) == turn));
+            to[i] = under ? c : NONE;
+            sums[i & 3][under ? c : many + 1]++;
         }
+        for (uint c = 0; c <= many; c++) with[c] += sums[0][c] + sums[1][c] + sums[2][c] + sums[3][c];
         // (a position has at least as many as the ones after it, so the way to one that stays, stays)
         uint least = flow_least(with, most);
         for (uint i = from; i < n; i++)
