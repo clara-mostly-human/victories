@@ -652,7 +652,7 @@ fn a_position_no_line_was_played_on_from_is_searched_like_a_fresh_one() {
 fn older_net(seed: u64, h1: usize, h2: usize) -> PvNet {
     let mut rng = Rng::new(seed);
     let w = (0..layout(IN_OLD, h1, h2).len).map(|_| (rng.unit() as f32 - 0.5) * 0.6).collect();
-    PvNet { map: "columns-21".to_string(), n_in: IN_OLD, h1, h2, w }
+    PvNet { map: "columns-21".to_string(), n_in: IN_OLD, h1, h2, w, pack: Default::default(), first: Default::default() }
 }
 
 #[test]
@@ -738,7 +738,7 @@ fn how_soon_a_pad_appears_is_an_input_and_networks_made_before_it_read_as_before
     // a network with the inputs networks had before the pads' last-ticks inputs
     let mut rng = Rng::new(31);
     let w = (0..layout(IN_RING, 24, 12).len).map(|_| (rng.unit() as f32 - 0.5) * 0.6).collect();
-    let ring = PvNet { map: "arena-21".to_string(), n_in: IN_RING, h1: 24, h2: 12, w };
+    let ring = PvNet { map: "arena-21".to_string(), n_in: IN_RING, h1: 24, h2: 12, w, pack: Default::default(), first: Default::default() };
     let wide = ring.widened();
     assert_eq!((wide.n_in, wide.w.len()), (IN, layout(IN, 24, 12).len));
     let path = std::env::temp_dir().join(format!("{}-pvnet-ring.json", std::process::id()));
