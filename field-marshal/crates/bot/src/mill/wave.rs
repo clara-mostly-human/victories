@@ -95,8 +95,25 @@ impl Lists {
 /// turns of each side's mix.
 pub type Hints = HashMap<(usize, u128), (f32, [Vec<u32>; 2])>;
 
+/// A position as it stands (the store's fingerprint is the same for its pictures too, and there the turns point elsewhere).
+fn stands(e: &victris_engine::Engine, s: &State, x: usize) -> Option<u128> {
+    let w = WvState::of(e, s, 0, x)?;
+    let b = unsafe { std::slice::from_raw_parts(&w as *const WvState as *const u8, std::mem::size_of::<WvState>()) };
+    let mut h = [0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4F];
+    for c in b.chunks(8) {
+        let mut v = [0u8; 8];
+        v[..c.len()].copy_from_slice(c);
+        for (k, h) in h.iter_mut().enumerate() {
+            *h = (h.rotate_left(27) ^ u64::from_le_bytes(v)).wrapping_mul([0x9E37_79B9_7F4A_7C15, 0xD6E8_FEB8_6659_FD93][k]);
+            *h ^= *h >> 29;
+        }
+    }
+    Some((h[0] as u128) << 64 | h[1] as u128)
+}
+
 fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32) -> bool {
-    let Some((est, guess)) = hints.get(&(i, g.win.key(s, g.x, r - 1).0)) else { return false };
+    let known = stands(g.e, s, g.x).and_then(|k| hints.get(&(i, k)));
+    let Some((est, guess)) = known.or_else(|| hints.get(&(i, g.win.key(s, g.x, r - 1).0))) else { return false };
     let on = [0, 1].map(|z| {
         let seat = if z == 0 { g.x } else { 1 - g.x };
         let (at, n, _) = lists.at[&(w, r, (by.key)(i, s, seat, r))];
@@ -135,6 +152,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     let mut first = true;
     let mut lasts: Vec<(usize, u128, f32)> = Vec::new();
     let tree = std::env::var("WAVE_TREE").ok();
+    let frost = gpu.wave_frost();
     let mut ends: Vec<(u32, victris_gpu::GState, u32)> = Vec::new();
     let (dump, mut most_kept) = (std::env::var("WAVE_DUMP").ok(), 0);
     // (how often what is asked for is gone through before the tick above goes on: with two ticks to go, and with more)
@@ -174,6 +192,9 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                     used_gun(g.e, &mut st, 1 - g.x, b.turns[1]);
                     if b.bare {
                         st.n_projectiles = 0;
+                        if frost {
+                            st.n_areas = 0;
+                        }
                     }
                     if by.check {
                         let mine = gpu.wave_state(b.node);
@@ -283,6 +304,9 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     for (n, (i, s)) in &seen {
         if let Some(p) = gpu.wave_plan(*n) {
             let r = depth - (s.tick - all[*i].s.tick) as u32;
+            if let Some(k) = stands(all[*i].e, s, all[*i].x) {
+                hints.insert((*i, k), p.clone());
+            }
             hints.insert((*i, all[*i].win.key(s, all[*i].x, r).0), p);
         }
     }

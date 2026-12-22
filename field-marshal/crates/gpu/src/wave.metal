@@ -87,8 +87,12 @@ struct WvNode {
     // them the ticks), the first of them in the table (NONE: it is not on a list), the one after this on its list and that list's
     // beginning (one more than the number), and the picture that key was made in.
     uint kin_key[4], timers[2], kin, kin_next, kin_first, kin_pic;
+    float wide;            // how far apart its floor and ceiling were before anything was known
+    // (of one without what is in the air: in how many passes some with it had to be worked on, and how many there are)
+    uint calls, many;
+    uint none;
 };
-static_assert(sizeof(WvNode) == 144 + 22 * WG, "WvNode");
+static_assert(sizeof(WvNode) == 160 + 22 * WG, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -382,11 +386,12 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
         if (hi - lo <= 2 * eps) continue;
         float a = asks[i].aim, b = a;
         if (lo >= a - eps) {
-            a = lo;
-            b = max(lo + 2 * eps, min(untried(ests[i].y) ? lo + 0.5f : ests[i].y, hi));
+            // (theirs is to come as near as is asked for, and no nearer)
+            a = min(lo + 0.9f * eps, 0.5f * (lo + hi));
+            b = max(a + 2 * eps, min(untried(ests[i].y) ? lo + 0.5f : ests[i].y, hi));
         } else if (hi <= a + eps) {
-            b = hi;
-            a = min(hi - 2 * eps, max(untried(ests[i].x) ? hi - 0.5f : ests[i].x, lo));
+            b = max(hi - 0.9f * eps, 0.5f * (lo + hi));
+            a = min(b - 2 * eps, max(untried(ests[i].x) ? hi - 0.5f : ests[i].x, lo));
         }
         atomic_store_explicit(&asks[i].a, (int)(clamp(a, -FULL, FULL) * 65536), memory_order_relaxed);
         atomic_store_explicit(&asks[i].b, (int)(clamp(b, -FULL, FULL) * 65536), memory_order_relaxed);
@@ -443,7 +448,7 @@ kernel void wave_part(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
 }
 
 // ---- layer r: which of those asked for need work, and the cells that are missing there
-kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
+kernel void wave_begin(constant uint& r [[buffer(25)]], device const WvState* states [[buffer(4)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device WvStrip* strips [[buffer(11)]],
                        device WvCell* cells [[buffer(12)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
                        device const float2* ests [[buffer(18)]], device WvTodo* todo [[buffer(20)]], device const uint* turns [[buffer(13)]], device uint* extras [[buffer(29)]], uint tid [[thread_position_in_grid]]) {
@@ -474,6 +479,25 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
             }
             q.nx[z] = q.xcap[z] = q.ccap[z] = q.xdone[z] = 0;
             q.full[z] = 0;
+        }
+        // (with something in the air: what does without it first)
+        if (q.base != NONE && nodes[q.base].made != 0 && (h.veils & 64) != 0) {
+            device const WvNode& o = nodes[q.base];
+            device const WvState& s = states[id];
+            device const WvState& t = states[q.base];
+            bool same = s.x == t.x;
+            for (int i = 0; i < 2; i++) same = same && s.f[i].px == t.f[i].px && s.f[i].py == t.f[i].py;
+            for (int z = 0; z < 2 && same; z++) {
+                if (q.list[z] != o.list[z] || q.nt[z] != o.nt[z]) continue;
+                uint n = 0;
+                for (uint i = 0; i < o.n[z] && n < 8; i++) {
+                    if (o.mix[z][i] > 0) q.on[z][n++] = o.on[z][i];
+                }
+                if (n == 0) continue;
+                q.n[z] = n;
+                q.fresh[z] = (1u << n) - 1;
+                for (uint i = 0; i < n; i++) q.used[z][i] = 0;
+            }
         }
         q.hope[0] = 1000;
         q.hope[1] = -1000;
@@ -576,9 +600,12 @@ inline bool may_power(thread const Ctx& c, int i, int t, int dash, int push) {
 }
 
 // ---- the cells: a tick is played, and the position it leads to looked up
-// The key of a position without its shots in the air. (It has none after.) False: nothing can happen then, or the port cannot tell.
-inline bool wv_bare(thread Ctx& c, thread const Win& W, int x, int d, thread ulong& a, thread ulong& b, thread int& pic) {
+// Is there anything in the air: shots, and (`h.veils`) frost?
+inline bool wv_air(int shots, int areas, device const WvHead& h) { return shots != 0 || (areas != 0 && (h.veils & 32) != 0); }
+// The key of a position without what is in the air. (It has none after.) False: nothing can happen then, or the port cannot tell.
+inline bool wv_bare(thread Ctx& c, thread const Win& W, int x, int d, thread ulong& a, thread ulong& b, thread int& pic, device const WvHead& h) {
     c.s.n_proj = 0;
+    if ((h.veils & 32) != 0) c.s.n_areas = 0;
     WLook k;
     look(c, W, d, k);
     const Hsh key = win_key(c, W, x, k, pic);
@@ -660,11 +687,11 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         o = WvCell{BAD, 0, o.turn, 0, 0};
     }
     cells[cell] = o;
-    if (r <= 2 || o.child != strip || c.s.n_proj == 0 || h.veils == 0) return;
+    if (r <= 2 || o.child != strip || h.veils == 0 || !wv_air(c.s.n_proj, c.s.n_areas, h)) return;
     // A new position with shots in the air: the same one without them has to be there too.
     ulong a, b;
     int pic;
-    if (!wv_bare(c, W, x, (int)r - 1, a, b, pic)) return;
+    if (!wv_bare(c, W, x, (int)r - 1, a, b, pic, h)) return;
     for (uint at = wv_slot(a);; at++) {
         const uint v = table[at & h.mask];
         if (v == 0) break;

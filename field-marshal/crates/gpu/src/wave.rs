@@ -302,8 +302,12 @@ struct Node {
     kin_next: u32,
     kin_first: u32,
     kin_pic: u32,
+    wide: f32,
+    calls: u32,
+    many: u32,
+    none: u32,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 144 + 22 * GUESS);
+const _: () = assert!(std::mem::size_of::<Node>() == 160 + 22 * GUESS);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -494,7 +498,7 @@ impl LastGpu {
             jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
             shots: std::env::var("WAVE_SHOTS").map_or(2, |v| v.parse().unwrap()),
-            veils: std::env::var("WAVE_VEILS").map_or(7, |v| v.parse().unwrap()),
+            veils: std::env::var("WAVE_VEILS").map_or(39, |v| v.parse().unwrap()),
             lazy: std::env::var("WAVE_LAZY").map_or(0, |v| v.parse().unwrap()),
             cols: std::env::var("WAVE_COLS").map_or(1000, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
@@ -595,6 +599,10 @@ impl LastGpu {
                 to[((m[2] * x + m[3] * y + 7) * 15 + m[0] * x + m[1] * y + 7) as usize] = if power { *p } else { (*p as u32 * 2).div_ceil(3) as u16 };
             }
         }
+    }
+    /// Is frost in the air left out too in the positions without what is in the air (`Born::bare`)?
+    pub fn wave_frost(&self) -> bool {
+        std::env::var("WAVE_VEILS").map_or(39, |v| v.parse::<u32>().unwrap()) & 32 != 0
     }
     pub fn wave_state(&self, i: u32) -> WvState {
         self.buf_of::<WvState>(0, V_STATES, i as usize + 1)[i as usize]

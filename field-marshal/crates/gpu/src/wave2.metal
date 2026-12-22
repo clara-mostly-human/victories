@@ -17,6 +17,7 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
     int gain;
     wv_tick(c, W, s, two.x, two.y, gain);
     if (bare) c.s.n_proj = 0;
+    if (bare && (h.veils & 32) != 0) c.s.n_areas = 0;
     wv_save(c, states[n], world, x);
     states[n].pic = (cells[from].where >> 16) & 7;
     keys[n] = ulong2(m.k[0], m.k[1]);
@@ -36,6 +37,8 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         }
         v = float2(-loss[0] - more[1], loss[1] + more[0]);
         nodes[n].made = 0;
+        nodes[n].wide = v.y - v.x;
+        nodes[n].calls = nodes[n].many = 0;
         nodes[n].base = nodes[n].kin = NONE;
         nodes[n].kin_first = nodes[n].kin_next = 0;
         nodes[n].veil = nodes[n].opened = nodes[n].next = 0;
@@ -127,12 +130,14 @@ kernel void wave_base(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (tid >= wv_n(h.l[r].born, h.mmax) || h.veils == 0) return;
     const uint n = misses[born[tid]].node;
     device const WvState& s = states[n];
-    if (s.n_proj == 0) return;
+    if (!wv_air(s.n_proj, s.n_areas, h)) return;
     WV_CTX(c, W, s.world)
     wv_load(c, s);
+    WLook k;
+    look(c, W, (int)r - 1, k);
     ulong a, b;
     int pic;
-    if (!wv_bare(c, W, s.x, (int)r - 1, a, b, pic)) return;
+    if (!wv_bare(c, W, s.x, (int)r - 1, a, b, pic, h)) return;
     uint base = NONE;
     for (uint at = wv_slot(a);; at++) {
         const uint v = table[at & h.mask];
@@ -144,12 +149,14 @@ kernel void wave_base(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     }
     if (base == n) return;
     const int hit = W.w->gun_at < 0 ? 0 : powered(c, hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor)), slam = 2 * powered(c, c.R->fighter_collision_damage);
-    uint veil = pic;
+    uint veil = pic | (k.meet ? 32u : 0u);
     for (int z = 0; z < 2; z++) {
         const int i = z == 0 ? s.x : 1 - s.x;
         int many = 0;
         for (int j = 0; j < s.n_proj; j++) many += s.p[j].owner != i;
-        if (c.s.f[i].hp <= many * hit + slam + c.loss[z]) veil |= 8u << z;
+        int all = many * hit;
+        for (int j = 0; j < s.n_areas; j++) all += s.a[j].owner != i ? powered(c, hit_damage(c.R->atk_damage[s.a[j].attack], c.R->armor)) : 0;
+        if (c.s.f[i].hp <= all + slam + c.loss[z]) veil |= 8u << z;
     }
     nodes[n].veil = veil;
     nodes[n].base = base;
@@ -248,8 +255,43 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
         }
         is += min(hurt, TWICE) * (1.0f / ONCE);
     }
-    if (is == 0) return 0;
-    return hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor) * is + ((q.veil >> (3 + z)) & 1 ? c.R->kill * min(is, 1.0f) : 0.0f) + 1e-4f;
+    float cost = is == 0 ? 0 : hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor) * is;
+    // Frost: who steps from its tiles before it goes off is slower after, and then the plan may come to nothing; and who is there when it
+    // does is hit.
+    for (int j = 0; j < s.n_areas && (h.veils & 32) != 0; j++) {
+        device const WvA& b = s.a[j];
+        if (b.owner == i) continue;
+        const int off = b.explodes - s.tick + 1, wide = c.R->atk_radius[b.attack];
+        int slow = 0, hurt = 0;
+        for (int y = -wide; y <= wide; y++) for (int x = -wide; x <= wide; x++) {
+            const int2 v = int2(b.px + x, b.py + y) - me;
+            const int t = veil_tile(v, q.veil, plan, states, nodes);
+            for (int k = 1; k <= min(off, d); k++) {
+                device const Chance* now = on + (k - 1) * FT;
+                if (k == off) hurt += t >= 0 ? (int)now[t] : max(abs(v.x), abs(v.y)) <= now[FFAR] ? TWICE : 0;
+                // (no other step before the end: it does not matter)
+                if (k + c.R->move_cooldown > d) continue;
+                int there = k == 1 ? (all(v == 0) ? ONCE : 0) : t >= 0 ? (int)(now - FT)[t] : max(abs(v.x), abs(v.y)) <= (now - FT)[FFAR] ? TWICE : 0;
+                if (there == 0) continue;
+                // (one that is stopped by the other steps too: only where they cannot meet it is seen by where it is after)
+                if ((q.veil & 32) == 0) {
+                    int gone = 0;
+                    for (int dir = 0; dir < 8; dir++) {
+                        const int2 w = v + int2(DXS[dir], DYS[dir]);
+                        const int to = veil_tile(w, q.veil, plan, states, nodes);
+                        gone += to >= 0 ? (int)now[to] : max(abs(w.x), abs(w.y)) <= now[FFAR] ? TWICE : 0;
+                    }
+                    there = min(there, gone);
+                }
+                slow += there;
+            }
+        }
+        const float by = min(hurt, TWICE) * (1.0f / ONCE);
+        is += by;
+        cost += hit_damage(c.R->atk_damage[b.attack], c.R->armor) * by + q.wide * min(slow * (1.0f / ONCE), 1.0f);
+    }
+    if (cost == 0) return 0;
+    return cost + ((q.veil >> (3 + z)) & 1 ? c.R->kill * min(is, 1.0f) : 0.0f) + 1e-4f;
 }
 // What is known without the shots, put to use with them.
 inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, device const WvState* states, device const WvNode* nodes, device float2* bounds, device float2* ests,
@@ -271,7 +313,27 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             if (p - 1 == id || is <= max(to, had) + 0.05f * wv_eps(h, d)) continue;
             device const WvState& o = states[p - 1];
             bool own = false;
-            for (int j = 0; j < o.n_proj; j++) own = own || o.p[j].owner == (z == 0 ? o.x : 1 - o.x);
+            const int me = z == 0 ? o.x : 1 - o.x;
+            // (but if this one has them too it is as good. Only where both are seen from the same side)
+            const bool alike = o.x == s.x && o.f[me].px == s.f[me].px && o.f[me].py == s.f[me].py && o.f[1 - me].px == s.f[1 - me].px && o.f[1 - me].py == s.f[1 - me].py;
+            for (int j = 0; j < o.n_proj && !own; j++) {
+                device const WvP& a = o.p[j];
+                if (a.owner != me) continue;
+                own = true;
+                for (int k = 0; k < s.n_proj && alike; k++) {
+                    device const WvP& b = s.p[k];
+                    if (b.owner == me && a.attack == b.attack && a.dx == b.dx && a.dy == b.dy && a.ox == b.ox && a.oy == b.oy && a.k == b.k && a.bounces == b.bounces) own = false;
+                }
+            }
+            for (int j = 0; j < o.n_areas && !own; j++) {
+                device const WvA& a = o.a[j];
+                if (a.owner != me) continue;
+                own = true;
+                for (int k = 0; k < s.n_areas && alike; k++) {
+                    device const WvA& b = s.a[k];
+                    if (b.owner == me && a.attack == b.attack && a.explodes == b.explodes && a.px == b.px && a.py == b.py) own = false;
+                }
+            }
             if (own) continue;
             tried++;
             const float by = is - veil_cost(c, W, s, q, p - 1, z, d, states, nodes, fields, h);
@@ -321,7 +383,16 @@ kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
     if (o.y - o.x <= eps || o.x >= b - eps || o.y <= a + eps) {
         // (one at a time: its plan may do for the others)
-        if ((h.veils & 8) != 0 && atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].opened, h.turn, memory_order_relaxed) == h.turn) return;
+        if ((h.veils & 8) != 0) {
+            device WvNode& o = nodes[q.base];
+            // (twice as many each time)
+            if (atomic_exchange_explicit((device atomic_uint*)&o.opened, h.turn, memory_order_relaxed) != h.turn) atomic_fetch_add_explicit((device atomic_uint*)&o.calls, 1, memory_order_relaxed);
+            const uint calls = atomic_load_explicit((device atomic_uint*)&o.calls, memory_order_relaxed);
+            if (atomic_fetch_add_explicit((device atomic_uint*)&o.many, 1, memory_order_relaxed) >= (1u << min(calls, 20u))) {
+                atomic_fetch_sub_explicit((device atomic_uint*)&o.many, 1, memory_order_relaxed);
+                return;
+            }
+        }
         q.opened = 1;
         q.next = atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].next, id + 1, memory_order_relaxed);
         return;
@@ -671,6 +742,24 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         }
         mix[z].duals = 0;
         if (sum == 0 || was < cap - 0.125f * eps) wv_best(mix[z], strip, n, many, sign, 0.1f * h.eps, cap - 0.125f * eps, cells, bounds, ests, aims2, shared, lane, steps);
+        // (turns that are hardly in it cost as much as the others: without them, if that does as well)
+        float left = 0;
+        for (int i = 0; i < n; i++) left += mix[z].p[i] >= 0.01f ? mix[z].p[i] : 0.0f;
+        if (mix[z].duals > 0 && left < 1.0f && left > 0.5f) {
+            float least = INFINITY;
+            for (uint k = lane; k < many; k += 32) {
+                float v = 0;
+                for (int i = 0; i < n; i++) {
+                    if (mix[z].p[i] >= 0.01f) v += mix[z].p[i] * wv_side(cells, bounds, ests, aims2, strip[i] + k, sign);
+                }
+                least = min(least, v / left);
+            }
+            least = simd_min(least);
+            if (least >= min(mix[z].holds, cap) - 0.4f * h.eps) {
+                for (int i = 0; i < n; i++) mix[z].p[i] = mix[z].p[i] >= 0.01f ? mix[z].p[i] / left : 0.0f;
+                mix[z].holds = least;
+            }
+        }
         if (sum > 0 && (was >= cap - 0.125f * eps || was >= mix[z].holds - 0.25f * eps)) {
             for (int i = 0; i < WG; i++) mix[z].p[i] = q.mix[z][i];
             mix[z].holds = was;
@@ -709,6 +798,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
                 if (lane == l) score = INFINITY;
             }
         }
+        uint dual[WG];
+        for (int i = 0; i < mix[z].duals; i++) dual[i] = mix[z].reply[i];
         // (from here on places in the list)
         for (int i = 0; i < mix[z].replies; i++) {
             uint k = mix[z].reply[i];
@@ -718,7 +809,22 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         }
         const float goal = min(mix[z].holds, z == 0 ? q.b : -q.a);
         // (a mix that is new and does not do for what is asked: there are better turns to come, nothing is done for this one)
-        const bool idle = firm[z] == 0 && mix[z].holds < (z == 0 ? q.b : -q.a) - eps && h.lazy != 0;
+        // (the least that is of use: only worths between the two matter)
+        const float use = h.lazy == 2 ? min(cap, z == 0 ? q.a + 2 * eps : 2 * eps - q.b) : cap;
+        const bool idle = (firm[z] == 0 || h.lazy == 2) && mix[z].holds < use - eps && h.lazy != 0;
+        if (idle && h.lazy == 2 && r > 2) {
+            // It does not do, as far as can be told. How far it falls short is of no use, only that it does: that no mix of these turns can
+            // do against those of the other side that hold this one down, each of them to be as much better for that as all would have to be.
+            const float off = sign * (use - mix[z].holds);
+            for (int j = lane; j < mix[z].duals * n; j += 32) {
+                const uint k = dual[j / n], at = strip[j % n];
+                const float2 v = wv_cell(cells, bounds, at, k);
+                if (v.y - v.x <= less) continue;
+                const float need = wv_est(cells, bounds, ests, aims2, at + k, z) + off;
+                if (z == 0 && v.x < need - less && v.y > need - less) wv_ask(asks, h, asked, cells, r, at, k, need - 2 * less, need);
+                if (z == 1 && v.y > need + less && v.x < need + less) wv_ask(asks, h, asked, cells, r, at, k, need, need + 2 * less);
+            }
+        }
         if (lane == 0) aims[place * 2 + z].least = idle ? -INFINITY : goal - 0.7f * h.eps;
         if (r <= 2 || idle) continue;
         // what it seems to hold is to be proven, as far as it matters: each to be worth what it is likely to be,
