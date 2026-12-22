@@ -666,6 +666,16 @@ fn kept_engine(e: &Engine) -> &'static Engine {
     all[all.len() - 1]
 }
 
+/// The game with equal rows and equal columns taken once, and which rows and columns those are.
+fn distinct(g: &[i32], nr: usize, nc: usize) -> (Vec<f64>, Vec<usize>, Vec<usize>) {
+    let mut seen = std::collections::HashSet::new();
+    let rows: Vec<usize> = (0..nr).filter(|i| seen.insert(g[i * nc..(i + 1) * nc].to_vec())).collect();
+    seen.clear();
+    let cols: Vec<usize> = (0..nc).filter(|j| seen.insert(rows.iter().map(|i| g[i * nc + j]).collect())).collect();
+    let m = rows.iter().flat_map(|&i| cols.iter().map(move |j| (i, *j))).map(|(i, j)| g[i * nc + j] as f64).collect();
+    (m, rows, cols)
+}
+
 /// The game of one tick from `s`, looked up, or worked out once. None when this solve does not
 /// look its last tick up.
 fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
@@ -686,28 +696,22 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
     let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, 1, &mut ours);
     turns(c.e, s, 1 - c.x, 1, &mut theirs);
-    let (g, steps) = l.rules.table(s, c.x, &mut ours, &mut theirs);
+    let t = l.rules.play(s, c.x, &mut ours, &mut theirs);
     let (nr, nc) = (ours.len(), theirs.len());
     if ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
         let here = lead(s, c.x);
-        for (q, had) in g.iter().enumerate() {
+        for (q, had) in t.gains().iter().enumerate() {
             let st = step(c, s, ours[q / nc], theirs[q % nc]);
             if lead(&st, c.x) - here != *had && ONE_WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 eprintln!("ONE TICK WRONG: {had} v {} for {:?} {:?} at tick {}: {:?}", lead(&st, c.x) - here, ours[q / nc], theirs[q % nc], s.tick, s);
             }
         }
     }
-    let floor = (0..nr).map(|i| g[i * nc..(i + 1) * nc].iter().copied().min().unwrap()).max().unwrap();
-    let ceiling = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).min().unwrap();
+    let (floor, ceiling) = t.bounds();
     let v = if floor == ceiling {
         floor as f64
     } else {
-        // equal rows and equal columns once
-        let mut seen = std::collections::HashSet::new();
-        let rows: Vec<usize> = (0..nr).filter(|i| seen.insert(g[i * nc..(i + 1) * nc].to_vec())).collect();
-        seen.clear();
-        let cols: Vec<usize> = (0..nc).filter(|j| seen.insert(rows.iter().map(|i| g[i * nc + j]).collect())).collect();
-        let m: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |j| (i, *j))).map(|(i, j)| g[i * nc + j] as f64).collect();
+        let (m, rows, cols) = distinct(&t.gains(), nr, nc);
         lp_game(&m, rows.len(), cols.len()).0
     };
     let w = Worth { v, floor: [floor, -ceiling] };
@@ -716,7 +720,7 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
     l.games.put(c.win.key_of(s, 1 - c.x, &look).0, Worth { v: -v, floor: [-ceiling, floor] });
     // the stop check `step` would have made
     let before = c.n.steps;
-    c.n.steps += steps;
+    c.n.steps += t.steps;
     if before >> 14 != c.n.steps >> 14 && (c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries) {
         c.stop = true;
     }
