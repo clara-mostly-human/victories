@@ -23,6 +23,8 @@ pub(crate) const B_COUNT: i32 = 26;
 pub(crate) const B_MISSES: i32 = 27;
 pub(crate) const B_STATES: i32 = 28;
 pub(crate) const B_FLIGHTS: i32 = 29;
+/// the nodes' shots in the air, as plays of the last two ticks need them
+pub(crate) const B_WAYS: i32 = 63;
 pub(crate) const B_NEAR: i32 = 30;
 pub(crate) const B_BASES: i32 = 7;
 pub(crate) const B_BASE_LINE: i32 = 10;
@@ -257,14 +259,17 @@ impl LastGpu {
     pub fn make_room(&mut self, nodes: usize, codes: usize) {
         self.buf_of::<GState>(0, B_STATES, nodes);
         self.buf_of::<GFlight>(0, B_FLIGHTS, nodes * GP);
+        self.buf_of::<GWay>(0, B_WAYS, nodes * GP);
         self.buf_of::<GNode>(0, B_NODES, nodes);
         self.buf_of::<u32>(0, B_CODES, codes);
     }
-    /// Keeps a list of turns from `at` on; it takes `List::room` codes there.
-    pub fn put_list(&mut self, e: &Engine, at: usize, turns: &[RawTurn]) -> List {
+    /// Keeps a list of turns from `at` on; it takes `List::room` codes there. `groups`: turns that
+    /// are several shots of a move at once (bit 31; `volley` in cells.metal), at its end.
+    pub fn put_list(&mut self, e: &Engine, at: usize, turns: &[RawTurn], groups: &[u32]) -> List {
         let mut bodies: Vec<u32> = Vec::with_capacity(64);
         let mut l: Vec<u32> = Vec::with_capacity(2 * turns.len() + 64);
         l.extend(turns.iter().map(|t| t.pack().expect("a turn with a code")));
+        l.extend(groups);
         for (t, i) in turns.iter().zip(0..turns.len()) {
             let gun = matches!(t.attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }));
             let body = if gun { l[i] & 255 } else { l[i] };
@@ -275,9 +280,10 @@ impl LastGpu {
             });
             l.push(b as u32);
         }
+        l.extend(groups.iter().map(|g| bodies.iter().position(|b| *b == g & 255).expect("a group's move") as u32));
         l.extend(&bodies);
         self.buf_of::<u32>(0, B_CODES, at + l.len())[at..].copy_from_slice(&l);
-        List { at: at as u32, n: turns.len() as u32, bodies: bodies.len() as u32 }
+        List { at: at as u32, n: (turns.len() + groups.len()) as u32, bodies: bodies.len() as u32 }
     }
     pub fn codes(&self, at: usize, n: usize) -> &[u32] {
         &self.buf_of::<u32>(0, B_CODES, at + n)[at..]
@@ -310,13 +316,14 @@ impl LastGpu {
         let most = most.min(n as usize);
         self.buf_of::<Miss>(slot, B_MISSES, most);
         self.buf_of::<GState>(slot, B_MISS_STATES, most);
-        self.buf_of::<GFlight>(slot, B_MISS_FLIGHTS, most * GP);
+        self.buf_of::<GWay>(slot, B_MISS_FLIGHTS, most * GP);
         self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, keys_only as u32]);
         let stands = self.buf_of::<u32>(slot, B_STANDS, n as usize);
         let to_play = self.buf_of::<u32>(slot, B_TO_PLAY, n as usize);
         let count = self.buf_of::<u32>(slot, B_COUNT, 96);
         count.fill(0);
-        let mut runs = Vec::new();
+        self.buf_of::<GWay>(0, B_WAYS, GP);
+        let mut runs = vec![crate::last::at_place(8), B_WAYS as u32];
         if fold {
             self.buf_of::<u8>(slot, B_BASES, nb as usize * BASE);
             self.buf_of::<u64>(slot, B_KINDS, n as usize);

@@ -11,7 +11,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#define GP 8   // shots in the air this port holds (the engine: 16)
+#define GP 16  // shots in the air this port holds (the engine: 16)
 #define GA 4   // frost areas (the engine: 6)
 #define NPADS 8
 #define NATK 4
@@ -149,6 +149,18 @@ static_assert(sizeof(GOut) == 56, "GOut");
 static_assert(sizeof(GSweep) == 28 + 2 * SWT + 4 * SWT, "GSweep");
 static_assert(sizeof(GFlight) == 8 + 4 * SWT + 64, "GFlight");
 
+// A shot in the air as plays need it when nothing of it is kept but where it can hit: worked out
+// once for a position (`ways_make`), not for every pair of turns.
+struct GWay {
+    char n;        // tiles it crosses in this tick (-1: not known)
+    char kept;     // it flies on after it
+    char owner;
+    char m;        // tiles it crosses in the next
+    short damage, pad;
+    char on[14], then[14];
+};
+static_assert(sizeof(GWay) == 36, "GWay");
+
 struct Turn {
     int mv;    // -1 none, -2 bad, 0..7 a direction
     int dash;
@@ -173,6 +185,14 @@ struct Ctx {
     int slam[2];
     uint flags;
     int n_in;
+    // shots in the air as `GWay`s, and not in `s`: how many, and which still fly after the tick
+    device const GWay* ways;
+    int n_ways = 0;
+    uint air = 0;
+    // the shot fighter `who` fires (-1: nobody's is asked for): what it is fired with (-1: it
+    // was not), where it flies from, where it was aimed from, whether nothing can hit the other,
+    // and what became of it: 1 it flies on (as `put` of those in the air), 2 it hit, 0 neither
+    int who, shot, from[2], aim[2], safe, went, put;
 };
 
 // ---------------------------------------------------------------- integer helpers
@@ -763,6 +783,14 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
                 p.speed = c.R->atk_speed[ai];
                 p.damage = c.R->atk_damage[ai];
                 p.bounces_left = c.R->atk_bounces[ai];
+                if (fi == c.who) {
+                    c.shot = ai;
+                    c.from[0] = x;
+                    c.from[1] = y;
+                    c.aim[0] = fired_tx[k] - fired_dx[k];
+                    c.aim[1] = fired_ty[k] - fired_dy[k];
+                    c.safe = c.s.f[1 - fi].invulnerable;
+                }
                 c.s.n_proj += 1;
                 c.s.next_id += 1;
             }
@@ -772,6 +800,21 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
     // shots in flight, in id order: those in the air at the start of the tick from the host's
     // flights, those fired this tick from the sweep table
     if ((mode & 8) != 0) c.s.n_proj = 0;
+    for (int j = 0; j < c.n_ways; j++) {
+        device const GWay& w = c.ways[j];
+        if (w.n < 0) {
+            c.flags |= F_RAY;
+            return;
+        }
+        int hit = -1;
+        bool stopped = false;
+        for (int k = 0; k < w.n && !stopped; k++) stopped = stops_on(c, w.owner, w.on[2 * k], w.on[2 * k + 1], hit);
+        if (stopped) {
+            damage(c, hit, hit_damage(w.damage, c.R->armor), w.owner);
+        } else if (w.kept) {
+            c.air |= 1u << j;
+        }
+    }
     if (c.s.n_proj > 0) {
         int n = c.s.n_proj;
         int kept = 0;
@@ -802,6 +845,10 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
                 GProj p = c.s.p[j];
                 int still = fly_new(c, p, hit);
                 if (c.flags != 0) return;
+                if (owner == c.who) {
+                    c.went = still ? 1 : hit >= 0 ? 2 : 0;
+                    c.put = kept;
+                }
                 if (still) {
                     c.s.p[kept] = p;
                     kept++;
@@ -1032,6 +1079,7 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
     c.slam[0] = 0;
     c.slam[1] = 0;
     c.flags = 0;
+    c.who = -1;
     int r = (int)(q.meta & 255);
     int x = (int)((q.meta >> 8) & 1);
     if (c.s.n_proj > GP || c.s.n_areas > GA || c.s.n_proj < 0 || c.s.n_areas < 0) {

@@ -11,6 +11,7 @@
 //! (`Pause::solve`).
 
 mod deep;
+mod group;
 
 use crate::feed::class_of_work;
 use crate::flight::Rays;
@@ -54,11 +55,18 @@ pub struct Plan {
     /// and how many the GPU has going at a time (each keeps its lines there, about 12 pages of
     /// 4 KB)
     pub duos: usize,
+    /// neighbouring shots of a move that a longer game rules out together (`group`; 0: none)
+    pub group: usize,
+    /// a group is asked about when it seems to come to no more than so much over the limit
+    pub trust: f64,
     /// left-out turns a longer game asks about at first
     pub first_asks: usize,
     /// bytes for all of it, the GPU's working room too, the shared tables aside: positions that
     /// do not fit are worked out again
     pub mem: usize,
+    /// a turn left out may be better than those in play by so many hp: a worth `d` ticks from
+    /// the end is right to within `2 d - 3` times that
+    pub slack: f64,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -68,6 +76,8 @@ pub struct Hooks<'a> {
     /// a seat's turns with so many ticks left, and all that the list depends on in one number
     pub turns: &'a (dyn Fn(&Engine, &State, usize, u32, &mut Vec<RawTurn>) + Sync),
     pub turns_key: &'a (dyn Fn(&Engine, &State, usize, u32) -> u64 + Sync),
+    /// can no shot in the air be bad for the seat that fired it, over so many ticks?
+    pub groups: &'a (dyn Fn(&Engine, &State, usize, u32) -> bool + Sync),
     /// the most a seat's shot fired now adds to its move over so many ticks, where that is sure
     pub shot: &'a (dyn Fn(&Engine, &State, usize, u32) -> Option<f64> + Sync),
     /// a last tick, and a longer game, worked out on the CPU
@@ -134,6 +144,8 @@ pub struct Report {
     pub duos_there: u64,
     pub helped: u64,
     pub forgot: u64,
+    /// longer games: shots ruled out by their group, groups asked about, groups that came to more
+    pub grouped: [u64; 3],
     /// longer games: positions met, those asked for their worth and for a bound, bounds that
     /// were enough, looks at a game, turns put in play, shots left out with their move
     pub kids: u64,
@@ -168,6 +180,7 @@ impl Report {
         self.ones_cpu += o.ones_cpu;
         (0..6).for_each(|k| self.left[k] += o.left[k]);
         self.whole += o.whole;
+        (0..3).for_each(|k| self.grouped[k] += o.grouped[k]);
         self.lists += o.lists;
         (0..8).for_each(|k| self.led[k] += o.led[k]);
         (0..8).for_each(|k| self.led_cells[k] += o.led_cells[k]);
@@ -400,19 +413,21 @@ impl<'a> Mill<'a> {
 
     /// A list of turns with the GPU.
     fn list_of(&mut self, w: u32, e: &Engine, s: &State, seat: usize, r: u32) -> List {
-        let k = (w, (self.h.turns_key)(e, s, seat, r));
+        let most = if r > 2 && self.p.group > 1 && (self.h.groups)(e, s, seat, r) { self.p.group.min(group::MOST) } else { 0 };
+        let k = (w, (self.h.turns_key)(e, s, seat, r) | (most as u64) << 58);
         let had = self.lists.get(&k).copied();
         if let (Some(l), false) = (had, self.h.check) {
             return l;
         }
         (self.h.turns)(e, s, seat, r, &mut self.list);
-        let info = (r > 2).then(|| deep::Info::of(e, &mut self.list));
+        let info = (r > 2).then(|| deep::Info::of(e, s, seat, &mut self.list, most));
+        let groups = info.as_ref().map_or(&[][..], |i| &i.codes[self.list.len()..]);
         if let Some(l) = had {
-            let codes: Vec<u32> = self.list.iter().map(|t| t.pack().unwrap()).collect();
+            let codes: Vec<u32> = self.list.iter().map(|t| t.pack().unwrap()).chain(groups.iter().copied()).collect();
             assert_eq!(codes, self.gpu.codes(l.at as usize, l.n as usize), "a list of turns that is not what its key says: {s:?}");
             return l;
         }
-        let l = self.gpu.put_list(e, self.n_codes, &self.list);
+        let l = self.gpu.put_list(e, self.n_codes, &self.list, groups);
         self.n_codes += l.room();
         self.lists.insert(k, l);
         if let Some(i) = info {
@@ -553,7 +568,7 @@ impl<'a> Mill<'a> {
             }
             q.on[z].iter().for_each(|i| sum[*i as usize] = f64::NEG_INFINITY);
             let top = sum.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if top > sign * v + 1e-7 {
+            if top > sign * v + self.p.slack {
                 put[z] = sum.iter().position(|s| *s == top).map(|i| i as u32);
             }
         }
@@ -618,7 +633,7 @@ impl<'a> Mill<'a> {
             if self.duos == 0 {
                 break;
             }
-            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds)?;
+            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds, self.p.slack as f32)?;
             self.to_duos.clear();
             self.n.behind[self.flying.len().min(2)] += 1;
             self.n.duos_there += self.duos as u64;
@@ -854,9 +869,9 @@ impl<'a> Mill<'a> {
     /// A pair of turns the GPU sent back.
     fn play_by_hand(&mut self, mut u: Up) {
         let deep = self.is_deep(u.node);
-        let (e, w, x, d, mut s, pair);
+        let (e, w, x, d, was, s, much);
         if deep {
-            (e, w, x, d, s, pair) = self.pair_of(&u);
+            (e, w, x, d, was, s, much) = self.pair_of(&u);
         } else {
             let q = self.nodes[u.node as usize].as_ref().unwrap();
             (e, w, x, d) = (q.e, q.w, q.x, q.r - 1);
@@ -866,13 +881,16 @@ impl<'a> Mill<'a> {
             for z in 0..2 {
                 p[if z == 0 { x } else { 1 - x }] = RawTurn::unpack(self.gpu.codes(q.turns[z].at as usize, q.turns[z].n as usize)[at[z] as usize]);
             }
-            pair = p;
-            s = self.gpu.node(u.node);
+            was = self.gpu.node(u.node);
+            let mut t = was;
+            e.step(&mut t, &p);
+            (s, much) = (t, None);
+        }
+        if let Some(v) = much {
+            return self.put_worth(u, v);
         }
         let lead = |s: &State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
-        let before = lead(&s);
-        e.step(&mut s, &pair);
-        u.g = (lead(&s) - before) as i16;
+        u.g = (lead(&s) - lead(&was)) as i16;
         if s.result.is_some() {
             return if deep { self.put_worth(u, u.g as f64) } else { self.fill(u, 0.0) };
         }
@@ -1153,7 +1171,7 @@ mod tests {
                 let w = world(&mut gpu, &mut windows, e, &win).expect("a map the GPU holds");
                 let l = [turns(e, s, x), turns(e, s, 1 - x)];
                 let at = l.each_ref().map(|l| {
-                    let l = gpu.put_list(e, n_codes, l);
+                    let l = gpu.put_list(e, n_codes, l, &[]);
                     n_codes += l.room();
                     l
                 });
@@ -1241,7 +1259,7 @@ mod tests {
             let win = Window::new(e);
             let w = world(&mut gpu, &mut windows, e, &win).unwrap();
             let l = [turns(e, s, 0), turns(e, s, 1)];
-            let at = [gpu.put_list(e, 0, &l[0]), gpu.put_list(e, 200_000, &l[1])];
+            let at = [gpu.put_list(e, 0, &l[0], &[]), gpu.put_list(e, 200_000, &l[1], &[])];
             gpu.put_node(0, e, s, w, 0, 1, at);
             let lines: Vec<Line> = (0..3).map(|k| Line { node: 0, theirs: k % 2 == 1, turn: (k * 7) % at[k as usize % 2].n, cells: at[1 - k as usize % 2].n, bodies: at[1 - k as usize % 2].bodies, from: 0, from_body: 0 }).collect();
             for pass in 0..2 {

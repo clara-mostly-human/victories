@@ -3,7 +3,7 @@
 
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
-use crate::{from_g, GFlight, GState, GP};
+use crate::{from_g, GState, GWay, GP};
 use victris_engine::State;
 
 /// `GDuo` for each node, the cells of their lines, the pages of those that are free, and the
@@ -120,7 +120,8 @@ pub struct Head {
     pub rounds: u32,
     /// some lines had to wait for pages
     pub no_page: u32,
-    pad: [u32; 13],
+    slack: f32,
+    pad: [u32; 12],
 }
 const _: () = assert!(std::mem::size_of::<Head>() == 128);
 
@@ -156,11 +157,11 @@ impl LastGpu {
 
     /// Plays `rounds` rounds of the games that are here, with those of `what` (nodes with `NEW`,
     /// and lines that came back in `again`). `best`: the turns to start with, as codes;
-    /// `cells`: the most pairs in a round; the rest as in `send_lines`.
-    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize) -> Result<(), String> {
+    /// `cells`: the most pairs in a round; `slack`: what a turn left out may be better by; the rest as in `send_lines`.
+    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize, slack: f32) -> Result<(), String> {
         let nodes = self.n_duos;
         let head = &mut self.buf_of::<Head>(slot, D_HEAD, 1)[0];
-        *head = Head { cap_help: CAP_HELP as u32, n_in: what.len() as u32, best, ..Default::default() };
+        *head = Head { cap_help: CAP_HELP as u32, n_in: what.len() as u32, best, slack, ..Default::default() };
         self.buf_of::<u32>(slot, D_IN, what.len()).copy_from_slice(what);
         self.buf_of::<Done>(slot, D_DONE, nodes);
         self.buf_of::<Help>(slot, D_HELP, CAP_HELP);
@@ -177,7 +178,7 @@ impl LastGpu {
         self.buf_of::<u32>(slot, B_SLOTS, 3 * cells + 64);
         self.buf_of::<Miss>(slot, B_MISSES, most);
         self.buf_of::<GState>(slot, B_MISS_STATES, most);
-        self.buf_of::<GFlight>(slot, B_MISS_FLIGHTS, most * GP);
+        self.buf_of::<GWay>(slot, B_MISS_FLIGHTS, most * GP);
         self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, 0]);
         let count = self.buf_of::<u32>(slot, B_COUNT, 96);
         count.fill(0);
@@ -193,6 +194,7 @@ impl LastGpu {
         };
         let mut runs = ours(D_NOW, D_NEXT);
         runs.extend([kernel("duo_in"), what.len() as u32]);
+        runs.extend([at_place(9), B_WAYS as u32, at_place(21), 21, at_place(24), 24, kernel("duo_ways"), what.len() as u32]);
         // (an even number of rounds, so that what waits is where the next trip looks for it)
         for k in 0..rounds.max(1).next_multiple_of(2) {
             let (now, next) = if k % 2 == 0 { (D_NOW, D_NEXT) } else { (D_NEXT, D_NOW) };
@@ -201,7 +203,7 @@ impl LastGpu {
             runs.extend(&plain);
             #[rustfmt::skip]
             runs.extend([
-                kernel("line_bodies"), told(60), kernel("line_shots"), told(63), kernel("line_clear"), told(66),
+                at_place(8), B_WAYS as u32, kernel("line_bodies"), told(60), kernel("line_shots"), told(63), kernel("line_clear"), told(66),
                 kernel("line_same"), told(63), kernel("line_groups"), 1, kernel("play_lines"), as_told(8),
             ]);
             runs.extend(&chain);

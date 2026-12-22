@@ -61,27 +61,27 @@ struct GAlone {
 };
 static_assert(sizeof(GAlone) == 16, "GAlone");
 
-inline void load_game(thread Ctx& c, constant GRules* worlds, device const uchar* walls, device const uchar* blocked, device const uchar* los, device const GSweep* sweeps, device const GFlight* flights, device const GState& in, uint world, uint state) {
+inline void load_game(thread Ctx& c, constant GRules* worlds, device const uchar* walls, device const uchar* blocked, device const uchar* los, device const GSweep* sweeps, device const GWay* ways, device const GState& in, uint world, uint state) {
     c.R = &worlds[world];
     c.walls = walls;
     c.blocked = blocked;
     c.los = los;
     c.sweeps = sweeps;
-    c.flights = flights + (ulong)state * GP;
+    c.ways = ways + (ulong)state * GP;
     c.s.seed = in.seed;
     c.s.rng = in.rng;
     c.s.tick = in.tick;
-    c.s.n_proj = in.n_proj;
+    c.s.n_proj = 0;
     c.s.n_areas = in.n_areas;
     c.s.next_id = in.next_id;
     c.s.zone_radius = in.zone_radius;
     c.s.res_set = in.res_set;
     c.s.f[0] = in.f[0];
     c.s.f[1] = in.f[1];
-    int np_in = min(max(in.n_proj, 0), GP);
     int na_in = min(max(in.n_areas, 0), GA);
-    for (int j = 0; j < np_in; j++) c.s.p[j] = in.p[j];
-    c.n_in = np_in;
+    c.n_in = 0;
+    c.n_ways = min(max(in.n_proj, 0), GP);
+    c.air = 0;
     for (int j = 0; j < na_in; j++) c.s.a[j] = in.a[j];
     for (int k = 0; k < NPADS; k++) {
         c.s.pad_avail[k] = in.pad_avail[k];
@@ -92,6 +92,7 @@ inline void load_game(thread Ctx& c, constant GRules* worlds, device const uchar
     c.slam[0] = 0;
     c.slam[1] = 0;
     c.flags = 0;
+    c.who = -1;
 }
 
 inline uint2 tile_bit(int x, int y) {
@@ -106,7 +107,7 @@ kernel void last_alone(constant GRules* worlds [[buffer(0)]],
                        device const uchar* los [[buffer(3)]],
                        device const GState* states [[buffer(4)]],
                        device const GSweep* sweeps [[buffer(5)]],
-                       device const GFlight* flights [[buffer(6)]],
+                       device const GWay* flights [[buffer(6)]],
                        device const GGame* games [[buffer(7)]],
                        device const GBody* bodies [[buffer(8)]],
                        device const uint* body_game [[buffer(12)]],
@@ -195,7 +196,7 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
                         device const uchar* los [[buffer(3)]],
                         device const GState* states [[buffer(4)]],
                         device const GSweep* sweeps [[buffer(5)]],
-                        device const GFlight* flights [[buffer(6)]],
+                        device const GWay* flights [[buffer(6)]],
                         device const GGame* games [[buffer(7)]],
                         device const GBody* bodies [[buffer(8)]],
                         device const uint* pair_game [[buffer(10)]],

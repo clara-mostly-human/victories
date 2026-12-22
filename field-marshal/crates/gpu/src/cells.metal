@@ -197,6 +197,23 @@ inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLoo
             if (runs) v = powered(c, v);
             for (int k = 0; k < 9; k++) cost[k] += (hit >> k) & 1 ? v : 0;
         }
+        for (int j = 0; j < c.n_ways; j++) {
+            if (((c.air >> j) & 1) == 0 || c.ways[j].owner == i) continue;
+            device const GWay& p = c.ways[j];
+            if (p.m < 0) {
+                c.flags |= F_RAY;
+                return false;
+            }
+            uint hit = 0;
+            for (int k = 0; k < p.m; k++) {
+                int dx = p.then[2 * k] - f.px, dy = p.then[2 * k + 1] - f.py;
+                if (iabs_(dx) <= 1 && iabs_(dy) <= 1) hit |= 1u << ((dy + 1) * 3 + dx + 1);
+            }
+            if (hit == 0) continue;
+            int v = hit_damage(p.damage, c.R->armor);
+            if (runs) v = powered(c, v);
+            for (int k = 0; k < 9; k++) cost[k] += (hit >> k) & 1 ? v : 0;
+        }
         for (int j = 0; j < s.n_areas; j++) {
             thread const GArea& a = s.a[j];
             if (a.owner == i || a.explodes != s.tick || cheb(a.px, a.py, f.px, f.py) > a.radius + 1) continue;
@@ -285,6 +302,27 @@ inline void gather(thread Ctx& c, thread const Win& W, thread const WLook& l, th
         }
         if (any) {
             if (d > 1) sput(a.sum, (W_GROUP << 56) ^ on.a ^ rotl(on.b, 23) ^ ((ulong)(long)p.damage * 0x9E3779B97F4A7C15UL));
+            lose(c, a.most, hit_damage(p.damage, c.R->armor), 1);
+            a.hurt = true;
+            a.stir = true;
+        }
+    }
+    // (those kept as `GWay`s: one tick is left)
+    for (int j = 0; j < c.n_ways; j++) {
+        if (((c.air >> j) & 1) == 0 || c.ways[j].owner != o) continue;
+        device const GWay& p = c.ways[j];
+        if (p.m < 0 || d != 1) {
+            c.flags |= F_RAY;
+            return;
+        }
+        bool any = false;
+        for (int m = 0; m < p.m; m++) {
+            int dx = p.then[2 * m] - f.px, dy = p.then[2 * m + 1] - f.py;
+            if (imax_(iabs_(dx), iabs_(dy)) > me.hit[1]) continue;
+            sat(a.sum, W_SHOT, turned(t, dx, dy), (ulong)(long)p.damage & 0xFFFF);
+            any = true;
+        }
+        if (any) {
             lose(c, a.most, hit_damage(p.damage, c.R->armor), 1);
             a.hurt = true;
             a.stir = true;
@@ -443,7 +481,7 @@ inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook
 
 struct GNode {
     uint world_x;  // which map and rules, our seat in bit 8, the ticks left after the pair from bit 9
-    uint pad;
+    uint quick;    // its shots in the air are there as `GWay`s
     uint codes[2]; // where its turns are: ours, theirs; after the codes the body of each, and
                    // after those the bodies' codes
     uint n[2];     // turns
@@ -507,19 +545,22 @@ inline ulong side_key(thread const GState& s, int seat) {
     return k;
 }
 
-inline void load(thread Ctx& c, device const GState& in) {
+// (`quick`: its shots in the air are `c.ways`)
+inline void load(thread Ctx& c, device const GState& in, bool quick = false) {
     c.s.seed = 0;
     c.s.rng = 0;
     c.s.tick = in.tick;
-    c.s.n_proj = in.n_proj;
+    c.s.n_proj = quick ? 0 : in.n_proj;
     c.s.n_areas = in.n_areas;
     c.s.next_id = in.next_id;
     c.s.zone_radius = in.zone_radius;
     c.s.res_set = in.res_set;
     c.s.f[0] = in.f[0];
     c.s.f[1] = in.f[1];
-    c.n_in = in.n_proj;
-    for (int j = 0; j < in.n_proj; j++) c.s.p[j] = in.p[j];
+    c.n_in = c.s.n_proj;
+    c.n_ways = quick ? in.n_proj : 0;
+    c.air = 0;
+    for (int j = 0; j < c.n_in; j++) c.s.p[j] = in.p[j];
     for (int j = 0; j < in.n_areas; j++) c.s.a[j] = in.a[j];
     for (int k = 0; k < NPADS; k++) {
         c.s.pad_avail[k] = in.pad_avail[k];
@@ -530,6 +571,106 @@ inline void load(thread Ctx& c, device const GState& in) {
     c.slam[0] = 0;
     c.slam[1] = 0;
     c.flags = 0;
+    c.who = -1;
+}
+
+// ---------------------------------------------------------------- groups (`marshal::mill::group`)
+//
+// A turn with bit 31 is one move with several shots in the air at once: the move in the low 8
+// bits, which turn of the list its shots start at in the next 16, how many less one in the 5
+// after.
+constant int MOST_WAYS = 16;
+inline bool is_group(uint code) { return (code >> 31) != 0; }
+
+// `Window::way`: the tiles of a shot's way that can matter, in one number; false: none can
+inline bool way(thread Ctx& c, thread const Win& W, thread const WLook& l, thread const GProj& p, thread Sum& on) {
+    int i = 1 - p.owner;
+    thread const GFighter& f = c.s.f[i];
+    on = Sum{0, 0};
+    Fl q;
+    if (!fl_of(c, W, p, q)) {
+        c.flags |= F_RAY;
+        return false;
+    }
+    bool any = false;
+    for (int k = 0; k < l.d; k++) {
+        int2 at[7];
+        int n = 0;
+        int end = fl_tick(c, W, q, at, n);
+        if (end == 2) {
+            c.flags |= F_RAY;
+            return false;
+        }
+        for (int m = 0; m < n; m++) {
+            if (cheb(at[m].x, at[m].y, f.px, f.py) > l.s[i].hit[k + 1]) continue;
+            sat(on, W_SHOT, int2(at[m].x - f.px, at[m].y - f.py), (ulong)k);
+            any = true;
+        }
+        if (end == 1) break;
+    }
+    return any;
+}
+
+// The other shots of a group are put in the air next to the one just played (`c.went`), each way
+// once. False: one of them hits at once, `again`, and is to be played alone.
+inline bool volley(thread Ctx& c, thread const Win& W, thread const WLook& l, device const uint* codes, uint n, thread uint& again) {
+    ulong2 seen[MOST_WAYS];
+    int ways = 0, i = c.who;
+    // (none in the air is kept that can hit nobody any more: there is little room)
+    int kept = 0;
+    for (int j = 0; j < c.s.n_proj; j++) {
+        Sum on;
+        if (!way(c, W, l, c.s.p[j], on)) continue;
+        if (c.went == 1 && j == c.put) seen[ways++] = ulong2(on.a, on.b);
+        if (kept != j) c.s.p[kept] = c.s.p[j];
+        kept++;
+    }
+    if (c.flags != 0) return true;
+    c.s.n_proj = kept;
+    for (uint m = 0; m < n && c.flags == 0; m++) {
+        uint a = codes[m] >> 8;
+        int dx = (int)((a >> 6) & 255) - 64 - c.aim[0], dy = (int)((a >> 14) & 255) - 64 - c.aim[1];
+        if (dx == 0 && dy == 0) continue;
+        GProj p;
+        p.id = c.s.next_id;
+        p.owner = i;
+        p.attack = c.shot;
+        p.ox = c.from[0];
+        p.oy = c.from[1];
+        p.tx = p.ox + dx;
+        p.ty = p.oy + dy;
+        p.traveled = 0;
+        p.max_travel = c.R->atk_range[c.shot] < 0 ? UNLIMITED : c.R->atk_range[c.shot] * (int)SUB;
+        p.px = p.ox;
+        p.py = p.oy;
+        p.ex = p.ox * (int)SUB;
+        p.ey = p.oy * (int)SUB;
+        p.speed = c.R->atk_speed[c.shot];
+        p.damage = c.R->atk_damage[c.shot];
+        p.bounces_left = c.R->atk_bounces[c.shot];
+        int hit = -1;
+        c.s.f[1 - i].invulnerable = c.safe;
+        int still = fly_new(c, p, hit);
+        c.s.f[1 - i].invulnerable = 0;
+        if (c.flags != 0) return true;
+        if (hit >= 0) {
+            again = m;
+            return false;
+        }
+        Sum on;
+        if (!still || !way(c, W, l, p, on)) continue;
+        bool had = false;
+        for (int k = 0; k < ways; k++) had = had || (seen[k].x == on.a && seen[k].y == on.b);
+        if (had) continue;
+        // (`group::ROOM`: shots fired later need some too)
+        if (ways == MOST_WAYS || c.s.n_proj >= GP - 2) {
+            c.flags |= F_PROJ;
+            return true;
+        }
+        seen[ways++] = ulong2(on.a, on.b);
+        c.s.p[c.s.n_proj++] = p;
+    }
+    return true;
 }
 
 // Each line's turn against every body of the other side.
@@ -539,6 +680,7 @@ kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
                         device const uchar* los [[buffer(3)]],
                         device const GSweep* sweeps [[buffer(5)]],
                         device GBase* bases [[buffer(7)]],
+                        device const GWay* ways [[buffer(8)]],
                         device const uint* base_line [[buffer(10)]],
                         device const GNode* nodes [[buffer(16)]],
                         device const uint* codes [[buffer(17)]],
@@ -564,7 +706,8 @@ kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
     c.los = los;
     c.sweeps = sweeps;
     c.flights = flights + (ulong)ln.node * GP;
-    load(c, states[ln.node]);
+    c.ways = ways + (ulong)ln.node * GP;
+    load(c, states[ln.node], q.quick != 0);
     uint t[2];
     t[i] = codes[q.codes[z] + 2 * q.n[z] + first_body(ln) + gid - ln.base];
     t[o] = codes[q.codes[1 - z] + (ln.turn & 0x3FFFFFFF)];
@@ -590,7 +733,7 @@ kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
         // a shot is aimed from where the move ended before the other's repulsor
         uint a = t[o] >> 8;
         if ((a & 7) >= 2 && c.R->atk_kind[(a >> 3) & 3] == 2) {
-            load(c, states[ln.node]);
+            load(c, states[ln.node], q.quick != 0);
             t[o] &= 255;
             t0 = decode(c, t[0]);
             t1 = decode(c, t[1]);
@@ -627,7 +770,65 @@ kernel void line_shots(constant GRules* worlds [[buffer(0)]],
     uint a = code >> 8;
     // (its body alone: 0)
     ulong kind = (ulong)body << 3;
-    if ((a & 7) == 4 && c.R->atk_kind[(a >> 3) & 7] == 0) {
+    if (is_group(code)) {
+        device const GBase& b = bases[ln.base + body - first_body(ln)];
+        Win W;
+        W.w = &wins[q.world_x & 127];
+        W.legs = legs;
+        kind |= 2;
+        ulong seen[MOST_WAYS];
+        int ways = 0;
+        uint many = ((code >> 24) & 31) + 1;
+        uint gun = (codes[q.codes[z] + ((code >> 8) & 0xFFFF)] >> 11) & 7;
+        bool odd = b.what == 2 || c.R->atk_range[gun] >= 0, now = false;
+        for (uint j = 0; j < many && !odd && !now; j++) {
+            uint t = codes[q.codes[z] + ((code >> 8) & 0xFFFF) + j] >> 8;
+            Fl f = Fl{b.fx, b.fy, (int)((t >> 6) & 255) - 64 - b.mx, (int)((t >> 14) & 255) - 64 - b.my, 0, c.R->atk_bounces[(t >> 3) & 7]};
+            if (f.dx == 0 && f.dy == 0) continue;
+            Sum on = Sum{0, 0};
+            bool any = false;
+            for (int k = -1; k < d && !now; k++) {
+                int2 at[7];
+                int n = 0;
+                int end = fl_tick(c, W, f, at, n);
+                if (end == 2) {
+                    odd = true;
+                    break;
+                }
+                int far = k < 0 ? 0 : b.hit[k + 1];
+                if (k < 0 && b.what == 1) far = -1;
+                for (int m = 0; m < n; m++) {
+                    if (cheb(at[m].x, at[m].y, b.ux, b.uy) > far) continue;
+                    if (k < 0) {
+                        now = true;
+                        break;
+                    }
+                    sat(on, W_SHOT, at[m], (ulong)k);
+                    any = true;
+                }
+                if (end == 1) break;
+            }
+            if (!any || now) continue;
+            ulong v = on.a ^ rotl(on.b, 23);
+            bool had = false;
+            for (int k = 0; k < ways; k++) had = had || seen[k] == v;
+            if (had) continue;
+            if (ways == MOST_WAYS) {
+                odd = true;
+            } else {
+                seen[ways++] = v;
+            }
+        }
+        if (odd) {
+            kind = 1UL << 63 | run;
+        } else if (now) {
+            kind -= 1;
+        } else if (ways > 0) {
+            ulong v = seen[0];
+            for (int k = 1; k < ways; k++) v = (k == 1 ? (v ^ (v >> 31)) * 0xC2B2AE3D27D4EB4FUL : v) + (seen[k] ^ (seen[k] >> 31)) * 0xC2B2AE3D27D4EB4FUL;
+            kind = (v + body * 0x9E3779B97F4A7C15UL) >> 1 | 1UL << 62;
+        }
+    } else if ((a & 7) == 4 && c.R->atk_kind[(a >> 3) & 7] == 0) {
         device const GBase& b = bases[ln.base + body - first_body(ln)];
         Win W;
         W.w = &wins[q.world_x & 127];
@@ -727,7 +928,8 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
                   device const uchar* los [[buffer(3)]],
                   device GState* miss_states [[buffer(4)]],
                   device const GSweep* sweeps [[buffer(5)]],
-                  device GFlight* miss_flights [[buffer(6)]],
+                  device GWay* miss_ways [[buffer(6)]],
+                  device const GWay* ways [[buffer(8)]],
                   device const GNode* nodes [[buffer(16)]],
                   device const uint* codes [[buffer(17)]],
                   device const GLine* lines [[buffer(18)]],
@@ -762,7 +964,8 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     c.los = los;
     c.sweeps = sweeps;
     c.flights = flights + (ulong)n * GP;
-    load(c, states[n]);
+    c.ways = ways + (ulong)n * GP;
+    load(c, states[n], q.quick != 0);
     GCell o;
     o.v = 0;
     o.floor[0] = 0;
@@ -773,9 +976,45 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     bool theirs = (ln.turn >> 31) != 0;
     t[x] = codes[q.codes[0] + (theirs ? run : stay)];
     t[1 - x] = codes[q.codes[1] + (theirs ? stay : run)];
+    // (a group: its first shot that can be fired, and then the others next to it)
+    uint i = theirs ? x : 1 - x, many = 0, m0 = 0;
+    device const uint* of = codes + q.codes[theirs ? 0 : 1];
+    if (is_group(t[i])) {
+        of += (t[i] >> 8) & 0xFFFF;
+        many = ((t[i] >> 24) & 31) + 1;
+        t[i] = of[0];
+        c.who = (int)i;
+        c.shot = -1;
+        c.went = 0;
+    }
     Turn t0 = decode(c, t[0]);
     Turn t1 = decode(c, t[1]);
     if (c.flags == 0) step(c, t0, t1, 0);
+    while (many != 0 && c.shot < 0 && c.flags == 0 && m0 + 1 < many) {
+        t[i] = of[++m0];
+        load(c, states[n]);
+        c.who = (int)i;
+        t0 = decode(c, t[0]);
+        t1 = decode(c, t[1]);
+        step(c, t0, t1, 0);
+    }
+    Win W;
+    W.w = &wins[q.world_x & 127];
+    W.around = around;
+    W.reach = reach;
+    W.legs = legs;
+    WLook l;
+    if (many != 0 && c.shot >= 0 && c.went != 2 && c.flags == 0 && !c.s.res_set) {
+        look(c, W, d, l);
+        uint hits = 0;
+        if (!volley(c, W, l, of + m0 + 1, many - m0 - 1, hits) && c.flags == 0) {
+            t[i] = of[m0 + 1 + hits];
+            load(c, states[n]);
+            t0 = decode(c, t[0]);
+            t1 = decode(c, t[1]);
+            step(c, t0, t1, 0);
+        }
+    }
     int here = lead(c.s, x);
     o.g = (short)(here - before);
     if (c.flags != 0) {
@@ -788,12 +1027,6 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         outs[gid] = o;
         return;
     }
-    Win W;
-    W.w = &wins[q.world_x & 127];
-    W.around = around;
-    W.reach = reach;
-    W.legs = legs;
-    WLook l;
     look(c, W, d, l);
     int gain = 0;
     if (lim[3] == 0 && settled(c, W, x, l, gain)) {
@@ -819,6 +1052,12 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         outs[gid] = o;
         return;
     }
+    if ((int)popcount(c.air) + c.s.n_proj > GP) {
+        // (more shots than there is room for: the CPU works it out)
+        o.v = F_PROJ;
+        outs[gid] = o;
+        return;
+    }
     uint m = atomic_fetch_add_explicit(&count.n_miss, 1, memory_order_relaxed);
     if (m >= lim[2]) {
         o.what = C_FULL;
@@ -839,39 +1078,59 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     r.what = 0;
     r.val = 0;
     misses[m] = r;
+    if (d == 1 || lim[3] != 0) {
     device GState& to = miss_states[m];
     to.seed = 0;
     to.rng = 0;
     to.tick = c.s.tick;
-    to.n_proj = c.s.n_proj;
     to.n_areas = c.s.n_areas;
     to.next_id = c.s.next_id;
     to.zone_radius = c.s.zone_radius;
     to.res_set = 0;
     to.f[0] = c.s.f[0];
     to.f[1] = c.s.f[1];
+    // (what a shot is after the tick does not matter in the last one)
+    int np = 0;
+    for (int j = 0; j < c.n_ways; j++) {
+        if (((c.air >> j) & 1) == 0) continue;
+        to.p[np] = c.flights[j].after;
+        device GWay& w = miss_ways[m * GP + np];
+        device const GWay& p = c.ways[j];
+        w.n = p.m;
+        w.kept = 0;
+        w.owner = p.owner;
+        w.m = 0;
+        w.damage = p.damage;
+        for (int i = 0; i < 2 * p.m; i++) w.on[i] = p.then[i];
+        np++;
+    }
     for (int j = 0; j < c.s.n_proj; j++) {
-        to.p[j] = c.s.p[j];
-        // (what it is after the tick does not matter in the last one)
-        device GFlight& fl = miss_flights[m * GP + j];
-        fl.kept = 0;
+        to.p[np] = c.s.p[j];
+        device GWay& w = miss_ways[m * GP + np];
+        np++;
+        w.kept = 0;
+        w.owner = (char)c.s.p[j].owner;
+        w.m = 0;
+        w.damage = (short)c.s.p[j].damage;
         Fl f;
         int2 on[7];
         int cnt = 0;
         if (!fl_of(c, W, c.s.p[j], f) || fl_tick(c, W, f, on, cnt) == 2) {
-            fl.n_open = -1;
+            w.n = -1;
             continue;
         }
-        fl.n_open = cnt;
+        w.n = (char)cnt;
         for (int i = 0; i < cnt; i++) {
-            fl.tx[i] = (short)on[i].x;
-            fl.ty[i] = (short)on[i].y;
+            w.on[2 * i] = (char)on[i].x;
+            w.on[2 * i + 1] = (char)on[i].y;
         }
     }
+    to.n_proj = np;
     for (int j = 0; j < c.s.n_areas; j++) to.a[j] = c.s.a[j];
     for (int j = 0; j < NPADS; j++) {
         to.pad_avail[j] = c.s.pad_avail[j];
         to.pad_respawn[j] = c.s.pad_respawn[j];
+    }
     }
     o.v = m;
     o.what = C_MISS;

@@ -383,6 +383,21 @@ impl<'a> Window<'a> {
         Some(lost[1 - x] - lost[x])
     }
 
+    /// The tiles of a shot's way that can matter in the ticks looked at, in one number; None: it
+    /// can hit nobody.
+    pub fn way(&self, s: &State, look: &Look, p: &victris_engine::state::Projectile) -> Option<(u64, u64)> {
+        let i = 1 - p.owner as usize;
+        let (f, hit) = (&s.fighters[i], &look.sides[i].hit);
+        let (mut on, mut any) = (Sum::default(), false);
+        flown(self.rays, &self.e.map, p, look.d as i32, |k, a| {
+            if cheb(a, f.pos) <= hit[k as usize + 1] {
+                on.at(SHOT, [a[0] - f.pos[0], a[1] - f.pos[1]], k as u64);
+                any = true;
+            }
+        });
+        any.then_some((on.0, on.1))
+    }
+
     /// The key of `s` for the next `d` ticks seen from fighter `x`, and the picture it was made
     /// in (`Sym::v` takes a tile as seen from the fighter into the picture).
     pub fn key(&self, s: &State, x: usize, d: u32) -> (u128, Sym) {

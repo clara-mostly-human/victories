@@ -103,13 +103,13 @@ const SHOTS: usize = 64;
 
 /// The kernels, in the order `commit` numbers them.
 #[rustfmt::skip]
-const KERNELS: [&str; 43] = [
+const KERNELS: [&str; 44] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
     "sides_need", "need_groups", "sides_bodies", "ones_make", "ends_groups", "sides_shots", "sides_put", "ones_turns", "turns_groups",
     "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
-    "duo_in", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
+    "duo_in", "duo_ways", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());
@@ -345,8 +345,8 @@ impl LastGpu {
         }
     }
     /// Bytes of the GPU's own buffers, by buffer (without the tables of the caller's).
-    pub fn bytes(&self) -> [u64; 63] {
-        let mut b = [0; 63];
+    pub fn bytes(&self) -> [u64; 64] {
+        let mut b = [0; 64];
         unsafe { vlast_bytes(self.h, b.as_mut_ptr()) };
         b
     }
@@ -412,16 +412,20 @@ impl LastGpu {
             self.forget_sides();
         }
         let states = self.buf::<GState>(L_STATES, all.len()) as *mut [GState];
-        let flights = self.buf::<GFlight>(L_FLIGHTS, all.len() * GP) as *mut [GFlight];
+        let ways = self.buf::<GWay>(L_FLIGHTS, all.len() * GP) as *mut [GWay];
         // SAFETY: no other buffer of the queue is one of these two
-        let (states, flights) = unsafe { (&mut *states, &mut *flights) };
+        let (states, ways) = unsafe { (&mut *states, &mut *ways) };
+        let mut flights = [GFlight::default(); GP];
         let (mut ends, mut any, mut first) = (0u32, 0u32, 0u32);
         for (g, q) in all.iter().enumerate() {
             let mut game = GGame { ends, any, first: [first; 2], state: g as u32, ..Default::default() };
             let (mut fits, from) = (false, first);
             if let Some(w) = self.world(q.e) {
                 game.world_x = w | (q.x as u32) << 8;
-                fits = pack(q.e, q.s, &mut states[g], &mut flights[g * GP..(g + 1) * GP]);
+                fits = pack(q.e, q.s, &mut states[g], &mut flights);
+                for (w, (f, p)) in ways[g * GP..].iter_mut().zip(flights.iter().zip(q.s.projectiles())) {
+                    *w = GWay::of(f, p);
+                }
                 if fits {
                     for z in 0..2 {
                         let Some(l) = self.side_of(w, q.e, q.s, if z == 0 { q.x } else { 1 - q.x }, turns) else {

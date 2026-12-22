@@ -29,7 +29,7 @@ pub mod pool;
 pub const SHADER: &str = include_str!("step.metal");
 
 /// Shots in the air the GPU state holds (the engine holds 16).
-pub const GP: usize = 8;
+pub const GP: usize = 16;
 /// Frost areas the GPU state holds (the engine holds 6).
 pub const GA: usize = 4;
 
@@ -214,6 +214,34 @@ pub struct GFlight {
 }
 
 const _: () = assert!(std::mem::size_of::<GSweep>() == 28 + 2 * SWT + 4 * SWT);
+/// A shot in the air as the GPU's plays need it (`GWay` in step.metal).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GWay {
+    n: i8,
+    kept: i8,
+    owner: i8,
+    m: i8,
+    damage: i16,
+    pad: i16,
+    on: [i8; 14],
+    then: [i8; 14],
+}
+const _: () = assert!(std::mem::size_of::<GWay>() == 36);
+impl GWay {
+    /// For a last tick: what comes after it does not matter.
+    pub fn of(f: &GFlight, p: &Projectile) -> GWay {
+        let mut w = GWay { n: -1, owner: p.owner as i8, damage: p.damage as i16, ..Default::default() };
+        if (0..=7).contains(&f.n_open) {
+            w.n = f.n_open as i8;
+            for k in 0..f.n_open as usize {
+                (w.on[2 * k], w.on[2 * k + 1]) = (f.tx[k] as i8, f.ty[k] as i8);
+            }
+        }
+        w
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<GFlight>() == 8 + 4 * SWT + 64);
 
 /// One pair of turns to play: the position (index into the batch's states), fighter index 0's

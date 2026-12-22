@@ -59,7 +59,9 @@ struct GHead {              // what a trip has to say
     atomic_uint n_done, n_help, n_again;
     uint waiting;           // lines left for the next trip
     uint cap_help, n_in, best[2];
-    uint cells, lines, played, misses, ones, back_room, back_other, mixed, games, rounds, no_page, pad[13];
+    uint cells, lines, played, misses, ones, back_room, back_other, mixed, games, rounds, no_page;
+    float slack;            // a turn left out may do better by so many hp
+    uint pad[12];
 };
 static_assert(sizeof(GHead) == 128, "GHead");
 
@@ -102,6 +104,61 @@ kernel void duo_in(device const uint* in [[buffer(8)]],
     atomic_store_explicit(&d.hard, 0, memory_order_relaxed);
 }
 
+// The shots in the air of a new game's position, as `GWay`s.
+kernel void duo_ways(constant GRules* worlds [[buffer(0)]],
+                     device const uchar* walls [[buffer(1)]],
+                     device const uint* in [[buffer(8)]],
+                     device GWay* ways [[buffer(9)]],
+                     device GNode* nodes [[buffer(16)]],
+                     constant GWin* wins [[buffer(21)]],
+                     device const uchar* legs [[buffer(24)]],
+                     device const GState* states [[buffer(28)]],
+                     uint gid [[thread_position_in_grid]]) {
+    uint e = in[gid];
+    if ((e >> 31) == 0) return;
+    uint n = e & 0xFFFFFF;
+    device GNode& q = nodes[n];
+    device const GState& s = states[n];
+    Ctx c;
+    c.R = &worlds[q.world_x & 127];
+    c.walls = walls;
+    Win W;
+    W.w = &wins[q.world_x & 127];
+    W.legs = legs;
+    for (int j = 0; j < s.n_proj; j++) {
+        GProj p = s.p[j];
+        device GWay& w = ways[n * GP + j];
+        w.owner = (char)p.owner;
+        w.damage = (short)p.damage;
+        w.kept = 0;
+        w.m = 0;
+        w.n = -1;
+        Fl f;
+        int2 on[7];
+        int k = 0;
+        if (!fl_of(c, W, p, f)) continue;
+        int end = fl_tick(c, W, f, on, k);
+        if (end == 2) continue;
+        for (int i = 0; i < k; i++) {
+            w.on[2 * i] = (char)on[i].x;
+            w.on[2 * i + 1] = (char)on[i].y;
+        }
+        w.n = (char)k;
+        if (end == 1) continue;
+        w.kept = 1;
+        if (fl_tick(c, W, f, on, k) == 2) {
+            w.m = -1;
+            continue;
+        }
+        for (int i = 0; i < k; i++) {
+            w.then[2 * i] = (char)on[i].x;
+            w.then[2 * i + 1] = (char)on[i].y;
+        }
+        w.m = (char)k;
+    }
+    q.quick = 1;
+}
+
 kernel void duo_round(device GQueue& now [[buffer(24)]],
                       device GQueue& next [[buffer(25)]],
                       device Trip& n [[buffer(26)]],
@@ -138,8 +195,10 @@ kernel void duo_lay(device uint* base_line [[buffer(10)]],
                     device GQueue& next [[buffer(25)]],
                     device Trip& n [[buffer(26)]],
                     uint gid [[thread_position_in_grid]]) {
-    if (gid >= atomic_load_explicit(&now.n, memory_order_relaxed)) return;
-    uint e = now.line[gid], node = e & 0xFFFFFF, z = (e >> 24) & 1, l = (e >> 25) & 31;
+    // (from the end: what was begun is finished first, before its last ticks leave the table)
+    uint all = atomic_load_explicit(&now.n, memory_order_relaxed);
+    if (gid >= all) return;
+    uint e = now.line[all - 1 - gid], node = e & 0xFFFFFF, z = (e >> 24) & 1, l = (e >> 25) & 31;
     device GDuo& d = duos[node];
     device const GNode& q = nodes[node];
     uint cells = q.n[1 - z], nb = q.nb[1 - z];
@@ -360,8 +419,8 @@ kernel void part_groups(device Trip& n [[buffer(26)]], uint gid [[thread_positio
 
 // The turn from `from` up to `to` that does best against the other side's mix, if it does better
 // than the game.
-inline uint best_of(device const GDuo& d, device const dd* cells, uint z, uint from, uint to, thread dd& best) {
-    best = dd_add(z == 0 ? dd{d.v.x, d.v.y} : dd{-d.v.x, -d.v.y}, dd_of(1e-7f));
+inline uint best_of(device const GDuo& d, device const dd* cells, uint z, uint from, uint to, float slack, thread dd& best) {
+    best = dd_add(z == 0 ? dd{d.v.x, d.v.y} : dd{-d.v.x, -d.v.y}, dd_of(slack));
     uint put = NO_PAGE, o = 1 - z, k = d.n_mix[o];
     for (uint i = from; i < to; i++) {
         dd s = dd_of(0);
@@ -377,7 +436,8 @@ inline uint best_of(device const GDuo& d, device const dd* cells, uint z, uint f
     return put;
 }
 
-kernel void duo_best(device GPart* parts [[buffer(14)]],
+kernel void duo_best(device const GHead& head [[buffer(11)]],
+                     device GPart* parts [[buffer(14)]],
                      device const GNode* nodes [[buffer(16)]],
                      device const GDuo* duos [[buffer(21)]],
                      device const dd* cells [[buffer(22)]],
@@ -387,7 +447,7 @@ kernel void duo_best(device GPart* parts [[buffer(14)]],
     device GPart& p = parts[gid];
     uint z = p.at >> 31, from = p.at & 0x7FFFFFFF;
     dd best;
-    p.at = best_of(duos[p.node], cells, z, from, min(from + PART, nodes[p.node].n[z]), best);
+    p.at = best_of(duos[p.node], cells, z, from, min(from + PART, nodes[p.node].n[z]), head.slack, best);
     p.best = float2(best.h, best.l);
 }
 
@@ -415,7 +475,7 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
     for (uint z = 0; z < 2 && !hard; z++) {
         dd best;
         if (d.chunk[z] == 0xFFFFFFFF) {
-            put[z] = best_of(d, cells, z, 0, q.n[z], best);
+            put[z] = best_of(d, cells, z, 0, q.n[z], head.slack, best);
         } else {
             for (uint i = 0; i < (q.n[z] + PART - 1) / PART; i++) {
                 device const GPart& p = parts[d.chunk[z] + i];
