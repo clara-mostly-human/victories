@@ -410,7 +410,10 @@ impl<'a> OneTick<'a> {
     }
 
     /// Everything the game of one tick depends on when nothing is in the air, but for the hp.
-    pub fn slab_key(&self, s: &State, x: usize) -> u128 {
+    /// `lists`: of each fighter a digest of its turns, which say all that its timers and its
+    /// state can (two that differ only in a weapon that reaches nobody have one list), and how
+    /// far it can be from where it is by the end of the tick, pushed or not.
+    pub fn slab_key(&self, s: &State, x: usize, lists: [(u64, i32); 2]) -> u128 {
         let e = self.e;
         let mut h = (0x9E37_79B9_7F4A_7C15u64, e as *const Engine as u64);
         let mut add = |v: i64| {
@@ -419,26 +422,26 @@ impl<'a> OneTick<'a> {
         };
         for i in [x, 1 - x] {
             let f = &s.fighters[i];
-            add(f.pos[0] as i64 | (f.pos[1] as i64) << 16 | (f.state as i64) << 32 | ((f.state_end - s.tick).clamp(-2, 3) as i64 & 15) << 40 | (f.invulnerable as i64) << 48 | (f.alive as i64) << 49);
-            let ready = |v: i32| (v <= 0) as i64;
-            let mut r = ready(f.cd_move) | ready(f.cd_dash) << 1;
-            for (n, v) in f.cd_attack[..e.rules.attacks.len()].iter().enumerate() {
-                r |= ready(*v) << (2 + n);
-            }
+            add(f.pos[0] as i64 | (f.pos[1] as i64) << 16 | (f.invulnerable as i64) << 48 | (f.alive as i64) << 49);
             let power = if f.power_until == NO_BUFF { 7 } else { (f.power_until - s.tick).clamp(-2, 2) as i64 & 7 };
             // (the zone where it can get out of it, and what being outside costs by now)
-            let out = cheb(f.pos, e.map.center) + 2 * NEAR > s.zone_radius;
+            let out = cheb(f.pos, e.map.center) + lists[i].1 > s.zone_radius;
+            add(lists[i].0 as i64);
             add(self.slab_hp(s, i) as i64);
-            add(r | power << 16 | (if out { s.zone_radius as i64 + 1 } else { 0 }) << 24 | (if out { f.ticks_outside as i64 + 1 } else { 0 }) << 40);
+            add(power << 16 | (if out { s.zone_radius as i64 + 1 } else { 0 }) << 24 | (if out { f.ticks_outside as i64 + 1 } else { 0 }) << 40);
         }
         if e.rules.pickups.is_some() {
             for (n, (p, q)) in e.map.pads.iter().zip(&s.pads).enumerate() {
-                if q.available && s.fighters.iter().any(|f| cheb(f.pos, p.pos) <= 2 * NEAR) {
+                if q.available && s.fighters.iter().zip(&lists).any(|(f, l)| cheb(f.pos, p.pos) <= l.1) {
                     add(1000 + n as i64);
                 }
             }
         }
         for a in s.areas().iter().filter(|a| a.explodes_tick == s.tick) {
+            let them = 1 - a.owner as usize;
+            if cheb(a.pos, s.fighters[them].pos) > a.radius + lists[them].1 {
+                continue;
+            }
             let v = a.pos[0] as i64 | (a.pos[1] as i64) << 8 | (a.radius as i64) << 16 | (a.damage as i64) << 24 | ((a.owner as usize == x) as i64) << 40 | 1 << 41;
             add(v);
         }
