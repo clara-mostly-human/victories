@@ -497,7 +497,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         simdgroup_barrier(mem_flags::mem_device);
         for (int k = lane; k < nx; k += 32) {
             const uint v = atomic_load_explicit(ex + k, memory_order_relaxed);
-            if (v & XUSED) atomic_store_explicit(ex + k, (v & ~(255u << XWAVE)) | (h.wave & 255) << XWAVE, memory_order_relaxed);
+            if (v & XUSED) atomic_store_explicit(ex + k, (v & ~(255u << XWAVE)) | (q.now & 255) << XWAVE, memory_order_relaxed);
         }
         bodies = simd_or(bodies);
         if (lane == 0) q.full[1 - z] = bodies;
@@ -561,7 +561,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         }
         uint to = nx + simd_prefix_exclusive_sum(mine);
         for (int b = 0; b < 4; b++) for (uint v = bite[b]; v != 0 && to < most; v &= v - 1) {
-            atomic_store_explicit(ex + to++, (few + lane + 32 * (32 * b + ctz(v))) | (h.wave & 255) << XWAVE | XNEED, memory_order_relaxed);
+            atomic_store_explicit(ex + to++, (few + lane + 32 * (32 * b + ctz(v))) | (q.now & 255) << XWAVE | XNEED, memory_order_relaxed);
         }
         likely = simd_min(likely);
         if (lane == 0) {
@@ -601,7 +601,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             if (m == INFINITY) break;
             const uint l = simd_min(who != 0xFFFFFFFF && best == m ? lane : 99u), t = simd_min(lane == l ? who : 0xFFFFFFFF);
             if (lane == l) who = 0xFFFFFFFF;
-            if (lane == 0) wv_new(q, z, t, p, h.wave);
+            if (lane == 0) wv_new(q, z, t, p, q.now);
         }
         simdgroup_barrier(mem_flags::mem_device);
     }

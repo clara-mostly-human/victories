@@ -137,6 +137,8 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     let tree = std::env::var("WAVE_TREE").ok();
     let mut ends: Vec<(u32, victris_gpu::GState, u32)> = Vec::new();
     let (dump, mut most_kept) = (std::env::var("WAVE_DUMP").ok(), 0);
+    // (how often what is asked for is gone through before the tick above goes on: with two ticks to go, and with more)
+    let rounds: Vec<u32> = std::env::var("WAVE_ROUNDS").unwrap_or("6,3".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // (waves in a row in which nothing was played: all is known that can be)
     let mut idle = 0;
     while went.waves < most && idle < 5 {
@@ -147,7 +149,11 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
         }
         went.waves += 1;
         let before = went.cells.iter().sum::<u64>();
-        for r in (2..=depth).rev() {
+        // Down through the ticks and back up, and what is below a tick more than once before that goes on: what it asks for is to be
+        // known as well as it wants it.
+        let mut left = vec![1u32; depth as usize + 1];
+        let mut r = depth;
+        loop {
             let l = gpu.wave_begin(r);
             went.gpu_ms += gpu.wave_run(&l)?;
             let mut kept: Vec<victris_gpu::GState> = Vec::new();
@@ -227,9 +233,28 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             }
             let l = gpu.wave_ask(r);
             went.gpu_ms += gpu.wave_run(&l)?;
+            left[r as usize] -= 1;
+            if r > 2 && n[1] > 0 {
+                r -= 1;
+                left[r as usize] = if r == 2 { rounds[0] } else { rounds[1] };
+                continue;
+            }
+            let mut none = n[1] == 0;
+            while r <= depth {
+                if !none {
+                    let l = gpu.wave_up(r);
+                    went.gpu_ms += gpu.wave_run(&l)?;
+                }
+                if left[r as usize] > 0 && !none {
+                    break;
+                }
+                none = false;
+                r += 1;
+            }
+            if r > depth {
+                break;
+            }
         }
-        let l: Vec<u32> = (2..=depth).flat_map(|r| gpu.wave_up(r)).collect();
-        went.gpu_ms += gpu.wave_run(&l)?;
         idle = if went.cells.iter().sum::<u64>() == before { idle + 1 } else { 0 };
         went.told = gpu.wave_told();
         (went.lists, went.turns) = (lists.at.len(), lists.used);

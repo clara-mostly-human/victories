@@ -70,7 +70,7 @@ inline void wv_ask(device WvAsk* asks, device WvHead& h, device uint* asked, dev
     device WvAsk& q = asks[o.child];
     atomic_fetch_min_explicit(&q.a, (int)floor(a * 65536), memory_order_relaxed);
     atomic_fetch_max_explicit(&q.b, (int)ceil(b * 65536), memory_order_relaxed);
-    if (atomic_exchange_explicit(&q.wave, h.wave, memory_order_relaxed) == h.wave) return;
+    if (atomic_exchange_explicit(&q.wave, h.turn, memory_order_relaxed) == h.turn) return;
     uint i = wv_add(h.l[r - 1].asked, 1);
     if (i < h.lmax) {
         asked[(r - 1) * h.lmax + i] = o.child;
@@ -267,6 +267,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     device WvNode& q = nodes[id];
     const float eps = wv_eps(h, r), less = wv_eps(h, r - 1);
     const uint work = q.made;
+    uint firm[2] = {q.firm[0], q.firm[1]};
     // Where both sides' guesses have the same pair of turns, what one has played the other knows.
     for (int z = 0; z < 2; z++) {
         const int y = 1 - z;
@@ -347,6 +348,9 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         if (sum > 0 && (was >= cap - 0.125f * eps || was >= mix[z].holds - 0.25f * eps)) {
             for (int i = 0; i < WG; i++) mix[z].p[i] = q.mix[z][i];
             mix[z].holds = was;
+            firm[z] = min(firm[z] + 1, 12u);
+        } else {
+            firm[z] = 0;
         }
         if (lane == 0) {
             atomic_fetch_add_explicit(&h.games, 1, memory_order_relaxed);
@@ -365,7 +369,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
                     sum += e;
                 }
                 if (is > mix[z].holds + eps) continue;
-                float mine = sum / n + 1e-3f * fract((k + 1) * 0.6180340f + h.wave * 0.7548777f);
+                float mine = sum / n + 1e-3f * fract((k + 1) * 0.6180340f + q.now * 0.7548777f);
                 if (mine < score) {
                     score = mine;
                     at = k;
@@ -387,20 +391,23 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             }
         }
         const float goal = min(mix[z].holds, z == 0 ? q.b : -q.a);
-        if (lane == 0) aims[place * 2 + z].least = goal - 0.25f * h.eps;
-        if (r <= 2) continue;
+        // (a mix that is new and does not do for what is asked: there are better turns to come, nothing is done for this one)
+        const bool idle = firm[z] == 0 && mix[z].holds < (z == 0 ? q.b : -q.a) - eps && h.lazy != 0;
+        if (lane == 0) aims[place * 2 + z].least = idle ? -INFINITY : goal - 0.25f * h.eps;
+        if (r <= 2 || idle) continue;
         // what it seems to hold is to be proven, as far as it matters: each to be worth what it is likely to be,
         // less what there is to spare
-        // (the turns it has least to spare against come first, so many at once: a mix that fails does so against one of those, and
-        // what the others lead to need not be known then)
+        // The turns it has least to spare against come first, of those the ones the other side thinks of, and only a few at once: a
+        // mix that fails does so against one of those, and what the others lead to need not be known then. Twice as many each time
+        // it still stands.
         device const uint* list = turns + q.list[1 - z];
-        float slack[(WX + 64) / 32 + 1];
+        float slack[(WX + 64) / 32 + 1], after[(WX + 64) / 32 + 1];
         for (uint k = lane; k < many; k += 32) {
-            slack[k / 32] = INFINITY;
+            after[k / 32] = INFINITY;
             float lo = 0, is = 0;
             // (what is said about other shots takes more: `wave_aims`; and of the shots only those there is a use for)
             const bool full = k >= few ? (ex[k - few] & XFULL) != 0 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
-            if (k >= few && !full && ((h.wave - (ex[k - few] >> XWAVE)) & 255) > 1) continue;
+            if (k >= few && !full && ((q.now - (ex[k - few] >> XWAVE)) & 255) > 1) continue;
             bool there = true;
             for (int i = 0; i < n; i++) there = there && (mix[z].p[i] == 0 || cells[strip[i] + k].child != LATER);
             if (!there && !full) continue;
@@ -413,21 +420,30 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             }
             if (lo >= (full ? is : goal) - eps) continue;
             slack[k / 32] = max(is - goal, 0.0f);
+            const uint t = k < few ? k : ex[k - few] & XSHOT;
+            const bool gun = k < few && ((list[k] >> 5) & 7) == 4;
+            float off = 2;
+            for (int j = 0; j < q.n[1 - z]; j++) {
+                const uint o = q.on[1 - z][j];
+                if (o == t || (gun && (list[o] & 255) == ((list[t] & 31) | 1 << 5))) off = min(off, q.mix[1 - z][j] > 0 ? 0.0f : 1.0f);
+            }
+            after[k / 32] = slack[k / 32] + off * eps;
         }
-        for (uint c = 0; c < h.cols; c++) {
+        const uint most = min(h.cols << firm[z], many);
+        for (uint c = 0; c < most; c++) {
             float low = INFINITY;
             uint k = 0;
             for (uint j = lane; j < many; j += 32) {
-                if (slack[j / 32] >= low) continue;
-                low = slack[j / 32];
+                if (after[j / 32] >= low) continue;
+                low = after[j / 32];
                 k = j;
             }
             const float m = simd_min(low);
             if (m == INFINITY) break;
             if (lane != simd_min(low == m ? lane : 99u)) continue;
-            slack[k / 32] = INFINITY;
+            after[k / 32] = INFINITY;
             const bool full = k >= few ? (ex[k - few] & XFULL) != 0 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
-            const float spare = full ? 0.0f : m;
+            const float spare = full ? 0.0f : slack[k / 32];
             for (int i = 0; i < n; i++) {
                 if (mix[z].p[i] == 0 || cells[strip[i] + k].child == LATER) continue;
                 float2 v = wv_cell(cells, bounds, strip[i], k);
@@ -525,15 +541,16 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     for (int z = 0; z < 2; z++) {
         aims[place * 2 + z].rated = rated[z] ? 1 : 0;
         if ((work >> (1 + z)) & 1) q.hope[z] = z == 0 ? mix[z].holds : -mix[z].holds;
+        q.firm[z] = firm[z];
         for (int i = 0; i < WG; i++) {
             mixes[place * 2 * WG + z * WG + i] = mix[z].p[i];
             if ((work >> (1 + z)) & 1) q.mix[z][i] = mix[z].p[i];
-            if (mix[z].p[i] > 0) q.used[z][i] = h.wave & 255;
+            if (mix[z].p[i] > 0) q.used[z][i] = q.now & 255;
         }
     }
     for (int z = 0; z < 2; z++) {
-        for (int i = 0; i < mix[z].replies; i++) wv_new(q, 1 - z, mix[z].reply[i], mix[1 - z].p, h.wave);
-        for (int i = 0; i < answers[z]; i++) wv_new(q, z, answer[z][i], mix[z].p, h.wave);
+        for (int i = 0; i < mix[z].replies; i++) wv_new(q, 1 - z, mix[z].reply[i], mix[1 - z].p, q.now);
+        for (int i = 0; i < answers[z]; i++) wv_new(q, z, answer[z][i], mix[z].p, q.now);
     }
 }
 

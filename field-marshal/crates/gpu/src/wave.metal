@@ -71,8 +71,10 @@ struct WvNode {
     uchar used[2][WG];     // and the last wave each was in the mix
     uint made;             // 1: there is a guess; 2 and 4: our floor, their ceiling is worked on in this wave
     float hope[2];         // what each side's guess could come to (as a worth to us), if all it hopes for were so (`ests`)
+    uint now;              // how often it was worked on
+    uchar firm[4];         // how often in a row each side's mix has stood what it was held against (`wave_ask`)
 };
-static_assert(sizeof(WvNode) == 80 + 22 * WG, "WvNode");
+static_assert(sizeof(WvNode) == 88 + 22 * WG, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -133,6 +135,8 @@ struct WvHead {
     uint shots;             // its own shots put into a guess at once (`wave_tell`)
     uint cols;              // turns of the other side a mix is proven against at once (`wave_ask`)
     uint jobs[3], plans[3], jmax;   // groups on the list, of `wave_shots` and `wave_plan`, and the room
+    uint turn;              // goes up whenever a layer is gone through
+    uint lazy;              // (for trying out)
 };
 
 // How near a floor and a ceiling are to be with `d` ticks to go: each tick adds its part to what the positions after leave open.
@@ -373,6 +377,19 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     h.l[h.depth].act_from = 0;
 }
 
+// ---- a layer is gone through (once more, maybe: before what is above it goes on)
+kernel void wave_clear(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
+    if (gid != 0) return;
+    h.turn += 1;
+    device WvLayer& l = h.l[r];
+    l.part = l.all_miss = l.all_born = 0;
+    device WvCount* c[5] = {&h.l[r - 1].asked, &l.act, &l.cells, &l.miss, &l.born};
+    for (int i = 0; i < 5; i++) {
+        atomic_store_explicit(&c[i]->n, 0, memory_order_relaxed);
+        atomic_store_explicit(&c[i]->groups, 0, memory_order_relaxed);
+    }
+}
+
 // ---- the next part of a layer's cells, and what it takes; the first time also where the next layer's begin
 kernel void wave_part(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
@@ -410,13 +427,17 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.asked, h.lmax)) return;
     uint id = asked[r * h.lmax + tid];
-    float a = atomic_load_explicit(&asks[id].a, memory_order_relaxed) / 65536.0f, b = atomic_load_explicit(&asks[id].b, memory_order_relaxed) / 65536.0f;
+    // (if the layer is gone through once more: what was asked before)
+    device WvNode& q = nodes[id];
+    const int ia = atomic_load_explicit(&asks[id].a, memory_order_relaxed), ib = atomic_load_explicit(&asks[id].b, memory_order_relaxed);
+    float a = ia == INT_MAX ? q.a : ia / 65536.0f, b = ia == INT_MAX ? q.b : ib / 65536.0f;
     atomic_store_explicit(&asks[id].a, INT_MAX, memory_order_relaxed);
     atomic_store_explicit(&asks[id].b, INT_MIN, memory_order_relaxed);
     float2 v = bounds[id];
     float eps = wv_eps(h, r);
+    q.a = a;
+    q.b = b;
     if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
-    device WvNode& q = nodes[id];
     if (q.made == 0) {
         for (int z = 0; z < 2; z++) {
             q.n[z] = 1;
@@ -432,7 +453,10 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         }
         q.hope[0] = 1000;
         q.hope[1] = -1000;
+        q.now = 0;
+        q.firm[0] = q.firm[1] = 0;
     }
+    q.now += 1;
     // It is to be proven that it is worth `b` at least, or `a` at most: by the side that hopes for it, by the likely one if both do. If
     // neither has a guess that could do it, both look for a better one.
     const bool ours = min(q.hope[0], v.y) >= b - eps, theirs = max(q.hope[1], v.x) <= a + eps;
@@ -440,8 +464,6 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     // (what is proven but for the last bit needs no more work)
     const bool up = v.y <= a + 2 * eps ? true : v.x >= b - 2 * eps ? false : e.x + e.y >= a + b;
     q.made = 1 | (ours == theirs ? (ours ? (up ? 2 : 4) : 6) : ours ? 2 : 4);
-    q.a = a;
-    q.b = b;
     for (int z = 0; z < 2; z++) {
         if (!((q.made >> (1 + z)) & 1)) continue;
         // A fresh turn against all that aims no shot; and those of the mix against the shots that need it.

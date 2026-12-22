@@ -211,6 +211,8 @@ struct Head {
     jobs: [u32; 3],
     plans: [u32; 3],
     jmax: u32,
+    turn: u32,
+    lazy: u32,
 }
 const _: () = assert!(std::mem::size_of::<Layer>() == 112);
 #[repr(C)]
@@ -234,8 +236,10 @@ struct Node {
     used: [[u8; GUESS]; 2],
     made: u32,
     hope: [f32; 2],
+    now: u32,
+    firm: [u8; 4],
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 80 + 22 * GUESS);
+const _: () = assert!(std::mem::size_of::<Node>() == 88 + 22 * GUESS);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -421,7 +425,8 @@ impl LastGpu {
             jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
             shots: std::env::var("WAVE_SHOTS").map_or(2, |v| v.parse().unwrap()),
-            cols: std::env::var("WAVE_COLS").map_or(8, |v| v.parse().unwrap()),
+            lazy: std::env::var("WAVE_LAZY").map_or(1, |v| v.parse().unwrap()),
+            cols: std::env::var("WAVE_COLS").map_or(2, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             ..Default::default()
         };
@@ -440,7 +445,7 @@ impl LastGpu {
     pub fn wave_begin(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
         // (a `Layer`'s counts: asked, act, cells, miss, born; the groups are the second word of each)
-        l.extend([kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_part%"), 1]);
+        l.extend([kernel("wave_clear%"), 1, kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_part%"), 1]);
         l
     }
     /// A part of the layer's cells (`wave_left`), and what the next one is.
@@ -596,6 +601,8 @@ impl LastGpu {
         }
         q.made = 1;
         q.hope = [1000.0, -1000.0];
+        q.firm = [0; 4];
+        q.now = 0;
     }
     fn est(&self, i: u32) -> f32 {
         let e = self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize];
@@ -641,7 +648,7 @@ impl LastGpu {
         (from..from + n.min(most)).map(|k| {
             let q = &self.buf_of::<Node>(0, V_NODES, act[k] as usize + 1)[act[k] as usize];
             let bites = [0, 1].map(|z| (f32::from_bits(a[2 * k + z][0]), f32::from_bits(a[2 * k + z][1]), a[2 * k + z][4], a[2 * k + z][5]));
-            format!("{r}: node {} {:?} asked {:?} made {} {:?} shots {:?} {:?} told {:?} in use {:?} duals {:?}", act[k], self.wave_bounds(act[k]), q.ab, q.made, self.wave_look(act[k]), q.nx, bites, [0, 1].map(|z| a[2 * k + z][3]), [0, 1].map(|z| { let w = self.buf_of::<Head>(0, HEAD, 1)[0].wave; let mut n = [0; 4]; for i in 0..q.nx[z] as usize { n[((w.wrapping_sub(self.extra(q, z, i) >> 16) & 255) as usize).min(3)] += 1; } n }), [0, 1].map(|z| (a[2 * k + z][6] & 0xFFFF, a[2 * k + z][6] >> 16, a[2 * k + z][7])))
+            format!("{r}: node {} {:?} asked {:?} made {} {:?} shots {:?} {:?} told {:?} in use {:?} duals {:?}", act[k], self.wave_bounds(act[k]), q.ab, q.made, self.wave_look(act[k]), q.nx, bites, [0, 1].map(|z| a[2 * k + z][3]), [0, 1].map(|z| { let w = q.now; let mut n = [0; 4]; for i in 0..q.nx[z] as usize { n[((w.wrapping_sub(self.extra(q, z, i) >> 16) & 255) as usize).min(3)] += 1; } n }), [0, 1].map(|z| (a[2 * k + z][6] & 0xFFFF, a[2 * k + z][6] >> 16, a[2 * k + z][7])))
         }).collect()
     }
     fn extra(&self, q: &Node, z: usize, i: usize) -> u32 {
