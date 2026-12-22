@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("mixed.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -60,6 +60,32 @@ const L_HITS: i32 = 12;
 const L_ANY: i32 = 13;
 const L_BOUNDS: i32 = 14;
 const L_TURN_GAME: i32 = 15;
+/// the lists again, for the GPU to find by itself: 1 << SIDE_BITS slots
+const L_SIDES: i32 = 31;
+const SIDE_BITS: u32 = 18;
+/// what `last_*` work in when they follow `play_lines` in one trip: these take the places of
+/// L_GAMES, L_PAIRS, L_ENDS, L_HITS, L_ANY, L_BOUNDS and L_TURN_GAME
+const C_GAMES: i32 = 32;
+const C_PAIRS: i32 = 33;
+const C_ENDS: i32 = 34;
+const C_HITS: i32 = 35;
+const C_ANY: i32 = 36;
+const C_BOUNDS: i32 = 37;
+const C_TURN_GAME: i32 = 38;
+const C_SAME: i32 = 39;
+const C_GAME_MISS: i32 = 40;
+/// room in them: pairs of bodies, masks, turns
+const CAP_ENDS: usize = 1 << 22;
+const CAP_ANY: usize = 1 << 19;
+const CAP_FIRST: usize = 1 << 22;
+/// a run of `commit`: as many groups as a kernel before it wrote down at that byte of buffer 26
+const fn as_told(byte: u32) -> u32 {
+    0xFF << 24 | byte
+}
+/// and one that puts another buffer in a place
+const fn at_place(place: i32) -> u32 {
+    1 << 31 | place as u32
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -72,6 +98,8 @@ struct GGame {
     turns: [u32; 2],
     first: [u32; 2],
     state: u32,
+    nt1: u32,
+    pad: [u32; 3],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -199,7 +227,7 @@ impl Drop for LastGpu {
 impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
         let src = CString::new(SHADER2).unwrap();
-        let entries = CString::new("last_bodies,last_shots,last_bounds,play_lines").unwrap();
+        let entries = CString::new("last_bodies,last_shots,last_bounds,play_lines,line_bodies,line_shots,line_clear,line_same,line_groups,miss_groups,ones_same,ones_groups,ones_make,ones_groups2,ones_put,cells_fill,mixed_groups,ones_mixed").unwrap();
         let mut err = vec![0u8; 8192];
         let h = unsafe { vlast_open(src.as_ptr(), entries.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
         if h.is_null() {
@@ -270,8 +298,7 @@ impl LastGpu {
         self.games.clear();
         self.held.clear();
         if self.n_turns > 8_000_000 {
-            self.sides.clear();
-            (self.n_bodies, self.n_turns) = (0, 0);
+            self.forget_sides();
         }
         let states = self.buf::<GState>(L_STATES, all.len()) as *mut [GState];
         let flights = self.buf::<GFlight>(L_FLIGHTS, all.len() * GP) as *mut [GFlight];
@@ -413,6 +440,39 @@ impl LastGpu {
         self.buf_of::<GBounds>(slot, L_BOUNDS, n).iter().map(|b| (b.flags == 0).then_some((b.floor, b.ceiling)))
     }
 
+    /// What follows `play_lines` in a trip with room for `most` misses to have the last ticks
+    /// worked out too.
+    pub(crate) fn chain(&mut self, slot: usize, most: usize) -> Vec<u32> {
+        let same = (2 * most).next_power_of_two();
+        self.buf_of::<GGame>(slot, C_GAMES, most);
+        self.buf_of::<u32>(slot, C_PAIRS, CAP_ENDS + 32);
+        self.buf_of::<u8>(slot, C_ENDS, CAP_ENDS * END);
+        self.buf_of::<[u32; 2]>(slot, C_HITS, CAP_FIRST);
+        self.buf_of::<[u32; 2]>(slot, C_ANY, CAP_ANY);
+        self.buf_of::<GBounds>(slot, C_BOUNDS, most);
+        self.buf_of::<u32>(slot, C_TURN_GAME, CAP_FIRST + 32);
+        self.buf_of::<u32>(slot, C_SAME, same);
+        self.buf_of::<u32>(slot, C_GAME_MISS, 2 * most);
+        self.buf_of::<[u64; 4]>(slot, L_SIDES, 1 << SIDE_BITS);
+        self.buf_of::<u32>(slot, 26, 32)[21..27].copy_from_slice(&[most as u32, CAP_ENDS as u32, CAP_ANY as u32, CAP_FIRST as u32, (1 << SIDE_BITS) - 1, same as u32 - 1]);
+        let (misses, ones, ends, first) = (as_told(36), as_told(48), as_told(60), as_told(72));
+        #[rustfmt::skip]
+        let runs = [
+            9, 1,
+            at_place(L_ANY), C_SAME as u32, 6, same as u32,
+            at_place(24), C_SAME as u32, at_place(22), C_GAME_MISS as u32, at_place(23), L_SIDES as u32,
+            10, misses, 11, 1,
+            // (the tables' last slots go where the codes were)
+            at_place(17), L_TURN_GAME as u32,
+            at_place(L_GAMES), C_GAMES as u32, at_place(L_PAIRS), C_PAIRS as u32, at_place(L_ENDS), C_ENDS as u32, at_place(L_HITS), C_HITS as u32,
+            at_place(L_ANY), C_ANY as u32, at_place(L_BOUNDS), C_BOUNDS as u32, at_place(L_TURN_GAME), C_TURN_GAME as u32,
+            12, ones, 13, 1,
+            0, ends, 1, first, 2, first,
+            14, ones, 16, 1, 17, as_told(112), 15, misses,
+        ];
+        runs.to_vec()
+    }
+
     /// How much of the room for lists of turns is taken.
     pub fn sides_held(&self) -> usize {
         self.n_turns
@@ -420,6 +480,7 @@ impl LastGpu {
     /// Forgets them (nothing may be on its way).
     pub fn forget_sides(&mut self) {
         self.sides.clear();
+        self.buf::<[u64; 4]>(L_SIDES, 1 << SIDE_BITS).fill([0; 4]);
         (self.n_bodies, self.n_turns) = (0, 0);
     }
 
@@ -446,6 +507,16 @@ impl LastGpu {
         }
         self.list = list;
         self.sides.insert(k, l);
+        if let Some(l) = l {
+            assert!(self.sides.len() < 1 << (SIDE_BITS - 1), "too many lists");
+            let all = self.buf::<[u64; 4]>(L_SIDES, 1 << SIDE_BITS);
+            let (a, b) = (l.bodies as u64 | (l.nb as u64) << 32, l.turns as u64 | (l.nt as u64) << 32);
+            let mut at = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize;
+            while all[at & ((1 << SIDE_BITS) - 1)] != [0; 4] {
+                at += 1;
+            }
+            all[at & ((1 << SIDE_BITS) - 1)] = [k ^ a ^ b.rotate_left(29), a, b, 0];
+        }
         self.trips.sides += 1;
         self.trips.sides_ms += t0.elapsed().as_secs_f64() * 1e3;
         l

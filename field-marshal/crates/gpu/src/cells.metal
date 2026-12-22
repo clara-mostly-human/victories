@@ -435,18 +435,39 @@ inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook
 // caller to have solved (`last_*` solve those of one tick, from the states and flights this
 // leaves).
 
+//
+// Before that, turns that come to the same are found (`line_*`): a turn is a body (a move with
+// the repulsor, frost or nothing) and maybe a shot, and with the other side's turn staying all
+// a shot does is hit in this tick, or cross tiles the other can still be on when it gets there,
+// or neither. One turn of each kind is played, and stands for the rest.
+
 struct GNode {
     uint world_x;  // which map and rules, our seat in bit 8, the ticks left after the pair from bit 9
     uint pad;
-    uint codes[2]; // where its turns are: ours, theirs
+    uint codes[2]; // where its turns are: ours, theirs; after the codes the body of each, and
+                   // after those the bodies' codes
+    uint n[2];     // turns
+    uint nb[2];    // bodies
 };
 struct GLine {
     uint node;
     uint first;    // its cells start here
     uint turn;     // the turn that stays; bit 31: it is theirs, and the cells run over ours
-    uint pad;
+    uint base;     // its bodies start here
+    uint slots;    // its part of the table of kinds starts here
+    uint mask;     // the last slot of it
+    uint pad[2];
 };
-static_assert(sizeof(GLine) == 16, "GLine");
+static_assert(sizeof(GLine) == 32, "GLine");
+// A line's turn against one body of the other side, no shot fired by it.
+struct GBase {
+    short mx, my;  // where its move ends: a shot is aimed from there
+    short fx, fy;  // and where a push leaves it: it flies from there
+    short ux, uy;  // where the other ends
+    uchar what;    // 1: the other dashes (nothing hits it this tick), 2: no kinds here
+    uchar hit[WN]; // how far from there it can be hit in each tick after
+};
+static_assert(sizeof(GBase) == 30, "GBase");
 struct GCell {
     ulong v;       // the worth of what is left: an f64's bits (HIT), or a whole number (EVEN)
     short g;       // the tick's gain
@@ -459,10 +480,13 @@ struct GMiss {
     ulong side[2]; // what the lists of turns depend on (`last::side_key`): ours, theirs
     uint cell;
     int here;      // our lead there
+    uint rep;      // the miss that stands for it (`ones_same`), and what became of that one
+    ushort what;
+    short val;
 };
-static_assert(sizeof(GNode) == 16, "GNode");
+static_assert(sizeof(GNode) == 32, "GNode");
 static_assert(sizeof(GCell) == 16, "GCell");
-static_assert(sizeof(GMiss) == 56, "GMiss");
+static_assert(sizeof(GMiss) == 64, "GMiss");
 constant ushort C_HIT = 0, C_EVEN = 1, C_MISS = 2, C_CPU = 3, C_FULL = 4;
 
 inline ulong side_key(thread const GState& s, int seat) {
@@ -480,45 +504,7 @@ inline ulong side_key(thread const GState& s, int seat) {
     return k;
 }
 
-kernel void play_lines(constant GRules* worlds [[buffer(0)]],
-                  device const uchar* walls [[buffer(1)]],
-                  device const uchar* blocked [[buffer(2)]],
-                  device const uchar* los [[buffer(3)]],
-                  device GState* miss_states [[buffer(4)]],
-                  device const GSweep* sweeps [[buffer(5)]],
-                  device GFlight* miss_flights [[buffer(6)]],
-                  device const GNode* nodes [[buffer(16)]],
-                  device const uint* codes [[buffer(17)]],
-                  device const GLine* lines [[buffer(18)]],
-                  device const uint* cell_line [[buffer(19)]],
-                  device GCell* outs [[buffer(20)]],
-                  constant GWin* wins [[buffer(21)]],
-                  device const ulong* around [[buffer(22)]],
-                  device const uchar* reach [[buffer(23)]],
-                  device const uchar* legs [[buffer(24)]],
-                  device const ulong4* last_table [[buffer(25)]],
-                  device atomic_uint* n_miss [[buffer(26)]],
-                  device GMiss* misses [[buffer(27)]],
-                  device const GState* states [[buffer(28)]],
-                  device const GFlight* flights [[buffer(29)]],
-                  device const ulong4* near_table [[buffer(30)]],
-                  constant uint* lim [[buffer(15)]],
-                  uint gid [[thread_position_in_grid]]) {
-    // (lim: the last slot of the table of last ticks and of the one of longer games, the most
-    // misses there is room for, and 1 to look nothing up: a check of the keys)
-    device const GLine& ln = lines[cell_line[gid]];
-    uint n = ln.node;
-    device const GNode& q = nodes[n];
-    uint x = (q.world_x >> 8) & 1;
-    int d = (int)(q.world_x >> 9);
-    Ctx c;
-    c.R = &worlds[q.world_x & 127];
-    c.walls = walls;
-    c.blocked = blocked;
-    c.los = los;
-    c.sweeps = sweeps;
-    c.flights = flights + (ulong)n * GP;
-    device const GState& in = states[n];
+inline void load(thread Ctx& c, device const GState& in) {
     c.s.seed = 0;
     c.s.rng = 0;
     c.s.tick = in.tick;
@@ -541,6 +527,236 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     c.slam[0] = 0;
     c.slam[1] = 0;
     c.flags = 0;
+}
+
+// Each line's turn against every body of the other side.
+kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
+                        device const uchar* walls [[buffer(1)]],
+                        device const uchar* blocked [[buffer(2)]],
+                        device const uchar* los [[buffer(3)]],
+                        device const GSweep* sweeps [[buffer(5)]],
+                        device GBase* bases [[buffer(7)]],
+                        device const uint* base_line [[buffer(10)]],
+                        device const GNode* nodes [[buffer(16)]],
+                        device const uint* codes [[buffer(17)]],
+                        device const GLine* lines [[buffer(18)]],
+                        constant GWin* wins [[buffer(21)]],
+                        device const ulong* around [[buffer(22)]],
+                        device const uchar* reach [[buffer(23)]],
+                        device const uchar* legs [[buffer(24)]],
+                        device const GState* states [[buffer(28)]],
+                        device const GFlight* flights [[buffer(29)]],
+                        uint gid [[thread_position_in_grid]]) {
+    device const GLine& ln = lines[base_line[gid]];
+    device const GNode& q = nodes[ln.node];
+    uint x = (q.world_x >> 8) & 1;
+    int d = (int)(q.world_x >> 9);
+    // (z: the side the cells run over, 0 ours)
+    uint z = (ln.turn >> 31) != 0 ? 0 : 1, i = z == 0 ? x : 1 - x, o = 1 - i;
+    Ctx c;
+    c.R = &worlds[q.world_x & 127];
+    c.walls = walls;
+    c.blocked = blocked;
+    c.los = los;
+    c.sweeps = sweeps;
+    c.flights = flights + (ulong)ln.node * GP;
+    load(c, states[ln.node]);
+    uint t[2];
+    t[i] = codes[q.codes[z] + 2 * q.n[z] + gid - ln.base];
+    t[o] = codes[q.codes[1 - z] + (ln.turn & 0x7FFFFFFF)];
+    Turn t0 = decode(c, t[0]);
+    Turn t1 = decode(c, t[1]);
+    GBase b;
+    b.what = 2;
+    if (c.flags == 0) step(c, t0, t1, 0);
+    if (c.flags == 0 && !c.s.res_set) {
+        b.what = ((t[o] >> 4) & 15) >= 2 ? 1 : 0;
+        b.fx = b.mx = (short)c.s.f[i].px;
+        b.fy = b.my = (short)c.s.f[i].py;
+        b.ux = (short)c.s.f[o].px;
+        b.uy = (short)c.s.f[o].py;
+        Win W;
+        W.w = &wins[q.world_x & 127];
+        W.around = around;
+        W.reach = reach;
+        W.legs = legs;
+        WLook l;
+        look(c, W, d, l);
+        for (int k = 0; k <= d; k++) b.hit[k] = (uchar)imin_(l.s[o].hit[k], 255);
+        // a shot is aimed from where the move ended before the other's repulsor
+        uint a = t[o] >> 8;
+        if ((a & 7) >= 2 && c.R->atk_kind[(a >> 3) & 3] == 2) {
+            load(c, states[ln.node]);
+            t[o] &= 255;
+            t0 = decode(c, t[0]);
+            t1 = decode(c, t[1]);
+            step(c, t0, t1, 0);
+            b.mx = (short)c.s.f[i].px;
+            b.my = (short)c.s.f[i].py;
+            if (c.flags != 0) b.what = 2;
+        }
+    }
+    bases[gid] = b;
+}
+
+// What each turn of a line comes to, in one number.
+kernel void line_shots(constant GRules* worlds [[buffer(0)]],
+                       device const uchar* walls [[buffer(1)]],
+                       device const GBase* bases [[buffer(7)]],
+                       device ulong* kinds [[buffer(11)]],
+                       device const GNode* nodes [[buffer(16)]],
+                       device const uint* codes [[buffer(17)]],
+                       device const GLine* lines [[buffer(18)]],
+                       device const uint* cell_line [[buffer(19)]],
+                       constant GWin* wins [[buffer(21)]],
+                       device const uchar* legs [[buffer(24)]],
+                       uint gid [[thread_position_in_grid]]) {
+    device const GLine& ln = lines[cell_line[gid]];
+    device const GNode& q = nodes[ln.node];
+    int d = (int)(q.world_x >> 9);
+    uint z = (ln.turn >> 31) != 0 ? 0 : 1, run = gid - ln.first;
+    uint code = codes[q.codes[z] + run], body = codes[q.codes[z] + q.n[z] + run];
+    Ctx c;
+    c.R = &worlds[q.world_x & 127];
+    c.walls = walls;
+    uint a = code >> 8;
+    // (its body alone: 0)
+    ulong kind = (ulong)body << 3;
+    if ((a & 7) == 4 && c.R->atk_kind[(a >> 3) & 7] == 0) {
+        device const GBase& b = bases[ln.base + body];
+        Win W;
+        W.w = &wins[q.world_x & 127];
+        W.legs = legs;
+        Fl f = Fl{b.fx, b.fy, (int)((a >> 6) & 255) - 64 - b.mx, (int)((a >> 14) & 255) - 64 - b.my, 0, c.R->atk_bounces[(a >> 3) & 7]};
+        if (b.what == 2 || c.R->atk_range[(a >> 3) & 7] >= 0) {
+            kind = 1UL << 63 | run;
+        } else if (f.dx != 0 || f.dy != 0) {
+            // 1: it hits now, 2: it does nothing more, else by the tiles
+            kind |= 2;
+            Sum on = Sum{0, 0};
+            bool any = false;
+            for (int k = -1; k < d; k++) {
+                int2 at[7];
+                int n = 0;
+                int end = fl_tick(c, W, f, at, n);
+                if (end == 2) {
+                    kind = 1UL << 63 | run;
+                    any = false;
+                    break;
+                }
+                int far = k < 0 ? 0 : b.hit[k + 1];
+                if (k < 0 && b.what == 1) far = -1;
+                bool hit = false;
+                for (int m = 0; m < n; m++) {
+                    if (cheb(at[m].x, at[m].y, b.ux, b.uy) > far) continue;
+                    if (k < 0) {
+                        hit = true;
+                        break;
+                    }
+                    sat(on, W_SHOT, at[m], (ulong)k);
+                    any = true;
+                }
+                if (hit) {
+                    kind += -1;
+                    break;
+                }
+                if (end == 1) break;
+            }
+            if (any) kind = ((on.a ^ rotl(on.b, 23)) + body * 0x9E3779B97F4A7C15UL) >> 1 | 1UL << 62;
+        }
+    }
+    kinds[gid] = kind;
+}
+
+kernel void line_clear(device uint* slots [[buffer(13)]], uint gid [[thread_position_in_grid]]) {
+    slots[gid] = 0;
+}
+
+struct Counts {
+    atomic_uint n_miss, n_play;
+    uint groups[3];
+};
+
+// The first turn of each kind to get to the table stands for it.
+kernel void line_same(device const ulong* kinds [[buffer(11)]],
+                      device uint* stands [[buffer(12)]],
+                      device atomic_uint* slots [[buffer(13)]],
+                      device uint* to_play [[buffer(14)]],
+                      device const GLine* lines [[buffer(18)]],
+                      device const uint* cell_line [[buffer(19)]],
+                      device Counts& n [[buffer(26)]],
+                      uint gid [[thread_position_in_grid]]) {
+    device const GLine& ln = lines[cell_line[gid]];
+    ulong kind = kinds[gid];
+    ulong h = kind * 0x9E3779B97F4A7C15UL;
+    uint at = (uint)(h >> 32);
+    while (true) {
+        device atomic_uint& s = slots[ln.slots + (at & ln.mask)];
+        uint was = atomic_load_explicit(&s, memory_order_relaxed);
+        if (was == 0) {
+            if (atomic_compare_exchange_weak_explicit(&s, &was, gid + 1, memory_order_relaxed, memory_order_relaxed)) {
+                stands[gid] = gid;
+                to_play[atomic_fetch_add_explicit(&n.n_play, 1, memory_order_relaxed)] = gid;
+                return;
+            }
+            if (was == 0) continue;
+        }
+        if (kinds[was - 1] == kind) {
+            stands[gid] = was - 1;
+            return;
+        }
+        at++;
+    }
+}
+
+kernel void line_groups(device Counts& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
+    n.groups[0] = (atomic_load_explicit(&n.n_play, memory_order_relaxed) + 31) / 32;
+    n.groups[1] = 1;
+    n.groups[2] = 1;
+}
+
+kernel void play_lines(constant GRules* worlds [[buffer(0)]],
+                  device const uchar* walls [[buffer(1)]],
+                  device const uchar* blocked [[buffer(2)]],
+                  device const uchar* los [[buffer(3)]],
+                  device GState* miss_states [[buffer(4)]],
+                  device const GSweep* sweeps [[buffer(5)]],
+                  device GFlight* miss_flights [[buffer(6)]],
+                  device const GNode* nodes [[buffer(16)]],
+                  device const uint* codes [[buffer(17)]],
+                  device const GLine* lines [[buffer(18)]],
+                  device const uint* cell_line [[buffer(19)]],
+                  device GCell* outs [[buffer(20)]],
+                  constant GWin* wins [[buffer(21)]],
+                  device const ulong* around [[buffer(22)]],
+                  device const uchar* reach [[buffer(23)]],
+                  device const uchar* legs [[buffer(24)]],
+                  device const ulong4* last_table [[buffer(25)]],
+                  device const uint* to_play [[buffer(14)]],
+                  device Counts& count [[buffer(26)]],
+                  device GMiss* misses [[buffer(27)]],
+                  device const GState* states [[buffer(28)]],
+                  device const GFlight* flights [[buffer(29)]],
+                  device const ulong4* near_table [[buffer(30)]],
+                  constant uint* lim [[buffer(15)]],
+                  uint tid [[thread_position_in_grid]]) {
+    if (tid >= atomic_load_explicit(&count.n_play, memory_order_relaxed)) return;
+    uint gid = to_play[tid];
+    // (lim: the last slot of the table of last ticks and of the one of longer games, the most
+    // misses there is room for, and 1 to look nothing up: a check of the keys)
+    device const GLine& ln = lines[cell_line[gid]];
+    uint n = ln.node;
+    device const GNode& q = nodes[n];
+    uint x = (q.world_x >> 8) & 1;
+    int d = (int)(q.world_x >> 9);
+    Ctx c;
+    c.R = &worlds[q.world_x & 127];
+    c.walls = walls;
+    c.blocked = blocked;
+    c.los = los;
+    c.sweeps = sweeps;
+    c.flights = flights + (ulong)n * GP;
+    load(c, states[n]);
     GCell o;
     o.v = 0;
     o.floor[0] = 0;
@@ -597,7 +813,7 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         outs[gid] = o;
         return;
     }
-    uint m = atomic_fetch_add_explicit(n_miss, 1, memory_order_relaxed);
+    uint m = atomic_fetch_add_explicit(&count.n_miss, 1, memory_order_relaxed);
     if (m >= lim[2]) {
         o.what = C_FULL;
         outs[gid] = o;
@@ -613,6 +829,9 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     r.side[1] = side_key(c.s, 1 - x);
     r.cell = gid;
     r.here = here;
+    r.rep = m;
+    r.what = 0;
+    r.val = 0;
     misses[m] = r;
     device GState& to = miss_states[m];
     to.seed = 0;
@@ -648,6 +867,7 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         to.pad_avail[j] = c.s.pad_avail[j];
         to.pad_respawn[j] = c.s.pad_respawn[j];
     }
+    o.v = m;
     o.what = C_MISS;
     outs[gid] = o;
 }

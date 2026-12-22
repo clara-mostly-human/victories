@@ -24,7 +24,7 @@ use victris_engine::rules::AttackKind;
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 use victris_gpu::last::LastGpu;
-use victris_gpu::lines::{GWin, Line, Windows, CPU, FULL};
+use victris_gpu::lines::{GWin, Line, List, Miss, Windows, BACK, DONE, FULL, MISS, MIXED, SURE};
 
 /// How the work is split.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +44,10 @@ pub struct Plan {
     pub least: usize,
     /// misses a trip has room for
     pub misses: usize,
+    /// turns that come to the same are played once
+    pub fold: bool,
+    /// last ticks are worked out in the trip that meets them
+    pub chain: bool,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -82,6 +86,8 @@ pub struct Report {
     /// pairs whose worth was in the table, that took no game, that were not there, that the CPU
     /// had to play, that there was no room for
     pub kinds: [u64; 5],
+    /// pairs played, one for all that come to the same
+    pub played: u64,
     /// why the CPU had to: by the bits of the GPU's flags (`F_..` in step.metal; 10: while the key was made)
     pub why: [u64; 11],
     /// positions solved, and the small games on the way
@@ -90,6 +96,9 @@ pub struct Report {
     /// last ticks worked out by the GPU, and by the CPU
     pub ones: u64,
     pub ones_cpu: u64,
+    /// last ticks the GPU could not finish in the same trip: no list, no room, another reason;
+    /// and of those without a sure turn: the small game failed, too many turns, too many rounds
+    pub left: [u64; 6],
     /// positions the GPU could not hold
     pub whole: u64,
     /// lists of turns made
@@ -107,10 +116,12 @@ impl Report {
         self.cells += o.cells;
         (0..5).for_each(|k| self.kinds[k] += o.kinds[k]);
         (0..11).for_each(|k| self.why[k] += o.why[k]);
+        self.played += o.played;
         self.nodes += o.nodes;
         self.games += o.games;
         self.ones += o.ones;
         self.ones_cpu += o.ones_cpu;
+        (0..6).for_each(|k| self.left[k] += o.left[k]);
         self.whole += o.whole;
         self.lists += o.lists;
         self.lines_ms += o.lines_ms;
@@ -185,9 +196,8 @@ struct Node {
     /// its key from our seat, and from theirs
     key: u128,
     other: u128,
-    /// our turns and theirs: where their codes are, and how many
-    codes: [u32; 2],
-    len: [u32; 2],
+    /// our turns and theirs
+    turns: [List; 2],
     /// the turns in play, and for each its line: NAN not known yet, INFINITY waited for
     on: [Vec<u32>; 2],
     lines: [Vec<Vec<f64>>; 2],
@@ -239,7 +249,7 @@ struct Mill<'a> {
     alive: usize,
     by_key: ByKey<u32>,
     /// lists of turns with the GPU, by world and `turns_key`
-    lists: HashMap<(u32, u64), [u32; 2]>,
+    lists: HashMap<(u32, u64), List>,
     n_codes: usize,
     /// the turns that did best lately, by ticks left and side
     best: Vec<[u32; 2]>,
@@ -252,7 +262,6 @@ struct Mill<'a> {
     woken: Vec<u32>,
     n: Report,
     list: Vec<RawTurn>,
-    codes: Vec<u32>,
     sum: Vec<f64>,
 }
 
@@ -261,7 +270,7 @@ impl<'a> Mill<'a> {
         let mut gpu = LastGpu::open()?;
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
         gpu.make_room(4096, 1 << 22);
-        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: HashMap::new(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), n: Report::default(), list: Vec::new(), codes: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: HashMap::new(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -274,23 +283,21 @@ impl<'a> Mill<'a> {
         self.worlds.len() - 1
     }
 
-    /// A list of turns with the GPU: where, and how many.
-    fn list_of(&mut self, w: u32, e: &Engine, s: &State, seat: usize, r: u32) -> [u32; 2] {
+    /// A list of turns with the GPU.
+    fn list_of(&mut self, w: u32, e: &Engine, s: &State, seat: usize, r: u32) -> List {
         let k = (w, (self.h.turns_key)(e, s, seat, r));
         let had = self.lists.get(&k).copied();
         if let (Some(l), false) = (had, self.h.check) {
             return l;
         }
         (self.h.turns)(e, s, seat, r, &mut self.list);
-        self.codes.clear();
-        self.codes.extend(self.list.iter().map(|t| t.pack().expect("a turn with a code")));
         if let Some(l) = had {
-            assert_eq!(self.codes, self.gpu.codes(l[0] as usize, l[1] as usize), "a list of turns that is not what its key says: {s:?}");
+            let codes: Vec<u32> = self.list.iter().map(|t| t.pack().unwrap()).collect();
+            assert_eq!(codes, self.gpu.codes(l.at as usize, l.n as usize), "a list of turns that is not what its key says: {s:?}");
             return l;
         }
-        let l = [self.n_codes as u32, self.codes.len() as u32];
-        self.gpu.put_codes(self.n_codes, &self.codes);
-        self.n_codes += self.codes.len();
+        let l = self.gpu.put_list(e, self.n_codes, &self.list);
+        self.n_codes += l.room();
         self.lists.insert(k, l);
         self.n.lists += 1;
         l
@@ -303,19 +310,19 @@ impl<'a> Mill<'a> {
             self.nodes.push(None);
             self.nodes.len() as u32 - 1
         });
-        if !self.gpu.put_node(n, e, s, w, x, r - 1, [l[0][0], l[1][0]]) {
+        if !self.gpu.put_node(n, e, s, w, x, r - 1, l) {
             self.free.push(n);
             return None;
         }
         self.alive += 1;
-        self.nodes[n as usize] = Some(Box::new(Node { e, w, x, r, key: keys[0], other: keys[1], codes: [l[0][0], l[1][0]], len: [l[0][1], l[1][1]], on: Default::default(), lines: Default::default(), open: 0, up: Vec::new(), root: None }));
+        self.nodes[n as usize] = Some(Box::new(Node { e, w, x, r, key: keys[0], other: keys[1], turns: l, on: Default::default(), lines: Default::default(), open: 0, up: Vec::new(), root: None }));
         Some(n)
     }
 
     /// Puts a turn in play: its line is asked for.
     fn play(&mut self, n: u32, side: usize, turn: u32) {
         let q = self.nodes[n as usize].as_mut().unwrap();
-        let cells = q.len[1 - side];
+        let cells = q.turns[1 - side].n;
         q.on[side].push(turn);
         q.lines[side].push(vec![f64::NAN; cells as usize]);
         q.open += cells;
@@ -329,7 +336,7 @@ impl<'a> Mill<'a> {
     fn start(&mut self, n: u32, from: [Vec<u32>; 2]) {
         for side in 0..2 {
             let q = self.nodes[n as usize].as_ref().unwrap();
-            let l = self.gpu.codes(q.codes[side] as usize, q.len[side] as usize);
+            let l = self.gpu.codes(q.turns[side].at as usize, q.turns[side].n as usize);
             let find = |c: &u32| l.iter().position(|q| q == c).map(|i| i as u32);
             let mut on: Vec<u32> = from[side].iter().filter_map(find).collect();
             if on.is_empty() {
@@ -422,7 +429,7 @@ impl<'a> Mill<'a> {
             let (odds, sign) = if z == 0 { (&gy, 1.0) } else { (&gx, -1.0) };
             let sum = &mut self.sum;
             sum.clear();
-            sum.resize(q.len[z] as usize, 0.0);
+            sum.resize(q.turns[z].n as usize, 0.0);
             for (l, w) in q.lines[1 - z].iter().zip(odds).filter(|k| *k.1 > 1e-12) {
                 let w = sign * w;
                 sum.iter_mut().zip(l).for_each(|(s, c)| *s += w * c);
@@ -448,12 +455,12 @@ impl<'a> Mill<'a> {
         self.n.nodes += 1;
         for (z, odds) in [gx, gy].into_iter().enumerate() {
             let top = (0..odds.len()).max_by(|a, b| odds[*a].total_cmp(&odds[*b])).unwrap();
-            self.best[(q.r as usize).min(19)][z] = self.gpu.codes(q.codes[z] as usize, q.len[z] as usize)[q.on[z][top] as usize];
+            self.best[(q.r as usize).min(19)][z] = self.gpu.codes(q.turns[z].at as usize, q.turns[z].n as usize)[q.on[z][top] as usize];
         }
         self.know([q.key, q.other], v);
         if let Some(a) = &q.root {
             let mix = |z: usize, odds: &[f64]| {
-                let l = self.gpu.codes(q.codes[z] as usize, q.len[z] as usize);
+                let l = self.gpu.codes(q.turns[z].at as usize, q.turns[z].n as usize);
                 q.on[z].iter().zip(odds).filter(|k| *k.1 > 1e-9).map(|(i, w)| (RawTurn::unpack(l[*i as usize]), *w as f32)).collect()
             };
             let answer = Answer { v, xs: mix(0, gx), ys: mix(1, gy) };
@@ -486,7 +493,7 @@ impl<'a> Mill<'a> {
                     }
                     let l = self.asks[r].pop_front().unwrap();
                     let q = self.nodes[l.node as usize].as_ref().unwrap();
-                    lines.push(Line { node: l.node, theirs: l.side == 1, turn: q.on[l.side as usize][l.line as usize], cells: l.cells });
+                    lines.push(Line { node: l.node, theirs: l.side == 1, turn: q.on[l.side as usize][l.line as usize], cells: l.cells, bodies: q.turns[1 - l.side as usize].bodies });
                     cells += l.cells;
                     asked.push(l);
                 }
@@ -495,7 +502,7 @@ impl<'a> Mill<'a> {
                 break;
             }
             self.pending -= cells as usize;
-            self.gpu.send_lines(s, &lines, self.masks, self.p.misses, false)?;
+            self.gpu.send_lines(s, &lines, self.masks, self.p.misses, self.p.fold, self.p.chain, false)?;
             self.n.trips += 1;
             self.n.lines += lines.len() as u64;
             self.n.cells += cells as u64;
@@ -526,25 +533,18 @@ impl<'a> Mill<'a> {
     }
 
     fn lines_in(&mut self, s: usize, asked: Vec<Sent>, cells: u32) -> Result<(), String> {
-        /// a pair the table does not have
-        struct New {
-            up: Up,
-            miss: u32,
-            keys: [u128; 2],
-            side: [u64; 2],
-            here: i32,
-        }
-        let (mut news, mut by_hand): (Vec<New>, Vec<(Up, u32)>) = Default::default();
-        let mut starts = Vec::with_capacity(asked.len());
+        // (pairs that wait: which miss, and the cell)
+        let (mut news, mut by_hand): (Vec<(u32, Up)>, Vec<Up>) = Default::default();
         {
-            let (out, misses, of) = self.gpu.lines_back(s, cells, self.p.misses);
+            let back = self.gpu.lines_back(s, cells, self.p.misses);
+            self.n.played += back.played as u64;
             let mut first = 0;
             for l in &asked {
-                starts.push(first as u32);
                 let q = self.nodes[l.node as usize].as_mut().unwrap();
                 let line = &mut q.lines[l.side as usize][l.line as usize];
                 let (mut got, mut full) = (0, false);
-                for (k, (c, to)) in out[first..first + l.cells as usize].iter().zip(line.iter_mut()).enumerate() {
+                for (k, to) in line.iter_mut().enumerate() {
+                    let c = back.cell(first + k);
                     self.n.kinds[c.what as usize] += 1;
                     if !to.is_nan() {
                         continue;
@@ -552,12 +552,19 @@ impl<'a> Mill<'a> {
                     if let Some(v) = c.worth() {
                         *to = v;
                         got += 1;
-                    } else if c.what == CPU {
-                        *to = f64::INFINITY;
-                        (0..11).for_each(|k| self.n.why[k] += c.v >> k & 1);
-                        by_hand.push((Up { node: l.node, side: l.side, line: l.line, at: k as u32, g: 0 }, 0));
-                    } else if c.what == FULL {
+                        continue;
+                    }
+                    if c.what == FULL {
                         full = true;
+                        continue;
+                    }
+                    *to = f64::INFINITY;
+                    let up = Up { node: l.node, side: l.side, line: l.line, at: k as u32, g: c.g };
+                    if c.what == MISS {
+                        news.push((c.v as u32, up));
+                    } else {
+                        (0..11).for_each(|k| self.n.why[k] += c.v >> k & 1);
+                        by_hand.push(up);
                     }
                 }
                 q.open -= got;
@@ -570,39 +577,55 @@ impl<'a> Mill<'a> {
                 }
                 first += l.cells as usize;
             }
-            for (m, q) in misses.iter().enumerate() {
-                let i = of[q.cell as usize] as usize;
-                let l = &asked[i];
-                let at = q.cell - starts[i];
-                let to = &mut self.nodes[l.node as usize].as_mut().unwrap().lines[l.side as usize][l.line as usize][at as usize];
-                if !to.is_nan() {
-                    continue;
-                }
-                *to = f64::INFINITY;
-                news.push(New { up: Up { node: l.node, side: l.side, line: l.line, at, g: out[q.cell as usize].g }, miss: m as u32, keys: [q.key(), q.other()], side: q.side, here: q.here });
-            }
         }
-        // last ticks: each different one once
+        // each different game once
+        let misses: Vec<Miss> = self.gpu.lines_back(s, cells, self.p.misses).misses.to_vec();
         let (mut games, mut all, mut up): (Vec<One>, Vec<(u32, u32, usize, [u64; 2])>, Vec<(u32, Up)>) = Default::default();
         let mut met: ByKey<u32> = Default::default();
-        for a in &news {
-            let q = self.nodes[a.up.node as usize].as_ref().unwrap();
-            let (e, w, x, r) = (q.e, q.w, q.x, q.r);
-            if r == 2 {
-                let g = *met.entry(a.keys[0]).or_insert_with(|| {
-                    games.push(One { at: a.miss, e, x, key: a.keys[0], other: a.keys[1], here: a.here });
-                    all.push((a.miss, w, x, a.side));
-                    games.len() as u32 - 1
-                });
-                up.push((g, a.up));
-            } else if let Some(n) = self.by_key.get(&a.keys[0]) {
-                self.nodes[*n as usize].as_mut().unwrap().up.push(a.up);
-            } else {
-                let st = self.gpu.miss_state(s, a.miss as usize);
-                self.child(e, w, &st, x, r - 1, a.keys, a.up);
+        // (the game each miss went to)
+        let mut game_of = vec![NONE; misses.len()];
+        let mut sure = vec![f64::NAN; misses.len()];
+        for q in misses.iter().zip(0..).filter(|m| m.0.rep == m.1).map(|m| m.0) {
+            match (q.what, q.val) {
+                (BACK, 0x2000) => self.n.left[0] += 1,
+                (BACK, 0x4000) => self.n.left[1] += 1,
+                (BACK, _) => self.n.left[2] += 1,
+                (MIXED, k) => self.n.left[2 + k.clamp(1, 3) as usize] += 1,
+                _ => {}
             }
         }
-        for (u, _) in by_hand {
+        self.n.ones += misses.iter().zip(0..).filter(|m| m.0.rep == m.1 && (m.0.what == SURE || m.0.what == MIXED || m.0.what == DONE)).count() as u64;
+        for (m, a) in news {
+            let q = self.nodes[a.node as usize].as_ref().unwrap();
+            let (e, w, x, r) = (q.e, q.w, q.x, q.r);
+            let k = &misses[m as usize];
+            if r == 2 && k.what == MIXED {
+                // (all that wait for it name the same miss)
+                if sure[m as usize].is_nan() {
+                    let w = (self.h.last)(e, &self.gpu.miss_state(s, m as usize), x);
+                    self.n.ones_cpu += 1;
+                    self.h.ones.put(k.key(), w);
+                    self.h.ones.put(k.other(), Worth { v: -w.v, floor: [w.floor[1], w.floor[0]] });
+                    sure[m as usize] = w.v;
+                }
+                self.fill(a, sure[m as usize]);
+            } else if r == 2 {
+                if game_of[m as usize] == NONE {
+                    game_of[m as usize] = *met.entry(k.key()).or_insert_with(|| {
+                        games.push(One { at: m, e, x, key: k.key(), other: k.other(), here: k.here });
+                        all.push((m, w, x, k.side));
+                        games.len() as u32 - 1
+                    });
+                }
+                up.push((game_of[m as usize], a));
+            } else if let Some(n) = self.by_key.get(&k.key()) {
+                self.nodes[*n as usize].as_mut().unwrap().up.push(a);
+            } else {
+                let st = self.gpu.miss_state(s, m as usize);
+                self.child(e, w, &st, x, r - 1, [k.key(), k.other()], a);
+            }
+        }
+        for u in by_hand {
             self.play_by_hand(u);
         }
         if !games.is_empty() {
@@ -648,7 +671,7 @@ impl<'a> Mill<'a> {
         let at = if u.side == 0 { [stay, u.at] } else { [u.at, stay] };
         let mut pair = [RawTurn::IDLE; 2];
         for z in 0..2 {
-            pair[if z == 0 { x } else { 1 - x }] = RawTurn::unpack(self.gpu.codes(q.codes[z] as usize, q.len[z] as usize)[at[z] as usize]);
+            pair[if z == 0 { x } else { 1 - x }] = RawTurn::unpack(self.gpu.codes(q.turns[z].at as usize, q.turns[z].n as usize)[at[z] as usize]);
         }
         let mut s = self.gpu.node(u.node);
         let lead = |s: &State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
@@ -684,11 +707,9 @@ impl<'a> Mill<'a> {
 /// Runs `work` on every solve of the plan: each call goes on taking jobs until there are none
 /// left, and asks for worths through its `Pause`.
 pub fn run(p: &Plan, h: &Hooks, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
-    let mills: Vec<LastOnly> = (0..p.threads.max(1)).map(|_| LastOnly).collect();
     let mut sum = Report::default();
     let all: Vec<Result<Report, String>> = std::thread::scope(|scope| {
-        let all: Vec<_> = mills
-            .into_iter()
+        let all: Vec<_> = (0..p.threads.max(1))
             .map(|_| {
                 scope.spawn(move || {
                     class_of_work(p.qos);
@@ -703,7 +724,6 @@ pub fn run(p: &Plan, h: &Hooks, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report
     }
     Ok(sum)
 }
-struct LastOnly;
 
 fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
     let t0 = Instant::now();
@@ -783,6 +803,43 @@ mod tests {
     use crate::onetick::{tests::{positions, turns}, Cache, Worth};
     use victris_gpu::lines::{Line, CPU, EVEN, HIT, MISS};
 
+    /// How far `v` is from what our best mix holds in this game, or from what theirs gives away,
+    /// whichever is more.
+    fn bracket(g: &[i32], nr: usize, nc: usize, v: f64) -> f64 {
+        let low = *g.iter().min().unwrap() as f64;
+        let w = nr + nc + 1;
+        let mut t = vec![vec![0.0f64; w]; nr + 1];
+        for i in 0..nr {
+            (0..nc).for_each(|j| t[i][j] = g[i * nc + j] as f64 - low + 1.0);
+            t[i][nc + i] = 1.0;
+            t[i][w - 1] = 1.0;
+        }
+        (0..nc).for_each(|j| t[nr][j] = -1.0);
+        let mut basis: Vec<usize> = (nc..nc + nr).collect();
+        for go in 0..100_000 {
+            let on = (0..w - 1).filter(|j| t[nr][*j] < -1e-10);
+            let Some(en) = (if go < 200 { on.min_by(|a, b| t[nr][*a].total_cmp(&t[nr][*b])) } else { on.min() }) else { break };
+            let lv = (0..nr).filter(|i| t[*i][en] > 1e-10).min_by(|a, b| (t[*a][w - 1] / t[*a][en]).total_cmp(&(t[*b][w - 1] / t[*b][en])).then(basis[*a].cmp(&basis[*b]))).unwrap();
+            let p = t[lv][en];
+            t[lv].iter_mut().for_each(|c| *c /= p);
+            let row = t[lv].clone();
+            for i in (0..=nr).filter(|i| *i != lv) {
+                let f = t[i][en];
+                if f != 0.0 {
+                    t[i].iter_mut().zip(&row).for_each(|(c, r)| *c -= f * r);
+                }
+            }
+            basis[lv] = en;
+        }
+        let total = t[nr][w - 1];
+        let mut y = vec![0.0; nc];
+        (0..nr).filter(|i| basis[*i] < nc).for_each(|i| y[basis[i]] = t[i][w - 1] / total);
+        let x: Vec<f64> = (0..nr).map(|i| t[nr][nc + i] / total).collect();
+        let holds = (0..nc).map(|j| (0..nr).map(|i| x[i] * g[i * nc + j] as f64).sum::<f64>()).fold(f64::INFINITY, f64::min);
+        let gives = (0..nr).map(|i| (0..nc).map(|j| y[j] * g[i * nc + j] as f64).sum::<f64>()).fold(f64::NEG_INFINITY, f64::max);
+        (v - holds).abs().max((v - gives).abs())
+    }
+
     /// Whole lines from real positions, cell by cell: the tick's gain, where it leads, both
     /// keys, and what the tables say. Needs a GPU: cargo test --features gpu
     #[test]
@@ -800,44 +857,43 @@ mod tests {
         });
         let mut windows = Windows::default();
         let (mut cells, mut kinds, mut settled, mut found) = (0u64, [0u64; 5], 0u64, 0u64);
+        let mut played = [0u64; 2];
         for (turn, part) in all.chunks(40).enumerate() {
             let x = turn % 2;
             let d = [1, 2, 3, 7][turn / 2 % 4];
-            let (mut codes, mut lines, mut lists) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut n_codes, mut lines, mut lists) = (0, Vec::new(), Vec::new());
             for (n, (e, s)) in part.iter().enumerate() {
                 let win = Window::new(e);
                 let w = world(&mut gpu, &mut windows, e, &win).expect("a map the GPU holds");
                 let l = [turns(e, s, x), turns(e, s, 1 - x)];
                 let at = l.each_ref().map(|l| {
-                    let at = codes.len() as u32;
-                    codes.extend(l.iter().map(|t| t.pack().unwrap()));
-                    at
+                    let l = gpu.put_list(e, n_codes, l);
+                    n_codes += l.room();
+                    l
                 });
                 assert!(gpu.put_node(n as u32, e, s, w, x, d, at));
                 for k in 0..4usize {
                     let theirs = k % 2 == 1;
                     let own = &l[theirs as usize];
-                    lines.push(Line { node: n as u32, theirs, turn: (k * 7919 % own.len()) as u32, cells: l[!theirs as usize].len() as u32 });
+                    lines.push(Line { node: n as u32, theirs, turn: (k * 7919 % own.len()) as u32, cells: l[!theirs as usize].len() as u32, bodies: at[!theirs as usize].bodies });
                 }
                 lists.push(l);
             }
-            gpu.put_codes(0, &codes);
-            // (some of the answers are put in the tables between the two)
-            for keys_only in [true, false] {
+            // (some of the answers are put in the tables between the first two and the others)
+            for (fold, keys_only) in [(false, true), (true, true), (false, false), (true, false)] {
                 let most = 1 << 20;
-                let n = gpu.send_lines(0, &lines, masks, most, keys_only).unwrap();
+                let n = gpu.send_lines(0, &lines, masks, most, fold, false, keys_only).unwrap();
                 gpu.wait(0).unwrap();
-                let (out, misses, of) = gpu.lines_back(0, n, most);
-                let mut miss_of = vec![None; n as usize];
-                misses.iter().enumerate().for_each(|(m, q)| miss_of[q.cell as usize] = Some(m));
+                let back = gpu.lines_back(0, n, most);
+                let misses = back.misses;
+                played[fold as usize] += back.played as u64;
                 let mut first = 0;
-                for (i, l) in lines.iter().enumerate() {
+                for l in &lines {
                     let (e, s) = &part[l.node as usize];
                     let win = Window::new(e);
                     let lead = |s: &victris_engine::State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
                     for k in 0..l.cells as usize {
-                        let c = out[first + k];
-                        assert_eq!(of[first + k], i as u32);
+                        let c = back.cell(first + k);
                         let (a, b) = if l.theirs { (k, l.turn as usize) } else { (l.turn as usize, k) };
                         let mut pair = [victris_engine::turn::RawTurn::IDLE; 2];
                         pair[x] = lists[l.node as usize][0][a];
@@ -859,15 +915,16 @@ mod tests {
                         let want = win.settled(&st, x, &look);
                         let keys = [win.key_of(&st, x, &look).0, win.key_of(&st, 1 - x, &look).0];
                         if keys_only {
-                            let m = miss_of[first + k].expect("a miss");
+                            assert_eq!(c.what, MISS, "{what}");
+                            let m = c.v as usize;
                             let q = &misses[m];
-                            assert_eq!((c.what, [q.key(), q.other()]), (MISS, keys), "{what}");
+                            assert_eq!([q.key(), q.other()], keys, "{what}");
                             assert_eq!(q.here, lead(&st));
                             assert_eq!(q.side, [x, 1 - x].map(|i| victris_gpu::last::side_key(&st, i)));
                             let mut to = gpu.miss_state(0, m);
                             (to.seed, to.rng) = (st.seed, st.rng);
-                            assert!(victris_gpu::same_state(&to, &st), "{what}: {to:?} for {st:?}");
-                            if keys[0] % 3 == 0 {
+                            assert!(fold || victris_gpu::same_state(&to, &st), "{what}: {to:?} for {st:?}");
+                            if fold && keys[0] % 3 == 0 {
                                 let t = if d == 1 { &last } else { &near };
                                 t.put(keys[0], Worth { v: (keys[0] % 1000) as f64 / 7.0, floor: [-5, 9] });
                             }
@@ -889,7 +946,75 @@ mod tests {
                 }
             }
         }
-        eprintln!("{} positions, {cells} pairs: {kinds:?} (found, whole, missing, the CPU's), {settled} settled, {found} found", all.len());
+        // last ticks worked out in the same trip: once without the lists, then with them
+        let (mut sure, mut back_of) = ([0u64; 5], [0u64; 2]);
+        let (mut most, mut lost) = (0f64, 0u64);
+        for (e, s) in all.iter().step_by(9) {
+            let (last, near) = (Cache::new(16), Cache::new(4));
+            let masks = gpu.look_in(last.memory(), near.memory());
+            let win = Window::new(e);
+            let w = world(&mut gpu, &mut windows, e, &win).unwrap();
+            let l = [turns(e, s, 0), turns(e, s, 1)];
+            let at = [gpu.put_list(e, 0, &l[0]), gpu.put_list(e, 200_000, &l[1])];
+            gpu.put_node(0, e, s, w, 0, 1, at);
+            let lines: Vec<Line> = (0..3).map(|k| Line { node: 0, theirs: k % 2 == 1, turn: (k * 7) % at[k as usize % 2].n, cells: at[1 - k as usize % 2].n, bodies: at[1 - k as usize % 2].bodies }).collect();
+            for pass in 0..2 {
+                let n = gpu.send_lines(0, &lines, masks, 1 << 16, true, true, false).unwrap();
+                gpu.wait(0).unwrap();
+                let back = gpu.lines_back(0, n, 1 << 16);
+                let misses = back.misses.to_vec();
+                for k in 0..n as usize {
+                    let c = back.cell(k);
+                    sure[3] += (c.what == HIT) as u64;
+                    if c.what == MISS {
+                        let q = &misses[c.v as usize];
+                        assert_eq!(q.rep, c.v as u32);
+// (one key may stand for positions with lists of other names)
+                        assert!(q.what == MIXED || (q.what == victris_gpu::lines::BACK && q.val == 1 << 13), "{} {:x}", q.what, q.val);
+                    }
+                }
+                let one = crate::onetick::OneTick::new(e);
+                let mut need = Vec::new();
+                for (m, q) in misses.iter().enumerate().filter(|m| m.1.rep as usize == m.0) {
+                    let st = gpu.miss_state(0, m);
+                    let (mut a, mut b) = (turns(e, &st, 0), turns(e, &st, 1));
+                    let (floor, ceiling) = one.play(&st, 0, &mut a, &mut b).bounds();
+                    if q.what == MIXED {
+                        assert!(floor < ceiling);
+                        sure[1] += 1;
+                    } else if q.what == DONE {
+                        assert!(floor < ceiling);
+                        let gains = one.play(&st, 0, &mut turns(e, &st, 0), &mut turns(e, &st, 1));
+                        let (n, m) = (gains.rows.len(), gains.cols.len());
+                        let v = f64::from_bits(q.side[0]);
+                        most = most.max(bracket(&gains.gains(), n, m, v));
+                        for (k, sign) in [(q.key(), 1.0), (q.other(), -1.0)] {
+                            // (another key can have taken its slot)
+                            let Some(w) = last.get(k) else { lost += 1; continue };
+                            assert_eq!((w.v, w.floor), (v * sign, if sign > 0.0 { [floor, -ceiling] } else { [-ceiling, floor] }));
+                        }
+                        sure[4] += 1;
+                    } else if q.what == SURE {
+                        assert_eq!((floor, ceiling), (q.val as i32, q.val as i32));
+                        for (k, v) in [(q.key(), q.val as i32), (q.other(), -q.val as i32)] {
+                            let Some(w) = last.get(k) else { lost += 1; continue };
+                            assert_eq!((w.v, w.floor), (v as f64, [v, -v]));
+                        }
+                        sure[0] += 1;
+                    } else {
+                        sure[2] += 1;
+                        need.push((m as u32, w, 0, q.side));
+                    }
+                }
+                let mut held = Vec::new();
+                gpu.send_games(0, &need, &|_| e, &|e, s, seat, l| *l = turns(e, s, seat), &mut held).unwrap();
+                gpu.wait(0).unwrap();
+                back_of[pass] += need.len() as u64;
+            }
+        }
+        eprintln!("last ticks in the same trip: {sure:?} (sure, mixed, sent back for a list, found, mixed and done), farthest from the worth {most:e}, {lost} overwritten, sent back on each pass {back_of:?}");
+        assert!(back_of[1] * 10 < back_of[0] && sure[0] > 1000 && sure[4] > 100 && most < 1e-6 && lost * 20 < sure[0]);
+        eprintln!("{} positions, {cells} pairs: {kinds:?} (found, whole, missing, the CPU's), {settled} settled, {found} found; played {played:?} (each, one of a kind)", all.len());
         assert!(kinds[CPU as usize] * 20 < cells && settled > 1000 && found > 1000);
     }
 }

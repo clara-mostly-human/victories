@@ -3452,7 +3452,7 @@ fn main() {
                             }
                         }
                     }
-                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: max };
+                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last, kill: Default::default(), near, depth: max };
                     let (n, bad) = list_check(&mut c, &s, max);
                     assert!(!c.stop);
                     LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3705,6 +3705,8 @@ fn main() {
                     most: num("--mill-most", 262144.0) as usize,
                     least: num("--mill-least", 65536.0) as usize,
                     misses: num("--mill-misses", 32768.0) as usize,
+                    fold: num("--mill-fold", 1.0) > 0.0,
+                    chain: num("--mill-chain", 1.0) > 0.0,
                     stack: plan.stack,
                 };
                 let one = |e: &'static Engine, s: &State, x: usize| {
@@ -3740,7 +3742,7 @@ fn main() {
                 });
                 let wall = t0.elapsed().as_secs_f64();
                 eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms,
-                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
+                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
                     "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));
             }
         } else if feeds {

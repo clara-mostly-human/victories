@@ -18,6 +18,8 @@ struct GGame {
     uint turns[2];
     uint first[2];  // the threads of its turns start here
     uint state;     // which of the states and flights
+    uint nt1;       // how many turns are theirs
+    uint pad[3];
 };
 struct GBody {
     uint code;     // the turn (`RawTurn::pack`)
@@ -39,7 +41,7 @@ struct GBounds {
     atomic_uint flags;
     uint pad;
 };
-static_assert(sizeof(GGame) == 48, "GGame");
+static_assert(sizeof(GGame) == 64, "GGame");
 static_assert(sizeof(GBody) == 8, "GBody");
 static_assert(sizeof(GTurn) == 8, "GTurn");
 static_assert(sizeof(GEnd) == 12, "GEnd");
@@ -59,6 +61,7 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
                         device GBounds* bounds [[buffer(14)]],
                         uint gid [[thread_position_in_grid]]) {
     uint g = pair_game[gid];
+    if (g == 0xFFFFFFFF) return;
     device const GGame& q = games[g];
     uint x = (q.world_x >> 8) & 1;
     uint at = gid - q.ends;
@@ -141,6 +144,7 @@ kernel void last_shots(constant GRules* worlds [[buffer(0)]],
                        device GBounds* bounds [[buffer(14)]],
                        device const uint* turn_game [[buffer(15)]],
                        uint gid [[thread_position_in_grid]]) {
+    if (turn_game[gid] == 0xFFFFFFFF) return;
     // (whose turn it is in bit 31: 0 ours, 1 theirs)
     uint g = turn_game[gid] & 0x7FFFFFFF, z = turn_game[gid] >> 31;
     device const GGame& q = games[g];
@@ -195,9 +199,12 @@ kernel void last_bounds(constant GRules* worlds [[buffer(0)]],
                         device const uint2* hits [[buffer(12)]],
                         device const uint2* any [[buffer(13)]],
                         device GBounds* bounds [[buffer(14)]],
-                        device const uint* turn_game [[buffer(15)]],
+                        device uint* turn_game [[buffer(15)]],
                         uint gid [[thread_position_in_grid]]) {
+    if (turn_game[gid] == 0xFFFFFFFF) return;
     uint g = turn_game[gid] & 0x7FFFFFFF, z = turn_game[gid] >> 31;
+    // (from here on it holds what the turn is sure of; the smallest number: it is none)
+    turn_game[gid] = 0x80000000;
     device const GGame& q = games[g];
     device const GTurn& t = turns[q.turns[z] + gid - q.first[z]];
     uint2 mask = hits[gid];
@@ -220,6 +227,7 @@ kernel void last_bounds(constant GRules* worlds [[buffer(0)]],
         if ((back[o][own >> 5] >> (own & 31)) & 1) me = imax_(me - hurt[(end.powered >> (1 - z)) & 1], 0);
         worst = imin_(worst, imax_(me, 0) - imax_(you, 0));
     }
+    turn_game[gid] = (uint)worst;
     if (z == 0) {
         atomic_fetch_max_explicit(&bounds[g].floor, worst, memory_order_relaxed);
     } else {

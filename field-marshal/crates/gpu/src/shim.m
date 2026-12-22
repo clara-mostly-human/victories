@@ -165,10 +165,11 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // The last-tick games (`last.metal`): each batch runs its kernels one after another over the
 // same buffers. The kernels are compiled once for all the queues that use them.
 
-#define NBUF2 31
+// (31 of them can be bound at a time)
+#define NBUF2 48
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || w >= 28; }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31); }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -267,7 +268,7 @@ int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        for (int w = 0; w < NBUF2; w++) {
+        for (int w = 0; w < 31; w++) {
             int s = shared_buf2(w) ? 0 : slot;
             if (!g->bufs[s][w]) vlast_buf(p, slot, w, 16);
             [enc setBuffer:g->bufs[s][w] offset:0 atIndex:w];
@@ -275,8 +276,20 @@ int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
         for (int k = 0; k < runs; k++) {
             uint32_t which = what[2 * k], n = what[2 * k + 1];
             if (n == 0) continue;
+            // (from here on another buffer in this place)
+            if (which >> 31) {
+                int s = shared_buf2(n) ? 0 : slot;
+                if (!g->bufs[s][n]) vlast_buf(p, slot, n, 16);
+                [enc setBuffer:g->bufs[s][n] offset:0 atIndex:which & 0xFF];
+                continue;
+            }
             id<MTLComputePipelineState> pso = g->psos[which];
             [enc setComputePipelineState:pso];
+            // (as many groups of 32 as a kernel before it has written down)
+            if (n >> 24 == 0xFF) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:g->bufs[slot][26] indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                continue;
+            }
             NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
             [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         }

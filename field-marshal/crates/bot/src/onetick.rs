@@ -285,8 +285,8 @@ impl<'a> OneTick<'a> {
 /// each turn's shot takes from each body of the other side.
 pub struct Tick {
     /// the body of each of our turns, and of theirs
-    rows: Vec<u32>,
-    cols: Vec<u32>,
+    pub(crate) rows: Vec<u32>,
+    pub(crate) cols: Vec<u32>,
     /// bodies: ours, theirs
     nb: [usize; 2],
     /// hp of both after the tick before this tick's shots, for each of our bodies against each

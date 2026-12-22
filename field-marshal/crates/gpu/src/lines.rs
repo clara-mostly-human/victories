@@ -19,12 +19,25 @@ const B_AROUND: i32 = 22;
 const B_REACH: i32 = 23;
 const B_LEGS: i32 = 24;
 const B_LAST: i32 = 25;
-const B_N_MISS: i32 = 26;
+const B_COUNT: i32 = 26;
 const B_MISSES: i32 = 27;
 const B_STATES: i32 = 28;
 const B_FLIGHTS: i32 = 29;
 const B_NEAR: i32 = 30;
+const B_BASES: i32 = 7;
+const B_BASE_LINE: i32 = 10;
+const B_KINDS: i32 = 11;
+const B_STANDS: i32 = 12;
+const B_SLOTS: i32 = 13;
+const B_TO_PLAY: i32 = 14;
 const K_LINES: u32 = 3;
+const K_BODIES: u32 = 4;
+const K_SHOTS: u32 = 5;
+const K_CLEAR: u32 = 6;
+const K_SAME: u32 = 7;
+const K_GROUPS: u32 = 8;
+/// bytes of a `GBase`
+const BASE: usize = 30;
 
 /// `marshal::window::Window` for the GPU.
 #[repr(C)]
@@ -54,6 +67,8 @@ struct GNode {
     world_x: u32,
     pad: u32,
     codes: [u32; 2],
+    n: [u32; 2],
+    nb: [u32; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -61,14 +76,26 @@ struct GLine {
     node: u32,
     first: u32,
     turn: u32,
-    pad: u32,
+    base: u32,
+    slots: u32,
+    mask: u32,
+    pad: [u32; 2],
+}
+
+/// A list of turns kept with the GPU: where, how many, and on how many bodies.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct List {
+    pub at: u32,
+    pub n: u32,
+    pub bodies: u32,
 }
 
 /// What became of one pair of turns.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Cell {
-    /// the worth of the ticks after it: an f64's bits (`HIT`) or a whole number (`EVEN`)
+    /// the worth of the ticks after it: an f64's bits (`HIT`) or a whole number (`EVEN`); which
+    /// of the misses it is (`MISS`)
     pub v: u64,
     /// the tick's gain
     pub g: i16,
@@ -83,6 +110,13 @@ pub const MISS: u16 = 2;
 pub const CPU: u16 = 3;
 /// a miss there was no more room for: ask again
 pub const FULL: u16 = 4;
+
+impl List {
+    /// the codes it takes
+    pub fn room(&self) -> usize {
+        (2 * self.n + self.bodies) as usize
+    }
+}
 
 impl Cell {
     /// The worth of the pair, if it was found.
@@ -107,7 +141,20 @@ pub struct Miss {
     pub cell: u32,
     /// our hp lead there
     pub here: i32,
+    /// the miss that stands for all like it, and what became of that one: `OPEN` and so on
+    /// (`send_lines` with `chain`; the cells that wait for it name it)
+    pub rep: u32,
+    pub what: u16,
+    pub val: i16,
 }
+/// a miss: not a last tick; worked out in the same trip; so, but for a game neither side has a
+/// sure turn in; or it could not be (`LastGpu::send_games` can)
+pub const OPEN: u16 = 0;
+pub const SURE: u16 = 1;
+pub const MIXED: u16 = 2;
+pub const BACK: u16 = 3;
+/// worked out all the same: its worth is an f64 (`side[0]`)
+pub const DONE: u16 = 4;
 impl Miss {
     pub fn key(&self) -> u128 {
         (self.k[0] as u128) << 64 | self.k[1] as u128
@@ -126,6 +173,24 @@ pub struct Line {
     pub theirs: bool,
     pub turn: u32,
     pub cells: u32,
+    /// and the bodies they are on
+    pub bodies: u32,
+}
+
+/// What a trip brought.
+pub struct Back<'a> {
+    /// a cell is `cells[stands[i]]`: the pair played for all that come to the same
+    cells: &'a [Cell],
+    stands: &'a [u32],
+    pub misses: &'a [Miss],
+    /// pairs played
+    pub played: u32,
+}
+impl Back<'_> {
+    #[inline]
+    pub fn cell(&self, i: usize) -> &Cell {
+        &self.cells[self.stands[i] as usize]
+    }
 }
 
 /// What the windows of the maps come to, side by side.
@@ -159,13 +224,13 @@ impl LastGpu {
         self.send(B_LEGS, legs);
     }
 
-    /// Puts a position at `n`, `d` ticks left after the pairs to be played, with its turns'
-    /// codes at `codes`. False: it does not fit.
-    pub fn put_node(&mut self, n: u32, e: &Engine, s: &State, w: u32, x: usize, d: u32, codes: [u32; 2]) -> bool {
+    /// Puts a position at `n`, `d` ticks left after the pairs to be played, with its turns in
+    /// `l`. False: it does not fit.
+    pub fn put_node(&mut self, n: u32, e: &Engine, s: &State, w: u32, x: usize, d: u32, l: [List; 2]) -> bool {
         let n = n as usize;
         let st = &mut self.buf_of::<GState>(0, B_STATES, n + 1)[n];
         let fl = &mut self.buf_of::<GFlight>(0, B_FLIGHTS, (n + 1) * GP)[n * GP..];
-        self.buf_of::<GNode>(0, B_NODES, n + 1)[n] = GNode { world_x: w | (x as u32) << 8 | d << 9, pad: 0, codes };
+        self.buf_of::<GNode>(0, B_NODES, n + 1)[n] = GNode { world_x: w | (x as u32) << 8 | d << 9, pad: 0, codes: l.map(|l| l.at), n: l.map(|l| l.n), nb: l.map(|l| l.bodies) };
         pack(e, s, st, fl)
     }
     /// The position at `n`.
@@ -179,46 +244,88 @@ impl LastGpu {
         self.buf_of::<GNode>(0, B_NODES, nodes);
         self.buf_of::<u32>(0, B_CODES, codes);
     }
-    pub fn put_codes(&mut self, at: usize, codes: &[u32]) {
-        self.buf_of::<u32>(0, B_CODES, at + codes.len())[at..].copy_from_slice(codes);
+    /// Keeps a list of turns from `at` on; it takes `List::room` codes there.
+    pub fn put_list(&mut self, e: &Engine, at: usize, turns: &[RawTurn]) -> List {
+        let mut bodies: Vec<u32> = Vec::with_capacity(64);
+        let mut l: Vec<u32> = Vec::with_capacity(2 * turns.len() + 64);
+        l.extend(turns.iter().map(|t| t.pack().expect("a turn with a code")));
+        for (t, i) in turns.iter().zip(0..turns.len()) {
+            let gun = matches!(t.attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }));
+            let body = if gun { l[i] & 255 } else { l[i] };
+            // (a move's shots come one after another)
+            let b = bodies.iter().rposition(|b| *b == body).unwrap_or_else(|| {
+                bodies.push(body);
+                bodies.len() - 1
+            });
+            l.push(b as u32);
+        }
+        l.extend(&bodies);
+        self.buf_of::<u32>(0, B_CODES, at + l.len())[at..].copy_from_slice(&l);
+        List { at: at as u32, n: turns.len() as u32, bodies: bodies.len() as u32 }
     }
-
     pub fn codes(&self, at: usize, n: usize) -> &[u32] {
         &self.buf_of::<u32>(0, B_CODES, at + n)[at..]
     }
 
     /// Plays the lines; `masks` are the tables' last slots, `most` the most misses to write
-    /// down. `keys_only`: nothing is looked up, so every pair that does not end the game is a
-    /// miss (a check).
-    pub fn send_lines(&mut self, slot: usize, lines: &[Line], masks: [u32; 2], most: usize, keys_only: bool) -> Result<u32, String> {
+    /// down. `fold`: turns that come to the same are played once. `chain`: the last ticks that
+    /// are not in the table are worked out as well. `keys_only`: nothing is looked
+    /// up, so every pair that does not end the game is a miss (a check).
+    pub fn send_lines(&mut self, slot: usize, lines: &[Line], masks: [u32; 2], most: usize, fold: bool, chain: bool, keys_only: bool) -> Result<u32, String> {
         let out = self.buf_of::<GLine>(slot, B_LINES, lines.len());
-        let mut n = 0;
+        let (mut n, mut nb, mut slots) = (0, 0, 0);
         for (l, o) in lines.iter().zip(out) {
-            *o = GLine { node: l.node, first: n, turn: l.turn | (l.theirs as u32) << 31, pad: 0 };
+            let room = (l.cells + l.cells / 2).next_power_of_two();
+            *o = GLine { node: l.node, first: n, turn: l.turn | (l.theirs as u32) << 31, base: nb, slots, mask: room - 1, pad: [0; 2] };
             n += l.cells;
+            nb += l.bodies;
+            slots += room;
         }
         let of = self.buf_of::<u32>(slot, B_CELL_LINE, n as usize);
-        let mut at = 0;
+        let of_base = self.buf_of::<u32>(slot, B_BASE_LINE, nb as usize);
+        let (mut at, mut bt) = (0, 0);
         for (i, l) in lines.iter().enumerate() {
             of[at..at + l.cells as usize].fill(i as u32);
+            of_base[bt..bt + l.bodies as usize].fill(i as u32);
             at += l.cells as usize;
+            bt += l.bodies as usize;
         }
         self.buf_of::<Cell>(slot, B_CELLS, n as usize);
         let most = most.min(n as usize);
         self.buf_of::<Miss>(slot, B_MISSES, most);
         self.buf_of::<GState>(slot, B_MISS_STATES, most);
         self.buf_of::<GFlight>(slot, B_MISS_FLIGHTS, most * GP);
-        self.buf_of::<u32>(slot, B_N_MISS, 1)[0] = 0;
         self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, keys_only as u32]);
-        self.commit(slot, &[K_LINES, n])?;
+        let stands = self.buf_of::<u32>(slot, B_STANDS, n as usize);
+        let to_play = self.buf_of::<u32>(slot, B_TO_PLAY, n as usize);
+        let count = self.buf_of::<u32>(slot, B_COUNT, 32);
+        count.fill(0);
+        let mut runs = Vec::new();
+        if fold {
+            self.buf_of::<u8>(slot, B_BASES, nb as usize * BASE);
+            self.buf_of::<u64>(slot, B_KINDS, n as usize);
+            self.buf_of::<u32>(slot, B_SLOTS, slots as usize);
+            runs.extend([K_BODIES, nb, K_SHOTS, n, K_CLEAR, slots, K_SAME, n, K_GROUPS, 1, K_LINES, 0xFF << 24 | 8]);
+        } else {
+            for i in 0..n {
+                (stands[i as usize], to_play[i as usize]) = (i, i);
+            }
+            count[1] = n;
+            runs.extend([K_LINES, n]);
+        }
+        if chain {
+            let more = self.chain(slot, most);
+            runs.extend(more);
+        }
+        self.commit(slot, &runs)?;
         Ok(n)
     }
 
-    /// The cells and misses of a slot whose lines are done (`cells` as `send_lines` gave it), and
-    /// the line of each cell.
-    pub fn lines_back(&self, slot: usize, cells: u32, most: usize) -> (&[Cell], &[Miss], &[u32]) {
-        let n = (self.buf_of::<u32>(slot, B_N_MISS, 1)[0] as usize).min(most.min(cells as usize));
-        (self.buf_of::<Cell>(slot, B_CELLS, cells as usize), self.buf_of::<Miss>(slot, B_MISSES, n), self.buf_of::<u32>(slot, B_CELL_LINE, cells as usize))
+    /// What a slot whose lines are done brought (`cells` as `send_lines` gave it).
+    pub fn lines_back(&self, slot: usize, cells: u32, most: usize) -> Back<'_> {
+        let count = self.buf_of::<u32>(slot, B_COUNT, 5);
+        let n = (count[0] as usize).min(most.min(cells as usize));
+        Back { cells: self.buf_of(slot, B_CELLS, cells as usize), stands: self.buf_of(slot, B_STANDS, cells as usize), misses: self.buf_of(slot, B_MISSES, n), played: count[1] }
     }
     /// The position of a miss.
     pub fn miss_state(&self, slot: usize, m: usize) -> State {
