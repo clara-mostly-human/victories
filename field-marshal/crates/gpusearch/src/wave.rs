@@ -18,7 +18,9 @@ pub(crate) const WAVE_BITS: usize = 13;
 const ACT_STEP: usize = 8;
 const NODE_BITS: u32 = 23;
 const KIDS: usize = 4;
-const STEPS: usize = 8;
+/// Steps in which positions with several lines are gone through, at most, and all steps that find their own number of items.
+pub(crate) const LEVELS: usize = 32;
+pub(crate) const STEPS: usize = 8 + LEVELS;
 /// The Neural Engine's places, the boards of each, and how many of them a wave fills or empties at most.
 pub const PLACES: usize = 32;
 pub const PLACE_VIEWS: usize = 512;
@@ -42,7 +44,7 @@ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub spare: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WCount {
@@ -51,14 +53,14 @@ pub struct WCount {
     pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
     pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
     pub now: u32, pub begun: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub away: u32, pub may: u32, pub gone: u32,
-    pub items: u32, pub head: u32, pub tail: u32, pub busy: u32, pub args: [[u32; 3]; STEPS],
+    pub items: u32, pub reach: u32, pub spare: [u32; 2], pub args: [[u32; 3]; STEPS],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
 
 impl WAsk {
-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
+    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, spare: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
 }
 /// A board with the Neural Engine.
 #[repr(C)]
@@ -226,6 +228,8 @@ impl<C: Sea> Waves<C> {
 
     /// Hands a wave over and pays for it out of its part of the GPU's time, as much as the last ones took.
     fn send(&mut self, ask: &WAsk, plant: bool) {
+        // (the levels the last waves went down to, and some more: a step with nothing to do costs a little too. The GPU may write there.)
+        let ask = &WAsk { levels: (unsafe { std::ptr::read_volatile(&self.sea.store().count.reach) } + 5).clamp(10, LEVELS as u32), ..*ask };
         self.sea.go(ask, plant);
         self.out += 1;
         self.began.push_back(Instant::now());

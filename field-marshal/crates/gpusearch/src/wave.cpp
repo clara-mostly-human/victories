@@ -198,9 +198,10 @@ void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, const GAims*
         return;
     }
     answers(t, y, how);
-    // (as many SIMD groups as there are threads: those that find nothing wait for the first one)
-    if (how[1] < 2) wave_split(t, 0, 0);
-    else each(how[1], how, [&](uint i) { wave_split(t, i, 0); });
+    wave_open(t);
+    WAsk one = *a;
+    Wave l = wave_at(at, &one);
+    for (one.level = 0; one.level < one.levels; one.level++) each(N.args[A_SPLIT + one.level][0], how, [&](uint i) { wave_split(l, i, 0); });
     each(32 * N.args[A_WALK][0], how, [&](uint i) { wave_walk(t, i); });
     each(N.args[A_LISTS][0], how, [&](uint i) { wave_lists(t, c, *aim, i); });
     each(32 * N.args[A_LEAF][0], how, [&](uint i) {

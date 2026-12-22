@@ -39,7 +39,10 @@ kernel void w_plant(SEA) {
     t.leaf_pos[0] = pos[0];
     t.leaf_row[0] = 0;
 }
-// thread groups of one SIMD group each, as many as the hand-over says: the first begins the wave, then all take from the queue
+kernel void w_open(SEA) {
+    WAVE;
+    wave_open(t);
+}
 kernel void w_split(SEA, uint g [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
     WAVE;
     wave_split(t, g, m);

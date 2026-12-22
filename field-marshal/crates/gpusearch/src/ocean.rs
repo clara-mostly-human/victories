@@ -1,5 +1,5 @@
-//! The search in waves on the GPU of a Mac: `wave::Sea` with the kernels of `wave.metal`. A wave is one hand-over of eight
-//! steps, each over as many items as the steps before it found, so nobody but the GPU has to know how many there are.
+//! The search in waves on the GPU of a Mac: `wave::Sea` with the kernels of `wave.metal`. A wave is one hand-over of
+//! some twenty steps, each over as many items as the steps before it found, so nobody but the GPU has to know how many there are.
 
 use crate::flow::Lost;
 use crate::gather::{Gather, Gathering};
@@ -16,12 +16,11 @@ use victris_engine::pvnet::PvNet;
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
 /// What `gather.metal` builds on: all but the steps of a wave.
 const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
-const NAMES: [&str; 14] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend"];
+const NAMES: [&str; 15] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open"];
 const PLANT: i32 = 8;
 const READ: i32 = 9;
 const BEAT: i32 = 10;
-/// SIMD groups that share the positions with several lines among them. More than the GPU runs at once are of no use.
-const SPLITS: u32 = 96;
+const OPEN: i32 = 14;
 
 /// A step of a wave, for `gm_wave` in `shim.m`.
 #[repr(C)]
@@ -41,11 +40,12 @@ fn step(kernel: i32, at: usize) -> Step {
 }
 /// The steps of a wave with a name for each.
 fn wave_steps() -> Vec<(String, Step)> {
-    let splits = std::env::var("GPUSEARCH_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(SPLITS);
-    let mut s = vec![Step { kernel: 0, args: -1, level: 0, groups: [splits, 1, 1], threads: [32, 1, 1] }];
+    let one = Step { kernel: OPEN, args: -1, level: 0, groups: [1; 3], threads: [1; 3] };
+    // (the levels stand behind the seven others in `WCount::args`)
+    let mut s: Vec<Step> = std::iter::once(one).chain((0..LEVELS).map(|l| Step { level: l as u32, ..step(0, STEPS - LEVELS + l) })).collect();
     // (walk, lists, leaf, the network's three, back: as they come in `NAMES` and in `WCount::args`)
     s.extend((0..7).map(|k| step(1 + k as i32, k)));
-    s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string(), s)).collect()
+    s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string() + &if s.kernel == 0 { format!(" {}", s.level) } else { String::new() }, s)).collect()
 }
 /// The first `n` places of the Neural Engine that a hand-over names, a thread a board.
 fn places(kernel: &str, n: u32) -> Step {
@@ -327,7 +327,7 @@ impl Sea for Ocean {
     fn aims(&mut self) -> &mut GAims { &mut self.maps[self.now].aim[0] }
     fn go(&mut self, ask: &WAsk, plant: bool) {
         let mut ask = self.numbered(ask);
-        let mut steps: Vec<Step> = if plant { self.plant.clone() } else { self.wave.iter().map(|s| s.1).collect() };
+        let mut steps: Vec<Step> = if plant { self.plant.clone() } else { self.wave.iter().map(|s| s.1).filter(|s| s.level < ask.levels).collect() };
         if let Some(n) = &mut self.nine {
             if !plant {
                 let lines = self.nodes[ask.root as usize].n;
