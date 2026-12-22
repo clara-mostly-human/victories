@@ -54,6 +54,7 @@ put its token in `bots/<name>`, add it to `fleet/bots.json` with `"managed": tru
 | `com.victris.fleet-online` | Offline watchdog and load guard. Asks the ladder once a minute whether each bot with `expect_online` is online. After two minutes offline it writes an `ALERT` line to `logs/fleet-alerts.log`, shows a Mac notification, and repeats every 15 minutes until a `RECOVERED` line. Read-only. |
 | `com.victris.fleet-collector` | Replay collector, see below. |
 | `com.victris.fleet-watch` | Every 5 minutes: loads new games from bot logs into the store, and kills a managed bot that has been silent for 20 minutes so its supervisor restarts it. Once a day it writes a snapshot of the store to `data/backup/` (the newest seven are kept) and compresses tick logs of managed bots that are more than two days old. |
+| `com.victris.fleet-cores` | The core router (`fleet cores`), see below. It runs from a copy of its own, `data/bin/fleet-cores`. |
 | `com.victris.<bot>` | Supervisor of one managed bot (`fleet run <bot>`). |
 
 **Live bots come first.** The M4 has four fast cores and each live bot needs one, so everything
@@ -178,6 +179,54 @@ To test a change to the gateway without touching the ladder: `fleet mock-ladder`
 stand-in ladder (slow sockets, dropped connections, quota and label refusals on request)
 and `fleet mock-engine` a stand-in bot process; run them in a throwaway root with
 `VICTRIS_ROOT`.
+
+## The core router
+
+A search can use up to three of the Mac's four fast cores, and up to five bots search at once.
+`fleet cores` decides who gets the spare ones. At the start of each move a bot says what it sees,
+starts searching on one core at once, and the router ranks all bots and answers with the number
+of cores the search may use. It ranks again whenever a move starts or ends, so a core can move
+in the middle of a turn. The code is `field-marshal/crates/fleet/src/cores/`; the bot's side is
+`crates/bot/src/cores.rs`.
+
+The ranking, in points (Mike, 2026-12-22: opponent within three tiles before out of sight, even
+or behind before 20 hp ahead, idle bots give their share up):
+
+| What the bot sees | Points |
+|---|---|
+| Opponent in sight: within 3 tiles / 4 to 6 / further | 100 / 60 / 40 |
+| Lost from sight 5 ticks ago or less | 25 |
+| Out of sight | 0 |
+| Even or behind on hp | 50, falling to 0 at 20 hp ahead |
+| Best two moves so far close together | up to 15 |
+| Either fighter at 24 hp or less | 10 |
+| Opponent rated 2400 to 2900 | up to 15 |
+| Clock or network cut the move short | up to 5 |
+
+A bot on the clock keeps one core whatever its points, and a core goes where points times what
+one more core adds to the search is highest. A bot waiting for its next turn gets extra cores
+only after every bot on the clock is served. A bot with nothing to search gives up its own core.
+
+    fleet install cores           # load or reload the agent (the gateway is not touched)
+    fleet cores status            # who has what right now
+    fleet cores report --since 2h # average cores by situation, from the log
+    fleet cores replay <log ...>  # the same moves under other settings (--rules f, --even)
+
+To put a bot on it, its playbook needs `"cores_router": true` and `"tree_pv_gpu_threads": 3`
+(the most cores one search takes), and `tree_pv_gpu_dir`. Without `cores_router` a bot takes all
+of `tree_pv_gpu_threads` for itself. Bots that don't report still count: the router reads from
+the store who is in a match and leaves one core for each. So give a bot without `cores_router`
+no more than one core, or five bots will ask for more than the four there are (measured on the
+mini: five searches on one core each do 1,437k lines a second together, on two each 1,102k).
+
+Nothing waits for the router. Without one, or when it dies or hangs, a bot searches on one core
+and looks for it again every second. A bot that dies frees its cores at once.
+
+Settings are `"cores"` in `fleet/bots.json`, read again every second: the points by name
+(`Rules` in `cores/mod.rs`), `"fast"` (cores to share out; 0 hands out nothing) and `"gain"`
+(lines a second on 1, 2, 3 cores against one). The log has a line for every move,
+`data/cores/<day>T<hour>.jsonl`, kept for 7 days. A bot's own log has `cores` in each tick line
+that took a search, and `average` and `time_on_1_2_3` under `cores` in the match line.
 
 ## The autopilot
 

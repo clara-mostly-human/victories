@@ -45,11 +45,13 @@ struct Meter {
     core_us: u64,
     /// time on the clock with 1, 2, 3 and more cores
     with: [u64; 3],
+    /// `think_us` and `core_us` as they were when the last move began
+    before: (u64, u64),
 }
 
 impl Meter {
     fn new() -> Meter {
-        Meter { since: Instant::now(), thinking: false, cores: 1, think_us: 0, core_us: 0, with: [0; 3] }
+        Meter { since: Instant::now(), thinking: false, cores: 1, think_us: 0, core_us: 0, with: [0; 3], before: (0, 0) }
     }
     fn count(&mut self) {
         let us = self.since.elapsed().as_micros() as u64;
@@ -205,7 +207,11 @@ impl Client {
         let n = self.link.n.fetch_add(1, SeqCst) + 1;
         self.link.give(1);
         if let Ok(mut m) = self.link.meter.try_lock() {
+            m.count();
             m.thinking = thinking;
+            if thinking {
+                m.before = (m.think_us, m.core_us);
+            }
         }
         n
     }
@@ -260,6 +266,14 @@ impl Client {
             "router_lost": self.link.lost.load(SeqCst),
             "router": lock(&self.link.out).is_some(),
         })
+    }
+
+    /// Cores on average in the move being thought about; none when the bot is not thinking.
+    pub fn last_move(&self) -> Option<f64> {
+        let mut m = self.link.meter.try_lock().ok().filter(|m| m.thinking)?;
+        m.count();
+        let (us, core_us) = (m.think_us - m.before.0, m.core_us - m.before.1);
+        (us > 0).then(|| (core_us as f64 / us as f64 * 100.0).round() / 100.0)
     }
 
     /// Cores the search may use at this moment.

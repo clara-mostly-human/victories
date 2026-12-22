@@ -4,6 +4,7 @@
 //! log and playbook choices; they share this code and the engine.
 
 pub mod arena;
+pub mod cores;
 pub mod fleet_hook;
 pub mod gpu;
 pub mod policy;

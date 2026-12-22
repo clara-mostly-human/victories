@@ -303,6 +303,12 @@ impl Session {
         }
     }
 
+    /// Whether `ponder` has something to grow now: the most cores it can use, or none.
+    pub fn to_ponder(&self) -> Option<usize> {
+        let m = self.cur.as_ref()?;
+        crate::policy::pv_to_ponder(m.tracker.as_ref()?, &m.playbook)
+    }
+
     fn log(&mut self, mut line: Value) {
         let Some(dir) = self.cfg.log_dir.clone() else { return };
         let day = utc_day();
@@ -393,6 +399,7 @@ impl Session {
                 self.note("gateway_sync", json!({ "why": msg.get("why"), "match": msg.get("match"), "tick": msg.get("tick") }));
                 if msg.get("match").map(Value::is_null).unwrap_or(true) {
                     self.cur = None;
+                    crate::cores::over();
                 }
                 vec![]
             }
@@ -449,6 +456,7 @@ impl Session {
                 "rules_version": msg.get("rules").and_then(|r| r.get("version")),
                 "rules_hash": tracker.as_ref().map(|t| t.engine.rules.hash.clone()),
             }));
+            crate::cores::game(&id, &map, &opponent);
             self.cur = Some(Match {
                 id,
                 opponent,
@@ -668,6 +676,9 @@ impl Session {
             m.fresh_sum += fresh as u64;
             m.reused_sum += reused as u64;
         }
+        if let Some(cores) = root_seen.and_then(|_| crate::cores::last_move()) {
+            line["cores"] = json!(cores);
+        }
         let net_cap = tracker.net_cap_ms.get();
         if net_cap > 0 {
             line["net_cap_ms"] = json!(net_cap);
@@ -698,6 +709,7 @@ impl Session {
             _ => self.draws += 1,
         }
         let mut slow = false;
+        let cores = crate::cores::over();
         if let Some(mut m) = self.cur.take() {
             m.think_us.sort_unstable();
             let pct = |p: f64| m.think_us.get(((m.think_us.len() as f64 - 1.0) * p).max(0.0) as usize).copied().unwrap_or(0);
@@ -724,6 +736,7 @@ impl Session {
                 "sims": m.sims, "pondered": m.pondered, "frames_behind": m.frames_behind, "frames_waited": m.frames_waited, "net_capped": m.net_capped, "fresh_avg": if m.searched > 0 { json!((m.fresh_sum as f64 / m.searched as f64).round()) } else { Value::Null }, "reused_avg": if m.searched > 0 { json!((m.reused_sum as f64 / m.searched as f64).round()) } else { Value::Null }, "rejected_parts": m.rejected, "server_refusals": m.server_refusals, "panics": m.panics,
                 "min_budget_ms": if m.min_budget_ms == i64::MAX { Value::Null } else { json!(m.min_budget_ms) },
                 "charge_ms": if m.charges.is_empty() { Value::Null } else { json!({ "p50": charge(0.5), "p99": charge(0.99), "lost_turns": lost }) },
+                "cores": cores,
                 "remote": self.remote,
                 "slow_connection": slow,
                 "tracking": m.tracker.as_ref().map(|t| t.stats.to_json()),

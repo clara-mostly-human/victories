@@ -121,9 +121,10 @@ impl Default for Rules {
     fn default() -> Rules {
         Rules {
             fast: 4,
-            // measured on the mini, 2026-12-22: 286k lines a second on one core, 447k on two;
-            // the third from the MacBook Air (114k, 166k, 207k)
-            gain: vec![1.0, 1.56, 1.9],
+            // measured on the mini beside the live bots, 2026-12-22 (512x256 network, columns,
+            // 450 ms, one search, mean of four runs): 406k lines a second on one core, 592k on
+            // two, 734k on three
+            gain: vec![1.0, 1.46, 1.81],
             near: 3,
             mid: 6,
             sight: [100.0, 60.0, 40.0],

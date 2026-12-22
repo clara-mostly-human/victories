@@ -211,6 +211,9 @@ fn run_stdio(mut session: Session, provisional: bool) {
             if let Some(x) = ponder_until_next_frame(&mut session, &rx) {
                 queued.push_back(x);
             }
+        } else if queued.is_empty() && session.in_match() {
+            // (a word from the gateway came in the middle of the wait: no more pondering)
+            marshal::cores::rest();
         }
     }
 }
@@ -220,6 +223,9 @@ fn is_observation(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).ok().is_some_and(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("observation"))
 }
 
+/// How long the bot thinks on after its turn when no frame comes.
+const PONDER: Duration = Duration::from_millis(1500);
+
 /// Grows the learned search's kept tree in short slices until the next frame arrives (or
 /// there is nothing to ponder, or 1.5 s have gone by without a frame), and returns that frame.
 /// Each slice is sized to take about 1 to 2 ms, so a frame waits at most a couple of milliseconds.
@@ -227,17 +233,25 @@ fn ponder_until_next_frame(session: &mut Session, rx: &std::sync::mpsc::Receiver
     use std::sync::mpsc::TryRecvError;
     let started = Instant::now();
     let mut slice: u32 = 16;
+    // After a turn that took no search there is nothing to grow, and our core is free.
+    let Some(most) = session.to_ponder() else {
+        marshal::cores::rest();
+        return None;
+    };
+    marshal::cores::ponder(most, PONDER.as_millis() as u64);
     loop {
         match rx.try_recv() {
             Ok(line) => return Some(line),
             Err(TryRecvError::Disconnected) => return None,
             Err(TryRecvError::Empty) => {}
         }
-        if started.elapsed() > Duration::from_millis(1500) {
+        if started.elapsed() > PONDER {
+            marshal::cores::rest();
             return None;
         }
         let t = Instant::now();
         if session.ponder(slice, None) == 0 {
+            marshal::cores::rest();
             return None;
         }
         let took = t.elapsed();
@@ -332,6 +346,9 @@ fn run_connection(session: &mut Session, url: &str, token: &str, stop: &AtomicBo
                         }
                     }
                 }
+                if session.in_match() {
+                    marshal::cores::rest(); // (no pondering on a connection of our own)
+                }
             }
             Ok(Message::Close(_)) => return Closed::Dropped("server closed the connection".into()),
             Ok(_) => last_heard = Instant::now(), // ping, pong or binary
@@ -383,6 +400,12 @@ fn main() {
             }
         },
     };
+    if playbooks.default.cores_router {
+        match marshal::cores::sock_path(args.fleet_db.as_deref()) {
+            Some(path) => marshal::cores::start(path, &args.bot),
+            None => eprintln!("marshal: cores_router needs --fleet-db, to find the router"),
+        }
+    }
     let cfg = Config {
         bot: args.bot.clone(),
         version: args.version.clone(),
