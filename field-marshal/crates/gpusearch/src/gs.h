@@ -52,7 +52,7 @@ typedef char schar;
 #define LOSR 8
 #define LOSS 17
 #define REACHN 30      /* directions up to 30 tiles off a side have a number of their own */
-#define DIRW 61
+#define DIRW 64        /* (a power of two: both sides are read out of the number without a division) */
 #define DIR_EXTRA (DIRW * DIRW)
 #define TURNS_MAX 160  /* room for the turns of one list: MOVES * MOVE_TURNS and a few */
 #define KINDS 68       /* kinds of turn the network has a number for */
@@ -179,10 +179,10 @@ inline int octant(int dx, int dy) {
 
 // ---------------------------------------------------------------- one tick
 
-inline int dir_flip(int id, bool x, bool y) {
-    if (id >= DIR_EXTRA) return DIR_EXTRA + ((id - DIR_EXTRA) ^ ((x ? 1 : 0) | (y ? 2 : 0)));
-    int dx = id % DIRW - REACHN, dy = id / DIRW - REACHN;
-    return ((y ? -dy : dy) + REACHN) * DIRW + (x ? -dx : dx) + REACHN;
+inline uint dir_flip(uint id, bool x, bool y) {
+    if (id >= DIR_EXTRA) return id ^ ((x ? 1u : 0u) | (y ? 2u : 0u));
+    uint dx = id & (DIRW - 1), dy = id / DIRW;
+    return (y ? 2 * REACHN - dy : dy) * DIRW + (x ? 2 * REACHN - dx : dx);
 }
 
 inline int hit_damage(int base, int armor) { return imax_(base - armor, 1); }
@@ -527,7 +527,7 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
             uint back = i == 0 ? 27u : (fa[j] >> (6 * (i - 1))) & 63;
             uint at = (uint)(px + way_x(back)) | (uint)(py + way_y(back)) << 8;
             a = ((a & 255) - 2) | at << 16;
-            b = at | (uint)dir_flip((int)(b >> 16), turn == 1, turn == 2) << 16;
+            b = at | dir_flip(b >> 16, turn == 1, turn == 2) << 16;
         } else {
             uint end = (fb[j] >> 9) & 63;
             a = (a & 255) | ((a & 0xff00) + 0x100) | (uint)(px + way_x(end)) << 16 | (uint)(py + way_y(end)) << 24;

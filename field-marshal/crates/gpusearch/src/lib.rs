@@ -23,7 +23,7 @@ pub const PADS: usize = 4;
 pub const ATK: usize = 3;
 pub const SWT: usize = 6;
 pub const REACH: i32 = 30;
-pub const DIRW: usize = 61;
+pub const DIRW: usize = 64;
 pub const DIR_EXTRA: usize = DIRW * DIRW;
 /// directions beyond the table's own, for shots already in the air: eight, each in its four mirrored forms
 pub const EXTRA: usize = 32;
@@ -148,7 +148,7 @@ impl Tables {
         let near = (0..w * h).map(|i| m.walls_near(at(i))).collect();
         let mut t = Tables { rules: g, walls, free, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, sums: false };
         t.sweeps = vec![GSweep::default(); t.dirs.len() * g.kmax as usize];
-        for id in 0..DIR_EXTRA { t.direction(id, (id % DIRW) as i32 - REACH, (id / DIRW) as i32 - REACH)?; }
+        for dy in -REACH..=REACH { for dx in -REACH..=REACH { t.direction((dy + REACH) as usize * DIRW + (dx + REACH) as usize, dx, dy)?; } }
         if corners {
             let from = std::sync::atomic::AtomicUsize::new(0);
             let done = std::sync::Mutex::new(&mut t);
