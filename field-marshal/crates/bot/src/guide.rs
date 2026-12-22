@@ -110,6 +110,9 @@ pub struct How {
     /// the solver's hp leaves out the bursts that land after the ticks it solves: a turn may give up as much
     /// more as they can do, and a position with one in the air is not played as solved
     pub ahead: bool,
+    /// past four ticks only the root's turns that lines go through are asked about, those with most lines first,
+    /// so that the solver gets deeper
+    pub busy: bool,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -148,7 +151,7 @@ fn left(how: &How) -> f64 {
 
 fn work(e: &'static Engine, s: State, me: usize, by: (&'static PvNet, PvConfig), how: How, sh: &Shared, root: bool) {
     let new = |s: &State| Live::new(e, s, me, left(&how), None, false);
-    let mut top = root.then(|| Top { live: new(&s), depth: 0, worth: 0.0, seen: 0, before: None, over: false });
+    let mut top = root.then(|| Top::new(new(&s)));
     let mut live = new(&s);
     while left(&how) > 0.001 {
         let mut moved = false;
@@ -175,40 +178,63 @@ fn work(e: &'static Engine, s: State, me: usize, by: (&'static PvNet, PvConfig),
 struct Top {
     live: Live,
     depth: u32,
-    worth: f64,
+    /// the worth by ticks, from one tick on
+    worths: Vec<f64>,
     /// the number of the root's list last asked about
     seen: u32,
+    /// and that list, ours first
+    lists: [Vec<RawTurn>; 2],
+    /// `How::busy`: the ticks each of its turns was last asked about for
+    asked: [Vec<u32>; 2],
     before: Option<[Judged; 2]>,
     /// solved as deep as it goes
     over: bool,
 }
 
+/// `How::busy`: up to this many ticks all turns are asked about.
+const ALL: u32 = 4;
+/// `How::busy`: share of a side's lines from which a turn is asked about before the root is solved deeper.
+const SHARE: f32 = 0.04;
+
 impl Top {
+    fn new(live: Live) -> Top {
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, over: false }
+    }
+
     /// The next thing to do for the root; false when there is nothing.
     fn step(&mut self, sh: &Shared, how: &How, me: usize) -> bool {
-        let grown = sh.guide.root(self.seen);
-        if self.over || self.depth >= LEAST && grown.is_some() {
-            // the list has grown since: the same depth again (what is known of its turns stays)
-            let Some((n, l)) = grown.filter(|_| self.depth >= LEAST) else { return false };
-            let ok = self.tell(sh, how, me, n, l);
-            return ok;
+        if let Some((n, l)) = (self.depth >= LEAST).then(|| sh.guide.root(self.seen)).flatten() {
+            // the list has grown since
+            let l = ours_first(l, me);
+            return if how.busy { self.join(sh, how, me, n, l) } else { !self.over && self.tell(sh, how, me, n, l) };
+        }
+        if how.busy && self.depth >= ALL {
+            if let Some((z, i)) = self.due(sh, me, if self.over { 0.0 } else { SHARE }) {
+                return self.ask(sh, how, me, z, i);
+            }
+        }
+        if self.over {
+            return false;
         }
         let d = self.depth + 1;
         let Some(v) = self.live.worth(d) else {
             self.over = true;
             return true;
         };
-        (self.depth, self.worth) = (d, v);
+        self.depth = d;
+        self.worths.push(v);
         if let Some(mix) = self.live.best(d) {
             held(&sh.said).settled.push((d, v, mix));
         }
         let quick = left(how) > 0.75 * (how.end - how.started).as_secs_f64();
-        self.over = d >= how.ticks.max(how.further) || d >= how.ticks && !quick;
-        if d >= LEAST {
+        self.over = d >= how.ticks.max(how.further) || d >= how.ticks && !quick && !how.busy;
+        if how.busy && d > ALL {
+            self.best_stand(sh, how, me);
+        } else if d >= LEAST {
             // (the search makes its first list within a millisecond or two)
             while left(how) > 0.0 {
                 if let Some((n, l)) = sh.guide.root(0) {
-                    if !self.tell(sh, how, me, n, l) {
+                    if !self.tell(sh, how, me, n, ours_first(l, me)) {
                         self.over = true;
                     }
                     break;
@@ -219,27 +245,115 @@ impl Top {
         true
     }
 
+    /// Asks about every turn of the lists `l` for the ticks solved, and tells the search.
     fn tell(&mut self, sh: &Shared, how: &How, me: usize, n: u32, l: [Vec<RawTurn>; 2]) -> bool {
         self.live.go_on(left(how));
-        // (the search's lists are by fighter, the solver's ours first)
-        let lists = [&l[me][..], &l[1 - me][..]];
-        let Some(j) = self.live.judge(self.depth, self.worth, lists, how.margin, how.ahead, self.before.as_ref()) else { return false };
-        self.seen = n;
-        let mut word = told(0, self.depth, &j, me);
+        let v = self.worths[self.depth as usize - 1];
+        let Some(j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, self.before.as_ref()) else { return false };
+        self.asked = [0, 1].map(|z| vec![self.depth; l[z].len()]);
+        (self.seen, self.lists, self.before) = (n, l, Some(j));
+        self.say(sh, how, me, true);
+        true
+    }
+
+    /// Tells the search what stands. `new`: a tick deeper than the last time.
+    fn say(&self, sh: &Shared, how: &How, me: usize, new: bool) {
+        let Some(j) = &self.before else { return };
+        let mut word = told(0, self.depth, j, me);
         if let Some(a) = &how.among {
             word.keep[me] = Keep::Among(a.clone());
         }
         sh.guide.tell(word);
-        held(&sh.said).root.push(Stage {
-            ticks: self.depth,
-            worth: self.worth,
-            at: how.started.elapsed().as_secs_f64() * 1e3,
-            of: [0, 1].map(|z| lists[z].len()),
-            left: [0, 1].map(|z| j[z].open.iter().filter(|o| **o).count() + j[z].more.len()),
-        });
-        self.before = Some(j);
+        let left = [0, 1].map(|z| j[z].open.iter().filter(|o| **o).count() + j[z].more.len());
+        let mut s = held(&sh.said);
+        if let (false, Some(r)) = (new, s.root.last_mut()) {
+            r.left = left;
+            return;
+        }
+        s.root.push(Stage { ticks: self.depth, worth: self.worths[self.depth as usize - 1], at: how.started.elapsed().as_secs_f64() * 1e3, of: [0, 1].map(|z| self.lists[z].len()), left });
+    }
+
+    /// The turn standing that most lines go through, among those not asked about for the ticks
+    /// solved and with at least `share` of their side's lines.
+    fn due(&self, sh: &Shared, me: usize, share: f32) -> Option<(usize, usize)> {
+        let j = self.before.as_ref()?;
+        let lines = ours_first(sh.guide.lines(), me);
+        let mut best = (0.0, None);
+        for z in 0..2 {
+            let all = lines[z].iter().sum::<u32>().max(1) as f32;
+            for (i, n) in lines[z].iter().enumerate().take(self.lists[z].len()) {
+                let part = *n as f32 / all;
+                // (an answer to a turn of the other stays whatever it costs)
+                if part >= share && part > best.0 && j[z].open[i] && self.asked[z][i] < self.depth && !j[z].answers.contains(&self.lists[z][i]) {
+                    best = (part, Some((z, i)));
+                }
+            }
+        }
+        best.1
+    }
+
+    /// Whether turn `t` of side `z` stands over `d` ticks. None: not finished in time.
+    fn stands(&mut self, how: &How, z: usize, t: RawTurn, d: u32) -> Option<bool> {
+        self.live.go_on(left(how));
+        let one = [t];
+        let mut lists: [&[RawTurn]; 2] = [&[], &[]];
+        lists[z] = &one;
+        // (nothing known before, and no answers looked for)
+        let blank: [Judged; 2] = Default::default();
+        self.live.judge(d, self.worths[d as usize - 1], lists, how.margin, how.ahead, Some(&blank)).map(|j| j[z].open[0])
+    }
+
+    fn ask(&mut self, sh: &Shared, how: &How, me: usize, z: usize, i: usize) -> bool {
+        let Some(ok) = self.stands(how, z, self.lists[z][i], self.depth) else { return false };
+        self.asked[z][i] = self.depth;
+        if !ok {
+            if let Some(j) = &mut self.before {
+                j[z].open[i] = false;
+            }
+            self.say(sh, how, me, false);
+        }
         true
     }
+
+    /// Turns that joined the search's lists since: asked about for the fewest ticks, and for more once
+    /// lines go through them.
+    fn join(&mut self, sh: &Shared, how: &How, me: usize, n: u32, l: [Vec<RawTurn>; 2]) -> bool {
+        for z in 0..2 {
+            for i in self.lists[z].len()..l[z].len() {
+                let Some(ok) = self.stands(how, z, l[z][i], LEAST) else { return false };
+                let Some(j) = &mut self.before else { return false };
+                // (it may be one the solver brought in itself)
+                let known = j[z].more.iter().position(|m| *m == l[z][i]).map(|k| j[z].more.remove(k)).is_some();
+                j[z].open.push(ok || known);
+                self.asked[z].push(LEAST);
+            }
+        }
+        (self.seen, self.lists) = (n, l);
+        self.say(sh, how, me, false);
+        true
+    }
+
+    /// After a tick more was solved: the best mixes of both stand, whatever was found over fewer ticks.
+    fn best_stand(&mut self, sh: &Shared, how: &How, me: usize) {
+        if let (Some(mix), Some(j)) = (self.live.best(self.depth), &mut self.before) {
+            for z in 0..2 {
+                for (t, _) in &mix[z] {
+                    match self.lists[z].iter().position(|q| q == t) {
+                        Some(i) => (j[z].open[i], self.asked[z][i]) = (true, self.depth),
+                        None if !j[z].more.contains(t) => j[z].more.push(*t),
+                        None => {}
+                    }
+                }
+            }
+        }
+        self.say(sh, how, me, true);
+    }
+}
+
+/// The search's lists are by fighter, the solver's ours first.
+fn ours_first<T>(l: [T; 2], me: usize) -> [T; 2] {
+    let [a, b] = l;
+    if me == 0 { [a, b] } else { [b, a] }
 }
 
 fn told(node: u32, ticks: u32, j: &[Judged; 2], me: usize) -> Told {

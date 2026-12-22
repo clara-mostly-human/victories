@@ -184,6 +184,8 @@ pub struct Guide {
     news: std::sync::atomic::AtomicUsize,
     /// the turns of the root as they are now, and how often that list has changed
     root: std::sync::Mutex<(u32, [Vec<RawTurn>; 2])>,
+    /// lines through each of them so far, in the same order
+    lines: std::sync::Mutex<[Vec<u32>; 2]>,
 }
 
 /// Looks a position up among the solved ones (`Guide::look`).
@@ -268,6 +270,11 @@ impl Guide {
     pub fn root(&self, seen: u32) -> Option<(u32, [Vec<RawTurn>; 2])> {
         let r = grab(&self.root);
         (r.0 != seen).then(|| (r.0, r.1.clone()))
+    }
+
+    /// The lines through each of the root's turns, a few hundred lines ago; none for one that is ruled out.
+    pub fn lines(&self) -> [Vec<u32>; 2] {
+        grab(&self.lines).clone()
     }
 }
 
@@ -639,6 +646,8 @@ pub struct Search<'a> {
     pub found: [[u64; 2]; 16],
     /// positions that went on from an earlier search, by ticks ahead (`Guide::recall`)
     pub recalled: [u64; 16],
+    /// the root's lines when `Guide::lines` was last written
+    shown: u32,
     /// `Told::further`
     further: HashMap<u64, [Keep; 2], BuildHasherDefault<KeyHasher>>,
 }
@@ -1109,7 +1118,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, passed: [[0; 2]; 16], found: [[0; 2]; 16], recalled: [0; 16], further: Default::default() }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, passed: [[0; 2]; 16], found: [[0; 2]; 16], recalled: [0; 16], shown: 0, further: Default::default() }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1393,6 +1402,10 @@ impl<'a> Search<'a> {
     #[inline]
     fn listen(&mut self) {
         let Some(g) = &self.guide else { return };
+        if let Some(nd) = self.nodes.first().filter(|nd| nd.n.abs_diff(self.shown) >= 512) {
+            *grab(&g.lines) = [0, 1].map(|x| nd.acts[x].iter().map(|a| a.lines()).collect());
+            self.shown = nd.n;
+        }
         if g.news.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return;
         }
