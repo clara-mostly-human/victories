@@ -130,6 +130,34 @@ impl Act {
     }
 }
 
+/// Asks for the memory at `p` ahead of its use. A hint: nothing that is computed changes.
+#[inline(always)]
+fn fetch<T>(p: *const T) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
+}
+
+impl Node {
+    /// Both turn lists asked for at once: a line that comes here reads all of the one, then all of the other.
+    #[inline(always)]
+    fn fetch_lists(&self) {
+        for list in &self.acts {
+            let p = list.as_ptr();
+            for k in (0..list.len()).step_by(64 / std::mem::size_of::<Act>()) {
+                fetch(p.wrapping_add(k));
+            }
+        }
+    }
+}
+
 struct Node {
     acts: [Vec<Act>; 2],
     n: u32,
@@ -662,46 +690,60 @@ fn select_in(nd: &Node, x: usize, cfg: &PvConfig) -> usize {
     select_plain(list, cfg.c, root_n, unseen)
 }
 
-/// `select_in`'s turn, four turns at a time: the same sums in the same order, so the same turn.
+/// `select_in`'s turn, eight turns at a time: the same sums in the same order, so the same turn. All the worths first,
+/// then the first turn that has the best of them: no sum waits for the one before.
 #[cfg(target_arch = "aarch64")]
+#[inline]
 fn select_wide(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
     use std::arch::aarch64::*;
     const { assert!(std::mem::size_of::<Act>() == 16 && std::mem::offset_of!(Act, prior) == 4 && std::mem::offset_of!(Act, n) == 8 && std::mem::offset_of!(Act, w) == 12) };
-    let whole = list.len() / 4;
+    const MOST: usize = 256;
+    if list.len() > MOST {
+        return select_plain(list, c, root_n, unseen);
+    }
+    let len = list.len();
     // (NEON is part of every aarch64 processor)
-    let (top, at) = unsafe {
+    unsafe {
+        let mut worth = [std::mem::MaybeUninit::<f32>::uninit(); MOST];
+        let to = worth.as_mut_ptr() as *mut f32;
         let (one, zero, vc, vr, vu) = (vdupq_n_f32(1.0), vdupq_n_f32(0.0), vdupq_n_f32(c), vdupq_n_f32(root_n), vdupq_n_f32(unseen));
-        let (mut top, mut at) = (vdupq_n_f32(f32::MIN), vdupq_n_u32(0));
-        let mut i = vcombine_u32(vcreate_u32(1 << 32), vcreate_u32(2 | 3 << 32));
-        let four = vdupq_n_u32(4);
-        for k in 0..whole {
-            let v = vld4q_f32(list.as_ptr().add(4 * k) as *const f32);
+        let four = |k: usize| {
+            let v = vld4q_f32(list.as_ptr().add(k) as *const f32);
             let n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.2));
             let q = vbslq_f32(vcgtq_f32(n, zero), vdivq_f32(v.3, n), vu);
             let u = vaddq_f32(q, vdivq_f32(vmulq_f32(vmulq_f32(vc, v.1), vr), vaddq_f32(one, n)));
-            let up = vcgtq_f32(u, top);
-            (top, at) = (vbslq_f32(up, u, top), vbslq_u32(up, i, at));
-            i = vaddq_u32(i, four);
+            vst1q_f32(to.add(k), u);
+            u
+        };
+        let (mut a, mut b) = (vdupq_n_f32(f32::MIN), vdupq_n_f32(f32::MIN));
+        let mut k = 0;
+        while k + 8 <= len {
+            a = vmaxq_f32(a, four(k));
+            b = vmaxq_f32(b, four(k + 4));
+            k += 8;
         }
-        let (mut a, mut b) = ([0.0f32; 4], [0u32; 4]);
-        vst1q_f32(a.as_mut_ptr(), top);
-        vst1q_u32(b.as_mut_ptr(), at);
-        (a, b)
-    };
-    let mut best = (f32::MIN, 0usize);
-    for l in 0..4 {
-        if top[l] > best.0 || (top[l] == best.0 && (at[l] as usize) < best.1) {
-            best = (top[l], at[l] as usize);
+        if k + 4 <= len {
+            a = vmaxq_f32(a, four(k));
+        }
+        // (the last four again when the list is no multiple of four)
+        if len % 4 > 0 {
+            b = vmaxq_f32(b, four(len - 4));
+        }
+        let best = vdupq_n_f32(vmaxvq_f32(vmaxq_f32(a, b)));
+        k = 0;
+        loop {
+            // (a bit pair for each of the four: the first one set is the first turn with the best worth)
+            let same = vceqq_f32(vld1q_f32(to.add(k.min(len - 4))), best);
+            let bits = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(same)));
+            if bits != 0 {
+                return k.min(len - 4) + bits.trailing_zeros() as usize / 16;
+            }
+            k += 4;
+            if k >= len {
+                return 0;
+            }
         }
     }
-    for (i, a) in list.iter().enumerate().skip(4 * whole) {
-        let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
-        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
-        if u > best.0 {
-            best = (u, i);
-        }
-    }
-    best.1
 }
 
 fn select_plain(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
@@ -1774,6 +1816,7 @@ impl<'a> Search<'a> {
             match child {
                 Some(child) => {
                     node = child as usize;
+                    self.nodes[node].fetch_lists();
                     if path.len() as u32 >= self.cfg.depth {
                         break Some(self.nodes[node].v);
                     }
