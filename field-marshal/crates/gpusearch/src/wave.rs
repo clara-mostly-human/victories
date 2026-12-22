@@ -1,0 +1,661 @@
+//! The learned search in waves (`wave.h`): the GPU goes down the tree itself, thousands of lines at once, and works out what they
+//! come to. The processor hands waves over, moves the tree together when the store is full, and reads the root.
+//! `Waves` runs on any `Sea`: the GPU (`gpu`), or this processor (`Slow`), with the same functions.
+
+use crate::flow::{Lost, Not};
+use crate::tree::{GAct, NONE};
+use crate::*;
+use std::time::{Duration, Instant};
+use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
+use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
+use victris_engine::RawTurn;
+
+pub const LEVELS: usize = 12;
+/// Most lines of a wave.
+pub const WMAX: usize = 8192;
+const ACT_STEP: usize = 8;
+const NODE_BITS: u32 = 23;
+const KIDS: usize = 4;
+const STEPS: usize = 22 + LEVELS;
+const AWAY: u32 = 4;
+const ENDED: u32 = 0xff_ffff;
+/// Turns the root's lists have room for (`TURNS_MAX`).
+const ROOT_ROOM: usize = LISTS;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WNode { pub n: u32, pub w: f32, pub v: f32, pub len: u32, pub parent: u32, pub pair: u32, pub at: [u32; 2], pub place: u32, pub grown: u32, pub state: u32, pub spare: u32 }
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WKid { pub from: u32, pub id: u32, pub at: [u32; 2] }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub spare: u32, pub odds: [f32; LISTS + 1] }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub spare: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WCount {
+    pub nodes: u32, pub grown: u32, pub acts: u32, pub rows: u32,
+    pub lines: u32, pub waves: u32, pub full: u32, pub bad: u32,
+    pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
+    pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
+    pub now: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub spare: [u32; 3],
+    pub items: [u32; LEVELS], pub args: [[u32; 3]; STEPS],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
+
+/// How a search picks, and how much it may hold.
+#[derive(Clone, Copy, Debug)]
+pub struct WaveHow {
+    pub c: f32,
+    pub fpu: f32,
+    pub even: f32,
+    /// most lines of a wave, up to `WMAX`; `share`: and at most this part of the lines so far; `first`: but at least so many
+    pub width: u32,
+    pub share: f32,
+    pub first: u32,
+    /// at most 1 + `cap` x its lines so far go on from a position in one wave
+    pub cap: f32,
+    /// positions with fewer lines than `pair_n`, and any with no more than `seq` of the wave, pick them one after another
+    pub pair_n: u32,
+    pub seq: u32,
+    /// positions, those of them that have lists of turns, and turns (in eights) there is room for
+    pub nodes: u32,
+    pub grown: u32,
+    pub acts: u32,
+    /// boards whose numbers from the network are kept, and places in the table that finds them: powers of two
+    pub ring: u32,
+    pub known: u32,
+}
+impl WaveHow {
+    /// Room for `nodes` positions, of which about two in five get lists.
+    pub fn with_room(nodes: u32) -> WaveHow {
+        let d = PvConfig::default();
+        let grown = nodes / 2;
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, cap: 0.25, pair_n: 64, seq: 4, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+    }
+    pub(crate) fn buckets(&self) -> usize {
+        (self.nodes as usize * 2 / KIDS).next_power_of_two()
+    }
+    pub(crate) fn cfg(&self) -> WCfg {
+        assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
+        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, spare: 0, odds: [0.0; LISTS + 1] }
+    }
+}
+
+/// The tree as it lies in memory.
+pub struct Store<'a> {
+    pub cfg: &'a mut WCfg,
+    pub count: &'a mut WCount,
+    pub nodes: &'a mut [WNode],
+    pub pos: &'a mut [GPos],
+    pub acts: &'a mut [GAct],
+    pub kids: &'a mut [WKid],
+    pub boards: &'a mut [WBoard],
+    pub fresh: &'a mut GFresh,
+}
+
+/// Where the tree lies, and who sends the waves. It may know several maps, one at a time.
+pub trait Sea {
+    /// The map whose rules, tables and network count from now on. Nothing may be out.
+    fn turn_to(&mut self, map: usize);
+    fn store(&mut self) -> Store<'_>;
+    fn tables(&mut self) -> &mut Tables;
+    /// A new first position has been packed: the tables count as they are now.
+    fn repack(&mut self) {}
+    fn aims(&mut self) -> &mut GAims;
+    /// Hands a wave over; with `plant` the first position of all goes through the network and gets its lists.
+    fn go(&mut self, ask: &WAsk, plant: bool);
+    /// Whether the oldest hand-over is done, after a wait of up to `wait` seconds. Err: it took longer than one ever should.
+    fn done(&mut self, wait: f64) -> Result<bool, Lost>;
+    /// After a loss: whether nothing is out any more.
+    fn back(&mut self) -> bool;
+    /// Twice a second while nothing is asked: the memory stays at hand.
+    fn stay_ready(&mut self) {}
+    /// For measuring: the seconds the GPU worked since the last call.
+    fn worked(&mut self) -> f64 { 0.0 }
+}
+
+/// How long after its time a search still waits for the waves that are out.
+const GRACE: Duration = Duration::from_millis(15);
+/// As long as the chip thinks a wave may take.
+const PATIENT: f64 = f64::MAX;
+
+/// Shots ahead of a moving target at the root (`pvsearch::Search::lead`).
+pub type Lead<'a> = crate::flow::Lead<'a>;
+
+/// A search and its tree.
+pub struct Waves<C: Sea> {
+    pub sea: C,
+    how: WaveHow,
+    root: u32,
+    out: usize,
+    lost: bool,
+    led: u32,
+    /// seconds a wave takes, by the last ones
+    pace: f64,
+    /// how often the store was moved together, and the seconds it took
+    pub moved: (u32, f64),
+    pub waves: u64,
+    /// seconds the core stood waiting
+    pub idle: f64,
+    to: Vec<u32>,
+    /// lines the tree began with at the last `advance`
+    pub kept: u32,
+}
+
+impl<C: Sea> Waves<C> {
+    pub fn new(mut sea: C, how: &WaveHow) -> Waves<C> {
+        let k = sea.store();
+        assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
+        *k.cfg = how.cfg();
+        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+    }
+    pub fn lost(&self) -> bool { self.lost }
+    /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
+    pub fn recover(&mut self) -> bool {
+        if self.lost && self.sea.back() {
+            (self.lost, self.out) = (false, 0);
+            let k = self.sea.store();
+            k.boards.fill(WBoard::default());
+            k.kids.fill(WKid::default());
+            *k.fresh = GFresh::default();
+        }
+        !self.lost
+    }
+
+    fn wait(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        while self.out > 0 {
+            let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()));
+            self.lost |= r.is_err();
+            if !r? { return Ok(false); }
+            self.out -= 1;
+        }
+        Ok(true)
+    }
+
+    /// Forgets the tree and starts one at `s`, a position of map `map`. Attacks at a fighter out of sight are aimed as `cfg` says.
+    pub fn plant(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> { self.plant_by(map, s, cfg, None) }
+    /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
+    pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
+        if self.lost { return Err(Not::Lost); }
+        if !self.wait(until)? { return Err(Not::Late); }
+        self.sea.turn_to(map);
+        let p = self.sea.tables().pack(s).map_err(Not::Covered)?;
+        self.sea.repack();
+        self.aim(s, cfg);
+        self.forget();
+        (self.root, self.led, self.moved, self.waves, self.idle, self.kept) = (0, 0, (0, 0.0), 0, 0.0, 0);
+        let k = self.sea.store();
+        k.pos[0] = p;
+        k.nodes[0] = WNode { parent: NONE, place: NONE, grown: 1, ..WNode::default() };
+        // (0 says "no lists" in the table of children)
+        *k.count = WCount { nodes: 1, grown: 1, acts: 1, rows: k.count.rows, now: k.count.now, ..unsafe { std::mem::zeroed() } };
+        let ask = self.ask(1);
+        self.sea.go(&ask, true);
+        self.out += 1;
+        if !self.wait(until)? { return Err(Not::Late); }
+        self.new_root();
+        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        Ok(())
+    }
+    /// Empties the table of children.
+    fn forget(&mut self) {
+        let k = self.sea.store();
+        k.cfg.round += 1;
+        if k.cfg.round >> (32 - NODE_BITS) != 0 {
+            k.kids.fill(WKid::default());
+            k.cfg.round = 1;
+        }
+        // (the count of boards goes round after 4 billion: long before that all is forgotten once)
+        if k.count.rows > 1 << 31 {
+            k.boards.fill(WBoard::default());
+            (k.count.rows, *k.fresh) = (0, GFresh::default());
+        }
+    }
+    fn ask(&self, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root: self.root, first_x: -1, first_turn: 0, level: 0, spare: 0 } }
+    /// The root's lists go where they have room to grow.
+    fn new_root(&mut self) {
+        let root = self.root as usize;
+        let k = self.sea.store();
+        for x in 0..2 {
+            let (from, to, len) = (k.nodes[root].at[x] as usize, k.count.acts as usize, (k.nodes[root].len >> (16 * x) & 0xffff) as usize);
+            k.acts.copy_within(from * ACT_STEP..from * ACT_STEP + len, to * ACT_STEP);
+            k.nodes[root].at[x] = to as u32;
+            k.count.acts += (ROOT_ROOM / ACT_STEP) as u32;
+        }
+    }
+    /// Where attacks at a fighter out of sight are aimed from now on.
+    pub fn aim(&mut self, s: &State, cfg: &PvConfig) {
+        let (tiles, corner) = aims_of(cfg, s);
+        *self.sea.aims() = GAims::new(&tiles, corner);
+    }
+
+    fn lists(&mut self) -> [Vec<Act>; 2] {
+        let root = self.root as usize;
+        let k = self.sea.store();
+        let d = k.nodes[root];
+        [0, 1].map(|x| k.acts[d.at[x] as usize * ACT_STEP..][..(d.len >> (16 * x) & 0xffff) as usize].iter().map(|a| Act::of(a.code, a.prior, a.n, a.w)).collect())
+    }
+    /// Changes the root's lists; turns may be added at their ends.
+    fn edit_root(&mut self, change: impl FnOnce(&mut [Vec<Act>; 2])) {
+        let (root, mut l) = (self.root as usize, self.lists());
+        change(&mut l);
+        let k = self.sea.store();
+        let d = &mut k.nodes[root];
+        d.len = 0;
+        for x in 0..2 {
+            let n = l[x].len().min(ROOT_ROOM);
+            for (a, b) in k.acts[d.at[x] as usize * ACT_STEP..][..n].iter_mut().zip(&l[x]) {
+                *a = GAct { code: b.code(), prior: b.prior, n: b.n, w: b.w };
+            }
+            d.len |= (n as u32) << (16 * x);
+        }
+    }
+
+    /// Lines until `lines` more have their result or `until` is past; `ahead` waves out at once. Returns how many it was.
+    pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+        let ask = self.ask(self.how.width);
+        self.go(ask, lines, until, ahead, lead)
+    }
+    fn go(&mut self, mut ask: WAsk, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+        if self.lost { return Err(Lost); }
+        if !self.wait(until)? { return Ok(0); }
+        let from = self.visits();
+        let to = from.saturating_add(lines);
+        ask.stop = to;
+        let mut full = 0;
+        loop {
+            // (a wave that is out ends after the time is up by as long as is left of it)
+            let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+            let over = left.is_some_and(|l| l <= self.pace * (self.out as f64 + 0.5)) || self.visits() >= to;
+            if self.out > 0 && (over || self.out >= ahead) {
+                let t = Instant::now();
+                let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(t).as_secs_f64()));
+                self.lost |= r.is_err();
+                if !r? { break; }
+                let took = t.elapsed().as_secs_f64();
+                self.idle += took;
+                self.out -= 1;
+                continue;
+            }
+            if over { break; }
+            if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
+                let n = self.visits();
+                if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
+                    if !self.wait(until)? { break; }
+                    self.led = n;
+                    self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+                }
+            }
+            // (the GPU may write there)
+            if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
+                if !self.wait(until)? { break; }
+                full += 1;
+                if full > 8 || !self.make_room(None) { break; }
+                ask.root = self.root;
+                continue;
+            }
+            self.sea.go(&ask, false);
+            self.out += 1;
+            self.waves += 1;
+        }
+        self.wait(until)?;
+        Ok(self.visits() - from)
+    }
+
+    /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come in the shares they have
+    /// now (`pvsearch::Search::ponder`). None: that turn is not one of the root's, or nothing was searched yet.
+    pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
+        if self.lost { return Err(Lost); }
+        if !self.wait(until)? { return Ok(Some(0)); }
+        let n = self.visits();
+        if n == 0 { return Ok(None); }
+        let l = self.lists();
+        let Some(i) = l[me].iter().position(|a| a.turn() == *ours) else { return Ok(None) };
+        let k = self.sea.store();
+        let mut sum = 0;
+        for (j, a) in l[1 - me].iter().enumerate() {
+            k.cfg.odds[j] = sum as f32 / n as f32;
+            sum += a.n;
+            k.cfg.odds[j + 1] = sum as f32 / n as f32;
+        }
+        let ask = WAsk { first_x: me as i32, first_turn: i as u32, ..self.ask(self.how.width) };
+        self.go(ask, lines, until, ahead, None).map(Some)
+    }
+
+    /// The position the pair of the root's turns leads to, when it has lists.
+    fn child(&mut self, i: usize, j: usize) -> Option<u32> {
+        let root = self.root;
+        let k = self.sea.store();
+        let own = root | k.cfg.round << NODE_BITS;
+        let mut h = crate::cpu::key_of(root, (i as u32) << 16 | j as u32) & k.cfg.kid_mask;
+        loop {
+            for e in &k.kids[h as usize * KIDS..][..KIDS] {
+                if e.from == own && (e.at[0] >> 24) as usize == i && (e.at[1] >> 24) as usize == j {
+                    return (![0, ENDED].contains(&(e.at[0] & 0xff_ffff))).then_some(e.id - 1);
+                }
+                if e.from >> NODE_BITS != k.cfg.round { return None; }
+            }
+            h = (h + 1) & k.cfg.kid_mask;
+        }
+    }
+    /// The position this pair of turns leads to becomes the root, with all that was searched under it. false, and nothing
+    /// changed: it is not in the tree, or no second line came there. (`plant` is next then.)
+    pub fn advance(&mut self, turns: &[RawTurn; 2], cfg: &PvConfig) -> bool {
+        if self.lost || !matches!(self.wait(None), Ok(true)) { return false; }
+        let l = self.lists();
+        let [Some(i), Some(j)] = [0, 1].map(|x| l[x].iter().position(|a| a.turn() == turns[x])) else { return false };
+        self.move_to(i, j, cfg)
+    }
+    /// The same when only the position the game came to is known (`pvsearch::Search::advance_to`): of the pairs of turns that
+    /// lead to `now`, the one most lines went through.
+    pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
+        if self.lost || !matches!(self.wait(None), Ok(true)) { return false; }
+        let l = self.lists();
+        let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
+        for i in (0..l[0].len()).filter(|i| l[0][*i].n > 0) {
+            for j in (0..l[1].len()).filter(|j| l[1][*j].n > 0) {
+                if let Some(id) = self.child(i, j) { pairs.push((self.sea.store().nodes[id as usize].n, i, j)); }
+            }
+        }
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0));
+        for (_, i, j) in pairs {
+            let mut s = *old_root;
+            e.step(&mut s, &[l[0][i].turn(), l[1][j].turn()]);
+            if s == *now { return self.move_to(i, j, cfg); }
+        }
+        false
+    }
+    fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
+        let Some(id) = self.child(i, j) else { return false };
+        let k = self.sea.store();
+        // (no room for the root's own lists: the store is moved together for the new root first)
+        let tight = k.count.acts as usize + 2 * ROOT_ROOM / ACT_STEP > self.how.acts as usize;
+        self.root = id;
+        if tight && !self.make_room(None) { return false; }
+        self.led = 0;
+        self.new_root();
+        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.kept = self.visits();
+        true
+    }
+
+    /// Moves the tree together at the front of the store: what lies under the root and has lists stays, or of that the positions
+    /// that the most lines went through. (The turns above a position that goes keep its lines and results; a line that comes there
+    /// again asks for it again.) Nothing may be out. false: the store is as full as before.
+    fn make_room(&mut self, first: Option<(usize, usize)>) -> bool {
+        let t0 = Instant::now();
+        let root = self.root as usize;
+        let mut to = std::mem::take(&mut self.to);
+        let most = (self.how.grown as usize / 4).max(1);
+        let k = self.sea.store();
+        let n = k.count.nodes as usize;
+        to.clear();
+        to.resize(n, NONE);
+        // how many positions with lists lie under the root, by their lines
+        let mut with = vec![0u32; 1 << 12];
+        to[root] = 0;
+        let by = first.map(|(x, turn)| (16 * (1 - x), turn as u32));
+        for i in root + 1..n {
+            let d = &k.nodes[i];
+            if d.grown == 0 || d.len == 0 || to[d.parent as usize] == NONE { continue; }
+            if d.parent as usize == root && by.is_some_and(|(s, t)| d.pair >> s & 0xffff != t) { continue; }
+            to[i] = 0;
+            with[(d.n as usize).min(4095)] += 1;
+        }
+        let (mut least, mut sum) = (4096, 1usize);
+        while least > 0 && sum + with[least - 1] as usize <= most {
+            least -= 1;
+            sum += with[least] as usize;
+        }
+        // (a position comes after the one before it, and has no more lines, so what stays hangs together; everything moves down)
+        let (mut m, mut acts) = (0usize, 1usize);
+        // The root's own lists lie behind the others: they are kept aside.
+        let long = k.nodes[root].len;
+        let own: [Vec<GAct>; 2] = [0, 1].map(|x| k.acts[k.nodes[root].at[x] as usize * ACT_STEP..][..(long >> (16 * x) & 0xffff) as usize].to_vec());
+        let mut order: Vec<(u32, u32)> = Vec::new();
+        for i in root..n {
+            if to[i] == NONE || (i != root && (k.nodes[i].n as usize) < least) {
+                to[i] = NONE;
+                continue;
+            }
+            let mut d = k.nodes[i];
+            to[i] = m as u32;
+            if i == root { d.parent = NONE } else { d.parent = to[d.parent as usize] }
+            k.nodes[m] = d;
+            order.push((d.grown - 1, m as u32));
+            m += 1;
+        }
+        // The lists and the positions of a wave lie in the order its threads came, not the positions' own: each kind is moved in
+        // the order it lies in.
+        order.sort_unstable();
+        let mut lists: Vec<(u32, u32)> = Vec::with_capacity(2 * m);
+        for (g, &(from, id)) in order.iter().enumerate() {
+            k.pos[g] = k.pos[from as usize];
+            k.nodes[id as usize].grown = g as u32 + 1;
+            if id != 0 { lists.extend([0, 1].map(|x| (k.nodes[id as usize].at[x], id << 1 | x as u32))); }
+        }
+        lists.sort_unstable();
+        for (from, what) in lists {
+            let (id, x) = ((what >> 1) as usize, (what & 1) as usize);
+            let len = (k.nodes[id].len >> (16 * x) & 0xffff) as usize;
+            let room = len.div_ceil(ACT_STEP);
+            k.acts.copy_within(from as usize * ACT_STEP..(from as usize + room) * ACT_STEP, acts * ACT_STEP);
+            k.nodes[id].at[x] = acts as u32;
+            acts += room;
+        }
+        for x in 0..2 {
+            k.acts[acts * ACT_STEP..][..own[x].len()].copy_from_slice(&own[x]);
+            k.nodes[0].at[x] = acts as u32;
+            acts += ROOT_ROOM / ACT_STEP;
+        }
+        k.nodes[0].place = NONE;
+        (k.count.nodes, k.count.grown, k.count.acts, k.count.full) = (m as u32, m as u32, acts as u32, 0);
+        self.root = 0;
+        self.forget();
+        let k = self.sea.store();
+        let (round, mask) = (k.cfg.round, k.cfg.kid_mask);
+        for i in 1..m {
+            let d = &mut k.nodes[i];
+            let mut h = crate::cpu::key_of(d.parent, d.pair) & mask;
+            let at = 'found: loop {
+                for e in 0..KIDS {
+                    let at = h as usize * KIDS + e;
+                    if k.kids[at].from >> NODE_BITS != round { break 'found at; }
+                }
+                h = (h + 1) & mask;
+            };
+            k.kids[at] = WKid { from: d.parent | round << NODE_BITS, id: i as u32 + 1, at: [(d.pair >> 16) << 24 | d.at[0], (d.pair & 0xffff) << 24 | d.at[1]] };
+            d.place = at as u32;
+        }
+        self.to = to;
+        self.moved = (self.moved.0 + 1, self.moved.1 + t0.elapsed().as_secs_f64());
+        m + 2 * WMAX < self.how.grown as usize
+    }
+
+    /// Lines that went through the root.
+    pub fn visits(&mut self) -> u32 {
+        let root = self.root as usize;
+        // (the GPU may be at work on it)
+        unsafe { std::ptr::read_volatile(&self.sea.store().nodes[root].n) }
+    }
+    /// Each fighter's turns at the root with their lines and mean result (`pvsearch::Search::root`).
+    pub fn root(&mut self) -> [Vec<(RawTurn, u32, f32)>; 2] { self.lists().map(|l| l.iter().map(|a| (a.turn(), a.n, if a.n > 0 { a.w / a.n as f32 } else { 0.0 })).collect()) }
+    /// The root's value for fighter 0 (`pvsearch::Search::value`).
+    pub fn value(&mut self) -> f32 {
+        let root = self.root as usize;
+        let d = self.sea.store().nodes[root];
+        if d.n > 0 { d.w / d.n as f32 } else { d.v }
+    }
+    /// The lines each turn at the root earned (`pvsearch::Search::root_earned`).
+    pub fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
+        let (n, l) = (self.visits(), self.lists());
+        l.map(|a| earned(cfg, n, &a))
+    }
+    pub fn told(&mut self) -> WCount { *self.sea.store().count }
+
+    /// For tests, with nothing out: whether the tree holds together. A position's lines are its turns' lines, and those of the
+    /// positions after it no more than the lines of the turns that lead there.
+    pub fn adds_up(&mut self) -> Result<(), String> {
+        let root = self.root as usize;
+        let k = self.sea.store();
+        let n = k.count.nodes as usize;
+        let (mut under, mut slots) = (vec![0u64; n], std::collections::HashSet::new());
+        let mut used = vec![false; k.count.acts as usize];
+        for i in 0..n {
+            let d = &k.nodes[i];
+            if d.grown != 0 && d.len != 0 {
+                for x in 0..2 {
+                    let len = (d.len >> (16 * x) & 0xffff) as usize;
+                    let a = &k.acts[d.at[x] as usize * ACT_STEP..][..len];
+                    let room = if i == root { ROOT_ROOM / ACT_STEP } else { len.div_ceil(ACT_STEP) };
+                    for u in &mut used[d.at[x] as usize..][..room] {
+                        if std::mem::replace(u, true) { return Err(format!("position {i}: its lists lie over others")); }
+                    }
+                    let (sum, w) = a.iter().fold((0u64, 0f64), |s, a| (s.0 + a.n as u64, s.1 + a.w as f64));
+                    let shares: f32 = a.iter().map(|a| a.prior).sum();
+                    if sum != d.n as u64 { return Err(format!("position {i}: {} lines, its turns {sum}", d.n)); }
+                    if (w * [1.0, -1.0][x] - d.w as f64).abs() > 0.01 + d.n as f64 * 2e-3 { return Err(format!("position {i}: results {} and {w}", d.w)); }
+                    if len == 0 || (i != root && (shares - 1.0).abs() > 2e-3) { return Err(format!("position {i}: shares {shares}, {len} turns")); }
+                    if i != root && a.windows(2).any(|p| p[0].prior < p[1].prior) { return Err(format!("position {i}: turns out of order")); }
+                }
+            } else if d.n != 0 { return Err(format!("position {i}: {} lines and no lists", d.n)); }
+            if d.state == AWAY { return Err(format!("position {i}: still away")); }
+            if d.parent != NONE {
+                if d.parent as usize >= i { return Err(format!("position {i}: after {}", d.parent)); }
+                under[d.parent as usize] += 1 + d.n as u64;
+                let e = k.kids[d.place as usize];
+                if e.from != d.parent | k.cfg.round << NODE_BITS || e.id != i as u32 + 1 || (e.at[0] >> 24) != d.pair >> 16 || (e.at[1] >> 24) != d.pair & 0xffff || !slots.insert(d.place) { return Err(format!("position {i}: not where the table has it")); }
+                // (nobody comes to a root from above any more: its lists moved away alone)
+                if i > root && d.len != 0 && (e.at[0] & 0xff_ffff != d.at[0] || e.at[1] & 0xff_ffff != d.at[1]) || i > root && d.len == 0 && [e.at[0] & 0xff_ffff, e.at[1] & 0xff_ffff] != [if d.state == 0 { 0 } else { ENDED }, 0] { return Err(format!("position {i}: the table has other lists")); }
+            }
+        }
+        // (what lies before the root is not counted any more)
+        for (i, u) in under.iter().enumerate().skip(root) {
+            if *u > k.nodes[i].n as u64 { return Err(format!("position {i}: {} lines, {u} after it", k.nodes[i].n)); }
+        }
+        Ok(())
+    }
+    /// Every position by the turns that lead to it: (lines, results, value).
+    pub fn by_path(&mut self) -> std::collections::HashMap<u64, (u32, f32, f32)> {
+        let mix = |mut h: u64| { h = (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93); (h ^ h >> 29).wrapping_mul(0x9fb2_1c65_1e98_df25) ^ h >> 31 };
+        let k = self.sea.store();
+        let n = k.count.nodes as usize;
+        let mut key = vec![1u64; n];
+        let mut all = std::collections::HashMap::with_capacity(n);
+        for i in 0..n {
+            let d = &k.nodes[i];
+            if d.parent != NONE {
+                let up = &k.nodes[d.parent as usize];
+                let (a, b) = (k.acts[up.at[0] as usize * ACT_STEP + (d.pair >> 16) as usize].code, k.acts[up.at[1] as usize * ACT_STEP + (d.pair & 0xffff) as usize].code);
+                key[i] = mix(key[d.parent as usize] ^ mix((a as u64) << 32 | b as u64 + 1));
+            }
+            all.insert(key[i], (d.n, d.w, d.v));
+        }
+        all
+    }
+}
+
+#[repr(C)]
+struct WaveAt { cfg: *mut WCfg, count: *mut WCount, nodes: *mut WNode, pos: *mut GPos, acts: *mut GAct, kids: *mut WKid, boards: *mut WBoard, rows: *mut f32, fresh: *mut GFresh, seen: *mut [u32; 4], scratch: *mut u8, idx: *mut u16, val: *mut f32, cnt: *mut u16 }
+extern "C" {
+    static mut gs_wave_h2: u32;
+    static mut gs_wave_salt: u32;
+    fn gs_wave_sizes(k: i32) -> u32;
+    fn gs_wave_down(w: *const RawTables, at: *const WaveAt, a: *const WAsk, plant: i32, mixed: *mut u32);
+    fn gs_wave_leaves(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, mixed: *mut u32);
+    fn gs_wave_up(w: *const RawTables, at: *const WaveAt, a: *const WAsk, aim: *const GAims, plant: i32, out: *const f32, mixed: *mut u32);
+}
+/// A place's bytes in each buffer, as C++ has them.
+pub(crate) fn sizes_agree() -> bool {
+    let z = [std::mem::size_of::<WNode>(), std::mem::size_of::<WKid>(), std::mem::size_of::<WBoard>(), std::mem::size_of::<WCfg>(), std::mem::size_of::<WAsk>(), std::mem::size_of::<WCount>(), WMAX];
+    z.iter().enumerate().all(|(k, z)| unsafe { gs_wave_sizes(k as i32) } as usize == *z) && unsafe { gs_wave_sizes(8) as usize == LEVELS && gs_wave_sizes(9) as usize == STEPS }
+}
+
+/// This processor in the GPU's place.
+pub struct Slow<'a> {
+    maps: Vec<(&'a PvNet, Tables)>,
+    now: usize,
+    aim: GAims,
+    cfg: Box<WCfg>,
+    count: Box<WCount>,
+    fresh: Box<GFresh>,
+    nodes: Vec<WNode>,
+    pos: Vec<GPos>,
+    acts: Vec<GAct>,
+    kids: Vec<WKid>,
+    boards: Vec<WBoard>,
+    rows: Vec<f32>,
+    seen: Vec<[u32; 4]>,
+    scratch: Vec<u128>,
+    idx: Vec<u16>,
+    val: Vec<f32>,
+    cnt: Vec<u16>,
+    out: Vec<f32>,
+    x: Inputs,
+    p: Pass,
+    /// not 0: the items of every step are taken in another order each time
+    pub mixed: u32,
+    /// For holding the GPU's tree against this one: what its network said of each board, by the board's name (`GSeen`), in place
+    /// of this processor's own. A board that is not there is a fault.
+    pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
+}
+impl<'a> Slow<'a> {
+    pub fn new(maps: Vec<(&'a PvNet, Tables)>, how: &WaveHow) -> Slow<'a> {
+        assert!(sizes_agree(), "a struct is laid out otherwise in C++");
+        assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
+        let views = 2 * WMAX;
+        Slow {
+            maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
+            nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
+            boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: 0, told: None,
+        }
+    }
+}
+impl Slow<'_> {
+    /// For measuring: the positions the tree has.
+    pub fn nodes(&self) -> &[WNode] { &self.nodes[..self.count.nodes as usize] }
+}
+impl Sea for Slow<'_> {
+    fn turn_to(&mut self, map: usize) { self.now = map; }
+    fn store(&mut self) -> Store<'_> { Store { cfg: &mut self.cfg, count: &mut self.count, nodes: &mut self.nodes, pos: &mut self.pos, acts: &mut self.acts, kids: &mut self.kids, boards: &mut self.boards, fresh: &mut self.fresh } }
+    fn tables(&mut self) -> &mut Tables { &mut self.maps[self.now].1 }
+    fn aims(&mut self) -> &mut GAims { &mut self.aim }
+    fn go(&mut self, ask: &WAsk, plant: bool) {
+        let at = WaveAt { cfg: &mut *self.cfg, count: &mut *self.count, nodes: self.nodes.as_mut_ptr(), pos: self.pos.as_mut_ptr(), acts: self.acts.as_mut_ptr(), kids: self.kids.as_mut_ptr(), boards: self.boards.as_mut_ptr(), rows: self.rows.as_mut_ptr(), fresh: &mut *self.fresh, seen: self.seen.as_mut_ptr(), scratch: self.scratch.as_mut_ptr() as *mut u8, idx: self.idx.as_mut_ptr(), val: self.val.as_mut_ptr(), cnt: self.cnt.as_mut_ptr() };
+        let (net, tables) = &self.maps[self.now];
+        let w = tables.raw();
+        unsafe {
+            (gs_wave_h2, gs_wave_salt) = (net.h2 as u32, self.now as u32);
+            gs_wave_down(&w, &at, ask, plant as i32, &mut self.mixed);
+            if !plant { gs_wave_leaves(&w, &at, ask, &self.aim, &mut self.mixed); }
+        }
+        for r in 0..self.fresh.n as usize {
+            let v = self.seen[r][3] as usize;
+            if let Some(t) = &self.told {
+                let name = [self.seen[v][0], self.seen[v][1]];
+                self.out[r * OUT..][..OUT].copy_from_slice(t.get(&name).unwrap_or_else(|| panic!("the GPU never asked about board {name:x?}")));
+                continue;
+            }
+            let k = self.cnt[v] as usize;
+            (self.x.n, self.x.n0, self.x.n1) = (k, k, k);
+            self.x.idx[..k].copy_from_slice(&self.idx[v * CAPIN..][..k]);
+            self.x.val[..k].copy_from_slice(&self.val[v * CAPIN..][..k]);
+            net.forward(&self.x, &mut self.p);
+            self.out[r * OUT] = self.p.g;
+            self.out[r * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
+        }
+        unsafe { gs_wave_up(&w, &at, ask, &self.aim, plant as i32, self.out.as_ptr(), &mut self.mixed) };
+    }
+    fn done(&mut self, _: f64) -> Result<bool, Lost> { Ok(true) }
+    fn back(&mut self) -> bool { true }
+}

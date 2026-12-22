@@ -1,15 +1,31 @@
 //! What the search chooses at positions of whole games, one core each, written out for a judge's file to be held against it:
 //!   choices MAP NET.json AT_ONCE POSITIONS(first-last,...) LINES SEARCH...
 //! SEARCH: NAME:WAITING:CAP:GUESSES:LINES ON THEIR WAY:ASKED:OUT:LEAST[:STORE:TOGETHER:HEAVY] (a batch is back once it was asked after
-//! ASKED times). ROOT lines have both fighters' turns with their lines and results. ROOM: turns a position has room for (80).
+//! ASKED times), or NAME:waves:WIDTH:SHARE:FIRST:CAP:PAIR_N:SEQ for the search in waves. ROOT lines have both fighters' turns with their lines and results. ROOM: turns a position has room for (80).
+use std::fmt::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::FState;
-use victris_engine::{Engine, State};
+use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, Slow};
+use victris_gpusearch::wave::{self, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
+fn told(name: &str, p: usize, what: &str, lines: u32, depth: f64, root: &[Vec<(RawTurn, u32, f32)>; 2]) -> String {
+    let mut out = format!("TOLD {name} {p} {what}\n");
+    for x in 0..2 {
+        let total: f64 = root[x].iter().map(|t| t.1 as f64).sum();
+        let over = |share: f64| root[x].iter().filter(|t| t.1 as f64 >= share * total).count();
+        let top = (0..root[x].len()).max_by_key(|&i| root[x][i].1).unwrap();
+        write!(out, "LOOK {name} {p} {x} {lines} {depth:.4} 0 {} {} {} {:.5} 0 0 0 {}\nROOT {name} {p} {x}", root[x].len(), over(0.01), over(0.05), root[x][top].1 as f64 / total, root[x][top].0.pack().unwrap()).unwrap();
+        for t in &root[x] {
+            write!(out, " {}:{}:{:.6}", t.0.pack().unwrap(), t.1, t.2).unwrap();
+        }
+        out.push('\n');
+    }
+    out
+}
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (e, net) = (Engine::shipped(&a[0]), PvNet::load(std::path::Path::new(&a[1])).unwrap());
@@ -40,6 +56,17 @@ fn main() {
                 for set in &a[5..] {
                     let f: Vec<&str> = set.split(':').collect();
                     let n = |i: usize| f[i].parse::<usize>().unwrap();
+                    if f[1] == "waves" {
+                        let r = |i: usize| f[i].parse::<f32>().unwrap();
+                        let how = WaveHow { width: n(2) as u32, share: r(3), first: n(4) as u32, cap: r(5), pair_n: n(6) as u32, seq: n(7) as u32, known: 1 << 18, ..WaveHow::with_room(lines + 60_000) };
+                        let mut q = Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how), &how);
+                        q.plant(0, &s, &PvConfig::default()).unwrap();
+                        q.run(lines, None, 1, None).unwrap();
+                        let (t, root) = (q.told(), q.root());
+                        let steps: f64 = q.sea.nodes().iter().map(|d| d.n as f64).sum();
+                        print!("{}", told(f[0], p, &format!("lines {} waves {} positions {} with lists {} moved {} stopped {} met {} capped {} again {} alone {} deepest {}", t.lines, t.waves, t.nodes, t.grown, q.moved.0, t.stopped, t.met, t.capped, t.again, t.steps, t.deep), t.lines, steps / t.lines as f64, &root));
+                        continue;
+                    }
                     let nodes = f.get(8).map_or(3 * lines + 9000, |v| v.parse().unwrap()); let room = std::env::var("ROOM").map_or(80, |r| r.parse::<u32>().unwrap());
                     let how = FlowHow { most: n(1) as u32, cap: f[2].parse().unwrap(), kids: n(3) as u32, walkers: n(4) as u32, max_nodes: nodes, max_acts: nodes * room / 8 * 8, together: f.get(9).map_or(1, |v| v.parse().unwrap()), heavy: f.get(10).map_or(128, |v| v.parse().unwrap()), ..FlowHow::with_room(nodes) };
                     let mut q = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 512, n(5)), &how);
@@ -49,17 +76,8 @@ fn main() {
                     let (t, made, _) = q.told();
                     let root = q.root();
                     let depth = { let d = q.chip.tree().0; d[..made as usize].iter().map(|d| d.n as f64).sum::<f64>() / t.lines as f64 };
-                    let mut out = format!("TOLD {} {p} lines {} walks {} batches {} positions {} moved {} joined {} ms a move {:.1}\n", f[0], t.lines, t.walks, q.batches, q.worked, q.moved.0, t.joined, 1e3 * q.moved.1 / q.moved.0.max(1) as f64);
-                    use std::fmt::Write;
-                    for x in 0..2 {
-                        let total: f64 = root[x].iter().map(|t| t.1 as f64).sum();
-                        let over = |share: f64| root[x].iter().filter(|t| t.1 as f64 >= share * total).count();
-                        let top = (0..root[x].len()).max_by_key(|&i| root[x][i].1).unwrap();
-                        write!(out, "LOOK {} {p} {x} {} {depth:.4} 0 {} {} {} {:.5} 0 0 0 {}\nROOT {} {p} {x}", f[0], t.lines, root[x].len(), over(0.01), over(0.05), root[x][top].1 as f64 / total, root[x][top].0.pack().unwrap(), f[0]).unwrap();
-                        for t in &root[x] { write!(out, " {}:{}:{:.6}", t.0.pack().unwrap(), t.1, t.2).unwrap(); }
-                        out.push('\n');
-                    }
-                    print!("{out}");
+                    let what = format!("lines {} walks {} batches {} positions {} moved {} joined {} ms a move {:.1}", t.lines, t.walks, q.batches, q.worked, q.moved.0, t.joined, 1e3 * q.moved.1 / q.moved.0.max(1) as f64);
+                    print!("{}", told(f[0], p, &what, t.lines as u32, depth, &root));
                 }
             });
         }
