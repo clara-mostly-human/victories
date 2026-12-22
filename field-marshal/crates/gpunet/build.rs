@@ -5,16 +5,17 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=src/shim.m");
+    println!("cargo:rerun-if-changed=src/ane.m");
     println!("cargo:rustc-check-cfg=cfg(gpunet)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let obj = out.join("gpunet.o");
+    let (obj, ane) = (out.join("gpunet.o"), out.join("anenet.o"));
     let lib = out.join("libgpunetshim.a");
     let _ = std::fs::remove_file(&lib);
     let ran = |c: &mut std::process::Command| c.status().map(|s| s.success()).unwrap_or(false);
-    if !ran(std::process::Command::new("xcrun").args(["clang", "-fobjc-arc", "-O2", "-c", "src/shim.m", "-o"]).arg(&obj)) || !ran(std::process::Command::new("ar").arg("rcs").arg(&lib).arg(&obj)) {
+    if !ran(std::process::Command::new("xcrun").args(["clang", "-fobjc-arc", "-O2", "-c", "src/shim.m", "-o"]).arg(&obj)) || !ran(std::process::Command::new("xcrun").args(["clang", "-fobjc-arc", "-O2", "-c", "src/ane.m", "-o"]).arg(&ane)) || !ran(std::process::Command::new("ar").arg("rcs").arg(&lib).arg(&obj).arg(&ane)) {
         println!("cargo:warning=the GPU reader (crates/gpunet/src/shim.m) did not compile: built without it");
         return;
     }
@@ -23,4 +24,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=gpunetshim");
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=CoreML");
+    println!("cargo:rustc-link-lib=framework=CoreVideo");
 }

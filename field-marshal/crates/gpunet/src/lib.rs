@@ -24,6 +24,14 @@ mod sys {
         pub fn gpunet_go(net: *mut c_void, slot: *mut c_void, n: i32);
         pub fn gpunet_state(slot: *mut c_void) -> i32;
         pub fn gpunet_clear(slot: *mut c_void);
+        pub fn gpunet_busy(net: *mut c_void) -> i64;
+        pub fn anenet_open(path: *const std::ffi::c_char, size: i32, n_in: i32, out: i32, pad: i32, threads: i32) -> *mut c_void;
+        pub fn anenet_slot(net: *mut c_void) -> *mut c_void;
+        pub fn anenet_put(net: *mut c_void, slot: *mut c_void, v: i32, idx: *const u16, val: *const f32, n: i32);
+        pub fn anenet_go(net: *mut c_void, slot: *mut c_void);
+        pub fn anenet_state(slot: *mut c_void) -> i32;
+        pub fn anenet_clear(slot: *mut c_void);
+        pub fn anenet_out(slot: *mut c_void, v: i32, n: i32, to: *mut f32);
     }
 }
 #[cfg(not(gpunet))]
@@ -35,6 +43,14 @@ mod sys {
     pub unsafe fn gpunet_go(_: *mut c_void, _: *mut c_void, _: i32) {}
     pub unsafe fn gpunet_state(_: *mut c_void) -> i32 { -1 }
     pub unsafe fn gpunet_clear(_: *mut c_void) {}
+    pub unsafe fn gpunet_busy(_: *mut c_void) -> i64 { 0 }
+    pub unsafe fn anenet_open(_: *const std::ffi::c_char, _: i32, _: i32, _: i32, _: i32, _: i32) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn anenet_slot(_: *mut c_void) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn anenet_put(_: *mut c_void, _: *mut c_void, _: i32, _: *const u16, _: *const f32, _: i32) {}
+    pub unsafe fn anenet_go(_: *mut c_void, _: *mut c_void) {}
+    pub unsafe fn anenet_state(_: *mut c_void) -> i32 { -1 }
+    pub unsafe fn anenet_clear(_: *mut c_void) {}
+    pub unsafe fn anenet_out(_: *mut c_void, _: i32, _: i32, _: *mut f32) {}
 }
 
 struct Slot {
@@ -94,47 +110,13 @@ impl GpuNet {
             return Err("no memory for the batches".into());
         }
         let g = GpuNet { p, slots, out, seen: net.n_in };
-        g.check(net)?;
+        check(&g, net)?;
         Ok(g)
     }
 
-    /// Every slot reads views of made-up inputs; the answers have to be the processor's.
-    fn check(&self, net: &PvNet) -> Result<(), String> {
-        let mut rng = victris_engine::pvsearch::Rng::new(7);
-        let mut pass = victris_engine::pvnet::Pass::default();
-        for k in 0..self.slots.len() {
-            let mut want = Vec::new();
-            for v in 0..128 {
-                let mut x = Inputs::default();
-                let step = net.n_in / 64;
-                for i in 0..60 {
-                    x.idx[i] = (i * step + rng.below(step)) as u16;
-                    x.val[i] = rng.unit() as f32;
-                }
-                (x.n, x.n0, x.n1) = (60, 60, 60);
-                self.put(k, v, &x);
-                net.forward(&x, &mut pass);
-                want.push((pass.g, pass.logits));
-            }
-            self.go(k, want.len());
-            let t = std::time::Instant::now();
-            while !self.done(k) {
-                if self.failed() || t.elapsed().as_secs() >= 5 {
-                    return Err("the GPU did not answer".into());
-                }
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
-            let mut o = [0.0f32; 1 + CLASSES];
-            for (v, w) in want.iter().enumerate() {
-                self.out(k, v, &mut o);
-                let far = (0..CLASSES).map(|c| (o[1 + c] - w.1[c]).abs()).fold((o[0] - w.0).abs(), f32::max);
-                // (half floats inside: a hundredth is usual. Not a number fails too.)
-                if !(far < 0.1) {
-                    return Err(format!("the GPU's answer is {far} away from the processor's"));
-                }
-            }
-        }
-        Ok(())
+    /// How long the GPU has worked on this network's batches since it was opened.
+    pub fn busy(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(unsafe { sys::gpunet_busy(self.p) } as u64)
     }
 
     /// Whether no batch is out, so that a search may start; broken ones are forgotten.
@@ -147,6 +129,45 @@ impl GpuNet {
         }
         rested
     }
+}
+
+/// Every slot reads views of made-up inputs; the answers have to be the processor's.
+fn check(r: &dyn Reader, net: &PvNet) -> Result<(), String> {
+    let mut rng = victris_engine::pvsearch::Rng::new(7);
+    let mut pass = victris_engine::pvnet::Pass::default();
+    for k in 0..r.slots() {
+        let mut want = Vec::new();
+        for v in 0..(2 * r.fits(k)).min(128) {
+            let mut x = Inputs::default();
+            let step = net.n_in / 64;
+            for i in 0..60 {
+                x.idx[i] = (i * step + rng.below(step)) as u16;
+                x.val[i] = rng.unit() as f32;
+            }
+            (x.n, x.n0, x.n1) = (60, 60, 60);
+            r.put(k, v, &x);
+            net.forward(&x, &mut pass);
+            want.push((pass.g, pass.logits));
+        }
+        r.go(k, want.len());
+        let t = std::time::Instant::now();
+        while !r.done(k) {
+            if r.failed() || t.elapsed().as_secs() >= 5 {
+                return Err("no answer".into());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let mut o = [0.0f32; 1 + CLASSES];
+        for (v, w) in want.iter().enumerate() {
+            r.out(k, v, &mut o);
+            let far = (0..CLASSES).map(|c| (o[1 + c] - w.1[c]).abs()).fold((o[0] - w.0).abs(), f32::max);
+            // (half floats inside: a hundredth is usual. Not a number fails too.)
+            if !(far < 0.1) {
+                return Err(format!("an answer is {far} away from the processor's"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Reader for GpuNet {
@@ -179,5 +200,138 @@ impl Reader for GpuNet {
     fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) {
         assert!(v < 2 * ROOM);
         unsafe { std::ptr::copy_nonoverlapping((self.slots[k].b[3] as *const f32).add(v * self.out), to.as_mut_ptr(), 1 + CLASSES) }
+    }
+}
+
+/// A network on the Neural Engine, through a Core ML model compiled for one batch size.
+pub struct AneNet {
+    p: *mut std::ffi::c_void,
+    slots: Vec<*mut std::ffi::c_void>,
+    /// positions a batch
+    fits: usize,
+    seen: usize,
+}
+// (as for `GpuNet`)
+unsafe impl Send for AneNet {}
+unsafe impl Sync for AneNet {}
+
+impl AneNet {
+    /// `path`: the compiled model (.mlmodelc) of `net` for `views` views. `threads` of its own hand
+    /// the batches to the Neural Engine and wait for them; with 0 the searching thread hands them over
+    /// itself and one of Core ML's says when they are back.
+    pub fn open(net: &PvNet, path: &str, views: usize, slots: usize, threads: usize) -> Result<AneNet, String> {
+        if cfg!(not(gpunet)) {
+            return Err("built without the Neural Engine reader".into());
+        }
+        let c = std::ffi::CString::new(path).map_err(|_| "not a path")?;
+        let p = unsafe { sys::anenet_open(c.as_ptr(), views as i32, net.n_in as i32, 1 + CLASSES as i32, PAD as i32, threads as i32) };
+        if p.is_null() {
+            return Err(format!("Core ML did not take {path}"));
+        }
+        let slots = (0..slots).map(|_| unsafe { sys::anenet_slot(p) }).collect::<Vec<_>>();
+        if slots.iter().any(|s| s.is_null()) {
+            return Err("no memory for the batches".into());
+        }
+        let a = AneNet { p, slots, fits: views / 2, seen: net.n_in };
+        check(&a, net)?;
+        Ok(a)
+    }
+    pub fn rested(&self) -> bool {
+        let rested = self.slots.iter().all(|s| unsafe { sys::anenet_state(*s) } != 0);
+        if rested {
+            for s in &self.slots {
+                unsafe { sys::anenet_clear(*s) };
+            }
+        }
+        rested
+    }
+}
+
+impl Reader for AneNet {
+    fn slots(&self) -> usize {
+        self.slots.len()
+    }
+    fn room(&self) -> usize {
+        self.fits
+    }
+    fn put(&self, k: usize, v: usize, x: &Inputs) {
+        let n = (0..x.n.min(PAD)).take_while(|i| (x.idx[*i] as usize) < self.seen).count();
+        assert!(v < 2 * self.fits);
+        unsafe { sys::anenet_put(self.p, self.slots[k], v as i32, x.idx.as_ptr(), x.val.as_ptr(), n as i32) }
+    }
+    fn go(&self, k: usize, _views: usize) {
+        // (rows past the batch hold an older one's inputs: their answers are not looked at)
+        unsafe { sys::anenet_go(self.p, self.slots[k]) }
+    }
+    fn done(&self, k: usize) -> bool {
+        unsafe { sys::anenet_state(self.slots[k]) == 1 }
+    }
+    fn failed(&self) -> bool {
+        self.slots.iter().any(|s| unsafe { sys::anenet_state(*s) } < 0)
+    }
+    fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) {
+        assert!(v < 2 * self.fits);
+        unsafe { sys::anenet_out(self.slots[k], v as i32, 1 + CLASSES as i32, to.as_mut_ptr()) }
+    }
+}
+
+/// The same network on both chips: chip 0 is the GPU, chip 1 the Neural Engine. Each batch goes
+/// where it would be back first, by `cost` (how long a batch takes on each, against the other).
+pub struct Both {
+    pub gpu: GpuNet,
+    pub ane: AneNet,
+    pub cost: [f32; 2],
+}
+
+impl Both {
+    pub fn rested(&self) -> bool {
+        // (both are asked: each forgets its own broken batches)
+        let (g, a) = (self.gpu.rested(), self.ane.rested());
+        g && a
+    }
+    fn at(&self, k: usize) -> (&dyn Reader, usize) {
+        let g = self.gpu.slots();
+        if k < g { (&self.gpu, k) } else { (&self.ane, k - g) }
+    }
+}
+
+impl Reader for Both {
+    fn slots(&self) -> usize {
+        self.gpu.slots() + self.ane.slots()
+    }
+    fn room(&self) -> usize {
+        self.gpu.room().max(self.ane.room())
+    }
+    fn put(&self, k: usize, v: usize, x: &Inputs) {
+        let (r, k) = self.at(k);
+        r.put(k, v, x)
+    }
+    fn go(&self, k: usize, views: usize) {
+        let (r, k) = self.at(k);
+        r.go(k, views)
+    }
+    fn done(&self, k: usize) -> bool {
+        let (r, k) = self.at(k);
+        r.done(k)
+    }
+    fn failed(&self) -> bool {
+        self.gpu.failed() || self.ane.failed()
+    }
+    fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) {
+        let (r, k) = self.at(k);
+        r.out(k, v, to)
+    }
+    fn chips(&self) -> usize {
+        2
+    }
+    fn chip(&self, k: usize) -> usize {
+        (k >= self.gpu.slots()) as usize
+    }
+    fn fits(&self, k: usize) -> usize {
+        let (r, k) = self.at(k);
+        r.fits(k)
+    }
+    fn cost(&self, chip: usize) -> f32 {
+        self.cost[chip]
     }
 }
