@@ -24,6 +24,7 @@ use crate::storeplay::{draw, note_miss, solver};
 use crate::tracker::Tracker;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::channel;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use victris_engine::turn::RawTurn;
@@ -180,53 +181,67 @@ pub fn checked(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, me: us
     let end = started + Duration::from_millis(cap);
     let half = started + Duration::from_millis((cap as f64 * (1.0 - KEPT)) as u64);
     let threads = (pb.tree_pv_threads.max(1) as usize).saturating_sub(1).max(1);
-    let (give, take) = std::sync::mpsc::channel::<Vec<RawTurn>>();
-    std::thread::scope(|sc| {
-        let exact = sc.spawn(move || {
-            let left = |to: Instant| to.saturating_duration_since(Instant::now()).as_secs_f64();
-            let mut x = solver::Live::new(e, s, me, left(half), None, false);
-            let got = x.solve(pb.store_check_ticks);
-            let list = take.recv().unwrap_or_default();
-            let mut gives = Vec::new();
-            let Some(got) = got else { return (None, gives) };
-            for t in list {
-                // (where the answer takes too long, over a tick less: far quicker, and still exact)
-                x.go_on(left(end) * 0.6);
-                let g = x.gives_up(got.depth, t, got.worth).or_else(|| {
-                    x.go_on(left(end));
-                    x.gives_up(got.depth - 1, t, *got.worths.get((got.depth as usize).checked_sub(2)?)?)
-                });
-                let Some(g) = g else { break };
-                gives.push((t, g));
-                if g <= pb.store_check_hp {
-                    break;
-                }
-            }
-            (Some(got), gives)
-        });
-        let g = solve(e, net, s, me, &Asked { among: None, until: half, threads, most: pb.store_live_ticks });
-        let mut list: Vec<RawTurn> = Vec::new();
-        if let Some(g) = &g {
-            list.push(drawn(&g.mix, u));
-            for t in g.mix.iter().map(|m| m.0).chain(g.rated.iter().map(|r| r.0)) {
-                if list.len() < ASKED && !list.contains(&t) {
-                    list.push(t);
-                }
+    let (give, take) = channel::<Vec<RawTurn>>();
+    let (tell, told) = channel::<Exact>();
+    // (a thread that is not waited for past the end: a single step of the solver can take a while)
+    let (e_, s_, ticks, hp) = (solver::lasting(e), *s, pb.store_check_ticks, pb.store_check_hp);
+    std::thread::spawn(move || {
+        let left = |to: Instant| to.saturating_duration_since(Instant::now()).as_secs_f64();
+        let mut x = solver::Live::new(e_, &s_, me, left(half), None, false);
+        let got = x.solve(ticks);
+        let list = take.recv().unwrap_or_default();
+        let Some(got) = got else { return };
+        let (depth, worth, worths) = (got.depth, got.worth, got.worths.clone());
+        let _ = tell.send(Exact::Solved(got));
+        for t in list {
+            // (where the answer takes too long, over a tick less: far quicker, and still exact)
+            x.go_on(left(end) * 0.6);
+            let g = x.gives_up(depth, t, worth).or_else(|| {
+                x.go_on(left(end));
+                x.gives_up(depth - 1, t, *worths.get((depth as usize).checked_sub(2)?)?)
+            });
+            let Some(g) = g else { break };
+            let _ = tell.send(Exact::Gives(t, g));
+            if g <= hp {
+                break;
             }
         }
-        let first = list.first().copied();
-        let _ = give.send(list);
-        let (got, gives) = exact.join().expect("the exact solver");
-        let least = gives.iter().min_by(|a, b| a.1.total_cmp(&b.1));
-        let turn = match (gives.last(), &got) {
-            // the last asked about is the first that holds
-            (Some((t, g)), _) if *g <= pb.store_check_hp => *t,
-            // none does: the solver's own (unless time ran out before the first was settled)
-            (Some(_), Some(x)) if !x.mix.is_empty() && least.is_some_and(|l| l.1 > pb.store_check_hp) => drawn(&x.mix, u),
-            _ => first.unwrap_or(RawTurn::IDLE),
-        };
-        Checked { solve: g, turn, depth: got.as_ref().map_or(0, |x| x.depth), worth: got.as_ref().map_or(0.0, |x| x.worth), gives }
-    })
+    });
+    let g = solve(e, net, s, me, &Asked { among: None, until: half, threads, most: pb.store_live_ticks });
+    let mut list: Vec<RawTurn> = Vec::new();
+    if let Some(g) = &g {
+        list.push(drawn(&g.mix, u));
+        for t in g.mix.iter().map(|m| m.0).chain(g.rated.iter().map(|r| r.0)) {
+            if list.len() < ASKED && !list.contains(&t) {
+                list.push(t);
+            }
+        }
+    }
+    let first = list.first().copied();
+    let _ = give.send(list);
+    let (mut got, mut gives) = (None, Vec::new());
+    // (it closes the channel when it is done)
+    while let Ok(m) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        match m {
+            Exact::Solved(x) => got = Some(x),
+            Exact::Gives(t, g) => gives.push((t, g)),
+        }
+    }
+    let turn = match (gives.last(), &got) {
+        // the last asked about is the first that holds
+        (Some((t, g)), _) if *g <= hp => *t,
+        // none does: the solver's own
+        (Some(_), Some(x)) if !x.mix.is_empty() => drawn(&x.mix, u),
+        // not settled in time
+        _ => first.unwrap_or(RawTurn::IDLE),
+    };
+    Checked { solve: g, turn, depth: got.as_ref().map_or(0, |x| x.depth), worth: got.as_ref().map_or(0.0, |x| x.worth), gives }
+}
+
+/// What the exact solver tells while the live solve goes on.
+enum Exact {
+    Solved(solver::Solved),
+    Gives(RawTurn, f64),
 }
 
 /// The turn for `s`, what we believe with the opponent in sight. None: the learned search's.

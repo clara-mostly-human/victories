@@ -58,6 +58,11 @@ pub mod solver {
         k
     }
 
+    /// This map's rules, kept for as long as the process runs.
+    pub fn lasting(e: &Engine) -> &'static Engine {
+        kit(e).e
+    }
+
     fn tables() -> &'static Tables {
         static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
         // 32 bytes an entry; VICTRIS_STORE_BITS=22: 1 << 22 one-tick games, half as many of the others
