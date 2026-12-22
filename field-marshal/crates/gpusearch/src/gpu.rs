@@ -39,19 +39,12 @@ struct Cmd {
 }
 
 const HEAD: &str = include_str!("head.metal");
-<<<<<<< HEAD
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
 /// The kernels in the order a batch goes through them, the one of `gm_beat`, and the two more that a
 /// batch with the Neural Engine goes through (`ane.rs`).
-const KERNEL: [&str; HANDED + 2] = ["f_read", "first", "second", "third", "f_learn", "f_beat", "f_dense", "widen"];
-const STEPS: usize = 5;
-const HANDED: usize = STEPS + 1;
-=======
-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
-/// The kernels in the order a batch goes through them, and the one of `gm_beat`.
-const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
+const KERNEL: [&str; HANDED + 2] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "f_dense", "widen"];
 const STEPS: usize = 6;
->>>>>>> parent of 5bac0b5f4 (search on the GPU: a view's thread works out the position and the network's inputs in one go)
+const HANDED: usize = STEPS + 1;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
