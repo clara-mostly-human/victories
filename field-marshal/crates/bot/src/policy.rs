@@ -462,9 +462,12 @@ pub struct Playbook {
     /// With `tree_pv_gpu_dir`: a line under way counts as the average result of the pair of turns
     /// it took, one that waited for another's position starts again from the root, and only so
     /// many are under way through a new position at once (`Batching::by_pair`, `again` and `cap`,
-    /// at 1). Off (the default): as `tree_pv_flight_loss`
+    /// `tree_pv_flight_limit`). Off (the default): as `tree_pv_flight_loss`
     /// says, turn by turn. Meant for a `tree_pv_flight_loss` of 0.
     pub tree_pv_flight_pairs: bool,
+    /// With `tree_pv_flight_pairs`: the limit of lines under way through a new position, 1 and this
+    /// many times its lines so far (1, the default; 0: no limit) (`Batching::cap`).
+    pub tree_pv_flight_limit: f64,
     /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
     /// about as many new ones a tick as it runs lines, 100,000 and more.
     pub tree_pv_gpu_nodes: u32,
@@ -710,6 +713,7 @@ impl Default for Playbook {
             tree_pv_flight_out: 2,
             tree_pv_flight_loss: 1.0,
             tree_pv_flight_pairs: false,
+            tree_pv_flight_limit: 1.0,
             tree_pv_gpu_nodes: 300_000,
             tree_pv_gpu_threads: 1,
             tree_pv_gpu_guess: true,
@@ -1031,6 +1035,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flight_pairs").and_then(Value::as_bool) {
             p.tree_pv_flight_pairs = x;
+        }
+        if let Some(x) = v.get("tree_pv_flight_limit").and_then(Value::as_f64) {
+            p.tree_pv_flight_limit = x.clamp(0.0, 16.0);
         }
         if let Some(x) = v.get("tree_pv_flight").and_then(Value::as_u64) {
             p.tree_pv_flight = (x as u32).clamp(16, 1024);
@@ -1925,7 +1932,7 @@ fn gpu_batching(pb: &Playbook, flight: usize) -> victris_engine::pvsearch::Batch
         0 => flight / 4,
         batch => (batch * flight / pb.tree_pv_flight.max(1) as usize).max(1),
     };
-    victris_engine::pvsearch::Batching { flight, least, deep: pb.tree_pv_flight_out.max(1) as usize, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cap: if pb.tree_pv_flight_pairs { 1.0 } else { 0.0 }, cores: Some(&crate::gpu::CORES), ..Default::default() }
+    victris_engine::pvsearch::Batching { flight, least, deep: pb.tree_pv_flight_out.max(1) as usize, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cap: if pb.tree_pv_flight_pairs { pb.tree_pv_flight_limit as f32 } else { 0.0 }, cores: Some(&crate::gpu::CORES), ..Default::default() }
 }
 
 /// The learned search's tree kept between ticks, per match (seed) and seat.
@@ -3832,5 +3839,8 @@ mod batch_tests {
         let v = serde_json::json!({"tree_pv_flight": 256, "tree_pv_flight_batch": 64, "tree_pv_flight_out": 3, "tree_pv_flight_pairs": true});
         assert_eq!(how(v.clone(), 256), (64, 3, true, true, 1.0));
         assert_eq!(how(v, 128), (32, 3, true, true, 1.0));
+        // the limit is a number of its own, and nothing without the switch
+        assert_eq!(how(serde_json::json!({"tree_pv_flight": 1024, "tree_pv_flight_pairs": true, "tree_pv_flight_limit": 0.25}), 1024), (256, 2, true, true, 0.25));
+        assert_eq!(how(serde_json::json!({"tree_pv_flight": 1024, "tree_pv_flight_limit": 0.25}), 1024), (256, 2, false, false, 0.0));
     }
 }
