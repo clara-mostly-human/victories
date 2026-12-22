@@ -1066,6 +1066,7 @@ fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
             return;
         }
         every_turn(e, s, seat, r, out);
+        fewer(e, s, seat, r, out);
         // (the shorter ones, near the end, are the many)
         if l.len() >= [32768, 8192, 4096][(r as usize).clamp(1, 3) - 1] {
             l.clear();
@@ -1128,6 +1129,76 @@ fn last_turns<T>(e: &Engine, s: &State, seat: usize, say: impl Fn(&LastTurns) ->
     })
 }
 
+/// `--few-side`, `--few-ring`: the fighter the worth is for (1), the other (2) or both (3) fire, with two ticks to go or
+/// more, only along the lines that pass nearest the middle of a tile the other can be on after
+/// that many steps (0: the one it is on), and throws frost onto those tiles only.
+///
+/// Kept as the fighter itself: 0, 1, 2 nobody, 3 both.
+static FEW: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(2), std::sync::atomic::AtomicUsize::new(0)];
+
+fn fewer(e: &Engine, s: &State, seat: usize, r: u32, l: &mut Vec<RawTurn>) {
+    let who = FEW[0].load(std::sync::atomic::Ordering::Relaxed);
+    if r < 2 || who != seat && who != 3 {
+        return;
+    }
+    let ring = FEW[1].load(std::sync::atomic::Ordering::Relaxed) as i32;
+    let (me, you) = (s.fighters[seat].pos, s.fighters[1 - seat].pos);
+    let from = |t: &RawTurn| {
+        let mut p = me;
+        let (d, n) = match (t.mv, t.dash) {
+            (_, DirIn::Dir(d)) => (d, e.rules.dash_distance),
+            (DirIn::Dir(d), _) => (d, 1),
+            _ => return p,
+        };
+        for _ in 0..n {
+            if e.map.step_blocked(p, d) {
+                break;
+            }
+            p = [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]];
+        }
+        p
+    };
+    let feet = |t: &RawTurn| RawTurn { attack: AttackIn::None, ..*t };
+    let mut keep = vec![false; l.len()];
+    let mut i = 0;
+    while i < l.len() {
+        let mut j = i;
+        while j < l.len() && feet(&l[j]) == feet(&l[i]) {
+            j += 1;
+        }
+        let p = from(&l[i]);
+        let mut near = vec![(f64::MAX, usize::MAX); ((2 * ring + 1) * (2 * ring + 1)) as usize];
+        for k in i..j {
+            let AttackIn::Named { attack, target: TargetIn::Tile(q) } = l[k].attack else {
+                keep[k] = true;
+                continue;
+            };
+            if !matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }) {
+                keep[k] = (q[0] - you[0]).abs().max((q[1] - you[1]).abs()) <= ring;
+                continue;
+            }
+            let d = [(q[0] - p[0]) as f64, (q[1] - p[1]) as f64];
+            let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            for (z, near) in near.iter_mut().enumerate() {
+                let (x, y) = (z as i32 % (2 * ring + 1) - ring, z as i32 / (2 * ring + 1) - ring);
+                let g = [(you[0] + x - p[0]) as f64, (you[1] + y - p[1]) as f64];
+                let along = (g[0] * d[0] + g[1] * d[1]) / n;
+                let off = if along < 0.0 { 1e6 } else { ((g[0] * d[1] - g[1] * d[0]) / n).abs() };
+                if off < near.0 - 1e-9 {
+                    *near = (off, k);
+                }
+            }
+        }
+        near.iter().filter(|n| n.0 < 1e5).for_each(|n| keep[n.1] = true);
+        i = j;
+    }
+    let mut k = 0;
+    l.retain(|_| {
+        k += 1;
+        keep[k - 1]
+    });
+}
+
 /// The same with its parts, for two ticks and more: both are kept, and nothing is copied.
 fn listed(e: &Engine, s: &State, seat: usize, r: u32) -> std::rc::Rc<Listed> {
     type Lists = HashMap<(usize, u128), std::rc::Rc<Listed>, std::hash::BuildHasherDefault<Asis128>>;
@@ -1144,6 +1215,7 @@ fn listed(e: &Engine, s: &State, seat: usize, r: u32) -> std::rc::Rc<Listed> {
             return v.clone();
         }
         every_turn(e, s, seat, r, &mut made);
+        fewer(e, s, seat, r, &mut made);
         if l.len() >= 8192 {
             l.clear();
         }
@@ -7198,6 +7270,389 @@ fn replay_text(path: &str) -> Option<String> {
     }
 }
 
+/// A model of a solver for the GPU (`--waves 1`): every position met is kept once with a floor and a
+/// ceiling, and a guess of the few turns each side needs there. In one wave all that is asked for
+/// goes down through the ticks and all answers come back up; nothing waits for anything within a
+/// wave. A position's floor is what the guess of one side holds against EVERY turn of the other,
+/// its ceiling what the guess of the other gives to every turn of the first.
+struct Wave {
+    s: State,
+    lists: Option<[Vec<RawTurn>; 2]>,
+    /// the turns in the guess, by side
+    on: [Vec<u32>; 2],
+    /// those of them whose cells are there
+    full: [Vec<u32>; 2],
+    kids: HashMap<(u32, u32), (f64, u32)>,
+    lo: f64,
+    hi: f64,
+    /// what is asked in this wave: only worths between the two matter
+    ask: Option<(f64, f64)>,
+    asks: u32,
+    mix: [Vec<(u32, f64)>; 2],
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct Waves {
+    waves: u64,
+    nodes: [u64; 16],
+    asked: [u64; 16],
+    cells: u64,
+    lps: u64,
+}
+
+fn waves(c: &mut Ctx, s0: &State, r0: u32, hints: &mut HashMap<u128, [Vec<RawTurn>; 2]>, eps: f64, most: u64, add: usize) -> (f64, f64, Waves) {
+    let x = c.x;
+    let mut n = Waves::default();
+    let mut all: Vec<Vec<Wave>> = (0..=r0).map(|_| Vec::new()).collect();
+    let mut at: Vec<HashMap<u128, u32>> = (0..=r0).map(|_| HashMap::new()).collect();
+    let caps = |c: &Ctx, s: &State, r: u32| -> (f64, f64) {
+        let e = c.e;
+        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
+        let up = |i: usize| {
+            let (d, hp) = (harm(e, s, i, r).1, s.fighters[1 - i].hp);
+            (if d >= hp { hp + KILL.load(std::sync::atomic::Ordering::Relaxed) } else { d } + heal * pads_near(e, s, i, r, PadKind::Health)) as f64
+        };
+        (-up(1 - x), up(x))
+    };
+    fn node(c: &mut Ctx, all: &mut [Vec<Wave>], at: &mut [HashMap<u128, u32>], n: &mut Waves, s: State, r: u32, caps: &dyn Fn(&Ctx, &State, u32) -> (f64, f64)) -> u32 {
+        let k = if s.result.is_some() { 1 } else { c.win.key(&s, c.x, r).0 };
+        if let Some(i) = at[r as usize].get(&k) {
+            return *i;
+        }
+        let (lo, hi) = if s.result.is_some() || r == 0 {
+            (0.0, 0.0)
+        } else if r == 1 {
+            let v = one_tick(c, &s).map_or(0.0, |w| w.v);
+            (v, v)
+        } else if k == c.win.quiet(&s, r) {
+            (0.0, 0.0)
+        } else {
+            caps(c, &s, r)
+        };
+        n.nodes[r as usize] += 1;
+        let i = all[r as usize].len() as u32;
+        all[r as usize].push(Wave { s, lists: None, on: Default::default(), full: Default::default(), kids: HashMap::new(), lo, hi, ask: None, asks: 0, mix: Default::default() });
+        at[r as usize].insert(k, i);
+        i
+    }
+    let root = node(c, &mut all, &mut at, &mut n, s0.clone(), r0, &caps) as usize;
+    let big = 1e6;
+    while n.waves < most && all[r0 as usize][root].hi - all[r0 as usize][root].lo > eps {
+        n.waves += 1;
+        all[r0 as usize][root].ask = Some((-big, big));
+        // down: twice through every position is not needed, each asks its children from what is
+        // known now
+        for r in (2..=r0).rev() {
+            for i in 0..all[r as usize].len() {
+                let Some((alpha, beta)) = all[r as usize][i].ask else { continue };
+                let mut w = std::mem::replace(&mut all[r as usize][i], Wave { s: s0.clone(), lists: None, on: Default::default(), full: Default::default(), kids: HashMap::new(), lo: 0.0, hi: 0.0, ask: None, asks: 0, mix: Default::default() });
+                if w.hi - w.lo <= eps || w.lo >= beta - eps || w.hi <= alpha + eps {
+                    w.ask = None;
+                    all[r as usize][i] = w;
+                    continue;
+                }
+                n.asked[r as usize] += 1;
+                w.asks += 1;
+                if w.lists.is_none() {
+                    let mut l = [Vec::new(), Vec::new()];
+                    turns(c.e, &w.s, x, r, &mut l[0]);
+                    turns(c.e, &w.s, 1 - x, r, &mut l[1]);
+                    let h = hints.get(&key(&w.s, 15));
+                    for z in 0..2 {
+                        if let Some(h) = h {
+                            w.on[z] = h[z].iter().filter_map(|t| l[z].iter().position(|q| q == t)).map(|q| q as u32).collect();
+                        }
+                        if w.on[z].is_empty() {
+                            // standing still (or the first turn there is)
+                            w.on[z].push(l[z].iter().position(|t| *t == RawTurn::IDLE).unwrap_or(0) as u32);
+                        }
+                    }
+                    w.lists = Some(l);
+                }
+                wave_game(c, &mut w, r, x, &mut |c, s, r| node(c, &mut all, &mut at, &mut n, s, r, &caps), eps);
+                n.lps += 1;
+                // (the bounds of the children, as they are known)
+                let kids = &mut all[r as usize - 1];
+                let asks = wave_ask(&mut w, kids, alpha, beta, eps, add);
+                for (k, a, b) in asks {
+                    let q = &mut kids[k as usize];
+                    q.ask = Some(q.ask.map_or((a, b), |o| (o.0.min(a), o.1.max(b))));
+                }
+                all[r as usize][i] = w;
+            }
+        }
+        // up
+        for r in 2..=r0 {
+            let (below, here) = all.split_at_mut(r as usize);
+            let kids = &below[r as usize - 1];
+            for w in here[0].iter_mut().filter(|w| w.ask.is_some()) {
+                wave_worth(w, kids);
+                n.lps += 1;
+                w.ask = None;
+            }
+        }
+    }
+    n.cells = all.iter().flatten().map(|w| w.kids.len() as u64).sum();
+    for l in &all {
+        for w in l {
+            if let Some(q) = &w.lists {
+                let of = |z: usize| -> Vec<RawTurn> { w.on[z].iter().filter(|i| w.mix[z].iter().any(|m| m.0 == **i)).map(|i| q[z][*i as usize]).collect() };
+                hints.insert(key(&w.s, 15), [of(0), of(1)]);
+            }
+        }
+    }
+    let w = &all[r0 as usize][root];
+    (w.lo, w.hi, n)
+}
+
+/// The cells a game needs: the guess of each side against every turn of the other.
+fn wave_game(c: &mut Ctx, w: &mut Wave, r: u32, x: usize, node: &mut dyn FnMut(&mut Ctx, State, u32) -> u32, _eps: f64) {
+    let l = w.lists.as_ref().unwrap();
+    let here = lead(&w.s, x);
+    let mut want = Vec::new();
+    for &a in &w.on[0] {
+        want.extend((0..l[1].len() as u32).map(|b| (a, b)));
+    }
+    for &b in &w.on[1] {
+        want.extend((0..l[0].len() as u32).map(|a| (a, b)));
+    }
+    for (a, b) in want {
+        if !w.kids.contains_key(&(a, b)) {
+            let st = step(c, &w.s, l[0][a as usize], l[1][b as usize]);
+            let gain = (lead(&st, x) - here) as f64;
+            let k = node(c, st, r - 1);
+            w.kids.insert((a, b), (gain, k));
+        }
+    }
+    w.full = w.on.clone();
+}
+
+/// The value of the guess against the guess with one bound of the children, and both mixes.
+fn wave_lp(w: &Wave, of: &dyn Fn(u32, u32) -> f64) -> (f64, Vec<f64>, Vec<f64>) {
+    let (na, nb) = (w.on[0].len(), w.on[1].len());
+    let m: Vec<f64> = w.on[0].iter().flat_map(|a| w.on[1].iter().map(|b| of(*a, *b)).collect::<Vec<_>>()).collect();
+    lp_game(&m, na, nb)
+}
+
+/// What a game asks of its children, after new turns were added to the guess.
+fn wave_ask(w: &mut Wave, kids: &[Wave], alpha: f64, beta: f64, eps: f64, add: usize) -> Vec<(u32, f64, f64)> {
+    let l = w.lists.as_ref().unwrap();
+    let cell = |a: u32, b: u32| {
+        let (g, k) = w.kids[&(a, b)];
+        let q = &kids[k as usize];
+        (g + q.lo, g + q.hi, k, g)
+    };
+    let mid = |a: u32, b: u32| {
+        let q = cell(a, b);
+        (q.0 + q.1) / 2.0
+    };
+    let (v, p, q) = wave_lp(w, &mid);
+    // (what matters is on which side of the window it lies)
+    let t = v.clamp(alpha.max(w.lo), beta.min(w.hi));
+    let mut out = Vec::new();
+    let pick = |on: &[u32], p: &[f64]| -> Vec<(u32, f64)> { on.iter().zip(p).filter(|k| *k.1 > 1e-9).map(|k| (*k.0, *k.1)).collect() };
+    let (pa, qb) = (pick(&w.on[0], &p), pick(&w.on[1], &q));
+    // the guess against the guess: exactly
+    for (a, _) in &pa {
+        for (b, _) in &qb {
+            let (lo, hi, k, _) = cell(*a, *b);
+            if hi - lo > eps {
+                out.push((k, -1e6, 1e6));
+            }
+        }
+    }
+    // the guess against all else: is it at least as much as the game comes to?
+    let mut worst: [Vec<(f64, u32)>; 2] = Default::default();
+    for b in 0..l[1].len() as u32 {
+        let (mut lo, mut m, mut hi) = (0.0, 0.0, 0.0);
+        for (a, p) in &pa {
+            let q = cell(*a, b);
+            lo += p * q.0;
+            hi += p * q.1;
+            m += p * mid(*a, b);
+        }
+        if lo >= t - eps {
+            continue;
+        }
+        if hi < t - eps && !w.on[1].contains(&b) {
+            // it does worse whatever is found: the other side's guess needs this turn
+            worst[1].push((hi, b));
+            continue;
+        }
+        // shares of what is missing by how far each could still come down
+        for (a, _) in &pa {
+            let q = cell(*a, b);
+            if q.1 - q.0 > eps {
+                let need = if hi - lo > 1e-9 { q.0 + (q.1 - q.0) * ((t - lo) / (hi - lo)).clamp(0.0, 1.0) } else { m } - q.3;
+                out.push((q.2, need - 2.0 * eps, need));
+            }
+        }
+    }
+    for a in 0..l[0].len() as u32 {
+        let (mut lo, mut hi) = (0.0, 0.0);
+        for (b, p) in &qb {
+            let q = cell(a, *b);
+            lo += p * q.0;
+            hi += p * q.1;
+        }
+        if hi <= t + eps {
+            continue;
+        }
+        if lo > t + eps && !w.on[0].contains(&a) {
+            worst[0].push((-lo, a));
+            continue;
+        }
+        for (b, _) in &qb {
+            let q = cell(a, *b);
+            if q.1 - q.0 > eps {
+                let need = if hi - lo > 1e-9 { q.0 + (q.1 - q.0) * ((t - lo) / (hi - lo)).clamp(0.0, 1.0) } else { t } - q.3;
+                out.push((q.2, need, need + 2.0 * eps));
+            }
+        }
+    }
+    for z in 0..2 {
+        worst[z].sort_by(|a, b| a.0.total_cmp(&b.0));
+        let new: Vec<u32> = worst[z].iter().take(add).map(|k| k.1).collect();
+        w.on[z].extend(new);
+    }
+    w.mix = [pa, qb];
+    out
+}
+
+/// The floor and the ceiling of a game from its children's.
+fn wave_worth(w: &mut Wave, kids: &[Wave]) {
+    let l = w.lists.as_ref().unwrap();
+    // (turns added in this wave have no cells yet)
+    let has = |a: u32, b: u32| w.kids.get(&(a, b)).map(|q| (q.0 + kids[q.1 as usize].lo, q.0 + kids[q.1 as usize].hi));
+    let on = &w.full;
+    let (na, nb) = (on[0].len(), on[1].len());
+    if na == 0 || nb == 0 {
+        return;
+    }
+    for which in 0..2 {
+        let m: Vec<f64> = on[0].iter().flat_map(|a| on[1].iter().map(|b| { let q = has(*a, *b).unwrap(); if which == 0 { q.0 } else { q.1 } }).collect::<Vec<_>>()).collect();
+        let (_, p, q) = lp_game(&m, na, nb);
+        let lo = (0..l[1].len() as u32).map(|b| on[0].iter().zip(&p).map(|(a, p)| if *p > 0.0 { p * has(*a, b).unwrap().0 } else { 0.0 }).sum::<f64>()).fold(f64::MAX, f64::min);
+        let hi = (0..l[0].len() as u32).map(|a| on[1].iter().zip(&q).map(|(b, q)| if *q > 0.0 { q * has(a, *b).unwrap().1 } else { 0.0 }).sum::<f64>()).fold(f64::MIN, f64::max);
+        w.lo = w.lo.max(lo);
+        w.hi = w.hi.min(hi).max(w.lo);
+    }
+}
+
+/// `--layers TICKS`: how many different positions can come about after 1, 2, ... ticks from a
+/// position, every one of them listed once (by the store's fingerprint for the ticks that are
+/// left), whatever either does. A layer of more than `keep` goes on with a sample of it: those
+/// whose fingerprint falls in one share of the numbers; the count is then what the sample's own
+/// children come to over that share (`~`: each child counted once per sampled parent set, so
+/// too low where many parents share children; the pairs played are scaled by the share too).
+fn layers(e: &'static Engine, s0: &State, depth: u32, keep: usize, threads: usize) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut layer: Vec<State> = vec![s0.clone()];
+    let mut share = 1.0f64;
+    for r in (1..=depth).rev() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        // fingerprint -> the first with it; the bodies alone; one side's own part, twice
+        type Set = HashMap<u128, State, std::hash::BuildHasherDefault<Asis128>>;
+        type Nums = std::collections::HashSet<u128, std::hash::BuildHasherDefault<Asis128>>;
+        let sum = std::sync::Mutex::new((Vec::<Set>::new(), Vec::<[Nums; 4]>::new(), [0u64; 6]));
+        std::thread::scope(|scope| {
+            for _ in 0..threads.max(1) {
+                scope.spawn(|| {
+                    let win = Window::new(e);
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    let mut set = Set::default();
+                    let mut parts_: [Nums; 4] = Default::default();
+                    let mut n = [0u64; 6];
+                    loop {
+                        let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(s) = layer.get(j) else { break };
+                        turns(e, s, 0, r, &mut a);
+                        turns(e, s, 1, r, &mut b);
+                        n[0] += (a.len() * b.len()) as u64;
+                        n[4] += a.len() as u64;
+                        n[5] += b.len() as u64;
+                        if r == 1 {
+                            continue;
+                        }
+                        for x in &a {
+                            for y in &b {
+                                let mut c = s.clone();
+                                e.step(&mut c, &[*x, *y]);
+                                if c.result.is_some() || !c.fighters[0].alive || !c.fighters[1].alive {
+                                    n[1] += 1;
+                                    continue;
+                                }
+                                let k = win.key(&c, 0, r - 1).0;
+                                if k == win.quiet(&c, r - 1) {
+                                    n[2] += 1;
+                                    continue;
+                                }
+                                if let std::collections::hash_map::Entry::Vacant(v) = set.entry(k) {
+                                    n[3] += 1;
+                                    let mut h = [Hsh(1, 2), Hsh(3, 4), Hsh(5, 6)];
+                                    for (i, f) in c.fighters.iter().enumerate() {
+                                        let cd = |v: i32| v.clamp(0, r as i32 - 1) as i64;
+                                        let all = [f.pos[0] as i64, f.pos[1] as i64, f.state as i64, (f.state_end - c.tick).clamp(-1, r as i32) as i64, cd(f.cd_move), cd(f.cd_dash), cd(f.cd_attack[0]), cd(f.cd_attack[1]), cd(f.cd_attack[2])];
+                                        for q in all {
+                                            h[2].add(q);
+                                            h[i].add(q);
+                                        }
+                                    }
+                                    parts_[0].insert(h[0].out());
+                                    parts_[1].insert(h[1].out());
+                                    parts_[2].insert(h[2].out());
+                                    let mut z = Hsh(7, 8);
+                                    for p in c.projectiles() {
+                                        z.add(p.owner as i64);
+                                        for q in [p.exact_pos, [p.target[0] - p.origin[0], p.target[1] - p.origin[1]]] {
+                                            z.add(q[0] as i64);
+                                            z.add(q[1] as i64);
+                                        }
+                                    }
+                                    parts_[3].insert(z.out());
+                                    v.insert(c);
+                                }
+                            }
+                        }
+                    }
+                    let mut s = sum.lock().unwrap();
+                    s.0.push(set);
+                    s.1.push(parts_);
+                    for i in 0..6 {
+                        s.2[i] += n[i];
+                    }
+                });
+            }
+        });
+        let (sets, nums, n) = sum.into_inner().unwrap();
+        let mut all = Set::default();
+        for s in sets {
+            for (k, v) in s {
+                all.entry(k).or_insert(v);
+            }
+        }
+        let mut part: [Nums; 4] = Default::default();
+        for p in nums {
+            for (a, b) in part.iter_mut().zip(p) {
+                a.extend(b);
+            }
+        }
+        let here = layer.len();
+        out.push(json!({"left": r, "positions": here as f64 / share, "looked_at": here, "share": share, "pairs": n[0] as f64 / share, "rows": n[4] as f64 / here.max(1) as f64, "cols": n[5] as f64 / here.max(1) as f64,
+            "ends": n[1] as f64 / share, "quiet": n[2] as f64 / share, "children": all.len(), "children_scaled": all.len() as f64 / share,
+            "side0": part[0].len(), "side1": part[1].len(), "bodies": part[2].len(), "shots": part[3].len()}));
+        eprintln!("{}", out.last().unwrap());
+        let mut cut = 1.0f64;
+        if all.len() > keep {
+            cut = keep as f64 / all.len() as f64;
+        }
+        let limit = (cut * u64::MAX as f64) as u64;
+        layer = all.into_iter().filter(|(k, _)| cut >= 1.0 || ((k >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) <= limit).map(|x| x.1).collect();
+        share *= cut;
+    }
+    out
+}
+
 /// How many different positions the listed games hold, by the store's fingerprint `d` ticks
 /// deep (a position seen from either fighter is one position). Every tick with both fighters
 /// alive counts. Printed for the ticks with the fighters within `close` tiles, for the rest,
@@ -7597,6 +8052,9 @@ fn main() {
     SLAB_CHECK.store(num("--slab-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     GROUPS.store(num("--groups", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     BEST.store(num("--best", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    let few_side = num("--few-side", 0.0) as usize;
+    FEW[0].store(if few_side == 3 { 3 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    FEW[1].store(num("--few-ring", 0.0) as usize, std::sync::atomic::Ordering::Relaxed);
     EVERY.store(num("--every", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     let grade = num("--grade", 0.0) as i32;
     let fighters_spec = opt("--fighters");
@@ -7733,6 +8191,26 @@ fn main() {
         type Side<'a> = Wait<'a>;
         #[cfg(not(feature = "gpu"))]
         type Side<'a> = &'a ();
+        let layers_keep = num("--layers", 0.0) as usize;
+        if layers_keep > 0 {
+            for (path, tick) in &jobs {
+                let g = parse_replay(&std::fs::read_to_string(path).expect("a replay")).expect("a replay");
+                let e = kept_engine(&g.engine);
+                let mut s = e.new_match(g.seed);
+                for t in g.ticks.iter().take_while(|t| t.tick < *tick as i64) {
+                    e.step(&mut s, &t.turns);
+                }
+                // --layers-shots 0: the bodies alone, no gun ready in time and nothing in the air
+                if num("--layers-shots", 1.0) == 0.0 {
+                    s.n_projectiles = 0;
+                    let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+                    s.fighters.iter_mut().for_each(|f| f.cd_attack[gun] = 99);
+                }
+                let rows = layers(e, &s, max, layers_keep, threads);
+                writeln!(out.lock().unwrap(), "{}", json!({"g": path, "t": tick, "dist": (s.fighters[0].pos[0] - s.fighters[1].pos[0]).abs().max((s.fighters[0].pos[1] - s.fighters[1].pos[1]).abs()), "rows": rows})).unwrap();
+            }
+            return;
+        }
         let work = |side: Option<Side>| {
             let (of_gpu, beside) = (with_mills && side.is_some(), with_mills && side.is_none());
             if of_gpu {
@@ -7882,7 +8360,37 @@ fn main() {
                         found.push((s, real));
                     }
                 }
-                for (start, both) in found {
+                for (mut start, both) in found {
+                // --disarm N: the fighter the worth is for (1), the other (2), as if it had no gun,
+                // no frost and nothing in the air: with 1 no more than the true worth, with 2 no less
+                let bare = num("--disarm", 0.0) as usize;
+                if few_side == 1 || few_side == 2 {
+                    FEW[0].store(if few_side == 1 { x } else { 1 - x }, std::sync::atomic::Ordering::Relaxed);
+                }
+                if bare > 0 {
+                    let i = if bare == 1 { x } else { 1 - x };
+                    for (n, a) in e.rules.attacks.iter().enumerate() {
+                        if !matches!(a.kind, AttackKind::Burst { .. }) {
+                            start.fighters[i].cd_attack[n] = 99;
+                        }
+                    }
+                    let mut n = 0;
+                    for j in 0..start.n_projectiles as usize {
+                        if start.projectiles[j].owner as usize != i {
+                            start.projectiles[n] = start.projectiles[j];
+                            n += 1;
+                        }
+                    }
+                    start.n_projectiles = n as u8;
+                    let mut n = 0;
+                    for j in 0..start.n_areas as usize {
+                        if start.areas[j].owner as usize != i {
+                            start.areas[n] = start.areas[j];
+                            n += 1;
+                        }
+                    }
+                    start.n_areas = n as u8;
+                }
                 let real = both[x];
                 if halt.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -7966,6 +8474,22 @@ fn main() {
                     continue;
                 }
                 let limit = std::cell::Cell::new(if beside { budget.min(tried) } else { budget });
+                    if num("--waves", 0.0) > 0.0 {
+                        let mut hints = HashMap::new();
+                        let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last, kill: Default::default(), near: None, depth: max };
+                        let mut rows = Vec::new();
+                        for d in (num("--waves-from", 2.0) as u32)..=max {
+                            let t0 = Instant::now();
+                            let (lo, hi, n) = waves(&mut c, &start, d, &mut hints, num("--waves-eps", 0.001), num("--waves-most", 200.0) as u64, num("--waves-add", 2.0) as usize);
+                            rows.push(json!({"d": d, "lo": lo, "hi": hi, "worth": (lo + hi) / 2.0, "waves": n.waves, "nodes": n.nodes[..=d as usize], "asked": n.asked[..=d as usize], "cells": n.cells, "lps": n.lps, "secs": t0.elapsed().as_secs_f64()}));
+                            eprintln!("{stem} {} {}", start.tick, rows.last().unwrap());
+                            if hi - lo > 0.01 || t0.elapsed().as_secs_f64() > budget {
+                                break;
+                            }
+                        }
+                        let _ = writeln!(out.lock().unwrap(), "{}", json!({"g": stem, "t": start.tick, "x": x, "dist": dist, "rows": rows}));
+                        continue;
+                    }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
                     let budget = limit.get();
                     let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, aside, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };

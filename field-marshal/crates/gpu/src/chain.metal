@@ -29,7 +29,15 @@ struct Trip {
     uint g_big[3], cap_ready;
     // (where the room for cells and the free pages ran out: what is asked for after that waits)
     atomic_uint end_cells, n_pages, end_pages;
+    // (last ticks with many turns in play)
+    atomic_uint n_wide;
+    uint g_wide[3];
+    // (ways to stand that are not there yet)
+    atomic_uint n_stands;
+    uint g_stands[3];
 };
+static_assert(__builtin_offsetof(Trip, g_wide) == 356, "`LastGpu::chain` tells the GPU to look there");
+static_assert(__builtin_offsetof(Trip, g_stands) == 372 && sizeof(Trip) == 384, "and there");
 struct GSide {
     ulong key;   // (with the other two mixed in, so that one half written is none)
     ulong a, b;  // bodies | their number << 32, turns | their number << 32
@@ -46,6 +54,8 @@ inline void groups(device uint* g, uint n) {
 
 kernel void miss_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
     groups(n.g_miss, min(atomic_load_explicit(&n.n_miss, memory_order_relaxed), n.cap_miss));
+    atomic_store_explicit(&n.n_wide, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_stands, 0, memory_order_relaxed);
 }
 
 // Each different last tick once: the first miss to get to the table stands for it.
@@ -84,7 +94,12 @@ kernel void ones_same(device const GNode* nodes [[buffer(16)]],
 }
 
 kernel void ones_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
-    groups(n.g_ones, atomic_load_explicit(&n.n_ones, memory_order_relaxed));
+    uint k = atomic_load_explicit(&n.n_ones, memory_order_relaxed);
+    groups(n.g_ones, k);
+    // (and a group for each)
+    n.g_first[0] = k;
+    n.g_first[1] = 1;
+    n.g_first[2] = 1;
 }
 
 inline bool side_find(device const GSide* sides, uint mask, ulong key, thread uint4& l) {

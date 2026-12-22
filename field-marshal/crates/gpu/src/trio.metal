@@ -1391,19 +1391,19 @@ inline bool list_find(device const GList3* lists, uint mask, ulong key, thread u
 }
 
 // A position as others are held against it. (`ways`: its shots.) False: one of them is not known, or there are too many.
-inline bool stand_of(thread const Ctx& c, thread const WLook& l, uint x, uint world, int d, thread const GWay* ways, thread GStand& q) {
+inline bool stand_of(thread const Ctx& c, thread const WLook& l, uint x, uint world, int d, thread const GWay* ways, thread GPlace& q) {
     q.wait[0] = q.wait[1] = 0;
     q.near = q.can = q.side = q.pad = 0;
     q.proof = float2(0, 0);
     uint n[2] = {0, 0};
-    for (uint j = 0; j < AIR; j++) q.all[0][j] = q.all[1][j] = 0;
+    for (uint j = 0; j < SHOTS_HELD; j++) q.all[0][j] = q.all[1][j] = 0;
     for (int j = 0; j < c.s.n_proj; j++) {
         thread const GWay& w = ways[j];
         if (w.n < 0 || w.m < 0) return false;
         ulong s = shot_on<thread const GWay&>(w, ~0UL, ~0UL);
         if (s == 0) continue;
         uint z = (uint)w.owner == x ? 0 : 1;
-        if (n[z] == AIR) return false;
+        if (n[z] == SHOTS_HELD) return false;
         int you = 1 - (int)w.owner, px = c.s.f[you].px, py = c.s.f[you].py;
         bool near = false;
         for (int e = 0; e < w.n; e++) near = near || cheb(w.on[2 * e], w.on[2 * e + 1], px, py) <= l.s[you].hit[1];
@@ -1555,7 +1555,7 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     }
     GWay fly[GP];
     for (int j = 0; j < c.s.n_proj; j++) way_of(c, W, c.s.p[j], fly[j]);
-    GStand st;
+    GPlace st;
     bool stands = th.holds != 0 && th.tiles != 0 && stand_of(c, l, x, world, d, fly, st);
     if (stands && q.goal != 0) {
         atomic_fetch_add_explicit(&out.sought, 1, memory_order_relaxed);
@@ -1648,7 +1648,7 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     o.goal = q.goal;
     o.cap = q.cap;
     o.pic = th.tiles != 0 ? (uint)pic + 1 + (stands ? 512 : 0) : 0;
-    if (stands) ((device GStand*)(holds + (1u << HOLD_BITS)))[n] = st;
+    if (stands) ((device GPlace*)(holds + (1u << HOLD_BITS)))[n] = st;
     o.on[0][0] = t.under[0];
     o.on[1][0] = t.under[1];
     atomic_store_explicit(&o.chain, chain, memory_order_relaxed);

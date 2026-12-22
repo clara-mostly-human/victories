@@ -13,10 +13,14 @@ struct GNeed {
     uint game;    // the game, and whose list it is (bit 31: theirs)
     uint bodies;  // where they start, how many, and how many of them are without the repulsor
     uint nb, bare;
+    uint stand, pad[3];  // the stand it is made with (`stand.metal`)
 };
-struct GHeads {   // what is taken of the lists' room, and how much there is
+static_assert(sizeof(GNeed) == 32, "GNeed");
+struct GHeads {   // what is taken of the lists' room, and how much there is; and of the stands'
     atomic_uint bodies, turns, sides;
     uint cap_bodies, cap_turns;
+    atomic_uint ends, stands;
+    uint cap_ends;
 };
 struct GSideNew {
     ulong key, a, b;
@@ -26,58 +30,6 @@ struct GSideNew {
 
 inline ulong side_of(device const GNode* nodes, device const GLine* lines, device const uint* cell_line, device const GMiss& r, uint z) {
     return (ulong)(nodes[lines[cell_line[r.cell]].node].world_x & 127) << 48 | r.side[z];
-}
-
-kernel void sides_need(device GNeed* needs [[buffer(8)]],
-                       device uint* need_of [[buffer(12)]],
-                       device atomic_uint* asked [[buffer(13)]],
-                       device const GNode* nodes [[buffer(16)]],
-                       device const GLine* lines [[buffer(18)]],
-                       device const uint* cell_line [[buffer(19)]],
-                       device const uint* game_miss [[buffer(22)]],
-                       device const GSide* sides [[buffer(23)]],
-                       device Trip& n [[buffer(26)]],
-                       device const GMiss* misses [[buffer(27)]],
-                       uint gid [[thread_position_in_grid]]) {
-    if (gid >= atomic_load_explicit(&n.n_ones, memory_order_relaxed)) return;
-    uint4 l;
-    // (only so many lists are made in a round, and a list is only made with a game that has both
-    // of its own: so those two get numbers side by side. With numbers for all the first sides
-    // before all the second ones, no game had both, and nothing was ever made)
-    uint won = 0;
-    for (uint z = 0; z < 2; z++) {
-        ulong key = side_of(nodes, lines, cell_line, misses[game_miss[gid]], z);
-        if (side_find(sides, n.side_mask, key, l)) continue;
-        uint me = (gid << 1 | z) + 1;
-        uint at = (uint)((key * 0x9E3779B97F4A7C15UL) >> 36);
-        while (true) {
-            device atomic_uint& s = asked[at & n.need_mask];
-            uint was = atomic_load_explicit(&s, memory_order_relaxed);
-            if (was == 0) {
-                if (atomic_compare_exchange_weak_explicit(&s, &was, me, memory_order_relaxed, memory_order_relaxed)) {
-                    won |= 1 << z;
-                    break;
-                }
-                if (was == 0) continue;
-            }
-            if (side_of(nodes, lines, cell_line, misses[game_miss[(was - 1) >> 1]], (was - 1) & 1) == key) break;
-            at++;
-        }
-    }
-    if (won == 0) return;
-    uint i = atomic_fetch_add_explicit(&n.n_need, (uint)popcount(won), memory_order_relaxed);
-    for (uint z = 0; z < 2; z++) {
-        if (((won >> z) & 1) == 0) continue;
-        need_of[gid << 1 | z] = i;
-        if (i < n.cap_need) needs[i].game = gid | z << 31;
-        i++;
-    }
-}
-
-kernel void need_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
-    uint k = min(atomic_load_explicit(&n.n_need, memory_order_relaxed), n.cap_need);
-    groups(n.g_need, k);
-    groups(n.g_need_bodies, 32 * k * SB);  // (a group for each)
 }
 
 // The bodies there are: those without the repulsor first.
@@ -107,19 +59,19 @@ kernel void sides_bodies(constant GRules* worlds [[buffer(0)]],
     GFighter f = states[m].f[i], o = states[m].f[1 - i];
     GBody l[2 * SB];
     int nb = 0;
-    l[nb++] = GBody{0, 0, 0};
+    l[nb++] = GBody{0, 0, 0, 0, 0};
     bool idle = f.state == IDLE && f.alive != 0 && o.alive != 0;
     if (idle && f.cd_move <= 0) {
         for (int d = 0; d < 8; d++) {
             if (!step_blocked(c, f.px, f.py, d)) {
-                l[nb] = GBody{(uint)(2 + d), (ushort)nb, 0};
+                l[nb] = GBody{(uint)(2 + d), (ushort)nb, 0, 0, 0};
                 nb++;
             }
         }
     }
     if (idle && f.cd_dash <= 0) {
         for (int d = 0; d < 8; d++) {
-            l[nb] = GBody{(uint)(2 + d) << 4, (ushort)nb, 1};
+            l[nb] = GBody{(uint)(2 + d) << 4, (ushort)nb, 1, 0, 0};
             nb++;
         }
     }
@@ -129,7 +81,7 @@ kernel void sides_bodies(constant GRules* worlds [[buffer(0)]],
         for (int b = 0; b < bare; b++) {
             // (nobody is next to the other after the tick from farther away)
             if (far > 3 + (l[b].dash ? c.R->dash_distance : 0)) continue;
-            l[nb++] = GBody{l[b].code | (uint)(2 | k << 3) << 8, (ushort)b, l[b].dash};
+            l[nb++] = GBody{l[b].code | (uint)(2 | k << 3) << 8, (ushort)b, l[b].dash, 0, 0};
         }
         break;
     }
@@ -153,15 +105,19 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
                         device const uchar* blocked [[buffer(2)]],
                         device const GState* states [[buffer(4)]],
                         device const GSweep* sweeps [[buffer(5)]],
-                        device const GGame* games [[buffer(7)]],
                         device const GBody* bodies [[buffer(8)]],
-                        device const GEnd* ends [[buffer(11)]],
-                        device const GBounds* bounds [[buffer(14)]],
+                        device const GStandGame* made [[buffer(10)]],
+                        device const uint2* ends [[buffer(11)]],
                         device const GNeed* needs [[buffer(12)]],
                         device uint* found [[buffer(13)]],
                         device GTurn* shots [[buffer(15)]],
+                        device const GNode* nodes [[buffer(16)]],
                         device const short2* aims [[buffer(17)]],
+                        device const GLine* lines [[buffer(18)]],
+                        device const uint* cell_line [[buffer(19)]],
+                        device const uint* game_miss [[buffer(22)]],
                         device Trip& n [[buffer(26)]],
+                        device const GMiss* misses [[buffer(27)]],
                         uint gid [[threadgroup_position_in_grid]],
                         uint lane [[thread_index_in_threadgroup]]) {
     // (a group of 32 for each body: a few of them have hundreds of aims to look at, and one
@@ -176,14 +132,16 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
     if (gid >= min(atomic_load_explicit(&n.n_need, memory_order_relaxed), n.cap_need) * SB) return;
     if (lane == 0) found[gid] = 0;
     device const GNeed& w = needs[gid / SB];
-    uint own = gid % SB, g = w.game & 0x7FFFFFFF, z = w.game >> 31;
-    if (own >= w.bare || atomic_load_explicit(&bounds[g].flags, memory_order_relaxed) != 0) return;
-    device const GGame& q = games[g];
-    constant GRules& R = worlds[q.world_x & 127];
-    uint x = (q.world_x >> 8) & 1, i = z == 0 ? x : 1 - x;
-    device const GFighter& f = states[q.state].f[i];
+    uint own = gid % SB, z = w.game >> 31;
+    device const GStandGame& q = made[w.stand];
+    if (own >= w.bare || q.nb[0] == 0) return;
+    uint m = game_miss[w.game & 0x7FFFFFFF], world_x = nodes[lines[cell_line[misses[m].cell]].node].world_x;
+    constant GRules& R = worlds[world_x & 127];
+    uint x = (world_x >> 8) & 1, i = z == 0 ? x : 1 - x;
+    device const GFighter& f = states[m].f[i];
+    device const GFighter& them = states[m].f[1 - i];
     int gun = R.gun;
-    if (gun < 0 || f.cd_attack[gun] > 0 || f.state != IDLE || f.alive == 0 || states[q.state].f[1 - i].alive == 0) return;
+    if (gun < 0 || f.cd_attack[gun] > 0 || f.state != IDLE || f.alive == 0 || them.alive == 0) return;
     int off = R.sweep_off[gun], reach = imax_(R.atk_speed[gun], 1) + 1, wide = 2 * reach + 1;
     device const GBody* mine = bodies + q.bodies[z];
     device const GBody* other = bodies + q.bodies[1 - z];
@@ -199,11 +157,14 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
         }
         for (uint o = 0; o < q.nb[1 - z]; o++) {
             if (other[o].dash) continue;
-            device const GEnd& end = ends[pair_at(q, z, own, o)];
-            char4 p = z == 0 ? char4(end.at[0], end.at[1], end.at[2], end.at[3]) : char4(end.at[2], end.at[3], end.at[0], end.at[1]);
+            uint2 end = ends[stand_pair(q, z, own, o)], bare = ends[stand_pair(q, z, own, other[o].bare)];
+            if (z == 1) {
+                end = end.yx;
+                bare = bare.yx;
+            }
+            char4 p = char4(char2(int2(f.px, f.py) + went_to(end.x)), char2(int2(them.px, them.py) + went_to(end.y)));
             if (cheb(p.x, p.y, p.z, p.w) > reach) continue;
-            device const GEnd& bare = ends[pair_at(q, z, own, other[o].bare)];
-            char2 m = char2(bare.at[2 * z], bare.at[2 * z + 1]);
+            char2 m = char2(int2(f.px, f.py) + went_to(bare.x));
             if (k++ == 0) {
                 stand = p.xy;
                 went = m;
@@ -323,12 +284,13 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int h = (int)lane; h < n_kept; h += 32) shots[gid * SK + h] = GTurn{(ushort)own, (short)gun, aim[h].x, aim[h].y};
+    for (int h = (int)lane; h < n_kept; h += 32) shots[gid * SK + h] = GTurn{(ushort)own, (short)gun, (short)(ushort)hit[h].x, (short)(ushort)(hit[h].x >> 16)};
     if (lane == 0) found[gid] = (uint)n_kept;
 }
 
 // The list goes to its place, and into the table.
-kernel void sides_put(device const GBounds* bounds [[buffer(14)]],
+kernel void sides_put(device GBody* bodies [[buffer(8)]],
+                      device const GStandGame* made [[buffer(10)]],
                       device const GNeed* needs [[buffer(12)]],
                       device const uint* found [[buffer(13)]],
                       device const GTurn* shots [[buffer(15)]],
@@ -345,7 +307,7 @@ kernel void sides_put(device const GBounds* bounds [[buffer(14)]],
     if (gid >= min(atomic_load_explicit(&n.n_need, memory_order_relaxed), n.cap_need)) return;
     device const GNeed& w = needs[gid];
     uint g = w.game & 0x7FFFFFFF;
-    if (w.nb == 0 || atomic_load_explicit(&bounds[g].flags, memory_order_relaxed) != 0) return;
+    if (w.nb == 0 || made[w.stand].nb[0] == 0) return;
     // (more shots than there is room for: a list of none says so)
     uint nt = w.nb;
     bool much = false;
@@ -360,8 +322,16 @@ kernel void sides_put(device const GBounds* bounds [[buffer(14)]],
     uint to = at;
     for (uint b = 0; !much && b < w.nb; b++) turns[to++] = GTurn{(ushort)b, -1, 0, 0};
     for (int b = 0; !much && b < SB; b++) {
-        uint k = found[gid * SB + b];
-        for (uint h = 0; h < k; h++) turns[to++] = shots[(gid * SB + b) * SK + h];
+        uint k = found[gid * SB + b], any = 0;
+        for (uint h = 0; h < k; h++) {
+            GTurn t = shots[(gid * SB + b) * SK + h];
+            any |= mask_of(t);
+            turns[to++] = t;
+        }
+        if (b < (int)w.nb) {
+            bodies[w.bodies + b].any = any;
+            bodies[w.bodies + b].shots = k;
+        }
     }
     ulong key = side_of(nodes, lines, cell_line, misses[game_miss[g]], w.game >> 31);
     ulong a = (ulong)w.bodies | (ulong)w.nb << 32, b = (ulong)at | (ulong)nt << 32;

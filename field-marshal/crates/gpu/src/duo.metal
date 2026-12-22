@@ -33,7 +33,7 @@ struct GDuo {
     atomic_uint live;       // it is one of those, and not done
     uint pic;               // the picture its key is of, plus one; 0: not known; bit 8: it is done, and
                             // `v` and `cap` are what it is worth at least and at most (`duo_why`); bit 9: it
-                            // has a `GStand`
+                            // has a `GPlace`
 };
 static_assert(sizeof(GDuo) == 4192, "GDuo");
 constant uint PART = 32;    // turns of a part
@@ -910,7 +910,7 @@ kernel void duo_why(constant GRules* worlds [[buffer(0)]],
     }
     why_put(whys, d.key[0], d.key[1], w);
     if ((pic & 512) == 0) return;
-    GStand st = ((device const GStand*)(holds + (1u << HOLD_BITS)))[node];
+    GPlace st = ((device const GPlace*)(holds + (1u << HOLD_BITS)))[node];
     for (uint z = 0; z < 2; z++) {
         dd v = z == 0 ? dd2(d.cap) : dd_neg(dd2(d.v)), least = z == 0 ? dd2(d.v) : dd_neg(dd2(d.cap));
         if (st.side == z + 1 && dd_lt(dd_add(dd2(st.proof), dd_of(1e-4f)), least)) atomic_fetch_add_explicit(&wrong[OUT_WRONG], 1, memory_order_relaxed);

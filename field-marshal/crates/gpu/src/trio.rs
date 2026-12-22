@@ -32,7 +32,7 @@ const T_WHYS: i32 = 91;
 /// the tiles shots cross in three ticks, by where they are fired from and at (`misses3`)
 const T_PATHS: i32 = 92;
 const PATH_BITS: usize = 19;
-/// what is known of one game of two ticks, used in others (`holds.metal`), then a `GStand` for each such game
+/// what is known of one game of two ticks, used in others (`holds.metal`), then a `GPlace` for each such game
 pub(crate) const T_HOLDS: i32 = 95;
 const HOLD_BITS: usize = 19;
 const HOLD_WORDS: usize = 24;
