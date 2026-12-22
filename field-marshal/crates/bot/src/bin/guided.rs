@@ -20,6 +20,8 @@
 //! played, which is what OUT tells of. Every way needs a run of its own: solvers share what they found.
 //! --judge 1: only the solver's part: for 3, 4 and 5 ticks how many of the search's own turns
 //! stand for each side, and what it takes.
+//! --grade TICKS: the list has a turn that `was` meant and the one sent `now` (arena, ARENA_CHANGED=1): what each gives up at the
+//! true position over 1 to TICKS ticks, and what it leaves at their end (`endworth`).
 //! --hidden MS: the opponent is out of sight and stands on one of the tiles in `our_guesses` ([[tile, weight], ..]): what
 //! `guide::refuse` says of our ways to move after MS on `--on` threads, `--margin` hp allowed.
 
@@ -33,6 +35,7 @@ use std::io::Write;
 use std::time::Instant;
 use victris_engine::pvsearch::{same_position, PvConfig, Search};
 use victris_engine::observe::View;
+use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 
 fn main() {
@@ -48,6 +51,7 @@ fn main() {
     let hidden: Option<u64> = take("--hidden").map(|v| v.parse().expect("--hidden"));
     let on: usize = take("--on").map_or(1, |v| v.parse().expect("--on"));
     let margin: f64 = take("--margin").map_or(2.0, |v| v.parse().expect("--margin"));
+    let grade: Option<u32> = take("--grade").map(|v| v.parse().expect("--grade"));
     let ways: Vec<u32> = take("--ways").unwrap_or("0,1,2".into()).split(',').map(|v| v.parse().expect("--ways")).collect();
     let (part, parts): (usize, usize) = take("--part").map_or((0, 1), |v| v.split_once('/').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).expect("--part I/N"));
     let [book, list, out] = &args[..] else { panic!("guided PLAYBOOK.json LIST.jsonl OUT.jsonl") };
@@ -70,6 +74,22 @@ fn main() {
         let mut s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
         let x = v["x"].as_u64().expect("a seat") as usize;
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
+        if let Some(most) = grade {
+            let mut live = solver::Live::new(e, &s, x, 40.0, None, false);
+            let turns = ["was", "now"].map(|k| RawTurn::from_json(Some(&v[k]), &e.rules));
+            let mut up = Vec::new();
+            for d in 1..=most {
+                let Some(w) = live.worth(d) else { break };
+                let gives = turns.map(|t| live.gives_up(d, t, w));
+                if gives.iter().any(|g| g.is_none()) {
+                    break;
+                }
+                let ends = live.ends(d, 0, &turns);
+                up.push(json!({ "ticks": d, "gives_up": gives, "ends": ends }));
+            }
+            writeln!(file, "{}", json!({ "map": map, "tick": s.tick, "hp": s.fighters.each_ref().map(|f| f.hp), "seen": e.map.has_line_of_sight(s.fighters[0].pos, s.fighters[1].pos), "was": v["was"], "now": v["now"], "by": up })).and_then(|_| file.flush()).expect("cannot write");
+            continue;
+        }
         if let Some(ms) = hidden {
             let Some(l) = v["our_guesses"].as_array().filter(|l| !l.is_empty()) else { continue };
             let at: Vec<State> = l.iter().map(|g| {
@@ -77,10 +97,10 @@ fn main() {
                 s.fighters[1 - x].pos = [0, 1].map(|k| g[0][k].as_i64().expect("a tile") as i32);
                 s
             }).collect();
-            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, ends: pb.store_guide_end, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
-            let r = marshal::guide::refuse(e, n as i64, at, x, asked);
+            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, ends: pb.store_guide_end, sum: pb.store_guide_hidden_sum, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
+            let r = marshal::guide::refuse(e, n as i64, at, l.iter().map(|g| g[1].as_f64().unwrap_or(1.0) as f32).collect(), x, asked);
             std::thread::sleep(std::time::Duration::from_millis(ms + 20));
-            let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at])).collect();
+            let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at, w.cost])).collect();
             let ways: Vec<_> = r.ways().iter().map(|t| turn_json(s.tick, t, e)).collect();
             writeln!(file, "{}", json!({ "game": v["game"], "tick": v["tick"], "ways": ways, "words": words })).expect("cannot write");
             continue;

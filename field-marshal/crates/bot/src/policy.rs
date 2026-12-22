@@ -528,6 +528,11 @@ pub struct Playbook {
     /// the hp won in them (`endworth`: who is sooner at the pads, the power-up, what was spent; 1: as measured, 0: not at all). A turn that
     /// leaves more may give up as much more hp, and `store_guide_price` is taken of both together. Stored answers count hp alone.
     pub store_guide_end: f64,
+    /// The solver rules out and charges only our own turns at the root, never the opponent's.
+    pub store_guide_own: bool,
+    /// Out of sight what a way to move costs is added up over the guesses by how likely each is, and it is not sent when that comes to more
+    /// than `store_guide_hidden` hp. Off: it is not sent when it costs more at one of them.
+    pub store_guide_hidden_sum: bool,
     /// With the opponent out of sight and the search over guesses at where it stands (`tree_pv_fog_ticks`): one thread more solves
     /// `store_guide_ticks` ticks from every guess, and a turn whose move gives up more than this many hp at one of them is not
     /// played; the search chooses among the rest. 0 (the default): off.
@@ -800,6 +805,8 @@ impl Default for Playbook {
             store_guide_hidden: 0.0,
             store_guide_twice: false,
             store_guide_end: 0.0,
+            store_guide_own: false,
+            store_guide_hidden_sum: false,
             store_guide_between: 0,
             store_found: String::new(),
             store_busy: String::new(),
@@ -1032,6 +1039,8 @@ impl Playbook {
             }
         }
         p.store_guide_twice = v.get("store_guide_twice").and_then(Value::as_bool).unwrap_or(p.store_guide_twice);
+        p.store_guide_own = v.get("store_guide_own").and_then(Value::as_bool).unwrap_or(p.store_guide_own);
+        p.store_guide_hidden_sum = v.get("store_guide_hidden_sum").and_then(Value::as_bool).unwrap_or(p.store_guide_hidden_sum);
         if let Some(x) = v.get("store_guide_end").and_then(Value::as_f64) {
             p.store_guide_end = x.max(0.0);
         }
@@ -2212,6 +2221,8 @@ thread_local! {
 thread_local! {
     /// `store_guide_hidden`: what the solver said at each guess of the last decision out of sight
     pub static LAST_REFUSED: std::cell::RefCell<Vec<crate::guide::Word>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The turn the search would have sent where the solver at the guesses changed it (`store_guide_hidden`), for offline games.
+    pub static UNSOLVED: std::cell::Cell<Option<RawTurn>> = const { std::cell::Cell::new(None) };
     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
     /// last decision over guesses at a hidden opponent stood against where it really was.
@@ -2519,7 +2530,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
                 let among = crate::solvedplay::among();
-                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, twice: pb.store_guide_twice, ends: pb.store_guide_end, shelf, started, end };
+                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, twice: pb.store_guide_twice, ends: pb.store_guide_end, own: pb.store_guide_own, shelf, started, end };
                 let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, how);
                 search.guide(b.guide.clone());
                 b
@@ -3860,10 +3871,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             margin: pb.store_guide_hidden,
             ahead: pb.store_guide_ahead,
             ends: pb.store_guide_end,
+            sum: pb.store_guide_hidden_sum,
             end: started + std::time::Duration::from_millis(deadline),
             after: std::time::Duration::from_millis(80),
         };
-        crate::guide::refuse(e, t.seed, roots.iter().map(|r| r.0).collect(), me, asked)
+        crate::guide::refuse(e, t.seed, roots.iter().map(|r| r.0).collect(), roots.iter().map(|r| r.1).collect(), me, asked)
     });
     for (root, weight) in roots.iter().copied() {
         spent += weight;
@@ -3958,12 +3970,14 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         (turn, q) = (pick.0, pick.2);
     }
     if let Some(r) = &refused {
-        // the most lines among the turns no guess refuses; when every turn is refused somewhere, where that is least likely
+        // the most lines among the turns no guess refuses (`store_guide_hidden_sum`: that cost no more than the margin over them all); when
+        // there is none, the one refused least
         let (words, weights) = (r.words(), roots.iter().map(|r| r.1).collect::<Vec<_>>());
-        let by = |t: &RawTurn| r.weight(&words, &weights, t);
+        let by = |t: &RawTurn| r.weight(&words, &weights, pb.store_guide_hidden as f32, t);
         if by(&turn) > 0.0 {
             let better = |a: &&(RawTurn, f32, f32), b: &&(RawTurn, f32, f32)| by(&b.0).total_cmp(&by(&a.0)).then(a.1.total_cmp(&b.1));
             if let Some(pick) = pooled.iter().max_by(better).filter(|p| by(&p.0) < by(&turn)) {
+                UNSOLVED.with(|u| u.set(Some(turn)));
                 (turn, q) = (pick.0, pick.2);
                 note = "pv-guess-solved";
             }
