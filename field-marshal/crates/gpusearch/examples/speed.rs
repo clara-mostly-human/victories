@@ -2,8 +2,9 @@
 //! tick and lines while waiting, as the bot plays them.
 //!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP] [WAYS]
 //! WAYS, one after the other on the same ticks, with commas between: how many batches are out at once,
-//! then `s` to keep the GPU at work between them, then `x` and the lines a new position must expect for
-//! what comes after it to be worked out ahead. As in 2,3s,3sx1
+//! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
+//! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0).
+//! As in 2,3k3,3x1w2048. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
@@ -17,17 +18,25 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, bool, f32)> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
-        let (first, least) = w.split_once('x').unwrap_or((w, "0"));
-        (w.to_string(), first.trim_end_matches('s').parse().expect("batches out"), first.ends_with('s'), least.parse().expect("lines after x"))
+    let ways: Vec<(String, usize, [f32; 3])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+        let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
+        let mut v = [1.0, 1024.0, 0.0];
+        let mut what = None;
+        let mut out = 0;
+        while let Some(p) = parts.next() {
+            let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
+            match what { None => out = n as usize, Some(i) => v[i] = n }
+            what = p.chars().last().and_then(|c| "kwx".find(c));
+        }
+        (w.to_string(), out, v)
     }).collect();
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
-    let how = FlowHow::with_room(room);
+    let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), ..FlowHow::with_room(room) };
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
-    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, 1024) {
+    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, 1024, std::env::var_os("GPUSEARCH_SIDE").is_some()) {
         Ok(c) => c,
         Err(why) => {
             println!("on this processor: {why}");
@@ -36,9 +45,11 @@ fn main() {
     };
     let mut f = Flow::new(chip, &how);
     println!("open after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
-    for (m, e, (name, ahead, spin, least)) in engines.iter().enumerate().flat_map(|(m, e)| ways.iter().map(move |w| (m, e, w))) {
+    for (m, e, (name, ahead, set)) in engines.iter().enumerate().flat_map(|(m, e)| ways.iter().map(move |w| (m, e, w))) {
         let ahead = *ahead;
-        (f.spin, f.least) = (*spin, *least);
+        f.ahead_of(set[0] as u32);
+        f.under_way(set[1] as u32);
+        f.least = set[2];
         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
         let mut rng = Rng::new(9);
         let mut s = e.new_match(3);

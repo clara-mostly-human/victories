@@ -108,6 +108,8 @@ void gs_flow_finish(Flow* f) {
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
+// pairs of turns worked out ahead, a position that a line waited for
+void gs_flow_kids(Flow* f, unsigned kids) { f->H.kids = kids; }
 // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
 // comes after it to be worked out ahead (0: all of them are)
 void gs_flow_left(Flow* f, float left, float least) { f->left = left; f->least = least; }

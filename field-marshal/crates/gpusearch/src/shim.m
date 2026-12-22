@@ -1,10 +1,11 @@
 // A thin layer over Metal: compiles the kernels from source, holds the buffers, and hands the GPU a list of steps in one
 // command buffer. Every kernel sees the same table of buffers, so a list needs them set once.
 // Metal sees that all hand-overs touch the same buffers, and runs them one after another: with two out the second one is
-// there when the first ends, and the GPU never stands still. With GPUSEARCH_SIDE set Metal does not look, and two that are out
-// run side by side (that they do not disturb each other is the caller's part: each has a place of its own in the buffers it
-// writes). They then end together too, and the GPU stands still until the core has dealt with both: on an M1 Max that took more
-// than half of the lines with two out (236k a move v 656k), and nothing with three.
+// there when the first ends. With `side` Metal does not look, and two that are out run side by side (that they do not disturb
+// each other is the caller's part: each has a place of its own in the buffers it writes). A GPU that stands still now and then
+// is run at a lower clock, stands still less for it, and stays there: on an M1 Max that took more than half of the lines side
+// by side with two out (222k a move v 550k), and nothing with three. (Other work beside the batches does not help: the GPU
+// takes turns between the two.)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -17,6 +18,7 @@
 @interface Search : NSObject {
 @public
     id<MTLDevice> dev;
+    int side;
     id<MTLCommandQueue> queue;
     id<MTLResidencySet> set;                      // all the buffers: what the GPU is to have at hand
     NSMutableArray<id<MTLComputePipelineState>>* kernels;
@@ -29,11 +31,9 @@
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
     double last;
-    id<MTLCommandQueue> beside;                   // for `gm_spin`: its hand-overs still out, and rounds for the next one
-    NSMutableArray<id<MTLCommandBuffer>>* spins;
+    id<MTLCommandQueue> beside;                   // for `gm_beat`: its last hand-over, and when that was
     id<MTLBuffer> waste;
-    uint32_t rounds;
-    id<MTLCommandBuffer> beat;                    // the last one of `gm_beat`, and when it was handed over
+    id<MTLCommandBuffer> beat;
     double beaten;
 }
 @end
@@ -47,9 +47,11 @@ typedef struct {
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
-void* gm_open(const char* src, const char** names, int n) {
+// `side`: see above
+void* gm_open(const char* src, const char** names, int n, int side) {
     @autoreleasepool {
         Search* g = [Search new];
+        g->side = side;
         g->dev = MTLCreateSystemDefaultDevice();
         if (!g->dev) return NULL;
         g->queue = [g->dev newCommandQueue];
@@ -64,8 +66,6 @@ void* gm_open(const char* src, const char** names, int n) {
         [g->beside addResidencySet:g->set];
         g->waste = [g->dev newBufferWithLength:256 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
         [g->set addAllocation:g->waste];
-        g->spins = [NSMutableArray new];
-        g->rounds = 100000;
         for (int i = 0; i < PLACES; i++) g->events[i] = [g->dev newSharedEvent];
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
@@ -95,14 +95,13 @@ void* gm_open(const char* src, const char** names, int n) {
 void gm_close(void* p) {
     Search* g = (__bridge_transfer Search*)p;
     for (id<MTLCommandBuffer> cb in g->out) [cb waitUntilCompleted];
-    for (id<MTLCommandBuffer> cb in g->spins) [cb waitUntilCompleted];
     [g->beat waitUntilCompleted];
     g = nil;
 }
 // a buffer of `len` bytes, all zero, that only the GPU sees when `hidden`; returns its number, -1 when there is no room
 int gm_buffer(void* p, size_t len, int hidden) {
     Search* g = (__bridge Search*)p;
-    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (getenv("GPUSEARCH_SIDE") ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked)];
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (g->side ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked)];
     if (!b) return -1;
     [g->set addAllocation:b];
     [g->buffers addObject:b];
@@ -185,18 +184,6 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
         [g->out addObject:cb];
     }
 }
-// a piece of work of `rounds` for the queue beside the batches'
-static id<MTLCommandBuffer> spin(Search* g, int kernel, uint32_t rounds) {
-    id<MTLCommandBuffer> cb = [g->beside commandBufferWithUnretainedReferences];
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:g->kernels[kernel]];
-    [e setBuffer:g->waste offset:0 atIndex:0];
-    [e setBytes:&rounds length:4 atIndex:30];
-    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    [e endEncoding];
-    [cb commit];
-    return cb;
-}
 // To be called now and then while nothing else is asked of the GPU: next to no work, but it needs all the buffers at hand, as
 // the batches do. It is not waited for. Returns how long the last one took to come to the GPU, in seconds, 0 when it still is
 // not there.
@@ -206,23 +193,14 @@ double gm_beat(void* p, int kernel) {
         if (g->beat && g->beat.status < MTLCommandBufferStatusCompleted) return 0;
         double took = g->beat ? g->beat.GPUStartTime - g->beaten : 0;
         g->beaten = now();
-        g->beat = spin(g, kernel, 1);
+        g->beat = [g->beside commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> e = [g->beat computeCommandEncoder];
+        [e setComputePipelineState:g->kernels[kernel]];
+        [e setBuffer:g->waste offset:0 atIndex:0];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e endEncoding];
+        [g->beat commit];
         return took;
-    }
-}
-// Keeps one SIMD group of the GPU at work beside the batches, to be called at every hand-over. macOS gives a GPU that is asked
-// for short pieces of work with gaps between them a low clock, and one that always has something running the full one. A spin
-// lasts 2 ms and no more than two are out, so it ends by itself within 4 ms of the last hand-over, whatever became of the caller.
-void gm_spin(void* p, int kernel) {
-    Search* g = (__bridge Search*)p;
-    const double want = 0.002;
-    @autoreleasepool {
-        while (g->spins.count && g->spins[0].status >= MTLCommandBufferStatusCompleted) {
-            double took = g->spins[0].GPUEndTime - g->spins[0].GPUStartTime;
-            if (took > 0) g->rounds = (uint32_t)fmin(fmax(g->rounds * fmin(fmax(want / took, 0.25), 4.0), 1000.0), 1e8);
-            [g->spins removeObjectAtIndex:0];
-        }
-        while (g->spins.count < 2) [g->spins addObject:spin(g, kernel, g->rounds)];
     }
 }
 // the oldest is out no longer; 1, or -1 when it broke

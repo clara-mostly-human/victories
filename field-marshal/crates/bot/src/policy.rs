@@ -491,6 +491,15 @@ pub struct Playbook {
     /// of the store) are moved together in the wait for the next tick; where the store holds less
     /// than about one and a half ticks' worth that takes the search's own time too.
     pub tree_pv_flow_nodes: u32,
+    /// With `tree_pv_flow`: batches out at once (1 to 4), and whether the GPU may work on two of them
+    /// side by side. Which is fastest depends on the machine, and a wrong one costs more than half
+    /// of the lines: `cargo run --release -p victris-gpusearch --example speed` tells them apart.
+    pub tree_pv_flow_out: u32,
+    pub tree_pv_flow_side: bool,
+    /// With `tree_pv_flow`: what comes after a new position is worked out ahead only where so many
+    /// more lines can be expected before the search ends (0, the default: everywhere). About 1 saves
+    /// a sixth of the GPU's work for the same lines.
+    pub tree_pv_flow_least: f32,
     /// Fixed search size: stop after this many iterations instead of at `tree_ms` (still never
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
     /// every time from the same seed.
@@ -729,6 +738,9 @@ impl Default for Playbook {
             tree_pv_gpu_guess: true,
             tree_pv_flow: false,
             tree_pv_flow_nodes: 1_000_000,
+            tree_pv_flow_out: 2,
+            tree_pv_flow_side: false,
+            tree_pv_flow_least: 0.0,
             tree_iters: 0,
             engine_023: false,
             book: std::collections::HashMap::new(),
@@ -767,6 +779,10 @@ impl Playbook {
         b
     }
 
+    /// The settings of `tree_pv_flow`.
+    pub fn flow_ways(&self) -> crate::gpuflow::Ways {
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least }
+    }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
     pub fn wide_root(&self) -> f32 {
@@ -1068,6 +1084,15 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_nodes").and_then(Value::as_u64) {
             p.tree_pv_flow_nodes = (x as u32).clamp(10_000, 2_000_000);
+        }
+        if let Some(x) = v.get("tree_pv_flow_out").and_then(Value::as_u64) {
+            p.tree_pv_flow_out = x.clamp(1, 4) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_side").and_then(Value::as_bool) {
+            p.tree_pv_flow_side = x;
+        }
+        if let Some(x) = v.get("tree_pv_flow_least").and_then(Value::as_f64) {
+            p.tree_pv_flow_least = (x as f32).clamp(0.0, 100.0);
         }
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;
@@ -2118,7 +2143,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
         // (starts opening the networks at the match's first decision, seen or not)
         crate::gpu::warm(&pb.tree_pv_gpu_dir);
         if flow_on(pb) {
-            crate::gpuflow::warm(&pb.tree_pv_gpu_dir, pb.tree_pv_flow_nodes);
+            crate::gpuflow::warm(&pb.tree_pv_gpu_dir, pb.flow_ways());
         }
     }
     // standing in the opponent's frostburst before it goes off
@@ -2310,7 +2335,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
-            if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.tree_pv_flow_nodes, e, flown.as_ref().map(|k| k.stamp))).flatten() {
+            if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
                 let lines = if pb.tree_iters > 0 { pb.tree_iters } else { u32::MAX };
                 let from = flown.filter(|k| k.tick + 1 == s.tick).map(|k| k.root);
                 let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), pb.tree_pv_flight, from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
@@ -3632,7 +3657,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     let mut first: Option<(State, [Vec<(RawTurn, u32, f64)>; 2], f64)> = None;
     let (mut done, mut spent) = (0u32, 0.0f32);
     // everything but the tree on the GPU
-    let mut flow = if flow_on(pb) && pb.tree_pv_gpu_guess { crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.tree_pv_flow_nodes, e, None) } else { None };
+    let mut flow = if flow_on(pb) && pb.tree_pv_gpu_guess { crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, None) } else { None };
     // the big network on the GPU, when this map has one and the GPU is well
     let mut seat = if flow.is_some() || pb.tree_pv_known || !pb.tree_pv_model_dir.is_empty() || !pb.tree_pv_gpu_guess { None } else { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) };
     let mut note = if flow.is_some() { "pv-gpu-flow-guess" } else if seat.is_some() { "pv-gpu-guess" } else { "pv-guess" };
@@ -3814,7 +3839,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let live = lines <= 512 && until.is_none();
     let (count, end) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
     if let Some(mut k) = PV_FLOWN.with(|k| k.borrow_mut().remove(&key)) {
-        let seat = crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.tree_pv_flow_nodes, e, Some(k.stamp));
+        let seat = crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, Some(k.stamp));
         let more = seat.and_then(|mut s| s.ponder(t.me, &k.ours, pb.tree_pv_flight, count, end));
         let done = more.as_ref().map_or(0, |m| m.0);
         if let Some((_, theirs)) = more {

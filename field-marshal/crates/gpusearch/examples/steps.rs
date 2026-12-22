@@ -22,8 +22,9 @@ fn main() {
     let map = a.get(1).map_or("arena-21", |m| m.as_str());
     let net = PvNet::load(std::path::Path::new(&format!("{}/{map}.json", a[0]))).expect("the map's network").widened();
     let e = Engine::shipped(map);
+    let side = std::env::var_os("GPUSEARCH_SIDE").is_some();
     let how = FlowHow::with_room(400_000);
-    let mut f = Flow::new(Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 2048).unwrap(), &how);
+    let mut f = Flow::new(Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 2048, side).unwrap(), &how);
     // positions from the middle of a game's search
     let mut s = e.new_match(3);
     for _ in 0..40 {
@@ -50,7 +51,7 @@ fn main() {
     for slot in 0..SLOTS {
         chip.asks(slot)[..size].copy_from_slice(&asks);
     }
-    println!("{map}, network {}x{}, positions of a search of {held}", net.h1, net.h2);
+    println!("{map}, network {}x{}, positions of a search of {held}, batches {}", net.h1, net.h2, if side { "side by side" } else { "one after another" });
 
     // from here on lists are written past the tree's, which is not used any more
     let sizes = [64usize, 128, 256, 512, 1024, 2048];
@@ -112,14 +113,11 @@ fn main() {
     }
 
     println!("where the time of one batch goes, nothing else out: microseconds (middle of 200) to write it down, to commit, until it starts, its work, until the core knows; in all from the core's word");
-    for (n, armed, spin) in [(64usize, false, false), (64, true, false), (64, false, true), (64, true, true), (512, false, false), (512, true, false), (512, false, true), (512, true, true)] {
+    for (n, armed) in [(64usize, false), (64, true), (512, false), (512, true)] {
         let mut all: Vec<[f64; 6]> = Vec::new();
         for i in 0..200 {
             if i % 50 == 0 {
                 chip.clear();
-            }
-            if spin {
-                chip.keep_busy();
             }
             all.push(chip.trip(n, armed).unwrap());
         }
@@ -128,16 +126,16 @@ fn main() {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
-        println!("  {n} positions, {}{}: {:.0} + {:.0} + {:.0} + {:.0} + {:.0}, in all {:.0}", if armed { "with the GPU before the core's word" } else { "as in a search" }, if spin { ", kept awake" } else { "" }, middle(0), middle(1), middle(2), middle(3), middle(4), middle(5));
+        println!("  {n} positions, {}: {:.0} + {:.0} + {:.0} + {:.0} + {:.0}, in all {:.0}", if armed { "with the GPU before the core's word" } else { "as in a search" }, middle(0), middle(1), middle(2), middle(3), middle(4), middle(5));
     }
 
-    println!("microseconds a batch by the time since the GPU was idle for a second (s: with something else for it to do all the time):");
-    for (n, out, spin) in [(512usize, 1usize, false), (512, 1, true), (512, 2, false), (512, 2, true), (512, 3, false), (512, 3, true), (512, 4, false), (256, 3, false), (256, 3, true), (256, 4, false)] {
+    println!("microseconds a batch by the time since the GPU was idle for a second:");
+    for (n, out) in [(256usize, 2usize), (256, 3), (256, 4), (512, 1), (512, 2), (512, 3), (512, 4), (1024, 2), (1024, 3)] {
         std::thread::sleep(Duration::from_secs(1));
         chip.clear();
         let t0 = Instant::now();
         let ends = [10u64, 50, 200, 450, 700];
-        let mut line = format!("  {n} positions, {out}{} out:", if spin { "s" } else { "" });
+        let mut line = format!("  {n} positions, {out} out:");
         let mut at = Instant::now();
         let mut i = 0;
         for k in 0..out {
@@ -148,9 +146,6 @@ fn main() {
             while t0.elapsed() < Duration::from_millis(*end) {
                 chip.done(0, true).unwrap();
                 (i, done) = (i + 1, done + 1);
-                if spin {
-                    chip.keep_busy();
-                }
                 // (the lists' parts are full after a while: all are waited for, and they start again)
                 if i % 60 == 0 {
                     for _ in 1..out {

@@ -32,7 +32,7 @@ fn main() {
         if !p.tree_pv_gpu_dir.is_empty() {
             marshal::gpu::wait(&p.tree_pv_gpu_dir);
             if p.tree_pv_flow {
-                marshal::gpuflow::wait(&p.tree_pv_gpu_dir, p.tree_pv_flow_nodes);
+                marshal::gpuflow::wait(&p.tree_pv_gpu_dir, p.flow_ways());
             }
         }
     }

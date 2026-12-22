@@ -11,6 +11,12 @@ use victris_gpusearch::{cpu, Tables, CAPIN, LISTS, OUT};
 
 #[test]
 fn the_gpu_works_positions_out_as_the_processor_does() {
+    check(false);
+    println!("two batches side by side:");
+    check(true);
+}
+
+fn check(side: bool) {
     let maps = ["arena-21", "columns-21", "pillars-21"];
     // GPUSEARCH_NETS: another folder of networks, the big ones say
     let dir = std::env::var("GPUSEARCH_NETS").unwrap_or(format!("{}/../../models/pv", env!("CARGO_MANIFEST_DIR")));
@@ -18,7 +24,7 @@ fn the_gpu_works_positions_out_as_the_processor_does() {
     let engines = maps.map(Engine::shipped);
     let how = FlowHow::with_room(40_000);
     let parts = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
-    let mut f = match open(parts, &how, 512) {
+    let mut f = match open(parts, &how, 512, side) {
         Ok(chip) => Flow::new(chip, &how),
         Err(why) => return println!("nothing to check on this machine: {why}"),
     };
@@ -32,7 +38,7 @@ fn the_gpu_works_positions_out_as_the_processor_does() {
         for turn in 0..6 {
             let cfg = PvConfig { corner: [2, 1], blind: [true, false], ..PvConfig::default() };
             f.plant(m, &s, &cfg).unwrap();
-            (f.spin, f.least) = (turn % 2 == 1, [0.0, 1.0][turn / 2 % 2]);
+            f.least = [0.0, 1.0][turn / 2 % 2];
             f.run(12_000, None, 2 + turn % 3, None).unwrap();
             check.pack(&s).unwrap();
             let (told, n, waiting) = f.told();

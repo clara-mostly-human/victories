@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Not, Slow};
+use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Not, Slow, SLOTS};
 use victris_gpusearch::Tables;
 
 /// Stores to open for a folder, one for each search whose tree is to be kept from tick to tick. The
@@ -36,11 +36,19 @@ fn count(what: usize, n: u32) {
 
 /// Most positions of a batch; about 500 come together at a thousand lines waiting.
 const BATCH: usize = 1024;
-/// Batches out at once: one more only waits its turn.
-const AHEAD: usize = 2;
 /// Lines from which a tree cut short by a silence is worth more than a new search in a tenth of a second.
 const ENOUGH: u32 = 1000;
 const SHORT: Duration = Duration::from_millis(100);
+
+/// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
+/// folder says how its stores are opened: `nodes` and `side` count from then on for all of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Ways {
+    pub nodes: u32,
+    pub side: bool,
+    pub out: u32,
+    pub least: f32,
+}
 
 struct Store {
     flow: Flow<Box<dyn Chip + Send>>,
@@ -70,7 +78,7 @@ fn rules_of(e: &Engine) -> String {
 }
 
 /// A folder's stores; the first call starts opening them and returns at once.
-fn folder(dir: &str, nodes: u32) -> &'static OnceLock<Folder> {
+fn folder(dir: &str, ways: Ways) -> &'static OnceLock<Folder> {
     static FOLDERS: OnceLock<Mutex<HashMap<String, &'static OnceLock<Folder>>>> = OnceLock::new();
     let mut all = lock(FOLDERS.get_or_init(|| Mutex::new(HashMap::new())));
     if let Some(f) = all.get(dir) {
@@ -81,9 +89,9 @@ fn folder(dir: &str, nodes: u32) -> &'static OnceLock<Folder> {
     let dir = dir.to_string();
     std::thread::spawn(move || {
         let t = Instant::now();
-        let opened = open_all(&dir, nodes);
+        let opened = open_all(&dir, ways);
         match &opened {
-            Ok(f) => eprintln!("gpu search: {} ready, {} positions, {} ms", f.maps.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join(", "), nodes, t.elapsed().as_millis()),
+            Ok(f) => eprintln!("gpu search: {} ready, {} positions, {} ms", f.maps.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join(", "), ways.nodes, t.elapsed().as_millis()),
             Err(why) => eprintln!("gpu search: {dir} not used: {why}"),
         }
         let _ = f.set(opened.unwrap_or(Folder { maps: Vec::new(), stores: Vec::new(), rest: Rest::default() }));
@@ -102,7 +110,7 @@ fn folder(dir: &str, nodes: u32) -> &'static OnceLock<Folder> {
     f
 }
 
-fn open_all(dir: &str, nodes: u32) -> Result<Folder, String> {
+fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
     let mut files: Vec<_> = std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     files.sort();
     // (the networks stay for as long as the process does, like the stores)
@@ -114,7 +122,7 @@ fn open_all(dir: &str, nodes: u32) -> Result<Folder, String> {
             _ => eprintln!("gpu search: {} is not a network of a map this release knows", path.display()),
         }
     }
-    let how = FlowHow::with_room(nodes);
+    let how = FlowHow::with_room(ways.nodes);
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
@@ -124,23 +132,23 @@ fn open_all(dir: &str, nodes: u32) -> Result<Folder, String> {
             slow.silent = Some(&SILENT);
             Box::new(slow)
         } else {
-            open(parts, &how, BATCH)?
+            open(parts, &how, BATCH, ways.side)?
         };
         stores.push(Mutex::new(Store { flow: Flow::new(chip, &how), stamp: 0 }));
     }
     Ok(Folder { maps: maps.iter().map(|(net, e)| (net.map.clone(), rules_of(e))).collect(), stores, rest: Rest::default() })
 }
 
-/// Starts opening a folder's stores, with room for `nodes` positions each, if that has not begun.
-pub fn warm(dir: &str, nodes: u32) {
+/// Starts opening a folder's stores if that has not begun.
+pub fn warm(dir: &str, ways: Ways) {
     if !dir.is_empty() {
-        folder(dir, nodes);
+        folder(dir, ways);
     }
 }
 
 /// Waits until a folder's stores are open (for tests and the offline arena); how many maps they know.
-pub fn wait(dir: &str, nodes: u32) -> usize {
-    folder(dir, nodes).wait().maps.len()
+pub fn wait(dir: &str, ways: Ways) -> usize {
+    folder(dir, ways).wait().maps.len()
 }
 
 /// A store in use by one search.
@@ -149,6 +157,7 @@ pub struct Seat {
     store: MutexGuard<'static, Store>,
     map: usize,
     kept: bool,
+    out: usize,
 }
 
 /// What a search found at its root.
@@ -176,11 +185,11 @@ pub enum Nothing {
 }
 
 /// A store for a search in `e`: the one with the tree `kept` when it is still there, else any free one.
-pub fn seat(dir: &str, nodes: u32, e: &Engine, kept: Option<u64>) -> Option<Seat> {
+pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat> {
     if dir.is_empty() {
         return None;
     }
-    let folder = folder(dir, nodes).get()?;
+    let folder = folder(dir, ways).get()?;
     if folder.rest.on() {
         return None;
     }
@@ -201,18 +210,20 @@ pub fn seat(dir: &str, nodes: u32, e: &Engine, kept: Option<u64>) -> Option<Seat
             Err(TryLockError::WouldBlock) => continue,
         };
         if kept == Some(store.stamp) {
-            return ready(Seat { folder, store, map, kept: true });
+            return ready(Seat { folder, store, map, kept: true, out: 0 }, ways);
         }
         // (of two free ones the tree that was left alone the longest goes)
         if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
             free = Some(store);
         }
     }
-    ready(Seat { folder, store: free?, map, kept: false })
+    ready(Seat { folder, store: free?, map, kept: false, out: 0 }, ways)
 }
 
 /// After a silence the store is of use again once the GPU has ended all it was given, and empty then.
-fn ready(mut seat: Seat) -> Option<Seat> {
+fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
+    seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
+    seat.store.flow.least = ways.least;
     if seat.store.flow.lost() {
         seat.kept = false;
         if !seat.store.flow.recover() {
@@ -232,7 +243,7 @@ impl Seat {
     /// Searches `s` with up to `waiting` lines under way: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. With `Nothing` the search without the setting is next.
     pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, waiting: u32, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
-        let (map, kept) = (self.map, self.kept);
+        let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let flow = &mut self.store.flow;
         flow.under_way(waiting);
@@ -254,7 +265,7 @@ impl Seat {
             }
         }
         let before = flow.visits();
-        let whole = flow.run(lines, until, AHEAD, Some(&Lead { e, cfg, root: s })).is_ok();
+        let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s })).is_ok();
         let lines = flow.visits().saturating_sub(before);
         if !whole {
             self.folder.stalled(&e.map.name);
@@ -279,7 +290,7 @@ impl Seat {
         }
         let flow = &mut self.store.flow;
         flow.under_way(waiting);
-        match flow.ponder(me, ours, lines, until, AHEAD) {
+        match flow.ponder(me, ours, lines, until, self.out) {
             Ok(n) => {
                 count(3, n?);
                 Some((n?, flow.root()[1 - me].iter().map(|a| (a.0, a.1)).collect()))

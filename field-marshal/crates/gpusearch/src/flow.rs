@@ -98,6 +98,7 @@ extern "C" {
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
     fn gs_flow_at(f: *const c_void) -> u32;
@@ -155,9 +156,6 @@ pub trait Chip {
     fn back(&mut self) -> bool;
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
-    /// With every batch, when `Flow::spin` is set: the GPU always has something to do for the next
-    /// few milliseconds, so that it stays at its full clock.
-    fn keep_busy(&mut self) {}
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -200,19 +198,16 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn stay_ready(&mut self) {
         (**self).stay_ready()
     }
-    fn keep_busy(&mut self) {
-        (**self).keep_busy()
-    }
 }
 
-/// The GPU, for the maps of `maps`, with batches of up to `size` positions. Err: this machine or this
-/// build cannot, in words.
-pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize) -> Result<Box<dyn Chip + Send>, String> {
+/// The GPU, for the maps of `maps`, with batches of up to `size` positions, side by side or one after
+/// another. Err: this machine or this build cannot, in words.
+pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool) -> Result<Box<dyn Chip + Send>, String> {
     #[cfg(gpusearch)]
-    return Ok(Box::new(gpu::Metal::open(maps, how, size)?));
+    return Ok(Box::new(gpu::Metal::open(maps, how, size, side)?));
     #[cfg(not(gpusearch))]
     {
-        let _ = (maps, how, size);
+        let _ = (maps, how, size, side);
         Err("built without Metal 4".into())
     }
 }
@@ -270,8 +265,6 @@ pub struct Flow<C: Chip> {
     pub idle: f64,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
-    /// Keeps the GPU at work between batches (`Chip::keep_busy`).
-    pub spin: bool,
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
@@ -301,9 +294,13 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.0, batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), spin: false, least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.0, batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
     }
 
+    /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
+    pub fn ahead_of(&mut self, kids: u32) {
+        unsafe { gs_flow_kids(self.f, kids) };
+    }
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {
         unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
@@ -329,9 +326,6 @@ impl<C: Chip> Flow<C> {
         let n = unsafe { gs_flow_batch(self.f, self.chip.asks(slot).as_mut_ptr(), most as u32) } as usize;
         if n == 0 {
             return false;
-        }
-        if self.spin {
-            self.chip.keep_busy();
         }
         self.chip.start(slot, n);
         self.out.push_back((slot, n));

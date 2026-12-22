@@ -8,7 +8,7 @@ use std::time::Instant;
 use victris_engine::pvnet::{PvNet, CLASSES};
 
 extern "C" {
-    fn gm_open(src: *const c_char, names: *const *const c_char, n: i32) -> *mut c_void;
+    fn gm_open(src: *const c_char, names: *const *const c_char, n: i32, side: i32) -> *mut c_void;
     fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
     fn gm_stride(g: *mut c_void, slot: i32, bytes: usize);
     fn gm_ptr(g: *mut c_void, b: i32) -> *mut c_void;
@@ -16,7 +16,6 @@ extern "C" {
     fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
     fn gm_ready(g: *mut c_void);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
-    fn gm_spin(g: *mut c_void, kernel: i32);
     fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
     fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
@@ -37,8 +36,8 @@ struct Cmd {
 
 const HEAD: &str = include_str!("head.metal");
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
-/// The kernels in the order a batch goes through them, and the one that only keeps the GPU at work.
-const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_spin"];
+/// The kernels in the order a batch goes through them, and the one of `gm_beat`.
+const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
 const STEPS: usize = 6;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
@@ -81,12 +80,12 @@ impl Drop for Gpu {
 }
 impl Gpu {
     /// Err: there is no GPU, or the kernels do not compile (the compiler's words are on stderr).
-    fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
+    fn open(defs: &[(&str, usize)], side: bool) -> Result<Gpu, String> {
         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
         let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
         let names = KERNEL.map(|n| CString::new(n).unwrap());
         let names = names.each_ref().map(|n| n.as_ptr());
-        let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
+        let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32, side as i32) };
         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
     }
     fn buffer(&self, slot: i32, bytes: usize, hidden: bool) -> Result<i32, String> {
@@ -132,13 +131,13 @@ struct Map {
 }
 
 impl Map {
-    fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize) -> Result<Map, String> {
+    fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize, side: bool) -> Result<Map, String> {
         let views = 2 * size;
         let net = net.widened();
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows())])?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows())], side)?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -210,11 +209,12 @@ pub struct Metal {
 unsafe impl Send for Metal {}
 
 impl Metal {
-    /// `size`: most positions of a batch.
-    pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize) -> Result<Metal, String> {
+    /// `size`: most positions of a batch; `side`: whether the GPU may work on two batches side by side
+    /// (which way is faster depends on the machine: `shim.m`).
+    pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool) -> Result<Metal, String> {
         let (size, n) = (size.next_multiple_of(TILE as usize), how.max_nodes as usize);
         assert!(size * SLOTS < 1 << 16, "a batch's place has 16 bits");
-        let maps = maps.into_iter().map(|(net, t)| Map::open(net, t, how, size)).collect::<Result<Vec<_>, _>>()?;
+        let maps = maps.into_iter().map(|(net, t)| Map::open(net, t, how, size, side)).collect::<Result<Vec<_>, _>>()?;
         let first = maps.first().ok_or("no map")?;
         let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, how.max_acts as usize)?);
         for m in &maps[1..] {
@@ -343,9 +343,6 @@ impl Chip for Metal {
                 Ok(true)
             }
         }
-    }
-    fn keep_busy(&mut self) {
-        unsafe { gm_spin(self.maps[self.now].g.0, STEPS as i32) }
     }
     fn stay_ready(&mut self) {
         for m in &self.maps {
