@@ -116,6 +116,10 @@ pub struct Report {
     pub duos_hard: u64,
     pub rounds: u64,
     pub duo_trips: u64,
+    /// at each trip of them, how many others were on their way (0, 1, 2 or more), and how many
+    /// games were with the GPU, added up
+    pub behind: [u64; 3],
+    pub duos_there: u64,
     pub helped: u64,
     pub forgot: u64,
     /// time the GPU worked on lines, on last ticks, and this thread waited for it, and worked
@@ -149,6 +153,8 @@ impl Report {
         self.duos_hard += o.duos_hard;
         self.rounds += o.rounds;
         self.duo_trips += o.duo_trips;
+        (0..3).for_each(|k| self.behind[k] += o.behind[k]);
+        self.duos_there += o.duos_there;
         self.helped += o.helped;
         self.forgot += o.forgot;
         self.lines_ms += o.lines_ms;
@@ -277,6 +283,8 @@ enum Slot {
     Free,
     Lines { asked: Vec<Sent>, cells: u32 },
     Duos,
+    /// its misses are still being seen to
+    News,
 }
 
 struct Mill<'a> {
@@ -301,6 +309,8 @@ struct Mill<'a> {
     ready: Vec<u32>,
     slots: Vec<Slot>,
     flying: VecDeque<usize>,
+    /// misses to see to, by slot: which, and the cells that wait for them
+    news: VecDeque<(usize, std::vec::IntoIter<(u32, Up)>)>,
     woken: Vec<u32>,
     /// for the next trip of the games of two ticks: new ones, and lines that waited for the CPU;
     /// how many games are with the GPU, and trips
@@ -321,7 +331,7 @@ impl<'a> Mill<'a> {
         if p.rounds > 0 {
             gpu.duo_room(NODES, 3 << 15);
         }
-        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -586,6 +596,8 @@ impl<'a> Mill<'a> {
             self.duos += room;
             self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds)?;
             self.to_duos.clear();
+            self.n.behind[self.flying.len().min(2)] += 1;
+            self.n.duos_there += self.duos as u64;
             self.duo_trips += 1;
             self.n.duo_trips += 1;
             self.slots[s] = Slot::Duos;
@@ -632,7 +644,7 @@ impl<'a> Mill<'a> {
         let ms = self.gpu.wait(s)?;
         self.n.wait_ms += t0.elapsed().as_secs_f64() * 1e3;
         match std::mem::replace(&mut self.slots[s], Slot::Free) {
-            Slot::Free => unreachable!(),
+            Slot::Free | Slot::News => unreachable!(),
             Slot::Lines { asked, cells } => {
                 self.n.lines_ms += ms;
                 self.lines_in(s, asked, cells)
@@ -745,34 +757,51 @@ impl<'a> Mill<'a> {
                 _ => {}
             }
         }
-        // (last ticks the CPU works out: once each, as all that wait for one name the same miss)
-        let mut mine: HashMap<u32, f64> = HashMap::new();
-        for (m, a) in news {
-            let q = self.nodes[a.node as usize].as_ref().unwrap();
-            let (e, w, x, r) = (q.e, q.w, q.x, q.r);
-            let k = &misses[m as usize];
-            if r == 2 {
-                let v = *mine.entry(m).or_insert_with(|| {
-                    let w = (self.h.last)(e, &self.gpu.miss_state(s, m as usize), x);
-                    self.n.ones_cpu += 1;
-                    self.h.ones.put(k.key(), w);
-                    self.h.ones.put(k.other(), Worth { v: -w.v, floor: [w.floor[1], w.floor[0]] });
-                    w.v
-                });
-                self.fill(a, v);
-            } else if let Some(n) = self.by_key.get(&k.key()) {
-                self.nodes[*n as usize].as_mut().unwrap().up.push(a);
-            } else {
-                let (st, keys) = (self.gpu.miss_state(s, m as usize), [k.key(), k.other()]);
-                if r != 3 || self.p.rounds == 0 || !self.duo(e, w, &st, x, keys, a) {
-                    self.child(e, w, &st, x, r - 1, keys, a);
-                }
-            }
+        if !news.is_empty() {
+            self.slots[s] = Slot::News;
+            self.news.push_back((s, news.into_iter()));
         }
         for u in by_hand {
             self.play_by_hand(u);
         }
         Ok(())
+    }
+
+    /// Sees to some of the misses the lines brought, so that the GPU need not wait for all.
+    fn some_news(&mut self) {
+        let Some((s, mut l)) = self.news.pop_front() else { return };
+        for (m, a) in l.by_ref().take(64) {
+            let q = self.nodes[a.node as usize].as_ref().unwrap();
+            let (e, w, x, r) = (q.e, q.w, q.x, q.r);
+            let k: Miss = self.gpu.miss(s, m as usize);
+            let keys = [k.key(), k.other()];
+            if r == 2 {
+                // (a last tick the GPU could not work out: once, though many may wait for it)
+                let v = match self.h.ones.get(keys[0]) {
+                    Some(w) => w.v,
+                    None => {
+                        let w = (self.h.last)(e, &self.gpu.miss_state(s, m as usize), x);
+                        self.n.ones_cpu += 1;
+                        self.h.ones.put(keys[0], w);
+                        self.h.ones.put(keys[1], Worth { v: -w.v, floor: [w.floor[1], w.floor[0]] });
+                        w.v
+                    }
+                };
+                self.fill(a, v);
+            } else if let Some(n) = self.by_key.get(&keys[0]) {
+                self.nodes[*n as usize].as_mut().unwrap().up.push(a);
+            } else {
+                let st = self.gpu.miss_state(s, m as usize);
+                if r != 3 || self.p.rounds == 0 || !self.duo(e, w, &st, x, keys, a) {
+                    self.child(e, w, &st, x, r - 1, keys, a);
+                }
+            }
+        }
+        if l.len() > 0 {
+            self.news.push_front((s, l));
+        } else {
+            self.slots[s] = Slot::Free;
+        }
     }
 
     /// A pair of turns the GPU sent back.
@@ -876,6 +905,13 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
             continue;
         }
         m.send()?;
+        if !m.news.is_empty() {
+            m.some_news();
+            if m.flying.front().is_some_and(|s| m.gpu.ready(*s)) {
+                m.take()?;
+            }
+            continue;
+        }
         if m.flying.is_empty() {
             if going == 0 {
                 break;

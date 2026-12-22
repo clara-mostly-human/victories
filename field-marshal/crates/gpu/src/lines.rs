@@ -327,6 +327,10 @@ impl LastGpu {
         let n = (count[0] as usize).min(most.min(cells as usize));
         Back { cells: self.buf_of(slot, B_CELLS, cells as usize), stands: self.buf_of(slot, B_STANDS, cells as usize), misses: self.buf_of(slot, B_MISSES, n), played: count[1] }
     }
+    /// A miss of a slot whose lines are done.
+    pub fn miss(&self, slot: usize, m: usize) -> Miss {
+        self.buf_of::<Miss>(slot, B_MISSES, m + 1)[m]
+    }
     /// The position of a miss.
     pub fn miss_state(&self, slot: usize, m: usize) -> State {
         from_g(&self.buf_of::<GState>(slot, B_MISS_STATES, m + 1)[m])
