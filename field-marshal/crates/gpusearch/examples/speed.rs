@@ -13,7 +13,7 @@ use victris_gpusearch::Tables;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
-    let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
+    let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 2_000_000), number(4, 30));
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
