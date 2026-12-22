@@ -1,10 +1,24 @@
 #!/bin/sh
-# Builds the checker (bin/audit) with the solver exactly as it stands in bin/grow3.rs:
-# its file is copied, its main left out of the way, and a way in added at the end.
+# Builds the checker (bin/audit) with the solver exactly as it stands in bin/grow3.rs: its file
+# is copied as a module and a way in added at the end (crates/bot/src/bin/audit/glue.rs).
+# MINE=1: the solver plays with the checker's own list of turns in place of its own, to look
+# for faults that are not in the list.
 set -e
 cd "$(dirname "$0")/../.."
 mkdir -p target/audit
-# the file's own first comment lines cannot stand inside a module
 grep -v '^//!' crates/bot/src/bin/grow3.rs > target/audit/solver.rs
 cat crates/bot/src/bin/audit/glue.rs >> target/audit/solver.rs
+if [ -n "$MINE" ]; then
+    sed 's/^fn every_turn(/fn every_turn_own(/' target/audit/solver.rs > target/audit/t.rs && mv target/audit/t.rs target/audit/solver.rs
+    cat >> target/audit/solver.rs <<'R'
+fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
+    crate::plain::list(kept_engine(e), s, seat, r, out)
+}
+R
+fi
+# on a branch without the checker's entry in Cargo.toml, add it
+grep -q '^audit = \[\]' crates/bot/Cargo.toml || {
+    sed 's/^\[features\]$/[features]\naudit = []/' crates/bot/Cargo.toml > target/audit/c.toml && cp target/audit/c.toml crates/bot/Cargo.toml
+    printf '\n[[bin]]\nname = "audit"\npath = "src/bin/audit/main.rs"\nrequired-features = ["audit"]\n' >> crates/bot/Cargo.toml
+}
 cargo build --release -p marshal --features audit --bin audit

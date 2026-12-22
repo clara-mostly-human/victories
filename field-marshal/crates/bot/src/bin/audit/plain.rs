@@ -554,3 +554,15 @@ pub fn show(e: &Engine, t: &RawTurn) -> String {
 pub fn next(p: P, d: u8) -> P {
     [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]]
 }
+
+/// `Plain::turns` for the solver to play with (`MINE=1 tools/audit/build.sh`).
+#[allow(dead_code)]
+pub fn list(e: &'static Engine, s: &State, i: usize, r: u32, out: &mut Vec<RawTurn>) {
+    thread_local!(static AT: std::cell::RefCell<HashMap<usize, Plain<'static>>> = Default::default());
+    AT.with(|at| {
+        let mut at = at.borrow_mut();
+        let p = at.entry(e as *const Engine as usize).or_insert_with(|| Plain::new(e, 30));
+        p.clear();
+        *out = p.turns(s, i, r);
+    })
+}
