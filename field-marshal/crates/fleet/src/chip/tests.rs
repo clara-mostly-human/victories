@@ -125,20 +125,18 @@ fn the_small_signals_decide_between_alike_bots() {
 // ---- the sharing out -------------------------------------------------------------------------
 
 #[test]
-fn lines_count_and_not_only_points() {
-    // the same at stake: who has 700,000 lines already leaves the chip to who has none, down to the floor
-    let mut r = router(4, &["a", "b"]);
-    think(&mut r, 1, Need { have: 900_000, ..need(3, 0) }, 0);
-    think(&mut r, 2, need(3, 0), 1);
-    assert!((r.part(1).0 - 0.05).abs() < 1e-6 && (r.part(2).0 - 0.95).abs() < 1e-6);
-    // and one that has most of its move behind it and one that begins now have as many when each is due
-    let mut r = router(4, &["a", "b"]);
-    think(&mut r, 1, need(3, 0), 0);
-    think(&mut r, 2, need(3, 0), 200 * MS);
-    ponder(&mut r, 1, 450 * MS);
-    ponder(&mut r, 2, 650 * MS);
-    let lines = |id: u64| r.bots[&id].moved.as_ref().unwrap().total();
-    assert!((0.98..1.02).contains(&(lines(1) / lines(2))), "{} {}", lines(1), lines(2));
+fn new_lines_come_in_proportion_to_the_points() {
+    // one that has most of its move behind it when the other begins, and lines kept from the last move besides
+    for (a, b) in [(need(3, 0), need(3, 0)), (need(3, 0), need(5, 0)), (need(5, 10), need(3, 0))] {
+        let mut r = router(4, &["a", "b"]);
+        think(&mut r, 1, Need { have: 900_000, ..a.clone() }, 0);
+        think(&mut r, 2, b.clone(), 200 * MS);
+        ponder(&mut r, 1, 450 * MS);
+        ponder(&mut r, 2, 650 * MS);
+        let new = |id: u64| r.bots[&id].moved.as_ref().unwrap().new;
+        let want = (10.0 + points(&a)) / (10.0 + points(&b));
+        assert!((new(1) / new(2) / want - 1.0).abs() < 0.02, "{} and {}, asked for {want}", new(1), new(2));
+    }
 }
 
 #[test]

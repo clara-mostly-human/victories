@@ -2,8 +2,8 @@
 //! search may use, from moment to moment.
 //!
 //! One search can fill the whole chip, and up to five bots search at once, each for about 450 ms a move, begun and ended
-//! whenever its own match says so. A bot says at the start of each move what it sees and how many lines it still has from
-//! the last one (`Need`), and begins at once. The router works out everybody's part and works it out again whenever
+//! whenever its own match says so. A bot says at the start of each move what it sees
+//! (`Need`), and begins at once. The router works out everybody's part and works it out again whenever
 //! a move begins or ends, so a part can change in the middle of a move. A bot that asks alone gets everything.
 //!
 //! What hangs on a move is Mike's (2026-12-22), in points (`Rules::points`): an opponent within three tiles before
@@ -11,12 +11,12 @@
 //! smaller signals (the best two moves close together, a fighter about to die, a strong
 //! opponent, a short clock) add up to less than any one of his rules decides.
 //!
-//! The parts then follow from what lines are worth (`plan`): twice the lines are the same step to a search whether it
-//! has a thousand or a million, so the sum of points times the logarithm of the lines each bot will have when its turn
-//! is due is made as large as it can be. A bot with many lines kept, or most of its time gone, gives way to one that has just
-//! begun with nothing, as far as their points allow. A bot that waits for its next turn (`Doing::Ponder`) has only what those
-//! on the clock cannot use: on 58,282 recorded moves nothing was won by giving it more, not even when the router knew how many
-//! of its lines the next turn would leave it.
+//! The parts then follow from the points alone (`plan`): each bot gets new lines for its move in proportion to them, whenever the move
+//! began. So a bot that began while nobody else was on the clock gives way to one that comes later, and has what that one leaves
+//! when its turn is sent. The lines that a search kept from the last move do not count: with them counted, a side that got its lines this
+//! way lost to the same search with as many every move (45.0% +-6.8 over 182 games on columns, 2026-12-22). A bot that waits for its next
+//! turn (`Doing::Ponder`) has only what those on the clock cannot use: on 58,282 recorded moves nothing was won by giving it more, not
+//! even when the router knew how many of its lines the next turn would leave it.
 //!
 //! What it never does: no bot ever waits for an answer. A bot
 //! that dies closes its socket and its part is free at once; one that hangs loses it when
@@ -678,7 +678,7 @@ impl Router {
         let r = &self.rules;
         let asks: Vec<Ask> = ids.iter().map(|id| {
             let b = &self.bots[id];
-            Ask { left: (b.doing == Doing::Think).then(|| b.end_us.saturating_sub(now) as f64), weight: b.points.weight().powf(r.tilt), lines: b.lines, speed: b.speed.unwrap_or(r.lines_ms / 1000.0), can: b.can.unwrap_or(r.can) }
+            Ask { left: (b.doing == Doing::Think).then(|| b.end_us.saturating_sub(now) as f64), weight: b.points.weight().powf(r.tilt), lines: b.moved.as_ref().map_or(0.0, |m| m.new), speed: b.speed.unwrap_or(r.lines_ms / 1000.0), can: b.can.unwrap_or(r.can) }
         }).collect();
         let whole = if ids.is_empty() { 1.0 } else { ids.len() as f64 / (ids.len() + self.silent) as f64 };
         let fast = r.fast.saturating_sub(self.silent);
@@ -736,7 +736,7 @@ pub struct Ask {
     /// microseconds until its turn is due; none: it is sent, and the bot waits for the next one
     pub left: Option<f64>,
     pub weight: f64,
-    /// lines it has now, and lines a microsecond that the whole chip adds to them
+    /// new lines of its move so far, and lines a microsecond that the whole chip adds to them
     pub lines: f64,
     pub speed: f64,
     /// the most of the chip it can use
@@ -767,8 +767,9 @@ fn fill(g: &[Glass], whole: f64) -> Vec<f64> {
 }
 
 /// The parts of bots on the clock, from now until the next turn is due. The time ahead is cut where a turn is due; in between the parts stay
-/// as they are. They are chosen so that the sum of weight times the logarithm of the lines each bot has when its own turn is
-/// due is the largest: each stretch in turn with the others as they stand, until nothing moves any more.
+/// as they are. They are chosen so that the sum of weight times the logarithm of the new lines each bot has when its own turn is
+/// due is the largest, which gives everybody lines in proportion to its weight as far as time allows: each stretch in turn with the others as
+/// they stand, until nothing moves any more.
 pub fn plan(asks: &[Ask], whole: f64, floor: f64) -> Vec<f64> {
     let n = asks.len();
     // (a turn that is due as good as now counts as due in 2 ms, and less than that is no stretch of its own)

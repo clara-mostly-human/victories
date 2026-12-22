@@ -184,7 +184,7 @@ and `fleet mock-engine` a stand-in bot process; run them in a throwaway root wit
 
 One search can fill the whole chip, and up to five bots search at once. `fleet chip` decides, from moment to
 moment, how much of the GPU, the Neural Engine and the fast cores each of them uses. At the start of each move a bot
-says what it sees and how many lines it still has from the last one, and begins at once with all it can use; the router
+says what it sees, and begins at once with all it can use; the router
 answers with its part, and works every part out again whenever a move begins or ends. A bot that asks alone gets
 everything. The code is `field-marshal/crates/fleet/src/chip/`; the bot's side is `crates/bot/src/chip.rs`, and what a search
 reads before each hand-over is `crates/gpusearch/src/share.rs`.
@@ -203,10 +203,10 @@ or behind before 20 hp ahead, idle bots give their share up):
 | Opponent rated 2400 to 2900 | up to 15 |
 | Clock or network cut the move short | up to 5 |
 
-The parts are the ones that make the sum of (10 + points) times the logarithm of the lines each bot will have when its turn
-is due as large as it can be. So the points decide between bots that have as much, and a bot that has many lines already, or
-most of its time behind it, gives way to one that begins with nothing. A bot on the clock never has less than 5%. A bot
-that waits for its next turn has what those on the clock cannot use, and stands still when that is nothing.
+The points alone decide: each bot gets new lines for its move in proportion to (10 + points), whenever its move began. So one that began
+while nobody else was on the clock gives way to one that comes later. The lines a bot kept from its last move do not count.
+A bot on the clock never has less than 5%. A bot that waits for its next turn has what those on the clock cannot use, and stands
+still when that is nothing.
 
     fleet install chip           # load or reload the agent (the gateway is not touched)
     fleet chip status            # who has what right now
