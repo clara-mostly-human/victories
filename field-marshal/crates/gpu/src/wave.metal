@@ -8,7 +8,6 @@
 // Nothing waits for anything within a wave, and what is known is true at any time.
 
 #define WG 16   // turns in a guess
-#define WT 68   // turns: 17 moves (none, 8 steps, 8 dashes) with nothing, a shot, the repulsor, frost
 #define WP TP
 // (NONE: a cell's worth is all in its gain; duo.metal has it)
 constant uint BAD = 0xFFFFFFFE, WAITS = 0xFFFFFFFD;
@@ -43,25 +42,28 @@ static_assert(sizeof(WvState) == 102 + 12 * WP, "WvState");
 
 struct WvNode {
     float a, b;            // what is asked in this wave: only worths between the two matter
-    uint strip[2][WG];     // each guessed turn's cells against every turn of the other
-    uint legal[2][3];      // the turns there are, a bit each
+    uint strip[2][WG];     // where each guessed turn's cells begin, one for every turn of the other
+    uint list[2];          // where each side's turns begin in the lists, and how many there are
+    ushort nt[2];
     ushort n[2];           // turns in the guess, ours and theirs
     ushort fresh[2];       // those whose cells are not there yet
-    uchar on[2][WG], used[2][WG];   // which turns, and the last wave each was in the mix
+    ushort on[2][WG];      // which turns
+    uchar used[2][WG];     // and the last wave each was in the mix
     uint made;
 };
-static_assert(sizeof(WvNode) == 236, "WvNode");
+static_assert(sizeof(WvNode) == 256, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
     uint pad;
 };
 struct WvStrip {
-    uint node, turn;       // bit 8: it is theirs
+    uint node, turn;       // bit 31: it is theirs
 };
 struct WvCell {
-    uint child;
-    short gain, pad;
+    uint child;            // (until it is played, and while its position is being made: the strip)
+    short gain;
+    ushort turn;           // the other side's
 };
 struct WvMiss {
     ulong k[2];
@@ -72,19 +74,23 @@ struct WvCount {
 };
 struct WvLayer {
     WvCount asked, act, cells, miss, born;
+    uint from, part, all_miss, all_born;    // where its cells begin, parts of them done, and what those came to
 };
 struct WvHead {
     WvLayer l[17];
     atomic_uint nodes, lasts, strips, bad, full;
     uint wave;
-    // room: positions, slots of the table less one, positions asked for in a layer, cells played in one,
-    // strips, new positions in one
+    // room: positions, slots of the table less one, positions asked for in a layer, cells,
+    // strips, cells played at once (each can lead to a new position)
     // (nmid: from there on they are last ticks, numbered from the end)
     uint nmax, mask, lmax, cmax, smax, mmax, nmid;
     uint roots, depth;
     float eps;
     // how often no solution of a small game was found in the steps there are, and the steps in all
     atomic_uint slow, steps, games;
+    // the part of a layer's cells that is played: from where, how many, and the groups for it
+    uint now_from, now_n;
+    uint now_groups[3];
 };
 
 inline uint wv_add(device WvCount& c, uint k) {
@@ -249,50 +255,35 @@ inline void wv_save(thread Ctx& c, device WvState& s, uint world, uint x) {
     s.pads = pads;
 }
 
-// Turn t of fighter i: its shot and its frost are aimed at the tile the other stands on.
-inline Turn wv_turn(thread const Ctx& c, thread const Win& W, int i, uint t) {
-    int b = (int)(t >> 2), k = (int)(t & 3);
+// A turn as the lists have it: body (0 none, 1-8 a step, 9-16 a dash), what is done (0 nothing, 1 a shot, 2 the repulsor,
+// 3 frost) and the tile aimed at, plus 64.
+inline Turn wv_turn(thread const Win& W, uint t) {
+    int b = (int)(t & 31), k = (int)((t >> 5) & 3);
     Turn u;
     u.mv = b >= 1 && b <= 8 ? b - 1 : -1;
     u.dash = b >= 9 ? b - 9 : -1;
     u.akind = k == 0 ? 0 : 4;
     u.aid = k == 1 ? W.w->gun_at : k == 2 ? W.w->burst_at : k == 3 ? W.w->frost_at : 0;
-    u.tx = c.s.f[1 - i].px;
-    u.ty = c.s.f[1 - i].py;
+    u.tx = (int)((t >> 8) & 255) - 64;
+    u.ty = (int)((t >> 16) & 255) - 64;
     return u;
 }
-// The turns there are, r ticks from the end; those that can do nothing more than others are left out.
-inline void wv_legal(thread const Ctx& c, thread const Win& W, thread const WLook& l, int i, int rr, device uint* legal) {
-    thread const GFighter& f = c.s.f[i];
-    thread const GFighter& o = c.s.f[1 - i];
-    uint m[3] = {1, 0, 0};
-    if (f.state == IDLE && f.alive && o.alive) {
-        int apart = cheb(f.px, f.py, o.px, o.py);
-        uint kinds = 1;
-        if (l.s[i].gun == 0 && W.w->gun_at >= 0 && apart <= l.s[i].far[1] + l.s[1 - i].hit[rr] + W.w->gun_far * rr + 1) kinds |= 2;
-        if (l.s[i].burst == 0 && W.w->burst_at >= 0 && apart <= l.s[i].far[1] + l.s[1 - i].far[1] + 1) kinds |= 4;
-        if (l.s[i].frost == 0 && W.w->frost_at >= 0 && rr > W.w->late && apart <= l.s[i].far[1] + W.w->frost_far) kinds |= 8;
-        m[0] = kinds;
-        for (int b = 1; b < 17; b++) {
-            bool can = b < 9 ? f.cd_move <= 0 && !step_blocked(c, f.px, f.py, b - 1) : f.cd_dash <= 0;
-            if (can) m[b >> 3] |= kinds << (4 * (b & 7));
-        }
-    }
-    for (int k = 0; k < 3; k++) legal[k] = m[k];
-}
-
-// Plays turn `t` of one side against the one the strip is of; false: the port cannot.
-inline bool wv_tick(thread Ctx& c, thread const Win& W, device const WvState& s, uint turn, uint t, thread int& gain) {
+// Plays the two turns, ours and theirs; false: the port cannot.
+inline bool wv_tick(thread Ctx& c, thread const Win& W, device const WvState& s, uint ours, uint theirs, thread int& gain) {
     wv_load(c, s);
     int x = s.x, before = lead(c, x);
-    bool theirs = (turn >> 8) != 0;
-    uint a = theirs ? t : turn & 255, b = theirs ? turn & 255 : t;
     Turn u[2];
-    u[x] = wv_turn(c, W, x, a);
-    u[1 - x] = wv_turn(c, W, 1 - x, b);
+    u[x] = wv_turn(W, ours);
+    u[1 - x] = wv_turn(W, theirs);
     step(c, u[0], u[1], 0);
     gain = lead(c, x) - before;
     return c.flags == 0;
+}
+// (of a cell: the turns, by the strip and its own)
+inline uint2 wv_pair(device const WvNode& q, device const uint* turns, uint turn, uint t) {
+    bool theirs = (turn >> 31) != 0;
+    uint mine = turn & 0x7FFFFFFF;
+    return theirs ? uint2(turns[q.list[0] + t], turns[q.list[1] + mine]) : uint2(turns[q.list[0] + mine], turns[q.list[1] + t]);
 }
 inline uint wv_slot(ulong a) { return (uint)((a * 0x9E3779B97F4A7C15UL) >> 32); }
 
@@ -301,7 +292,9 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
                        device uint* asked [[buffer(16)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
     h.wave += 1;
+    const uint end = h.l[1].from;       // (the cells of the waves before)
     for (int k = 0; k < 17; k++) {
+        h.l[k].part = h.l[k].all_miss = h.l[k].all_born = 0;
         device WvCount* c = &h.l[k].asked;
         for (int i = 0; i < 5; i++) {
             atomic_store_explicit(&c[i].n, 0, memory_order_relaxed);
@@ -319,12 +312,33 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
         asked[h.depth * h.lmax + n++] = i;
     }
     if (n > 0) wv_add(h.l[h.depth].asked, n);
+    h.l[h.depth].from = end;
+}
+
+// ---- the next part of a layer's cells, and what it takes; the first time also where the next layer's begin
+kernel void wave_part(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
+    if (gid != 0) return;
+    device WvLayer& l = h.l[r];
+    uint n = min(atomic_load_explicit(&l.cells.n, memory_order_relaxed), h.cmax - l.from), done = min(l.part * h.mmax, n);
+    if (l.part == 0) h.l[r - 1].from = l.from + n;
+    if (atomic_load_explicit(&h.full, memory_order_relaxed) != 0) done = n;
+    h.now_from = l.from + done;
+    h.now_n = min(n - done, h.mmax);
+    h.now_groups[0] = (h.now_n + 31) / 32;
+    h.now_groups[1] = h.now_groups[2] = 1;
+    l.part += 1;
+    l.all_miss += atomic_load_explicit(&l.miss.n, memory_order_relaxed);
+    l.all_born += atomic_load_explicit(&l.born.n, memory_order_relaxed);
+    atomic_store_explicit(&l.miss.n, 0, memory_order_relaxed);
+    atomic_store_explicit(&l.miss.groups, 0, memory_order_relaxed);
+    atomic_store_explicit(&l.born.n, 0, memory_order_relaxed);
+    atomic_store_explicit(&l.born.groups, 0, memory_order_relaxed);
 }
 
 // ---- layer r: which of those asked for need work, and the cells that are missing there
-kernel void wave_begin(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]],
+kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device WvStrip* strips [[buffer(11)]],
-                       device uint* work [[buffer(13)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
+                       device WvCell* cells [[buffer(12)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
                        uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.asked, h.lmax)) return;
@@ -337,49 +351,29 @@ kernel void wave_begin(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
     device WvNode& q = nodes[id];
     if (q.made == 0) {
-        device const WvState& s = states[id];
-        WV_CTX(c, W, s.world)
-        wv_load(c, s);
-        WLook k;
-        look(c, W, (int)r, k);
-        int x = s.x;
-        wv_legal(c, W, k, x, (int)r, q.legal[0]);
-        wv_legal(c, W, k, 1 - x, (int)r, q.legal[1]);
         for (int z = 0; z < 2; z++) {
             q.n[z] = 1;
             q.fresh[z] = 1;
             q.on[z][0] = 0;
             q.used[z][0] = 0;
-            q.strip[z][0] = NONE;
         }
         q.made = 1;
     }
     q.a = a;
     q.b = b;
     for (int z = 0; z < 2; z++) {
-        uint m[3] = {q.legal[1 - z][0], q.legal[1 - z][1], q.legal[1 - z][2]};
-        uint nc = popcount(m[0]) + popcount(m[1]) + popcount(m[2]);
+        uint nc = q.nt[1 - z];
         for (uint f = q.fresh[z]; f != 0; f &= f - 1) {
             int i = (int)ctz(f);
-            uint s = q.strip[z][i];
-            if (s == NONE) {
-                s = atomic_fetch_add_explicit(&h.strips, 1, memory_order_relaxed);
-                if (s >= h.smax) {
-                    atomic_fetch_or_explicit(&h.full, 1, memory_order_relaxed);
-                    return;
-                }
-                q.strip[z][i] = s;
-            }
-            strips[s] = WvStrip{id, (uint)q.on[z][i] | (uint)z << 8};
-            uint at = wv_add(l.cells, nc);
-            if (at + nc > h.cmax) {
-                atomic_fetch_or_explicit(&h.full, 2, memory_order_relaxed);
-                for (uint k = at; k < h.cmax; k++) work[k] = NONE;
+            uint s = atomic_fetch_add_explicit(&h.strips, 1, memory_order_relaxed);
+            uint at = l.from + wv_add(l.cells, nc);
+            if (s >= h.smax || at + nc > h.cmax) {
+                atomic_fetch_or_explicit(&h.full, s >= h.smax ? 1 : 2, memory_order_relaxed);
                 return;
             }
-            for (int k = 0; k < 3; k++) {
-                for (uint w = m[k]; w != 0; w &= w - 1) work[at++] = s << 7 | (uint)(32 * k + ctz(w));
-            }
+            q.strip[z][i] = at;
+            strips[s] = WvStrip{id, (uint)q.on[z][i] | (uint)z << 31};
+            for (uint k = 0; k < nc; k++) cells[at + k] = WvCell{s, 0, (ushort)k};
         }
         q.fresh[z] = 0;
     }
@@ -390,17 +384,21 @@ kernel void wave_begin(WV_WORLD, device const WvState* states [[buffer(4)]], dev
 // ---- the cells: a tick is played, and the position it leads to looked up
 kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], device const ulong2* keys [[buffer(9)]],
                       device const uint* table [[buffer(10)]], device const WvStrip* strips [[buffer(11)]], device WvCell* cells [[buffer(12)]],
-                      device const uint* work [[buffer(13)]], device WvMiss* misses [[buffer(14)]], uint tid [[thread_position_in_grid]]) {
+                      device const uint* turns [[buffer(13)]], device const WvNode* nodes [[buffer(6)]], device WvMiss* misses [[buffer(14)]],
+                      uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
-    if (tid >= wv_n(l.cells, h.cmax) || work[tid] == NONE) return;
-    uint t = work[tid] & 127, strip = work[tid] >> 7, cell = strip * WT + t;
+    if (tid >= h.now_n) return;
+    uint cell = h.now_from + tid;
+    WvCell o = cells[cell];
+    const uint strip = o.child;
     WvStrip of = strips[strip];
     device const WvState& s = states[of.node];
     uint world = s.world, x = s.x;
     WV_CTX(c, W, world)
     int gain;
-    WvCell o = WvCell{NONE, 0, 0};
-    bool fine = wv_tick(c, W, s, of.turn, t, gain);
+    uint2 two = wv_pair(nodes[of.node], turns, of.turn, o.turn);
+    o.child = NONE;
+    bool fine = wv_tick(c, W, s, two.x, two.y, gain);
     o.gain = (short)gain;
     if (fine && !c.s.res_set) {
         int d = (int)r - 1;
@@ -426,19 +424,15 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 }
                 if (o.child == WAITS) {
                     uint m = wv_add(l.miss, 1);
-                    if (m >= h.mmax) {
-                        atomic_fetch_or_explicit(&h.full, 4, memory_order_relaxed);
-                        o.child = BAD;
-                    } else {
-                        misses[m] = WvMiss{{key.a, key.b}, cell, m, 0, 0};
-                    }
+                    misses[m] = WvMiss{{key.a, key.b}, cell, m, 0, 0};
+                    o.child = strip;
                 }
             }
         }
     }
     if (c.flags != 0) {
         atomic_fetch_add_explicit(&h.bad, 1, memory_order_relaxed);
-        o = WvCell{BAD, 0, 0};
+        o = WvCell{BAD, 0, o.turn};
     }
     cells[cell] = o;
 }
@@ -489,17 +483,18 @@ kernel void wave_same(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
 kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]],
                       device float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device ulong2* keys [[buffer(9)]],
                       device uint* table [[buffer(10)]], device const WvStrip* strips [[buffer(11)]], device const WvMiss* misses [[buffer(14)]],
-                      device const uint* born [[buffer(15)]], uint tid [[thread_position_in_grid]]) {
+                      device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]], device const uint* born [[buffer(15)]], uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.born, h.mmax)) return;
     device const WvMiss& m = misses[born[tid]];
-    uint t = m.cell % WT, n = m.node;
-    WvStrip of = strips[m.cell / WT];
+    uint n = m.node;
+    WvStrip of = strips[cells[m.cell].child];
+    uint2 two = wv_pair(nodes[of.node], turns, of.turn, cells[m.cell].turn);
     device const WvState& s = states[of.node];
     uint world = s.world, x = s.x;
     WV_CTX(c, W, world)
     int gain;
-    wv_tick(c, W, s, of.turn, t, gain);
+    wv_tick(c, W, s, two.x, two.y, gain);
     wv_save(c, states[n], world, x);
     keys[n] = ulong2(m.k[0], m.k[1]);
     float2 v = float2(-1000, 1000);
@@ -633,14 +628,14 @@ inline float wv_solve(thread const float* m, int na, int nb, thread float* p, th
 }
 
 inline float2 wv_cell(device const WvCell* cells, device const float2* bounds, uint strip, uint t) {
-    WvCell o = cells[strip * WT + t];
+    WvCell o = cells[strip + t];
     float g = o.gain;
     if (o.child == NONE) return float2(g, g);
     if (o.child >= WAITS) return float2(-1000, 1000);
     return bounds[o.child] + g;
 }
 inline void wv_ask(device WvAsk* asks, device WvHead& h, device uint* asked, device const WvCell* cells, uint r, uint strip, uint t, float a, float b) {
-    WvCell o = cells[strip * WT + t];
+    WvCell o = cells[strip + t];
     if (o.child >= WAITS) return;
     a = clamp(a - o.gain, -FULL, FULL);
     b = clamp(b - o.gain, -FULL, FULL);
@@ -671,7 +666,6 @@ inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uin
         }
         if (at < 0) return;
     } else {
-        q.strip[z][at] = NONE;
         q.n[z] = at + 1;
     }
     q.on[z][at] = t;
@@ -722,9 +716,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     for (int z = 0; z < 2; z++) {
         float sign = z == 0 ? 1.0f : -1.0f, goal = sign * t, worst = INFINITY;
         uint add = NONE;
-        for (int w = 0; w < 3; w++) {
-            for (uint l = q.legal[1 - z][w]; l != 0; l &= l - 1) {
-                uint k = (uint)(32 * w) + ctz(l);
+        {
+            for (uint k = 0; k < q.nt[1 - z]; k++) {
                 float lo = 0, hi = 0;
                 for (int i = 0; i < n[z]; i++) {
                     if (mix[z][i] == 0) continue;
@@ -805,9 +798,8 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         }
         wv_solve(m, n[0], n[1], mix[0], mix[1], steps);
         float worst[2] = {INFINITY, INFINITY};
-        for (int w = 0; w < 3; w++) {
-            for (uint l = q.legal[1 - z][w]; l != 0; l &= l - 1) {
-                uint k = (uint)(32 * w) + ctz(l);
+        {
+            for (uint k = 0; k < q.nt[1 - z]; k++) {
                 float s[2] = {0, 0}, size[2] = {0, 0}, all[2] = {0, 0};
                 for (int i = 0; i < n[z]; i++) {
                     if (mix[z][i] == 0 && mid[z][i] == 0) continue;

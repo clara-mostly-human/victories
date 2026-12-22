@@ -9007,10 +9007,11 @@ fn main() {
                     turns(part[i].3, s, seat, r, &mut l);
                     l
                 };
+                let by = marshal::mill::wave::By { last: &last, turns: &lists, key: &|i, s, seat, r| list_key(part[i].3, s, seat, r), check: num("--wave-check", 0.0) > 0.0 };
                 let m = |name: &str, v: f64| (num(name, v) * 1e6) as usize;
-                let room = victris_gpu::wave::Room { nodes: m("--wave-nodes", 1.0), lasts: m("--wave-lasts", 1.0), strips: m("--wave-strips", 0.5), asked: m("--wave-asked", 0.5), cells: m("--wave-cells", 8.0), misses: m("--wave-misses", 2.0) };
+                let room = victris_gpu::wave::Room { nodes: m("--wave-nodes", 1.0), lasts: m("--wave-lasts", 1.0), strips: m("--wave-strips", 0.5), asked: m("--wave-asked", 0.5), cells: m("--wave-cells", 8.0), misses: m("--wave-misses", 2.0), turns: m("--wave-turns", 20.0) };
                 eprintln!("room for the waves: {:.2} GB", room.bytes() as f64 / 1e9);
-                match marshal::mill::wave::solve(&given, max, num("--wave-eps", 0.002) as f32, num("--wave-most", 60.0) as u32, room, (num("--wave-check", 0.0) > 0.0).then_some(&lists), num("--wave-check", 0.0) > 1.0, &last) {
+                match marshal::mill::wave::solve(&given, max, num("--wave-eps", 0.002) as f32, num("--wave-most", 60.0) as u32, room, &by) {
                     Ok((v, went)) => {
                         eprintln!("{went:?}");
                         let mut f = out.lock().unwrap();
