@@ -12,6 +12,11 @@ pub fn from_json(v: &Value) -> Option<Moved> {
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("?").to_string();
     let num = |k: &str| v.get(k).and_then(Value::as_f64);
     let part = |k: &str| v.get("parts").and_then(|p| p.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
+    let other = |o: &Value| {
+        let doing = [Doing::Rest, Doing::Ponder, Doing::Think].into_iter().find(|d| Some(d.name()) == o.get(1).and_then(Value::as_str))?;
+        Some((o.get(0)?.as_str()?.to_string(), doing, o.get(2)?.as_f64()?, o.get(3)?.as_f64()?))
+    };
+    let others = v.get("others").and_then(Value::as_array).map(|a| a.iter().filter_map(other).collect()).unwrap_or_default();
     let think_us = (num("think_ms")? * 1000.0) as u64;
     let ponder_us = (num("ponder_ms").unwrap_or(0.0) * 1000.0) as u64;
     Some(Moved {
@@ -34,7 +39,7 @@ pub fn from_json(v: &Value) -> Option<Moved> {
         new: num("reckoned").unwrap_or(0.0),
         lines: num("lines").map(|l| l as u64),
         changes: num("changes").unwrap_or(0.0) as u32,
-        others: Vec::new(),
+        others,
     })
 }
 

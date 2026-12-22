@@ -398,6 +398,7 @@ fn a_move_is_written_down_with_what_it_saw_and_got() {
     // and what is written can be read back and shared out again, to the same end
     r.hear(2, Say::Over, 800 * MS);
     let moves: Vec<Moved> = r.done.iter().map(|m| replay::from_json(&m.to_json(0)).unwrap()).collect();
+    assert_eq!(moves.iter().map(|m| m.others.len()).collect::<Vec<_>>(), r.done.iter().map(|m| m.others.len()).collect::<Vec<_>>());
     let again = replay::run(&moves, r.rules.clone(), &[]);
     let of = |all: &[Moved], b: &str| all.iter().find(|m| m.bot == b).map(|m| ((m.part() * 100.0).round(), m.first, m.points.total())).unwrap();
     for b in ["a", "b"] {

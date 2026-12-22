@@ -54,7 +54,7 @@ put its token in `bots/<name>`, add it to `fleet/bots.json` with `"managed": tru
 | `com.victris.fleet-online` | Offline watchdog and load guard. Asks the ladder once a minute whether each bot with `expect_online` is online. After two minutes offline it writes an `ALERT` line to `logs/fleet-alerts.log`, shows a Mac notification, and repeats every 15 minutes until a `RECOVERED` line. Read-only. |
 | `com.victris.fleet-collector` | Replay collector, see below. |
 | `com.victris.fleet-watch` | Every 5 minutes: loads new games from bot logs into the store, and kills a managed bot that has been silent for 20 minutes so its supervisor restarts it. Once a day it writes a snapshot of the store to `data/backup/` (the newest seven are kept) and compresses tick logs of managed bots that are more than two days old. |
-| `com.victris.fleet-cores` | The core router (`fleet cores`), see below. It runs from a copy of its own, `data/bin/fleet-cores`. |
+| `com.victris.fleet-chip` | The chip router (`fleet chip`), see below. It runs from a copy of its own, `data/bin/fleet-chip`. |
 | `com.victris.<bot>` | Supervisor of one managed bot (`fleet run <bot>`). |
 
 **Live bots come first.** The M4 has four fast cores and each live bot needs one, so everything
@@ -180,16 +180,16 @@ stand-in ladder (slow sockets, dropped connections, quota and label refusals on 
 and `fleet mock-engine` a stand-in bot process; run them in a throwaway root with
 `VICTRIS_ROOT`.
 
-## The core router
+## The chip router
 
-A search can use up to three of the Mac's four fast cores, and up to five bots search at once.
-`fleet cores` decides who gets the spare ones. At the start of each move a bot says what it sees,
-starts searching on one core at once, and the router ranks all bots and answers with the number
-of cores the search may use. It ranks again whenever a move starts or ends, so a core can move
-in the middle of a turn. The code is `field-marshal/crates/fleet/src/cores/`; the bot's side is
-`crates/bot/src/cores.rs`.
+One search can fill the whole chip, and up to five bots search at once. `fleet chip` decides, from moment to
+moment, how much of the GPU, the Neural Engine and the fast cores each of them uses. At the start of each move a bot
+says what it sees and how many lines it still has from the last one, and begins at once with all it can use; the router
+answers with its part, and works every part out again whenever a move begins or ends. A bot that asks alone gets
+everything. The code is `field-marshal/crates/fleet/src/chip/`; the bot's side is `crates/bot/src/chip.rs`, and what a search
+reads before each hand-over is `crates/gpusearch/src/share.rs`.
 
-The ranking, in points (Mike, 2026-12-22: opponent within three tiles before out of sight, even
+What hangs on a move, in points (Mike, 2026-12-22: opponent within three tiles before out of sight, even
 or behind before 20 hp ahead, idle bots give their share up):
 
 | What the bot sees | Points |
@@ -203,30 +203,28 @@ or behind before 20 hp ahead, idle bots give their share up):
 | Opponent rated 2400 to 2900 | up to 15 |
 | Clock or network cut the move short | up to 5 |
 
-A bot on the clock keeps one core whatever its points, and a core goes where points times what
-one more core adds to the search is highest. A bot waiting for its next turn gets extra cores
-only after every bot on the clock is served. A bot with nothing to search gives up its own core.
+The parts are the ones that make the sum of (10 + points) times the logarithm of the lines each bot will have when its turn
+is due as large as it can be. So the points decide between bots that have as much, and a bot that has many lines already, or
+most of its time behind it, gives way to one that begins with nothing. A bot on the clock never has less than 5%. A bot
+that waits for its next turn has what those on the clock cannot use, and stands still when that is nothing.
 
-    fleet install cores           # load or reload the agent (the gateway is not touched)
-    fleet cores status            # who has what right now
-    fleet cores report --since 2h # average cores by situation, from the log
-    fleet cores replay <log ...>  # the same moves under other settings (--rules f, --even)
+    fleet install chip           # load or reload the agent (the gateway is not touched)
+    fleet chip status            # who has what right now
+    fleet chip report --since 2h # lines and part of the chip by situation, from the log
+    fleet chip replay <log ...>  # the same moves under other settings (--rules f, --way even|clock)
 
-To put a bot on it, its playbook needs `"cores_router": true` and `"tree_pv_gpu_threads": 3`
-(the most cores one search takes), and `tree_pv_gpu_dir`. Without `cores_router` a bot takes all
-of `tree_pv_gpu_threads` for itself. Bots that don't report still count: the router reads from
-the store who is in a match and leaves one core for each. So give a bot without `cores_router`
-no more than one core, or five bots will ask for more than the four there are (measured on the
-mini: five searches on one core each do 1,437k lines a second together, on two each 1,102k).
+To put a bot on it, the `default` of its playbooks file needs `"chip_router": true` (read when the process starts). Bots that don't
+report still count: the router reads from the store who is in a match and leaves an equal part and a core for each.
 
-Nothing waits for the router. Without one, or when it dies or hangs, a bot searches on one core
-and looks for it again every second. A bot that dies frees its cores at once.
+Nothing waits for the router. Without one, or when it dies or hangs, every bot hands over all it can and
+looks for it again every second; the GPU then shares itself out evenly. A bot that dies frees its part at once.
 
-Settings are `"cores"` in `fleet/bots.json`, read again every second: the points by name
-(`Rules` in `cores/mod.rs`), `"fast"` (cores to share out; 0 hands out nothing) and `"gain"`
-(lines a second on 1, 2, 3 cores against one). The log has a line for every move,
-`data/cores/<day>T<hour>.jsonl`, kept for 7 days. A bot's own log has `cores` in each tick line
-that took a search, and `average` and `time_on_1_2_3` under `cores` in the match line.
+Settings are `"chip"` in `fleet/bots.json`, read again every second (`Rules` in `chip/mod.rs`): the points by name, `"way"`
+(`"even"`: the same for everybody), `"tilt"` (how sharply points count, 1), `"floor"` (0.05), `"fast"` (fast cores, 4),
+`"can"` (how much of the GPU one search can use by itself, 1; what it cannot use goes to the others) and `"lines_ms"` (lines a
+millisecond of a search that has it all, until the bots' own reports show it). The log has a line for every move,
+`data/chip/<day>T<hour>.jsonl`, kept for 7 days. A bot's own log has `gpu` (its part) in each tick line
+that took a search, and `gpu` and `time_under_quarter_half_over` under `chip` in the match line.
 
 ## The autopilot
 
