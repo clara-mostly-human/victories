@@ -160,3 +160,129 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
     if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     return cb.status == MTLCommandBufferStatusCompleted ? 0 : (int)cb.status + 100;
 }
+
+// ---------------------------------------------------------------- several kernels a batch
+// The last-tick games (`last.metal`): each batch runs its kernels one after another over the
+// same buffers. The kernels are compiled once for all the queues that use them.
+
+#define NKERNELS 3
+#define NBUF2 15
+static inline int shared_buf2(int w) { return w < 4 || w == 5; }
+
+@interface VLast : NSObject
+@property(strong) id<MTLDevice> dev;
+@property(strong) id<MTLCommandQueue> queue;
+@end
+@implementation VLast {
+  @public
+    NSArray<id<MTLComputePipelineState>>* psos;
+    id<MTLBuffer> bufs[NSLOTS][NBUF2];
+    id<MTLCommandBuffer> pending[NSLOTS];
+}
+@end
+
+// `entries`: the kernels' names, in the order they run, with commas between
+void* vlast_open(const char* src, const char* entries, char* err, size_t errlen) {
+    static NSArray<id<MTLComputePipelineState>>* kept = nil;
+    static id<MTLDevice> dev = nil;
+    @autoreleasepool {
+        @synchronized([VLast class]) {
+            if (!kept) {
+                dev = MTLCreateSystemDefaultDevice();
+                if (!dev) {
+                    put_err(err, errlen, @"no Metal device");
+                    return NULL;
+                }
+                NSError* e = nil;
+                MTLCompileOptions* opts = [MTLCompileOptions new];
+                opts.mathMode = MTLMathModeSafe;
+                id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opts error:&e];
+                if (!lib) {
+                    put_err(err, errlen, e ? [e description] : @"compile failed");
+                    return NULL;
+                }
+                NSMutableArray* all = [NSMutableArray new];
+                for (NSString* name in [[NSString stringWithUTF8String:entries] componentsSeparatedByString:@","]) {
+                    id<MTLFunction> fn = [lib newFunctionWithName:name];
+                    id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+                    if (!pso) {
+                        put_err(err, errlen, e ? [e description] : [@"no kernel " stringByAppendingString:name]);
+                        return NULL;
+                    }
+                    [all addObject:pso];
+                }
+                kept = all;
+            }
+        }
+        VLast* g = [VLast new];
+        g.dev = dev;
+        g.queue = [dev newCommandQueue];
+        g->psos = kept;
+        return (__bridge_retained void*)g;
+    }
+}
+
+void vlast_close(void* p) {
+    if (!p) return;
+    VLast* g = (__bridge_transfer VLast*)p;
+    for (int s = 0; s < NSLOTS; s++) {
+        if (g->pending[s]) [g->pending[s] waitUntilCompleted];
+    }
+    g = nil;
+}
+
+void* vlast_buf(void* p, int slot, int which, size_t bytes) {
+    VLast* g = (__bridge VLast*)p;
+    if (slot < 0 || slot >= NSLOTS || which < 0 || which >= NBUF2) return NULL;
+    if (shared_buf2(which)) slot = 0;
+    if (bytes < 16) bytes = 16;
+    id<MTLBuffer> b = g->bufs[slot][which];
+    if (!b || b.length < bytes) {
+        size_t cap = b ? b.length : 0;
+        size_t want = cap * 2 > bytes ? cap * 2 : bytes;
+        id<MTLBuffer> nb = [g.dev newBufferWithLength:want options:MTLResourceStorageModeShared];
+        if (!nb) return NULL;
+        if (b) memcpy(nb.contents, b.contents, b.length);
+        g->bufs[slot][which] = nb;
+        b = nb;
+    }
+    return b.contents;
+}
+
+// Runs kernel k over `n[k]` threads, in order; returns at once.
+int vlast_commit(void* p, int slot, const uint32_t* n) {
+    VLast* g = (__bridge VLast*)p;
+    if (slot < 0 || slot >= NSLOTS || g->pending[slot]) return -1;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int w = 0; w < NBUF2; w++) {
+            int s = shared_buf2(w) ? 0 : slot;
+            if (!g->bufs[s][w]) vlast_buf(p, slot, w, 16);
+            [enc setBuffer:g->bufs[s][w] offset:0 atIndex:w];
+        }
+        for (NSUInteger k = 0; k < g->psos.count; k++) {
+            if (n[k] == 0) continue;
+            id<MTLComputePipelineState> pso = g->psos[k];
+            [enc setComputePipelineState:pso];
+            NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
+            [enc dispatchThreads:MTLSizeMake(n[k], 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        g->pending[slot] = cb;
+    }
+    return 0;
+}
+
+int vlast_wait(void* p, int slot, double* gpu_ms) {
+    VLast* g = (__bridge VLast*)p;
+    if (slot < 0 || slot >= NSLOTS) return -1;
+    id<MTLCommandBuffer> cb = g->pending[slot];
+    if (gpu_ms) *gpu_ms = 0;
+    if (!cb) return 0;
+    [cb waitUntilCompleted];
+    g->pending[slot] = nil;
+    if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    return cb.status == MTLCommandBufferStatusCompleted ? 0 : (int)cb.status + 100;
+}
