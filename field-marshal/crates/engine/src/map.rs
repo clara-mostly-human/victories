@@ -259,6 +259,38 @@ impl MapData {
         true
     }
 
+    /// The eight tiles round `to`, row by row, each with how many of `to` and the tiles round it a blast there takes
+    /// in; 0 where there is none (a wall, off the board) and where it would not reach `to`.
+    pub fn blasts_round(&self, to: P) -> [(P, u8); 8] {
+        let near = |k: i32| [to[0] + k % 3 - 1, to[1] + k / 3 - 1];
+        std::array::from_fn(|k| {
+            let c = near(k as i32 + (k > 3) as i32);
+            let reached = |p: P| self.in_bounds(p) && self.in_blast(c, 1, p);
+            let hits = self.in_bounds(c) && !self.is_wall(c) && reached(to);
+            (c, if hits { (0..9).filter(|k| reached(near(*k))).count() as u8 } else { 0 })
+        })
+    }
+
+    /// Where a frost burst thrown from `from` goes that is to take in a fighter on `to`, which need not be in sight:
+    /// the rules only let it be aimed at a tile in view, up to `far` tiles off. `to` itself when that is one, else the
+    /// tile beside it whose blast takes in `to` and the most of the tiles round it, the first of equals row by row.
+    pub fn throw_aim(&self, from: P, to: P, far: i32) -> Option<P> {
+        let open = |c: P| c != from && chebyshev(from, c) <= far && !self.is_wall(c) && self.has_line_of_sight(from, c);
+        if chebyshev(from, to) > far + 1 {
+            return None;
+        }
+        if open(to) {
+            return Some(to);
+        }
+        let mut best = (to, 0);
+        for (c, n) in self.blasts_round(to) {
+            if n > best.1 && open(c) {
+                best = (c, n);
+            }
+        }
+        (best.1 > 0).then_some(best.0)
+    }
+
     /// Where a shooter on `from` must aim for its shot to reach the tile `to` before any wall,
     /// if it can at all. Sight runs between two tiles' centres (`trace_sight`), but a shot is
     /// a ray from the shooter's centre toward any point and hits a fighter whose tile's

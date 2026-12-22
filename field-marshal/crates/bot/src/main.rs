@@ -406,6 +406,8 @@ fn main() {
             None => eprintln!("marshal: cores_router needs --fleet-db, to find the router"),
         }
     }
+    // (a few seconds' work, which the first match need not wait for)
+    [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()).for_each(marshal::policy::warm);
     let cfg = Config {
         bot: args.bot.clone(),
         version: args.version.clone(),

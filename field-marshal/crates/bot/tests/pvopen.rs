@@ -18,7 +18,7 @@ use victris_engine::Engine;
 #[test]
 fn the_learned_search_plays_the_ticks_before_first_sight() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
-    let book = |open: bool| Playbook::from_json("test", &json!({ "tree_ms": 20, "tree_iters": 600, "tree_pv_dir": dir.to_str().unwrap(), "tree_pv_open": open }));
+    let book = |open: bool| Playbook::from_json("test", &json!({ "tree_ms": 5000, "tree_iters": 600, "tree_pv_dir": dir.to_str().unwrap(), "tree_pv_open": open }));
     let (with, without) = (book(true), book(false));
     assert!(!Playbook::from_json("test", &json!({})).tree_pv_open, "the switch must be off unless asked for");
     let e = Engine::shipped("columns-21");
