@@ -1871,10 +1871,6 @@ thread_local! {
     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// A search on the GPU starts no new line in the last milliseconds of its think time: those
-/// under way take this long to come back.
-const GPU_LANDING_MS: u64 = 5;
-
 /// How the playbook's searches on the GPU run.
 fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching {
     let flight = pb.tree_pv_flight as usize;
@@ -2244,14 +2240,13 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let mut finished = false;
             if let Some(b) = &seat {
                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
-                // the lines still out when no more are started take a few milliseconds to come back
-                let until = started + std::time::Duration::from_millis(plain_until.saturating_sub(GPU_LANDING_MS));
-                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), gpu_batching(pb));
+                // the lines still out when the time is up are left out: a few hundred of the move's
+                // tens of thousands, and waiting for them took 5 ms on a quiet machine, 20 on a busy one
+                let until = started + std::time::Duration::from_millis(plain_until);
+                let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb) };
+                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), how);
                 done = r.lines;
                 finished = !r.gave_up;
-                if r.cut {
-                    note = "pv-gpu-cut";
-                }
                 if r.gave_up {
                     b.stalled();
                     // The tree is whole. With enough of the think time left, today's search starts
