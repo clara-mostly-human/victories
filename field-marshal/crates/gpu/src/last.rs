@@ -3,10 +3,12 @@
 //! `marshal::onetick` works out for one position on the CPU, to the point.
 //!
 //! The caller gives the turns; there may be any number of them, on up to 64 bodies a side (a
-//! body: a move or dash, with the repulsor or nothing). A position the port cannot hold comes
-//! back as None and is the caller's to work out.
+//! body: a move or dash, with the repulsor or nothing). They are asked for once for all the
+//! positions where they are the same (`side_key`) and stay with the GPU. A position the port
+//! cannot hold comes back as None and is the caller's to work out.
 
 use crate::*;
+use std::collections::HashMap;
 
 const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"));
 
@@ -49,14 +51,18 @@ const L_ENDS: i32 = 11;
 const L_HITS: i32 = 12;
 const L_ANY: i32 = 13;
 const L_BOUNDS: i32 = 14;
+const L_TURN_GAME: i32 = 15;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct GGame {
     world_x: u32,
     ends: u32,
-    bodies: u32,
+    any: u32,
     nb: [u32; 2],
+    bodies: [u32; 2],
+    turns: [u32; 2],
+    first: [u32; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -68,7 +74,6 @@ struct GBody {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct GTurn {
-    game: u32,
     body: u16,
     shot: i16,
     aim: [i16; 2],
@@ -81,6 +86,47 @@ struct GBounds {
     flags: u32,
     pad: u32,
 }
+/// A side's turns, kept with the GPU: where its bodies and turns are, and how many.
+#[derive(Clone, Copy)]
+struct Side {
+    bodies: u32,
+    nb: u32,
+    turns: u32,
+    nt: u32,
+}
+
+/// All that the list of a seat's turns one tick from the end may depend on, but for the map and
+/// the rules: where the two stand, and what each can do this tick.
+pub fn side_key(s: &State, seat: usize) -> u64 {
+    let mut k = 0u64;
+    for i in [seat, 1 - seat] {
+        let f = &s.fighters[i];
+        let can = |v: i32| (v <= 0) as u64;
+        k = k << 8 | f.pos[0] as u8 as u64;
+        k = k << 8 | f.pos[1] as u8 as u64;
+        for b in [f.alive as u64, (f.state == FState::Idle) as u64, can(f.cd_move), can(f.cd_dash), can(f.cd_attack[0]), can(f.cd_attack[1]), can(f.cd_attack[2]), can(f.cd_attack[3])] {
+            k = k << 1 | b;
+        }
+    }
+    k
+}
+
+/// A hasher for keys that need only a stir.
+#[derive(Default)]
+pub struct Stir(u64);
+impl std::hash::Hasher for Stir {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+    fn write_u64(&mut self, v: u64) {
+        let v = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = v ^ (v >> 32);
+    }
+}
+
 /// bytes of a `GEnd`
 const END: usize = 12;
 
@@ -99,6 +145,9 @@ pub struct Trips {
     pub games: u64,
     pub pairs: u64,
     pub turns: u64,
+    /// lists of turns made, and time spent on them (within `pack_ms`)
+    pub sides: u64,
+    pub sides_ms: f64,
     /// positions sent back to the CPU
     pub back: u64,
     pub gpu_ms: f64,
@@ -118,7 +167,11 @@ pub struct LastGpu {
     los: Vec<u8>,
     sweeps: Vec<GSweep>,
     pub trips: Trips,
-    // kept between trips
+    // kept with the GPU: every side met so far (None: it does not fit), by world and `side_key`
+    sides: HashMap<u64, Option<Side>, std::hash::BuildHasherDefault<Stir>>,
+    n_bodies: usize,
+    n_turns: usize,
+    // room used again on each trip
     games: Vec<GGame>,
     bodies: Vec<GBody>,
     turns: Vec<GTurn>,
@@ -144,7 +197,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), trips: Trips::default(), games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new() })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new() })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {
@@ -202,53 +255,60 @@ impl LastGpu {
         }
         let t0 = std::time::Instant::now();
         self.games.clear();
-        self.bodies.clear();
-        self.turns.clear();
         self.held.clear();
+        if self.n_turns > 8_000_000 {
+            self.sides.clear();
+            (self.n_bodies, self.n_turns) = (0, 0);
+        }
         let states = self.buf::<GState>(L_STATES, all.len()) as *mut [GState];
         let flights = self.buf::<GFlight>(L_FLIGHTS, all.len() * GP) as *mut [GFlight];
+        // SAFETY: no other buffer of the queue is one of these two
         let (states, flights) = unsafe { (&mut *states, &mut *flights) };
-        let mut list = std::mem::take(&mut self.list);
-        let mut ends = 0usize;
+        let (mut ends, mut any, mut first) = (0u32, 0u32, 0u32);
         for (g, q) in all.iter().enumerate() {
-            let from = (self.bodies.len(), self.turns.len());
-            let mut game = GGame { ends: ends as u32, bodies: from.0 as u32, ..Default::default() };
-            let mut fits = false;
+            let mut game = GGame { ends, any, first: [first; 2], ..Default::default() };
+            let (mut fits, from) = (false, first);
             if let Some(w) = self.world(q.e) {
                 game.world_x = w | (q.x as u32) << 8;
                 fits = pack(q.e, q.s, &mut states[g], &mut flights[g * GP..(g + 1) * GP]);
-                for z in 0..2 {
-                    if fits {
-                        turns(q.e, q.s, if z == 0 { q.x } else { 1 - q.x }, &mut list);
-                        match self.side(q.e, g, z, &list) {
-                            Some(n) => game.nb[z as usize] = n,
-                            None => fits = false,
-                        }
+                if fits {
+                    for z in 0..2 {
+                        let Some(l) = self.side_of(w, q.e, q.s, if z == 0 { q.x } else { 1 - q.x }, turns) else {
+                            fits = false;
+                            break;
+                        };
+                        (game.nb[z], game.bodies[z], game.turns[z], game.first[z]) = (l.nb, l.bodies, l.turns, first);
+                        first += l.nt;
                     }
                 }
             }
-            if !fits {
-                self.bodies.truncate(from.0);
-                self.turns.truncate(from.1);
-                game.nb = [0; 2];
+            if fits {
+                ends += game.nb[0] * game.nb[1];
+                any += game.nb[0] + game.nb[1];
+            } else {
+                // (no pairs and no turns of it are played)
+                first = from;
+                (game.nb, game.first) = ([0; 2], [from; 2]);
             }
             self.held.push(fits);
-            ends += (game.nb[0] * game.nb[1]) as usize;
             self.games.push(game);
         }
-        self.list = list;
         self.send(L_GAMES, &self.games);
-        self.send(L_BODIES, &self.bodies);
-        self.send(L_TURNS, &self.turns);
-        let of = self.buf::<u32>(L_PAIRS, ends);
+        let of = self.buf::<u32>(L_PAIRS, ends as usize);
         for (g, q) in self.games.iter().enumerate() {
             of[q.ends as usize..(q.ends + q.nb[0] * q.nb[1]) as usize].fill(g as u32);
         }
-        self.buf::<u8>(L_ENDS, ends * END);
-        self.buf::<[u32; 2]>(L_HITS, self.turns.len());
-        self.buf::<[u32; 2]>(L_ANY, self.bodies.len()).fill([0; 2]);
+        let of = self.buf::<u32>(L_TURN_GAME, first as usize);
+        for (g, q) in self.games.iter().enumerate() {
+            let end = self.games.get(g + 1).map_or(first, |n| n.first[0]);
+            of[q.first[0] as usize..q.first[1] as usize].fill(g as u32);
+            of[q.first[1] as usize..end as usize].fill(g as u32 | 1 << 31);
+        }
+        self.buf::<u8>(L_ENDS, ends as usize * END);
+        self.buf::<[u32; 2]>(L_HITS, first as usize);
+        self.buf::<[u32; 2]>(L_ANY, any as usize).fill([0; 2]);
         self.buf::<GBounds>(L_BOUNDS, all.len()).fill(GBounds { floor: i32::MIN, ceiling: i32::MAX, flags: 0, pad: 0 });
-        let n = [ends as u32, self.turns.len() as u32, self.turns.len() as u32];
+        let n = [ends, first, first];
         let rc = unsafe { vlast_commit(self.h, 0, n.as_ptr()) };
         if rc != 0 {
             return Err(format!("commit failed ({rc})"));
@@ -269,7 +329,7 @@ impl LastGpu {
         t.trips += 1;
         t.games += all.len() as u64;
         t.pairs += ends as u64;
-        t.turns += self.turns.len() as u64;
+        t.turns += first as u64;
         t.back += out.iter().filter(|o| o.is_none()).count() as u64;
         t.gpu_ms += ms;
         t.wait_ms += (t2 - t1).as_secs_f64() * 1e3;
@@ -277,9 +337,36 @@ impl LastGpu {
         Ok(())
     }
 
-    /// Side `z`'s turns cut into bodies and shots; how many bodies, or None when it does not fit.
-    fn side(&mut self, e: &Engine, g: usize, z: u32, list: &[RawTurn]) -> Option<u32> {
-        let first = self.bodies.len();
+    /// Seat `seat`'s turns, from those kept with the GPU or put there now. None: they do not fit.
+    fn side_of(&mut self, w: u32, e: &Engine, s: &State, seat: usize, turns: &dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>)) -> Option<Side> {
+        // (the key takes 48 bits)
+        let k = (w as u64) << 48 | side_key(s, seat);
+        if let Some(l) = self.sides.get(&k) {
+            return *l;
+        }
+        let t0 = std::time::Instant::now();
+        let mut list = std::mem::take(&mut self.list);
+        turns(e, s, seat, &mut list);
+        self.bodies.clear();
+        self.turns.clear();
+        let mut l = None;
+        if self.split(e, &list).is_some() && !self.bodies.is_empty() {
+            let (nb, nt) = (self.bodies.len(), self.turns.len());
+            self.buf::<GBody>(L_BODIES, self.n_bodies + nb)[self.n_bodies..].copy_from_slice(&self.bodies);
+            self.buf::<GTurn>(L_TURNS, self.n_turns + nt)[self.n_turns..].copy_from_slice(&self.turns);
+            l = Some(Side { bodies: self.n_bodies as u32, nb: nb as u32, turns: self.n_turns as u32, nt: nt as u32 });
+            self.n_bodies += nb;
+            self.n_turns += nt;
+        }
+        self.list = list;
+        self.sides.insert(k, l);
+        self.trips.sides += 1;
+        self.trips.sides_ms += t0.elapsed().as_secs_f64() * 1e3;
+        l
+    }
+
+    /// A side's turns cut into bodies and shots; None when they do not fit.
+    fn split(&mut self, e: &Engine, list: &[RawTurn]) -> Option<()> {
         // by move (none, 8 steps, 8 dashes) and with the repulsor or not: its body, 255 none
         let mut of = [[255u8; 2]; 17];
         for t in list {
@@ -301,16 +388,15 @@ impl LastGpu {
                 _ => return None,
             };
             if of[go][burst] == 255 {
-                let n = self.bodies.len() - first;
-                if n >= 64 || (burst == 1 && of[go][0] == 255) || (shot >= 0) {
-                    // (the move alone comes before the same move with an attack on every list)
+                // (the move alone comes before the same move with an attack on every list)
+                if self.bodies.len() >= 64 || (burst == 1 && of[go][0] == 255) || shot >= 0 {
                     return None;
                 }
-                of[go][burst] = n as u8;
+                of[go][burst] = self.bodies.len() as u8;
                 self.bodies.push(GBody { code: t.pack()?, bare: of[go][0] as u16, dash: (go > 8) as u16 });
             }
-            self.turns.push(GTurn { game: g as u32 | z << 31, body: of[go][burst] as u16, shot, aim });
+            self.turns.push(GTurn { body: of[go][burst] as u16, shot, aim });
         }
-        Some((self.bodies.len() - first) as u32).filter(|n| *n > 0)
+        Some(())
     }
 }
