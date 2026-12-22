@@ -34,6 +34,7 @@ use victris_engine::{Engine, State};
 use victris_gpu::duo::{MOST_TURNS, NEW};
 use victris_gpu::last::LastGpu;
 use victris_gpu::trio::{In3, Trio, MOST_BODIES, MOST_GROUPS};
+use victris_gpu::twos::{Made, Twos};
 use victris_gpu::lines::{GWin, Line, List, Miss, Windows, BACK, FULL, MISS, MIXED, OPEN};
 
 /// How the work is split.
@@ -65,6 +66,8 @@ pub struct Plan {
     pub duos: usize,
     /// whole games of three ticks are the GPU's too: so many at a time (0: they are not)
     pub trios: usize,
+    /// the GPU makes the lists of turns for the games of two ticks it begins
+    pub twos: bool,
     /// neighbouring shots of a move that a longer game rules out together (`group`; 0: none)
     pub group: usize,
     /// a group is asked about when it seems to come to no more than so much over the limit
@@ -92,6 +95,8 @@ pub struct Hooks<'a> {
     /// a seat's turns with so many ticks left, and all that the list depends on in one number
     pub turns: &'a (dyn Fn(&Engine, &State, usize, u32, &mut Vec<RawTurn>) + Sync),
     pub turns_key: &'a (dyn Fn(&Engine, &State, usize, u32) -> u64 + Sync),
+    /// what the GPU needs to list turns two ticks from the end by itself
+    pub twos: &'a (dyn Fn(&Engine) -> Option<Twos> + Sync),
     /// can no shot in the air be bad for the seat that fired it, over so many ticks?
     pub groups: &'a (dyn Fn(&Engine, &State, usize, u32) -> bool + Sync),
     /// the most a seat's shot fired now adds to its move over so many ticks, where that is sure
@@ -187,6 +192,12 @@ pub struct Report {
     /// how often the oldest lists of turns made here were cleared, and how many lists went
     pub cleared: u64,
     pub lists_gone: u64,
+    /// lists for games of two ticks
+    pub lists_short: u64,
+    /// those the GPU made for itself, those it could not, and those that were checked
+    pub lists_there: u64,
+    pub lists_hard: u64,
+    pub lists_checked: u64,
     /// longer games: shots ruled out by their group, groups asked about, groups that came to more
     pub grouped: [u64; 3],
     /// longer games: positions met, those asked for their worth and for a bound, bounds that
@@ -257,6 +268,10 @@ impl Report {
         self.forgot += o.forgot;
         self.cleared += o.cleared;
         self.lists_gone += o.lists_gone;
+        self.lists_short += o.lists_short;
+        self.lists_there += o.lists_there;
+        self.lists_hard += o.lists_hard;
+        self.lists_checked += o.lists_checked;
         self.kids += o.kids;
         (0..2).for_each(|k| self.wants[k] += o.wants[k]);
         self.rests += o.rests;
@@ -492,6 +507,11 @@ impl<'a> Mill<'a> {
         }
         let win = Window::new(e);
         let w = world(&mut self.gpu, &mut self.windows, e, &win);
+        if let (Some(w), true) = (w, self.p.twos && !self.trios.is_empty()) {
+            if let Some(t) = (self.h.twos)(e) {
+                self.gpu.put_twos(w, &t);
+            }
+        }
         self.worlds.push(World { e, win, w });
         self.worlds.len() - 1
     }
@@ -538,6 +558,7 @@ impl<'a> Mill<'a> {
         }
         self.n.longest = self.n.longest.max(l.n as u64);
         self.n.lists += 1;
+        self.n.lists_short += short as u64;
         l
     }
 
@@ -754,7 +775,8 @@ impl<'a> Mill<'a> {
             if longer > 0 {
                 self.lists_for_born();
             }
-            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds, self.p.slack as f32, (longer > 0).then_some(&self.to_trios[..]))?;
+            let codes = if longer > 0 { self.shelf_there(s) } else { [0; 2] };
+            self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds, self.p.slack as f32, (longer > 0).then_some((&self.to_trios[..], codes)))?;
             self.to_duos.clear();
             self.to_trios.clear();
             self.n.trios_there += longer as u64;
@@ -1149,7 +1171,7 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
         if log && then.elapsed().as_secs() >= 10 {
             let ms = then.elapsed().as_secs_f64() * 1e3;
             let n = m.n;
-            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds, {} of 3 ticks there; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), (n.nodes + n.born).wrapping_sub(n.duos).wrapping_sub(was.nodes + was.born).wrapping_add(was.duos), n.rests - was.rests, m.trios.len() - m.free_trios.len(), m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
+            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds, {} of 3 ticks there, {} games wait for lists, {} lists made, {} of them short, {} by the GPU; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), (n.nodes + n.born).wrapping_sub(n.duos).wrapping_sub(was.nodes + was.born).wrapping_add(was.duos), n.rests - was.rests, m.trios.len() - m.free_trios.len(), m.parked.len(), n.lists - was.lists, n.lists_short - was.lists_short, n.lists_there - was.lists_there, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
             if was.trips + was.duo_trips == 0 {
                 let mut b: Vec<(u64, usize)> = m.gpu.bytes().into_iter().zip(0..).filter(|b| b.0 >> 22 > 0).collect();
                 b.sort_by(|a, b| b.cmp(a));

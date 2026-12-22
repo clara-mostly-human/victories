@@ -2010,6 +2010,41 @@ impl Ways {
     }
 }
 
+/// What the GPU needs to list a seat's turns two ticks from the end by itself (`twos.metal`):
+/// `Lines`, the aims to look at, and `Ways` from every tile. None: it cannot.
+fn twos(e: &Engine) -> Option<victris_gpu::twos::Twos> {
+    use victris_gpu::twos::{Twos, WAY};
+    let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. }))?;
+    if !BEST.load(std::sync::atomic::Ordering::Relaxed) || !EVERY.load(std::sync::atomic::Ordering::Relaxed) || e.map.w > 32 || e.map.h > 32 || e.rules.move_cooldown < 1 {
+        return None;
+    }
+    let ways = Ways::over(e, gun, 2);
+    let l = ways.lines;
+    let off = |d: P| [d[0] as i8, d[1] as i8];
+    // for a move that can be stopped on its way in direction `d`: one aim for all that give the
+    // same lines from every tile of the way
+    let stopped = |d: usize| -> Vec<[i8; 2]> {
+        let mut told = std::collections::HashSet::new();
+        l.all.iter().chain(&[[0, 0]]).filter(|a| told.insert((0..=e.rules.dash_distance).map(|k| l.of[l.at([a[0] + k * DIR_VEC[d][0], a[1] + k * DIR_VEC[d][1]])]).collect::<Vec<u16>>())).map(|a| off(*a)).collect()
+    };
+    let mut lists = vec![l.first.iter().map(|d| off(*d)).collect(), l.all.iter().chain(&[[0, 0]]).map(|d| off(*d)).collect()];
+    lists.extend((0..8).map(stopped));
+    let mut fans = vec![0u16; (e.map.w * e.map.h) as usize * l.first.len() * WAY];
+    for (at, f) in fans.chunks_exact_mut(l.first.len() * WAY).enumerate() {
+        let p = [at as i32 % e.map.w, at as i32 / e.map.w];
+        if e.map.is_wall(p) {
+            continue;
+        }
+        for (i, f) in f.chunks_exact_mut(WAY).enumerate() {
+            let way = ways.from(p).way(i as u16);
+            // (one that is too long for it says so)
+            f[0] = if way.len() < WAY { way.len() as u16 } else { u16::MAX };
+            f[1..].iter_mut().zip(way).for_each(|(f, t)| *f = (t[0] as u16) << 10 | (t[2] as u16) << 5 | t[1] as u16);
+        }
+    }
+    Some(Twos { wide: l.wide, of: l.of.clone(), lists, lines: l.first.len(), fans })
+}
+
 /// `pure` two ticks from the end, where what a pair of turns leads to is one lookup: the
 /// answers are tried one by one, the ones that hurt most lately first, and none is played
 /// before it is needed.
@@ -4666,6 +4701,7 @@ fn main() {
                     rounds: num("--mill-rounds", 4.0) as usize,
                     duos: num("--mill-duos", 8192.0) as usize,
                     trios: num("--mill-trios", 2048.0) as usize,
+                    twos: num("--mill-twos", 1.0) > 0.0,
                     group: num("--mill-group", 8.0) as usize,
                     trust: num("--mill-trust", 1000.0),
                     first_asks: num("--mill-asks", 16.0) as usize,
@@ -4701,7 +4737,7 @@ fn main() {
                     value(&mut c, s, r)
                 };
                 let groups = |e: &Engine, s: &State, i: usize, r: u32| sooner_is_better(e, s, i, r) && pads_near(e, s, i, r, PadKind::Health) == 0;
-                let hooks = marshal::mill::Hooks { turns: &turns, turns_key: &turns_key, groups: &groups, shot: &shot_worth, last: &one, whole: &whole, proof: (num("--mill-check", 0.0) > 1.0).then_some(&proof), lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
+                let hooks = marshal::mill::Hooks { turns: &turns, twos: &twos, turns_key: &turns_key, groups: &groups, shot: &shot_worth, last: &one, whole: &whole, proof: (num("--mill-check", 0.0) > 1.0).then_some(&proof), lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
                 assert!(one_on && near_bits > 0, "--mills needs --one-bits and --near-bits");
                 let t0 = Instant::now();
                 let r = std::thread::scope(|scope| {
@@ -4718,9 +4754,9 @@ fn main() {
                     eprintln!("{k:>14} {ms:9.1} ms {runs:6} runs");
                 }
                 let deep = json!({ "grouped": r.grouped, "kids": r.kids, "wants": r.wants, "rests": r.rests, "listers_s": r.listers_ms / 1e3, "feeder_s": r.worked_ms / 1e3, "taken_back": r.taken_back, "capped": r.capped, "passes": r.passes, "put_in": r.put_in, "idle": r.idle, "dropped": r.dropped, "held_mb": r.held >> 20, "gpu_mb": r.gpu_bytes >> 20 });
-                eprintln!("{}", json!({ "trios": { "worth": r.trios[0], "bound": r.trios[1], "hard": r.trios_hard, "there": r.trios_there / r.duo_trips.max(1), "born": r.born, "asks": r.trio_asks, "told": r.trio_told[0], "joined": r.trio_told[1], "looks": r.trio_looks, "cells": r.trio_cells, "kids": r.trio_kids, "needs": r.trio_needs, "no_slot": r.trio_waits[0], "no_page": r.trio_waits[1], "odd": r.trio_odd } }));
+                eprintln!("{}", json!({ "trios": { "cleared": [r.cleared, r.lists_gone], "lists_by_gpu": [r.lists_there, r.lists_hard, r.lists_checked], "worth": r.trios[0], "bound": r.trios[1], "hard": r.trios_hard, "there": r.trios_there / r.duo_trips.max(1), "born": r.born, "asks": r.trio_asks, "told": r.trio_told[0], "joined": r.trio_told[1], "looks": r.trio_looks, "cells": r.trio_cells, "kids": r.trio_kids, "needs": r.trio_needs, "no_slot": r.trio_waits[0], "no_page": r.trio_waits[1], "odd": r.trio_odd } }));
                 eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms, "start_ms": r.start_ms,
-                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "deep": deep, "helped": r.helped, "forgot": r.forgot, "cleared": [r.cleared, r.lists_gone], "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
+                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "deep": deep, "helped": r.helped, "forgot": r.forgot, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
                     "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));
             }
         } else if feeds {

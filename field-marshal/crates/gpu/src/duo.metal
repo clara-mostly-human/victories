@@ -126,7 +126,9 @@ struct GTHead {
     uint first_ask, flight_mask, bounds_mask, lists_mask;
     float slack, trust;
     uint births, fin;       // where those lists start
-    uint pad[8];
+    atomic_uint n_want, n_jobs;   // (`twos.metal`)
+    uint turn;
+    uint pad[5];
     uint at[1];             // the lists: trios to look at (twice), questions born, trios done
 };
 static_assert(sizeof(GTHead) == 132, "GTHead");

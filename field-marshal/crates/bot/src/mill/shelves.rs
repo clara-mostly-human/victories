@@ -17,6 +17,8 @@ pub(super) struct Shelves {
     all: Vec<Shelf>,
     /// where short lists (for games of two ticks) and long ones go now
     now: [Option<usize>; 2],
+    /// where the GPU puts those it makes, by trip
+    there: [Option<usize>; 8],
     /// the full ones, the oldest first
     line: VecDeque<usize>,
     /// their lists are forgotten, but somebody still had one
@@ -29,10 +31,21 @@ pub(super) struct Shelves {
 }
 impl Shelves {
     pub fn new(bytes: usize) -> Shelves {
-        Shelves { all: Vec::new(), now: [None; 2], line: VecDeque::new(), held: Vec::new(), free: Vec::new(), most: (bytes / 4 / SHELF).max(8), full: false }
+        Shelves { all: Vec::new(), now: [None; 2], there: [None; 8], line: VecDeque::new(), held: Vec::new(), free: Vec::new(), most: (bytes / 4 / SHELF).max(8), full: false }
     }
     fn out(&self) -> usize {
         self.all.len() - self.free.len()
+    }
+    /// An empty one after `was`.
+    fn next(&mut self, was: Option<usize>, short: bool) -> usize {
+        self.line.extend(was);
+        let i = self.free.pop().unwrap_or_else(|| {
+            self.all.push(Shelf::default());
+            self.all.len() - 1
+        });
+        self.all[i].short = short;
+        self.full = self.out() > self.most;
+        i
     }
 }
 
@@ -43,17 +56,56 @@ impl Mill<'_> {
         let q = &mut self.shelves;
         let now = q.now[short as usize].filter(|i| q.all[*i].used + codes <= SHELF);
         let i = now.unwrap_or_else(|| {
-            q.line.extend(q.now[short as usize]);
-            let i = q.free.pop().unwrap_or_else(|| {
-                q.all.push(Shelf::default());
-                q.all.len() - 1
-            });
-            q.all[i].short = short;
+            let i = q.next(q.now[short as usize], short);
             q.now[short as usize] = Some(i);
-            q.full = q.out() > q.most;
             i
         });
         i * SHELF + q.all[i].used
+    }
+    /// Where the lists made in trip `s` go, up to where there is room.
+    pub(super) fn shelf_there(&mut self, s: usize) -> [u32; 2] {
+        let q = &mut self.shelves;
+        let now = q.there[s].filter(|i| q.all[*i].used <= SHELF / 2);
+        let i = now.unwrap_or_else(|| {
+            let i = q.next(q.there[s], true);
+            q.there[s] = Some(i);
+            i
+        });
+        self.gpu.codes((i + 1) * SHELF, 0);
+        [i * SHELF + q.all[i].used, (i + 1) * SHELF].map(|c| c as u32)
+    }
+    /// The lists trip `s` made; `to`: how far they go.
+    pub(super) fn lists_there(&mut self, s: usize, made: &[Made], to: u32) {
+        let i = self.shelves.there[s].expect("a shelf");
+        self.shelves.all[i].used = (to as usize - i * SHELF).min(SHELF);
+        for m in made {
+            let k = trios::list_key(m.key);
+            if self.h.check {
+                self.check_made(k, m);
+            }
+            self.shelves.all[i].lists.push((k, m.list()));
+            self.lists.entry(k).or_insert(m.list());
+        }
+        self.n.lists_there += made.len() as u64;
+    }
+    /// A list the GPU has made is the CPU's to the last code. (Its position may be another by now.)
+    fn check_made(&mut self, k: desk::Key, m: &Made) {
+        let e = self.worlds.iter().find(|q| q.w == Some(k.0)).unwrap().e;
+        let (s, seat) = (self.gpu.node(m.node), m.seat as usize);
+        if self.gpu.node_of(m.node).0 != k.0 || self.list_key(k.0, e, &s, seat, 2).0 != k {
+            return;
+        }
+        let mut list = Vec::new();
+        desk::make(self.h, e, &s, seat, 2, 0, &mut list);
+        let codes: Vec<u32> = list.iter().map(|t| t.pack().unwrap()).collect();
+        let l = m.list();
+        let there = self.gpu.codes(l.at as usize, l.n as usize);
+        if codes != there {
+            let (a, b): (std::collections::HashSet<u32>, std::collections::HashSet<u32>) = (codes.iter().copied().collect(), there.iter().copied().collect());
+            let only = |a: &std::collections::HashSet<u32>, b: &std::collections::HashSet<u32>| a.difference(b).take(6).map(|c| RawTurn::unpack(*c)).collect::<Vec<_>>();
+            panic!("the GPU's list of {} turns is not the CPU's of {}: only there {:?}, only here {:?}, for fighter {seat} of {s:?}", l.n, codes.len(), only(&b, &a), only(&a, &b));
+        }
+        self.n.lists_checked += 1;
     }
     pub(super) fn on_shelf(&mut self, short: bool, k: desk::Key, l: List, codes: usize) {
         let q = &mut self.shelves;

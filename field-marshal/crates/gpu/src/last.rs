@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("duo.metal"), include_str!("trio.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("mixed.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -105,7 +105,7 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 66] = [
+const KERNELS: [&str; 72] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
@@ -114,6 +114,7 @@ const KERNELS: [&str; 66] = [
     "duo_in", "duo_ways", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
     "play_lines@", "line_bodies@", "line_shots@",
     "trio_in", "trio_round", "trio_lay", "trio_misses", "trio_cells", "trio_count", "trio_ready", "trio_pass", "trio_wanted", "trio_free", "trio_asks", "trio_born", "trio_birth",
+    "twos_want", "twos_need", "twos_groups", "twos_shots@", "twos_put@", "twos_begin",
     "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
@@ -317,6 +318,8 @@ pub struct LastGpu {
     pub(crate) n_duos: usize,
     pub(crate) n_trios: usize,
     pub(crate) n_born: usize,
+    /// how far the tables for lists of turns go (`twos`)
+    pub(crate) twos: usize,
 }
 
 unsafe impl Send for LastGpu {}
@@ -337,7 +340,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0 })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, twos: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {

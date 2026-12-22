@@ -26,7 +26,11 @@ struct GOut3 {                 // what a trip has to say
     atomic_uint parts, passes, asks, told, joined, births, no_slot, no_page, parked, odd;
     uint cells, played, misses, rounds;
     atomic_uint n_why[8];
-    uint pad[8];
+    // where the lists made there go, and where the room for them ends
+    atomic_uint codes;
+    uint codes_end;
+    atomic_uint n_made, no_list;
+    uint pad[4];
 };
 static_assert(sizeof(GOut3) == 128, "GOut3");
 struct GNeed3 {                 // a game that waits for lists: its number, and what they go by
@@ -1041,6 +1045,8 @@ kernel void trio_born(device GTHead& th [[buffer(20)]],
     uint k = atomic_load_explicit(&th.n_birth, memory_order_relaxed), had = atomic_load_explicit(&slots.n, memory_order_relaxed);
     groups(n.g_ready, k);
     th.had_slots = had;
+    th.turn++;
+    atomic_store_explicit(&th.n_want, 0, memory_order_relaxed);
     atomic_store_explicit(&slots.n, had - min(had, k), memory_order_relaxed);
 }
 
@@ -1137,7 +1143,7 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
                        device GAsk* asks [[buffer(10)]],
                        device GHead& head [[buffer(11)]],
                        device GFree& slots [[buffer(12)]],
-                       device GNeed3* needs [[buffer(13)]],
+                       device GNeed3* wants [[buffer(13)]],
                        device atomic_uint* flight [[buffer(14)]],
                        device const GList3* lists [[buffer(15)]],
                        device GNode* nodes [[buffer(16)]],
@@ -1286,13 +1292,13 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     for (uint s = 0; s < 2; s++) {
         lk[s] = list_key(c, world, (int)(s == 0 ? x : 1 - x), d);
         uint3 a = uint3(0, 0, 0);
-        if (!list_find(lists, th.lists_mask, lk[s], a)) missing |= 1u << s;
+        if (!list_find(lists, th.lists_mask, lk[s], a) || a.y > (uint)DP * PAGE) missing |= 1u << s;
         g.codes[s] = a.x;
         g.n[s] = a.y;
         g.nb[s] = a.z;
     }
     if (missing != 0) {
-        device GNeed3& w = needs[atomic_fetch_add_explicit(&out.n_need, 1, memory_order_relaxed)];
+        device GNeed3& w = wants[atomic_fetch_add_explicit(&th.n_want, 1, memory_order_relaxed)];
         w.node = n;
         w.missing = missing;
         w.key[0] = lk[0];

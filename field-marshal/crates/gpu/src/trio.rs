@@ -6,6 +6,7 @@
 use crate::duo::{asked, two, Done, GDuo, D_DUOS, D_HEAD};
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
+use crate::twos::{Made, T_WANT};
 
 /// kept by the GPU from trip to trip
 const T_TRIOS: i32 = 64;
@@ -131,7 +132,13 @@ pub struct Out {
     /// is, 3 the small game or no room, 5 no pages or
     /// kids left (it can begin again), 6 too many looks
     pub why: [u32; 8],
-    pad: [u32; 8],
+    /// where the lists of turns made there went, up to where there was room; how many, and how
+    /// many could not be made
+    pub codes: u32,
+    pub codes_end: u32,
+    n_made: u32,
+    pub no_list: u32,
+    pad: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<Out>() == 128);
 
@@ -139,6 +146,7 @@ pub struct TriosBack<'a> {
     pub out: Out,
     pub done: &'a [Done],
     pub needs: &'a [Need],
+    pub made: &'a [Made],
 }
 
 /// All that is asked of a game of three ticks, and what is known of it.
@@ -188,6 +196,7 @@ impl LastGpu {
         self.buf_of::<u32>(0, T_FLIGHT, 1 << FLIGHT_BITS).fill(0);
         self.buf_of::<[u64; 4]>(0, T_BOUNDS, 1 << BOUND_BITS).fill([1; 4]);
         self.buf_of::<[u64; 4]>(0, T_LISTS, 1 << LIST_BITS).fill([0; 4]);
+        self.twos_room();
     }
 
     /// Writes a game down as number `id`: its position is at `t.node`.
@@ -233,10 +242,12 @@ impl LastGpu {
         self.buf_of::<GDuo>(0, D_DUOS, n).iter().map(|d| d.live != 0).collect()
     }
 
-    /// Makes a trip ready for them, and has what is in `l` taken in.
-    pub(crate) fn trios_go(&mut self, slot: usize, l: &[In3]) -> Vec<u32> {
+    /// Makes a trip ready for them, and has what is in `l` taken in. `codes`: where the lists of
+    /// turns it makes can go.
+    pub(crate) fn trios_go(&mut self, slot: usize, l: &[In3], codes: [u32; 2]) -> Vec<u32> {
         self.buf_of::<In3>(slot, T_IN, l.len()).copy_from_slice(l);
-        self.buf_of::<Out>(slot, T_OUT, 1)[0] = Out::default();
+        self.buf_of::<Out>(slot, T_OUT, 1)[0] = Out { codes: codes[0], codes_end: codes[1], ..Default::default() };
+        self.twos_go(slot);
         self.buf_of::<Done>(slot, T_DONE, self.n_trios);
         self.buf_of::<Need>(slot, T_NEEDS, self.n_born);
         self.buf_of::<[u32; 4]>(slot, T_OF, CAP_PART + MORE);
@@ -281,16 +292,17 @@ impl LastGpu {
         runs.extend([kernel("trio_asks"), told(54), kernel("trio_born"), 1]);
         #[rustfmt::skip]
         runs.extend(places(&[
-            (4, D_DUOS), (6, T_TRIOS), (7, T_KIDS), (8, B_WAYS), (11, D_HEAD), (13, T_NEEDS), (15, T_LISTS),
+            (4, D_DUOS), (6, T_TRIOS), (7, T_KIDS), (8, B_WAYS), (11, D_HEAD), (13, T_WANT), (15, T_LISTS),
             (21, B_WINS), (22, B_AROUND), (23, B_REACH), (24, B_LEGS), (25, next),
         ]));
         runs.extend([kernel("trio_birth"), told(69)]);
+        runs.extend(self.twos_round(T_NEEDS, T_LISTS));
         runs
     }
 
     pub fn trios_back(&self, slot: usize) -> TriosBack<'_> {
         let out = self.buf_of::<Out>(slot, T_OUT, 1)[0];
-        TriosBack { out, done: self.buf_of(slot, T_DONE, out.n_done as usize), needs: self.buf_of(slot, T_NEEDS, out.n_need as usize) }
+        TriosBack { out, done: self.buf_of(slot, T_DONE, out.n_done as usize), needs: self.buf_of(slot, T_NEEDS, out.n_need as usize), made: self.twos_made(slot, out.n_made as usize) }
     }
 
     /// What nobody has, while nothing is on its way: pages, kids, numbers for positions. (All of
@@ -303,6 +315,6 @@ impl LastGpu {
     }
 }
 
-fn places(l: &[(i32, i32)]) -> Vec<u32> {
+pub(crate) fn places(l: &[(i32, i32)]) -> Vec<u32> {
     l.iter().flat_map(|(p, b)| [at_place(*p), *b as u32]).collect()
 }

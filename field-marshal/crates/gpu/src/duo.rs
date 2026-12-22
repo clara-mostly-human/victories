@@ -188,7 +188,7 @@ impl LastGpu {
     /// and lines that came back in `again`). `best`: the turns to start with, as codes;
     /// `cells`: the most pairs in a round; `slack`: what a turn left out may be better by; the rest as in `send_lines`.
     /// `longer`: games of three ticks are here, and what goes to them (`trio`).
-    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize, slack: f32, longer: Option<&[In3]>) -> Result<(), String> {
+    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize, slack: f32, longer: Option<(&[In3], [u32; 2])>) -> Result<(), String> {
         let nodes = self.n_duos;
         let head = &mut self.buf_of::<Head>(slot, D_HEAD, 1)[0];
         *head = Head { cap_help: CAP_HELP as u32, n_in: what.len() as u32, best, slack, ..Default::default() };
@@ -227,8 +227,8 @@ impl LastGpu {
         let tries = *TRIES.get_or_init(|| std::env::var("VLAST_TRY").is_ok());
         let mut runs = ours(D_NOW, D_NEXT);
         runs.extend([kernel("duo_in"), what.len() as u32]);
-        if let Some(l) = longer {
-            runs.extend(self.trios_go(slot, l));
+        if let Some((l, codes)) = longer {
+            runs.extend(self.trios_go(slot, l, codes));
         }
         runs.extend([at_place(8), D_IN as u32, at_place(9), B_WAYS as u32, at_place(21), 21, at_place(24), 24, kernel("duo_ways"), what.len() as u32]);
         // (an even number of rounds, so that what waits is where the next trip looks for it)

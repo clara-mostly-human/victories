@@ -171,7 +171,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 #define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76); }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86); }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -268,6 +268,10 @@ void* vlast_buf(void* p, int slot, int which, size_t bytes) {
         size_t want = cap * 2 > bytes ? cap * 2 : bytes;
         id<MTLBuffer> nb = [g.dev newBufferWithLength:want options:MTLResourceStorageModeShared];
         if (!nb) return NULL;
+        // (what a trip on its way still writes there would be lost)
+        if (b && shared_buf2(which)) {
+            for (int s = 0; s < NSLOTS; s++) if (g->pending[s]) [g->pending[s] waitUntilCompleted];
+        }
         if (b) memcpy(nb.contents, b.contents, b.length);
         g->bufs[slot][which] = nb;
         b = nb;

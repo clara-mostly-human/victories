@@ -20,6 +20,11 @@ pub(super) fn list_word(k: desk::Key) -> u64 {
     k.1 | (k.0 as u64 + 1) << 56
 }
 
+/// The same back.
+pub(super) fn list_key(w: u64) -> desk::Key {
+    ((w >> 56) as u32 - 1, w & ((1 << 56) - 1))
+}
+
 /// Games that waited for pages begin again, so many with a trip.
 const AGAIN: usize = 64;
 
@@ -92,7 +97,9 @@ impl Mill<'_> {
     pub(super) fn trios_in(&mut self, s: usize) {
         let b = self.gpu.trios_back(s);
         let o = b.out;
-        let (done, needs) = (b.done.to_vec(), b.needs.to_vec());
+        let (done, needs, made) = (b.done.to_vec(), b.needs.to_vec(), b.made.to_vec());
+        self.lists_there(s, &made, o.codes);
+        self.n.lists_hard += o.no_list as u64;
         // (MILL_TRIPS=N: what every N-th trip did)
         static EACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let each = *EACH.get_or_init(|| std::env::var("MILL_TRIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
