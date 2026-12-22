@@ -27,7 +27,7 @@ pub const PARTS: usize = 8;
 pub const RECORD: usize = 36;
 const MAGIC: &[u8; 8] = b"VSTORE01";
 /// Changes whenever `Window::key` does, so an old file is never read with a new fingerprint.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// A mirror or turn of the map about a fighter: the picture's x is `0 * x + 1 * y`, its y is
 /// `2 * x + 3 * y`.

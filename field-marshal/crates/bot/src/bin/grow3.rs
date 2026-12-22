@@ -42,6 +42,7 @@ use victris_engine::geom::{DIR_VEC, SUB};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, FState, State};
 use marshal::onetick::{Cache, OneTick, Worth};
+use victris_engine::geom::P;
 use marshal::store::{self, Answer, Store, Sym};
 use marshal::window::Window;
 
@@ -127,9 +128,330 @@ fn lead(s: &State, x: usize) -> i32 {
     s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0)
 }
 
+/// --every 0: the short list of aims the solver had before Dec 22 (it misses shots: only to compare)
+static EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// --best 0: keep also the shots that another shot stands for
+static BEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The lines a shot can fly along, as offsets, told apart by the tiles it crosses in `r` ticks on
+/// open ground: whatever walls it meets, lines that are one here stay one.
+fn lines(e: &Engine, attack: usize, r: u32) -> std::rc::Rc<Vec<P>> {
+    use std::rc::Rc;
+    thread_local!(static ALL: std::cell::RefCell<Vec<Option<Rc<Vec<P>>>>> = const { std::cell::RefCell::new(Vec::new()) });
+    ALL.with(|all| {
+        let mut all = all.borrow_mut();
+        if all.len() <= r as usize {
+            all.resize(r as usize + 1, None);
+        }
+        all[r as usize]
+            .get_or_insert_with(|| {
+                let AttackKind::Projectile { speed, .. } = e.rules.attacks[attack].kind else { return Rc::new(Vec::new()) };
+                // between any two lines that cross different tiles this far out lies one of these
+                let wide = (2 * speed * r as i32 + 1).max(WIDE);
+                let mut dirs: Vec<P> = (-wide..=wide).flat_map(|y| (-wide..=wide).map(move |x| [x, y])).filter(|d| *d != [0, 0]).collect();
+                // the plainest of those that are one
+                dirs.sort_by_key(|d| (d[0].abs().max(d[1].abs()), d[0].abs() + d[1].abs(), *d));
+                let mut seen = std::collections::HashSet::new();
+                let mut buf = victris_engine::geom::ShotBuf::new();
+                dirs.retain(|d| {
+                    let ray = victris_engine::geom::Ray::new([0, 0], *d);
+                    let mut on: Vec<P> = Vec::new();
+                    for k in 0..r as i64 {
+                        let at = k * speed as i64 * SUB;
+                        victris_engine::geom::shot_tiles(&ray, at, at + speed as i64 * SUB, &mut buf);
+                        on.extend(buf.as_slice().iter().map(|t| t.tile));
+                        // the tile it rests on between ticks
+                        let rest = victris_engine::geom::sub_to_tile(victris_engine::geom::ray_point(&ray, at + speed as i64 * SUB));
+                        on.push([1000 + rest[0] as i32, rest[1] as i32]);
+                    }
+                    seen.insert(on)
+                });
+                Rc::new(dirs)
+            })
+            .clone()
+    })
+}
+
+/// What decides which shots there are to choose from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Aim {
+    e: usize,
+    /// where the shooter's turn starts, where its move ends, where the other stands
+    start: P,
+    from: P,
+    you: P,
+    /// ticks until the other can step and dash, and until each has its repulsor (`r`: not in time)
+    step: u8,
+    dash: u8,
+    burst: [u8; 2],
+    r: u8,
+    /// a shot that does all another does, and maybe more, stands for it
+    best: bool,
+}
+
+/// How far a repulsor pushes.
+fn push(e: &Engine) -> i32 {
+    e.rules.attacks.iter().find_map(|a| if let AttackKind::Burst { push } = a.kind { Some(push) } else { None }).unwrap_or(0)
+}
+
+/// The tiles the other fighter can be on when a shot meets it, for each of the `a.r` ticks: it
+/// steps, dashes (and cannot be hit in that tick) and is pushed. Never one too few.
+fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
+    let map = &e.map;
+    let next_to = |p: P, d: u8| [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]];
+    // (tile, ticks until a step, ticks until a dash)
+    let put = |l: &mut Vec<(P, i32, i32)>, q: (P, i32, i32)| {
+        if !l.iter().any(|w| w.0 == q.0 && w.1 <= q.1 && w.2 <= q.2) {
+            l.push(q);
+        }
+    };
+    let mut on = Vec::new();
+    let mut now = vec![(a.you, a.step as i32, a.dash as i32)];
+    for k in 0..a.r as i32 {
+        let (mut next, mut here) = (Vec::new(), Vec::new());
+        for &(p, step, dash) in &now {
+            put(&mut next, (p, step - 1, dash - 1));
+            here.push(p);
+            if step <= 0 {
+                for d in (0..8u8).filter(|d| !map.step_blocked(p, *d)) {
+                    put(&mut next, (next_to(p, d), e.rules.move_cooldown - 1, dash - 1));
+                    here.push(next_to(p, d));
+                }
+            }
+            if dash <= 0 {
+                let after = (step - 1).max(e.rules.dash_recovery);
+                for d in 0..8u8 {
+                    let mut q = p;
+                    for _ in 0..e.rules.dash_distance {
+                        if map.step_blocked(q, d) {
+                            break;
+                        }
+                        // it stops early only at a wall or at the shooter
+                        let t = next_to(q, d);
+                        if k > 0 || t == a.from || t == a.start {
+                            put(&mut next, (q, after, e.rules.dash_cooldown));
+                        }
+                        q = t;
+                    }
+                    put(&mut next, (q, after, e.rules.dash_cooldown));
+                }
+            }
+        }
+        // pushed by the shooter's repulsor (not in the tick it fires)
+        if k > 0 && a.burst[0] as i32 <= k {
+            for i in 0..next.len() {
+                let (p, step, dash) = next[i];
+                for d in 0..8u8 {
+                    let mut q = p;
+                    for _ in 0..push(e) {
+                        if map.step_blocked(q, d) {
+                            break;
+                        }
+                        q = next_to(q, d);
+                        put(&mut next, (q, step, dash));
+                        here.push(q);
+                    }
+                }
+            }
+        }
+        here.sort();
+        here.dedup();
+        on.push(here);
+        now = next;
+    }
+    on
+}
+
+/// The shots worth telling apart for a fighter whose move ends on `a.from`, as offsets: every
+/// line that crosses, in some tick, a tile the other can be on in that tick. Of lines that cross
+/// the same such tiles one is kept, and with `a.best` none that crosses only tiles another
+/// crosses in the same ticks: that other shot hits whenever it does, no later and as hard (as
+/// long as nobody can take a pad).
+fn aims(e: &Engine, gun: usize, a: Aim) -> std::rc::Rc<Vec<P>> {
+    use std::rc::Rc;
+    thread_local!(static ALL: std::cell::RefCell<HashMap<Aim, Rc<Vec<P>>>> = Default::default());
+    if let Some(v) = ALL.with(|all| all.borrow().get(&a).cloned()) {
+        return v;
+    }
+    let map = &e.map;
+    let tiles = (map.w * map.h) as usize;
+    let at = |p: P| (p[1] * map.w + p[0]) as usize;
+    let on = stands(e, &a);
+    // those tiles as bits, tick after tick
+    let mut bit = vec![u16::MAX; tiles * a.r as usize];
+    let mut n = 0;
+    for (k, l) in on.iter().enumerate() {
+        for p in l {
+            bit[k * tiles + at(*p)] = n;
+            n += 1;
+        }
+    }
+    // where the shot can leave from: the tile, and where the other's repulsor puts the shooter
+    let mut origins = vec![a.from];
+    if a.burst[1] == 0 {
+        for q in &on[0] {
+            let d = [a.from[0] - q[0], a.from[1] - q[1]];
+            if d[0].abs().max(d[1].abs()) == 1 {
+                let i = DIR_VEC.iter().position(|v| *v == d).unwrap() as u8;
+                let mut p = a.from;
+                for _ in 0..push(e) {
+                    if map.step_blocked(p, i) {
+                        break;
+                    }
+                    p = [p[0] + d[0], p[1] + d[1]];
+                }
+                if !origins.contains(&p) {
+                    origins.push(p);
+                }
+            }
+        }
+    }
+    let words = (n as usize).div_ceil(64);
+    let mut kept: Vec<(P, Vec<u64>, u32)> = Vec::new();
+    let mut crossed = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for d in lines(e, gun, a.r as u32).iter() {
+        let mut hits = vec![0u64; words * origins.len()];
+        for (z, o) in origins.iter().enumerate() {
+            let mut p = victris_engine::step::fired(&e.rules, gun, *o, *d).unwrap();
+            for k in 0..a.r as usize {
+                let flies = victris_engine::step::fly_on(map, &mut p, &mut crossed);
+                for t in &crossed {
+                    let b = bit[k * tiles + at(*t)];
+                    if b != u16::MAX {
+                        hits[z * words + (b >> 6) as usize] |= 1 << (b & 63);
+                    }
+                }
+                if !flies {
+                    break;
+                }
+            }
+        }
+        let many = hits.iter().map(|w| w.count_ones()).sum::<u32>();
+        if many > 0 && seen.insert(hits.clone()) {
+            kept.push((*d, hits, many));
+        }
+    }
+    if a.best {
+        kept.sort_by_key(|k| std::cmp::Reverse(k.2));
+        let mut top: Vec<(P, Vec<u64>, u32)> = Vec::new();
+        for k in kept {
+            if !top.iter().any(|t| t.1.iter().zip(&k.1).all(|(t, k)| k & !t == 0)) {
+                top.push(k);
+            }
+        }
+        kept = top;
+    }
+    let v = Rc::new(kept.into_iter().map(|k| k.0).collect::<Vec<P>>());
+    ALL.with(|all| {
+        let mut all = all.borrow_mut();
+        if all.len() > 300_000 {
+            all.clear();
+        }
+        all.insert(a, v.clone());
+    });
+    v
+}
+
+/// Nobody can take a pad within `r` ticks.
+fn no_pad(e: &Engine, s: &State, r: u32) -> bool {
+    let r = r as i32;
+    let burst = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. }));
+    let far = |i: usize| {
+        let f = &s.fighters[i];
+        let steps = if f.cd_move >= r { 0 } else { 1 + (r - 1 - f.cd_move.max(0)) / e.rules.move_cooldown.max(1) };
+        let dash = if f.cd_dash < r { e.rules.dash_distance } else { 0 };
+        let pushed = burst.is_some_and(|n| s.fighters[1 - i].cd_attack[n] < r);
+        steps + dash + if pushed { push(e) } else { 0 }
+    };
+    let far = [far(0), far(1)];
+    e.rules.pickups.is_none() || !e.map.pads.iter().any(|p| (0..2).any(|i| (p.pos[0] - s.fighters[i].pos[0]).abs().max((p.pos[1] - s.fighters[i].pos[1]).abs()) <= far[i]))
+}
+
+/// How far fighter `i` can be from the tile it is on at `s` when a shot meets it in tick `k`
+/// from there (0: the one about to be played): its steps, a dash ended before (a dashing
+/// fighter cannot be hit), and the other's push.
+fn strays(e: &Engine, s: &State, i: usize, k: i32) -> i32 {
+    let (f, o) = (&s.fighters[i], &s.fighters[1 - i]);
+    let steps = if f.cd_move > k { 0 } else { 1 + (k - f.cd_move.max(0)) / e.rules.move_cooldown.max(1) };
+    let dash = if f.cd_dash < k { e.rules.dash_distance } else { 0 };
+    let apart = (f.pos[0] - o.pos[0]).abs().max((f.pos[1] - o.pos[1]).abs());
+    let push = e.rules.attacks.iter().enumerate().find_map(|(n, a)| if let AttackKind::Burst { push } = a.kind { Some(if o.cd_attack[n] <= k && apart <= 3 + 6 * k { push } else { 0 }) } else { None });
+    steps + dash + push.unwrap_or(0)
+}
+
+/// Every turn the rules allow a fighter that can change anything within `r` ticks: each move,
+/// also onto the tile the other stands on, with nothing, the repulsor or a shot along every
+/// line that crosses a tile the other can be on when the shot gets there. Lines that cross the
+/// same such tiles at the same ticks are one. (Frost: at the other's tile only, and not at all
+/// where it goes off after the last tick.)
+fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
+    let (f, o) = (&s.fighters[seat], &s.fighters[1 - seat]);
+    listed_turns(e, s, seat, r, out);
+    if f.state != FState::Idle || !f.alive || !o.alive {
+        return;
+    }
+    out.retain(|t| !matches!(t.attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. })));
+    // the step onto the other's tile
+    if f.cd_move == 0 {
+        for d in 0..8u8 {
+            if [f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]] == o.pos && !e.map.step_blocked(f.pos, d) {
+                let mv = RawTurn::step(d);
+                out.push(mv);
+                if let Some((i, _)) = e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })) {
+                    out.push(mv.with_burst(i as u8));
+                }
+            }
+        }
+    }
+    let Some(gun) = e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Projectile { .. })).map(|k| k.0) else { return };
+    // in the last tick a shot that hits more is better whatever else happens
+    let best = BEST.load(std::sync::atomic::Ordering::Relaxed) && (r == 1 || no_pad(e, s, r));
+    let wait = |v: i32| v.clamp(0, r as i32) as u8;
+    let held = if o.state == FState::Idle { 0 } else { (o.state_end - s.tick + 1).max(1) };
+    let n = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. }));
+    let burst = [n.map_or(r as u8, |n| wait(f.cd_attack[n])), n.map_or(r as u8, |n| wait(o.cd_attack[n].max(held)))];
+    // (the shots of a move come after the move alone)
+    let mut l = Vec::with_capacity(8 * out.len());
+    for mv in out.drain(..) {
+        l.push(mv);
+        if mv.attack != AttackIn::None {
+            continue;
+        }
+        // where the shot leaves from: the tile the move ends on with the other out of the way
+        let from = match (mv.mv, mv.dash) {
+            (_, DirIn::Dir(d)) => {
+                let mut p = f.pos;
+                for _ in 0..e.rules.dash_distance {
+                    let q = [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]];
+                    if e.map.step_blocked(p, d) || q == o.pos {
+                        break;
+                    }
+                    p = q;
+                }
+                p
+            }
+            (DirIn::Dir(d), _) => [f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]],
+            _ => f.pos,
+        };
+        let a = Aim { e: e as *const Engine as usize, start: f.pos, from, you: o.pos, step: wait(o.cd_move.max(held)), dash: wait(o.cd_dash.max(held)), burst, r: r as u8, best };
+        for d in aims(e, gun, a).iter() {
+            l.push(mv.with_attack(gun as u8, [from[0] + d[0], from[1] + d[1]]));
+        }
+    }
+    *out = l;
+}
+
 /// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
 /// step to this tick.
 fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
+    if EVERY.load(std::sync::atomic::Ordering::Relaxed) {
+        return every_turn(e, s, seat, r, out);
+    }
+    listed_turns(e, s, seat, r, out)
+}
+
+fn listed_turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
     turns_full(e, s, seat, &[None; 3], 2, out);
     // frost thrown now goes off after its fuse, and until then only makes the wait after a
     // step longer: with too few ticks left for either, it is its move alone
@@ -859,6 +1181,217 @@ fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i
     best
 }
 
+/// A hasher for keys that are digests already.
+#[derive(Default)]
+struct Asis(u64);
+impl std::hash::Hasher for Asis {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+/// The pairs of turns of one situation two ticks from the end, each played once per outcome
+/// and not once per line of fire. A pair of moves brings both fighters to two tiles; a shot
+/// fired with one then either hits, or crosses tiles the other can still be on, or neither.
+/// Shots that do the same after the same two moves are one pair: the engine plays the first
+/// of them, and the rest read its gain and worth.
+struct Fold {
+    /// each turn without its shot: which body, and the tile aimed at
+    of: [Vec<(u16, Option<P>)>; 2],
+    bodies: [Vec<RawTurn>; 2],
+    /// the same move without the repulsor
+    bare: [Vec<u16>; 2],
+    ways: Option<&'static Ways>,
+    /// for every pair of bodies: where both end
+    base: Vec<Option<Base>>,
+    got: HashMap<u64, (i32, Worth), std::hash::BuildHasherDefault<Asis>>,
+}
+
+#[derive(Clone, Copy)]
+struct Base {
+    at: [P; 2],
+    dash: [bool; 2],
+    /// how far each can be from there when a shot meets it in the last tick
+    far: [i32; 2],
+    over: bool,
+}
+
+impl Fold {
+    fn new(c: &Ctx, lists: [&[RawTurn]; 2]) -> Fold {
+        let gun = c.e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap_or(usize::MAX);
+        let (mut of, mut bodies, mut bare): ([Vec<_>; 2], [Vec<RawTurn>; 2], [Vec<u16>; 2]) = Default::default();
+        for z in 0..2 {
+            of[z].reserve_exact(lists[z].len());
+            for t in lists[z] {
+                let (body, aim) = match t.attack {
+                    AttackIn::Named { attack, target: TargetIn::Tile(p) } if attack as usize == gun => (RawTurn { attack: RawTurn::IDLE.attack, ..*t }, Some(p)),
+                    _ => (*t, None),
+                };
+                let mut find = |body: RawTurn| {
+                    bodies[z].iter().rposition(|b| *b == body).unwrap_or_else(|| {
+                        bodies[z].push(body);
+                        bodies[z].len() - 1
+                    })
+                };
+                let without = find(RawTurn { attack: RawTurn::IDLE.attack, ..body });
+                let b = find(body);
+                bare[z].resize(bodies[z].len(), without as u16);
+                bare[z][b] = without as u16;
+                of[z].push((b as u16, aim));
+            }
+        }
+        let n = bodies[0].len() * bodies[1].len();
+        Fold { of, bodies, bare, ways: (gun != usize::MAX).then(|| Ways::all(c.e, gun)), base: vec![None; n], got: HashMap::with_capacity_and_hasher(512, Default::default()) }
+    }
+
+    /// Where the bodies `a` of the fighter `c.x` and `b` of the other end.
+    fn base(&mut self, c: &mut Ctx, s: &State, a: usize, b: usize) -> Base {
+        let n = a * self.bodies[1].len() + b;
+        if let Some(q) = self.base[n] {
+            return q;
+        }
+        let st = step(c, s, self.bodies[0][a], self.bodies[1][b]);
+        let (x, o) = (c.x, 1 - c.x);
+        let q = Base {
+            at: [st.fighters[x].pos, st.fighters[o].pos],
+            dash: [matches!(self.bodies[0][a].dash, DirIn::Dir(_)), matches!(self.bodies[1][b].dash, DirIn::Dir(_))],
+            far: [strays(c.e, &st, x, 0), strays(c.e, &st, o, 0)],
+            over: st.result.is_some(),
+        };
+        self.base[n] = Some(q);
+        q
+    }
+
+    /// What the shot of side `z` aimed at `aim` does after these two bodies: 0 nothing, 1 it
+    /// hits this tick, else a digest of the tiles it crosses in the last tick on which the
+    /// other can be.
+    fn does(&mut self, c: &mut Ctx, s: &State, q: &Base, z: usize, a: usize, b: usize, aim: P) -> u64 {
+        // the aim is set where the move ended, before any push
+        let (ra, rb) = (self.bare[0][a] as usize, self.bare[1][b] as usize);
+        let moved = if (ra, rb) == (a, b) { q.at[z] } else { self.base(c, s, ra, rb).at[z] };
+        let dir = [aim[0] - moved[0], aim[1] - moved[1]];
+        if dir == [0, 0] || dir[0].abs() > WIDE || dir[1].abs() > WIDE {
+            return 2 | (dir[0] as u16 as u64) << 48 | (dir[1] as u16 as u64) << 32;
+        }
+        let you = q.at[1 - z];
+        let mut h = 0u64;
+        let Some(ways) = self.ways else { return 2 };
+        for t in ways.from(q.at[z])[((dir[1] + WIDE) * SIDE + dir[0] + WIDE) as usize].iter().take_while(|t| t[0] != 255) {
+            let (k, t) = (t[0], [t[1] as i32, t[2] as i32]);
+            let d = (t[0] - you[0]).abs().max((t[1] - you[1]).abs());
+            if k == 0 {
+                if d == 0 && !q.dash[1 - z] {
+                    return 1;
+                }
+            } else if d <= q.far[1 - z] {
+                h = (h ^ ((t[1] as u64) << 8 | t[0] as u64 | 1 << 16)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+            }
+        }
+        if h == 0 { 0 } else { h | 4 }
+    }
+
+    /// The tick's gain and what is left to win in the last tick, for the pair `i`, `j`.
+    fn cell(&mut self, c: &mut Ctx, s: &State, ours: &[RawTurn], theirs: &[RawTurn], i: usize, j: usize) -> (i32, Worth) {
+        let ((a, aim), (b, bim)) = (self.of[0][i], self.of[1][j]);
+        let (a, b) = (a as usize, b as usize);
+        let q = self.base(c, s, a, b);
+        let mut h = ((a as u64) << 32 | (b as u64) << 16 | (aim.is_some() as u64) << 1 | bim.is_some() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for (z, t) in [aim, bim].into_iter().enumerate() {
+            let does = match t {
+                Some(p) if q.over => 2 | (p[0] as u16 as u64) << 48 | (p[1] as u16 as u64) << 32,
+                Some(p) => self.does(c, s, &q, z, a, b, p),
+                None => 0,
+            };
+            h = (h ^ does).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+            h ^= h >> 29;
+        }
+        let had = self.got.get(&h).copied();
+        if let (Some(w), false) = (had, FOLD_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
+            return w;
+        }
+        let st = step(c, s, ours[i], theirs[j]);
+        let w = (lead(&st, c.x) - lead(s, c.x), one_tick(c, &st).unwrap_or(Worth { v: 0.0, floor: [0, 0] }));
+        if let Some(q) = had {
+            let wrong = q.0 != w.0 || (q.1.v - w.1.v).abs() > 1e-9 || q.1.floor != w.1.floor;
+            if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
+                eprintln!("FOLD WRONG: {q:?} v {w:?} for {:?} {:?} at tick {}: {:?}", ours[i], theirs[j], s.tick, s);
+            }
+        }
+        self.got.insert(h, w);
+        w
+    }
+}
+
+/// --fold-check 1: every pair a fold answers is also played
+static FOLD_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FOLDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// lines of fire are told apart by offsets up to this
+const WIDE: i32 = 14;
+
+/// The tiles (at most 14) a shot crosses in this tick and the next with nobody in its way: which of the
+/// two ticks, and the tile; 255 where there are no more.
+type Way = [[u8; 3]; 14];
+const SIDE: i32 = 2 * WIDE + 1;
+
+/// For every tile of a map, the ways of the shots fired from it, by the line they are fired
+/// along. A tile's are worked out once a process.
+struct Ways {
+    e: &'static Engine,
+    attack: usize,
+    of: Vec<std::sync::OnceLock<Box<[Way]>>>,
+}
+
+impl Ways {
+    fn all(e: &Engine, attack: usize) -> &'static Ways {
+        static ALL: std::sync::RwLock<Vec<(usize, &'static Ways)>> = std::sync::RwLock::new(Vec::new());
+        let at = e as *const Engine as usize;
+        if let Some(w) = ALL.read().unwrap().iter().find(|w| w.0 == at) {
+            return w.1;
+        }
+        let mut all = ALL.write().unwrap();
+        if let Some(w) = all.iter().find(|w| w.0 == at) {
+            return w.1;
+        }
+        let w: &'static Ways = Box::leak(Box::new(Ways { e: kept_engine(e), attack, of: (0..e.map.w * e.map.h).map(|_| Default::default()).collect() }));
+        all.push((at, w));
+        w
+    }
+
+    fn from(&self, p: P) -> &[Way] {
+        let e = self.e;
+        self.of[(p[1] * e.map.w + p[0]) as usize].get_or_init(|| {
+            let mut v: Vec<Way> = vec![[[255; 3]; 14]; (SIDE * SIDE) as usize];
+            let mut now = Vec::new();
+            for (i, w) in v.iter_mut().enumerate() {
+                let d = [i as i32 % SIDE - WIDE, i as i32 / SIDE - WIDE];
+                if d == [0, 0] {
+                    continue;
+                }
+                let mut p = victris_engine::step::fired(&e.rules, self.attack, p, d).unwrap();
+                let mut n = 0;
+                for k in 0..2 {
+                    let flies = victris_engine::step::fly_on(&e.map, &mut p, &mut now);
+                    for t in &now {
+                        w[n] = [k, t[0] as u8, t[1] as u8];
+                        n += 1;
+                    }
+                    if !flies {
+                        break;
+                    }
+                }
+            }
+            v.into_boxed_slice()
+        })
+    }
+}
+
 /// `pure` two ticks from the end, where what a pair of turns leads to is one lookup: the
 /// answers are tried one by one, the ones that hurt most lately first, and none is played
 /// before it is needed.
@@ -866,22 +1399,25 @@ fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<RawTurn>,
     let (mut mine, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, seat, 2, &mut mine);
     turns(c.e, s, 1 - seat, 2, &mut theirs);
+    let mut fold = Fold::new(c, if seat == c.x { [&mine, &theirs] } else { [&theirs, &mine] });
     // the turns met lately to the front, the latest first
-    let front = |l: &mut Vec<RawTurn>, first: &[RawTurn]| {
+    let front = |l: &[RawTurn], first: &[RawTurn]| -> Vec<u32> {
+        let mut o: Vec<u32> = (0..l.len() as u32).collect();
         let mut n = 0;
         for t in first {
-            if let Some(i) = l[n..].iter().position(|q| q == t) {
-                l[n..=n + i].rotate_right(1);
+            if let Some(i) = o[n..].iter().position(|q| l[*q as usize] == *t) {
+                o[n..=n + i].rotate_right(1);
                 n += 1;
             }
         }
+        o
     };
     let mut lately = std::mem::take(&mut c.kill[seat]);
     if let Some(h) = hint {
         lately[0].insert(0, h);
     }
-    front(&mut mine, &lately[0]);
-    front(&mut theirs, &lately[1]);
+    let on_mine = front(&mine, &lately[0]);
+    let mut on_theirs = front(&theirs, &lately[1]);
     if hint.is_some() {
         lately[0].remove(0);
     }
@@ -893,21 +1429,25 @@ fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<RawTurn>,
             l.insert(0, t);
         }
     };
-    let here = lead(s, seat);
     let (mut best, mut best_turn, mut a) = (-INF, None, alpha);
-    for m in mine {
+    for m in on_mine {
         let mut v = INF;
-        for i in 0..theirs.len() {
-            let t = theirs[i];
-            let st = if seat == c.x { step(c, s, m, t) } else { step(c, s, t, m) };
-            let val = lead(&st, seat) - here + one_tick(c, &st).map(|w| w.floor[(seat != c.x) as usize]).unwrap_or(0);
+        for i in 0..on_theirs.len() {
+            let t = on_theirs[i];
+            let val = if seat == c.x {
+                let (g, w) = fold.cell(c, s, &mine, &theirs, m as usize, t as usize);
+                g + w.floor[0]
+            } else {
+                let (g, w) = fold.cell(c, s, &theirs, &mine, t as usize, m as usize);
+                w.floor[1] - g
+            };
             v = v.min(val);
             if c.stop {
                 break;
             }
             if v <= a {
-                note(&mut lately[1], t);
-                theirs[..=i].rotate_right(1);
+                note(&mut lately[1], theirs[t as usize]);
+                on_theirs[..=i].rotate_right(1);
                 break;
             }
         }
@@ -917,7 +1457,7 @@ fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<RawTurn>,
         }
         if v > best {
             best = v;
-            best_turn = Some(m);
+            best_turn = Some(mine[m as usize]);
         }
         a = a.max(best);
         if a >= beta {
@@ -1189,18 +1729,20 @@ fn lean(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
     c.n.nodes += 1;
     c.n.rows += nr as u64;
     c.n.cols += nc as u64;
+    let mut fold = (r == 2).then(|| Fold::new(c, [&ours, &theirs]));
     let mut cell = vec![f64::NAN; nr * nc];
     macro_rules! at {
         ($i:expr, $j:expr) => {{
             let (i, j) = ($i, $j);
             if cell[i * nc + j].is_nan() {
-                let st = step(c, s, ours[i], theirs[j]);
                 c.n.kids += 1;
-                let below = match if r == 2 { one_tick(c, &st) } else { None } {
-                    Some(w) => w.v,
-                    None => value(c, &st, r - 1),
+                cell[i * nc + j] = if let Some(f) = &mut fold {
+                    let (g, w) = f.cell(c, s, &ours, &theirs, i, j);
+                    g as f64 + w.v
+                } else {
+                    let st = step(c, s, ours[i], theirs[j]);
+                    (lead(&st, c.x) - here) as f64 + value(c, &st, r - 1)
                 };
-                cell[i * nc + j] = (lead(&st, c.x) - here) as f64 + below;
             }
             cell[i * nc + j]
         }};
@@ -1556,6 +2098,92 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     }
     c.memo.insert(k, Node { v, xs, ys });
     v
+}
+
+/// What turn `t` gives up at `s` over `r` ticks against best play: 0 when some best way of
+/// playing uses it, else the hp lost, a use, against the best answer that punishes it most (of
+/// the best answers there are, all of which hold the worth). It is the game again with `t`
+/// played one time in `1 / SHARE` whatever else is chosen: that game's worth is less by just as
+/// much of the loss. `v`: the worth of `s` itself.
+fn gives_up(c: &mut Ctx, s: &State, r: u32, t: RawTurn, v: f64) -> Option<f64> {
+    const SHARE: f64 = 1e-3;
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    turns(c.e, s, c.x, r, &mut ours);
+    turns(c.e, s, 1 - c.x, r, &mut theirs);
+    let set = ours.iter().position(|q| *q == t).unwrap_or_else(|| {
+        ours.push(t);
+        ours.len() - 1
+    });
+    let (nr, nc) = (ours.len(), theirs.len());
+    let here = lead(s, c.x);
+    let mut cell = vec![f64::NAN; nr * nc];
+    macro_rules! at {
+        ($i:expr, $j:expr) => {{
+            let (i, j) = ($i, $j);
+            if cell[i * nc + j].is_nan() {
+                let st = step(c, s, ours[i], theirs[j]);
+                cell[i * nc + j] = (lead(&st, c.x) - here) as f64 + value(c, &st, r - 1);
+            }
+            cell[i * nc + j]
+        }};
+    }
+    let (mut rr, mut cc) = match c.memo.get(&key(s, r)) {
+        Some(n) => (n.xs.iter().filter_map(|t| ours.iter().position(|q| *q == t.0)).collect(), n.ys.iter().filter_map(|t| theirs.iter().position(|q| *q == t.0)).collect()),
+        None => (Vec::new(), Vec::new()),
+    };
+    if rr.is_empty() {
+        rr.push(0);
+    }
+    if cc.is_empty() {
+        cc.push(0);
+    }
+    loop {
+        let mut m = vec![0.0; rr.len() * cc.len()];
+        for (a, i) in rr.iter().enumerate() {
+            for (b, j) in cc.iter().enumerate() {
+                m[a * cc.len() + b] = (1.0 - SHARE) * at!(*i, *j) + SHARE * at!(set, *j);
+                if c.stop {
+                    return None;
+                }
+            }
+        }
+        let (gv, gx, gy) = lp_game(&m, rr.len(), cc.len());
+        // our whole mix, and what `t`'s own share brings
+        let mut mine: Vec<(usize, f64)> = rr.iter().zip(&gx).filter(|k| *k.1 > 1e-12).map(|(i, w)| (*i, w * (1.0 - SHARE))).collect();
+        match mine.iter_mut().find(|k| k.0 == set) {
+            Some(k) => k.1 += SHARE,
+            None => mine.push((set, SHARE)),
+        }
+        let mut part = 0.0;
+        for (j, w) in cc.iter().zip(&gy).filter(|k| *k.1 > 1e-12) {
+            part += w * at!(set, *j);
+        }
+        let mut best = [(None, (gv + 1e-7 - SHARE * part) / (1.0 - SHARE)), (None, -(gv - 1e-7))];
+        for (z, n) in [(0, nr), (1, nc)] {
+            for q in 0..n {
+                if (if z == 0 { &rr } else { &cc }).contains(&q) {
+                    continue;
+                }
+                let on: Vec<Meet> = if z == 0 {
+                    cc.iter().zip(&gy).filter(|k| *k.1 > 1e-12).map(|(j, w)| Meet { odds: *w, ours: ours[q], theirs: theirs[*j], at: q * nc + j }).collect()
+                } else {
+                    mine.iter().map(|(i, w)| Meet { odds: *w, ours: ours[*i], theirs: theirs[q], at: i * nc + q }).collect()
+                };
+                let u = beats(c, s, r, if z == 0 { c.x } else { 1 - c.x }, &on, &mut cell, best[z].1);
+                if c.stop {
+                    return None;
+                }
+                if let Some(u) = u.filter(|u| *u > best[z].1) {
+                    best[z] = (Some(q), u);
+                }
+            }
+        }
+        if best[0].0.is_none() && best[1].0.is_none() {
+            return Some((v - gv) / SHARE);
+        }
+        rr.extend(best[0].0);
+        cc.extend(best[1].0);
+    }
 }
 
 /// What our mix `mix` holds at `s` over `r` ticks against every turn of theirs: the least of
@@ -2007,6 +2635,12 @@ fn main() {
     // grows with the store); worths are then compared with the store's own records only.
     let pairs = num("--pairs", if all_ticks > 0 { 0.0 } else { 1.0 }) > 0.0;
     let append = num("--append", 0.0) > 0.0;
+    // --grade 1: also what the turns both fighters really played give up against best play over
+    // --max ticks (`gives_up`), in a row of its own.
+    FOLD_CHECK.store(num("--fold-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    BEST.store(num("--best", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    EVERY.store(num("--every", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+    let grade = num("--grade", 0.0) > 0.0;
     let fighters_spec = opt("--fighters");
     let pads_spec = opt("--pads");
     // --gpu 1 (built with --features gpu): the move-pair tables are played on the GPU, one
@@ -2099,17 +2733,17 @@ fn main() {
                     let (pa, pb) = (s.fighters[x].pos, s.fighters[1 - x].pos);
                     (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs())
                 };
-                let mut found: Vec<(State, RawTurn)> = Vec::new();
+                let mut found: Vec<(State, [RawTurn; 2])> = Vec::new();
                 for t in r.ticks.iter() {
                     if s.result.is_some() {
                         break;
                     }
                     if all_ticks > 0 {
                         if s.tick % all_ticks == 0 && apart(&s) <= maxdist {
-                            found.push((s, t.turns[x]));
+                            found.push((s, t.turns));
                         }
                     } else if s.tick == *tick {
-                        found.push((s, t.turns[x]));
+                        found.push((s, t.turns));
                         break;
                     }
                     e.step(&mut s, &t.turns);
@@ -2151,7 +2785,8 @@ fn main() {
                         found.push((s, real));
                     }
                 }
-                for (start, real) in found {
+                for (start, both) in found {
+                let real = both[x];
                 if halt.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
@@ -2200,6 +2835,7 @@ fn main() {
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
                     let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
+                    let ends = last;
                     let mut last = (0.0, Count::default());
                     for d in 1..=max {
                         c.depth = d;
@@ -2225,6 +2861,14 @@ fn main() {
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
+                        // --grade 1: what the turns both really played give up, at the deepest
+                        if grade && d == max && d > 1 && !full {
+                            let us = gives_up(&mut c, &start, d, both[x], v);
+                            let mut o = Ctx { e, win: &win, x: 1 - x, full, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: link, last: ends, kill: Default::default(), near, depth: d };
+                            let w = value(&mut o, &start, d);
+                            let them = if o.stop { None } else { gives_up(&mut o, &start, d, both[1 - x], w) };
+                            rows.push(json!({ "grade": d, "us": us, "them": them, "their_worth": w, "sight": dist <= e.rules.sight_radius && e.map.has_line_of_sight(start.fighters[0].pos, start.fighters[1].pos), "their_turn": marshal::session::turn_json(start.tick, &both[1 - x], e) }));
+                        }
                     }
                     // what was solved goes into the store (a solve cut short adds only what it finished)
                     if let (Some(shelf), Some(list)) = (&shelf, c.keep.take()) {
@@ -2411,6 +3055,9 @@ fn main() {
     }
     if GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         eprintln!("gpu check: {} pairs played on both, {} differ", GPU_CHECKED.load(std::sync::atomic::Ordering::Relaxed), GPU_WRONG.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    if FOLD_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("pairs answered by a fold and played too: {} same, {} not", FOLDED[0].load(std::sync::atomic::Ordering::Relaxed), FOLDED[1].load(std::sync::atomic::Ordering::Relaxed));
     }
     if ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("one-tick tables: {} pairs differ from the engine", ONE_WRONG.load(std::sync::atomic::Ordering::Relaxed));
