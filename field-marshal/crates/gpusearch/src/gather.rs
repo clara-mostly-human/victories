@@ -32,7 +32,8 @@ impl Gather {
     pub fn open(of: &Gpu, defs: &[(&str, usize)], kernels: &str, lent: &[(i32, i32)], how: &WaveHow) -> Result<Gather, String> {
         let g = Gpu::open(defs, &format!("{kernels}\n{}", include_str!("gather.metal")), &NAMES, false)?;
         for &(slot, id) in lent { unsafe { gm_lend(of.0, id, g.0, slot) }; }
-        let (most, most_acts) = ((how.grown / 4).max(1), (how.acts / 16 * 5).max(64));
+        let (most, most_acts) = how.stay();
+        let (most, most_acts) = (most as u32, most_acts as u32);
         let (n, m) = (how.nodes as usize, most as usize + 1);
         // whether a position stays, its new number, the positions and turns there are by their lines, and those of each block; then
         // what stays, and where its lists go

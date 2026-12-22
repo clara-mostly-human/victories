@@ -36,7 +36,7 @@ fn main() {
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // (a way: a number, then letters with a number each, as `speed` reads them)
     let set = |w: &str, c: char, or: u32| w.split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("a number in a way"));
-    let mut by: Vec<Side> = a[5..7].iter().map(|w| match w.strip_prefix('w') {
+    let mut by: Vec<Side> = a[5..].iter().map(|w| match w.strip_prefix('w') {
         Some(_) => {
             let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), ..WaveHow::with_room(rooms[0]) };
             Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
@@ -72,6 +72,61 @@ fn main() {
         };
         (root, lines, (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3)
     };
+    // PLAY_LOOK=20:2000: no games, but what both choose at so many positions of one, with a new tree and with one kept from the tick
+    // before, held against B's choice after so many ms: how much of the lines of each fighter goes to other turns, and the value.
+    if let Some((ticks, long)) = std::env::var("PLAY_LOOK").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<u64>().unwrap()))) {
+        let game = victris_gpusearch::game::game(&e, &net, cfg, 4 * ticks);
+        let off = |r: &[Vec<(RawTurn, u32)>; 2], q: &[Vec<(RawTurn, u32)>; 2]| [0, 1].map(|x| {
+            let sum = |l: &Vec<(RawTurn, u32)>| l.iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+            let (a, b) = (sum(&r[x]), sum(&q[x]));
+            0.5 * (r[x].iter().map(|t| (t.1 as f64 / a - q[x].iter().filter(|u| u.0 == t.0).map(|u| u.1 as f64).sum::<f64>() / b).abs()).sum::<f64>()
+                + q[x].iter().filter(|u| !r[x].iter().any(|t| t.0 == u.0)).map(|u| u.1 as f64 / b).sum::<f64>())
+        });
+        let value = |by: &mut Side| match by { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value() };
+        // (PLAY_LOOK=20:2000 with a third search named after B: it is the judge, and both trees are kept through the whole game)
+        if by.len() > 2 {
+            let long_game = victris_gpusearch::game::game(&e, &net, cfg, 8 * ticks);
+            let (mut all, mut old, mut told) = ([[0f64; 4]; 2], None, 0.0);
+            for k in 0..8 * ticks {
+                let now = &long_game[k].0;
+                let judged = k % 8 == 7;
+                let mut line = String::new();
+                let truth = if judged { let r = ask(&mut by[2], None, now, Duration::from_millis(long)).0; line = format!("{k}: value {:.3};", value(&mut by[2])); told += 1.0; Some((r, value(&mut by[2]))) } else { None };
+                for p in 0..2 {
+                    let (root, l, _) = ask(&mut by[p], old.as_ref(), now, think);
+                    let Some((t, v)) = &truth else { continue };
+                    let (d, w) = (off(t, &root), value(&mut by[p]));
+                    // what the turn it would play gets of the judge's lines, against the judge's own
+                    let miss = [0, 1].map(|x| { let sum: f64 = t[x].iter().map(|u| u.1 as f64).sum(); let own = root[x].iter().max_by_key(|u| u.1).unwrap().0; (t[x].iter().map(|u| u.1).max().unwrap() as f64 - t[x].iter().filter(|u| u.0 == own).map(|u| u.1 as f64).sum::<f64>()) / sum });
+                    line += &format!("  {} {l} lines, off {:.2} {:.2}, choice worse by {:.2} {:.2}, value {w:.3};", ["A", "B"][p], d[0], d[1], miss[0], miss[1]);
+                    for (s, x) in all[p].iter_mut().zip([(d[0] + d[1]) / 2.0, (w - v).abs() as f64, l as f64, (miss[0] + miss[1]) / 2.0]) { *s += x; }
+                }
+                if judged { println!("{line}"); }
+                old = Some(*now);
+            }
+            for (i, a) in all.iter().enumerate() { println!("{} kept: {:.3} of the lines elsewhere, value off by {:.3}, {:.0} lines, choices worse by {:.3}", ["A", "B"][i], a[0] / told, a[1] / told, a[2] / told, a[3] / told); }
+            return;
+        }
+        let mut all = [[0f64; 3]; 4];
+        for k in 0..ticks {
+            let (old, now) = (&game[4 * k].0, &game[4 * k + 1].0);
+            let (truth, _, _) = ask(&mut by[1], None, now, Duration::from_millis(long));
+            let v = value(&mut by[1]);
+            let mut line = format!("{k}: value {v:.3};");
+            for (p, q) in by.iter_mut().enumerate() {
+                for kept in 0..2 {
+                    if kept == 1 { ask(q, None, old, think); }
+                    let (root, l, _) = ask(q, if kept == 1 { Some(old) } else { None }, now, think);
+                    let (d, w) = (off(&truth, &root), value(q));
+                    line += &format!("  {}{} {l} lines, off {:.2} {:.2}, value {w:.3};", ["A", "B"][p], [" new", " kept"][kept], d[0], d[1]);
+                    for (s, v) in all[2 * p + kept].iter_mut().zip([(d[0] + d[1]) / 2.0, (w - v).abs() as f64, l as f64]) { *s += v / ticks as f64; }
+                }
+            }
+            println!("{line}");
+        }
+        for (i, a) in all.iter().enumerate() { println!("{}: {:.3} of the lines elsewhere, value off by {:.3}, {:.0} lines", ["A new", "A kept", "B new", "B kept"][i], a[0], a[1], a[2]); }
+        return;
+    }
     let mut got = Vec::new();
     for k in first..first + pairs {
         let mut both = 0.0;

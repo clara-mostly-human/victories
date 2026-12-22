@@ -217,5 +217,6 @@ void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* a
         return;
     }
     each(32 * t.N->args[A_BACK][0], how, [&](uint i) { wave_back(t, out, i); });
+    each(32 * t.N->args[A_UP][0], how, [&](uint i) { wave_up(t, i); });
 }
 }

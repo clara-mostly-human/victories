@@ -17,12 +17,13 @@ use victris_engine::pvnet::PvNet;
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
 /// What `gather.metal` builds on: all but the steps of a wave.
 const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
-const NAMES: [&str; 16] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow"];
+const NAMES: [&str; 17] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow", "w_up"];
 const PLANT: i32 = 8;
 const READ: i32 = 9;
 const BEAT: i32 = 10;
 const OPEN: i32 = 14;
 const GROW: i32 = 15;
+const UP: i32 = 16;
 
 /// Waves in one hand-over, at most.
 const SEVERAL: u32 = 8;
@@ -47,11 +48,12 @@ fn step(kernel: i32, at: usize) -> Step {
 /// The steps of a wave with a name for each.
 fn wave_steps() -> Vec<(String, Step)> {
     let one = Step { kernel: OPEN, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
-    // (the levels stand behind the eight others in `WCount::args`)
+    // (the levels stand behind the nine others in `WCount::args`)
     let mut s: Vec<Step> = std::iter::once(one).chain((0..LEVELS).map(|l| Step { level: l as u32, ..step(0, STEPS - LEVELS + l) })).collect();
     // (walk, lists, leaf, the network's three, back: as they come in `NAMES` and in `WCount::args`)
     s.extend((0..7).map(|k| step(1 + k as i32, k)));
     s.insert(2 + LEVELS, step(GROW, 7));
+    s.push(step(UP, 8));
     s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string() + &if s.kernel == 0 { format!(" {}", s.level) } else { String::new() }, s)).collect()
 }
 /// The first `n` places of the Neural Engine that a hand-over names, a thread a board.

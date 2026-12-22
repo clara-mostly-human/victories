@@ -20,7 +20,7 @@ const NODE_BITS: u32 = 23;
 const KIDS: usize = 4;
 /// Steps in which positions with several lines are gone through, at most, and all steps that find their own number of items.
 pub(crate) const LEVELS: usize = 32;
-pub(crate) const STEPS: usize = 8 + LEVELS;
+pub(crate) const STEPS: usize = 9 + LEVELS;
 /// The Neural Engine's places, the boards of each, and how many of them a wave fills or empties at most.
 pub const PLACES: usize = 32;
 pub const PLACE_VIEWS: usize = 512;
@@ -105,6 +105,10 @@ impl WaveHow {
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
+    }
+    /// Of the positions with lists, and of their turns (in eights), so many stay at most when the store is moved together.
+    pub(crate) fn stay(&self) -> (usize, usize) {
+        ((self.grown as usize / 4).max(1), (self.acts as usize / 16 * 5).max(64))
     }
     pub(crate) fn cfg(&self) -> WCfg {
         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
@@ -553,13 +557,13 @@ impl<C: Sea> Waves<C> {
             return room;
         }
         let mut to = std::mem::take(&mut self.to);
-        let most = (self.how.grown as usize / 4).max(1);
+        let (most, most_acts) = self.how.stay();
         let k = self.sea.store();
         let n = k.count.nodes as usize;
         to.clear();
         to.resize(n, NONE);
-        // how many positions with lists lie under the root, by their lines
-        let mut with = vec![0u32; 1 << 12];
+        // how many positions with lists lie under the root, by their lines, and how much their turns take
+        let mut with = vec![(0usize, 0usize); 1 << 12];
         to[root] = 0;
         let by = first.map(|(x, turn)| (16 * (1 - x), turn as u32));
         for i in root + 1..n {
@@ -567,12 +571,13 @@ impl<C: Sea> Waves<C> {
             if d.grown == 0 || d.len == 0 || to[d.parent as usize] == NONE { continue; }
             if d.parent as usize == root && by.is_some_and(|(s, t)| d.pair >> s & 0xffff != t) { continue; }
             to[i] = 0;
-            with[(d.n as usize).min(4095)] += 1;
+            let w = &mut with[(d.n as usize).min(4095)];
+            *w = (w.0 + 1, w.1 + [0, 16].map(|s| (d.len >> s & 0xffff) as usize).iter().map(|l| l.div_ceil(ACT_STEP)).sum::<usize>());
         }
-        let (mut least, mut sum) = (4096, 1usize);
-        while least > 0 && sum + with[least - 1] as usize <= most {
+        let (mut least, mut sum) = (4096, (1usize, 0usize));
+        while least > 0 && sum.0 + with[least - 1].0 <= most && sum.1 + with[least - 1].1 <= most_acts {
             least -= 1;
-            sum += with[least] as usize;
+            sum = (sum.0 + with[least].0, sum.1 + with[least].1);
         }
         // (a position comes after the one before it, and has no more lines, so what stays hangs together; everything moves down)
         let (mut m, mut acts) = (0usize, 1usize);

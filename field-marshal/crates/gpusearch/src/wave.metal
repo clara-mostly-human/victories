@@ -115,5 +115,9 @@ kernel void w_back(SEA, device const float* out [[buffer(29)]], uint i [[thread_
     WAVE;
     wave_back(t, out, i);
 }
+kernel void w_up(SEA, uint i [[thread_position_in_grid]]) {
+    WAVE;
+    wave_up(t, i);
+}
 // next to nothing: see `gm_beat`
 kernel void w_beat(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i; }
