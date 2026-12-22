@@ -26,6 +26,18 @@ else
     fold='[ours, theirs]'
 fi
 echo "fn fold_of(c: &Ctx, ours: &[RawTurn], theirs: &[RawTurn], r: u32) -> Fold { Fold::new(c, $fold, r) }" >> target/audit/solver.rs
+# (the turns of the last tick as its tables take them, kept and made anew: none where they are `turns`)
+if grep -q '^fn last_turns' crates/bot/src/bin/grow3.rs; then
+    cat >> target/audit/solver.rs <<'R'
+pub fn audit_last(e: &Engine, s: &State, seat: usize) -> Option<(Vec<RawTurn>, u64, i32, bool)> {
+    Some(last_turns(e, s, seat, |l| (l.turns.to_vec(), l.digest, l.far, l.pushes)))
+}
+pub fn audit_list_key(e: &Engine, s: &State, seat: usize, r: u32) -> u128 { list_key(e, s, seat, r) }
+R
+else
+    echo 'pub fn audit_list_key(_: &Engine, _: &State, _: usize, _: u32) -> u128 { 0 }' >> target/audit/solver.rs
+    echo 'pub fn audit_last(_: &Engine, _: &State, _: usize) -> Option<(Vec<RawTurn>, u64, i32, bool)> { None }' >> target/audit/solver.rs
+fi
 if [ -n "$MINE" ]; then
     sed 's/^fn every_turn(/fn every_turn_own(/' target/audit/solver.rs > target/audit/t.rs && mv target/audit/t.rs target/audit/solver.rs
     cat >> target/audit/solver.rs <<'R'

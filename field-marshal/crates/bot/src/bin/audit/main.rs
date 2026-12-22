@@ -36,6 +36,8 @@
 //!       the solver's worth from both seats, a line each: run two builds on one seed, then compare
 //!   audit turns --list FILES.txt --r 5
 //!       a line for each list of turns the solver tries, to compare two builds on one seed
+//!   audit kept --list FILES.txt --r 8
+//!       the solver's lists as it keeps them by key, against the same made anew, with timers and tiles changed
 //!   audit what ...: the positions a run would take
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
@@ -431,6 +433,7 @@ fn main() {
             sc.spawn(|| {
                 // one a map, with its tables of flights
                 let mut kept: HashMap<usize, Plain<'static>> = HashMap::new();
+                let mut firsts: HashMap<usize, HashMap<u128, (Vec<RawTurn>, State, u32)>> = HashMap::new();
                 loop {
                 let j = next.fetch_add(1, Relaxed);
                 if j >= ats.as_ref().map_or(n, |l| l.len().min(n)) || (only.is_some() && j > 0) || t0.elapsed().as_secs_f64() > secs {
@@ -516,6 +519,7 @@ fn main() {
                     read_state(&std::fs::read_to_string(f).unwrap(), &mut q.s);
                     q.at = "from a file (made up)".into();
                 }
+                let first = firsts.entry(e as *const Engine as usize).or_default();
                 let p = kept.entry(e as *const Engine as usize).or_insert_with(|| {
                     let mut p = Plain::new(e, wide);
                     p.ticks = p.ticks.max(r as usize);
@@ -907,6 +911,70 @@ fn main() {
                                 println!("TURNS job {j} {} {} seat {} d{d} | {} {any:016x} | {one:016x}", q.at, e.map.name, seat + 1, l.len());
                             }
                         }
+                    }
+                    "kept" => {
+                        // lists kept under a key that leaves some of the position out: the same as made
+                        // anew? The position with other timers, and the other fighter elsewhere
+                        let (mut n, mut last) = (0, 0);
+                        for k in 0..60 {
+                            let mut s = q.s;
+                            if k > 0 {
+                                let timers = [0, 0, 0, 1, 2, 3, 5, 6, 9, 14];
+                                for f in &mut s.fighters {
+                                    (f.cd_move, f.cd_dash) = ([0, 0, 1, 2, 3][g.below(5)], timers[g.below(10)]);
+                                    for c in &mut f.cd_attack[..e.rules.attacks.len()] {
+                                        *c = timers[g.below(10)];
+                                    }
+                                    (f.state, f.state_end) = if g.below(6) == 0 { (FState::Stunned, s.tick + g.below(3) as i32) } else { (FState::Idle, 0) };
+                                }
+                                let a = s.fighters[0].pos;
+                                let far = [3, 9, 17, 27][g.below(4)];
+                                let b = [a[0] + g.below(far) as i32 - far as i32 / 2, a[1] + g.below(far) as i32 - far as i32 / 2];
+                                if b != a && b[0] >= 0 && b[1] >= 0 && b[0] < e.map.w && b[1] < e.map.h && !e.map.is_wall(b) {
+                                    s.fighters[1].pos = b;
+                                }
+                            }
+                            for seat in 0..2 {
+                                for d in 1..=r {
+                                    let [had, new] = solver::audit_kept(e, &s, seat, d);
+                                    n += 1;
+                                    let brief = |s: &State| format!("tick {} {:?}", s.tick, s.fighters.map(|f| (f.pos, f.state, f.state_end, f.cd_move, f.cd_dash, f.cd_attack)));
+                                    // (every list made under one key against the first, and what was kept)
+                                    let k = solver::audit_list_key(e, &s, seat, d);
+                                    let (one, from, at) = first.entry(k).or_insert_with(|| (new.clone(), s, d));
+                                    // (a shot that by the checker's own list can reach nothing is one more
+                                    // way to do nothing)
+                                    let shot = |t: &&RawTurn| matches!(t.attack, AttackIn::Named { target: TargetIn::Tile(_), .. });
+                                    let bare = |l: &[RawTurn]| l.iter().filter(|t| !shot(t)).copied().collect::<Vec<_>>();
+                                    let idle = |l: &[RawTurn], p: &mut Plain| bare(l) == bare(&new) && p.turns(&s, seat, d).iter().filter(shot).count() == 0;
+                                    if had != new && idle(&had, p) || k != 0 && *one != new && idle(one, p) {
+                                        count("different by shots that reach nothing", 1);
+                                    } else if had != new || k != 0 && *one != new {
+                                        count("DIFFERENT", 1);
+                                        let l = if *one != new { &*one } else { &had };
+                                        let only = |a: &[RawTurn], b: &[RawTurn]| a.iter().filter(|t| !b.contains(t)).take(6).map(|t| show(e, t)).collect::<Vec<_>>();
+                                        println!("DIFF one key, two lists of {} and {}: {} seat {} d{d}: {}\n  only there {:?}\n  only here {:?}\n  there: d{at} {}", l.len(), new.len(), q.at, seat + 1, brief(&s), only(l, &new), only(&new, l), brief(from));
+                                    }
+                                }
+                                let Some((had, _, far, pushes)) = solver::audit_last(e, &s, seat) else { continue };
+                                // by its own reckoning: no repulsor that cannot come next to the other
+                                let (me, you) = (&s.fighters[seat], &s.fighters[1 - seat]);
+                                let burst = |t: &RawTurn| matches!(t.attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Burst { .. }));
+                                let go = |t: &RawTurn| if let DirIn::Dir(d) = t.dash { (e.rules.dash_distance, d) } else if let DirIn::Dir(d) = t.mv { (1, d) } else { (0, 0) };
+                                let free = you.state == FState::Idle;
+                                let theirs = if free && you.cd_dash <= 0 { e.rules.dash_distance } else { (free && you.cd_move <= 0) as i32 };
+                                let [_, mut new] = solver::audit_kept(e, &s, seat, 1);
+                                let most = new.iter().map(|t| go(t).0).max().unwrap_or(0);
+                                new.retain(|t| !burst(t) || (0..=go(t).0).any(|k| { let v = victris_engine::geom::DIR_VEC[go(t).1 as usize]; cheb([me.pos[0] + k * v[0], me.pos[1] + k * v[1]], you.pos) <= theirs + 1 }));
+                                last += 1;
+                                if had != new || far < new.iter().map(|t| go(t).0).max().unwrap_or(0) || far > most || pushes != new.iter().any(burst) {
+                                    count("DIFFERENT", 1);
+                                    println!("DIFF last tick's list of {} kept, {} made, {far} {pushes}: {} seat {}: {s:?}", had.len(), new.len(), q.at, seat + 1);
+                                }
+                            }
+                        }
+                        count("lists the same or not", n);
+                        count("lists of the last tick the same or not", last);
                     }
                     "what" => println!("job {j} {} {}: {}", q.at, e.map.name, describe(e, &q.s)),
                     "kids" => {

@@ -39,6 +39,12 @@ pub fn audit_turns(e: &Engine, s: &State, seat: usize, r: u32) -> Vec<RawTurn> {
     turns(e, s, seat, r, &mut v);
     v
 }
+/// The list of turns as kept from an earlier position with the same key, and made anew.
+pub fn audit_kept(e: &Engine, s: &State, seat: usize, r: u32) -> [Vec<RawTurn>; 2] {
+    let mut new = Vec::new();
+    every_turn(e, s, seat, r, &mut new);
+    [audit_turns(e, s, seat, r), new]
+}
 pub fn audit_key(k: &Desk, s: &State, x: usize, r: u32) -> u128 {
     k.win.key(s, x, r).0
 }
