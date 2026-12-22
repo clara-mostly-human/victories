@@ -86,8 +86,9 @@ struct Flow {
     std::vector<uint> given;
     std::vector<uint> cuts;                     // the first position of every batch that has come back: the lists of a batch
                                                 // lie behind those of the batches before it in the same part
-    std::vector<uint> to;                       // (for `flow_keep`)
+    std::vector<uint> to, stay;                 // (for `flow_keep`: where each position goes, and those that stay)
     std::vector<std::array<uint, PARTS>> pasts; // (and there: before where in each part no list of each batch lies)
+    std::vector<std::array<uint, PARTS>> helds; // (and how much each batch's lists take in each part)
     std::vector<GAct> hold;
     std::vector<FlowLine> lines;
     std::vector<uint> room, ghosts;             // lines not in use; lines stopped
@@ -108,6 +109,7 @@ static inline bool flow_full(const Flow& f) {
     return f.n_nodes >= f.H.max_nodes || most + (size_t)(f.n_nodes - f.settled + 1) * 2 * TURNS_MAX > f.part;
 }
 static inline void fetch(const void* p) { __builtin_prefetch(p, 1, 3); }
+static inline void read_soon(const void* p) { __builtin_prefetch(p, 0, 3); }
 static inline void fetch_line(const void* p) {
     fetch(p);
 #ifndef __APPLE__
@@ -729,19 +731,29 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
     }
     // (a position has at least as many as the ones after it, so the way to one that stays, stays)
     uint least = flow_least(with, most);
-    for (uint i = from; i < n; i++) to[i] = i == from || (to[i] != NONE && to[i] >= least) ? m++ : NONE;
-    // are the batches' lists one behind the other in their parts?
+    std::vector<uint>& stay = f.stay;
+    if (stay.size() < n - from) stay.resize(f.H.max_nodes);
+    for (uint i = from; i < n; i++) {
+        bool on = i == from || (to[i] != NONE && to[i] >= least);
+        stay[m] = i;
+        to[i] = on ? m : NONE;
+        m += on;
+    }
+    auto room = [](const GNode& d, uint x) { return ((d.len >> (16 * x) & 0xffff) + LIST_STEP - 1) / LIST_STEP * LIST_STEP; };
+    // are the batches' lists one behind the other in their parts? and how much is there of each batch
     f.cuts.push_back(n);
-    std::array<uint, PARTS> at, held;
+    std::array<uint, PARTS> at;
     for (uint p = 0; p < PARTS; p++) at[p] = flow_part(f, p);
     std::array<uint, PARTS> past = at;
     f.pasts.clear();
+    f.helds.clear();
+    uint s = 1;  // (the root's lists have their own place)
     for (size_t c = 0; c + 1 < f.cuts.size(); c++) {
-        std::array<uint, PARTS> next = past;
-        f.pasts.push_back(past);
-        for (uint i = f.cuts[c] > from ? f.cuts[c] : from + 1; i < f.cuts[c + 1]; i++) {
-            const GNode& d = f.nodes[i];
-            if (to[i] == NONE) continue;
+        std::array<uint, PARTS> next = past, held;
+        held.fill(0);
+        for (; s < m && stay[s] < f.cuts[c + 1]; s++) {
+            if (s + 12 < m) fetch(f.nodes + stay[s + 12]);
+            const GNode& d = f.nodes[stay[s]];
             bool amiss = to[d.parent] == NONE;
             for (uint x = 0; x < 2; x++) {
                 uint len = d.len >> (16 * x) & 0xffff, p = d.acts[x] / f.part;
@@ -751,17 +763,20 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
                     return false;
                 }
                 next[p] = std::max(next[p], d.acts[x] + len);
+                held[p] += room(d, x);
             }
         }
+        f.pasts.push_back(past);
+        f.helds.push_back(held);
         past = next;
     }
-    auto room = [](const GNode& d, uint x) { return ((d.len >> (16 * x) & 0xffff) + LIST_STEP - 1) / LIST_STEP * LIST_STEP; };
+    GNode top = f.nodes[from];
+    top.parent = NONE;
+    f.nodes[0] = top;
+    f.pos[0] = f.pos[from];
+    s = 1;
     for (size_t c = 0; c + 1 < f.cuts.size(); c++) {
-        uint i0 = f.cuts[c] > from ? f.cuts[c] : from, i1 = f.cuts[c + 1];
-        held.fill(0);
-        for (uint i = i0; i < i1; i++)
-            if (to[i] != NONE && i != from)
-                for (uint x = 0; x < 2; x++) held[f.nodes[i].acts[x] / f.part] += room(f.nodes[i], x);
+        const std::array<uint, PARTS>& held = f.helds[c];
         // Straight to their new place, unless that reaches into where this batch's own lie now.
         GAct* out[PARTS];
         std::array<uint, PARTS> start = at;
@@ -775,29 +790,29 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
             out[p] = straight ? f.acts + at[p] : f.hold.data() + aside;
             if (!straight) aside += held[p];
         }
-        for (uint i = i0; i < i1; i++) {
-            if (i + 6 < i1 && to[i + 6] != NONE) {
-                const GNode& t = f.nodes[i + 6];
-                fetch(f.pos + i + 6);
+        for (; s < m && stay[s] < f.cuts[c + 1]; s++) {
+            // (often only one position in five stays, so the next ones lie far apart)
+            if (s + 32 < m) read_soon(f.nodes + stay[s + 32]);
+            if (s + 16 < m) {
+                const GNode& t = f.nodes[stay[s + 16]];
+                read_soon(f.pos + stay[s + 16]);
+                read_soon((const char*)(f.pos + stay[s + 16] + 1) - 1);
                 for (uint x = 0; x < 2; x++)
-                    for (uint k = 0; k < room(t, x); k += LIST_STEP) fetch(f.acts + t.acts[x] + k);
+                    for (uint k = 0; k < room(t, x); k += LIST_STEP) read_soon(f.acts + t.acts[x] + k);
             }
-            if (to[i] == NONE) continue;
-            GNode d = f.nodes[i];
-            if (i != from) {
-                d.parent = to[d.parent];
-                for (uint x = 0; x < 2; x++) {
-                    uint r = room(d, x), p = d.acts[x] / f.part;
-                    if (r == 0) continue;
-                    memcpy((void*)(out[p] + (at[p] - start[p])), (const void*)(f.acts + d.acts[x]), r * sizeof(GAct));
-                    d.acts[x] = at[p];
-                    at[p] += r;
-                }
-            } else {
-                d.parent = NONE;
+            GNode d = f.nodes[stay[s]];
+            d.parent = to[d.parent];
+            for (uint x = 0; x < 2; x++) {
+                uint r = room(d, x), p = d.acts[x] / f.part;
+                if (r == 0) continue;
+                const GAct* a = f.acts + d.acts[x];
+                GAct* b = out[p] + (at[p] - start[p]);
+                for (uint k = 0; k < r; k += LIST_STEP) memcpy((void*)(b + k), (const void*)(a + k), LIST_STEP * sizeof(GAct));
+                d.acts[x] = at[p];
+                at[p] += r;
             }
-            f.nodes[to[i]] = d;
-            f.pos[to[i]] = f.pos[i];
+            f.nodes[s] = d;
+            f.pos[s] = f.pos[stay[s]];
         }
         for (uint p = 0; p < PARTS; p++)
             if (held[p] > 0 && out[p] != f.acts + start[p]) memcpy((void*)(f.acts + start[p]), (const void*)out[p], held[p] * sizeof(GAct));
