@@ -14,7 +14,10 @@
 //!     tiles, so the shot is a target, not a direction.
 //!   - a position met twice is solved once: all of it is compared but the ids, the damage
 //!     tally, timers past the last tick, and shots by the same tiles as above.
-//!   - frost thrown with 3 ticks or fewer left is left out (`frost` checks that it does nothing).
+//!   - frost thrown with 3 ticks or fewer left is left out (`frost` checks that it does nothing);
+//!     with 4 to 6 it only slows, and two targets are one turn when they cover the same tiles of
+//!     those the other can step from in time to feel it, and are refused from the same tiles.
+//! Up to 6 ticks: the blast in the 7th is not in the lists.
 
 use std::collections::{HashMap, HashSet};
 use victris_engine::geom::{ray_point, sub_to_tile, Ray, P};
@@ -354,6 +357,39 @@ impl<'a> Plain<'a> {
         l
     }
 
+    /// The targets for frost worth telling apart after move `m` with 4 to 6 ticks left. It makes
+    /// a step begun inside it (from the tick after the throw) cost 2 ticks more, which shows when
+    /// another step could still come after: a step in tick k, the next in k + 2 at the soonest.
+    fn frosts(&mut self, s: &State, i: usize, m: RawTurn, r: u32) -> Vec<P> {
+        assert!((4..=6).contains(&r));
+        let AttackKind::Area { range, radius, .. } = self.e.rules.attacks[self.arms.frost].kind else { unreachable!() };
+        let mut from: Vec<P> = self.launches(s, i, m).iter().map(|q| q.0).collect();
+        from.sort();
+        from.dedup();
+        let (map, you) = (&self.e.map, s.fighters[1 - i].pos);
+        // the farthest it can stand from where it is when it begins that step: what it did up to
+        // the tick before (a dash of that very tick counts here)
+        let k = r as i32 - 4;
+        let dash = if s.fighters[1 - i].cd_dash == k { self.e.rules.dash_distance } else { 0 };
+        let far = self.reach(s, 1 - i, k, true) + dash;
+        let mut seen = HashSet::new();
+        let mut l = Vec::new();
+        for y in 0..map.h {
+            for x in 0..map.w {
+                let t = [x, y];
+                if map.is_wall(t) {
+                    continue;
+                }
+                let sees: Vec<bool> = from.iter().map(|f| *f != t && cheb(*f, t) <= range.min(self.e.rules.sight_radius) && map.has_line_of_sight(*f, t)).collect();
+                let on: Vec<P> = (-radius..=radius).flat_map(|b| (-radius..=radius).map(move |a| [x + a, y + b])).filter(|q| cheb(*q, you) <= far && map.in_blast(t, radius, *q)).collect();
+                if sees.contains(&true) && !on.is_empty() && seen.insert((sees, on)) {
+                    l.push(t);
+                }
+            }
+        }
+        l
+    }
+
     /// Every turn fighter `i` has that can change anything within `r` ticks.
     pub fn turns(&mut self, s: &State, i: usize, r: u32) -> Vec<RawTurn> {
         let mut v = Vec::new();
@@ -361,6 +397,7 @@ impl<'a> Plain<'a> {
             return vec![RawTurn::IDLE];
         }
         let (gun, burst) = (self.ready(s, i, self.arms.gun), self.ready(s, i, self.arms.burst));
+        let frost = r > 3 && self.ready(s, i, self.arms.frost);
         for m in self.moves(s, i) {
             v.push(m);
             if burst {
@@ -369,6 +406,11 @@ impl<'a> Plain<'a> {
             if gun {
                 for t in self.targets(s, i, m, r).iter() {
                     v.push(m.with_attack(self.arms.gun as u8, *t));
+                }
+            }
+            if frost {
+                for t in self.frosts(s, i, m, r) {
+                    v.push(m.with_attack(self.arms.frost as u8, t));
                 }
             }
         }

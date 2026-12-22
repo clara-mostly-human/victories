@@ -23,7 +23,7 @@ R
 fi
 # on a branch without the checker's entry in Cargo.toml, add it
 grep -q '^audit = \[\]' crates/bot/Cargo.toml || {
-    sed 's/^\[features\]$/[features]\naudit = []/' crates/bot/Cargo.toml > target/audit/c.toml && cp target/audit/c.toml crates/bot/Cargo.toml
+    awk '{ print } /^\[features\]$/ { print "audit = []" }' crates/bot/Cargo.toml > target/audit/c.toml && cp target/audit/c.toml crates/bot/Cargo.toml
     printf '\n[[bin]]\nname = "audit"\npath = "src/bin/audit/main.rs"\nrequired-features = ["audit"]\n' >> crates/bot/Cargo.toml
 }
 cargo build --release -p marshal --features audit --bin audit
