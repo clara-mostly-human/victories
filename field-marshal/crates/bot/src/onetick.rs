@@ -293,8 +293,8 @@ pub struct Tick {
     /// of theirs
     hp: Vec<[i32; 2]>,
     /// what our turn takes from each of their bodies, and theirs from each of ours
-    ta: Vec<i32>,
-    tb: Vec<i32>,
+    pub(crate) ta: Vec<i32>,
+    pub(crate) tb: Vec<i32>,
     here: i32,
     /// the engine ticks it took
     pub steps: u64,

@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define NSLOTS 8
 #define NBUF 13
@@ -169,7 +170,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 #define NBUF2 48
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31); }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47; }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -261,11 +262,59 @@ int vlast_wrap(void* p, int which, void* at, size_t bytes) {
     return 0;
 }
 
+// With VLAST_PROF set: each kernel as a batch of its own, and how long each took in all.
+static double prof_ms[64];
+static uint64_t prof_runs[64];
+void vlast_prof(double* ms, uint64_t* runs) {
+    memcpy(ms, prof_ms, sizeof prof_ms);
+    memcpy(runs, prof_runs, sizeof prof_runs);
+}
+static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
+    VLast* g = (__bridge VLast*)p;
+    id<MTLBuffer> at[31];
+    for (int w = 0; w < 31; w++) {
+        int s = shared_buf2(w) ? 0 : slot;
+        if (!g->bufs[s][w]) vlast_buf(p, slot, w, 16);
+        at[w] = g->bufs[s][w];
+    }
+    for (int k = 0; k < runs; k++) {
+        uint32_t which = what[2 * k], n = what[2 * k + 1];
+        if (n == 0) continue;
+        if (which >> 31) {
+            int s = shared_buf2(n) ? 0 : slot;
+            if (!g->bufs[s][n]) vlast_buf(p, slot, n, 16);
+            at[which & 0xFF] = g->bufs[s][n];
+            continue;
+        }
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
+        id<MTLComputePipelineState> pso = g->psos[which];
+        [enc setComputePipelineState:pso];
+        if (n >> 24 == 0xFF) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:g->bufs[slot][26] indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
+            [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        prof_ms[which & 63] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        prof_runs[which & 63]++;
+        g->pending[slot] = cb;
+    }
+    return 0;
+}
+
 // Runs `runs` kernels one after another, each given as its number and its threads; returns at once.
 int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
     if (slot < 0 || slot >= NSLOTS || g->pending[slot]) return -1;
+    static int prof = -1;
+    if (prof < 0) prof = getenv("VLAST_PROF") != NULL;
     @autoreleasepool {
+        if (prof) return one_by_one(p, slot, what, runs);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (int w = 0; w < 31; w++) {

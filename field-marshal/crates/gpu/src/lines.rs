@@ -148,7 +148,7 @@ pub struct Miss {
     pub val: i16,
 }
 /// a miss: not a last tick; worked out in the same trip; so, but for a game neither side has a
-/// sure turn in; or it could not be (`LastGpu::send_games` can)
+/// sure turn in; or it could not be, and is the CPU's
 pub const OPEN: u16 = 0;
 pub const SURE: u16 = 1;
 pub const MIXED: u16 = 2;
@@ -298,7 +298,7 @@ impl LastGpu {
         self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, keys_only as u32]);
         let stands = self.buf_of::<u32>(slot, B_STANDS, n as usize);
         let to_play = self.buf_of::<u32>(slot, B_TO_PLAY, n as usize);
-        let count = self.buf_of::<u32>(slot, B_COUNT, 32);
+        let count = self.buf_of::<u32>(slot, B_COUNT, 64);
         count.fill(0);
         let mut runs = Vec::new();
         if fold {

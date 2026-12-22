@@ -3706,7 +3706,6 @@ fn main() {
                     least: num("--mill-least", 65536.0) as usize,
                     misses: num("--mill-misses", 32768.0) as usize,
                     fold: num("--mill-fold", 1.0) > 0.0,
-                    chain: num("--mill-chain", 1.0) > 0.0,
                     stack: plan.stack,
                 };
                 let one = |e: &'static Engine, s: &State, x: usize| {
@@ -3741,8 +3740,11 @@ fn main() {
                     marshal::mill::run(&p, &hooks, &|pause| work(Some(Wait::Mill(pause)))).expect("the GPU's solver stopped")
                 });
                 let wall = t0.elapsed().as_secs_f64();
+                for (k, ms, runs) in victris_gpu::last::by_kernel() {
+                    eprintln!("{k:>14} {ms:9.1} ms {runs:6} runs");
+                }
                 eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms,
-                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
+                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "forgot": r.forgot, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
                     "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));
             }
         } else if feeds {

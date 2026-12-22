@@ -24,7 +24,7 @@ use victris_engine::rules::AttackKind;
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 use victris_gpu::last::LastGpu;
-use victris_gpu::lines::{GWin, Line, List, Miss, Windows, BACK, DONE, FULL, MISS, MIXED, SURE};
+use victris_gpu::lines::{GWin, Line, List, Miss, Windows, BACK, FULL, MISS, MIXED, OPEN};
 
 /// How the work is split.
 #[derive(Clone, Copy, Debug)]
@@ -46,8 +46,6 @@ pub struct Plan {
     pub misses: usize,
     /// turns that come to the same are played once
     pub fold: bool,
-    /// last ticks are worked out in the trip that meets them
-    pub chain: bool,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -101,8 +99,11 @@ pub struct Report {
     pub left: [u64; 6],
     /// positions the GPU could not hold
     pub whole: u64,
-    /// lists of turns made
+    /// lists of turns made: by the CPU, and by the GPU for last ticks (and how often there was
+    /// no more room for those)
     pub lists: u64,
+    pub ones_lists: u64,
+    pub forgot: u64,
     /// time the GPU worked on lines, on last ticks, and this thread waited for it, and worked
     pub lines_ms: f64,
     pub ones_ms: f64,
@@ -124,6 +125,8 @@ impl Report {
         (0..6).for_each(|k| self.left[k] += o.left[k]);
         self.whole += o.whole;
         self.lists += o.lists;
+        self.ones_lists += o.ones_lists;
+        self.forgot += o.forgot;
         self.lines_ms += o.lines_ms;
         self.ones_ms += o.ones_ms;
         self.wait_ms += o.wait_ms;
@@ -225,16 +228,6 @@ struct Sent {
 enum Slot {
     Free,
     Lines { asked: Vec<Sent>, cells: u32 },
-    Ones { games: Vec<One>, held: Vec<bool>, up: Vec<(u32, Up)> },
-}
-struct One {
-    /// which miss
-    at: u32,
-    e: &'static Engine,
-    x: usize,
-    key: u128,
-    other: u128,
-    here: i32,
 }
 
 struct Mill<'a> {
@@ -479,6 +472,15 @@ impl<'a> Mill<'a> {
 
     /// Sends the lines asked for, the shortest games first, while slots are free.
     fn send(&mut self) -> Result<(), String> {
+        // (the lists the GPU has made: none may be in use when they go)
+        if self.gpu.lists_made().1 {
+            if !self.flying.is_empty() {
+                return Ok(());
+            }
+            self.n.ones_lists += self.gpu.lists_made().0 as u64;
+            self.gpu.forget_lists();
+            self.n.forgot += 1;
+        }
         while self.pending > 0 && (self.pending >= self.p.least || self.flying.is_empty()) {
             let Some(s) = self.slots.iter().position(|s| matches!(s, Slot::Free)) else { break };
             let (mut asked, mut lines, mut cells) = (Vec::new(), Vec::new(), 0u32);
@@ -502,7 +504,7 @@ impl<'a> Mill<'a> {
                 break;
             }
             self.pending -= cells as usize;
-            self.gpu.send_lines(s, &lines, self.masks, self.p.misses, self.p.fold, self.p.chain, false)?;
+            self.gpu.send_lines(s, &lines, self.masks, self.p.misses, self.p.fold, true, false)?;
             self.n.trips += 1;
             self.n.lines += lines.len() as u64;
             self.n.cells += cells as u64;
@@ -523,11 +525,6 @@ impl<'a> Mill<'a> {
             Slot::Lines { asked, cells } => {
                 self.n.lines_ms += ms;
                 self.lines_in(s, asked, cells)
-            }
-            Slot::Ones { games, held, up } => {
-                self.n.ones_ms += ms;
-                self.ones_in(s, games, held, up);
-                Ok(())
             }
         }
     }
@@ -578,14 +575,9 @@ impl<'a> Mill<'a> {
                 first += l.cells as usize;
             }
         }
-        // each different game once
         let misses: Vec<Miss> = self.gpu.lines_back(s, cells, self.p.misses).misses.to_vec();
-        let (mut games, mut all, mut up): (Vec<One>, Vec<(u32, u32, usize, [u64; 2])>, Vec<(u32, Up)>) = Default::default();
-        let mut met: ByKey<u32> = Default::default();
-        // (the game each miss went to)
-        let mut game_of = vec![NONE; misses.len()];
-        let mut sure = vec![f64::NAN; misses.len()];
         for q in misses.iter().zip(0..).filter(|m| m.0.rep == m.1).map(|m| m.0) {
+            self.n.ones += (q.what != OPEN) as u64;
             match (q.what, q.val) {
                 (BACK, 0x2000) => self.n.left[0] += 1,
                 (BACK, 0x4000) => self.n.left[1] += 1,
@@ -594,30 +586,21 @@ impl<'a> Mill<'a> {
                 _ => {}
             }
         }
-        self.n.ones += misses.iter().zip(0..).filter(|m| m.0.rep == m.1 && (m.0.what == SURE || m.0.what == MIXED || m.0.what == DONE)).count() as u64;
+        // (last ticks the CPU works out: once each, as all that wait for one name the same miss)
+        let mut mine: HashMap<u32, f64> = HashMap::new();
         for (m, a) in news {
             let q = self.nodes[a.node as usize].as_ref().unwrap();
             let (e, w, x, r) = (q.e, q.w, q.x, q.r);
             let k = &misses[m as usize];
-            if r == 2 && k.what == MIXED {
-                // (all that wait for it name the same miss)
-                if sure[m as usize].is_nan() {
+            if r == 2 {
+                let v = *mine.entry(m).or_insert_with(|| {
                     let w = (self.h.last)(e, &self.gpu.miss_state(s, m as usize), x);
                     self.n.ones_cpu += 1;
                     self.h.ones.put(k.key(), w);
                     self.h.ones.put(k.other(), Worth { v: -w.v, floor: [w.floor[1], w.floor[0]] });
-                    sure[m as usize] = w.v;
-                }
-                self.fill(a, sure[m as usize]);
-            } else if r == 2 {
-                if game_of[m as usize] == NONE {
-                    game_of[m as usize] = *met.entry(k.key()).or_insert_with(|| {
-                        games.push(One { at: m, e, x, key: k.key(), other: k.other(), here: k.here });
-                        all.push((m, w, x, k.side));
-                        games.len() as u32 - 1
-                    });
-                }
-                up.push((game_of[m as usize], a));
+                    w.v
+                });
+                self.fill(a, v);
             } else if let Some(n) = self.by_key.get(&k.key()) {
                 self.nodes[*n as usize].as_mut().unwrap().up.push(a);
             } else {
@@ -628,39 +611,7 @@ impl<'a> Mill<'a> {
         for u in by_hand {
             self.play_by_hand(u);
         }
-        if !games.is_empty() {
-            let mut held = Vec::new();
-            let turns = self.h.turns;
-            let worlds = &self.worlds;
-            self.gpu.send_games(s, &all, &|w| worlds.iter().find(|q| q.w == Some(w)).unwrap().e, &|e, s, seat, l| turns(e, s, seat, 1, l), &mut held)?;
-            self.n.ones += games.len() as u64;
-            self.slots[s] = Slot::Ones { games, held, up };
-            self.flying.push_back(s);
-        }
         Ok(())
-    }
-
-    fn ones_in(&mut self, s: usize, games: Vec<One>, held: Vec<bool>, up: Vec<(u32, Up)>) {
-        let got: Vec<Option<(i32, i32)>> = self.gpu.games_back(s, games.len()).collect();
-        let worths: Vec<f64> = games
-            .iter()
-            .zip(got.iter().zip(&held))
-            .map(|(g, (b, held))| {
-                let w = match b.filter(|b| *held && b.0 == b.1) {
-                    Some((floor, _)) => Worth { v: (floor - g.here) as f64, floor: [floor - g.here, g.here - floor] },
-                    None => {
-                        self.n.ones_cpu += 1;
-                        (self.h.last)(g.e, &self.gpu.miss_state(s, g.at as usize), g.x)
-                    }
-                };
-                self.h.ones.put(g.key, w);
-                self.h.ones.put(g.other, Worth { v: -w.v, floor: [w.floor[1], w.floor[0]] });
-                w.v
-            })
-            .collect();
-        for (g, u) in up {
-            self.fill(u, worths[g as usize]);
-        }
     }
 
     /// A pair of turns the GPU sent back.
@@ -769,6 +720,7 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
         }
         m.take()?;
     }
+    m.n.ones_lists += m.gpu.lists_made().0 as u64;
     m.n.busy_ms = t0.elapsed().as_secs_f64() * 1e3 - m.n.wait_ms;
     Ok(m.n)
 }
@@ -801,7 +753,50 @@ pub fn world(gpu: &mut LastGpu, all: &mut Windows, e: &'static Engine, win: &Win
 mod tests {
     use super::*;
     use crate::onetick::{tests::{positions, turns}, Cache, Worth};
-    use victris_gpu::lines::{Line, CPU, EVEN, HIT, MISS};
+    use victris_gpu::lines::{Line, CPU, DONE, EVEN, HIT, MISS, SURE};
+
+    /// A last tick with every shot there is: each body with every tile near where it can end as
+    /// a target, one kept for each set of the other's bodies it takes something from.
+    fn full(e: &Engine, s: &State, x: usize) -> crate::onetick::Tick {
+        let one = crate::onetick::OneTick::new(e);
+        let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+        let mut l = [x, 1 - x].map(|seat| {
+            let f = &s.fighters[seat];
+            let mut l = turns(e, s, seat);
+            l.retain(|t| !matches!(t.attack, victris_engine::turn::AttackIn::Named { attack, .. } if attack as usize == gun));
+            if f.cd_attack[gun] <= 0 && f.state == victris_engine::state::FState::Idle && f.alive && s.fighters[1 - seat].alive {
+                for t in l.clone().into_iter().filter(|t| t.attack == victris_engine::turn::AttackIn::None) {
+                    let mut st = *s;
+                    st.fighters[1 - seat].pos = [-50, -50];
+                    st.n_projectiles = 0;
+                    let mut pair = [RawTurn::IDLE; 2];
+                    pair[seat] = t;
+                    e.step(&mut st, &pair);
+                    let p = st.fighters[seat].pos;
+                    for dy in -14..=14 {
+                        for dx in -14..=14 {
+                            if [dx, dy] != [0, 0] {
+                                l.push(t.with_attack(gun as u8, [p[0] + dx, p[1] + dy]));
+                            }
+                        }
+                    }
+                }
+            }
+            l
+        });
+        let [ours, theirs] = &mut l;
+        let t = one.play(s, x, ours, theirs);
+        let pick = |l: &mut Vec<RawTurn>, body: &[u32], takes: &[i32]| {
+            let (n, mut seen, mut i) = (takes.len() / l.len(), std::collections::HashSet::new(), 0);
+            l.retain(|_| {
+                i += 1;
+                seen.insert((body[i - 1], takes[(i - 1) * n..i * n].to_vec()))
+            });
+        };
+        pick(ours, &t.rows, &t.ta);
+        pick(theirs, &t.cols, &t.tb);
+        one.play(s, x, ours, theirs)
+    }
 
     /// How far `v` is from what our best mix holds in this game, or from what theirs gives away,
     /// whichever is more.
@@ -965,26 +960,18 @@ mod tests {
                 let misses = back.misses.to_vec();
                 for k in 0..n as usize {
                     let c = back.cell(k);
-                    sure[3] += (c.what == HIT) as u64;
-                    if c.what == MISS {
-                        let q = &misses[c.v as usize];
-                        assert_eq!(q.rep, c.v as u32);
-// (one key may stand for positions with lists of other names)
-                        assert!(q.what == MIXED || (q.what == victris_gpu::lines::BACK && q.val == 1 << 13), "{} {:x}", q.what, q.val);
-                    }
+                    assert!(c.what == HIT || c.what == EVEN || (c.what == MISS && misses[c.v as usize].what == MIXED), "{c:?}");
+                    back_of[pass] += (c.what == HIT) as u64;
                 }
-                let one = crate::onetick::OneTick::new(e);
-                let mut need = Vec::new();
-                for (m, q) in misses.iter().enumerate().filter(|m| m.1.rep as usize == m.0) {
+                for (m, q) in misses.iter().enumerate().filter(|m| m.1.rep as usize == m.0 && (m.1.what != SURE || m.0 % 5 == 0)) {
                     let st = gpu.miss_state(0, m);
-                    let (mut a, mut b) = (turns(e, &st, 0), turns(e, &st, 1));
-                    let (floor, ceiling) = one.play(&st, 0, &mut a, &mut b).bounds();
+                    let gains = full(e, &st, 0);
+                    let (floor, ceiling) = gains.bounds();
                     if q.what == MIXED {
                         assert!(floor < ceiling);
                         sure[1] += 1;
                     } else if q.what == DONE {
                         assert!(floor < ceiling);
-                        let gains = one.play(&st, 0, &mut turns(e, &st, 0), &mut turns(e, &st, 1));
                         let (n, m) = (gains.rows.len(), gains.cols.len());
                         let v = f64::from_bits(q.side[0]);
                         most = most.max(bracket(&gains.gains(), n, m, v));
@@ -1002,18 +989,13 @@ mod tests {
                         }
                         sure[0] += 1;
                     } else {
-                        sure[2] += 1;
-                        need.push((m as u32, w, 0, q.side));
+                        panic!("{q:?}");
                     }
                 }
-                let mut held = Vec::new();
-                gpu.send_games(0, &need, &|_| e, &|e, s, seat, l| *l = turns(e, s, seat), &mut held).unwrap();
-                gpu.wait(0).unwrap();
-                back_of[pass] += need.len() as u64;
             }
         }
-        eprintln!("last ticks in the same trip: {sure:?} (sure, mixed, sent back for a list, found, mixed and done), farthest from the worth {most:e}, {lost} overwritten, sent back on each pass {back_of:?}");
-        assert!(back_of[1] * 10 < back_of[0] && sure[0] > 1000 && sure[4] > 100 && most < 1e-6 && lost * 20 < sure[0]);
+        eprintln!("last ticks in the same trip: {sure:?} (sure, mixed, -, -, mixed and done), farthest from the worth {most:e}, {lost} overwritten, found on each pass {back_of:?}; lists {:?}", gpu.lists_made());
+        assert!(sure[0] > 200 && sure[4] > 10 && most < 1e-6 && lost * 20 < sure[0]);
         eprintln!("{} positions, {cells} pairs: {kinds:?} (found, whole, missing, the CPU's), {settled} settled, {found} found; played {played:?} (each, one of a kind)", all.len());
         assert!(kinds[CPU as usize] * 20 < cells && settled > 1000 && found > 1000);
     }

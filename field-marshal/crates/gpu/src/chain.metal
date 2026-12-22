@@ -22,7 +22,7 @@ struct GSide {
     ulong a, b;  // bodies | their number << 32, turns | their number << 32
     ulong pad;
 };
-constant uint F_NO_LIST = 1u << 20, F_NO_ROOM = 1u << 21;
+constant uint F_NO_LIST = 1u << 20, F_NO_ROOM = 1u << 21, F_MANY = 1u << 12;
 constant ushort M_OPEN = 0, M_SURE = 1, M_MIXED = 2, M_BACK = 3, M_DONE = 4;
 
 inline void groups(device uint* g, uint n) {

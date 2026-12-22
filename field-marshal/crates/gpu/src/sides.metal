@@ -274,17 +274,20 @@ kernel void sides_put(device const GBounds* bounds [[buffer(14)]],
     device const GNeed& w = needs[gid];
     uint g = w.game & 0x7FFFFFFF;
     if (w.nb == 0 || atomic_load_explicit(&bounds[g].flags, memory_order_relaxed) != 0) return;
+    // (more shots than there is room for: a list of none says so)
     uint nt = w.nb;
+    bool much = false;
     for (int b = 0; b < SB; b++) {
         uint k = found[gid * SB + b];
-        if (k == 0xFFFFFFFF) return;
+        much = much || k == 0xFFFFFFFF;
         nt += k;
     }
+    if (much) nt = 0;
     uint at = atomic_fetch_add_explicit(&heads.turns, nt, memory_order_relaxed);
     if (at + nt > heads.cap_turns) return;
     uint to = at;
-    for (uint b = 0; b < w.nb; b++) turns[to++] = GTurn{(ushort)b, -1, 0, 0};
-    for (int b = 0; b < SB; b++) {
+    for (uint b = 0; !much && b < w.nb; b++) turns[to++] = GTurn{(ushort)b, -1, 0, 0};
+    for (int b = 0; !much && b < SB; b++) {
         uint k = found[gid * SB + b];
         for (uint h = 0; h < k; h++) turns[to++] = shots[(gid * SB + b) * SK + h];
     }
@@ -294,10 +297,11 @@ kernel void sides_put(device const GBounds* bounds [[buffer(14)]],
     atomic_fetch_add_explicit(&heads.sides, 1, memory_order_relaxed);
     for (int k = 0; k < 64; k++, slot++) {
         device GSideNew& s = sides[slot & n.side_mask];
+        // (a weak one may fail for nothing)
         uint was = 0;
-        // (a weak one may fail for nothing, and then the next slot does as well)
-        if (atomic_load_explicit(&s.taken, memory_order_relaxed) != 0) continue;
-        if (!atomic_compare_exchange_weak_explicit(&s.taken, &was, 1, memory_order_relaxed, memory_order_relaxed)) continue;
+        bool mine = false;
+        while (!mine && was == 0) mine = atomic_compare_exchange_weak_explicit(&s.taken, &was, 1, memory_order_relaxed, memory_order_relaxed);
+        if (!mine) continue;
         s.key = key ^ a ^ rotl(b, 29);
         s.a = a;
         s.b = b;

@@ -89,6 +89,10 @@ kernel void ones_turns(device GGame* games [[buffer(7)]],
             atomic_store_explicit(&bounds[gid].flags, F_NO_LIST, memory_order_relaxed);
             return;
         }
+        if (l.w == 0) {
+            atomic_store_explicit(&bounds[gid].flags, F_MANY, memory_order_relaxed);
+            return;
+        }
         // (the same bodies in the same order, wherever they are)
         q.bodies[z] = l.x;
         q.turns[z] = l.z;
@@ -168,6 +172,9 @@ kernel void cells_fill(device GCell* outs [[buffer(20)]],
     } else if (misses[rep].what == M_DONE) {
         o.v = misses[rep].side[0];
         o.what = C_HIT;
+    } else if (misses[rep].what == M_BACK && (misses[rep].val & 0x6000) != 0) {
+        // (asked again: by then most of the others are in the table)
+        o.what = C_FULL;
     } else {
         o.v = rep;
     }
