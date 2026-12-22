@@ -229,6 +229,7 @@ struct Ctx {
     TState s;
     thread int* hp_lost;
     thread int* slam;
+    thread int* took;   // packs each took by itself, and pushed onto one; what it had lost when it was; power, by itself
     uint flags;
     int n_in;
     // shots in the air as `GWay`s, and not in `s`: how many, and which still fly after the tick
@@ -246,7 +247,7 @@ struct Ctx {
     GFighter c##_f[2]; \
     GProj c##_p[TP]; \
     GArea c##_a[GA]; \
-    int c##_pads[2][NPADS], c##_lost[2], c##_slam[2]; \
+    int c##_pads[2][NPADS], c##_lost[2], c##_slam[2], c##_took[8]; \
     Ctx c; \
     c.s.f = c##_f; \
     c.s.p = c##_p; \
@@ -254,7 +255,8 @@ struct Ctx {
     c.s.pad_avail = c##_pads[0]; \
     c.s.pad_respawn = c##_pads[1]; \
     c.hp_lost = c##_lost; \
-    c.slam = c##_slam;
+    c.slam = c##_slam; \
+    c.took = c##_took;
 
 // ---------------------------------------------------------------- integer helpers
 
@@ -458,6 +460,8 @@ inline void take_pad(thread Ctx& c, int pi, int i, int tick, bool defer, thread 
     if (c.R->pad_kind[pi] == 0) {
         c.s.pad_respawn[pi] = tick + c.R->health_respawn;
         c.s.f[i].hp = imin_(c.R->max_hp, c.s.f[i].hp + c.R->health_amount);
+        c.took[defer ? 2 + i : i] += 1;
+        if (defer) c.took[4 + i] = c.hp_lost[i];
     } else {
         c.s.pad_respawn[pi] = tick + c.R->power_respawn;
         int until = tick + c.R->power_duration - 1;
@@ -471,6 +475,7 @@ inline void take_pad(thread Ctx& c, int pi, int i, int tick, bool defer, thread 
             n_later++;
         } else {
             grant_power(c, i, until);
+            c.took[6 + i] += 1;
         }
     }
 }

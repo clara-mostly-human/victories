@@ -9,9 +9,6 @@
 //   bounds: each turn's worst answer, and the best of those a side.
 // There is no limit on the shots a body may have. Up to 64 bodies a side (a bit each).
 
-// (where `Trip` in chain.metal keeps the number of pairs to play)
-constant uint N_HARD = 40;
-
 struct GGame {
     uint world_x;   // which map and rules, and our seat in bit 8
     uint ends;      // where this game's pairs of bodies start (ours by row)
@@ -28,11 +25,14 @@ struct GBody {
     uint code;     // the turn (`RawTurn::pack`)
     ushort bare;   // the same move without the repulsor
     ushort dash;
+    // (of the lists the GPU makes itself: the bodies of the other that some shot of this one hits, and how many
+    // shots it has)
+    uint any, shots;
 };
 struct GTurn {
     ushort body;
     short shot;    // which attack, -1 none
-    short ax, ay;  // the tile it is aimed at
+    short ax, ay;  // the tile it is aimed at (in the GPU's own lists the bodies of the other it hits, a bit each)
 };
 struct GEnd {
     short hp[2];   // ours, theirs: after the tick, before this tick's shots
@@ -45,7 +45,7 @@ struct GBounds {
     uint pad;
 };
 static_assert(sizeof(GGame) == 64, "GGame");
-static_assert(sizeof(GBody) == 8, "GBody");
+static_assert(sizeof(GBody) == 16, "GBody");
 static_assert(sizeof(GTurn) == 8, "GTurn");
 static_assert(sizeof(GEnd) == 12, "GEnd");
 static_assert(sizeof(GBounds) == 16, "GBounds");
@@ -98,66 +98,6 @@ inline void load_game(thread Ctx& c, constant GRules* worlds, device const uchar
     c.who = -1;
 }
 
-// Each body as if the other was not there.
-kernel void last_alone(constant GRules* worlds [[buffer(0)]],
-                       device const uchar* walls [[buffer(1)]],
-                       device const uchar* blocked [[buffer(2)]],
-                       device const uchar* los [[buffer(3)]],
-                       device const GState* states [[buffer(4)]],
-                       device const GSweep* sweeps [[buffer(5)]],
-                       device const GWay* flights [[buffer(6)]],
-                       device const GGame* games [[buffer(7)]],
-                       device const GBody* bodies [[buffer(8)]],
-                       device const uint* body_game [[buffer(12)]],
-                       device GAlone* alone [[buffer(13)]],
-                       uint gid [[thread_position_in_grid]]) {
-    uint g = body_game[gid];
-    if (g == 0xFFFFFFFF) return;
-    uint z = g >> 31;
-    device const GGame& q = games[g & 0x7FFFFFFF];
-    uint x = (q.world_x >> 8) & 1, i = z == 0 ? x : 1 - x;
-    device const GBody& b = bodies[q.bodies[z] + gid - q.any - (z == 0 ? 0 : q.nb[0])];
-    device const GState& in = states[q.state];
-    CTX(c)
-    load_game(c, worlds, walls, blocked, los, sweeps, flights, in, q.world_x & 127, q.state);
-    // (the repulsor moves only the other)
-    uint t[2];
-    t[i] = b.code & 255;
-    t[1 - i] = 0;
-    Turn t0 = decode(c, t[0]);
-    Turn t1 = decode(c, t[1]);
-    c.s.f[1 - i].px = -100;
-    c.s.f[1 - i].py = -100;
-    if (c.flags == 0) step(c, t0, t1, 0);
-    GAlone o;
-    thread const GFighter& f = c.s.f[i];
-    o.hp = (short)f.hp;
-    o.x = (char)f.px;
-    o.y = (char)f.py;
-    o.powered = in.f[i].power_until != NO_BUFF || f.power_until != NO_BUFF;
-    o.dash = (uchar)b.dash;
-    o.burst = b.code > 255;
-    bool hard = c.flags != 0;
-    for (int k = 0; k < 2; k++) hard = hard || in.f[k].alive == 0 || in.f[k].hp <= 0 || in.f[k].invulnerable != 0;
-    // (a buff it takes is the other's business only if a shot of its own is in the air)
-    bool flies = false;
-    for (int j = 0; j < c.n_ways; j++) flies = flies || c.ways[j].owner == (int)i;
-    o.pads = 0;
-    for (int k = 0; k < NPADS; k++) {
-        if (c.s.pad_avail[k] == in.pad_avail[k]) continue;
-        o.pads |= (uchar)(1u << k);
-        hard = hard || (c.R->pad_kind[k] != 0 && flies) || in.pad_avail[k] == 0;
-    }
-    int px = in.f[i].px, py = in.f[i].py, dx = f.px - px, dy = f.py - py, n = imax_(iabs_(dx), iabs_(dy));
-    o.hard = hard || !(dx == 0 || iabs_(dx) == n) || !(dy == 0 || iabs_(dy) == n);
-    o.sx = (char)px;
-    o.sy = (char)py;
-    o.dx = (char)(dx > 0 ? 1 : dx < 0 ? -1 : 0);
-    o.dy = (char)(dy > 0 ? 1 : dy < 0 ? -1 : 0);
-    o.n = (uchar)n;
-    alone[gid] = o;
-}
-
 // Is one of them in the other's way? Two dashes go tile by tile at the same time, and so do two
 // steps; a dash comes before a step, and somebody who stays is there all the while.
 inline bool meet(GAlone a, GAlone b) {
@@ -179,35 +119,6 @@ inline bool meet(GAlone a, GAlone b) {
     return m;
 }
 
-// Every pair: put together from the two, or on the list of those to play.
-kernel void last_pairs(device const GGame* games [[buffer(7)]],
-                       device const uint* pair_game [[buffer(10)]],
-                       device GEnd* ends [[buffer(11)]],
-                       device const GAlone* alone [[buffer(13)]],
-                       device uint* hard [[buffer(15)]],
-                       device atomic_uint* n_hard [[buffer(26)]],
-                       uint gid [[thread_position_in_grid]]) {
-    uint g = pair_game[gid];
-    if (g == 0xFFFFFFFF) return;
-    device const GGame& q = games[g];
-    uint at = gid - q.ends;
-    GAlone a = alone[q.any + at / q.nb[1]], b = alone[q.any + q.nb[0] + at % q.nb[1]];
-    bool touch = cheb(a.x, a.y, b.x, b.y) == 1 && ((a.burst && !b.dash) || (b.burst && !a.dash));
-    if (a.hard || b.hard || touch || (a.pads & b.pads) != 0 || meet(a, b)) {
-        hard[atomic_fetch_add_explicit(&n_hard[N_HARD], 1, memory_order_relaxed)] = gid;
-        return;
-    }
-    GEnd o;
-    o.hp[0] = a.hp;
-    o.hp[1] = b.hp;
-    o.at[0] = a.x;
-    o.at[1] = a.y;
-    o.at[2] = b.x;
-    o.at[3] = b.y;
-    o.powered = (uint)a.powered | (uint)b.powered << 1;
-    ends[gid] = o;
-}
-
 kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
                         device const uchar* walls [[buffer(1)]],
                         device const uchar* blocked [[buffer(2)]],
@@ -220,15 +131,7 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
                         device const uint* pair_game [[buffer(10)]],
                         device GEnd* ends [[buffer(11)]],
                         device GBounds* bounds [[buffer(14)]],
-                        device const uint* hard [[buffer(15)]],
-                        device const uint* counts [[buffer(26)]],
-                        uint tid [[thread_position_in_grid]]) {
-    // (only those on the list, when there is one)
-    uint gid = tid;
-    if (counts[N_HARD + 7] != 0) {
-        if (tid >= counts[N_HARD]) return;
-        gid = hard[tid];
-    }
+                        uint gid [[thread_position_in_grid]]) {
     uint g = pair_game[gid];
     if (g == 0xFFFFFFFF) return;
     device const GGame& q = games[g];

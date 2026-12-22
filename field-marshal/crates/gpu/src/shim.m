@@ -171,7 +171,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 #define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86) || (w >= 88 && w <= 90); }
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55) || (w >= 63 && w <= 76) || (w >= 82 && w <= 86) || (w >= 88 && w <= 90) || w == 93 || w == 94; }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -345,6 +345,63 @@ static void dump(id<MTLBuffer> __strong* at, uint32_t which, uint32_t n, id<MTLB
     fclose(f);
     fprintf(stderr, "dumped kernel %u, %u\n", which, has);
 }
+// VLAST_TAKE=LEAST:SKIP:FOLDER,..., with VLAST_PROF: all that the last ticks of a trip work on, as it is before
+// the first of their kernels (`miss_groups`) in a trip with so many misses, for `accel/src/replay.m`.
+static void take(VLast* g, int slot, id<MTLBuffer> __strong* at, const uint32_t* what, int runs, NSUInteger miss, NSUInteger fill) {
+    static int asked = -1, done[8];
+    static unsigned least[8], skip[8];
+    static char all[8][512];
+    if (asked < 0) {
+        asked = 0;
+        const char* e = getenv("VLAST_TAKE");
+        while (e && asked < 8 && sscanf(e, "%u:%u:%500[^,]", &least[asked], &skip[asked], all[asked]) == 3) {
+            asked++;
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+    }
+    if (what[0] != miss) return;
+    int i = 0;
+    uint32_t has = *(const uint32_t*)at[26].contents;
+    while (i < asked && done[i]) i++;
+    if (i == asked || has < least[i] || skip[i]-- > 0) return;
+    done[i] = 1;
+    char name[600];
+    snprintf(name, sizeof name, "%s/what.txt", all[i]);
+    FILE* f = fopen(name, "w");
+    if (!f) return;
+    char need[NBUF2 + 1000] = {0};
+    for (int w = 0; w < 31; w++) {
+        for (int b = 0; b < NBUF2; b++) {
+            if (g->bufs[shared_buf2(b) ? 0 : slot][b] == at[w]) {
+                fprintf(f, "%u %d\n", 1u << 31 | w, b);
+                need[b] = 1;
+                break;
+            }
+        }
+    }
+    for (int k = 0; k < runs; k++) {
+        fprintf(f, "%u %u\n", what[2 * k], what[2 * k + 1]);
+        if (what[2 * k] >> 31) need[what[2 * k + 1]] = 1;
+        if (what[2 * k] == fill) break;
+    }
+    fclose(f);
+    for (int b = 0; b < NBUF2; b++) {
+        id<MTLBuffer> m = need[b] ? g->bufs[shared_buf2(b) ? 0 : slot][b] : nil;
+        if (!m) continue;
+        snprintf(name, sizeof name, "%s/b%02d.bin", all[i], b);
+        f = fopen(name, "wb");
+        if (!f) return;
+        // (what is nothing at the end is left out: its length goes first)
+        const uint64_t* v = m.contents;
+        uint64_t len = m.length, n = len / 8;
+        while (n > 0 && v[n - 1] == 0) n--;
+        fwrite(&len, 8, 1, f);
+        fwrite(v, 8, n, f);
+        fclose(f);
+    }
+    fprintf(stderr, "took a trip with %u misses\n", has);
+}
 static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
     id<MTLBuffer> at[31];
@@ -363,6 +420,7 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
             continue;
         }
         dump(at, which, n, g->bufs[slot][26]);
+        take(g, slot, at, what + 2 * k, runs - k, 9, 27);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
@@ -395,6 +453,88 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     return 0;
 }
 
+// The same in one batch, by the GPU's own clock at both ends of each kernel. As a batch of its own a kernel that has
+// nothing to do, or little, still shows 40 to 250 us: what it takes to start one, which a trip pays once.
+static int by_clock(void* p, int slot, const uint32_t* what, int runs) {
+    VLast* g = (__bridge VLast*)p;
+    static id<MTLCounterSampleBuffer> marks = nil;
+    enum { MARKS = 4096 };
+    if (!marks) {
+        for (id<MTLCounterSet> c in g.dev.counterSets) {
+            if (![c.name isEqualToString:MTLCommonCounterSetTimestamp]) continue;
+            MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
+            d.counterSet = c;
+            d.storageMode = MTLStorageModeShared;
+            d.sampleCount = MARKS;
+            marks = [g.dev newCounterSampleBufferWithDescriptor:d error:nil];
+        }
+        if (!marks) return one_by_one(p, slot, what, runs);
+    }
+    id<MTLBuffer> at[31];
+    for (int w = 0; w < 31; w++) {
+        int s = shared_buf2(w) ? 0 : slot;
+        if (!g->bufs[s][w]) vlast_buf(p, slot, w, 16);
+        at[w] = g->bufs[s][w];
+    }
+    static uint32_t of[MARKS / 2];
+    for (int from = 0; from < runs;) {
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        int m = 0, k = from;
+        for (; k < runs && m < MARKS; k++) {
+            uint32_t which = what[2 * k], n = what[2 * k + 1];
+            if (n == 0) continue;
+            if (which >> 31) {
+                int s = shared_buf2(n) ? 0 : slot;
+                if (!g->bufs[s][n]) vlast_buf(p, slot, n, 16);
+                at[which & 0xFF] = g->bufs[s][n];
+                continue;
+            }
+            MTLComputePassDescriptor* d = [MTLComputePassDescriptor computePassDescriptor];
+            d.sampleBufferAttachments[0].sampleBuffer = marks;
+            d.sampleBufferAttachments[0].startOfEncoderSampleIndex = m;
+            d.sampleBufferAttachments[0].endOfEncoderSampleIndex = m + 1;
+            of[m / 2] = which;
+            m += 2;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDescriptor:d];
+            for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
+            id<MTLComputePipelineState> pso = g->psos[which];
+            [enc setComputePipelineState:pso];
+            if (n >> 24 == 0xFF) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:g->bufs[slot][26] indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
+                [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            }
+            [enc endEncoding];
+        }
+        from = k;
+        [cb commit];
+        [cb waitUntilCompleted];
+        g->pending[slot] = cb;
+        NSData* got = [marks resolveCounterRange:NSMakeRange(0, m)];
+        const MTLCounterResultTimestamp* c = got.bytes;
+        static uint64_t newest = 0;
+        uint64_t before = 0;
+        for (int i = 0; i < m; i += 2) {
+            uint64_t a = c[i].timestamp, b = c[i + 1].timestamp;
+            prof_runs[of[i / 2] % NKERNELS]++;
+            // (one of no groups leaves the times of a batch before, or none)
+            if (a <= newest || b + 1 < 2 || b < a || a + 1 < 2) continue;
+            newest = b;
+            // (from the end of the one before: they wait for each other)
+            prof_ms[of[i / 2] % NKERNELS] += (double)(b - (before ? before : a)) * 1e-6;
+            before = b;
+        }
+    }
+    static int batches = 0;
+    if (++batches % 200 == 0) {
+        fprintf(stderr, "PROF %d", batches);
+        for (int k = 0; k < NKERNELS; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
+        fprintf(stderr, "\n");
+    }
+    return 0;
+}
+
 // Runs `runs` kernels one after another, each given as its number and its threads; returns at once.
 int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
@@ -405,7 +545,9 @@ int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
     @autoreleasepool {
         if (prof > 0 && ++nth % prof == 0) {
             for (int s = 0; s < NSLOTS; s++) if (g->pending[s]) [g->pending[s] waitUntilCompleted];
-            return one_by_one(p, slot, what, runs);
+            static int alone = -1;
+            if (alone < 0) alone = getenv("VLAST_ALONE") || getenv("VLAST_DUMP") || getenv("VLAST_TAKE") || getenv("VLAST_EACH");
+            return (alone ? one_by_one : by_clock)(p, slot, what, runs);
         }
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
