@@ -99,11 +99,16 @@ inline int fl_tick(thread const Ctx& c, thread const Win& W, thread Fl& q, threa
 
 inline int uses(int wait, int every, int d) { return wait >= d ? 0 : 1 + (d - 1 - wait) / imax_(every, 1); }
 inline int powered(thread const Ctx& c, int v) {
-    return c.R->pickups_on && c.R->has_power ? (int)ldiv_e((long)v * (long)c.R->power_num, (long)c.R->power_den) : v;
+    return c.R->pickups_on && c.R->has_power ? v * c.R->power_num / c.R->power_den : v;
 }
 
+#ifdef LEFT
+#define WA (LEFT + 1)
+#else
+#define WA WN
+#endif
 struct WSide {
-    int far[WN], hit[WN];
+    int far[WA], hit[WA];
     int step, dash, gun, burst, frost;
     bool can_gun, can_burst, can_frost;
 };
@@ -453,14 +458,18 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
 // `Window::key_of`
 inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook& l) {
     int rx = c.s.f[1 - x].px - c.s.f[x].px, ry = c.s.f[1 - x].py - c.s.f[x].py;
-    if (rx == 0 && ry == 0) return print(c, W, x, l, 0);
-    Hsh best = Hsh{~0UL, ~0UL};
+    // (which pictures there are first: the 32 plays next to each other then take their first one
+    // together, whichever it is, and not one after another)
+    uint are = 0;
     for (int t = 0; t < 8; t++) {
         int2 v = turned(t, rx, ry);
-        if (v.x >= v.y && v.y >= 0) {
-            Hsh k = print(c, W, x, l, t);
-            if (k.a < best.a || (k.a == best.a && k.b < best.b)) best = k;
-        }
+        are |= (uint)(v.x >= v.y && v.y >= 0) << t;
+    }
+    if (rx == 0 && ry == 0) are = 1;
+    Hsh best = Hsh{~0UL, ~0UL};
+    for (; are != 0; are &= are - 1) {
+        Hsh k = print(c, W, x, l, (int)ctz(are));
+        if (k.a < best.a || (k.a == best.a && k.b < best.b)) best = k;
     }
     return best;
 }
@@ -497,6 +506,12 @@ struct GLine {
     uint pad[2];   // bit 30 of `turn`: its cells start at this turn of the list, its bodies at that one
 };
 static_assert(sizeof(GLine) == 32, "GLine");
+// the ticks left after the pair (LEFT: a program for so many and no others)
+#ifdef LEFT
+#define TICKS(q) LEFT
+#else
+#define TICKS(q) (int)((q).world_x >> 9)
+#endif
 inline uint first_turn(device const GLine& l) { return (l.turn >> 30) & 1 ? l.pad[0] : 0; }
 inline uint first_body(device const GLine& l) { return (l.turn >> 30) & 1 ? l.pad[1] : 0; }
 // A line's turn against one body of the other side, no shot fired by it.
@@ -698,7 +713,7 @@ kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
     int d = (int)(q.world_x >> 9);
     // (z: the side the cells run over, 0 ours)
     uint z = (ln.turn >> 31) != 0 ? 0 : 1, i = z == 0 ? x : 1 - x, o = 1 - i;
-    Ctx c;
+    CTX(c)
     c.R = &worlds[q.world_x & 127];
     c.walls = walls;
     c.blocked = blocked;
@@ -763,7 +778,7 @@ kernel void line_shots(constant GRules* worlds [[buffer(0)]],
     int d = (int)(q.world_x >> 9);
     uint z = (ln.turn >> 31) != 0 ? 0 : 1, run = first_turn(ln) + gid - ln.first;
     uint code = codes[q.codes[z] + run], body = codes[q.codes[z] + q.n[z] + run];
-    Ctx c;
+    CTX(c)
     c.R = &worlds[q.world_x & 127];
     c.walls = walls;
     uint a = code >> 8;
@@ -955,8 +970,8 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     uint n = ln.node;
     device const GNode& q = nodes[n];
     uint x = (q.world_x >> 8) & 1;
-    int d = (int)(q.world_x >> 9);
-    Ctx c;
+    int d = TICKS(q);
+    CTX(c)
     c.R = &worlds[q.world_x & 127];
     c.walls = walls;
     c.blocked = blocked;
@@ -1096,9 +1111,16 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     GMiss r;
     r.k[0] = k.a;
     r.k[1] = k.b;
+#ifdef LEFT
+    // (not worked out in games of two ticks: it takes as long as the first key, and next to
+    // nobody asks for a position from the other side)
+    r.o[0] = 0;
+    r.o[1] = 0;
+#else
     Hsh other = win_key(c, W, 1 - x, l);
     r.o[0] = other.a;
     r.o[1] = other.b;
+#endif
     r.side[0] = side_key(c.s, x);
     r.side[1] = side_key(c.s, 1 - x);
     r.cell = gid;
@@ -1107,6 +1129,9 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     r.what = 0;
     r.val = 0;
     misses[m] = r;
+#if STOP == 7
+    return;
+#endif
     if (d == 1 || lim[3] != 0) {
     device GState& to = miss_states[m];
     to.seed = 0;

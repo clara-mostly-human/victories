@@ -209,7 +209,7 @@ void* vlast_open(const char* src, const char* entries, char* err, size_t errlen)
                     return NULL;
                 }
                 const char* few = getenv("VLAST_TP");
-                opts.preprocessorMacros = @{@"TP" : [NSNumber numberWithInt:few ? atoi(few) : 2]};
+                opts.preprocessorMacros = @{@"TP" : [NSNumber numberWithInt:few ? atoi(few) : 2], @"LEFT" : @1};
                 id<MTLLibrary> lib2 = [dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opts error:&e];
                 if (!lib2) {
                     put_err(err, errlen, e ? [e description] : @"compile failed");
@@ -224,7 +224,7 @@ void* vlast_open(const char* src, const char* entries, char* err, size_t errlen)
                             [all addObject:all.firstObject];
                             continue;
                         }
-                        opts.preprocessorMacros = @{@"TP" : @2, @"STOP" : [name substringFromIndex:cut.location + 1]};
+                        opts.preprocessorMacros = @{@"TP" : @2, @"LEFT" : @1, @"STOP" : [name substringFromIndex:cut.location + 1]};
                         fn = [[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opts error:&e] newFunctionWithName:[name substringToIndex:cut.location]];
                     }
                     id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
@@ -296,12 +296,49 @@ int vlast_wrap(void* p, int which, void* at, size_t bytes) {
     return 0;
 }
 
-// With VLAST_PROF set: each kernel as a batch of its own, and how long each took in all.
+// With VLAST_PROF set: each kernel of some batches as a batch of its own, and how long each took in all.
 static double prof_ms[64];
 static uint64_t prof_runs[64];
 void vlast_prof(double* ms, uint64_t* runs) {
     memcpy(ms, prof_ms, sizeof prof_ms);
     memcpy(runs, prof_runs, sizeof prof_runs);
+}
+// VLAST_DUMP=NUMBER:LEAST:SKIP:FOLDER,..., with VLAST_PROF: every buffer as it is before the first
+// run of that kernel with so many groups of 32 (or threads), after SKIP of them, one file each.
+static void dump(id<MTLBuffer> __strong* at, uint32_t which, uint32_t n, id<MTLBuffer> told) {
+    static int asked = -1, done[8];
+    static unsigned number[8], least[8], skip[8];
+    static char all[8][512];
+    if (asked < 0) {
+        asked = 0;
+        const char* e = getenv("VLAST_DUMP");
+        while (e && asked < 8 && sscanf(e, "%u:%u:%u:%500[^,]", &number[asked], &least[asked], &skip[asked], all[asked]) == 4) {
+            asked++;
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+    }
+    int i = 0;
+    while (i < asked && (done[i] || which != number[i])) i++;
+    if (i == asked) return;
+    uint32_t has = n >> 24 == 0xFF ? *(const uint32_t*)((const char*)told.contents + (n & 0xFFFF)) : n;
+    if (has < least[i] || skip[i]-- > 0) return;
+    done[i] = 1;
+    const char* to = all[i];
+    char name[600];
+    for (int w = 0; w < 31; w++) {
+        snprintf(name, sizeof name, "%s/b%02d.bin", to, w);
+        FILE* f = fopen(name, "wb");
+        if (!f) return;
+        fwrite(at[w].contents, 1, at[w].length, f);
+        fclose(f);
+    }
+    snprintf(name, sizeof name, "%s/what.txt", to);
+    FILE* f = fopen(name, "w");
+    if (!f) return;
+    fprintf(f, "%u %u %u\n", which, n, has);
+    fclose(f);
+    fprintf(stderr, "dumped kernel %u, %u\n", which, has);
 }
 static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
@@ -320,6 +357,7 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
             at[which & 0xFF] = g->bufs[s][n];
             continue;
         }
+        dump(at, which, n, g->bufs[slot][26]);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
@@ -336,7 +374,18 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
         [cb waitUntilCompleted];
         prof_ms[which & 63] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         prof_runs[which & 63]++;
+        // (VLAST_EACH=NUMBER: every run of that one)
+        static int each = -2;
+        if (each == -2) each = getenv("VLAST_EACH") ? atoi(getenv("VLAST_EACH")) : -1;
+        if ((int)which == each) fprintf(stderr, "EACH %u %.3f\n", n >> 24 == 0xFF ? *(const uint32_t*)((const char*)g->bufs[slot][26].contents + (n & 0xFFFF)) : n, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
         g->pending[slot] = cb;
+    }
+    // (so far, now and then: of a run that is stopped there is no end)
+    static int batches = 0;
+    if (++batches % 200 == 0) {
+        fprintf(stderr, "PROF %d", batches);
+        for (int k = 0; k < 64; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
+        fprintf(stderr, "\n");
     }
     return 0;
 }
@@ -345,10 +394,14 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
 int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
     if (slot < 0 || slot >= NSLOTS || g->pending[slot]) return -1;
-    static int prof = -1;
-    if (prof < 0) prof = getenv("VLAST_PROF") != NULL;
+    // (VLAST_PROF=16: one batch in 16, with nothing beside it)
+    static int prof = -1, nth = 0;
+    if (prof < 0) prof = getenv("VLAST_PROF") ? atoi(getenv("VLAST_PROF")) : 0;
     @autoreleasepool {
-        if (prof) return one_by_one(p, slot, what, runs);
+        if (prof > 0 && ++nth % prof == 0) {
+            for (int s = 0; s < NSLOTS; s++) if (g->pending[s]) [g->pending[s] waitUntilCompleted];
+            return one_by_one(p, slot, what, runs);
+        }
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (int w = 0; w < 31; w++) {

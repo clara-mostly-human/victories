@@ -166,7 +166,7 @@ kernel void ones_put(device GBounds* bounds [[buffer(14)]],
         r.what = M_SURE;
         r.val = (short)v;
         table_put(last_table, lim[0], r.k[0], r.k[1], bits_of(v), v, -v);
-        table_put(last_table, lim[0], r.o[0], r.o[1], bits_of(-v), -v, v);
+        if (r.o[0] != 0) table_put(last_table, lim[0], r.o[0], r.o[1], bits_of(-v), -v, v);
     }
 }
 

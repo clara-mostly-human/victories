@@ -67,7 +67,7 @@ kernel void sides_need(device GNeed* needs [[buffer(8)]],
 kernel void need_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
     uint k = min(atomic_load_explicit(&n.n_need, memory_order_relaxed), n.cap_need);
     groups(n.g_need, k);
-    groups(n.g_need_bodies, k * SB);
+    groups(n.g_need_bodies, 32 * k * SB);  // (a group for each)
 }
 
 // The bodies there are: those without the repulsor first.
@@ -152,9 +152,19 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
                         device GTurn* shots [[buffer(15)]],
                         device const short2* aims [[buffer(17)]],
                         device Trip& n [[buffer(26)]],
-                        uint gid [[thread_position_in_grid]]) {
+                        uint gid [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    // (a group of 32 for each body: a few of them have hundreds of aims to look at, and one
+    // thread that did that alone would keep all the others waiting)
+    threadgroup char4 at[64];
+    threadgroup char2 moved[64];
+    threadgroup uchar who[64];
+    const int MAP = 6;
+    threadgroup uint2 map[(2 * MAP + 1) * (2 * MAP + 1)];
+    threadgroup uint2 hit[SK];
+    threadgroup short2 aim[SK];
     if (gid >= min(atomic_load_explicit(&n.n_need, memory_order_relaxed), n.cap_need) * SB) return;
-    found[gid] = 0;
+    if (lane == 0) found[gid] = 0;
     device const GNeed& w = needs[gid / SB];
     uint own = gid % SB, g = w.game & 0x7FFFFFFF, z = w.game >> 31;
     if (own >= w.bare || atomic_load_explicit(&bounds[g].flags, memory_order_relaxed) != 0) return;
@@ -164,31 +174,49 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
     device const GFighter& f = states[q.state].f[i];
     int gun = R.gun;
     if (gun < 0 || f.cd_attack[gun] > 0 || f.state != IDLE || f.alive == 0 || states[q.state].f[1 - i].alive == 0) return;
-    int off = R.sweep_off[gun], reach = imax_(R.atk_speed[gun], 1) + 1;
+    int off = R.sweep_off[gun], reach = imax_(R.atk_speed[gun], 1) + 1, wide = 2 * reach + 1;
     device const GBody* mine = bodies + q.bodies[z];
     device const GBody* other = bodies + q.bodies[1 - z];
-    // the bodies of the other it could reach: where each pair ends, and where ours went before
-    // any push
-    char4 at[64];
-    char2 moved[64];
-    uchar who[64];
-    int k = 0;
+    // The bodies of the other it could reach: where each pair ends, and where ours went before
+    // any push. Most of them leave us where we went: those go on a map, tile by tile, and a
+    // shot's line is walked once for all of them; the first `far` in the lists are the rest.
+    int k = 0, far = 0;
     bool one = true;
-    for (uint o = 0; o < q.nb[1 - z]; o++) {
-        if (other[o].dash) continue;
-        device const GEnd& end = ends[pair_at(q, z, own, o)];
-        char4 p = z == 0 ? char4(end.at[0], end.at[1], end.at[2], end.at[3]) : char4(end.at[2], end.at[3], end.at[0], end.at[1]);
-        if (cheb(p.x, p.y, p.z, p.w) > reach) continue;
-        device const GEnd& bare = ends[pair_at(q, z, own, other[o].bare)];
-        at[k] = p;
-        moved[k] = char2(bare.at[2 * z], bare.at[2 * z + 1]);
-        who[k] = (uchar)o;
-        one = one && all(moved[k] == moved[0]);
-        k++;
+    char2 stand = char2(0), went = char2(0);
+    if (lane == 0) {
+        if (reach <= MAP) {
+            for (int i = 0; i < wide * wide; i++) map[i] = uint2(0);
+        }
+        for (uint o = 0; o < q.nb[1 - z]; o++) {
+            if (other[o].dash) continue;
+            device const GEnd& end = ends[pair_at(q, z, own, o)];
+            char4 p = z == 0 ? char4(end.at[0], end.at[1], end.at[2], end.at[3]) : char4(end.at[2], end.at[3], end.at[0], end.at[1]);
+            if (cheb(p.x, p.y, p.z, p.w) > reach) continue;
+            device const GEnd& bare = ends[pair_at(q, z, own, other[o].bare)];
+            char2 m = char2(bare.at[2 * z], bare.at[2 * z + 1]);
+            if (k++ == 0) {
+                stand = p.xy;
+                went = m;
+            }
+            one = one && all(m == went);
+            if (reach <= MAP && all(p.xy == stand) && all(m == went)) {
+                map[(p.w - stand.y + reach) * wide + p.z - stand.x + reach][o >> 5] |= 1u << (o & 31);
+            } else {
+                at[far] = p;
+                moved[far] = m;
+                who[far++] = (uchar)o;
+            }
+        }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    k = simd_broadcast_first(k);
     if (k == 0) return;
+    far = simd_broadcast_first(far);
+    one = simd_broadcast_first((uint)one) != 0;
+    stand = simd_broadcast_first(stand);
+    went = simd_broadcast_first(went);
     // where the move ends with nobody in its way: aims are tiles around it
-    int cx = moved[0].x, cy = moved[0].y;
+    int cx = went.x, cy = went.y;
     short2 list = aims[0];
     if (!one) {
         Ctx c;
@@ -209,86 +237,84 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
         }
         // (stopped on its way, or somewhere else altogether)
         bool on_way = d >= 0;
-        for (int o = 0; o < k && on_way; o++) {
-            int bx = cx - moved[o].x, by = cy - moved[o].y, far = imax_(iabs_(bx), iabs_(by));
-            on_way = far <= R.dash_distance && bx == far * DXS[d] && by == far * DYS[d];
+        for (int o = -1; o < far && on_way; o++) {
+            char2 m = o < 0 ? went : moved[o];
+            int bx = cx - m.x, by = cy - m.y, off = imax_(iabs_(bx), iabs_(by));
+            on_way = off <= R.dash_distance && bx == off * DXS[d] && by == off * DYS[d];
         }
         list = on_way ? aims[2 + d] : aims[1];
     }
-    // Most of them leave us where we went: those go on a map, tile by tile, and a shot's line is
-    // walked once for all of them.
-    const int MAP = 6;
-    uint2 map[(2 * MAP + 1) * (2 * MAP + 1)];
-    int wide = 2 * reach + 1, k_far = k;
-    char2 stand = at[0].xy, went = moved[0];
-    if (reach <= MAP) {
-        for (int i = 0; i < wide * wide; i++) map[i] = uint2(0);
-        k_far = 0;
-        for (int o = 0; o < k; o++) {
-            if (all(at[o].xy == stand) && all(moved[o] == went)) {
-                map[(at[o].w - stand.y + reach) * wide + at[o].z - stand.x + reach][who[o] >> 5] |= 1u << (who[o] & 31);
-            } else {
-                at[k_far] = at[o];
-                moved[k_far] = moved[o];
-                who[k_far++] = who[o];
-            }
-        }
-    }
-    uint2 hit[SK];
-    short2 aim[SK];
+    // 32 aims at a time: whom each hits, and then those are left that no other stands for (the
+    // first of those that hit the same)
     int n_kept = 0;
-    for (int a = list.x; a < list.x + list.y; a++) {
-        int ax = cx + aims[a].x, ay = cy + aims[a].y;
+    for (int from = 0; from < list.y; from += 32) {
+        int a = from + (int)lane;
         uint2 mask = uint2(0);
-        int mx = ax - went.x, my = ay - went.y;
-        if (k_far < k && (mx != 0 || my != 0)) {
-            device const GSweep& s = sweeps[off + (my + SWD) * SWS + mx + SWD];
-            // (each of them is hit by the first tile that is its own, and stops nothing else)
-            for (int t = 0; t < s.n; t++) {
-                int dx = s.tx[t], dy = s.ty[t], px = stand.x + dx, py = stand.y + dy;
-                if (px < 0 || py < 0 || px >= R.w || py >= R.h || walls[R.walls_off + py * R.w + px] != 0) break;
-                if (iabs_(dx) <= reach && iabs_(dy) <= reach) mask |= map[(dy + reach) * wide + dx + reach];
+        short2 to = short2(0);
+        if (a < list.y) {
+            to = short2((short)cx, (short)cy) + aims[list.x + a];
+            int mx = to.x - went.x, my = to.y - went.y;
+            if (far < k && (mx != 0 || my != 0)) {
+                device const GSweep& s = sweeps[off + (my + SWD) * SWS + mx + SWD];
+                // (each of them is hit by the first tile that is its own, and stops nothing else)
+                for (int t = 0; t < s.n; t++) {
+                    int dx = s.tx[t], dy = s.ty[t], px = stand.x + dx, py = stand.y + dy;
+                    if (px < 0 || py < 0 || px >= R.w || py >= R.h || walls[R.walls_off + py * R.w + px] != 0) break;
+                    if (iabs_(dx) <= reach && iabs_(dy) <= reach) mask |= map[(dy + reach) * wide + dx + reach];
+                }
             }
-        }
-        for (int o = 0; o < k_far; o++) {
-            int dx = ax - moved[o].x, dy = ay - moved[o].y;
-            if (dx == 0 && dy == 0) continue;
-            device const GSweep& s = sweeps[off + (dy + SWD) * SWS + dx + SWD];
-            for (int t = 0; t < s.n; t++) {
-                int px = at[o].x + (int)s.tx[t], py = at[o].y + (int)s.ty[t];
-                if (px < 0 || py < 0 || px >= R.w || py >= R.h || walls[R.walls_off + py * R.w + px] != 0) break;
-                if (px == at[o].z && py == at[o].w) {
-                    mask[who[o] >> 5] |= 1u << (who[o] & 31);
-                    break;
+            for (int o = 0; o < far; o++) {
+                int dx = to.x - moved[o].x, dy = to.y - moved[o].y;
+                if (dx == 0 && dy == 0) continue;
+                char4 p = at[o];
+                device const GSweep& s = sweeps[off + (dy + SWD) * SWS + dx + SWD];
+                for (int t = 0; t < s.n; t++) {
+                    int px = p.x + (int)s.tx[t], py = p.y + (int)s.ty[t];
+                    if (px < 0 || py < 0 || px >= R.w || py >= R.h || walls[R.walls_off + py * R.w + px] != 0) break;
+                    if (px == p.z && py == p.w) {
+                        mask[who[o] >> 5] |= 1u << (who[o] & 31);
+                        break;
+                    }
                 }
             }
         }
-        if (mask.x == 0 && mask.y == 0) continue;
-        bool less = false;
-        int to = 0;
-        for (int h = 0; h < n_kept; h++) {
-            if (all((mask & ~hit[h]) == uint2(0))) {
-                less = true;
-                break;
-            }
-            // (those this one stands for go)
-            if (all((hit[h] & ~mask) == uint2(0))) continue;
-            hit[to] = hit[h];
-            aim[to] = aim[h];
-            to++;
+        bool in = mask.x != 0 || mask.y != 0;
+        for (int h = 0; h < n_kept; h++) in = in && any((mask & ~hit[h]) != uint2(0));
+        if (!simd_any(in)) continue;
+        uint2 of = in ? mask : uint2(0);
+        bool stays = in;
+        for (ushort r = 1; r < 32; r++) {
+            ushort j = ((ushort)lane + r) & 31;
+            uint2 m = simd_shuffle(of, j);
+            if (all((mask & ~m) == uint2(0)) && (any(m != mask) || j < lane)) stays = false;
         }
-        if (less) continue;
-        n_kept = to;
-        if (n_kept == SK) {
-            found[gid] = 0xFFFFFFFF;
+        int left = 0;
+        for (int h = 0; h < n_kept; h++) {
+            uint2 m = hit[h];
+            if (simd_any(stays && all((m & ~mask) == uint2(0)))) continue;
+            short2 was = aim[h];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                hit[left] = m;
+                aim[left] = was;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            left++;
+        }
+        int slot = left + (int)simd_prefix_exclusive_sum((uint)stays);
+        n_kept = left + (int)simd_sum((uint)stays);
+        if (n_kept > SK) {
+            if (lane == 0) found[gid] = 0xFFFFFFFF;
             return;
         }
-        hit[n_kept] = mask;
-        aim[n_kept] = short2((short)ax, (short)ay);
-        n_kept++;
+        if (stays) {
+            hit[slot] = mask;
+            aim[slot] = to;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int h = 0; h < n_kept; h++) shots[gid * SK + h] = GTurn{(ushort)own, (short)gun, aim[h].x, aim[h].y};
-    found[gid] = (uint)n_kept;
+    for (int h = (int)lane; h < n_kept; h += 32) shots[gid * SK + h] = GTurn{(ushort)own, (short)gun, aim[h].x, aim[h].y};
+    if (lane == 0) found[gid] = (uint)n_kept;
 }
 
 // The list goes to its place, and into the table.

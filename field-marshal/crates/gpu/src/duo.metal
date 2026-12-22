@@ -124,7 +124,7 @@ kernel void duo_ways(constant GRules* worlds [[buffer(0)]],
     uint n = e & 0xFFFFFF;
     device GNode& q = nodes[n];
     device const GState& s = states[n];
-    Ctx c;
+    CTX(c)
     c.R = &worlds[q.world_x & 127];
     c.walls = walls;
     Win W;
@@ -186,6 +186,21 @@ kernel void duo_round(device GQueue& now [[buffer(24)]],
     atomic_store_explicit(&n.n_ready, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_parts, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_big, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.end_cells, n.cap_cells, memory_order_relaxed);
+    atomic_store_explicit(&n.n_pages, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.end_pages, 0xFFFFFFFF, memory_order_relaxed);
+}
+
+// So many of `most`, or `NONE`. It only ever counts up, so nobody has to try again because of
+// another; from the first that finds too little left on, nobody gets any, and `end` says where
+// that was.
+constant uint NONE = 0xFFFFFFFF;
+inline uint claim(device atomic_uint& n, device atomic_uint& end, uint k, uint most) {
+    if (atomic_load_explicit(&n, memory_order_relaxed) + k > most) return NONE;
+    uint was = atomic_fetch_add_explicit(&n, k, memory_order_relaxed);
+    if (was + k <= most) return was;
+    atomic_fetch_min_explicit(&end, was, memory_order_relaxed);
+    return NONE;
 }
 
 // A line gets pages for its cells and a place in the round, or waits for the next.
@@ -208,17 +223,16 @@ kernel void duo_lay(device uint* base_line [[buffer(10)]],
     device const GNode& q = nodes[node];
     uint cells = q.n[1 - z], nb = q.nb[1 - z];
     if (d.page[z][l][0] == NO_PAGE) {
-        uint k = (cells + PAGE - 1) / PAGE, was = atomic_load_explicit(&pool.n, memory_order_relaxed);
-        bool got = false;
-        while (!got && was >= k) got = atomic_compare_exchange_weak_explicit(&pool.n, &was, was - k, memory_order_relaxed, memory_order_relaxed);
-        if (!got) {
+        uint k = (cells + PAGE - 1) / PAGE, all = atomic_load_explicit(&pool.n, memory_order_relaxed);
+        uint was = claim(n.n_pages, n.end_pages, k, all);
+        if (was == NONE) {
             head.no_page = 1;
             return queue(next, e);
         }
-        for (uint i = 0; i < k; i++) d.page[z][l][i] = pool.page[was - k + i];
+        for (uint i = 0; i < k; i++) d.page[z][l][i] = pool.page[all - was - k + i];
     }
-    uint first = take(n.n_cells, cells, n.cap_cells);
-    if (first == 0xFFFFFFFF) return queue(next, e);
+    uint first = claim(n.n_cells, n.end_cells, cells, n.cap_cells);
+    if (first == NONE) return queue(next, e);
     // (as many bodies as cells at the most, so there is room)
     uint base = atomic_fetch_add_explicit(&n.n_base, nb, memory_order_relaxed);
     uint room = cells + cells / 2;
@@ -242,9 +256,13 @@ kernel void duo_lay(device uint* base_line [[buffer(10)]],
 
 kernel void duo_laid(device uint* base_line [[buffer(10)]],
                      device uint* cell_line [[buffer(19)]],
+                     device GPool& pool [[buffer(23)]],
                      device Trip& n [[buffer(26)]],
                      uint gid [[thread_position_in_grid]]) {
-    uint cells = atomic_load_explicit(&n.n_cells, memory_order_relaxed), nb = atomic_load_explicit(&n.n_base, memory_order_relaxed);
+    uint pages = min(atomic_load_explicit(&n.n_pages, memory_order_relaxed), atomic_load_explicit(&n.end_pages, memory_order_relaxed));
+    atomic_fetch_sub_explicit(&pool.n, pages, memory_order_relaxed);
+    uint cells = min(atomic_load_explicit(&n.n_cells, memory_order_relaxed), atomic_load_explicit(&n.end_cells, memory_order_relaxed)), nb = atomic_load_explicit(&n.n_base, memory_order_relaxed);
+    atomic_store_explicit(&n.n_cells, cells, memory_order_relaxed);
     groups(n.g_cells, cells);
     groups(n.g_base, nb);
     groups(n.g_lines, atomic_load_explicit(&n.n_lines, memory_order_relaxed));

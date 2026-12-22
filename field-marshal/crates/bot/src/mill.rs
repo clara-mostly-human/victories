@@ -757,7 +757,9 @@ impl<'a> Mill<'a> {
             let v = (self.h.last)(e, &h.state(e), x);
             self.n.ones_cpu += 1;
             self.h.ones.put(h.key(), v);
-            self.h.ones.put(h.other(), Worth { v: -v.v, floor: [v.floor[1], v.floor[0]] });
+            if h.other() != 0 {
+                self.h.ones.put(h.other(), Worth { v: -v.v, floor: [v.floor[1], v.floor[0]] });
+            }
         }
         let done = b.done.to_vec();
         for (i, d) in done.iter().enumerate() {

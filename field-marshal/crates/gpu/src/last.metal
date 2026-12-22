@@ -52,12 +52,15 @@ static_assert(sizeof(GBounds) == 16, "GBounds");
 
 // What becomes of one side's move when the other is not in its way.
 struct GAlone {
-    uint path[2];  // the tiles it is on, a bit each (tiles eight apart share one)
     short hp;
-    char x, y;
+    char x, y;     // where it ends
+    char sx, sy;   // where it starts, and how it goes: `n` tiles, by so much each
+    char dx, dy;
+    uchar n;
+    uchar pads;    // the pads it takes on its way, a bit each
     uchar powered;
-    uchar hard;    // it may be in the other's way, or takes a pad: every pair is played
-    uchar dash, burst;
+    uchar hard;    // what it does matters to the other, whoever is where: every pair is played
+    uchar dash, burst, pad[2];
 };
 static_assert(sizeof(GAlone) == 16, "GAlone");
 
@@ -95,12 +98,7 @@ inline void load_game(thread Ctx& c, constant GRules* worlds, device const uchar
     c.who = -1;
 }
 
-inline uint2 tile_bit(int x, int y) {
-    uint k = (uint)((y & 7) * 8 + (x & 7));
-    return k < 32 ? uint2(1u << k, 0) : uint2(0, 1u << (k - 32));
-}
-
-// Each body against the other standing still.
+// Each body as if the other was not there.
 kernel void last_alone(constant GRules* worlds [[buffer(0)]],
                        device const uchar* walls [[buffer(1)]],
                        device const uchar* blocked [[buffer(2)]],
@@ -120,7 +118,7 @@ kernel void last_alone(constant GRules* worlds [[buffer(0)]],
     uint x = (q.world_x >> 8) & 1, i = z == 0 ? x : 1 - x;
     device const GBody& b = bodies[q.bodies[z] + gid - q.any - (z == 0 ? 0 : q.nb[0])];
     device const GState& in = states[q.state];
-    Ctx c;
+    CTX(c)
     load_game(c, worlds, walls, blocked, los, sweeps, flights, in, q.world_x & 127, q.state);
     // (the repulsor moves only the other)
     uint t[2];
@@ -128,6 +126,8 @@ kernel void last_alone(constant GRules* worlds [[buffer(0)]],
     t[1 - i] = 0;
     Turn t0 = decode(c, t[0]);
     Turn t1 = decode(c, t[1]);
+    c.s.f[1 - i].px = -100;
+    c.s.f[1 - i].py = -100;
     if (c.flags == 0) step(c, t0, t1, 0);
     GAlone o;
     thread const GFighter& f = c.s.f[i];
@@ -139,26 +139,44 @@ kernel void last_alone(constant GRules* worlds [[buffer(0)]],
     o.burst = b.code > 255;
     bool hard = c.flags != 0;
     for (int k = 0; k < 2; k++) hard = hard || in.f[k].alive == 0 || in.f[k].hp <= 0 || in.f[k].invulnerable != 0;
-    for (int k = 0; k < NPADS; k++) hard = hard || c.s.pad_avail[k] != in.pad_avail[k];
-    int px = in.f[i].px, py = in.f[i].py;
-    uint2 path = tile_bit(px, py);
-    int dx = f.px - px, dy = f.py - py, n = imax_(iabs_(dx), iabs_(dy));
-    hard = hard || !(dx == 0 || iabs_(dx) == n) || !(dy == 0 || iabs_(dy) == n);
-    dx = dx > 0 ? 1 : dx < 0 ? -1 : 0;
-    dy = dy > 0 ? 1 : dy < 0 ? -1 : 0;
-    for (int k = 0; k < n && k < 16; k++) {
-        px += dx;
-        py += dy;
-        path |= tile_bit(px, py);
+    // (a buff it takes is the other's business only if a shot of its own is in the air)
+    bool flies = false;
+    for (int j = 0; j < c.n_ways; j++) flies = flies || c.ways[j].owner == (int)i;
+    o.pads = 0;
+    for (int k = 0; k < NPADS; k++) {
+        if (c.s.pad_avail[k] == in.pad_avail[k]) continue;
+        o.pads |= (uchar)(1u << k);
+        hard = hard || (c.R->pad_kind[k] != 0 && flies) || in.pad_avail[k] == 0;
     }
-    // where it would have gone on to, had the other not been there
-    int code = (int)(b.code & 255), d = (code >> 4) - 2;
-    if (d < 0) d = (code & 15) - 2;
-    if (d >= 0) path |= tile_bit(px + DXS[d], py + DYS[d]);
-    o.hard = hard || any((path & tile_bit(in.f[1 - i].px, in.f[1 - i].py)) != uint2(0));
-    o.path[0] = path.x;
-    o.path[1] = path.y;
+    int px = in.f[i].px, py = in.f[i].py, dx = f.px - px, dy = f.py - py, n = imax_(iabs_(dx), iabs_(dy));
+    o.hard = hard || !(dx == 0 || iabs_(dx) == n) || !(dy == 0 || iabs_(dy) == n);
+    o.sx = (char)px;
+    o.sy = (char)py;
+    o.dx = (char)(dx > 0 ? 1 : dx < 0 ? -1 : 0);
+    o.dy = (char)(dy > 0 ? 1 : dy < 0 ? -1 : 0);
+    o.n = (uchar)n;
     alone[gid] = o;
+}
+
+// Is one of them in the other's way? Two dashes go tile by tile at the same time, and so do two
+// steps; a dash comes before a step, and somebody who stays is there all the while.
+inline bool meet(GAlone a, GAlone b) {
+    if (a.dash != b.dash) {
+        GAlone d = a.dash ? a : b, s = a.dash ? b : a;
+        bool m = s.n != 0 && s.x == d.x && s.y == d.y;
+        for (int k = 1; k <= d.n; k++) m = m || (d.sx + k * d.dx == s.sx && d.sy + k * d.dy == s.sy);
+        return m;
+    }
+    int n = max(a.n, b.n);
+    int2 p = int2(a.sx, a.sy), q = int2(b.sx, b.sy);
+    bool m = false;
+    for (int k = 1; k <= n; k++) {
+        int2 to = k <= a.n ? p + int2(a.dx, a.dy) : p, go = k <= b.n ? q + int2(b.dx, b.dy) : q;
+        m = m || all(to == go) || (all(to == q) && all(go == p));
+        p = to;
+        q = go;
+    }
+    return m;
 }
 
 // Every pair: put together from the two, or on the list of those to play.
@@ -175,7 +193,7 @@ kernel void last_pairs(device const GGame* games [[buffer(7)]],
     uint at = gid - q.ends;
     GAlone a = alone[q.any + at / q.nb[1]], b = alone[q.any + q.nb[0] + at % q.nb[1]];
     bool touch = cheb(a.x, a.y, b.x, b.y) == 1 && ((a.burst && !b.dash) || (b.burst && !a.dash));
-    if (a.hard || b.hard || touch || ((a.path[0] & b.path[0]) | (a.path[1] & b.path[1])) != 0) {
+    if (a.hard || b.hard || touch || (a.pads & b.pads) != 0 || meet(a, b)) {
         hard[atomic_fetch_add_explicit(&n_hard[N_HARD], 1, memory_order_relaxed)] = gid;
         return;
     }
@@ -220,7 +238,7 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
     uint t[2];
     t[x] = bodies[q.bodies[0] + a].code;
     t[1 - x] = bodies[q.bodies[1] + b].code;
-    Ctx c;
+    CTX(c)
     device const GState& in = states[q.state];
     load_game(c, worlds, walls, blocked, los, sweeps, flights, in, q.world_x & 127, q.state);
     bool had[2] = {in.f[0].power_until != NO_BUFF, in.f[1].power_until != NO_BUFF};
@@ -246,7 +264,7 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
 
 inline int shot_damage(constant GRules& R, int atk, bool powered) {
     int d = hit_damage(R.atk_damage[atk], R.armor);
-    if (powered && R.pickups_on && R.has_power) return (int)ldiv_e((long)d * (long)R.power_num, (long)R.power_den);
+    if (powered && R.pickups_on && R.has_power) return d * R.power_num / R.power_den;
     return d;
 }
 

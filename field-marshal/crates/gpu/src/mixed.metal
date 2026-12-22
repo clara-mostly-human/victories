@@ -359,5 +359,5 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
     r.side[1] = (ulong)(uint)lo << 32 | (ulong)(uint)hi;
     r.what = M_DONE;
     table_put(last_table, lim[0], r.k[0], r.k[1], dd_bits(v), lo, hi);
-    table_put(last_table, lim[0], r.o[0], r.o[1], dd_bits(dd_neg(v)), hi, lo);
+    if (r.o[0] != 0) table_put(last_table, lim[0], r.o[0], r.o[1], dd_bits(dd_neg(v)), hi, lo);
 }

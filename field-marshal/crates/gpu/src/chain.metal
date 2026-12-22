@@ -27,6 +27,8 @@ struct Trip {
     uint g_solve[3];
     atomic_uint n_big;
     uint g_big[3], cap_ready;
+    // (where the room for cells and the free pages ran out: what is asked for after that waits)
+    atomic_uint end_cells, n_pages, end_pages;
 };
 struct GSide {
     ulong key;   // (with the other two mixed in, so that one half written is none)

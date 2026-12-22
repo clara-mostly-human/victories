@@ -91,11 +91,13 @@ struct TState {
     uint next_id;
     int zone_radius, res_set, res_winner, res_reason;
     int res_final, pad0;
-    GFighter f[2];
-    GProj p[TP];
-    GArea a[GA];
-    int pad_avail[NPADS];
-    int pad_respawn[NPADS];
+    // (each somewhere of its own: one array inside of here that is asked for by a number only
+    // known as it runs, and nothing of a play could stay in registers)
+    thread GFighter* f;
+    thread GProj* p;
+    thread GArea* a;
+    thread int* pad_avail;
+    thread int* pad_respawn;
 };
 
 inline void give(device GState& to, thread const TState& s) {
@@ -225,8 +227,8 @@ struct Ctx {
     device const uchar* blocked;
     device const uchar* los;
     TState s;
-    int hp_lost[2];
-    int slam[2];
+    thread int* hp_lost;
+    thread int* slam;
     uint flags;
     int n_in;
     // shots in the air as `GWay`s, and not in `s`: how many, and which still fly after the tick
@@ -238,6 +240,21 @@ struct Ctx {
     // and what became of it: 1 it flies on (as `put` of those in the air), 2 it hit, 0 neither
     int who, shot, from[2], aim[2], safe, went, put;
 };
+
+// A context with room for a state.
+#define CTX(c) \
+    GFighter c##_f[2]; \
+    GProj c##_p[TP]; \
+    GArea c##_a[GA]; \
+    int c##_pads[2][NPADS], c##_lost[2], c##_slam[2]; \
+    Ctx c; \
+    c.s.f = c##_f; \
+    c.s.p = c##_p; \
+    c.s.a = c##_a; \
+    c.s.pad_avail = c##_pads[0]; \
+    c.s.pad_respawn = c##_pads[1]; \
+    c.hp_lost = c##_lost; \
+    c.slam = c##_slam;
 
 // ---------------------------------------------------------------- integer helpers
 
@@ -397,7 +414,7 @@ inline int damage(thread Ctx& c, int target, int amount, int attacker) {
     if (attacker >= 0) {
         if (attacker == target) return 0;
         if (c.R->pickups_on && c.R->has_power && c.s.f[attacker].power_until != NO_BUFF) {
-            amount = (int)ldiv_e((long)amount * (long)c.R->power_num, (long)c.R->power_den);
+            amount = amount * c.R->power_num / c.R->power_den;  // (small, and never below 0)
         }
     }
     int dealt = imin_(c.s.f[target].hp, amount);
@@ -1082,7 +1099,7 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
                   uint gid [[thread_position_in_grid]]) {
     if (gid >= n) return;
     GReq q = reqs[gid];
-    Ctx c;
+    CTX(c)
     c.R = &worlds[(q.meta >> 9) & 127];
     c.walls = walls;
     c.blocked = blocked;
