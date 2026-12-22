@@ -914,7 +914,16 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
     let out = &out;
     let mut all: Vec<Coroutine<(), (), (), DefaultStack>> = Vec::new();
     let (mut going, mut dry) = (0usize, false);
+    // (MILL_LOG=1: what goes on, every ten seconds)
+    let log = std::env::var("MILL_LOG").is_ok();
+    let (mut then, mut was) = (Instant::now(), m.n);
     loop {
+        if log && then.elapsed().as_secs() >= 10 {
+            let ms = then.elapsed().as_secs_f64() * 1e3;
+            let n = m.n;
+            eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}%, {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds; now {:?} by ticks, {} queued, {} positions held", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), n.nodes - n.duos - (was.nodes - was.duos), n.rests - was.rests, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len());
+            (then, was) = (Instant::now(), n);
+        }
         // solves that have their answer go on, and new ones start
         loop {
             let which = match m.woken.pop() {

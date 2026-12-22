@@ -194,6 +194,15 @@ impl<'a> Mill<'a> {
         (first, last - first + 1)
     }
 
+    /// Positions being worked on, by ticks left, and those asleep.
+    pub(super) fn by_ticks(&self) -> [usize; 8] {
+        let mut n = [0; 8];
+        for q in self.deeps.iter().flatten() {
+            n[if q.asleep { 0 } else { (q.d as usize).min(7) }] += 1;
+        }
+        n
+    }
+
     fn new_kid(&mut self, k: Kid) -> u32 {
         self.n.kids += 1;
         match self.free_kids.pop() {
