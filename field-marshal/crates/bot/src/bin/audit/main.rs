@@ -22,6 +22,10 @@
 //!       --r 1, so that is the engine alone). --mine 1: the same for this checker's own answer,
 //!       which tests everything `plain.rs` leaves out or puts together.
 //!   --folds 1: the solver also plays every pair of turns it would answer from another
+//!   audit ice --list FILES.txt --r 4
+//!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
+//!   --frosty 1: guns and dashes are not ready and one fighter's frost is, which leaves lists short
+//!       enough for 4 to 6 ticks
 //!   --ready P: this share of positions has some timers set to 0 at random (richer lists)
 //!   --at STEM:TICK: only that position
 //!   --pick pads|power|zone|frost|kill|touch|wall: only positions where that is close at hand
@@ -246,6 +250,7 @@ fn main() {
     let seed = num("--seed", 1.0) as u64;
     let wide = num("--wide", 30.0) as i32;
     let ready = num("--ready", 0.0);
+    let frosty = num("--frosty", 0.0) > 0.0;
     let cap = num("--cap", 1e18) as u64;
     // no new position is begun after this long
     let secs = num("--secs", 1e18);
@@ -323,6 +328,18 @@ fn main() {
                         }
                     }
                     q.at += " (timers changed)";
+                }
+                if frosty {
+                    let x = g.below(2);
+                    let guns = e.rules.attacks.iter().position(|a| matches!(a.kind, victris_engine::rules::AttackKind::Projectile { .. })).unwrap();
+                    let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, victris_engine::rules::AttackKind::Area { .. })).unwrap();
+                    for (i, f) in q.s.fighters.iter_mut().enumerate() {
+                        f.cd_dash = f.cd_dash.max(r as i32);
+                        f.cd_attack[guns] = f.cd_attack[guns].max(1 + g.below(r as usize) as i32);
+                        f.cd_attack[ice] = if i == x { 0 } else { r as i32 };
+                        f.cd_move = 0;
+                    }
+                    q.at += &format!(" (timers changed, seed {seed} job {j})");
                 }
                 if (g.below(1000) as f64) < wilds * 1000.0 {
                     q.s = wild(e, &q.s, &mut g);
@@ -605,6 +622,52 @@ fn main() {
                             println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
                         }
                     }
+                    "ice" => {
+                        // the solver's own answer against every frost target after every move, what
+                        // is left being worth what the solver says: is there one it does not know?
+                        if !(0..2).any(|i| p.ready(&q.s, i, p.arms.frost)) {
+                            continue;
+                        }
+                        let (v, xs, ys) = solver::audit_value(&desk, &shelves, &q.s, 0, r);
+                        let here = lead(&q.s);
+                        let mut out = String::new();
+                        for who in (0..2).filter(|i| p.ready(&q.s, *i, p.arms.frost)).collect::<Vec<_>>() {
+                            let against = if who == 0 { &ys } else { &xs };
+                            let sum: f64 = against.iter().map(|k| k.1 as f64).sum();
+                            let own = solver::audit_turns(e, &q.s, who, r).iter().filter(|t| matches!(t.attack, AttackIn::Named { attack, .. } if attack as usize == p.arms.frost)).count();
+                            let mut best: Option<(f64, RawTurn)> = None;
+                            let mut n = 0;
+                            for m in p.moves(&q.s, who) {
+                                for t in p.frosts(&q.s, who, m, r) {
+                                    let t = m.with_attack(p.arms.frost as u8, t);
+                                    let mut w = 0.0;
+                                    for (o, pr) in against {
+                                        let st = if who == 0 { p.step(&q.s, t, *o) } else { p.step(&q.s, *o, t) };
+                                        w += *pr as f64 / sum * ((lead(&st) - here) as f64 + if st.result.is_some() { 0.0 } else { solver::audit_value(&desk, &shelves, &st, 0, r - 1).0 });
+                                    }
+                                    let w = if who == 0 { w - v } else { v - w };
+                                    n += 1;
+                                    if best.is_none_or(|b| w > b.0) {
+                                        best = Some((w, t));
+                                    }
+                                }
+                            }
+                            count("frost turns there are", n);
+                            count("frost turns on the solver's list", own as u64);
+                            if let Some((w, t)) = best.filter(|b| b.0 > 2e-3) {
+                                out += &format!("\n  fighter {}: {} is worth {w:.4} more than its best", who + 1, show(e, &t));
+                                count("worth of the frost left out, in 1/1000 hp", (w * 1000.0) as u64);
+                            }
+                        }
+                        if out.is_empty() {
+                            count(&format!("{set}: no frost does better"), 1);
+                        } else {
+                            count(&format!("{set}: FROST DOES BETTER"), 1);
+                            if !quiet {
+                                println!("ICE r{r} {} {}: solver {v:.4}{out}\n  {}", q.at, e.map.name, describe(e, &q.s));
+                            }
+                        }
+                    }
                     "wide" => {
                         // how many different shots there are when targets farther out are tried
                         for w in [8, 12, 16, 20, 25, 30, 45, 60, 90] {
@@ -647,7 +710,7 @@ fn main() {
                             }
                         }
                     }
-                    _ => panic!("worth, lists, keys, raw, frost, wide or real"),
+                    _ => panic!("worth, lists, keys, raw, frost, ice, wide or real"),
                 }
                 }
                 }

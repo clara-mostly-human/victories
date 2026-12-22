@@ -166,7 +166,7 @@ impl<'a> Plain<'a> {
         v
     }
 
-    fn ready(&self, s: &State, i: usize, attack: usize) -> bool {
+    pub fn ready(&self, s: &State, i: usize, attack: usize) -> bool {
         s.fighters[i].state == FState::Idle && s.fighters[i].alive && s.fighters[i].cd_attack[attack] == 0
     }
 
@@ -360,7 +360,7 @@ impl<'a> Plain<'a> {
     /// The targets for frost worth telling apart after move `m` with 4 to 6 ticks left. It makes
     /// a step begun inside it (from the tick after the throw) cost 2 ticks more, which shows when
     /// another step could still come after: a step in tick k, the next in k + 2 at the soonest.
-    fn frosts(&mut self, s: &State, i: usize, m: RawTurn, r: u32) -> Vec<P> {
+    pub fn frosts(&mut self, s: &State, i: usize, m: RawTurn, r: u32) -> Vec<P> {
         assert!((4..=6).contains(&r));
         let AttackKind::Area { range, radius, .. } = self.e.rules.attacks[self.arms.frost].kind else { unreachable!() };
         let mut from: Vec<P> = self.launches(s, i, m).iter().map(|q| q.0).collect();
