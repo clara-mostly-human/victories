@@ -27,7 +27,7 @@
     size_t stride[30];                            // the bytes from one place's part of it to the next's
     NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
     int places[PLACES];                           // theirs
-    NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked
+    NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked, nil until it is (a search never does)
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
     double last;
@@ -70,7 +70,6 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
         g->out = [NSMutableArray new];
-        g->past = [NSMutableArray new];
         for (int i = 0; i < 30; i++) g->bound[i] = -1;
         MTLCompileOptions* o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion4_0;
@@ -259,11 +258,12 @@ int gm_out(void* p) {
         return (int)g->out.count;
     }
 }
-// seconds the GPU worked on the hand-overs that came back since the last call
+// seconds the GPU worked on the hand-overs that came back since the last call; the first call only begins to count
 double gm_worked(void* p) {
     Search* g = (__bridge Search*)p;
     double sum = 0;
     @autoreleasepool {
+        if (!g->past) g->past = [NSMutableArray new];
         for (id<MTLCommandBuffer> cb in g->past) {
             [cb waitUntilCompleted];
             double from = cb.GPUStartTime > g->last ? cb.GPUStartTime : g->last;
