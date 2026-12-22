@@ -526,6 +526,9 @@ impl Chip for Metal {
     fn worked(&mut self) -> f64 {
         unsafe { gm_worked(self.maps[self.now].g.0) }
     }
+    fn spent(&mut self) -> f64 {
+        unsafe { gm_spent(self.maps[self.now].g.0, &mut 0) }
+    }
     fn engine_did(&mut self) -> [f64; 3] {
         let mut t = [0.0; 3];
         if !self.nine.is_null() { unsafe { gm_nine_did(self.nine, t.as_mut_ptr()) }; }

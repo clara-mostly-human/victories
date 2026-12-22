@@ -202,6 +202,10 @@ pub trait Chip {
     fn worked(&mut self) -> f64 {
         0.0
     }
+    /// The same without a wait for those whose times are not known yet (`gm_spent`).
+    fn spent(&mut self) -> f64 {
+        0.0
+    }
     /// For measuring: what the Neural Engine did since the last call, if it runs the network (`open_beside`): runs, boards in them, and
     /// the seconds they took.
     fn engine_did(&mut self) -> [f64; 3] {
@@ -260,6 +264,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn worked(&mut self) -> f64 {
         (**self).worked()
+    }
+    fn spent(&mut self) -> f64 {
+        (**self).spent()
     }
     fn engine_did(&mut self) -> [f64; 3] {
         (**self).engine_did()

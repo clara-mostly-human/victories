@@ -449,8 +449,10 @@ impl<C: Sea> Waves<C> {
         // (some never tell: `worked` asked for them)
         while self.paid.len() > self.out + 8 { self.paid.pop_front(); }
     }
+    /// It pays for work of the GPU's that was not a wave (the other half's, `joint`).
+    pub(crate) fn pays(&mut self, seconds: f64) { self.purse.pays(seconds) }
     /// Its part of the chip now, and whether a wave may go.
-    fn may(&mut self) -> (Part, bool) {
+    pub(crate) fn may(&mut self) -> (Part, bool) {
         let part = self.share.now();
         (part, self.purse.may(self.clock.elapsed().as_secs_f64(), &part))
     }

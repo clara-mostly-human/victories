@@ -11,6 +11,7 @@
 //! all lines. A pair with more than that is shared, and what comes after it is given out one by one.
 
 use crate::flow::{Chip, Flow, Lead, Lost, Not};
+use crate::share::Part;
 use crate::tree::{GAct, NONE};
 use crate::wave::{Sea, WNode, Waves, ACT_STEP};
 use std::time::Instant;
@@ -96,6 +97,8 @@ pub struct Joint<C: Chip, S: Sea> {
     late: bool,
     /// batches of the core's half, of all searches
     pub batches: u64,
+    /// others share the chip, or did (`share`): from then on the core's half pays for its batches out of the same part as the waves
+    pays: bool,
 }
 const LENT: u32 = 5;
 const PLACE: u32 = 0xff_ffff;
@@ -111,7 +114,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
         // (nothing is worked out ahead of the core's lines: that would take the waves' time)
         flow.ahead_of(0);
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, map: 0, late: false, batches: 0 }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, map: 0, late: false, batches: 0, pays: false }
     }
     /// The core's half starts anew at the waves' root, `s`: a position of map `map`. Nothing of the waves may be out.
     pub fn join(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
@@ -489,7 +492,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             Err(Not::Late) => return self.end(until).map(|_| 0),
             Err(_) => return Err(Lost),
         }
-        let (mut k, mut next, mut went) = (1u32, 0.0, Instant::now());
+        let (mut k, mut next, mut went, mut paid) = (1u32, 0.0, Instant::now(), self.flow.batches);
         loop {
             let now = Instant::now();
             if until.is_some_and(|u| now >= u) || self.waves.visits() - from >= lines { break; }
@@ -513,7 +516,14 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 went = Instant::now();
                 continue;
             }
-            if self.flow.turn(self.how.out)?.is_some() {
+            // (beside others its batches wait as the waves do while the two have had their part of the GPU's time)
+            let (part, may) = self.waves.may();
+            self.pays |= part != Part::WHOLE;
+            if self.pays && self.flow.batches != paid {
+                paid = self.flow.batches;
+                self.waves.pays(self.flow.chip.spent());
+            }
+            if self.flow.turn(if may { self.how.out } else { 0 })?.is_some() {
                 went = now;
             } else if now.duration_since(went).as_secs_f64() > 0.1 {
                 // (nothing came for a long time: whether the GPU is silent is found by who waits for it)
