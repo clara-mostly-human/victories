@@ -422,7 +422,7 @@ impl<'a> Mill<'a> {
         // (those whose lists were asked for, when some have come)
         for _ in 0..if std::mem::take(&mut self.came[1]) { self.ahead[1].len() } else { 0 } {
             let (k, s) = self.ahead[1].pop_front().unwrap();
-            if self.listed(&s, self.kids[k as usize].d) {
+            if self.ask_lists(&s, self.kids[k as usize].d) {
                 self.open_long(k, &s);
             } else {
                 self.ahead[1].push_back((k, s));
@@ -472,11 +472,8 @@ impl<'a> Mill<'a> {
         }
     }
 
-    /// Are both sides' lists of a position with the GPU?
-    pub(super) fn listed(&self, (e, w, x, s): &Seen, d: u32) -> bool {
-        [*x, 1 - *x].iter().all(|seat| self.lists.contains_key(&self.list_key(*w, e, s, *seat, d).0))
-    }
-    /// The same; those that are not are asked for. (With no helpers they are made when needed.)
+    /// Are both sides' lists of a position with the GPU? Those that are not are asked for. (With
+    /// no helpers they are made when needed.)
     pub(super) fn ask_lists(&mut self, (e, w, x, s): &Seen, r: u32) -> bool {
         if self.desk.is_none() {
             return true;
@@ -526,7 +523,7 @@ impl<'a> Mill<'a> {
                 break;
             }
             let (k, s) = self.ahead[0].pop_front().unwrap();
-            if self.listed(&s, 2) {
+            if self.ask_lists(&s, 2) {
                 self.open_duo(k, &s);
             } else {
                 self.ahead[0].push_back((k, s));
@@ -1177,7 +1174,7 @@ impl<'a> Mill<'a> {
             };
             for b in 0..info.bodies {
                 let y = self.tally(q, z, &mix[1 - z], b as usize).unwrap();
-                let (from, many) = info.shots[b as usize];
+                let (_, many) = info.shots[b as usize];
                 if many > 0 {
                     let more = q.worth[z].unwrap_or(f64::INFINITY);
                     if y.cap + more <= s.good {

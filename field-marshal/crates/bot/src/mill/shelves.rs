@@ -103,6 +103,8 @@ impl Mill<'_> {
                 self.gpu.put_two(trios::list_word(*k), *l);
             }
         }
+        // (some of them may have been made for positions that are about to begin)
+        self.came = [true; 2];
         self.n.cleared += 1;
     }
 }
