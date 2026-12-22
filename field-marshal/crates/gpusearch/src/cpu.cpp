@@ -127,11 +127,12 @@ unsigned gs_flow_child(const Flow* f, unsigned i, unsigned j) {
     return k->id - 1;
 }
 void gs_flow_root(Flow* f, unsigned id) { flow_root(*f, id); }
-// (see `flow_keep`) `ends`: where the lists of each part end now; false when nothing could be done
-bool gs_flow_keep(Flow* f, int x, unsigned turn, unsigned most, unsigned* ends) {
-    if (!flow_keep(*f, x, turn, most)) return false;
+// (see `flow_keep`) `ends`: where the lists of each part end now, when it was done
+int gs_flow_keep(Flow* f, int x, unsigned turn, unsigned most, double seconds, unsigned* ends) {
+    int r = flow_keep(*f, x, turn, most, seconds);
+    if (r != KEEP_DONE) return r;
     for (uint p = 0; p < PARTS; p++) ends[p] = f->tops[p];
-    return true;
+    return KEEP_DONE;
 }
 // lines from now on begin with turn `turn` of fighter `x`, the other's turns in the shares they have at the root now; x < 0: no longer
 void gs_flow_first(Flow* f, int x, unsigned turn) {

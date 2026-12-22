@@ -604,8 +604,11 @@ static void flow_reach(Flow& f, int x, uint turn, uint most) {
 // The tree cut down to what lies under the root (with x >= 0: under turn `turn` of fighter `x` there), or of that the `most`
 // positions that the most lines went on from, and moved together at the front of the store. The turns that lead to a position
 // that goes keep its lines and results; the next line that comes there asks for it again. Only when nothing is out, no line
-// waits and none is on its way. false: the lists do not lie as they should, and nothing was moved.
-static bool flow_keep(Flow& f, int x, uint turn, uint most) {
+// waits and none is on its way. What stays is counted first, which changes nothing: when that is not done `seconds` after it began
+// (the core was taken away, say) the tree is left as it was. KEEP_AMISS: the lists do not lie as they should, and nothing was moved.
+enum { KEEP_DONE, KEEP_AMISS, KEEP_LATE };
+static int flow_keep(Flow& f, int x, uint turn, uint most, double seconds) {
+    auto begun = std::chrono::steady_clock::now();
     // (a position comes after the one it was made from, but not after all that lead to it with `join`)
     bool joined = f.H.join != 0;
     uint n = f.n_nodes, m = 0, root = f.root, from = joined ? 0 : root;
@@ -667,7 +670,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
                 if (len == 0 && !amiss) continue;
                 if (amiss || d.acts[x] < past[p]) {
                     f.cuts.pop_back();
-                    return false;
+                    return KEEP_AMISS;
                 }
                 next[p] = std::max(next[p], d.acts[x] + len);
                 held[p] += room(d, x);
@@ -676,6 +679,10 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
         f.pasts.push_back(past);
         f.helds.push_back(held);
         past = next;
+    }
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count() > seconds) {
+        f.cuts.pop_back();
+        return KEEP_LATE;
     }
     s = 0;
     for (size_t c = 0; c + 1 < f.cuts.size(); c++) {
@@ -773,7 +780,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
         }
         d.spare = (uint)(t - f.table);
     }
-    return true;
+    return KEEP_DONE;
 }
 
 // the line that waited for position `id` has its result
