@@ -12,6 +12,8 @@
 //! ticks; that turn is weighed beside the playbooks'. One line (`cost`) for every turn looked at: what both sent turns give up.
 //! `--changed N`: at every Nth turn in sight the last playbook decides; where its solver changed the turn the others decide too, and for each a line for `guided --grade` is written: its turn as `was`, the last one's as `now`, and what the
 //! long search makes of both after the turn the opponent really sent (`value`).
+//! `--live 1`: each playbook has a tracker of its own with its own switches (`track_unseen`, `track_shot_origin`), and decides on every
+//! tick out of sight and on the one before, as in a game, so that its guesses go from tick to tick; every `--every`th is weighed.
 //! `--at LIST`: only the turns of LIST (the arena's lines with ARENA_CHANGED=1, its replays): each playbook decides there anew, and a line
 //! for `guided --grade` is written with its turn as `was` and the one sent as `now`.
 use marshal::policy::{decide, Playbook};
@@ -42,6 +44,7 @@ fn main() {
     let refused = num(take("--refused", "0")) as f64;
     let (against, unseen) = (take("--against", "songbird"), num(take("--unseen", "1")) > 0);
     let changed = num(take("--changed", "0"));
+    let own = num(take("--live", "0")) > 0;
     let at: Vec<Value> = Some(take("--at", "")).filter(|f| !f.is_empty()).map_or(Vec::new(), |f| {
         std::fs::read_to_string(f).expect("the list").lines().map(|l| serde_json::from_str(l).expect("a turn of the list")).collect()
     });
@@ -81,14 +84,37 @@ fn main() {
         let mut s = e.new_match(r.seed);
         let mut t = Tracker::for_engine(e.clone(), x, r.seed as i64);
         t.unseen_deeds = unseen;
+        // `--live`: a tracker for each playbook (its seed is what its guesses are kept under), and which ticks are out of sight
+        let mut each: Vec<Tracker> = if own { (0..books.len()).map(|i| Tracker::for_engine(e.clone(), x, r.seed as i64 + ((i as i64 + 1) << 40))).collect() } else { Vec::new() };
+        for (t, b) in each.iter_mut().zip(&books) {
+            (t.unseen_deeds, t.shot_origin) = (b.track_unseen, b.track_shot_origin);
+        }
+        let mut dark: Vec<bool> = Vec::new();
+        if own {
+            let mut s = s;
+            for q in &r.ticks {
+                dark.push(View::from_state(e, &s, x).enemy.is_none());
+                e.step(&mut s, &q.turns);
+            }
+        }
         let (mut prev, mut events, mut hidden, mut shown_n, mut last) = (None, Vec::new(), 0u32, 0u32, -1i32);
-        for q in &r.ticks {
+        for (n, q) in r.ticks.iter().enumerate() {
             if s.result.is_some() {
                 break;
             }
             let view = View::from_state(e, &s, x);
             let told: Vec<Value> = visible_events(e, &s, x, &events).iter().map(|v| v.to_json(e)).collect();
             t.observe(&view, &told, prev);
+            let mut ready: Vec<_> = Vec::new();
+            for (i, (t, b)) in each.iter_mut().zip(&books).enumerate() {
+                t.observe(&view, &told, prev);
+                if (dark[n] || dark.get(n + 1) == Some(&true)) && s.fighters.iter().all(|f| f.alive) {
+                    marshal::policy::SOLVER_SAID.with(|l| l.take());
+                    let d = decide(t, &view, b);
+                    ready.push((d, marshal::policy::SOLVER_SAID.with(|l| l.take()), marshal::policy::guesses_now(r.seed as i64 + ((i as i64 + 1) << 40), x)));
+                    marshal::policy::sent_was(r.seed as i64 + ((i as i64 + 1) << 40), x, q.turns[x]);
+                }
+            }
             let near = view.enemy.is_some();
             if near {
                 last = s.tick;
@@ -147,9 +173,21 @@ fn main() {
                 }
                 if wanted {
                     let mut told: Vec<Value> = Vec::new();
+                    let there = s.fighters[1 - x].pos;
+                    // how much weight a playbook's guesses put on the true tile, and within two of it
+                    let sure: Vec<Value> = ready.iter().map(|r| {
+                        let all = r.2.iter().map(|g| g.1).sum::<f32>().max(1e-6);
+                        let within = |d: i32| r.2.iter().filter(|g| (g.0[0] - there[0]).abs().max((g.0[1] - there[1]).abs()) <= d).map(|g| g.1).sum::<f32>() / all;
+                        json!([within(0), within(2), r.2.len()])
+                    }).collect();
                     let said: Vec<_> = books
                         .iter()
-                        .map(|b| {
+                        .enumerate()
+                        .map(|(i, b)| {
+                            if let Some((d, s, _)) = ready.get(i) {
+                                told.push(s.map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
+                                return marshal::policy::Decision { turn: d.turn, sims: d.sims, score: d.score, note: d.note };
+                            }
                             marshal::policy::SOLVER_SAID.with(|l| l.take());
                             let d = decide(&t, &view, b);
                             told.push(marshal::policy::SOLVER_SAID.with(|l| l.take()).map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
@@ -201,7 +239,7 @@ fn main() {
                         .collect();
                     let i = turns.iter().position(|u| *u == q.turns[x]);
                     let was = i.map(|i| json!({ "worth": worths.get(i), "real": real.get(i), "gives": costs.iter().map(|c| c[i]).collect::<Vec<_>>() }));
-                    let v = json!({ "was": was, "bot": head["bots"][x]["name"], "game": name, "map": e.map.name, "tick": s.tick, "seat": x, "since": if near { 0 } else { s.tick - last }, "hp": [s.fighters[x].hp, s.fighters[1 - x].hp], "at": [s.fighters[x].pos, s.fighters[1 - x].pos], "sent": shown(&q.turns[x]), "books": rows });
+                    let v = json!({ "was": was, "bot": head["bots"][x]["name"], "game": name, "map": e.map.name, "tick": s.tick, "seat": x, "since": if near { 0 } else { s.tick - last }, "hp": [s.fighters[x].hp, s.fighters[1 - x].hp], "at": [s.fighters[x].pos, s.fighters[1 - x].pos], "sent": shown(&q.turns[x]), "sure": sure, "books": rows });
                     writeln!(out, "{v}").unwrap();
                 }
             }

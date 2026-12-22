@@ -1979,8 +1979,9 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
 }
 
 /// `one_tick_on` from the slab of `s` and what the shots in the air add to it. None: something
-/// a slab has no room for, or a repulsor that kills by itself one it could push onto a health pad
-/// (all else hits after every pad of the tick is taken).
+/// a slab has no room for, or a repulsor that kills by itself one it could push onto a pad (the dead
+/// take none, and with the power-up its shot in the air would hit harder; all else hits after every pad
+/// of the tick is taken).
 fn one_tick_by_slab(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     if !ONE_BY_SLAB.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -1992,7 +1993,7 @@ fn one_tick_by_slab(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
         let mine = c.e.rules.attacks.iter().zip(&s.fighters[i].cd_attack).filter(|(a, cd)| matches!(a.kind, AttackKind::Burst { .. }) && **cd <= 0);
         mine.map(|(a, _)| rules.hit(a.damage, true) + rules.hit(c.e.rules.fighter_collision_damage, true)).max().unwrap_or(0)
     };
-    if (0..2).any(|z| hp[z] <= burst(who[1 - z]) && pads_near(c.e, s, who[z], 1, PadKind::Health) > 0) {
+    if (0..2).any(|z| hp[z] <= burst(who[1 - z]) && [PadKind::Health, PadKind::Power].iter().any(|kind| pads_near(c.e, s, who[z], 1, *kind) > 0)) {
         return None;
     }
     let slab = slab_of(c, s, c.x);
