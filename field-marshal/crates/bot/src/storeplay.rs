@@ -197,6 +197,8 @@ pub mod solver {
     pub struct Judged {
         /// for each turn asked about, whether it stands
         pub open: Vec<bool>,
+        /// and whether it does by itself, not only as an answer to a turn of the other
+        pub alone: Vec<bool>,
         /// turns that were not asked about and belong to them
         pub more: Vec<RawTurn>,
         /// of those standing: how many hold against whatever the other plays, and how many are
@@ -451,6 +453,7 @@ pub mod solver {
                 }
             }
             out[0].secs[0] = from.elapsed().as_secs_f64();
+            (0..2).for_each(|z| out[z].alone = out[z].open.clone());
             if let Some(b) = before {
                 for z in 0..2 {
                     for t in &b[z].answers {

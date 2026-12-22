@@ -482,6 +482,8 @@ struct Top {
     cost: [Vec<f32>; 2],
     /// `How::twice`: whether each stood the last time it was asked about, and what it gave up by itself then
     last: [Vec<(Last<bool>, Last<f32>)>; 2],
+    /// `How::twice`: those that did not stand by themselves over both of the last two depths
+    refused: [Vec<bool>; 2],
     before: Option<[Judged; 2]>,
     /// solved as deep as it goes
     over: bool,
@@ -496,7 +498,7 @@ const SHARE: f32 = 0.04;
 
 impl Top {
     fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), cost: Default::default(), last: Default::default(), before: None, over: false }
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), cost: Default::default(), last: Default::default(), refused: Default::default(), before: None, over: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -552,11 +554,18 @@ impl Top {
             b => b.clone(),
         };
         let Some(mut j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, known.as_ref()) else { return false };
-        (0..2).for_each(|z| self.last[z].resize(l[z].len(), Default::default()));
+        for z in 0..2 {
+            self.last[z].resize(l[z].len(), Default::default());
+            self.refused[z].resize(l[z].len(), false);
+        }
         if how.twice {
-            for (last, open) in self.last.iter_mut().zip(&mut j).flat_map(|(l, j)| l.iter_mut().zip(&mut j.open)) {
-                last.0.put(self.depth, *open);
-                *open |= last.0.before != Some(false);
+            for z in 0..2 {
+                for i in 0..l[z].len() {
+                    let last = &mut self.last[z][i].0;
+                    last.put(self.depth, j[z].alone[i]);
+                    self.refused[z][i] = !j[z].alone[i] && last.before == Some(false);
+                    j[z].open[i] = !self.refused[z][i] || j[z].answers.contains(&l[z][i]);
+                }
             }
         }
         self.asked = [0, 1].map(|z| vec![if how.price > 0.0 { self.depth - 1 } else { self.depth }; l[z].len()]);
@@ -580,7 +589,7 @@ impl Top {
         let lines = ours_first(sh.guide.lines(), me);
         let front = lines[0].iter().enumerate().filter(|l| *l.1 > 0).max_by_key(|l| *l.1).map(|l| l.0).filter(|i| j[0].open.get(*i) == Some(&false));
         let mut s = held(&sh.said);
-        s.out = how.among.is_none().then(|| j[0].out(&self.lists[0]));
+        s.out = how.among.is_none().then(|| if how.twice { self.out(j) } else { j[0].out(&self.lists[0]) });
         s.cost = self.lists[0].iter().zip(&self.cost[0]).filter(|c| *c.1 > 0.0).map(|c| (*c.0, *c.1)).collect();
         if let Some(t) = front.and_then(|i| self.lists[0].get(i)).filter(|t| s.turned.last().is_none_or(|l| l.2 != **t)) {
             s.turned.push((self.depth, how.started.elapsed().as_secs_f64() * 1e3, *t));
@@ -590,6 +599,13 @@ impl Top {
             return;
         }
         s.root.push(Stage { ticks: self.depth, worth: self.worths[self.depth as usize - 1], at: how.started.elapsed().as_secs_f64() * 1e3, of: [0, 1].map(|z| self.lists[z].len()), left });
+    }
+
+    /// `How::twice`: our turns that are not to be played.
+    fn out(&self, j: &[Judged; 2]) -> Vec<RawTurn> {
+        let list = &self.lists[0];
+        let refused = list.iter().zip(&self.refused[0]).filter(|r| *r.1).map(|r| r.0);
+        refused.chain(j[0].answers.iter().filter(|a| !list.contains(a))).copied().collect()
     }
 
     /// The turn standing that most lines go through, among those not asked about for the ticks
@@ -607,7 +623,7 @@ impl Top {
                     best = (0.0, Some((z, i)));
                 }
                 // (an answer to a turn of the other stays whatever it costs)
-                if part >= share && part > best.0 && j[z].open[i] && self.asked[z][i] < self.depth && !j[z].answers.contains(&self.lists[z][i]) {
+                if part >= share && part > best.0 && j[z].open[i] && self.asked[z][i] < self.depth && (twice || !j[z].answers.contains(&self.lists[z][i])) {
                     best = (part, Some((z, i)));
                 }
             }
@@ -647,11 +663,12 @@ impl Top {
     fn rule(&mut self, how: &How, z: usize, i: usize, ok: bool) -> bool {
         let last = &mut self.last[z][i].0;
         last.put(self.depth, ok);
-        let before = last.before;
+        let refused = !ok && (!how.twice || last.before == Some(false));
+        let was = std::mem::replace(&mut self.refused[z][i], refused);
         let Some(j) = &mut self.before else { return false };
-        let open = ok || how.twice && before != Some(false);
+        let open = !refused || how.twice && j[z].answers.contains(&self.lists[z][i]);
         // (without `twice` what is out stays out: it is not asked about)
-        let new = j[z].open[i] != open;
+        let new = j[z].open[i] != open || was != refused;
         j[z].open[i] = open;
         new
     }
@@ -699,6 +716,7 @@ impl Top {
                 self.cost[z].push(0.0);
                 self.last[z].push(Default::default());
                 self.last[z][i].0.put(LEAST, ok);
+                self.refused[z].push(false);
             }
         }
         (self.seen, self.lists) = (n, l);
@@ -716,6 +734,7 @@ impl Top {
                         Some(i) => {
                             (j[z].open[i], self.asked[z][i]) = (true, self.depth);
                             self.last[z][i].0.put(self.depth, true);
+                            self.refused[z][i] = false;
                         }
                         None if !j[z].more.contains(t) => j[z].more.push(*t),
                         None => {}
