@@ -258,8 +258,8 @@ inline void wv_best(thread WvMix& out, thread const uint* strip, int n, uint man
 
 // ---- what a game asks of those after it, and the turns that hold each side's guess down
 kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
-                     device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device const WvCell* cells [[buffer(12)]],
-                     device uint* asked [[buffer(16)]], device const uint* act [[buffer(17)]], device const float2* ests [[buffer(18)]],
+                     device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device WvCell* cells [[buffer(12)]],
+                     device uint* asked [[buffer(16)]], device const uint* act [[buffer(17)]], device float2* ests [[buffer(18)]],
                      device float* mixes [[buffer(19)]], device const uint* turns [[buffer(13)]], device const WvStrip* strips [[buffer(11)]], device WvAims* aims [[buffer(27)]], device uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float shared[WG + 1];
     if (tid >= h.l[r].each[0]) return;
@@ -267,6 +267,54 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     device WvNode& q = nodes[id];
     const float eps = wv_eps(h, r), less = wv_eps(h, r - 1);
     const uint work = q.made;
+    // Where both sides' guesses have the same pair of turns, what one has played the other knows.
+    for (int z = 0; z < 2; z++) {
+        const int y = 1 - z;
+        const uint few = q.few[y];
+        uint col[WG];          // (where our guessed turns are in their strips)
+        for (int i = 0; i < q.n[z]; i++) {
+            const uint t = q.on[z][i];
+            uint at = t < q.few[z] ? t : 0xFFFFFFFF;
+            for (uint k = lane; k < q.xdone[z] && t >= q.few[z] && at == 0xFFFFFFFF; k += 32) at = (extras[q.xat[z] + k] & XSHOT) == t ? q.few[z] + k : at;
+            col[i] = (q.fresh[z] >> i) & 1 ? 0xFFFFFFFF : simd_min(at);
+        }
+        for (uint k = few + lane; k < few + q.xdone[y]; k += 32) {
+            const uint t = extras[q.xat[y] + k - few] & XSHOT;
+            int j = q.n[y] - 1;
+            while (j >= 0 && (q.on[y][j] != t || ((q.fresh[y] >> j) & 1) != 0)) j--;
+            for (int i = 0; i < q.n[z] && j >= 0; i++) {
+                if (col[i] == 0xFFFFFFFF) continue;
+                device WvCell& to = cells[strips[q.strip[z][i]].at + k];
+                if (to.child != LATER) continue;
+                WvCell o = cells[strips[q.strip[y][j]].at + col[i]];
+                if (o.child != NONE && o.child >= LATER) continue;
+                o.turn = t;
+                to = o;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_device);
+    }
+    // A shot in the air does its side no harm: so where the gun was used without one it is worth no more to that side than after any
+    // of its shots that is known, whatever was guessed when it was met.
+    for (int z = 0; z < 2; z++) {
+        const uint few = q.few[1 - z];
+        device const uint* list = turns + q.list[1 - z];
+        for (uint k = few + lane; k < few + q.xdone[1 - z]; k += 32) {
+            const uint body = list[extras[q.xat[1 - z] + k - few] & XSHOT] & 31;
+            uint col = few;
+            while (col > 0 && list[col - 1] != (body | 4 << 5)) col--;
+            for (int i = 0; i < q.n[z] && col > 0; i++) {
+                if ((q.fresh[z] >> i) & 1) continue;
+                const uint at = strips[q.strip[z][i]].at;
+                const WvCell g = cells[at + col - 1], o = cells[at + k];
+                if (g.child >= LATER || (o.child != NONE && o.child >= LATER)) continue;     // (NONE: exactly its gain)
+                const float2 is = wv_likely(cells, bounds, ests, at + k) - g.gain, v = bounds[g.child], e = clamp(ests[g.child], v.x, v.y);
+                const float2 to = clamp(z == 0 ? max(e, is) : min(e, is), v.x, v.y);
+                if (any(to != e)) ests[g.child] = to;
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_device);
     WvMix mix[2];
     for (int z = 0; z < 2; z++) {
         for (int i = 0; i < WG; i++) mix[z].p[i] = 0;

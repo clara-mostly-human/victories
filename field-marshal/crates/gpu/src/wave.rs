@@ -665,7 +665,7 @@ impl LastGpu {
         let q = &self.buf_of::<Node>(0, V_NODES, id as usize + 1)[id as usize];
         let say = |t: u32| format!("{}{}{}", t & 31, ["-", "s", "b", "f", "g"][(t >> 5 & 7) as usize], if t >> 5 & 7 == 1 || t >> 5 & 7 == 3 { format!("({},{})", (t >> 8 & 255) as i32 - 64, (t >> 16 & 255) as i32 - 64) } else { String::new() });
         let turn = |z: usize, at: u32| self.buf_of::<u32>(0, V_TURNS, (q.list[z] + at) as usize + 1)[(q.list[z] + at) as usize];
-        let mut out = format!("made {} asked [{}, {}]\n", q.made, q.ab[0], q.ab[1]);
+        let mut out = format!("made {} asked [{}, {}] hope {:?}\n", q.made, q.ab[0], q.ab[1], q.hope);
         for z in 0..2 {
             for i in 0..q.n[z] as usize {
                 out += &format!("side {z} {} mix {:.3} fresh {}:", say(turn(z, q.on[z][i] as u32)), q.mix[z][i], q.fresh[z] >> i & 1);
@@ -677,7 +677,8 @@ impl LastGpu {
                         if c.child < 0xFFFF_FFF0 {
                             let v = self.wave_bounds(c.child);
                             let g = c.gain as f32;
-                            out += &format!("=#{}[{:.2},{:.2},{:.2}]", c.child, v[0] + g, self.est(c.child) + g, v[1] + g);
+                            let e = self.buf_of::<[f32; 2]>(0, V_ESTS, c.child as usize + 1)[c.child as usize];
+                            out += &format!("=#{}[{:.3},{:.3},{:.3},{:.3}]", c.child, v[0] + g, e[0].clamp(v[0], v[1]) + g, e[1].clamp(v[0], v[1]) + g, v[1] + g);
                         } else if c.child == u32::MAX {
                             out += &format!("={}", c.gain);
                         } else {
