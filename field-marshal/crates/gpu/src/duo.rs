@@ -33,7 +33,7 @@ const CAP_HELP: usize = 1024;
 pub const NEW: u32 = 1 << 31;
 
 #[repr(C)]
-struct GDuo {
+pub(crate) struct GDuo {
     key: [u64; 2],
     other: [u64; 2],
     n_on: [u32; 2],
@@ -51,7 +51,7 @@ struct GDuo {
     /// (of one the GPU began for a game of three ticks: `trio`)
     chain: u32,
     cap: [f32; 2],
-    live: u32,
+    pub(crate) live: u32,
     spare: u32,
 }
 const _: () = assert!(std::mem::size_of::<GDuo>() == 4192);

@@ -3,7 +3,7 @@
 //! the GPU itself, in numbers for positions that are set aside for that; the lists of turns they
 //! need and the GPU does not have are asked for.
 
-use crate::duo::{asked, two, Done, D_DUOS, D_HEAD};
+use crate::duo::{asked, two, Done, GDuo, D_DUOS, D_HEAD};
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
 
@@ -217,6 +217,20 @@ impl LastGpu {
             }
         }
         false
+    }
+
+    /// None of them is there any more. (No trip is away.)
+    pub fn no_twos(&mut self) {
+        self.buf_of::<[u64; 4]>(0, T_LISTS, 1 << LIST_BITS).fill([0; 4]);
+    }
+    /// Which of the first numbers, those for the games begun there, are such a game that is not
+    /// done.
+    pub fn born_there(&self) -> Vec<bool> {
+        if self.n_trios == 0 {
+            return Vec::new();
+        }
+        let n = self.n_born;
+        self.buf_of::<GDuo>(0, D_DUOS, n).iter().map(|d| d.live != 0).collect()
     }
 
     /// Makes a trip ready for them, and has what is in `l` taken in.

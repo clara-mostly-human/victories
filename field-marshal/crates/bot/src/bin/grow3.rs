@@ -4670,6 +4670,7 @@ fn main() {
                     trust: num("--mill-trust", 1000.0),
                     first_asks: num("--mill-asks", 16.0) as usize,
                     mem: num("--mill-mem", 3000.0) as usize * 1_000_000,
+                    codes: num("--mill-codes", 256.0) as usize * 1_000_000,
                     slack: num("--mill-slack", 1e-7),
                     stack: plan.stack,
                 };
@@ -4719,7 +4720,7 @@ fn main() {
                 let deep = json!({ "grouped": r.grouped, "kids": r.kids, "wants": r.wants, "rests": r.rests, "listers_s": r.listers_ms / 1e3, "feeder_s": r.worked_ms / 1e3, "taken_back": r.taken_back, "capped": r.capped, "passes": r.passes, "put_in": r.put_in, "idle": r.idle, "dropped": r.dropped, "held_mb": r.held >> 20, "gpu_mb": r.gpu_bytes >> 20 });
                 eprintln!("{}", json!({ "trios": { "worth": r.trios[0], "bound": r.trios[1], "hard": r.trios_hard, "there": r.trios_there / r.duo_trips.max(1), "born": r.born, "asks": r.trio_asks, "told": r.trio_told[0], "joined": r.trio_told[1], "looks": r.trio_looks, "cells": r.trio_cells, "kids": r.trio_kids, "needs": r.trio_needs, "no_slot": r.trio_waits[0], "no_page": r.trio_waits[1], "odd": r.trio_odd } }));
                 eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms, "start_ms": r.start_ms,
-                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "deep": deep, "helped": r.helped, "forgot": r.forgot, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
+                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "deep": deep, "helped": r.helped, "forgot": r.forgot, "cleared": [r.cleared, r.lists_gone], "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
                     "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));
             }
         } else if feeds {

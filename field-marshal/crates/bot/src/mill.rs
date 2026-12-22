@@ -14,6 +14,7 @@ mod deep;
 mod desk;
 mod group;
 mod index;
+mod shelves;
 mod trios;
 pub(crate) use index::soon;
 
@@ -77,6 +78,8 @@ pub struct Plan {
     /// bytes for all of it, the GPU's working room too, the shared tables aside: positions that
     /// do not fit are worked out again
     pub mem: usize,
+    /// bytes of it for the lists of turns
+    pub codes: usize,
     /// a turn left out may be better than those in play by so many hp: a worth `d` ticks from
     /// the end is right to within `2 d - 3` times that
     pub slack: f64,
@@ -181,6 +184,9 @@ pub struct Report {
     pub duos_there: u64,
     pub helped: u64,
     pub forgot: u64,
+    /// how often the oldest lists of turns made here were cleared, and how many lists went
+    pub cleared: u64,
+    pub lists_gone: u64,
     /// longer games: shots ruled out by their group, groups asked about, groups that came to more
     pub grouped: [u64; 3],
     /// longer games: positions met, those asked for their worth and for a bound, bounds that
@@ -249,6 +255,8 @@ impl Report {
         self.duos_there += o.duos_there;
         self.helped += o.helped;
         self.forgot += o.forgot;
+        self.cleared += o.cleared;
+        self.lists_gone += o.lists_gone;
         self.kids += o.kids;
         (0..2).for_each(|k| self.wants[k] += o.wants[k]);
         self.rests += o.rests;
@@ -413,7 +421,7 @@ struct Mill<'a> {
     tops: Vec<(u64, [u32; 2])>,
     /// lists of turns with the GPU, by world and `turns_key`
     lists: HashMap<(u32, u64), List, BuildHasherDefault<Stir>>,
-    n_codes: usize,
+    shelves: shelves::Shelves,
     /// the turns that did best lately, by ticks left and side
     best: Vec<[u32; 2]>,
     /// lines to ask for, by ticks left
@@ -475,7 +483,7 @@ impl<'a> Mill<'a> {
         }
         let nodes = born.iter().map(|_| None).collect();
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 2], cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 2], cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -516,9 +524,11 @@ impl<'a> Mill<'a> {
     fn keep_list(&mut self, k: desk::Key, e: &Engine, list: &[RawTurn], info: Option<deep::Info>) -> List {
         let groups = info.as_ref().map_or(&[][..], |i| &i.codes[list.len()..]);
         let more = info.as_ref().map_or(Vec::new(), |i| i.told(list.len(), (k.1 >> 58) as u32));
-        let l = self.gpu.put_list(e, self.n_codes, list, groups, &more);
-        self.n_codes += l.room() + more.len();
-        if info.is_none() && !self.trios.is_empty() {
+        let short = info.is_none();
+        let at = self.shelf(short, 3 * (list.len() + groups.len()) + more.len());
+        let l = self.gpu.put_list(e, at, list, groups, &more);
+        self.on_shelf(short, k, l, l.room() + more.len());
+        if short && !self.trios.is_empty() {
             self.gpu.put_two(trios::list_word(k), l);
         }
         self.lists.insert(k, l);
@@ -711,6 +721,13 @@ impl<'a> Mill<'a> {
             self.n.ones_lists += self.gpu.lists_made().0 as u64;
             self.gpu.forget_lists();
             self.n.forgot += 1;
+        }
+        // (the lists made here: the oldest go, but those in use)
+        if self.shelves.full {
+            if !self.flying.is_empty() {
+                return Ok(());
+            }
+            self.clear_shelves();
         }
         // (a second trip of them follows on the first while there is much to do)
         loop {
