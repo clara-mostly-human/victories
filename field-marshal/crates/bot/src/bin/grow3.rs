@@ -33,6 +33,9 @@
 //!   shot or frost in the air taken out) and it is solved again; reported per change: the new
 //!   worth and what the first answer, moved with the change, loses there (0 = still right).
 
+#[global_allocator]
+static HEAP: marshal::heap::Heap = marshal::heap::Heap;
+
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::Write;
@@ -233,13 +236,51 @@ fn between(a: P, b: P) -> Vec<P> {
     v
 }
 
-/// The tiles the other fighter can be on when a shot meets it, for each of the `a.r` ticks: it
-/// steps, dashes (and cannot be hit in that tick) and is pushed. Never one too few.
-fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
-    treads(e, a).0
+/// Where the other fighter can be, for each of the `a.r` ticks.
+struct Ground {
+    /// the tiles it can be on when a shot meets it: it steps, dashes (and cannot be hit in that
+    /// tick) and is pushed. Never one too few.
+    on: Vec<Vec<P>>,
+    /// the tiles it can step from
+    steps: Vec<Vec<P>>,
+    /// for every tick and tile the number of that pair in `on` (`u16::MAX`: not there), and how
+    /// many there are
+    bit: Vec<u16>,
+    n: u16,
 }
 
-/// `stands`, and the tiles the other can step from in each tick.
+/// The ground of a move, which hangs on the move only as far as it can stop the other's dash.
+/// Each thread keeps those it made.
+fn ground(e: &Engine, a: &Aim) -> std::rc::Rc<Ground> {
+    thread_local!(static KEPT: std::cell::RefCell<HashMap<Aim, std::rc::Rc<Ground>>> = Default::default());
+    let stops = a.dash == 0 && between(a.start, a.from).iter().any(|t| cheb(*t, a.you) <= e.rules.dash_distance);
+    let (start, from) = if stops { (a.start, a.from) } else { (a.you, a.you) };
+    let a = Aim { start, from, burst: [a.burst[0], 0], dashes: false, best: false, ..*a };
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if let Some(g) = k.get(&a) {
+            return g.clone();
+        }
+        let (on, steps) = treads(e, &a);
+        let tiles = (e.map.w * e.map.h) as usize;
+        let mut bit = vec![u16::MAX; tiles * a.r as usize];
+        let mut n = 0;
+        for (k, l) in on.iter().enumerate() {
+            for p in l {
+                bit[k * tiles + (p[1] * e.map.w + p[0]) as usize] = n;
+                n += 1;
+            }
+        }
+        let g = std::rc::Rc::new(Ground { on, steps, bit, n });
+        if k.len() >= 2048 {
+            k.clear();
+        }
+        k.insert(a, g.clone());
+        g
+    })
+}
+
+/// The tiles of `Ground`: where a shot can meet the other, and where it can step from.
 fn treads(e: &Engine, a: &Aim) -> (Vec<Vec<P>>, Vec<Vec<P>>) {
     let map = &e.map;
     let next_to = |p: P, d: u8| [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]];
@@ -346,25 +387,14 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
     if let Some(v) = shelf.read().unwrap().get(&a) {
         return v.clone();
     }
-    let map = &e.map;
-    let tiles = (map.w * map.h) as usize;
-    let at = |p: P| (p[1] * map.w + p[0]) as usize;
-    let on = stands(e, &a);
-    // those tiles as bits, tick after tick
-    let mut bit = vec![u16::MAX; tiles * a.r as usize];
-    let mut n = 0;
-    for (k, l) in on.iter().enumerate() {
-        for p in l {
-            bit[k * tiles + at(*p)] = n;
-            n += 1;
-        }
-    }
-    let (ends, origins) = leaves(e, s, seat, mv, a.from);
+    let ground = ground(e, &a);
+    let left = leaves(e, &a, s, seat, mv);
+    let (ends, origins) = (&left.0, &left.1);
     // an aim is a tile, so from another tile it is another line: aims are told apart by their
     // lines from all the tiles the move can end on
     let ways = Ways::over(e, gun, a.r as u32);
     let some = apart(ways.lines, &ends.iter().map(|p| [a.from[0] - p[0], a.from[1] - p[1]]).collect::<Vec<P>>());
-    let words = (n as usize).div_ceil(64);
+    let words = (ground.n as usize).div_ceil(64);
     // (the last word: from which of the tiles the move can end on it is no shot at all, being
     // aimed at that very tile, and the gun stays ready)
     let wide = words * origins.len() + 1;
@@ -373,7 +403,8 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
     let mut kept: Vec<(u32, u32)> = Vec::new();
     let mut bits: Vec<u64> = Vec::new();
     let mut hits = vec![0u64; wide];
-    let mut seen: std::collections::HashSet<(u64, u64)> = Default::default();
+    let mut seen: std::collections::HashSet<u128, std::hash::BuildHasherDefault<Asis128>> = Default::default();
+    let tiles = (e.map.w * e.map.h) as usize;
     for i in 0..some.aims.len() {
         hits.fill(0);
         for (z, (end, fan)) in fans.iter().enumerate() {
@@ -383,7 +414,7 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
                 continue;
             }
             for t in fan.way(line) {
-                let b = bit[t[0] as usize * tiles + at([t[1] as i32, t[2] as i32])];
+                let b = ground.bit[t[0] as usize * tiles + (t[2] as i32 * e.map.w + t[1] as i32) as usize];
                 if b != u16::MAX {
                     hits[z * words + (b >> 6) as usize] |= 1 << (b & 63);
                 }
@@ -395,7 +426,7 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
             continue;
         }
         let h = hits.iter().fold((1u64, 2u64), |h, w| ((h.0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29), (h.1.rotate_left(31) ^ w).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)));
-        if seen.insert(h) {
+        if seen.insert((h.0 as u128) << 64 | h.1 as u128) {
             kept.push((i as u32, many));
             bits.extend_from_slice(&hits);
         }
@@ -437,7 +468,8 @@ fn throws(e: &Engine, ice: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -
     let AttackKind::Area { range, fuse, radius, .. } = e.rules.attacks[ice].kind else { panic!("not ice") };
     let map = &e.map;
     let r = a.r as i32;
-    let (on, steps) = treads(e, &a);
+    let ground = ground(e, &a);
+    let (on, steps) = (&ground.on, &ground.steps);
     let mut near: Vec<(i32, P)> = Vec::new();
     for k in 1..=fuse.min(r - 1 - e.rules.move_cooldown) {
         near.extend(steps[k as usize].iter().map(|p| (k, *p)));
@@ -445,7 +477,8 @@ fn throws(e: &Engine, ice: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -
     if fuse < r {
         near.extend(on[fuse as usize].iter().map(|p| (100, *p)));
     }
-    let (ends, _) = leaves(e, s, seat, mv, a.from);
+    let left = leaves(e, &a, s, seat, mv);
+    let ends = &left.0;
     let words = near.len().div_ceil(64);
     let wide = words * ends.len() + 1;
     let mut kept: Vec<(P, Vec<u64>, u32)> = Vec::new();
@@ -499,7 +532,23 @@ fn throws(e: &Engine, ice: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -
 /// Where the turn `mv` can end before any push (`from`, with the other out of its way, first),
 /// and where a shot fired with it then leaves from: that tile, or where the other's repulsor puts
 /// the shooter. Found by playing every move of the other with the engine.
-fn leaves(e: &Engine, s: &State, seat: usize, mv: RawTurn, from: P) -> (Vec<P>, Vec<(P, P)>) {
+fn leaves(e: &Engine, a: &Aim, s: &State, seat: usize, mv: RawTurn) -> std::rc::Rc<Leaves> {
+    // (it hangs on where both are and what the other can do in this one tick; kept by thread)
+    thread_local!(static KEPT: std::cell::RefCell<HashMap<Aim, std::rc::Rc<Leaves>>> = Default::default());
+    let a = Aim { step: a.step.min(1), dash: a.dash.min(1), burst: [0, a.burst[1].min(1)], r: 0, best: false, ..*a };
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() >= 8192 {
+            k.clear();
+        }
+        k.entry(a).or_insert_with(|| std::rc::Rc::new(leaves_of(e, s, seat, mv, a.from))).clone()
+    })
+}
+
+/// The tiles a move can end on, and for each of them the tiles its shot can leave from.
+type Leaves = (Vec<P>, Vec<(P, P)>);
+
+fn leaves_of(e: &Engine, s: &State, seat: usize, mv: RawTurn, from: P) -> Leaves {
     let burst = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. }));
     let (mut ends, mut origins) = (vec![from], vec![(from, from)]);
     let mut st = s.clone();
@@ -698,10 +747,64 @@ fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>
 /// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
 /// step to this tick.
 fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
-    if EVERY.load(std::sync::atomic::Ordering::Relaxed) {
-        return every_turn(e, s, seat, r, out);
+    if !EVERY.load(std::sync::atomic::Ordering::Relaxed) {
+        return listed_turns(e, s, seat, r, out);
     }
-    listed_turns(e, s, seat, r, out)
+    // the list hangs on little of the situation, so each thread keeps those it made
+    type Lists = HashMap<(usize, u128), Box<[RawTurn]>, std::hash::BuildHasherDefault<Asis128>>;
+    thread_local!(static LISTS: std::cell::RefCell<Lists> = Default::default());
+    let k = (e as *const Engine as usize, list_key(e, s, seat, r));
+    LISTS.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(v) = l.get(&k) {
+            out.clear();
+            out.extend_from_slice(v);
+            return;
+        }
+        every_turn(e, s, seat, r, out);
+        if l.len() >= 4096 {
+            l.clear();
+        }
+        l.insert(k, out.as_slice().into());
+    })
+}
+
+/// All that `every_turn` looks at: where both are, what the fighter can do this tick, when the
+/// other can step, dash and fire its repulsor, and whether one shot can stand for another.
+fn list_key(e: &Engine, s: &State, seat: usize, r: u32) -> u128 {
+    let (f, o) = (&s.fighters[seat], &s.fighters[1 - seat]);
+    let mut k = Pack(0, 0);
+    for v in [f.pos[0], f.pos[1], o.pos[0], o.pos[1]] {
+        k.put(v, 6);
+    }
+    k.put(r as i32, 5);
+    k.put((f.state == FState::Idle && f.alive && o.alive) as i32, 1);
+    k.put((f.cd_move == 0) as i32 * 2 + (f.cd_dash == 0) as i32, 2);
+    let wait = |v: i32| v.clamp(0, r as i32);
+    let held = if o.state == FState::Idle { 0 } else { (o.state_end - s.tick + 1).max(1) };
+    k.put(wait(o.cd_move.max(held)), 5);
+    k.put(wait(o.cd_dash.max(held)), 5);
+    for (i, a) in e.rules.attacks.iter().enumerate() {
+        k.put((f.cd_attack[i] == 0) as i32, 1);
+        if matches!(a.kind, AttackKind::Burst { .. }) {
+            k.put(wait(f.cd_attack[i]), 5);
+            k.put(wait(o.cd_attack[i].max(held)), 5);
+        }
+    }
+    k.put((BEST.load(std::sync::atomic::Ordering::Relaxed) && sooner_is_better(e, s, seat, r)) as i32, 1);
+    // (times an odd number: still another number for every other key, spread over all the bits)
+    k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)
+}
+
+/// Small numbers side by side: what is put in, and how many bits it takes.
+struct Pack(u128, u32);
+
+impl Pack {
+    fn put(&mut self, v: i32, bits: u32) {
+        assert!((0..1 << bits).contains(&v) && self.1 + bits <= 128, "does not fit: {v} in {bits} bits");
+        self.0 |= (v as u128) << self.1;
+        self.1 += bits;
+    }
 }
 
 /// Frost thrown now goes off after its fuse, and until then only makes the wait after a step
