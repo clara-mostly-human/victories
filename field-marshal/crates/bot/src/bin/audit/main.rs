@@ -32,6 +32,8 @@
 //!       pairs of turns the solver counts as one though their fingerprints differ: one worth?
 //!   audit frost --list FILES.txt --r 3
 //!       frost where the lists leave it out: random play with and without it comes to the same
+//!   audit say --list FILES.txt --r 4 --budget 20
+//!       the solver's worth from both seats, a line each: run two builds on one seed, then compare
 //!   audit what ...: the positions a run would take
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
@@ -793,6 +795,14 @@ fn main() {
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF proof r{r} {} {}: solver {v:.4}{out}\n  {}", q.at, e.map.name, describe(e, &q.s));
+                        }
+                    }
+                    "say" => {
+                        // only the solver's worth from both seats, to compare two builds on one draw
+                        for x in 0..2 {
+                            let t = std::time::Instant::now();
+                            let v = solver::audit_value_in(&desk, &shelves, &q.s, x, r, budget).map(|v| format!("{:.4}", v.0));
+                            println!("SAY r{r} job {j} {} {} seat {} | {} | {:.2}", q.at, e.map.name, x + 1, v.unwrap_or("late".into()), t.elapsed().as_secs_f64());
                         }
                     }
                     "what" => println!("job {j} {} {}: {}", q.at, e.map.name, describe(e, &q.s)),
