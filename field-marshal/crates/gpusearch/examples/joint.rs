@@ -1,7 +1,7 @@
 //! One search on the whole chip (`joint`): what a move gets at live speed. The core goes down its half of the tree one line at a time, the GPU
 //! searches the rest in waves, both on the same position.
 //!   joint NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTH] [ROOM OF THE WAVES] [ROOM OF THE CORE] [MAPS]
-//! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
+//! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048,batches=2,together=8: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
 //! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
 //! that while it would only wait. JOINT_NEW=1: every move with a new tree and no waiting. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
@@ -26,7 +26,7 @@ fn main() {
     let engines: Vec<_> = maps.iter().map(|m| Engine::shipped(m)).collect();
     let mut wide = WaveHow { width: number(4, 16384), ..WaveHow::with_room(number(5, 2_000_000)) };
     let mut how = JointHow::default();
-    let (mut out, mut waiting) = (2, 2048);
+    let (mut out, mut waiting, mut together) = (2, 2048, 1);
     for (k, v) in std::env::var("JOINT_SET").unwrap_or_default().split(',').filter_map(|w| w.split_once('=')) {
         match k {
             "core" => how.core = v.parse().unwrap(),
@@ -40,6 +40,7 @@ fn main() {
             "both" => wide.both = v != "0",
             "out" => out = v.parse().unwrap(),
             "waiting" => waiting = v.parse().unwrap(),
+            "together" => together = v.parse().unwrap(),
             "batches" => how.out = v.parse().unwrap(),
             _ => panic!("no setting {k}"),
         }
@@ -49,7 +50,7 @@ fn main() {
     let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let one = FlowHow { most: waiting, known: 512 << 10, ..FlowHow::with_room(number(6, 1_200_000)) };
+    let one = FlowHow { most: waiting, together, known: 512 << 10, ..FlowHow::with_room(number(6, 1_200_000)) };
     let chip = if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
     let chip: Box<dyn Chip + Send> = chip.unwrap_or_else(|why| {
         println!("on this processor: {why}");

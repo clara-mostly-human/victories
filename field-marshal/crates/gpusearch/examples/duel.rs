@@ -10,7 +10,7 @@
 //!                             ANEW 1: every move from an empty tree
 //!          tMS,WIDTH,POSITIONS,..   the same, but a move is over after MS as if time passed: COST=0.31,0.0262 in the environment is what
 //!                             a wave costs, and each of its lines
-//!          jMS,..,FILL,RATE,PART,LESS,SLOWER,SLICES,WAITING   both together (`joint`), the first numbers as for `t`: the core picks RATE lines a millisecond
+//!          jMS,..,FILL,RATE,PART,LESS,SLOWER,SLICES,WAITING[,TOGETHER,HEAVY]   both together (`joint`), the first numbers as for `t`: the core picks RATE lines a millisecond
 //!                             (one that is for the waves costs it LESS as much) and gets PART of all lines, up to WAITING at once; a wave costs
 //!                             SLOWER times as much, because the GPU does the core's positions too; they tell each other SLICES times a move
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
@@ -141,7 +141,7 @@ fn main() {
                 if s.starts_with('t') { w.toll = Some([cost[0], cost[1], v[0] as f64, 0.0]); }
                 if s.starts_with('j') {
                     w.toll = Some([cost[0] * v[15] as f64, cost[1] * v[15] as f64, v[0] as f64, 0.0]);
-                    let how = FlowHow { most: v[17] as u32, kids: 0, ..FlowHow::with_room((v[2] as u32).max(200_000)) };
+                    let how = FlowHow { most: v[17] as u32, together: v.get(18).copied().unwrap_or(1.0) as u32, heavy: v.get(19).copied().unwrap_or(128.0) as u32, kids: 0, ..FlowHow::with_room((v[2] as u32).max(200_000)) };
                     let f = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how, 1024, 8), &how);
                     return One::Joint(Box::new(Joint::new(f, w, JointHow { core: v[13] as f64, less: v[14] as f64, ..JointHow::default() })), v[16] as u32, v[12] as f64, false);
                 }

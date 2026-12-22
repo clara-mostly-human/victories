@@ -133,10 +133,9 @@ impl Tree {
     fn like(&mut self, ways: Ways) -> bool {
         if let Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) = self {
             f.least = if ways.core { 0.0 } else { ways.least };
-            f.ahead_of(ways.ahead);
+            f.ahead_of(if ways.core { 0 } else { ways.ahead });
             f.under_way(ways.waiting);
-            // (lines in groups would go to the other half all at once)
-            f.together(if ways.core { 1 } else { ways.together }, ways.heavy);
+            f.together(ways.together, ways.heavy);
             f.joining(ways.join);
         }
         !self.lost() || any!(self, t => t.recover())

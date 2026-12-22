@@ -108,7 +108,9 @@ const N_SEEN: u32 = 2;
 fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
 
 impl<C: Chip, S: Sea> Joint<C, S> {
-    pub fn new(flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
+    pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
+        // (nothing is worked out ahead of the core's lines: that would take the waves' time)
+        flow.ahead_of(0);
         Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, map: 0, late: false, batches: 0 }
     }
     /// The core's half starts anew at the waves' root, `s`: a position of map `map`. Nothing of the waves may be out.
