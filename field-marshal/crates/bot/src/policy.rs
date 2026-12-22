@@ -447,8 +447,15 @@ pub struct Playbook {
     /// default): off.
     pub tree_pv_gpu_dir: String,
     /// With `tree_pv_gpu_dir`: lines under way at once (each is chosen without the results of
-    /// the others); a batch goes to the GPU at a quarter of them.
+    /// the others); a batch goes to the GPU at a quarter of them (or `tree_pv_flight_batch`).
     pub tree_pv_flight: u32,
+    /// With `tree_pv_gpu_dir`: positions a batch goes to the GPU at. A guess that runs with fewer
+    /// lines under way than `tree_pv_flight` has its batches smaller by as much. 0 (the default):
+    /// a quarter of the lines under way.
+    pub tree_pv_flight_batch: u32,
+    /// With `tree_pv_gpu_dir`: batches out at the GPU at once, 1 to 6 (2, the default). With few
+    /// lines under way, more and smaller ones leave the processor less to wait for.
+    pub tree_pv_flight_out: u32,
     /// With `tree_pv_gpu_dir`: what a line under way counts as for the turns it took, from 1 (a
     /// lost game, the default) to 0 (their result so far) (`Batching::loss`).
     pub tree_pv_flight_loss: f64,
@@ -699,6 +706,8 @@ impl Default for Playbook {
             tree_pv_nodes: 400_000,
             tree_pv_gpu_dir: String::new(),
             tree_pv_flight: 512,
+            tree_pv_flight_batch: 0,
+            tree_pv_flight_out: 2,
             tree_pv_flight_loss: 1.0,
             tree_pv_flight_pairs: false,
             tree_pv_gpu_nodes: 300_000,
@@ -1025,6 +1034,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flight").and_then(Value::as_u64) {
             p.tree_pv_flight = (x as u32).clamp(16, 1024);
+        }
+        if let Some(x) = v.get("tree_pv_flight_batch").and_then(Value::as_u64) {
+            p.tree_pv_flight_batch = x.min(256) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flight_out").and_then(Value::as_u64) {
+            p.tree_pv_flight_out = x.clamp(1, 6) as u32;
         }
         if let Some(x) = v.get("tree_pv_gpu_nodes").and_then(Value::as_u64) {
             p.tree_pv_gpu_nodes = (x as u32).clamp(10_000, 4_000_000);
@@ -1904,10 +1919,13 @@ fn gpu_cores(pb: &Playbook) -> usize {
     pb.tree_pv_gpu_threads.max(1) as usize
 }
 
-/// How the playbook's searches on the GPU run.
-fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching<'static> {
-    let flight = pb.tree_pv_flight as usize;
-    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cap: if pb.tree_pv_flight_pairs { 1.0 } else { 0.0 }, cores: Some(&crate::gpu::CORES), ..Default::default() }
+/// How the playbook's searches on the GPU run, with `flight` lines under way.
+fn gpu_batching(pb: &Playbook, flight: usize) -> victris_engine::pvsearch::Batching<'static> {
+    let least = match pb.tree_pv_flight_batch as usize {
+        0 => flight / 4,
+        batch => (batch * flight / pb.tree_pv_flight.max(1) as usize).max(1),
+    };
+    victris_engine::pvsearch::Batching { flight, least, deep: pb.tree_pv_flight_out.max(1) as usize, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cap: if pb.tree_pv_flight_pairs { 1.0 } else { 0.0 }, cores: Some(&crate::gpu::CORES), ..Default::default() }
 }
 
 /// The learned search's tree kept between ticks, per match (seed) and seat.
@@ -2276,7 +2294,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 // the lines still out when the time is up are left out: a few hundred of the move's
                 // tens of thousands, and waiting for them took 5 ms on a quiet machine, 20 on a busy one
                 let until = started + std::time::Duration::from_millis(plain_until);
-                let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb) };
+                let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb, pb.tree_pv_flight as usize) };
                 let r = search.iterate_batched(&s, count, gpu_cores(pb), Some(until), b.gpu(), how);
                 done = r.lines;
                 finished = !r.gave_up;
@@ -3574,9 +3592,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         if let Some(b) = seat.as_ref().filter(|b| b.rested()) {
             let left = until.saturating_sub(started.elapsed().as_millis() as u64).max(3);
             let most = pb.tree_pv_flight as usize;
-            let whole = gpu_batching(pb);
             let flight = if share > 0 { share as usize / 100 } else { most * left as usize / deadline.max(1) as usize }.clamp(64.min(most), most);
-            let how = victris_engine::pvsearch::Batching { flight, least: flight / 4, grace: std::time::Duration::ZERO, ..whole };
+            let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb, flight) };
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
             let r = search.iterate_batched(&root, if share > 0 { share } else { u32::MAX }, gpu_cores(pb), end, b.gpu(), how);
             lines = r.lines;
@@ -3708,7 +3725,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         // between; a batch takes longer than such a slice, so here it is 5 ms of batches instead
         let live = lines <= 512 && until.is_none();
         let (count, until) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
-        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, gpu_cores(pb), until, b.gpu(), gpu_batching(pb)) {
+        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, gpu_cores(pb), until, b.gpu(), gpu_batching(pb, pb.tree_pv_flight as usize)) {
             done = r.lines;
             if r.gave_up {
                 b.stalled();
@@ -3795,5 +3812,25 @@ mod dice_tests {
         // the same fighter under the two uses (drawn turns and walks)
         let c = corr(&draws(1, 0, 0x6a09_e667_f3bc_c909, 0), &draws(1, 0, 0x2545_f491_4f6c_dd1d, 0));
         assert!(c.abs() < 0.06, "the draws of the two uses correlate {c:.3}");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    /// Batches are a quarter of the lines under way, two of them out, and lines count turn by
+    /// turn, until the playbook says otherwise; a guess's smaller flight has smaller batches.
+    #[test]
+    fn batches_as_the_playbook_says() {
+        let how = |v: Value, flight: usize| {
+            let h = gpu_batching(&Playbook::from_json("test", &v), flight);
+            (h.least, h.deep, h.by_pair, h.again, h.cap)
+        };
+        assert_eq!(how(serde_json::json!({"tree_pv_flight": 1024}), 1024), (256, 2, false, false, 0.0));
+        assert_eq!(how(serde_json::json!({"tree_pv_flight": 1024}), 100), (25, 2, false, false, 0.0));
+        let v = serde_json::json!({"tree_pv_flight": 256, "tree_pv_flight_batch": 64, "tree_pv_flight_out": 3, "tree_pv_flight_pairs": true});
+        assert_eq!(how(v.clone(), 256), (64, 3, true, true, 1.0));
+        assert_eq!(how(v, 128), (32, 3, true, true, 1.0));
     }
 }
