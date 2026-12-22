@@ -102,6 +102,7 @@ fn whole(se: &Search<'_>, lines: u32) {
         }
     }
     assert_eq!(se.visits(), lines);
+    se.adds_up().unwrap();
 }
 
 #[test]
@@ -110,16 +111,16 @@ fn batches_count_what_they_search() {
         let e = Engine::shipped(map);
         let net = PvNet::blank(map, 32, 64, 5);
         let s = middle(&e);
-        for (threads, loss) in [(1, 1.0), (3, 1.0), (1, 0.0), (2, 0.0), (3, 0.4), (4, 0.0)] {
+        for (threads, loss, by_pair, again) in [(1, 1.0, false, false), (3, 1.0, false, true), (1, 0.0, true, true), (2, 0.0, true, false), (3, 0.4, false, false), (4, 0.0, true, true)] {
             let r = Fake::new(&net, u32::MAX, false);
             let mut se = Search::new(&e, &net, PvConfig { lead_at: 256, max_nodes: 3000, ..Default::default() });
-            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, patience: Duration::from_secs(60), ..Default::default() });
+            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, patience: Duration::from_secs(60), ..Default::default() });
             assert_eq!((got.lines, got.gave_up, got.cut), (9000, false, false));
             whole(&se, 9000);
             assert!(se.nodes() <= 3000);
             // more lines under our turn, as the bot does between ticks
             let ours: RawTurn = se.best(0);
-            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
+            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
             assert_eq!(more.lines, 500);
             whole(&se, 9500);
         }
@@ -135,7 +136,7 @@ fn a_dead_reader_is_given_up_on() {
         let r = Fake::new(&net, good, breaks);
         let mut se = Search::new(&e, &net, PvConfig::default());
         let t = Instant::now();
-        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, ..Default::default() });
+        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, again: good == 12, ..Default::default() });
         assert!(got.gave_up && !got.cut);
         assert!(t.elapsed() < Duration::from_secs(5));
         whole(&se, got.lines);
@@ -276,4 +277,24 @@ fn a_helper_held_up_is_not_taken_for_a_silent_reader() {
     assert!(r.puts.load(SeqCst) > 40, "the helper was never held up");
     assert_eq!((got.lines, got.gave_up), (4000, false));
     whole(&se, 4000);
+}
+
+/// Counted by pair, and with lines that waited sent back to the root, the two fighters' choices
+/// go less in step than when each turn's own result stands for a line under way.
+#[test]
+fn counted_by_pair_the_choices_go_less_in_step() {
+    let e = Engine::shipped("arena-21");
+    let net = PvNet::blank("arena-21", 32, 64, 5);
+    let s = middle(&e);
+    let step = |flight: usize, new: bool| {
+        let r = Fake::new(&net, u32::MAX, false);
+        let mut se = Search::new(&e, &net, PvConfig::default());
+        se.iterate_batched(&s, 6000, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: 0.0, by_pair: new, again: new, patience: Duration::from_secs(60), ..Default::default() });
+        whole(&se, 6000);
+        se.in_step(100)
+    };
+    let (one, old, new) = (step(1, false), step(128, false), step(128, true));
+    println!("in step: one at a time {one:.4} nats, 128 under way {old:.4}, by pair {new:.4}");
+    assert_eq!(step(1, true), one);
+    assert!(new < old);
 }

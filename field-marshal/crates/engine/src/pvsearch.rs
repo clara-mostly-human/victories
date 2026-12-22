@@ -133,6 +133,8 @@ impl Act {
 struct Node {
     acts: [Vec<Act>; 2],
     n: u32,
+    /// the results of those lines for fighter 0, added up (as `Act::w` over its turns)
+    sum: f32,
     /// the network's value of this position for fighter 0
     v: f32,
     kids: Vec<(u32, u32)>,
@@ -332,8 +334,8 @@ impl<'r> Batches<'r> {
             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
             // alone, a thread leaves the turn lists until a line is played on from the position
             let child = match &h.s {
-                None => Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
-                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
+                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
+                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, v, kids: Vec::new(), state: None, rest: None, known: None },
             };
             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
         }
@@ -408,6 +410,16 @@ pub struct Batching<'a> {
     /// 1, a lost game; 0, the turn's result so far, so that only its count goes up. Lost games
     /// spread the lines wider, and with many under way over turns that are worse.
     pub loss: f32,
+    /// a line under way counts, at every position above its last pair of turns, as the average
+    /// result of the pair it took there, not of each fighter's turn whatever the other did. Its
+    /// result will be close to that, so the choices made meanwhile hardly miss it. Without it the
+    /// two fighters' choices go in step (`Search::in_step`): each turn meets fewer of the
+    /// other's. (`loss` then holds for a line's last pair only)
+    pub by_pair: bool,
+    /// a line that came to a pair of turns another line is having read starts again from the root
+    /// once that position is there. Otherwise it goes on down from the new position, and the
+    /// lines that waited there spread over its turns by the network's odds alone.
+    pub again: bool,
     /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
     /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
     /// and there are never more than the search was started with. None: all of those.
@@ -416,7 +428,7 @@ pub struct Batching<'a> {
 
 impl Default for Batching<'_> {
     fn default() -> Self {
-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, cores: None }
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cores: None }
     }
 }
 
@@ -434,6 +446,8 @@ pub struct Batched {
     pub cut: bool,
     /// how long the tree's owner had nothing to do but wait for a batch
     pub waited: std::time::Duration,
+    /// how often a line had to wait for a position another line was having read
+    pub waits: u32,
     /// by chip: how long it had a batch out, and batches sent to it
     pub had: [std::time::Duration; CHIPS],
     pub sent_to: [usize; CHIPS],
@@ -549,7 +563,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
+    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
 }
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
@@ -727,6 +741,12 @@ struct Flight {
     /// what each step of a path was counted with, for both fighters, until its result is in
     marks: Vec<Vec<[f32; 2]>>,
     loss: f32,
+    by_pair: bool,
+    again: bool,
+    /// the turns at the root are given (`Batching::again` keeps them)
+    fixed: bool,
+    /// how often a line had to wait for a position another line was having read
+    waits: u32,
     free: Vec<u32>,
     waiting: HashMap<u64, Vec<u32>, BuildHasherDefault<KeyHasher>>,
     active: usize,
@@ -1416,7 +1436,7 @@ impl<'a> Search<'a> {
             // with up to 17 others' results still out lost no more a decision than one
             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
             let limit = 8 * (threads - 1) + 1;
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             loop {
@@ -1512,7 +1532,7 @@ impl<'a> Search<'a> {
         use std::sync::Mutex;
         assert!(!self.cfg.known && self.model.is_none());
         let mut first = first;
-        let Batching { flight, least, deep, patience, grace, loss, cores } = how;
+        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cores } = how;
         // whether thread `i` (the owner is 0) may work now
         let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
         self.room(self.cfg.max_nodes / 4 * 3);
@@ -1525,6 +1545,7 @@ impl<'a> Search<'a> {
         let mut done = 0u32;
         let (mut gave_up, mut cut) = (false, false);
         let mut waited = std::time::Duration::ZERO;
+        let mut waits = 0;
         std::thread::scope(|sc| {
             let (stop, b, jobs, outs, asked, answered, may) = (&stop, &b, &jobs, &outs, &asked, &answered, &may);
             let rank = Rank::mine();
@@ -1552,7 +1573,7 @@ impl<'a> Search<'a> {
                     }
                 }).thread().clone()
             }).collect();
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             let mut idle = 0u32;
@@ -1635,23 +1656,28 @@ impl<'a> Search<'a> {
             stop.store(true, Ordering::Relaxed);
             // (one that was not to work may be asleep)
             for t in &others { t.unpark(); }
+            waits = fl.waits;
             if gave_up || cut {
                 // the lines still out never started
-                for (path, marks) in fl.paths.iter().zip(fl.marks.iter()) {
-                    for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
-                        let nd = &mut self.nodes[n as usize];
-                        nd.n -= 1;
-                        for (x, i) in [(0, i0), (1, i1)] {
-                            let a = &mut nd.acts[x][i as usize];
-                            a.n -= 1;
-                            a.w = if a.n == 0 { 0.0 } else { a.w - m[x] };
-                        }
-                    }
-                }
+                for (path, marks) in fl.paths.iter().zip(fl.marks.iter()) { self.take_back(path, marks); }
             }
         });
         let had = [0, 1].map(|c| { let s = grab(&b.spells[c]); s.had + s.since.map(|t| t.elapsed()).unwrap_or_default() });
-        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut, waited, had, sent_to: [0, 1].map(|c| b.sent_to[c].load(Ordering::Relaxed)) }
+        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut, waited, waits, had, sent_to: [0, 1].map(|c| b.sent_to[c].load(Ordering::Relaxed)) }
+    }
+
+    /// A line under way that did not end was never there.
+    fn take_back(&mut self, path: &[(u32, u16, u16)], marks: &[[f32; 2]]) {
+        for (&(n, i0, i1), m) in path.iter().zip(marks) {
+            let nd = &mut self.nodes[n as usize];
+            nd.n -= 1;
+            nd.sum = if nd.n == 0 { 0.0 } else { nd.sum - m[0] };
+            for (x, i) in [(0, i0), (1, i1)] {
+                let a = &mut nd.acts[x][i as usize];
+                a.n -= 1;
+                a.w = if a.n == 0 { 0.0 } else { a.w - m[x] };
+            }
+        }
     }
 
     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
@@ -1699,11 +1725,21 @@ impl<'a> Search<'a> {
                 a.w += m;
                 m
             };
-            let m = [mark(&mut nd.acts[0][i0], v - fpu), mark(&mut nd.acts[1][i1], -v - fpu)];
-            fl.marks[line as usize].push(m);
+            let mut m = [mark(&mut nd.acts[0][i0], v - fpu), mark(&mut nd.acts[1][i1], -v - fpu)];
             let key = (node as u64) << 32 | (i0 as u64) << 16 | i1 as u64;
-            match self.index.get(&key) {
-                Some(&child) => {
+            let child = self.index.get(&key).copied();
+            if let Some(c) = child.filter(|_| fl.by_pair) {
+                let c = &self.nodes[c as usize];
+                let to_come = (c.v + c.sum) / (1 + c.n) as f32;
+                let nd = &mut self.nodes[node];
+                nd.acts[0][i0].w += to_come - m[0];
+                nd.acts[1][i1].w += -to_come - m[1];
+                m = [to_come, -to_come];
+            }
+            self.nodes[node].sum += m[0];
+            fl.marks[line as usize].push(m);
+            match child {
+                Some(child) => {
                     node = child as usize;
                     if path.len() as u32 >= self.cfg.depth {
                         break Some(self.nodes[node].v);
@@ -1712,6 +1748,7 @@ impl<'a> Search<'a> {
                 None => {
                     if let Some(others) = fl.waiting.get_mut(&key) {
                         others.push(line);
+                        fl.waits += 1;
                     } else {
                         fl.waiting.insert(key, Vec::new());
                         let nd = &self.nodes[node];
@@ -1756,6 +1793,7 @@ impl<'a> Search<'a> {
         self.depth_hist[path.len().min(63)] += 1;
         for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
             let nd = &mut self.nodes[n as usize];
+            nd.sum += value - m[0];
             nd.acts[0][i0 as usize].w += value - m[0];
             nd.acts[1][i1 as usize].w += -value - m[1];
         }
@@ -1790,6 +1828,13 @@ impl<'a> Search<'a> {
         let mut ended = 1;
         for other in fl.waiting.remove(&key).unwrap_or_default() {
             match at {
+                Some(_) if fl.again => {
+                    let first = fl.fixed.then(|| { let t = fl.paths[other as usize][0]; (t.1 as usize, t.2 as usize) });
+                    self.take_back(&fl.paths[other as usize], &fl.marks[other as usize]);
+                    fl.paths[other as usize].clear();
+                    fl.marks[other as usize].clear();
+                    ended += self.descend(root, other, 0, first, fl);
+                }
                 Some(id) if (fl.paths[other as usize].len() as u32) < self.cfg.depth => ended += self.descend(root, other, id as usize, None, fl),
                 Some(id) => {
                     self.report(other, self.nodes[id as usize].v, fl);
@@ -1900,6 +1945,7 @@ impl<'a> Search<'a> {
             let a = &mut nd.acts[0][i0 as usize];
             a.n += 1;
             a.w += value;
+            nd.sum += value;
             let b = &mut nd.acts[1][i1 as usize];
             b.n += 1;
             b.w -= value;
@@ -1914,6 +1960,41 @@ impl<'a> Search<'a> {
             None => vec![(RawTurn::IDLE, 0, 0.0)],
         };
         [list(0), list(1)]
+    }
+
+    /// Whether every position's lines and results are those of its turns, for both fighters: no
+    /// line is counted twice, or left counted as under way (for tests).
+    pub fn adds_up(&self) -> Result<(), String> {
+        for (i, nd) in self.nodes.iter().enumerate().filter(|x| x.1.n > 0) {
+            for x in 0..2 {
+                let (n, w) = nd.acts[x].iter().fold((0, 0.0f64), |s, a| (s.0 + a.n, s.1 + a.w as f64));
+                let sum = if x == 0 { nd.sum } else { -nd.sum } as f64;
+                if n != nd.n || (w - sum).abs() > 1e-3 + 1e-5 * n as f64 {
+                    return Err(format!("position {i}, fighter {x}: {n} lines worth {w}, but {} worth {sum}", nd.n));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How far the two fighters' turns at the most searched positions go together, in nats: 0 when
+    /// each met the other's turns in the shares those were chosen, more when they went in step.
+    /// (positions with `least` lines or more, weighted by their lines; for tests of the search)
+    pub fn in_step(&self, least: u32) -> f64 {
+        let (mut sum, mut all) = (0.0, 0.0);
+        for nd in self.nodes.iter().filter(|nd| nd.n >= least && !nd.kids.is_empty()) {
+            let n: f64 = nd.kids.iter().map(|k| self.nodes[k.1 as usize].n as f64 + 1.0).sum();
+            let mut by = [HashMap::<u32, f64>::new(), HashMap::new()];
+            for &(pair, child) in &nd.kids {
+                let c = self.nodes[child as usize].n as f64 + 1.0;
+                *by[0].entry(pair >> 16).or_default() += c;
+                *by[1].entry(pair & 0xffff).or_default() += c;
+            }
+            let mi: f64 = nd.kids.iter().map(|&(pair, child)| { let c = self.nodes[child as usize].n as f64 + 1.0; c / n * (c * n / (by[0][&(pair >> 16)] * by[1][&(pair & 0xffff)])).ln() }).sum();
+            sum += n * mi;
+            all += n;
+        }
+        sum / f64::max(all, 1.0)
     }
 
     /// Each fighter's turns at the root with the visits each one earned: its visits less the
