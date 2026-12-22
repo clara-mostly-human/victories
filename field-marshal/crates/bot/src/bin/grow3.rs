@@ -643,9 +643,17 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
     let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, 1, &mut ours);
     turns(c.e, s, 1 - c.x, 1, &mut theirs);
-    let (g, steps) = l.rules.table(s, c.x, &mut ours, &mut theirs);
+    let tick = l.rules.play(s, c.x, &mut ours, &mut theirs);
+    let steps = tick.steps;
     let (nr, nc) = (ours.len(), theirs.len());
+    let (floor, ceiling) = tick.bounds();
     if ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        let g = tick.gains();
+        let lo = (0..nr).map(|i| g[i * nc..(i + 1) * nc].iter().copied().min().unwrap()).max().unwrap();
+        let hi = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).min().unwrap();
+        if (lo, hi) != (floor, ceiling) && ONE_WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            eprintln!("ONE TICK WRONG: floor and ceiling {floor} {ceiling} v {lo} {hi} at tick {}: {:?}", s.tick, s);
+        }
         let here = lead(s, c.x);
         for (q, had) in g.iter().enumerate() {
             let st = step(c, s, ours[q / nc], theirs[q % nc]);
@@ -654,11 +662,11 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
             }
         }
     }
-    let floor = (0..nr).map(|i| g[i * nc..(i + 1) * nc].iter().copied().min().unwrap()).max().unwrap();
-    let ceiling = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).min().unwrap();
     let v = if floor == ceiling {
         floor as f64
     } else {
+        ONE_LPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let g = tick.gains();
         // equal rows and equal columns once
         let mut seen = std::collections::HashSet::new();
         let rows: Vec<usize> = (0..nr).filter(|i| seen.insert(g[i * nc..(i + 1) * nc].to_vec())).collect();
@@ -681,6 +689,8 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
 
 /// --one-check 1: every one-tick table is also played pair by pair by the engine
 static ONE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// one-tick games with no plain answer, whose odds were worked out
+static ONE_LPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ONE_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The change in its hp lead `seat` can guarantee from `s` over `r` ticks when the other
@@ -2247,6 +2257,7 @@ fn main() {
     if ONE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("one-tick tables: {} pairs differ from the engine", ONE_WRONG.load(std::sync::atomic::Ordering::Relaxed));
     }
+    eprintln!("one-tick games with no plain answer: {}", ONE_LPS.load(std::sync::atomic::Ordering::Relaxed));
     eprintln!("games solved by the simplex {}, needed a second way {}, not right by any way {} (largest gap left {:.6} hp)", LP_COUNT[0].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[1].load(std::sync::atomic::Ordering::Relaxed), LP_COUNT[2].load(std::sync::atomic::Ordering::Relaxed), LP_WORST.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     if let Some(shelf) = &shelf {
         let mut st = shelf.write().unwrap();

@@ -106,6 +106,16 @@ struct GOut {
     int g;
     uint flags;
     short c[16];
+    // what the one tick after this one is worth (the bits of a double), where the table of
+    // one-tick games has it; UNKNOWN else, or when it was not asked for
+    ulong v;
+};
+constant ulong UNKNOWN = 0x7FF8000000000001UL;
+
+// What grow3's one-tick key (`marshal::onetick::OneTick`) knows of a world beyond the rules.
+struct GLast {
+    ulong rules, map;
+    int shot, burst, fly, push, wide, walls_off;
 };
 
 struct GSum {
@@ -139,15 +149,29 @@ struct GFlight {
     short tx[SWT];
     short ty[SWT];
     GProj after;
+    // the open tiles `after` sweeps in the tick after this one
+    int n_next;
+    short nx[SWT];
+    short ny[SWT];
+};
+
+// The second tick of a new shot's flight, if no wall turned it in its first: its tiles from
+// where it was fired.
+struct GSweep2 {
+    int n;
+    char tx[SWT];
+    char ty[SWT];
 };
 
 static_assert(sizeof(GFighter) == 68, "GFighter");
 static_assert(sizeof(GProj) == 64, "GProj");
 static_assert(sizeof(GArea) == 48, "GArea");
 static_assert(sizeof(GState) == 56 + 136 + 64 * GP + 48 * GA + 64, "GState");
-static_assert(sizeof(GOut) == 56, "GOut");
+static_assert(sizeof(GOut) == 64, "GOut");
+static_assert(sizeof(GLast) == 40, "GLast");
+static_assert(sizeof(GSweep2) == 4 + 2 * SWT, "GSweep2");
 static_assert(sizeof(GSweep) == 28 + 2 * SWT + 4 * SWT, "GSweep");
-static_assert(sizeof(GFlight) == 8 + 4 * SWT + 64, "GFlight");
+static_assert(sizeof(GFlight) == 12 + 8 * SWT + 64, "GFlight");
 
 struct Turn {
     int mv;    // -1 none, -2 bad, 0..7 a direction
@@ -161,6 +185,9 @@ struct Valid {
     int mv, dash, atk, tx, ty;
 };
 
+constant int NEW_ON = 100;
+constant int NEW_BACK = 101;
+
 struct Ctx {
     constant GRules* R;
     device const GSweep* sweeps;
@@ -168,6 +195,12 @@ struct Ctx {
     device const uchar* walls;
     device const uchar* blocked;
     device const uchar* los;
+    device const GLast* last;
+    device const ulong* last_walls;
+    device const GSweep2* sweeps2;
+    // where the next tiles of each shot now in the air are found: the host's flight `sref`, or
+    // NEW_ON a new shot flying on, NEW_BACK one a wall turned
+    int sref[GP];
     GState s;
     int hp_lost[2];
     int slam[2];
@@ -796,6 +829,7 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
                     damage(c, hit, hit_damage(dmg, c.R->armor), owner);
                 } else if (fl.kept) {
                     c.s.p[kept] = fl.after;
+                    c.sref[kept] = j;
                     kept++;
                 }
             } else {
@@ -804,6 +838,7 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
                 if (c.flags != 0) return;
                 if (still) {
                     c.s.p[kept] = p;
+                    c.sref[kept] = p.traveled == 0 ? NEW_BACK : NEW_ON;
                     kept++;
                 } else if (hit >= 0) {
                     damage(c, hit, hit_damage(dmg, c.R->armor), owner);
@@ -973,6 +1008,206 @@ inline void parts(thread const GState& s, int r, thread GOut& o) {
     o.k_lo = h.b;
 }
 
+// ---------------------------------------------------------------- the last tick's key
+
+inline ulong hi_bits(ulong a, uint r) { return a ^ (a >> r); }
+
+struct Sum2 {
+    ulong a, b;
+};
+inline void sum_add(thread Sum2& s, ulong what, int dx, int dy, int v) {
+    ulong x = (what << 56) | ((ulong)(dx + 512) << 44) | ((ulong)(dy + 512) << 32) | (ulong)(uint)v;
+    ulong a = (x ^ 0x2545F4914F6CDD1DUL) * 0x9E3779B97F4A7C15UL;
+    a = hi_bits(a, 32) * 0xD6E8FEB86659FD93UL;
+    ulong b = (x ^ 0xA0761D6478BD642FUL) * 0xE7037ED1A0B428DBUL;
+    b = hi_bits(b, 29) * 0x8EBC6AF09C88C6E3UL;
+    s.a += hi_bits(a, 32);
+    s.b += hi_bits(b, 32);
+}
+
+inline int powered(thread const Ctx& c, int v) {
+    if (c.R->pickups_on && c.R->has_power) return (int)ldiv_e((long)v * (long)c.R->power_num, (long)c.R->power_den);
+    return v;
+}
+inline int dealt(thread const Ctx& c, int v) { return imax_(v - c.R->armor, 1); }
+
+// How many open tiles shot `j` sweeps in the coming tick (up to a wall), into tx, ty.
+inline int next_tiles(thread Ctx& c, int j, thread int* tx, thread int* ty) {
+    int ref = c.sref[j];
+    if (ref < GP) {
+        device const GFlight& f = c.flights[ref];
+        if (f.n_next < 0) {
+            c.flags |= F_RAY;
+            return 0;
+        }
+        for (int k = 0; k < f.n_next; k++) {
+            tx[k] = f.nx[k];
+            ty[k] = f.ny[k];
+        }
+        return f.n_next;
+    }
+    thread const GProj& p = c.s.p[j];
+    int off = c.R->sweep_off[p.attack];
+    int ddx = p.tx - p.ox, ddy = p.ty - p.oy;
+    if (off < 0 || iabs_(ddx) > SWD || iabs_(ddy) > SWD) {
+        c.flags |= F_RAY;
+        return 0;
+    }
+    int at = off + (ddy + SWD) * SWS + (ddx + SWD);
+    int n = 0;
+    if (ref == NEW_ON) {
+        device const GSweep2& w = c.sweeps2[at];
+        if (w.n < 0) {
+            c.flags |= F_RAY;
+            return 0;
+        }
+        for (int k = 0; k < w.n; k++) {
+            int x = p.ox + (int)w.tx[k], y = p.oy + (int)w.ty[k];
+            if (is_wall(c, x, y)) break;
+            tx[n] = x;
+            ty[n] = y;
+            n++;
+        }
+    } else {
+        device const GSweep& w = c.sweeps[at];
+        if (w.n < 0 || p.max_travel < w.sb) {
+            c.flags |= F_RAY;
+            return 0;
+        }
+        for (int k = 0; k < w.n; k++) {
+            int x = p.ox + (int)w.tx[k], y = p.oy + (int)w.ty[k];
+            if (is_wall(c, x, y)) break;
+            tx[n] = x;
+            ty[n] = y;
+            n++;
+        }
+    }
+    return n;
+}
+
+// `OneTick::key`, line by line: everything that can change what the next tick alone is worth.
+inline Hsh key1(thread Ctx& c, int x) {
+    device const GLast& L = *c.last;
+    bool has[2][2] = {{false, false}, {false, false}};
+    for (int i = 0; i < 2; i++) {
+        thread const GFighter& f = c.s.f[i];
+        if (f.state != IDLE) continue;
+        for (int j = 0; j < c.R->n_attacks; j++) {
+            if (f.cd_attack[j] > 0) continue;
+            if (c.R->atk_kind[j] == K_PROJ) has[i][0] = true;
+            if (c.R->atk_kind[j] == K_BURST) has[i][1] = true;
+        }
+    }
+    int own[2];
+    for (int i = 0; i < 2; i++) {
+        thread const GFighter& f = c.s.f[i];
+        own[i] = f.state != IDLE ? 0 : (f.cd_dash <= 0 ? imax_(c.R->dash_distance, 1) : (f.cd_move <= 0 ? 1 : 0));
+    }
+    int apart = cheb(c.s.f[0].px, c.s.f[0].py, c.s.f[1].px, c.s.f[1].py);
+    bool meet = apart <= own[0] + own[1] + 1;
+    bool burst[2] = {has[0][1] && meet, has[1][1] && meet};
+    int far[2] = {own[0] + (burst[1] ? L.push : 0), own[1] + (burst[0] ? L.push : 0)};
+    bool near = apart <= far[0] + far[1] + L.fly + 1;
+    bool gun[2] = {has[0][0] && near, has[1][0] && near};
+    Hsh h = {0x5BD1E9959D1CA3E5UL ^ L.rules, 0x27D4EB2F165667C5UL};
+    if (meet || gun[0] || gun[1]) {
+        int ax = c.s.f[x].px, ay = c.s.f[x].py, bx = c.s.f[1 - x].px, by = c.s.f[1 - x].py;
+        hadd(h, ((long)x << 40) | ((long)(bx - ax + 512) << 20) | (long)(by - ay + 512));
+        if ((gun[0] || gun[1]) && !(apart <= c.R->sight_radius && has_los(c, c.s.f[0].px, c.s.f[0].py, c.s.f[1].px, c.s.f[1].py))) {
+            hadd(h, (long)L.map);
+            hadd(h, ((long)ax << 20) | (long)ay);
+        }
+    } else {
+        hadd(h, ((long)x << 40) | (1L << 41));
+    }
+    int heal = c.R->pickups_on && c.R->has_health ? c.R->health_amount : 0;
+    int tx[SWT], ty[SWT];
+    for (int q = 0; q < 2; q++) {
+        int i = q == 0 ? x : 1 - x;
+        int o = 1 - i;
+        thread const GFighter& f = c.s.f[i];
+        bool idle = f.state == IDLE;
+        int r = far[i];
+        Sum2 sum = {0, 0};
+        int most = 0;
+        bool hurt = false;
+        for (int j = 0; j < c.s.n_proj; j++) {
+            thread const GProj& p = c.s.p[j];
+            if (p.owner != o || cheb(p.px, p.py, f.px, f.py) > r + imax_(p.speed, 1) + 1) continue;
+            int n = next_tiles(c, j, tx, ty);
+            bool on = false;
+            for (int k = 0; k < n; k++) {
+                int dx = tx[k] - f.px, dy = ty[k] - f.py;
+                if (imax_(iabs_(dx), iabs_(dy)) > r) continue;
+                sum_add(sum, 2, dx, dy, p.damage);
+                on = true;
+            }
+            if (on) {
+                hurt = true;
+                most += powered(c, dealt(c, p.damage));
+            }
+        }
+        for (int j = 0; j < c.s.n_areas; j++) {
+            GArea a = c.s.a[j];
+            if (a.owner != o || a.explodes != c.s.tick || cheb(a.px, a.py, f.px, f.py) > r + a.radius) continue;
+            for (int dy = -a.radius; dy <= a.radius; dy++) {
+                for (int dx = -a.radius; dx <= a.radius; dx++) {
+                    int px = a.px + dx, py = a.py + dy;
+                    if (cheb(px, py, f.px, f.py) <= r && in_blast(c, a.px, a.py, a.radius, px, py)) sum_add(sum, 2, px - f.px, py - f.py, a.damage);
+                }
+            }
+            hurt = true;
+            most += powered(c, dealt(c, a.damage));
+        }
+        int wide = r + (gun[i] ? L.fly : 0);
+        if (wide > L.wide || !in_bounds(c, f.px, f.py)) {
+            c.flags |= F_INPUT;
+            return h;
+        }
+        int w = L.walls_off + 2 * ((f.py * c.R->w + f.px) * (L.wide + 1) + wide);
+        sum.a += c.last_walls[w];
+        sum.b += c.last_walls[w + 1];
+        int pads = 0;
+        for (int k = 0; k < c.R->n_pads; k++) {
+            if (!c.s.pad_avail[k] || cheb(c.R->pad_x[k], c.R->pad_y[k], f.px, f.py) > r) continue;
+            int health = c.R->pad_kind[k] == 0 ? 1 : 0;
+            pads += health;
+            sum_add(sum, 3, c.R->pad_x[k] - f.px, c.R->pad_y[k] - f.py, health);
+        }
+        int zr = c.s.zone_radius;
+        int edge[4] = {f.px - c.R->cx + zr, c.R->cx + zr - f.px, f.py - c.R->cy + zr, c.R->cy + zr - f.py};
+        int zone = 0;
+        if (edge[0] < r || edge[1] < r || edge[2] < r || edge[3] < r) {
+            zone = c.R->z_dbase + c.R->z_dstep * idiv_e(f.ticks_outside, c.R->z_dstep_ticks);
+            long a = zone;
+            for (int k = 0; k < 4; k++) a = (a << 8) | (long)(iclamp(edge[k], -r - 1, r) + 64);
+            hadd(h, a);
+            most += zone;
+        }
+        if (gun[o]) most += L.shot;
+        if (burst[o]) most += L.burst;
+        bool hit = hurt || gun[o] || burst[o];
+        long hp = (f.hp <= most || (pads > 0 && f.hp + heal * pads > c.R->max_hp)) ? (long)f.hp + 1 : 0;
+        hadd(h, (long)(idle && f.cd_move <= 0) | ((long)(idle && f.cd_dash <= 0) << 1) | ((long)burst[i] << 2) | ((long)gun[i] << 3) | ((long)(f.invulnerable != 0) << 4)
+                    | ((long)(hit && c.s.f[o].power_until != NO_BUFF) << 5) | ((long)(zone != 0) << 6) | ((long)r << 8) | ((long)wide << 16) | (hp << 24));
+        hadd(h, (long)sum.a);
+        hadd(h, (long)sum.b);
+    }
+    return h;
+}
+
+// The one-tick game under `h` in the shared table (`marshal::onetick::Cache`): false when it
+// is not there. A slot half written matches no key.
+inline bool game(device const ulong* games, ulong mask, Hsh h, thread ulong& v, thread int* floor) {
+    device const ulong* s = games + 4 * (h.a & mask);
+    ulong a = s[0], b = s[1], w = s[2], l = s[3];
+    if ((a ^ w) != h.a || (b ^ rotl(l, 17) ^ w) != h.b) return false;
+    v = w;
+    floor[0] = (int)(uint)(l >> 32);
+    floor[1] = (int)(uint)l;
+    return true;
+}
+
 // ---------------------------------------------------------------- the kernel
 
 kernel void pairs(constant GRules* worlds [[buffer(0)]],
@@ -988,6 +1223,11 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
                   constant uint& mode [[buffer(10)]],
                   device const GSweep* sweeps [[buffer(11)]],
                   device const GFlight* flights [[buffer(12)]],
+                  device const GLast* lasts [[buffer(13)]],
+                  device const ulong* last_walls [[buffer(14)]],
+                  device const GSweep2* sweeps2 [[buffer(15)]],
+                  device const ulong* games [[buffer(16)]],
+                  constant ulong& games_mask [[buffer(17)]],
                   uint gid [[thread_position_in_grid]]) {
     if (gid >= n) return;
     GReq q = reqs[gid];
@@ -998,6 +1238,9 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
     c.los = los;
     c.sweeps = sweeps;
     c.flights = flights + (ulong)q.pos * GP;
+    c.last = &lasts[(q.meta >> 9) & 127];
+    c.last_walls = last_walls;
+    c.sweeps2 = sweeps2;
     // only what is live: most of the state is empty shot and frost slots
     device const GState& in = states[q.pos];
     c.s.seed = in.seed;
@@ -1042,6 +1285,7 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
     o.k_hi = 0;
     o.k_lo = 0;
     for (int k = 0; k < 16; k++) o.c[k] = 0;
+    o.v = UNKNOWN;
     if (c.flags == 0) {
         int before = lead(c.s, x);
         Turn t0 = decode(c, q.t0);
@@ -1057,6 +1301,24 @@ kernel void pairs(constant GRules* worlds [[buffer(0)]],
             }
             if ((mode & 4) == 0) {
                 parts(c.s, r, o);
+                if ((q.meta >> 17) & 1) {
+                    // what the tick after is worth, where it is known (0 once the match is over)
+                    if (c.s.res_set) {
+                        o.v = 0;
+                    } else {
+                        Hsh h = key1(c, x);
+                        int fl[2];
+                        ulong v;
+                        if ((mode & 16) != 0) {
+                            // --check: the key itself
+                            o.v = h.a ^ rotl(h.b, 1);
+                        } else if (c.flags == 0 && game(games, games_mask, h, v, fl)) {
+                            o.v = v;
+                        }
+                        // (a key this port cannot make only leaves the worth unknown)
+                        if ((mode & 16) == 0) c.flags = 0;
+                    }
+                }
             } else {
                 o.k_lo = (ulong)c.s.f[0].px ^ ((ulong)c.s.f[1].hp << 20) ^ ((ulong)c.s.n_proj << 40);
             }
