@@ -230,22 +230,37 @@ impl Metal {
         (m.now, m.last) = (0, Instant::now());
         Ok(m)
     }
-    /// A batch of `n` positions goes to the GPU.
-    fn hand_over(&mut self, slot: usize, n: usize) {
+    /// The steps of a batch of `n` positions, in their order.
+    fn steps(&self, slot: usize, n: usize) -> [Cmd; STEPS.len()] {
         let m = &self.maps[self.now];
         let value = (slot * self.size) as u32 | (n as u32) << 16;
         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
         let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
         let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
-        let c = [
+        [
             step(0, [n.div_ceil(32), 1, 1], simd),
             step(1, [views.div_ceil(32), 1, 1], simd),
             step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
             step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
             step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
             step(5, [views, 1, 1], simd),
-        ];
-        unsafe { gm_go(m.g.0, c.as_ptr(), c.len() as i32, slot as i32) }
+        ]
+    }
+    /// A batch of `n` positions goes to the GPU.
+    fn hand_over(&mut self, slot: usize, n: usize) {
+        let c = self.steps(slot, n);
+        unsafe { gm_go(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, slot as i32) }
+    }
+    /// For measuring: the steps `which` for the `n` positions in place 0, `times` times over in one
+    /// hand-over, with nothing else out. The seconds the GPU worked. (Lists pile up: `clear` first.)
+    pub fn time(&mut self, which: std::ops::Range<usize>, n: usize, times: usize) -> Result<f64, Lost> {
+        let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
+        let g = self.maps[self.now].g.0;
+        unsafe {
+            gm_worked(g);
+            gm_go(g, c.as_ptr(), c.len() as i32, 0);
+            if gm_poll(g, FIRST) == 1 { Ok(gm_worked(g)) } else { Err(Lost) }
+        }
     }
     /// Seconds the GPU worked on the batches that came back since the last call.
     pub fn worked(&self) -> f64 {
