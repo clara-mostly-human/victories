@@ -107,6 +107,7 @@ struct WCfg {
     uint known_mask, kid_mask, round;
     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
     uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
+    uint fill;                    // 1: lines that a pair of turns has no room for go to other pairs; 0: there are fewer of them
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -678,7 +679,10 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
                 look_up(t, node, o == 0 ? one : me + vu(32 * s), o == 0 ? me + vu(32 * s) : one, many[s] > vu(0u), p[s]);
                 lost += simd_sum(select(vu(0u), many[s] - p[s].room, many[s] > p[s].room));
             }
-            if (lost != 0) {
+            if (lost != 0 && t.C->fill == 0) {
+                EACH for (uint s = 0; s < R; s++) many[s] = select(many[s], p[s].room, many[s] > p[s].room);
+                ONE_LANE aadd(&t.N->capped, lost);
+            } else if (lost != 0) {
                 // some have no room for all that would come: the others that lines of this wave were meant for take them, the first ones first
                 uint at = 0;
                 EACH for (uint s = 0; s < R; s++) {

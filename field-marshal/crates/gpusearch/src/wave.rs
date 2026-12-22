@@ -41,7 +41,7 @@ pub struct WKid { pub from: u32, pub id: u32, pub at: [u32; 2] }
 pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub odds: [f32; LISTS + 1] }
+pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
@@ -88,6 +88,8 @@ pub struct WaveHow {
     /// a line that finds no room at a position with few lines takes the next best turn of one fighter: 0 never, 1 where a board
     /// is with the Neural Engine, 2 always
     pub other: u32,
+    /// 1: lines that a pair of turns has no room for go to other pairs of the position; 0: the wave has fewer lines
+    pub fill: u32,
     /// positions, those of them that have lists of turns, and turns (in eights) there is room for
     pub nodes: u32,
     pub grown: u32,
@@ -101,7 +103,7 @@ impl WaveHow {
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, several: 2, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, several: 2, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 1, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -112,7 +114,7 @@ impl WaveHow {
     }
     pub(crate) fn cfg(&self) -> WCfg {
         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
-        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, odds: [0.0; LISTS + 1] }
+        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, fill: self.fill, odds: [0.0; LISTS + 1] }
     }
 }
 
