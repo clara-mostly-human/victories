@@ -2266,6 +2266,50 @@ fn one_tick_on(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     Some((w, on))
 }
 
+/// `one_tick_on` with chances in place of tiles: how likely at most each of the two is on a tile (`Slab::spot`) when shots fly, in
+/// 255ths, whatever the other does. (The tables are made again each time: for trying things out.)
+#[cfg(feature = "gpu")]
+fn one_tick_chances(c: &mut Ctx, s: &State) -> Option<(f64, [[u8; 121]; 2])> {
+    let l = c.last?;
+    if s.result.is_some() {
+        return Some((0.0, [[0; 121]; 2]));
+    }
+    let of = |masks: &mut dyn Iterator<Item = (u128, f64)>| {
+        let mut p = [0f64; 121];
+        for (m, w) in masks {
+            (0..121).filter(|b| m == u128::MAX || m >> b & 1 == 1).for_each(|b| p[b] += w);
+        }
+        p.map(|p| (p * 255.0 + 0.01).ceil().min(255.0) as u8)
+    };
+    let look = c.win.look(s, 1);
+    if let Some((v, on)) = c.win.settled_on(s, c.x, &look) {
+        let spot = |i: usize| on[i].map_or(0, |p| marshal::onetick::Slab::spot(s.fighters[i].pos, p).map_or(u128::MAX, |b| 1 << b));
+        return Some((v as f64, [c.x, 1 - c.x].map(|i| of(&mut std::iter::once((spot(i), 1.0))))));
+    }
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    turns(c.e, s, c.x, 1, &mut ours);
+    turns(c.e, s, 1 - c.x, 1, &mut theirs);
+    let (g, ends, _) = l.rules.table_on(s, c.x, &mut ours, &mut theirs);
+    let (nr, nc) = (ours.len(), theirs.len());
+    let low: Vec<i32> = (0..nr).map(|i| g[i * nc..(i + 1) * nc].iter().copied().min().unwrap()).collect();
+    let high: Vec<i32> = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).collect();
+    let (floor, ceiling) = (*low.iter().max().unwrap(), *high.iter().min().unwrap());
+    if floor == ceiling {
+        let a = (0..nr).filter(|i| low[*i] == floor).map(|i| ends.on(0, i)).min_by_key(|t| t.count_ones()).unwrap();
+        let b = (0..nc).filter(|j| high[*j] == ceiling).map(|j| ends.on(1, j)).min_by_key(|t| t.count_ones()).unwrap();
+        return Some((floor as f64, [of(&mut std::iter::once((a, 1.0))), of(&mut std::iter::once((b, 1.0)))]));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let rows: Vec<usize> = (0..nr).filter(|i| seen.insert(g[i * nc..(i + 1) * nc].to_vec())).collect();
+    seen.clear();
+    let cols: Vec<usize> = (0..nc).filter(|j| seen.insert(rows.iter().map(|i| g[i * nc + j]).collect())).collect();
+    let m: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |j| (i, *j))).map(|(i, j)| g[i * nc + j] as f64).collect();
+    let (v, xs, ys) = lp_game(&m, rows.len(), cols.len());
+    let a = of(&mut rows.iter().zip(&xs).map(|k| (ends.on(0, *k.0), *k.1)));
+    let b = of(&mut cols.iter().zip(&ys).map(|k| (ends.on(1, *k.0), *k.1)));
+    Some((v, [a, b]))
+}
+
 /// --one-check 1: every one-tick table is also played pair by pair by the engine
 static ONE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// --feed-check 1: every last tick the GPU answers is also worked out here and compared
@@ -9001,7 +9045,7 @@ fn main() {
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
                 let given: Vec<marshal::mill::wave::Given> = part.iter().zip(&wins).map(|(g, win)| marshal::mill::wave::Given { e: g.3, win, s: g.1.clone(), x: g.2 }).collect();
                 let ones = std::cell::RefCell::new(part.iter().zip(&wins).zip(&rules).map(|((g, win), rules)| Ctx { e: g.3, win, x: g.2, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules, games: &games }), kill: Default::default(), near: None, depth: 1 }).collect::<Vec<_>>());
-                let last = |i: usize, s: &State| one_tick(&mut ones.borrow_mut()[i], s).map_or(0.0, |w| w.v);
+                let last = |i: usize, s: &State| one_tick_chances(&mut ones.borrow_mut()[i], s).unwrap();
                 let lists = |i: usize, s: &State, seat: usize, r: u32| {
                     let mut l = Vec::new();
                     turns(part[i].3, s, seat, r, &mut l);
@@ -9009,8 +9053,8 @@ fn main() {
                 };
                 let by = marshal::mill::wave::By { last: &last, turns: &lists, key: &|i, s, seat, r| list_key(part[i].3, s, seat, r), check: num("--wave-check", 0.0) > 0.0 };
                 let m = |name: &str, v: f64| (num(name, v) * 1e6) as usize;
-                let room = victris_gpu::wave::Room { nodes: m("--wave-nodes", 1.0), lasts: m("--wave-lasts", 1.0), strips: m("--wave-strips", 0.5), asked: m("--wave-asked", 0.5), cells: m("--wave-cells", 8.0), misses: m("--wave-misses", 2.0), turns: m("--wave-turns", 20.0) };
-                eprintln!("room for the waves: {:.2} GB", room.bytes() as f64 / 1e9);
+                let room = victris_gpu::wave::Room { nodes: m("--wave-nodes", 1.0), lasts: m("--wave-lasts", 1.0), strips: m("--wave-strips", 0.5), asked: m("--wave-asked", 0.5), cells: m("--wave-cells", 8.0), misses: m("--wave-misses", 2.0), turns: m("--wave-turns", 20.0), todo: m("--wave-todo", 8.0) };
+                eprintln!("room for the waves: {:.2} GB", room.bytes(max) as f64 / 1e9);
                 // (--wave-from N: with so many ticks first, then one more at a time, each from what the last came to)
                 let mut hints = Default::default();
                 for d in (num("--wave-from", max as f64) as u32).max(2)..=max {

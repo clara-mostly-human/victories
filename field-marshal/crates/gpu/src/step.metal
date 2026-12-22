@@ -248,6 +248,7 @@ struct Ctx {
     thread const Win* win;
     int loss[2], heal[2];
     bool quiet;
+    int2 moved_to[2];   // where both are when they have moved: aims are judged from there, before anything is pushed
 #endif
 };
 
@@ -767,6 +768,9 @@ inline void step(thread Ctx& c, Turn t0, Turn t1, uint mode) {
         }
     }
 
+#ifdef WAVE
+    for (int i = 0; i < 2; i++) c.moved_to[i] = int2(c.s.f[i].px, c.s.f[i].py);
+#endif
     // ------------------------------------------------------------ phase 4: pickups
     take_pads_underfoot(c, tick);
 

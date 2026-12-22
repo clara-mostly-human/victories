@@ -40,7 +40,8 @@ pub struct Went {
 /// What the CPU still does.
 pub struct By<'a> {
     /// what a last tick is worth to the seat of position `i`
-    pub last: &'a dyn Fn(usize, &State) -> f64,
+    /// (and how likely its plan and the other's are on each tile: `one_tick_chances`)
+    pub last: &'a dyn Fn(usize, &State) -> (f64, [[u8; 121]; 2]),
     /// a side's turns with so many ticks to go, and a number for the list
     pub turns: &'a dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn>,
     pub key: &'a dyn Fn(usize, &State, usize, u32) -> u128,
@@ -51,12 +52,12 @@ pub struct By<'a> {
 /// The lists there are on the GPU: by world, ticks to go and the list's number, where it begins and how long it is.
 #[derive(Default)]
 struct Lists {
-    at: HashMap<(u32, u32, u128), (u32, u16)>,
+    at: HashMap<(u32, u32, u128), (u32, u16, u16)>,
     used: u32,
 }
 impl Lists {
     fn put(&mut self, gpu: &mut LastGpu, by: &By, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32, most: usize) -> Result<(), String> {
-        let (mut list, mut nt) = ([0; 2], [0; 2]);
+        let (mut list, mut nt, mut few) = ([0; 2], [0; 2], [0; 2]);
         for z in 0..2 {
             let seat = if z == 0 { g.x } else { 1 - g.x };
             let k = (w, r, (by.key)(i, s, seat, r));
@@ -66,25 +67,26 @@ impl Lists {
                     let l: Option<Vec<u32>> = (by.turns)(i, s, seat, r).iter().map(|t| code(g.e, t)).collect();
                     let l = l.ok_or("a turn without a number")?;
                     // (first those that aim no shot, and for each body that can shoot what all its shots have in common)
-                    let (shots, mut few): (Vec<u32>, Vec<u32>) = l.into_iter().partition(|t| is_shot(*t));
+                    let (shots, mut plain): (Vec<u32>, Vec<u32>) = l.into_iter().partition(|t| is_shot(*t));
                     let mut bodies: Vec<u32> = shots.iter().map(|t| unaimed(*t)).collect();
                     bodies.sort_unstable();
                     bodies.dedup();
-                    few.extend(bodies);
-                    let l: Vec<u32> = few.into_iter().chain(shots).collect();
+                    plain.extend(bodies);
+                    let few = plain.len() as u16;
+                    let l: Vec<u32> = plain.into_iter().chain(shots).collect();
                     if self.used as usize + l.len() > most || l.len() > 65535 {
                         return Err(format!("no room for the lists: {} turns", self.used));
                     }
                     gpu.wave_turns(self.used, &l);
-                    let v = (self.used, l.len() as u16);
+                    let v = (self.used, l.len() as u16, few);
                     self.used += l.len() as u32;
                     self.at.insert(k, v);
                     v
                 }
             };
-            (list[z], nt[z]) = v;
+            (list[z], nt[z], few[z]) = v;
         }
-        gpu.wave_lists(node, list, nt);
+        gpu.wave_lists(node, list, nt, few);
         Ok(())
     }
 }
@@ -97,7 +99,7 @@ fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: 
     let Some((est, guess)) = hints.get(&(i, g.win.key(s, g.x, r - 1).0)) else { return false };
     let on = [0, 1].map(|z| {
         let seat = if z == 0 { g.x } else { 1 - g.x };
-        let (at, n) = lists.at[&(w, r, (by.key)(i, s, seat, r))];
+        let (at, n, _) = lists.at[&(w, r, (by.key)(i, s, seat, r))];
         let l = gpu.wave_list(at, n);
         let mut to: Vec<u16> = guess[z].iter().filter_map(|t| l.iter().position(|k| k == t).or_else(|| l.iter().position(|k| k & 127 == t & 127)).map(|k| k as u16)).collect();
         to.sort_unstable();
@@ -183,7 +185,9 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                         if tree.is_some() {
                             ends.push((b.node, victris_gpu::to_g(&st).unwrap(), there[i].0.world as u32 | (g.x as u32) << 8 | 1 << 9));
                         }
-                        let v = (by.last)(i, &st) as f32;
+                        let (v, on) = (by.last)(i, &st);
+                        let v = v as f32;
+                        gpu.wave_on(b.node, on);
                         if dump.is_some() {
                             worth.push(v + lead(&st, g.x) as f32);
                         }
@@ -225,7 +229,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
         }
         if std::env::var("WAVE_SHOW").is_ok() {
             let v = gpu.wave_bounds(0);
-            eprintln!("wave {}: {:?} {:?} {:?}", went.waves, v, gpu.wave_look(0), (1..=depth).rev().map(|r| gpu.wave_layer(r)).collect::<Vec<_>>());
+            eprintln!("wave {}: {:?} {:?} {:?} {:?}", went.waves, v, gpu.wave_look(0), gpu.wave_bites(), (1..=depth).rev().map(|r| gpu.wave_layer(r)).collect::<Vec<_>>());
         }
     }
     hints.clear();
@@ -243,7 +247,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
         let (s, w): (Vec<victris_gpu::GState>, Vec<u32>) = ends.iter().map(|e| (e.1, e.2)).unzip();
         std::fs::write(format!("{to}/lasts_gstates.bin"), raw(s.as_ptr() as *const u8, std::mem::size_of_val(&s[..]))).unwrap();
         std::fs::write(format!("{to}/lasts_world_x.bin"), raw(w.as_ptr() as *const u8, 4 * w.len())).unwrap();
-        gpu.wave_tree(&to, went.cells.iter().sum::<u64>() as usize).unwrap();
+        gpu.wave_tree(&to).unwrap();
     }
     went.told = gpu.wave_told();
     went.secs = t0.elapsed().as_secs_f64();

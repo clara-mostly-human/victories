@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("stand.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("stands.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"), include_str!("wave.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("stand.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("stands.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"), include_str!("wave.metal"), include_str!("field.metal"), include_str!("wave2.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -108,7 +108,7 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 84] = [
+const KERNELS: [&str; 85] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
@@ -120,7 +120,7 @@ const KERNELS: [&str; 84] = [
     "twos_want", "twos_need", "twos_groups", "twos_shots@", "twos_put@", "twos_begin",
     "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
     "wide_groups", "ones_mixed_wide",
-    "wave_reset%", "wave_part%", "wave_begin%", "wave_play%", "wave_same%", "wave_born%", "wave_link%", "wave_ask%", "wave_worth%",
+    "wave_reset%", "wave_part%", "wave_begin%", "wave_play%", "wave_same%", "wave_born%", "wave_link%", "wave_ask%", "wave_worth%", "wave_aims%",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());
