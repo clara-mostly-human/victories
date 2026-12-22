@@ -77,6 +77,7 @@
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
 //!       tiles near each other, timers, hp, power and stocked pads at random, its shots and
 //!       frost kept
+//!   --shove 1: a fighter that a push can kill, a pad on its way, shots of both about to land
 
 mod plain;
 #[allow(dead_code, unused_imports, clippy::all)]
@@ -273,6 +274,81 @@ fn fire_some(e: &Engine, list: &dyn Fn(&Engine, &State, usize, u32) -> Vec<RawTu
     }
 }
 
+/// A fighter a push can kill or nearly, a pad on the way it would be pushed, and shots of both about
+/// to land: who dies on the way takes no pad, and what the pad would have given is not there.
+fn shove(e: &Engine, s: &mut State, r: i32, g: &mut Rng) {
+    let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+    let push = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. })).unwrap();
+    let open = |p: [i32; 2]| p[0] >= 0 && p[1] >= 0 && p[0] < e.map.w && p[1] < e.map.h && !e.map.is_wall(p);
+    let dirs = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+    let v = g.below(2);
+    let (pad, places) = loop {
+        let pad = g.below(e.map.pads.len());
+        let (p, d, k) = (e.map.pads[pad].pos, dirs[g.below(8)], 1 + g.below(3) as i32);
+        let mut to = [[p[0] - k * d[0], p[1] - k * d[1]], [p[0] - (k + 1) * d[0], p[1] - (k + 1) * d[1]]];
+        // (often one of them has a step to make first)
+        if g.below(2) == 0 {
+            let (z, d) = (g.below(2), dirs[g.below(8)]);
+            to[z] = [to[z][0] + d[0], to[z][1] + d[1]];
+        }
+        if open(to[0]) && open(to[1]) && to[0] != to[1] {
+            break (pad, to);
+        }
+    };
+    // (nothing of the old shots stays behind: the solver's own tests compare whole states)
+    s.projectiles.fill(victris_engine::state::EMPTY_PROJECTILE);
+    s.n_projectiles = 0;
+    let power = g.below(4);
+    for f in &mut s.fighters {
+        (f.hp, f.state, f.state_end) = (e.rules.max_hp, FState::Idle, 0);
+    }
+    for _ in 0..1 + g.below(3) {
+        // each fires from a tile it could have come from, near where the other will be
+        for (z, i) in [v, 1 - v].into_iter().enumerate() {
+            for _ in 0..20 {
+                let q = [places[z][0] + g.below(9) as i32 - 4, places[z][1] + g.below(9) as i32 - 4];
+                if open(q) && q != places[1 - z] && q != s.fighters[1 - i].pos {
+                    s.fighters[i].pos = q;
+                    break;
+                }
+            }
+            let f = &mut s.fighters[i];
+            (f.cd_move, f.cd_dash) = (99, 99);
+            f.cd_attack.fill(99);
+            f.cd_attack[gun] = 0;
+        }
+        let turns = [0, 1].map(|i| {
+            let z = (i != v) as usize;
+            let aim = [places[1 - z][0] + g.below(3) as i32 - 1, places[1 - z][1] + g.below(3) as i32 - 1];
+            if aim == s.fighters[i].pos || g.below(4) == 0 { RawTurn::IDLE } else { RawTurn { attack: AttackIn::Named { attack: gun as _, target: TargetIn::Tile(aim) }, ..RawTurn::IDLE } }
+        });
+        let had = *s;
+        e.step(s, &turns);
+        if s.result.is_some() {
+            *s = had;
+            break;
+        }
+    }
+    for (z, i) in [v, 1 - v].into_iter().enumerate() {
+        let f = &mut s.fighters[i];
+        f.pos = places[z];
+        f.hp = if z == 0 { 1 + g.below(8) as i32 } else { [1 + g.below(8), 1 + g.below(30), 100][g.below(3)] as i32 };
+        (f.state, f.state_end, f.ticks_outside) = (FState::Idle, 0, 0);
+        for c in [&mut f.cd_move, &mut f.cd_dash].into_iter().chain(&mut f.cd_attack[..e.rules.attacks.len()]) {
+            *c = [0, 0, 1, 2, 4, 6][g.below(6)];
+        }
+        f.cd_move = f.cd_move.min(2);
+        f.power_until = if power == z { s.tick + g.below(4) as i32 } else { victris_engine::state::NO_BUFF };
+        if z == 1 && g.below(4) > 0 {
+            f.cd_attack[push] = g.below(r as usize) as i32;
+        }
+    }
+    s.pads[pad].available = g.below(2) == 0;
+    if !s.pads[pad].available {
+        s.pads[pad].respawn_tick = s.tick + 1 + g.below(r as usize) as i32;
+    }
+}
+
 struct Spot {
     at: String,
     s: State,
@@ -448,6 +524,7 @@ fn main() {
     let end = num("--end", 0.0) as usize;
     let ice = num("--ice", 0.0) as usize;
     let fuse = num("--fuse", 0.0) as i32;
+    let shoved = num("--shove", 0.0) > 0.0;
     // proof: 0: every position after one turn is solved, none only held to so much
     let limits = num("--limits", 1.0) > 0.0;
     let win = num("--win", 0.0) as i32;
@@ -544,6 +621,10 @@ fn main() {
                         }
                     }
                     q.at += " (timers changed)";
+                }
+                if shoved {
+                    shove(e, &mut q.s, r as i32, &mut g);
+                    q.at += &format!(" (made up: shove, seed {seed} job {j})");
                 }
                 if frosty > 0 {
                     let x = g.below(2);
