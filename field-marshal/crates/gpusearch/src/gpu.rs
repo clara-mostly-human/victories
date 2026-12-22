@@ -7,6 +7,9 @@ use std::ffi::{c_char, c_void, CString};
 use std::time::Instant;
 use victris_engine::pvnet::{PvNet, CLASSES};
 
+#[path = "ane.rs"]
+pub mod ane;
+
 extern "C" {
     fn gm_open(src: *const c_char, names: *const *const c_char, n: i32) -> *mut c_void;
     fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
@@ -33,9 +36,11 @@ struct Cmd {
 }
 
 const HEAD: &str = include_str!("head.metal");
-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
+const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
 /// The kernels in the order a batch goes through them.
 const STEPS: [&str; 6] = ["f_step", "f_read", "first", "second", "third", "f_learn"];
+/// The two more that a batch with the Neural Engine goes through (`ane.rs`).
+const HANDED: [&str; 2] = ["f_dense", "widen"];
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
@@ -77,8 +82,8 @@ impl Gpu {
     fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
         let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
-        let names = STEPS.map(|n| CString::new(n).unwrap());
-        let names = names.each_ref().map(|n| n.as_ptr());
+        let names: Vec<CString> = STEPS.iter().chain(&HANDED).map(|n| CString::new(*n).unwrap()).collect();
+        let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
         let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
     }
@@ -122,6 +127,8 @@ struct Map {
     // the directions past the table's own, which change with `Tables::pack`
     dirs: Buf<GDir>,
     sweeps: Buf<GSweep>,
+    /// the Neural Engine beside the GPU
+    engine: Option<ane::Engine>,
 }
 
 impl Map {
@@ -166,7 +173,7 @@ impl Map {
         let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
         g.hold(25, &halves)?;
         g.hold(26, &bias)?;
-        Ok(Map { h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, t, g })
+        Ok(Map { engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, t, g })
     }
 }
 
@@ -299,6 +306,9 @@ impl Chip for Metal {
         &mut self.maps[self.now].asks[slot * self.size..][..self.size]
     }
     fn start(&mut self, slot: usize, n: usize) {
+        if self.engine_next() && self.start_engine(slot, n) {
+            return;
+        }
         self.hand_over(slot, n);
     }
     fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
