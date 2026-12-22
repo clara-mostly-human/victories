@@ -33,9 +33,30 @@ struct Cmd {
 }
 
 const HEAD: &str = include_str!("head.metal");
-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
+const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("tries.metal"));
 /// The kernels in the order a batch goes through them.
 const STEPS: [&str; 6] = ["f_step", "f_read", "first", "second", "third", "f_learn"];
+/// Other ways to do the first and the second layer and the lists (`tries.metal`), for timing: the kernel, the
+/// step it stands for, the views and the units of a group, the threads of a group. (`learn_turns` and
+/// `learn_shares` leave things out: they show what the parts of the lists' step take.)
+pub const TRIES: [(&str, usize, [u32; 2], [u32; 3]); 16] = [
+    ("first8", 2, [4, 256], [32, 4, 1]),
+    ("first16", 2, [4, 512], [32, 4, 1]),
+    ("first16b", 2, [4, 512], [32, 4, 1]),
+    ("first16", 2, [1, 512], [32, 1, 1]),
+    ("first16", 2, [16, 512], [32, 16, 1]),
+    ("second_fixed", 3, [16, 32], [32, 1, 1]),
+    ("second_fixed_k", 3, [16, 32], [32, 1, 1]),
+    ("second_relaxed", 3, [16, 32], [32, 1, 1]),
+    ("second_32", 3, [32, 32], [32, 1, 1]),
+    ("second_16x64", 3, [16, 64], [32, 1, 1]),
+    ("second_4groups", 3, [64, 32], [128, 1, 1]),
+    ("first32", 2, [4, 512], [16, 4, 1]),
+    ("learn_even", 5, [1, 0], [32, 1, 1]),
+    ("learn_even1", 5, [1, 0], [32, 1, 1]),
+    ("learn_turns", 5, [1, 0], [32, 1, 1]),
+    ("learn_shares", 5, [1, 0], [32, 1, 1]),
+];
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
@@ -77,8 +98,8 @@ impl Gpu {
     fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
         let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
-        let names = STEPS.map(|n| CString::new(n).unwrap());
-        let names = names.each_ref().map(|n| n.as_ptr());
+        let names: Vec<CString> = STEPS.iter().copied().chain(TRIES.iter().map(|t| t.0)).map(|n| CString::new(n).unwrap()).collect();
+        let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
         let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
     }
@@ -189,6 +210,8 @@ fn half(v: f32) -> u16 {
 pub struct Metal {
     maps: Vec<Map>,
     now: usize,
+    /// which of `TRIES` take the place of their steps
+    pub tries: Vec<usize>,
     size: usize,
     nodes: Vec<GNode>,
     table: Vec<Kid>,
@@ -216,7 +239,7 @@ impl Metal {
                 gm_lend(first.g.0, acts.id, m.g.0, 15);
             }
         }
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
+        let mut m = Metal { tries: Vec::new(), now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
         // here, and every kernel runs once, on a batch of no positions.
         for map in 0..m.maps.len() {
@@ -237,14 +260,20 @@ impl Metal {
         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
         let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
         let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
-        [
+        let mut c = [
             step(0, [n.div_ceil(32), 1, 1], simd),
             step(1, [views.div_ceil(32), 1, 1], simd),
             step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
             step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
             step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
             step(5, [views, 1, 1], simd),
-        ]
+        ];
+        for &t in &self.tries {
+            let (_, at, [rows, units], threads) = TRIES[t];
+            let groups = if at == 5 { [views.div_ceil(rows), 1, 1] } else { [m.h[at - 2] / units, views.div_ceil(rows), 1] };
+            c[at] = step((STEPS.len() + t) as i32, groups, threads);
+        }
+        c
     }
     /// A batch of `n` positions goes to the GPU.
     fn hand_over(&mut self, slot: usize, n: usize) {
