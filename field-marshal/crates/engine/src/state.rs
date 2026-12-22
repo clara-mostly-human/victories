@@ -120,13 +120,14 @@ pub struct MatchResult {
     pub final_tick: i32,
 }
 
+/// (In the order written: the search's tree keeps a position without its empty places, which
+/// stand at the end, `pvsearch::Kept`.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct State {
     pub tick: i32,
     pub fighters: [Fighter; 2],
-    pub projectiles: [Projectile; MAX_PROJECTILES],
     pub n_projectiles: u8,
-    pub areas: [Area; MAX_AREAS],
     pub n_areas: u8,
     pub pads: [Pad; MAX_PADS],
     pub next_projectile_id: u32,
@@ -135,6 +136,8 @@ pub struct State {
     /// kept only so the state hash matches the official one; the engine never draws again
     pub seed: i64,
     pub rng: u64,
+    pub projectiles: [Projectile; MAX_PROJECTILES],
+    pub areas: [Area; MAX_AREAS],
 }
 
 impl State {

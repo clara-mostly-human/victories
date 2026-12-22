@@ -13,7 +13,7 @@
 use crate::geom::P;
 use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pass, PvNet};
 use crate::rules::AttackKind;
-use crate::state::{FState, State};
+use crate::state::{Area, FState, Projectile, State, MAX_AREAS, MAX_PROJECTILES};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
 use crate::Engine;
 use std::collections::HashMap;
@@ -100,7 +100,122 @@ impl Hasher for KeyHasher {
     }
 }
 
-type Index = HashMap<u64, u32, BuildHasherDefault<KeyHasher>>;
+/// Which position a pair of turns leads to from another. Four bytes a place: eight bits of the
+/// key's hash and the position's number, at least half the places empty. The key itself stands in the
+/// position (`Node::from`), which a line that finds it reads next anyway: so a look costs one trip to
+/// memory, where a table with the keys in it took two.
+#[derive(Default)]
+struct Index {
+    at: Vec<u32>,
+    n: usize,
+}
+
+
+impl Index {
+    #[inline(always)]
+    fn hash(key: u64) -> u64 {
+        let x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^ (x >> 32)
+    }
+    #[inline]
+    fn get(&self, key: u64, nodes: &[Node]) -> Option<u32> {
+        if self.n == 0 {
+            return None;
+        }
+        let h = Self::hash(key);
+        let (mask, tag) = (self.at.len() - 1, (h >> 56) as u32);
+        let mut i = h as usize & mask;
+        loop {
+            let e = self.at[i];
+            if e == 0 {
+                return None;
+            }
+            if e >> 24 == tag {
+                let id = (e & 0xff_ffff) - 1;
+                if nodes[id as usize].from == key {
+                    return Some(id);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    fn place(&mut self, key: u64, id: u32) {
+        let h = Self::hash(key);
+        let mask = self.at.len() - 1;
+        let mut i = h as usize & mask;
+        while self.at[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        self.at[i] = ((h >> 56) as u32) << 24 | (id + 1);
+    }
+    /// `key` leads to `id`; `nodes` are the positions put in before it (their keys in them).
+    fn insert(&mut self, key: u64, id: u32, nodes: &[Node]) {
+        if 2 * (self.n + 1) > self.at.len() {
+            let old = std::mem::take(&mut self.at);
+            self.at = vec![0; (2 * old.len()).max(1024)];
+            for e in old {
+                if e != 0 {
+                    let id = (e & 0xff_ffff) - 1;
+                    self.place(nodes[id as usize].from, id);
+                }
+            }
+        }
+        self.place(key, id);
+        self.n += 1;
+    }
+    /// Empty, with room for `n` positions.
+    fn empty(&mut self, n: usize) {
+        self.n = 0;
+        let want = (2 * n).next_power_of_two().max(1024);
+        if self.at.len() < want {
+            self.at = vec![0; want];
+        } else {
+            self.at.fill(0);
+        }
+    }
+}
+
+/// A position as the tree keeps it: the shots and blasts there are, not the places for more. A
+/// `State` is 1.4 KB, nearly all of it such empty places.
+#[derive(Clone)]
+struct Kept(std::sync::Arc<[std::mem::MaybeUninit<u64>]>);
+
+const SHOT: usize = std::mem::size_of::<Projectile>();
+const BLAST: usize = std::mem::size_of::<Area>();
+/// what stands before the shots in a `State`, in bytes
+const PLAIN: usize = std::mem::offset_of!(State, projectiles);
+const _: () = assert!(
+    PLAIN % 8 == 0 && std::mem::align_of::<State>() == 8 && std::mem::offset_of!(State, areas) == PLAIN + MAX_PROJECTILES * SHOT
+        && std::mem::size_of::<State>() == (PLAIN + MAX_PROJECTILES * SHOT + MAX_AREAS * BLAST).next_multiple_of(8)
+);
+
+impl Kept {
+    fn new(s: &State) -> Kept {
+        let (shots, blasts) = (s.n_projectiles as usize * SHOT, s.n_areas as usize * BLAST);
+        let mut to = [std::mem::MaybeUninit::<u64>::uninit(); std::mem::size_of::<State>() / 8 + 1];
+        // (a `State` is plain numbers, its parts in the order they are written down: `repr(C)`)
+        unsafe {
+            let (from, at) = (s as *const State as *const u8, to.as_mut_ptr() as *mut u8);
+            std::ptr::copy_nonoverlapping(from, at, PLAIN + shots);
+            std::ptr::copy_nonoverlapping(from.add(PLAIN + MAX_PROJECTILES * SHOT), at.add(PLAIN + shots), blasts);
+        }
+        Kept(std::sync::Arc::from(&to[..(PLAIN + shots + blasts).div_ceil(8)]))
+    }
+    fn state(&self) -> State {
+        let mut s = std::mem::MaybeUninit::<State>::uninit();
+        // (an empty place is all zeros: `EMPTY_PROJECTILE`, `EMPTY_AREA`)
+        unsafe {
+            let (from, at) = (self.0.as_ptr() as *const u8, s.as_mut_ptr() as *mut u8);
+            std::ptr::copy_nonoverlapping(from, at, PLAIN);
+            let count = |place: usize| *at.add(place) as usize;
+            let (shots, blasts) = (count(std::mem::offset_of!(State, n_projectiles)) * SHOT, count(std::mem::offset_of!(State, n_areas)) * BLAST);
+            std::ptr::write_bytes(at.add(PLAIN), 0, std::mem::size_of::<State>() - PLAIN);
+            std::ptr::copy_nonoverlapping(from.add(PLAIN), at.add(PLAIN), shots);
+            std::ptr::copy_nonoverlapping(from.add(PLAIN + shots), at.add(PLAIN + MAX_PROJECTILES * SHOT), blasts);
+            s.assume_init()
+        }
+    }
+}
 
 /// One turn a fighter may take at a position, with the search's counts for it. Sixteen bytes:
 /// a tree of 150,000 positions holds some three million of these and they are most of what
@@ -145,7 +260,13 @@ fn fetch<T>(p: *const T) {
     let _ = p;
 }
 
+const NONE: u32 = u32::MAX;
+
 impl Node {
+    fn new(v: f32, acts: [Vec<Act>; 2], rest: Option<Box<[f32]>>, known: Option<Box<Known>>) -> Node {
+        Node { acts, n: 0, sum: 0.0, fly: 0, v, from: u64::MAX, first: NONE, last: NONE, next: NONE, state: None, rest, known }
+    }
+
     /// Both turn lists asked for at once: a line that comes here reads all of the one, then all of the other.
     #[inline(always)]
     fn fetch_lists(&self) {
@@ -158,6 +279,8 @@ impl Node {
     }
 }
 
+/// (its first half is all a line reads that only passes; the whole is one line of a big core's outer cache)
+#[repr(C, align(128))]
 struct Node {
     acts: [Vec<Act>; 2],
     n: u32,
@@ -167,12 +290,18 @@ struct Node {
     fly: u32,
     /// the network's value of this position for fighter 0
     v: f32,
-    kids: Vec<(u32, u32)>,
+    /// the position and the pair of turns that lead here, as in `Index`
+    from: u64,
+    /// the positions one pair of turns on, in the order they were found: the first, the last,
+    /// and the next one after this among its own (`NONE`: there is none)
+    first: u32,
+    last: u32,
+    next: u32,
     /// The position itself, kept from the first time a line is played on from here. A line
     /// then starts from the kept position nearest its end and plays only the turns after it,
     /// where it used to play every turn from the root again: on a line of four or five
     /// ticks all but the last were positions the search had already been through.
-    state: Option<std::sync::Arc<State>>,
+    state: Option<Kept>,
     /// While the turn lists are not made (`acts` empty): the network's second hidden layer for
     /// both views, from which `lists_at` makes them. A new position needs only its value;
     /// its lists are read the first time a line is played on from it, and about half the
@@ -235,7 +364,7 @@ struct Spell { since: Option<std::time::Instant>, had: std::time::Duration }
 
 /// A position waiting in a batch.
 /// (`s`, the position, only when its turn lists are made as soon as its answers are back)
-struct Held { line: u32, key: u64, s: Option<Box<State>>, between: Option<std::sync::Arc<State>> }
+struct Held { line: u32, key: u64, s: Option<Box<State>>, between: Option<Kept> }
 
 /// The batch being filled, the slots free, and the answers back but not yet taken.
 struct Fill { cur: Option<usize>, n: usize, free: Vec<usize>, back: Vec<(usize, usize, usize)> }
@@ -353,19 +482,18 @@ impl<'r> Batches<'r> {
         let Some((k, a, b)) = grab(&self.fill).back.pop() else { return false };
         self.ready.fetch_sub(1, SeqCst);
         let mut o = [[0.0f32; 1 + CLASSES]; 2];
-        let mut rest = [0.0f32; 2 * CLASSES];
         let mut seen: Vec<Seen> = Vec::with_capacity(8);
         for i in a..b {
             let h = unsafe { (*self.items[k][i].get()).take().unwrap() };
             for f in 0..2 {
                 self.r.out(k, 2 * i + f, &mut o[f]);
-                rest[f * CLASSES..(f + 1) * CLASSES].copy_from_slice(&o[f][1..]);
             }
+            let rest = [&o[0][1..], &o[1][1..]].concat().into_boxed_slice();
             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
             // alone, a thread leaves the turn lists until a line is played on from the position
             let child = match &h.s {
-                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
-                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
+                None => Node::new(v, Default::default(), Some(rest), None),
+                Some(s) => Node::new(v, lists_at(e, net, None, s, even, aim, &rest, pass, buf), None, None),
             };
             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
         }
@@ -383,11 +511,11 @@ impl<'r> Batches<'r> {
     /// its turn lists are made as soon as its answers are back.
     fn play(&self, lists: bool, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
         use std::sync::atomic::Ordering::SeqCst;
-        let mut s = match &job.base { Some(state) => **state, None => *root };
+        let mut s = match &job.base { Some(kept) => kept.state(), None => *root };
         let mut between = None;
         if job.steps == 2 {
             e.step(&mut s, &job.pairs[0]);
-            between = Some(std::sync::Arc::new(s));
+            between = Some(Kept::new(&s));
         }
         e.step(&mut s, &job.pairs[1]);
         if let Some(v) = outcome(&s) {
@@ -597,7 +725,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
+    Node::new(((g[0] - g[1]) * 0.5).tanh(), Default::default(), Some(rest), known.map(Box::new))
 }
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
@@ -764,7 +892,7 @@ fn select_plain(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
 struct Job {
     line: u32,
     key: u64,
-    base: Option<std::sync::Arc<State>>,
+    base: Option<Kept>,
     pairs: [[RawTurn; 2]; 2],
     steps: u8,
     /// what the fighters know in the position the last pair is played from (`PvConfig::known`)
@@ -778,7 +906,7 @@ struct Seen {
     key: u64,
     value: f32,
     child: Option<Node>,
-    between: Option<std::sync::Arc<State>>,
+    between: Option<Kept>,
 }
 
 /// The lines under way while several threads search: each one's path so far (slots are used
@@ -807,13 +935,13 @@ struct Flight {
 /// What a thread that does not own the tree does with a `Job`.
 fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aims, job: Job, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> Seen {
     let mut s = match &job.base {
-        Some(state) => **state,
+        Some(kept) => kept.state(),
         None => *root,
     };
     let mut between = None;
     if job.steps == 2 {
         e.step(&mut s, &job.pairs[0]);
-        between = Some(std::sync::Arc::new(s));
+        between = Some(Kept::new(&s));
     }
     e.step(&mut s, &job.pairs[1]);
     let (value, child) = match outcome(&s) {
@@ -887,6 +1015,8 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
+        // (24 bits name a position in `Index`)
+        let cfg = PvConfig { max_nodes: cfg.max_nodes.min((1 << 24) - 2), ..cfg };
         Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None }
     }
 
@@ -919,7 +1049,7 @@ impl<'a> Search<'a> {
 
     pub fn clear(&mut self) {
         self.nodes.clear();
-        self.index.clear();
+        self.index.empty(0);
         self.led = 0;
     }
 
@@ -950,6 +1080,29 @@ impl<'a> Search<'a> {
             self.lists(0, root, self.cfg.even);
             widen(&mut self.nodes[0].acts, self.cfg.even, self.cfg.even_root);
         }
+    }
+
+    /// A new position joins the tree under `key`. Returns its number.
+    fn join(&mut self, key: u64, mut child: Node) -> u32 {
+        let id = self.nodes.len() as u32;
+        child.from = key;
+        self.index.insert(key, id, &self.nodes);
+        self.nodes.push(child);
+        let above = &mut self.nodes[(key >> 32) as usize];
+        let before = std::mem::replace(&mut above.last, id);
+        if before == NONE { above.first = id; } else { self.nodes[before as usize].next = id; }
+        id
+    }
+
+    /// The positions one pair of turns on from `node`: each pair (`Index`'s low half) and position.
+    fn kids<'n>(&'n self, node: &'n Node) -> impl Iterator<Item = (u32, u32)> + 'n {
+        let mut at = node.first;
+        std::iter::from_fn(move || {
+            let id = at;
+            let c = self.nodes.get(id as usize)?;
+            at = c.next;
+            Some((c.from as u32, id))
+        })
     }
 
     fn select(&self, node: usize, x: usize) -> usize {
@@ -1755,17 +1908,14 @@ impl<'a> Search<'a> {
     }
 
     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
-    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> std::sync::Arc<State> {
-        let kept = (1..path.len()).rev().find_map(|k| self.nodes[path[k].0 as usize].state.as_deref().map(|s| (s, k)));
-        let (from, k) = kept.unwrap_or((root, 0));
-        // (played out where it will be kept: every copy of a position is 1.4 KB)
-        let mut at = std::sync::Arc::new(*from);
-        let s = std::sync::Arc::get_mut(&mut at).unwrap();
+    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> State {
+        let kept = (1..path.len()).rev().find_map(|k| self.nodes[path[k].0 as usize].state.as_ref().map(|s| (s.state(), k)));
+        let (mut s, k) = kept.unwrap_or((*root, 0));
         for &(n, i0, i1) in &path[k..] {
             let nd = &self.nodes[n as usize];
-            self.e.step(s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
+            self.e.step(&mut s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
         }
-        at
+        s
     }
 
     /// A line under way (`iterate_threads`) goes down the tree from `node`, by the counts
@@ -1781,7 +1931,7 @@ impl<'a> Search<'a> {
                 let s = self.state_at(root, &path);
                 self.lists(node, &s, self.cfg.even);
                 if node > 0 {
-                    self.nodes[node].state = Some(s);
+                    self.nodes[node].state = Some(Kept::new(&s));
                 }
             }
             let (i0, i1) = match first {
@@ -1802,7 +1952,7 @@ impl<'a> Search<'a> {
             };
             let mut m = [mark(&mut nd.acts[0][i0], v - fpu), mark(&mut nd.acts[1][i1], -v - fpu)];
             let key = (node as u64) << 32 | (i0 as u64) << 16 | i1 as u64;
-            let child = self.index.get(&key).copied();
+            let child = self.index.get(key, &self.nodes);
             if let Some(c) = child.filter(|_| fl.by_pair) {
                 let c = &self.nodes[c as usize];
                 let to_come = (c.v + c.sum) / (1 + c.n) as f32;
@@ -1844,7 +1994,7 @@ impl<'a> Search<'a> {
                             let (above, j0, j1) = path[path.len() - 2];
                             let up = &self.nodes[above as usize];
                             if above > 0 && up.state.is_none() {
-                                let state = self.state_at(root, &path[..path.len() - 1]);
+                                let state = Kept::new(&self.state_at(root, &path[..path.len() - 1]));
                                 self.nodes[node].state = Some(state.clone());
                                 Job { line, key, base: Some(state), pairs: [last, last], steps: 1, known }
                             } else {
@@ -1900,11 +2050,7 @@ impl<'a> Search<'a> {
         let mut at: Option<u32> = None;
         if let Some(child) = child {
             if self.nodes.len() < self.cfg.max_nodes {
-                let id = self.nodes.len() as u32;
-                self.index.insert(key, id);
-                self.nodes[(key >> 32) as usize].kids.push(((key & 0xffff_ffff) as u32, id));
-                self.nodes.push(child);
-                at = Some(id);
+                at = Some(self.join(key, child));
             }
         }
         self.report(line, value, fl);
@@ -1946,21 +2092,21 @@ impl<'a> Search<'a> {
                 // the first line played on from this position: the position itself, from the
                 // kept one above it, is kept from here on, and its turn lists are made
                 let mut s = match kept.1 {
-                    Some(n) => **self.nodes[n].state.as_ref().unwrap(),
+                    Some(n) => self.nodes[n].state.as_ref().unwrap().state(),
                     None => *root,
                 };
                 for k in kept.0..self.path.len() {
                     let (n, i0, i1) = self.path[k];
                     let nd = &mut self.nodes[n as usize];
                     if k > 0 && nd.state.is_none() {
-                        nd.state = Some(std::sync::Arc::new(s));
+                        nd.state = Some(Kept::new(&s));
                     }
                     let pair = [nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()];
                     self.e.step(&mut s, &pair);
                 }
                 self.lists(node, &s, self.cfg.even);
                 if node > 0 {
-                    self.nodes[node].state = Some(std::sync::Arc::new(s));
+                    self.nodes[node].state = Some(Kept::new(&s));
                     kept = (self.path.len(), Some(node));
                 }
             }
@@ -1970,8 +2116,8 @@ impl<'a> Search<'a> {
             };
             self.path.push((node as u32, i0 as u16, i1 as u16));
             let key = (node as u64) << 32 | (i0 as u64) << 16 | i1 as u64;
-            match self.index.get(&key) {
-                Some(&child) => {
+            match self.index.get(key, &self.nodes) {
+                Some(child) => {
                     node = child as usize;
                     if self.nodes[node].state.is_some() {
                         kept = (self.path.len(), Some(node));
@@ -1990,14 +2136,14 @@ impl<'a> Search<'a> {
                 // the turns after the kept position, on the engine; a pair that has a position
                 // under it did not end the game, so only the last turn can
                 let mut s = match kept.1 {
-                    Some(n) => **self.nodes[n].state.as_ref().unwrap(),
+                    Some(n) => self.nodes[n].state.as_ref().unwrap().state(),
                     None => *root,
                 };
                 for k in kept.0..self.path.len() {
                     let (n, i0, i1) = self.path[k];
                     let nd = &mut self.nodes[n as usize];
                     if k > 0 && nd.state.is_none() {
-                        nd.state = Some(std::sync::Arc::new(s));
+                        nd.state = Some(Kept::new(&s));
                     }
                     let pair = [nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()];
                     self.e.step(&mut s, &pair);
@@ -2009,11 +2155,7 @@ impl<'a> Search<'a> {
                         let child = self.sight(&s, known);
                         let v = child.v;
                         if self.nodes.len() < self.cfg.max_nodes {
-                            let (n, i0, i1) = *self.path.last().unwrap();
-                            let id = self.nodes.len() as u32;
-                            self.index.insert(key, id);
-                            self.nodes[n as usize].kids.push(((i0 as u32) << 16 | i1 as u32, id));
-                            self.nodes.push(child);
+                            self.join(key, child);
                         }
                         v
                     }
@@ -2065,15 +2207,15 @@ impl<'a> Search<'a> {
     /// (positions with `least` lines or more, weighted by their lines; for tests of the search)
     pub fn in_step(&self, least: u32) -> f64 {
         let (mut sum, mut all) = (0.0, 0.0);
-        for nd in self.nodes.iter().filter(|nd| nd.n >= least && !nd.kids.is_empty()) {
-            let n: f64 = nd.kids.iter().map(|k| self.nodes[k.1 as usize].n as f64 + 1.0).sum();
+        for nd in self.nodes.iter().filter(|nd| nd.n >= least && nd.first != NONE) {
+            let n: f64 = self.kids(nd).map(|k| self.nodes[k.1 as usize].n as f64 + 1.0).sum();
             let mut by = [HashMap::<u32, f64>::new(), HashMap::new()];
-            for &(pair, child) in &nd.kids {
+            for (pair, child) in self.kids(nd) {
                 let c = self.nodes[child as usize].n as f64 + 1.0;
                 *by[0].entry(pair >> 16).or_default() += c;
                 *by[1].entry(pair & 0xffff).or_default() += c;
             }
-            let mi: f64 = nd.kids.iter().map(|&(pair, child)| { let c = self.nodes[child as usize].n as f64 + 1.0; c / n * (c * n / (by[0][&(pair >> 16)] * by[1][&(pair & 0xffff)])).ln() }).sum();
+            let mi: f64 = self.kids(nd).map(|(pair, child)| { let c = self.nodes[child as usize].n as f64 + 1.0; c / n * (c * n / (by[0][&(pair >> 16)] * by[1][&(pair & 0xffff)])).ln() }).sum();
             sum += n * mi;
             all += n;
         }
@@ -2149,7 +2291,7 @@ impl<'a> Search<'a> {
         while let Some((node, depth, s)) = stack.pop() {
             let nd = &self.nodes[node];
             out.push((depth, nd.n, s));
-            for &(pair, child) in &nd.kids {
+            for (pair, child) in self.kids(nd) {
                 let mut c = s;
                 self.e.step(&mut c, &[nd.acts[0][(pair >> 16) as usize].turn(), nd.acts[1][(pair & 0xffff) as usize].turn()]);
                 stack.push((child as usize, depth + 1, c));
@@ -2168,7 +2310,7 @@ impl<'a> Search<'a> {
         let (rows, cols) = (nd.acts[x].len(), nd.acts[1 - x].len());
         let side = if x == 0 { 1.0 } else { -1.0 };
         let mut t = RootCells { rows, cols, cells: vec![(0.0, 0); rows * cols] };
-        for &(pair, child) in &nd.kids {
+        for (pair, child) in self.kids(nd) {
             let (i0, i1) = ((pair >> 16) as usize, (pair & 0xffff) as usize);
             let (i, j) = if x == 0 { (i0, i1) } else { (i1, i0) };
             let c = &self.nodes[child as usize];
@@ -2183,8 +2325,8 @@ impl<'a> Search<'a> {
     /// One cell of `root_cells`: fighter `x`'s turn `i` against the other fighter's turn `j`.
     fn cell(&self, x: usize, i: usize, j: usize) -> (f32, u32) {
         let (i0, i1) = if x == 0 { (i, j) } else { (j, i) };
-        match self.index.get(&((i0 as u64) << 16 | i1 as u64)) {
-            Some(&child) => {
+        match self.index.get((i0 as u64) << 16 | i1 as u64, &self.nodes) {
+            Some(child) => {
                 let c = &self.nodes[child as usize];
                 let sum: f32 = c.v + c.acts[0].iter().map(|a| a.w).sum::<f32>();
                 (if x == 0 { sum } else { -sum } / (1 + c.n) as f32, 1 + c.n)
@@ -2454,7 +2596,7 @@ impl<'a> Search<'a> {
     pub fn advance_to(&mut self, old_root: &State, now: &State) -> bool {
         let mut best: Option<(u32, RawTurn, RawTurn)> = None;
         if let Some(nd) = self.nodes.first() {
-            for &(pair, child) in &nd.kids {
+            for (pair, child) in self.kids(nd) {
                 let (t0, t1) = (nd.acts[0][(pair >> 16) as usize].turn(), nd.acts[1][(pair & 0xffff) as usize].turn());
                 let n = self.nodes[child as usize].n;
                 if best.map(|b| n > b.0).unwrap_or(true) {
@@ -2481,7 +2623,7 @@ impl<'a> Search<'a> {
         let found = self.nodes.first().and_then(|nd| {
             let i0 = nd.acts[0].iter().position(|a| a.turn() == *t0)?;
             let i1 = nd.acts[1].iter().position(|a| a.turn() == *t1)?;
-            self.index.get(&((i0 as u64) << 16 | i1 as u64)).copied()
+            self.index.get((i0 as u64) << 16 | i1 as u64, &self.nodes)
         });
         let Some(start) = found else {
             self.clear();
@@ -2503,28 +2645,40 @@ impl<'a> Search<'a> {
     /// them again finds no position there and makes it anew.
     fn keep_under(&mut self, start: u32, least: u32) {
         let mut old = std::mem::take(&mut self.nodes);
-        self.index.clear();
+        self.index.empty(old.len());
         // copy the kept part in the order found: each position's children follow it
         let mut order: Vec<u32> = vec![start];
         let mut at = 0;
         while at < order.len() {
             let id = order[at] as usize;
-            let kids = std::mem::take(&mut old[id].kids);
-            let mut renamed = Vec::with_capacity(kids.len());
-            for (pair, child) in kids {
-                if old[child as usize].n < least {
+            let mut kid = std::mem::replace(&mut old[id].first, NONE);
+            old[id].last = NONE;
+            let mut before: Option<usize> = None;
+            while kid != NONE {
+                let c = kid as usize;
+                kid = std::mem::replace(&mut old[c].next, NONE);
+                if old[c].n < least {
                     continue;
                 }
                 let new_id = order.len() as u32;
-                order.push(child);
-                renamed.push((pair, new_id));
-                self.index.insert((at as u64) << 32 | pair as u64, new_id);
+                order.push(c as u32);
+                old[c].from = (at as u64) << 32 | (old[c].from & 0xffff_ffff);
+                self.index.place(old[c].from, new_id);
+                match before {
+                    Some(b) => old[b].next = new_id,
+                    None => old[id].first = new_id,
+                }
+                old[id].last = new_id;
+                before = Some(c);
             }
-            old[id].kids = renamed;
             at += 1;
         }
+        self.index.n = order.len() - 1;
+        (old[start as usize].from, old[start as usize].next) = (u64::MAX, NONE);
+        // (as much room as the tree had: it is likely to grow that far again)
+        self.nodes = Vec::with_capacity(old.len().max(order.len()));
         let mut slots: Vec<Option<Node>> = old.into_iter().map(Some).collect();
-        self.nodes = order.iter().filter_map(|id| slots[*id as usize].take()).collect();
+        self.nodes.extend(order.iter().filter_map(|id| slots[*id as usize].take()));
         let_go(slots, order.len());
     }
 
