@@ -6,7 +6,7 @@
 //! - `stats`: records, intervals and the tests the release pipeline uses.
 //! - `autopilot`: the pipeline run by itself: build, gate, canary, evidence, scouts' base.
 //! - `collect`: the replay collector and the corpus index.
-//! - `cores`: the router: which bot's search may use the machine's spare fast cores.
+//! - `chip`: the router: how much of the GPU, the Neural Engine and the fast cores each bot's search may use.
 //! - `config`: per-bot settings from `fleet/bots.json`.
 //! - `gateway`: one process that owns every connection to the ladder; engines sit behind it.
 //! - `ingest`: backfill from `marshal` logs.
@@ -19,9 +19,10 @@
 //! the search.
 
 pub mod autopilot;
+pub mod chip;
 pub mod collect;
 pub mod config;
-pub mod cores;
+
 pub mod fights;
 pub mod gateway;
 pub mod ingest;

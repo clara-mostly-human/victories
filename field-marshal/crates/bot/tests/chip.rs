@@ -1,4 +1,4 @@
-//! The bot program and the core router (`Playbook::cores_router`), over real pipes and a real
+//! The bot program and the chip's router (`Playbook::chip_router`), over real pipes and a real
 //! socket: what it says for each kind of turn, and that it plays on when nobody answers. The
 //! frames are the first 82 ticks of a columns-21 game between two of our bots.
 
@@ -27,13 +27,13 @@ impl Bot {
     fn start(name: &str, sock: &Path, dir: PathBuf) -> Bot {
         let nets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
         let book = dir.join("book.json");
-        std::fs::write(&book, json!({ "default": { "tree_ms": 25, "tree_pv_dir": nets, "tree_pv_nodes": 20000, "tree_pv_fog_ticks": 10, "cores_router": true } }).to_string()).unwrap();
+        std::fs::write(&book, json!({ "default": { "tree_ms": 25, "tree_pv_dir": nets, "tree_pv_nodes": 20000, "tree_pv_fog_ticks": 10, "chip_router": true } }).to_string()).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_marshal"))
             .args(["--bot", name, "--stdio", "--log-dir"])
             .arg(&dir)
             .arg("--playbooks")
             .arg(&book)
-            .env("VICTRIS_CORES_SOCK", sock)
+            .env("VICTRIS_CHIP_SOCK", sock)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -63,7 +63,7 @@ impl Bot {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("cores-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("chip-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -73,16 +73,22 @@ fn the_router_hears_what_each_turn_needs() {
     let dir = scratch("hears");
     let sock = dir.join("s");
     let listener = UnixListener::bind(&sock).unwrap();
-    // a router that says two cores to everything
+    // a router that says half the GPU to every search, and stand still to every wait but each third
     let heard: Arc<Mutex<Vec<Value>>> = Default::default();
     let h = heard.clone();
     let router = std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
         let mut out = s.try_clone().unwrap();
+        let mut waits = 0;
         for line in BufReader::new(s).lines() {
             let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            if v["t"] == "think" || v["t"] == "ponder" {
-                writeln!(out, "{}", json!({ "n": v["n"], "cores": 2, "ms": 1000 })).unwrap();
+            if v["t"] == "think" {
+                writeln!(out, "{}", json!({ "n": v["n"], "gpu": 0.5, "wave": 1.0, "out": 1, "ane": 4, "cores": 1, "ms": 1000 })).unwrap();
+            }
+            if v["t"] == "ponder" {
+                waits += 1;
+                let on = (waits % 3 == 0) as u8;
+                writeln!(out, "{}", json!({ "n": v["n"], "gpu": on, "wave": on, "out": on, "ane": on, "cores": on, "ms": 1000 })).unwrap();
             }
             h.lock().unwrap().push(v);
         }
@@ -97,7 +103,7 @@ fn the_router_hears_what_each_turn_needs() {
         std::mem::take(&mut *heard.lock().unwrap())
     };
     assert_eq!(wait_for("hi", &|h| h.len() == 1)[0]["bot"], "t");
-    let (mut seen_at, mut kinds) = (None, [0; 4]);
+    let (mut seen_at, mut kinds, mut kept) = (None, [0; 4], 0);
     for f in frames() {
         if f["type"] == "end" {
             writeln!(bot.to, "{f}").unwrap();
@@ -136,6 +142,10 @@ fn the_router_hears_what_each_turn_needs() {
         let v = said.iter().find(|v| v["t"] == "think").unwrap();
         assert_eq!((v["tick"].as_i64(), v["seen"].as_bool(), v["lost"].as_i64(), v["most"].as_i64()), (Some(tick), Some(seen), lost, Some(1)));
         assert_eq!(v["hp"][0], f["self"]["hp"]);
+        assert!(v["have"].as_u64().is_some());
+        kept += (v["have"].as_u64() > Some(0)) as u32;
+        // and what the search did in new lines, as it ends
+        assert!(said.last().unwrap()["lines"].as_u64().unwrap() > 0, "tick {tick}");
         assert!(v["cap"].as_f64().unwrap() <= 25.0 && v["asked"] == 25.0);
         if seen {
             let (a, b) = (&f["self"]["pos"], &f["enemies"][0]["pos"]);
@@ -149,14 +159,15 @@ fn the_router_hears_what_each_turn_needs() {
     }
     assert!(kinds.iter().all(|k| *k > 0), "turns in sight, out of sight, stunned, by hand: {kinds:?}");
     let m = bot.match_line();
-    assert_eq!(m["cores"]["asked"], kinds[0] + kinds[1]);
-    assert!(m["cores"]["average"].as_f64().unwrap() > 1.5, "{}", m["cores"]);
+    assert!(kept > 0, "no turn went on from the one before");
+    assert_eq!(m["chip"]["asked"], kinds[0] + kinds[1]);
+    assert!((0.45..0.9).contains(&m["chip"]["gpu"].as_f64().unwrap()), "{}", m["chip"]);
     bot.stop();
     router.join().unwrap(); // the bot's end closed the socket
 }
 
 #[test]
-fn without_a_router_it_plays_on_one_core() {
+fn without_a_router_it_plays_as_ever() {
     let dir = scratch("alone");
     let sock = dir.join("nobody");
     let mut bot = Bot::start("t", &sock, dir);
@@ -179,6 +190,6 @@ fn without_a_router_it_plays_on_one_core() {
     times.sort();
     assert!(times[times.len() / 2] < Duration::from_millis(200), "half the turns took over {:?}", times[times.len() / 2]);
     let m = bot.match_line();
-    assert_eq!((m["cores"]["average"].as_f64(), m["cores"]["router"].as_bool()), (Some(1.0), Some(false)));
+    assert_eq!((m["chip"]["gpu"].as_f64(), m["chip"]["router"].as_bool()), (Some(1.0), Some(false)));
     bot.stop();
 }

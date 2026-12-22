@@ -1,13 +1,13 @@
-//! Moves from a log (`data/cores/`) run through the router again, with any rules, and the
-//! summary of a log: who got the cores, by what the bots saw.
+//! Moves from a log (`data/chip/`) run through the router again, with any rules, and the
+//! summary of a log: who got how much of the chip and how many lines, by what the bots saw.
 
-use super::{Moved, Need, Points, Router, Rules, Say};
+use super::{Doing, Moved, Need, Points, Router, Rules, Say};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-/// Reads a log line. Points and cores in it are what the router gave at the time.
+/// Reads a log line. Points and parts in it are what the router gave at the time.
 pub fn from_json(v: &Value) -> Option<Moved> {
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("?").to_string();
     let num = |k: &str| v.get(k).and_then(Value::as_f64);
@@ -23,13 +23,16 @@ pub fn from_json(v: &Value) -> Option<Moved> {
         need: Need::from_json(v),
         points: Points { sight: part("sight"), hp: part("hp"), unclear: part("unclear"), dying: part("dying"), strong: part("strong"), clock: part("clock") },
         most: num("most").unwrap_or(1.0) as usize,
+        kept: num("kept"),
         at_us: (num("ts")? * 1000.0) as u64,
         think_us,
         ponder_us,
-        first: num("first").unwrap_or(1.0) as usize,
+        first: num("first").unwrap_or(0.0),
+        part_us: num("part").unwrap_or(0.0) * think_us as f64,
+        ponder_part_us: num("ponder_part").unwrap_or(0.0) * ponder_us as f64,
         core_us: (num("cores").unwrap_or(1.0) * think_us as f64) as u64,
-        ponder_core_us: (num("ponder_cores").unwrap_or(1.0) * ponder_us as f64) as u64,
-        work: 0.0,
+        new: num("reckoned").unwrap_or(0.0),
+        lines: num("lines").map(|l| l as u64),
         changes: num("changes").unwrap_or(0.0) as u32,
         others: Vec::new(),
     })
@@ -56,7 +59,12 @@ pub fn files(root: &Path, since_ms: i64) -> Vec<PathBuf> {
     all
 }
 
-/// The same moves at the same times, shared out afresh by `rules`. Bots named in `silent` do not
+/// Lines a search can keep at most (`tree_pv_flow_nodes`: its store has room for so many positions, and keeps a part of them). A
+/// fight that stands still would pile them up without an end here.
+const MOST_KEPT: f64 = 1e6;
+
+/// The same moves at the same times, shared out afresh by `rules`, with lines as the router reckons them (`Rules::lines_ms`): of all
+/// the lines a search has at the end of its wait, the same part stays for the next move as stayed then. Bots named in `silent` do not
 /// report: the router only knows when they are in a match, as with a bot on an older release.
 /// Their moves are not in the answer.
 pub fn run(moves: &[Moved], rules: Rules, silent: &[String]) -> Vec<Moved> {
@@ -119,9 +127,14 @@ pub fn run(moves: &[Moved], rules: Rules, silent: &[String]) -> Vec<Moved> {
         }
         n += 1;
         let say = match kind {
-            2 => Say::Think { n, most: m.most, need: m.need.clone() },
-            1 if m.ponder_us > 0 => Say::Ponder { n, most: m.most, ms: m.ponder_us as f64 / 1000.0 },
-            _ => Say::Rest { n },
+            2 => {
+                // (up to this moment, so that the lines of the wait are in)
+                router.count(at);
+                let had = router.bots.get(id).map_or(0.0, |b| b.lines);
+                Say::Think { n, most: m.most, can: None, need: Need { have: m.kept.map_or(0.0, |k| (k * had).min(MOST_KEPT)) as u64, ..m.need.clone() } }
+            }
+            1 if m.ponder_us > 0 => Say::Ponder { n, most: m.most, ms: m.ponder_us as f64 / 1000.0, lines: None },
+            _ => Say::Rest { n, lines: None },
         };
         router.hear(*id, say, at);
     }
@@ -132,16 +145,40 @@ pub fn run(moves: &[Moved], rules: Rules, silent: &[String]) -> Vec<Moved> {
     router.done
 }
 
-/// Average cores over the moves given, by time.
-pub fn cores<'a>(moves: impl Iterator<Item = &'a Moved>) -> (usize, f64, f64) {
-    let (mut n, mut t, mut c, mut two) = (0usize, 0u64, 0u64, 0usize);
-    for m in moves {
-        n += 1;
-        t += m.think_us;
-        c += m.core_us;
-        two += (m.cores() >= 1.5) as usize;
+/// How the moves given went on average.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mean {
+    pub moves: usize,
+    /// of the chip, by time
+    pub part: f64,
+    /// lines when the turn was due, and the new ones of them
+    pub lines: f64,
+    pub new: f64,
+}
+
+pub fn mean<'a>(moves: impl Iterator<Item = &'a Moved>) -> Mean {
+    let (mut m, mut us) = (Mean::default(), 0.0);
+    for x in moves {
+        m.moves += 1;
+        us += x.think_us as f64;
+        m.part += x.part_us;
+        m.lines += x.total();
+        m.new += x.total() - x.need.have as f64;
     }
-    (n, c as f64 / t.max(1) as f64, two as f64 / n.max(1) as f64)
+    let n = m.moves.max(1) as f64;
+    Mean { moves: m.moves, part: m.part / us.max(1.0), lines: m.lines / n, new: m.new / n }
+}
+
+/// What `super::plan` makes large, for a whole log: the mean over the moves of log2 of their lines, by what hangs on each. One more is
+/// twice the lines for everybody.
+pub fn worth(moves: &[Moved], rules: &Rules) -> f64 {
+    let (mut sum, mut all) = (0.0, 0.0);
+    for m in moves.iter().filter(|m| m.total() > 0.0) {
+        let w = m.points.weight().powf(rules.tilt);
+        sum += w * m.total().max(1000.0).log2();
+        all += w;
+    }
+    sum / f64::max(all, 1e-9)
 }
 
 pub const SIGHT: [&str; 5] = ["in sight, near", "in sight, middle", "in sight, far", "just out of sight", "out of sight"];
@@ -164,22 +201,17 @@ pub fn place(m: &Moved, r: &Rules) -> (usize, usize) {
     (row, col)
 }
 
-/// The summary: average cores a move by what the bot saw, then by bot.
+/// The summary: thousand lines at the turn and part of the chip by what the bot saw, then by bot.
 pub fn summary(moves: &[Moved], rules: &Rules) -> String {
     let mut out = String::new();
-    let (n, avg, two) = cores(moves.iter());
-    out.push_str(&format!("{n} moves, {avg:.2} cores a move on average, {:.0}% of moves with a second core or more for at least half their time\n", two * 100.0));
-    let work: f64 = moves.iter().map(|m| m.work).sum();
-    if work > 0.0 {
-        out.push_str(&format!("about {:.2} times the lines of one core each\n", work / moves.iter().map(|m| m.think_us as f64).sum::<f64>().max(1.0)));
-    }
-    out.push('\n');
-    out.push_str(&format!("{:<20}{:>24}{:>24}{:>24}\n", "average cores", LEAD[0], LEAD[1], LEAD[2]));
+    let all = mean(moves.iter());
+    out.push_str(&format!("{} moves, {:.0},000 lines when the turn was due, {:.0},000 of them new; {:.1}% of the chip on average; by what hangs on each move, log2 of the lines {:.3}\n\n", all.moves, all.lines / 1e3, all.new / 1e3, all.part * 100.0, worth(moves, rules)));
+    out.push_str(&format!("{:<20}{:>26}{:>26}{:>26}\n", "thousand lines, part", LEAD[0], LEAD[1], LEAD[2]));
     for (row, name) in SIGHT.iter().enumerate() {
         out.push_str(&format!("{name:<20}"));
         for col in 0..3 {
-            let (n, avg, _) = cores(moves.iter().filter(|m| place(m, rules) == (row, col)));
-            out.push_str(&if n == 0 { format!("{:>24}", "-") } else { format!("{:>24}", format!("{avg:.2} ({n} moves)")) });
+            let m = mean(moves.iter().filter(|m| place(m, rules) == (row, col)));
+            out.push_str(&if m.moves == 0 { format!("{:>26}", "-") } else { format!("{:>26}", format!("{:.0} {:.0}% ({})", m.lines / 1e3, m.part * 100.0, m.moves)) });
         }
         out.push('\n');
     }
@@ -188,8 +220,16 @@ pub fn summary(moves: &[Moved], rules: &Rules) -> String {
     bots.sort();
     bots.dedup();
     for b in bots {
-        let (n, avg, two) = cores(moves.iter().filter(|m| m.bot == b));
-        out.push_str(&format!("{b:<20}{avg:>6.2} cores a move, {:>3.0}% with a second core ({n} moves)\n", two * 100.0));
+        let m = mean(moves.iter().filter(|m| m.bot == b));
+        out.push_str(&format!("{b:<20}{:>7.0},000 lines, {:>3.0}% of the chip ({} moves)\n", m.lines / 1e3, m.part * 100.0, m.moves));
+    }
+    // how it went by how many others were on the clock as the move began
+    out.push('\n');
+    for k in 0..8 {
+        let m = mean(moves.iter().filter(|m| m.others.iter().filter(|o| o.1 == Doing::Think).count() == k));
+        if m.moves > 0 {
+            out.push_str(&format!("{k} others on the clock as it began: {:>5.0},000 lines, {:>3.0}% of the chip ({} moves)\n", m.lines / 1e3, m.part * 100.0, m.moves));
+        }
     }
     out
 }

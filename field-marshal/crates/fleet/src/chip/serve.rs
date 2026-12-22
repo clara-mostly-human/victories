@@ -1,4 +1,4 @@
-//! The router's process (`fleet cores`): one thread that waits on the bots' sockets and answers,
+//! The router's process (`fleet chip`): one thread that waits on the bots' sockets and answers,
 //! one that looks at the world once a second (the settings, the gateway's state, the ratings),
 //! and one that writes the log. It opens no connection to the ladder and none to the gateway:
 //! what it knows of the gateway it reads from `fleet.db`.
@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn sock_path(root: &Path) -> PathBuf {
-    data_dir(root).join("run").join("cores.sock")
+    data_dir(root).join("run").join("chip.sock")
 }
 
 pub fn log_dir(root: &Path) -> PathBuf {
-    data_dir(root).join("cores")
+    data_dir(root).join("chip")
 }
 
 /// How long the log is kept, in days.
@@ -47,7 +47,7 @@ const FRESH_MS: i64 = 15_000;
 
 /// Which of the `names` (the bots behind the gateway) are in a match, from the gateway's state
 /// rows `(bot, ts_ms, detail)`. When the gateway's own row (`*`) is missing or old, nobody knows,
-/// and every bot counts as playing: a core too many is kept aside, never one too few.
+/// and every bot counts as playing: a part too many is kept aside, never one too few.
 pub fn in_a_match(names: &[String], rows: &[(String, i64, Value)], now: i64) -> Vec<String> {
     let fresh = |name: &str| rows.iter().find(|r| r.0 == name).filter(|r| now - r.1 <= FRESH_MS);
     if fresh("*").is_none() {
@@ -231,7 +231,7 @@ pub fn listen(path: &Path) -> Result<UnixListener, String> {
     UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Writes the log: one file an hour, `data/cores/<day>T<hour>.jsonl`, packed when the hour is over.
+/// Writes the log: one file an hour, `data/chip/<day>T<hour>.jsonl`, packed when the hour is over.
 fn write_log(root: PathBuf, rx: std::sync::mpsc::Receiver<(Moved, i64)>) {
     crate::machine::set_thread_class(false);
     let dir = log_dir(&root);
@@ -290,7 +290,7 @@ fn tidy(dir: &Path, hour: &str) {
     }
 }
 
-/// `fleet cores`: runs until it is told to stop.
+/// `fleet chip`: runs until it is told to stop.
 pub fn run(root: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
     crate::machine::set_thread_class(true);
     let path = sock_path(root);
@@ -315,7 +315,7 @@ pub fn run(root: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
     let log_root = root.to_path_buf();
     let log = std::thread::Builder::new().name("log".into()).spawn(move || write_log(log_root, rx)).map_err(|e| e.to_string())?;
     let w = world.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    eprintln!("cores: listening on {}, {} fast cores, in a match now: {}", path.display(), w.rules.unwrap_or_default().fast, if w.playing.is_empty() { "nobody".into() } else { w.playing.join(", ") });
+    eprintln!("chip: listening on {}, {} fast cores, in a match now: {}", path.display(), w.rules.unwrap_or_default().fast, if w.playing.is_empty() { "nobody".into() } else { w.playing.join(", ") });
     route(listener, world, move |m, clock| drop(tx.send((m, clock))), stop);
     let _ = std::fs::remove_file(&path);
     let _ = log.join();

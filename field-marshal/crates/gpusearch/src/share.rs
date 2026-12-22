@@ -47,6 +47,12 @@ impl Part {
         ((self.wave.clamp(0.0, 1.0) as f64 * full as f64).round() as u32).max(least).min(full)
     }
 
+    /// Waves out and lines waiting for a search that goes by these two alone (`flow`), when it is held back: `most` lines are a
+    /// full wave there.
+    pub(crate) fn less(&self, most: u32) -> Option<(u32, u32)> {
+        (!self.first() || self.out < 2).then(|| (self.out.max(1) as u32, self.lines(most, most / 8)))
+    }
+
     fn word(&self) -> u64 {
         let part = |x: f32| (x.clamp(0.0, 1.0) as f64 * 65_535.0).round() as u64;
         part(self.gpu) | part(self.wave) << 16 | (self.out as u64) << 32 | (self.ane as u64) << 40 | (self.cores as u64) << 48

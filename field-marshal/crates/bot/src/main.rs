@@ -213,7 +213,7 @@ fn run_stdio(mut session: Session, provisional: bool) {
             }
         } else if queued.is_empty() && session.in_match() {
             // (a word from the gateway came in the middle of the wait: no more pondering)
-            marshal::cores::rest();
+            marshal::chip::rest(None);
         }
     }
 }
@@ -230,15 +230,15 @@ const PONDER: Duration = Duration::from_millis(1500);
 /// there is nothing to ponder, or 1.5 s have gone by without a frame), and returns that frame.
 /// Each slice is sized to take about 1 to 2 ms, so a frame waits at most a couple of milliseconds.
 fn ponder_until_next_frame(session: &mut Session, rx: &std::sync::mpsc::Receiver<(Instant, String)>) -> Option<(Instant, String)> {
-    use std::sync::mpsc::TryRecvError;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     let started = Instant::now();
     let mut slice: u32 = 16;
-    // After a turn that took no search there is nothing to grow, and our core is free.
+    // After a turn that took no search there is nothing to grow, and our part of the chip is free.
     let Some(most) = session.to_ponder() else {
-        marshal::cores::rest();
+        marshal::chip::rest(session.last_lines);
         return None;
     };
-    marshal::cores::ponder(most, PONDER.as_millis() as u64);
+    marshal::chip::ponder(most, PONDER.as_millis() as u64, session.last_lines);
     loop {
         match rx.try_recv() {
             Ok(line) => return Some(line),
@@ -246,12 +246,20 @@ fn ponder_until_next_frame(session: &mut Session, rx: &std::sync::mpsc::Receiver
             Err(TryRecvError::Empty) => {}
         }
         if started.elapsed() > PONDER {
-            marshal::cores::rest();
+            marshal::chip::rest(None);
             return None;
+        }
+        // Others are on the clock: nothing until the frame comes, or the router says otherwise.
+        if marshal::chip::stands_still() {
+            match rx.recv_timeout(Duration::from_micros(500)) {
+                Ok(line) => return Some(line),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
         }
         let t = Instant::now();
         if session.ponder(slice, None) == 0 {
-            marshal::cores::rest();
+            marshal::chip::rest(None);
             return None;
         }
         let took = t.elapsed();
@@ -347,7 +355,7 @@ fn run_connection(session: &mut Session, url: &str, token: &str, stop: &AtomicBo
                     }
                 }
                 if session.in_match() {
-                    marshal::cores::rest(); // (no pondering on a connection of our own)
+                    marshal::chip::rest(session.last_lines); // (no pondering on a connection of our own)
                 }
             }
             Ok(Message::Close(_)) => return Closed::Dropped("server closed the connection".into()),
@@ -400,10 +408,10 @@ fn main() {
             }
         },
     };
-    if playbooks.default.cores_router {
-        match marshal::cores::sock_path(args.fleet_db.as_deref()) {
-            Some(path) => marshal::cores::start(path, &args.bot),
-            None => eprintln!("marshal: cores_router needs --fleet-db, to find the router"),
+    if playbooks.default.chip_router {
+        match marshal::chip::sock_path(args.fleet_db.as_deref()) {
+            Some(path) => marshal::chip::start(path, &args.bot),
+            None => eprintln!("marshal: chip_router needs --fleet-db, to find the router"),
         }
     }
     // (a few seconds' work, which the first match need not wait for)

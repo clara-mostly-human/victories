@@ -536,11 +536,11 @@ pub struct Playbook {
     /// for them (1, the default; 0 to 6). About half of them are never used, which costs lines where the GPU is the limit and
     /// saves the lines a wait where the core is.
     pub tree_pv_flow_ahead: u32,
-    /// The cores of `tree_pv_gpu_threads` are shared with the machine's other bots: the router
-    /// (`fleet cores`) says how many each search may use, by what the bots see (`crate::cores`).
-    /// The bot starts every move on one core, and stays there when no router answers. Read from
+    /// The GPU, the Neural Engine and the fast cores are shared with the machine's other bots: the router
+    /// (`fleet chip`) says how much each search may use, by what the bots see (`crate::chip`).
+    /// The bot begins every move with all it can use, and goes on so when no router answers. Read from
     /// the default playbook when the process starts, not match by match.
-    pub cores_router: bool,
+    pub chip_router: bool,
     /// Fixed search size: stop after this many iterations instead of at `tree_ms` (still never
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
     /// every time from the same seed.
@@ -795,7 +795,7 @@ impl Default for Playbook {
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
             tree_pv_flow_ahead: 1,
-            cores_router: false,
+            chip_router: false,
             tree_iters: 0,
             engine_023: false,
             book: std::collections::HashMap::new(),
@@ -1196,8 +1196,8 @@ impl Playbook {
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;
         }
-        if let Some(x) = v.get("cores_router").and_then(Value::as_bool) {
-            p.cores_router = x;
+        if let Some(x) = v.get("chip_router").and_then(Value::as_bool) {
+            p.chip_router = x;
         }
         if let Some(x) = v.get("tree_turn_model").and_then(Value::as_str) {
             p.tree_turn_model = x.to_string();
@@ -2063,9 +2063,9 @@ thread_local! {
     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// What the core router is told as a search begins (`crate::cores`). `root` is our turns with
+/// What the router is told as a search begins (`crate::chip`). `root` is our turns with
 /// their visits, when the search goes on in last tick's tree.
-fn core_need(t: &Tracker, s: &State, visible: bool, pb: &Playbook, left_ms: u64, root: &[(RawTurn, u32, f32)]) -> fleet::cores::Need {
+fn chip_need(t: &Tracker, s: &State, visible: bool, pb: &Playbook, left_ms: u64, root: &[(RawTurn, u32, f32)]) -> fleet::chip::Need {
     let (mine, theirs) = (&s.fighters[t.me], &s.fighters[1 - t.me]);
     let (mut best, mut second, mut all) = (0u32, 0u32, 0u32);
     for (_, n, _) in root {
@@ -2076,7 +2076,7 @@ fn core_need(t: &Tracker, s: &State, visible: bool, pb: &Playbook, left_ms: u64,
             second = *n;
         }
     }
-    fleet::cores::Need {
+    fleet::chip::Need {
         tick: s.tick as i64,
         seen: visible,
         away: visible.then(|| chebyshev(mine.pos, theirs.pos) as i64),
@@ -2086,6 +2086,7 @@ fn core_need(t: &Tracker, s: &State, visible: bool, pb: &Playbook, left_ms: u64,
         gap: (all >= 1000).then(|| (best - second) as f64 / all as f64),
         asked_ms: pb.tree_ms as f64,
         cap_ms: left_ms as f64,
+        have: all as u64,
     }
 }
 
@@ -2410,7 +2411,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 // One search for each guess at where the opponent stands, an equal share of the
                 // time each, and our turns pooled by turn: a turn good against most guesses wins.
                 // No tree is kept: next tick's guesses are other states.
-                crate::cores::think(1, || core_need(t, &s, visible, pb, deadline, &[]));
+                crate::chip::think(1, || chip_need(t, &s, visible, pb, deadline, &[]));
                 PV_KEPT.with(|k| k.borrow_mut().remove(&(t.seed, me)));
                 PV_FLOWN.with(|k| k.borrow_mut().remove(&(t.seed, me)));
                 // For measuring only: the arena can hand over the true state (`ARENA_ORACLE`), to
@@ -2474,7 +2475,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let lines = if pb.tree_iters > 0 { pb.tree_iters } else { u32::MAX };
                 seat.weight = stake(t, &s);
                 let from = flown.filter(|k| k.tick + 1 == s.tick).map(|k| k.root);
-                let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
+                let begins = |root: &[(RawTurn, u32, f32)]| crate::chip::think(1, || chip_need(t, &s, visible, pb, deadline.saturating_sub(started.elapsed().as_millis() as u64), root));
+                let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)), Some((me, &begins)));
                 silent = matches!(found, Err(crate::gpuflow::Nothing::Silent));
                 if let Ok(f) = found {
                     // the tree of the last tick's other search is of no use any more, and the time is up:
@@ -2514,9 +2516,9 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     }
                 }
             }
-            crate::cores::think(1, || {
+            crate::chip::think(1, || {
                 let root = if reused > 0 { std::mem::take(&mut search.root()[me]) } else { Vec::new() };
-                core_need(t, &s, visible, pb, deadline.saturating_sub(started.elapsed().as_millis() as u64), &root)
+                chip_need(t, &s, visible, pb, deadline.saturating_sub(started.elapsed().as_millis() as u64), &root)
             });
             // with `tree_pv_weigh`, that share of the lines (or of the time) is held back for it
             let hold = pb.tree_pv_weigh.clamp(0.0, 0.5);
@@ -2588,7 +2590,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             });
             return Decision { turn, sims: done + reused, score: q as f64, note };
         }
-        crate::cores::think(1, || core_need(t, &s, visible, pb, deadline, &[]));
+        crate::chip::think(1, || chip_need(t, &s, visible, pb, deadline, &[]));
         if pb.tree_reuse && pb.tree_threads <= 1 && per_thread == 1 && visible {
             // One search, seeded with the branch of last tick's tree that the game went into.
             let key = (t.seed, me);
@@ -3831,7 +3833,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     // the big network on the GPU, when this map has one and the GPU is well
     let mut seat = if flow.is_some() || pb.tree_pv_known || !pb.tree_pv_model_dir.is_empty() || !pb.tree_pv_gpu_guess { None } else { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) };
     let mut note = if flow.is_some() { "pv-gpu-flow-guess" } else if seat.is_some() { "pv-gpu-guess" } else { "pv-guess" };
-    crate::cores::think(1, || core_need(t, s, false, pb, deadline.saturating_sub(begun), &[]));
+    crate::chip::think(1, || chip_need(t, s, false, pb, deadline.saturating_sub(begun), &[]));
     // the searches' values of their roots for fighter 0, weighted by their guesses
     let mut value_sum = 0.0f32;
     // with tree_pv_blind_spread every guess's search may aim our blind attacks at any guess's
@@ -3868,7 +3870,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             let left = until.saturating_sub(from).max(3);
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
             times.push([from, from + left, 0]);
-            match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end) {
+            match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end, None) {
                 Ok(f) if f.stamp.is_some() => found = Some(f),
                 Err(crate::gpuflow::Nothing::Late) if done > 0 => break,
                 other => {
@@ -4016,10 +4018,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
 }
 
 /// Whether `pv_ponder` has a tree to grow now: the most cores it can use, or none.
-pub fn pv_to_ponder(t: &Tracker, pb: &Playbook) -> Option<usize> {
+pub fn pv_to_ponder(t: &Tracker) -> Option<usize> {
     let now = t.belief.as_ref()?.tick;
-    let big = PV_KEPT.with(|k| k.borrow().get(&(t.seed, t.me)).filter(|k| k.tick == now).map(|k| k.big))?;
-    Some(1)
+    let key = (t.seed, t.me);
+    let kept = PV_KEPT.with(|k| k.borrow().get(&key).is_some_and(|k| k.tick == now)) || PV_FLOWN.with(|k| k.borrow().get(&key).is_some_and(|k| k.tick == now));
+    kept.then_some(1)
 }
 
 /// Pondering for the learned search: after `decide` has sent its turn, more lines under that
@@ -4051,7 +4054,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     }
     // only the tree of the turn just sent is ever used again: after a turn without a search
     // (stunned, say) the one kept is a tick old already
-    if pv_to_ponder(t, pb).is_none() {
+    if pv_to_ponder(t).is_none() {
         return 0;
     }
     let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) else { return 0 };

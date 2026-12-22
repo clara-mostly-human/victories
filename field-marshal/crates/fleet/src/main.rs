@@ -3,12 +3,12 @@
 //!   fleet status                                  every bot: running? which release? today's record
 //!   fleet run <bot>                               the supervisor (launchd runs this)
 //!   fleet gateway                                 one process holding the ladder connections of every bot with "gateway": true
-//!   fleet cores                                   the router: which bot's search may use the spare fast cores (see `cores`)
-//!   fleet cores status | report [--since 2h]      who has what now; who got the cores, by what the bots saw
-//!   fleet cores replay <log ...> [--even] [--silent bot,bot] [--rules file.json] [--out file]
+//!   fleet chip                                    the router: how much of the GPU, the Neural Engine and the fast cores each search may use (see `chip`)
+//!   fleet chip status | report [--since 2h]       who has what now; who got how much and how many lines, by what the bots saw
+//!   fleet chip replay <log ...> [--way ranked|even|clock] [--only bot,bot] [--silent bot,bot] [--rules file.json] [--out file]
 //!                                                 the moves of a log shared out again by other rules (--even: whatever the bots saw)
-//!   fleet install <bot> | watch | collector | online | autopilot | status | gateway | cores      install a launchd agent
-//!   fleet uninstall <bot> | watch | collector | online | autopilot | status | gateway | cores
+//!   fleet install <bot> | watch | collector | online | autopilot | status | gateway | chip      install a launchd agent
+//!   fleet uninstall <bot> | watch | collector | online | autopilot | status | gateway | chip
 //!   fleet stop <bot> | resume <bot> | restart <bot>
 //!   fleet deploy <bot> <release> [--version vN] [--force "<reason>"]
 //!   fleet label <bot> <vN> [--release r]          the version label the gateway queues a bot under
@@ -693,7 +693,7 @@ fn watch(root: &Path, store: &Store, cfg: &Config) -> Result<(), String> {
 }
 
 /// Agents that are not bots.
-const SERVICES: [&str; 7] = ["watch", "collector", "online", "autopilot", "status", "gateway", "cores"];
+const SERVICES: [&str; 7] = ["watch", "collector", "online", "autopilot", "status", "gateway", "chip"];
 
 /// Once a day: a snapshot of the store, and old tick logs of the bots we run compressed.
 /// Nothing is deleted except our own snapshots beyond the newest seven.
@@ -746,16 +746,16 @@ fn agent_spec(root: &Path, what: &str) -> (String, Vec<String>, std::path::PathB
         "autopilot" => ("com.victris.fleet-autopilot".into(), vec![bin, "autopilot".into(), "run".into()], root.join("logs").join("fleet-autopilot.log"), None),
         "gateway" => ("com.victris.fleet-gateway".into(), vec![bin, "gateway".into()], root.join("logs").join("fleet-gateway.log"), None),
         // (from a copy of its own, so putting it in changes nothing the gateway would start from)
-        "cores" => ("com.victris.fleet-cores".into(), vec![data_dir(root).join("bin").join("fleet-cores").display().to_string(), "cores".into()], root.join("logs").join("fleet-cores.log"), None),
+        "chip" => ("com.victris.fleet-chip".into(), vec![data_dir(root).join("bin").join("fleet-chip").display().to_string(), "chip".into()], root.join("logs").join("fleet-chip.log"), None),
         "status" => ("com.victris.fleet-status".into(), vec![bin, "serve".into()], root.join("logs").join("fleet-status.log"), None),
         "online" => ("com.victris.fleet-online".into(), vec![bin, "online".into(), "run".into()], root.join("logs").join("fleet-online.log"), None),
         bot => (label(bot), vec![bin, "run".into(), bot.to_string()], root.join("logs").join(bot).join("run.log"), None),
     }
 }
 
-/// `fleet cores ...`: the router, and what its log says. Needs no store.
-fn cores(root: &Path, a: &Args) -> Result<i32, String> {
-    use fleet::cores::{replay, serve, Rules};
+/// `fleet chip ...`: the router, and what its log says. Needs no store.
+fn chip(root: &Path, a: &Args) -> Result<i32, String> {
+    use fleet::chip::{replay, serve, Rules, Way};
     let settings = |path: &Path| -> Result<Rules, String> {
         let text = std::fs::read_to_string(path).map_err(|x| format!("{}: {x}", path.display()))?;
         Ok(Rules::from_json(&serde_json::from_str(&text).map_err(|x| format!("{}: {x}", path.display()))?))
@@ -783,21 +783,31 @@ fn cores(root: &Path, a: &Args) -> Result<i32, String> {
         }
         Some("replay") => {
             if a.words.len() < 3 {
-                return Err("usage: fleet cores replay <log ...>".into());
+                return Err("usage: fleet chip replay <log ...>".into());
             }
             let mut moves = Vec::new();
             for f in &a.words[2..] {
                 moves.extend(replay::read(Path::new(f))?);
             }
-            let silent: Vec<String> = a.get("--silent").map(|t| t.split(',').map(str::to_string).collect()).unwrap_or_default();
-            let given = replay::run(&moves, if a.has("--even") { rules.blind() } else { rules.clone() }, &silent);
+            let names = |k: &str| a.get(k).map(|t| t.split(',').map(str::to_string).collect::<Vec<String>>());
+            if let Some(only) = names("--only") {
+                moves.retain(|m| only.contains(&m.bot));
+            }
+            let way = match a.get("--way") {
+                None => rules.way,
+                Some("ranked") => Way::Ranked,
+                Some("even") => Way::Even,
+                Some("clock") => Way::Clock,
+                Some(other) => return Err(format!("--way {other}: ranked, even or clock")),
+            };
+            let given = replay::run(&moves, Rules { way, ..rules.clone() }, &names("--silent").unwrap_or_default());
             if let Some(out) = a.get("--out") {
                 let text: String = given.iter().map(|m| format!("{}\n", m.to_json(0))).collect();
                 std::fs::write(out, text).map_err(|x| format!("{out}: {x}"))?;
             }
             print!("{}", replay::summary(&given, &rules));
         }
-        Some(other) => return Err(format!("fleet cores {other}: `fleet help` shows the commands")),
+        Some(other) => return Err(format!("fleet chip {other}: `fleet help` shows the commands")),
     }
     Ok(0)
 }
@@ -953,8 +963,8 @@ fn main_inner() -> Result<i32, String> {
         fleet::mock::run_engine(a.num("--think-ms")?.unwrap_or(5), a.num("--die-at")?, a.get("--provisional") == Some("yes"));
         return Ok(0);
     }
-    if cmd == "cores" {
-        return cores(&root, &a);
+    if cmd == "chip" {
+        return chip(&root, &a);
     }
     if cmd == "health" {
         return health(&root, a.has("--json"));
@@ -975,7 +985,7 @@ fn main_inner() -> Result<i32, String> {
                     return Err(format!("no token file bots/{what}: register the bot first"));
                 }
             }
-            supervise::install_self(&root, if what == "cores" { "fleet-cores" } else { "fleet" })?;
+            supervise::install_self(&root, if what == "chip" { "fleet-chip" } else { "fleet" })?;
             let (lbl, args, log, interval) = agent_spec(&root, what);
             // A bot's supervisor takes as long to stop as its match takes to finish, and
             // launchd will not load the new agent while the old one is still there. So the
