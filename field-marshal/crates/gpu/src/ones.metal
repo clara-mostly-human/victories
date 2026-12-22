@@ -143,7 +143,38 @@ inline void table_put(device ulong4* table, uint mask, ulong a, ulong b, ulong v
     table[a & (ulong)mask] = ulong4(a ^ v, b ^ rotl(l, 17) ^ v, v, l);
 }
 
-kernel void ones_put(device GBounds* bounds [[buffer(14)]],
+// One of last ticks, with its floors and the tiles each side's answer rests on (`Cache::get`).
+inline void last_put(device ulong4* table, uint mask, ulong a, ulong b, ulong v, int lo, int hi, uint2 on) {
+    #define SHORT7(f) ((ulong)(uint)(iabs_(f) < 64 ? (f) : -64) & 127)
+    ulong l = SHORT7(lo) << 7 | SHORT7(hi) | (ulong)on.x << 14 | (ulong)on.y << 39;
+    table[a & (ulong)mask] = ulong4(a ^ v, b ^ rotl(l, 17) ^ v, v, l);
+}
+
+// The tiles body `b` of side `z` is on against each body of the other side, as `tiles_put` has them.
+// `most`: what the other side gets at most; `hurt`: what one more shot of it takes.
+inline uint tiles_of(device const GGame& q, device const GBody* bodies, device const GEnd* ends, uint z, uint b, int2 from, int most, thread const int* hurt) {
+    if (bodies[q.bodies[z] + b].dash) return 0;
+    uint m = 0, n = q.nb[1 - z];
+    for (uint a = 0; a < n; a++) {
+        device const GEnd& end = ends[q.ends + (z == 0 ? b * q.nb[1] + a : a * q.nb[1] + b)];
+        // (where that is so bad for the other that a hit more does not make up for it, it does not matter)
+        int own = imax_(end.hp[1 - z], 0) - imax_(end.hp[z], 0);
+        if (own + hurt[(end.powered >> (1 - z)) & 1] <= most) continue;
+        uint k = tiles_put((int)end.at[2 * z] - from.x, (int)end.at[2 * z + 1] - from.y);
+        if (k == TILES_ALL) return TILES_ALL;
+        m |= k;
+    }
+    return m;
+}
+
+kernel void ones_put(constant GRules* worlds [[buffer(0)]],
+                     device const GState* states [[buffer(4)]],
+                     device const GGame* games [[buffer(7)]],
+                     device const GBody* bodies [[buffer(8)]],
+                     device const GTurn* turns [[buffer(9)]],
+                     device const GEnd* ends [[buffer(11)]],
+                     device const int* worst [[buffer(15)]],
+                     device GBounds* bounds [[buffer(14)]],
                      device uint* game_miss [[buffer(22)]],
                      device ulong4* last_table [[buffer(25)]],
                      device Trip& n [[buffer(26)]],
@@ -165,8 +196,39 @@ kernel void ones_put(device GBounds* bounds [[buffer(14)]],
         int v = lo - r.here;
         r.what = M_SURE;
         r.val = (short)v;
-        table_put(last_table, lim[0], r.k[0], r.k[1], bits_of(v), v, -v);
-        if (r.o[0] != 0) table_put(last_table, lim[0], r.o[0], r.o[1], bits_of(-v), -v, v);
+        uint2 on = uint2(r.o[0] == 0 ? TILES_ALL : TILES_ASK);
+        if (r.o[0] == 0) {
+            // of the turns that hold the other to it, the one that is on the fewest tiles
+            device const GGame& q = games[gid];
+            constant GRules& R = worlds[q.world_x & 127];
+            uint x = (q.world_x >> 8) & 1;
+            int hurt[2] = {0, 0};
+            if (R.gun >= 0) {
+                hurt[0] = R.hits * shot_damage(R, R.gun, false);
+                hurt[1] = R.hits * shot_damage(R, R.gun, true);
+            }
+            int pic = (int)(r.o[1] >> 60) & 7;
+            for (uint z = 0; z < 2; z++) {
+                device const GFighter& f = states[q.state].f[z == 0 ? x : 1 - x];
+                int want = z == 0 ? lo : -lo;
+                uint nt = z == 0 ? q.first[1] - q.first[0] : q.nt1, had = 0xFFFFFFFF, best = 33, tried = 0;
+                for (uint i = 0; i < nt && best > 1 && tried < 6; i++) {
+                    if (worst[q.first[z] + i] != want) continue;
+                    uint b = turns[q.turns[z] + i].body;
+                    if (b == had) continue;
+                    had = b;
+                    tried++;
+                    uint m = tiles_of(q, bodies, ends, z, b, int2(f.px, f.py), -want, hurt);
+                    if (popcount(m) >= best) continue;
+                    best = popcount(m);
+                    on[z] = m;
+                }
+                on[z] = tiles_turned(on[z], pic, false);
+            }
+            r.o[1] = (r.o[1] & 0xF000000000000000UL) | (ulong)on.x | (ulong)on.y << 25;
+        }
+        last_put(last_table, lim[0], r.k[0], r.k[1], bits_of(v), v, -v, on);
+        if (r.o[0] != 0) last_put(last_table, lim[0], r.o[0], r.o[1], bits_of(-v), -v, v, on);
     }
 }
 
@@ -177,6 +239,14 @@ kernel void cells_fill(device GCell* outs [[buffer(20)]],
     if (gid >= min(atomic_load_explicit(&n.n_miss, memory_order_relaxed), n.cap_miss)) return;
     uint rep = misses[gid].rep;
     device GCell& o = outs[misses[gid].cell];
+    if (misses[gid].o[0] == 0 && (misses[rep].what == M_SURE || misses[rep].what == M_DONE)) {
+        // (`play_lines`: the tiles were not known then)
+        ulong mine = misses[gid].o[1], all = misses[rep].o[1];
+        uint on = tiles_turned((uint)((mine >> 63) != 0 ? all >> 25 : all) & TILES_ALL, (int)(mine >> 60) & 7, true);
+        uint was = ((uint)(ushort)o.floor[0] | (uint)(ushort)o.floor[1] << 16) & ~TILES_ALL;
+        o.floor[0] = (short)(ushort)(was | on);
+        o.floor[1] = (short)(ushort)((was | on) >> 16);
+    }
     if (misses[rep].what == M_SURE) {
         o.v = (ulong)(long)misses[rep].val;
         o.what = C_EVEN;

@@ -41,8 +41,9 @@ kernel void sides_need(device GNeed* needs [[buffer(8)]],
                        uint gid [[thread_position_in_grid]]) {
     if (gid >= atomic_load_explicit(&n.n_ones, memory_order_relaxed)) return;
     uint4 l;
-    // (a game's two lists get numbers side by side: only so many are made in a round, a list is
-    // made with a game that has both, and with first numbers for all the one sides no game had)
+    // (only so many lists are made in a round, and a list is only made with a game that has both
+    // of its own: so those two get numbers side by side. With numbers for all the first sides
+    // before all the second ones, no game had both, and nothing was ever made)
     uint won = 0;
     for (uint z = 0; z < 2; z++) {
         ulong key = side_of(nodes, lines, cell_line, misses[game_miss[gid]], z);

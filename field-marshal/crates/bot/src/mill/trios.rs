@@ -69,6 +69,7 @@ impl Mill<'_> {
             hi: w.hi,
             near: w.near,
             worth: [(self.h.shot)(e, st, *x, 3), (self.h.shot)(e, st, 1 - *x, 3)],
+            hit: [(self.h.hit)(e, st, *x, 3), (self.h.hit)(e, st, 1 - *x, 3)],
             under: self.best[2],
         };
         self.gpu.put_trio(id, &t);
@@ -94,16 +95,23 @@ impl Mill<'_> {
     }
 
     /// What became of them.
-    pub(super) fn trios_in(&mut self, s: usize) {
+    pub(super) fn trios_in(&mut self, s: usize, ms: f64) {
         let b = self.gpu.trios_back(s);
         let o = b.out;
         let (done, needs, made) = (b.done.to_vec(), b.needs.to_vec(), b.made.to_vec());
+        let whys: Vec<victris_gpu::trio::Why3> = if self.p.tiles > 0 { done.iter().map(|d| b.whys[d.node() as usize]).collect() } else { Vec::new() };
         self.lists_there(s, &made, o.codes);
         self.n.lists_hard += o.no_list as u64;
         // (MILL_TRIPS=N: what every N-th trip did)
         static EACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let each = *EACH.get_or_init(|| std::env::var("MILL_TRIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
         let head = self.gpu.duos_back(s).head;
+        // (MILL_EACH=1: a line for every trip, to see what its time goes by)
+        static SAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SAY.get_or_init(|| std::env::var("MILL_EACH").is_ok()) {
+            let (h, o) = (&head, &o);
+            eprintln!("EACH {ms:.3} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", h.rounds, h.cells, h.lines, h.played, h.misses, h.ones, h.mixed, h.games, o.rounds, o.parts, o.passes, o.births, o.cells, o.played, o.misses, o.n_made);
+        }
         self.idle_trips = if head.rounds > 0 && head.games == 0 && o.rounds == 0 { self.idle_trips + 1 } else { 0 };
         if each > 0 && (self.n.duo_trips % each == 0 || self.idle_trips == 40) {
             eprintln!("ones of trip {}: {}; forgot {}", self.n.duo_trips, self.gpu.last_ones(s), self.n.forgot);
@@ -132,7 +140,7 @@ impl Mill<'_> {
             }
             self.parked.push_back((q.node, Box::new(s)));
         }
-        for d in done {
+        for (i, d) in done.into_iter().enumerate() {
             let id = d.node();
             let k = self.trios[id as usize].as_ref().unwrap().k;
             let Some(v) = d.worth() else {
@@ -147,6 +155,9 @@ impl Mill<'_> {
                 self.open_led(k, &t.s);
                 continue;
             };
+            if let Some(y) = whys.get(i) {
+                self.trio_why(id, y);
+            }
             self.n.nodes += 1;
             self.best[3] = d.top;
             let Some((lo, hi)) = d.bound() else {
@@ -174,6 +185,19 @@ impl Mill<'_> {
             }
             self.trio_gone(id);
             self.let_go(k);
+        }
+    }
+    /// What its answer rests on is written down.
+    fn trio_why(&mut self, id: u32, y: &victris_gpu::trio::Why3) {
+        let t = self.trios[id as usize].as_ref().unwrap();
+        let (key, (_, w, x, s)) = (self.kids[t.k as usize].keys[0], *t.s);
+        for (z, v) in [y.hi, y.lo.map(|v| -v)].into_iter().enumerate() {
+            let most = v[0] as f64 + v[1] as f64;
+            if most < 500.0 {
+                self.n.whys[3 + y.on[z].contains(&!0) as usize] += 1;
+                self.why_not[(0..3).map(|t| ((y.on[z][t] == !0) as usize) << t).sum::<usize>()] += 1;
+                self.tiles_of(key, z, w, &s, x, 3, most, &y.on[z]);
+            }
         }
     }
     fn trio_gone(&mut self, id: u32) -> There {

@@ -176,7 +176,8 @@ pub struct GRules {
     pub los_off: i32,
     /// the attack that shoots (-1: none), for `last`
     pub gun: i32,
-    pub pad2: i32,
+    /// how many shots a side can have fired by the end of the longest solve
+    pub hits: i32,
     /// where each shot attack's sweep table starts in the shared sweep buffer (-1: none)
     pub sweep_off: [i32; 4],
 }

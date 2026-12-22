@@ -105,13 +105,13 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 72] = [
+const KERNELS: [&str; 73] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
     "sides_need", "need_groups", "sides_bodies", "ones_make", "ends_groups", "sides_shots", "sides_put", "ones_turns", "turns_groups",
     "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
-    "duo_in", "duo_ways", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
+    "duo_in", "duo_ways", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end", "duo_why",
     "play_lines@", "line_bodies@", "line_shots@",
     "trio_in", "trio_round", "trio_lay", "trio_misses", "trio_cells", "trio_count", "trio_ready", "trio_pass", "trio_wanted", "trio_free", "trio_asks", "trio_born", "trio_birth",
     "twos_want", "twos_need", "twos_groups", "twos_shots@", "twos_put@", "twos_begin",
@@ -318,6 +318,10 @@ pub struct LastGpu {
     pub(crate) n_duos: usize,
     pub(crate) n_trios: usize,
     pub(crate) n_born: usize,
+    /// longer games go by the tiles answers rest on (`duo_why`): the positions a move alone leads to are told
+    /// even when their worth is known; and how many ticks the longest solve has
+    pub tiles: bool,
+    pub depth: u32,
     /// how far the tables for lists of turns go (`twos`)
     pub(crate) twos: usize,
 }
@@ -340,7 +344,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, twos: 0 })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, depth: 1, twos: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {
@@ -377,6 +381,8 @@ impl LastGpu {
         let mut w = None;
         if let (Ok(mut g), true) = (g_rules(e, self.walls.len() as i32, self.los.len() as i32), guns <= 1 && slow && small && self.rules.len() < 127) {
             g.sweep_off = [-1; 4];
+            let cooldown = e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. })).map_or(1, |a| a.cooldown.max(1));
+            g.hits = 1 + (self.depth.max(1) as i32 - 1) / cooldown;
             for (i, a) in e.rules.attacks.iter().enumerate() {
                 if let AttackKind::Projectile { range, speed, .. } = a.kind {
                     g.sweep_off[i] = self.sweeps.len() as i32;

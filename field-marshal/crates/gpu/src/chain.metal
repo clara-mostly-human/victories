@@ -61,8 +61,9 @@ kernel void ones_same(device const GNode* nodes [[buffer(16)]],
     ulong a = misses[gid].k[0], b = misses[gid].k[1];
     misses[gid].rep = gid;
     misses[gid].what = M_OPEN;
-    misses[gid].val = 0;
+    // (of a longer game it stays: which picture its key is of)
     if ((nodes[lines[cell_line[misses[gid].cell]].node].world_x >> 9) != 1) return;
+    misses[gid].val = 0;
     uint at = (uint)(b >> 32);
     while (true) {
         device atomic_uint& s = same[at & n.same_mask];

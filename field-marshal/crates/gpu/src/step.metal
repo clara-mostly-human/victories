@@ -133,7 +133,7 @@ struct GRules {
     int legacy_pickups;
     int w, h, cx, cy, n_pads;
     int pad_x[NPADS], pad_y[NPADS], pad_kind[NPADS];
-    int walls_off, los_off, gun, pad2;
+    int walls_off, los_off, gun, hits;   // (hits: how many shots a side can have fired by the end of the longest solve)
     int sweep_off[NATK];
 };
 

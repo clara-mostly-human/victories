@@ -16,6 +16,7 @@ mod group;
 mod index;
 mod shelves;
 mod trios;
+mod whys;
 pub(crate) use index::soon;
 
 use crate::feed::class_of_work;
@@ -78,6 +79,15 @@ pub struct Plan {
     pub caps: bool,
     /// left-out turns a longer game asks about at first
     pub first_asks: usize,
+    /// shots of a move looked at first, before the others of it wait for what those rest on
+    pub first_paths: usize,
+    /// shots are settled by the tiles their move's answer rests on, and a group with so many left or
+    /// fewer is asked for one by one; 0: they are not
+    pub tiles: u32,
+    /// tells what was asked for of every longer game
+    pub roots: bool,
+    /// ticks of the longest solve
+    pub depth: u32,
     /// bytes for all of it, the GPU's working room too, the shared tables aside: positions that
     /// do not fit are worked out again
     pub mem: usize,
@@ -101,6 +111,11 @@ pub struct Hooks<'a> {
     pub groups: &'a (dyn Fn(&Engine, &State, usize, u32) -> bool + Sync),
     /// the most a seat's shot fired now adds to its move over so many ticks, where that is sure
     pub shot: &'a (dyn Fn(&Engine, &State, usize, u32) -> Option<f64> + Sync),
+    /// and one that is in the air already, or as many as it can have fired before
+    pub hit: &'a (dyn Fn(&Engine, &State, usize, u32) -> Option<f64> + Sync),
+    /// is one hit fewer never better for a side: the other lives through it all, or the side gets to no health pad
+    /// (else a hit may end the game before it is healed)
+    pub calm: &'a (dyn Fn(&Engine, &State, usize, u32) -> bool + Sync),
     /// a last tick, and a longer game, worked out on the CPU
     pub last: &'a (dyn Fn(&'static Engine, &State, usize) -> Worth + Sync),
     pub whole: &'a (dyn Fn(&'static Engine, &State, usize, u32) -> f64 + Sync),
@@ -169,6 +184,13 @@ pub struct Report {
     pub trios: [u64; 2],
     pub trios_hard: [u64; 8],
     pub trios_there: u64,
+    /// shots of longer games settled by the tiles their move's answer rests on; answers with such tiles, those that
+    /// lack them for one of the moves, and where they are of a weaker answer; those of games of three ticks, and without
+    pub settled: u64,
+    pub whys: [u64; 5],
+    /// shots settled by another of the same path, times that one waited for such a one, and that they then went on
+    /// each for itself
+    pub paths: [u64; 3],
     /// under them: games of two ticks it began, questions, those answered from the tables or by
     /// a game on its way, looks, pairs of turns, positions, games that waited for lists; and
     /// what had to wait for a number or for pages, and pairs that came out differently
@@ -252,6 +274,9 @@ impl Report {
         (0..2).for_each(|k| self.trios[k] += o.trios[k]);
         (0..8).for_each(|k| self.trios_hard[k] += o.trios_hard[k]);
         self.trios_there += o.trios_there;
+        self.settled += o.settled;
+        self.whys.iter_mut().zip(o.whys).for_each(|(a, b)| *a += b);
+        self.paths.iter_mut().zip(o.paths).for_each(|(a, b)| *a += b);
         self.born += o.born;
         self.trio_asks += o.trio_asks;
         (0..2).for_each(|k| self.trio_told[k] += o.trio_told[k]);
@@ -353,6 +378,8 @@ struct Up {
     line: u16,
     at: u32,
     g: i16,
+    /// where the pair leaves the two (`whys::spot`)
+    places: u32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -412,6 +439,8 @@ enum Slot {
 const BOUNDS: usize = 1 << 18;
 /// and of turns that did best.
 const TOPS: usize = 1 << 18;
+/// and of what answers rest on.
+const WHYS: usize = 1 << 19;
 
 struct Mill<'a> {
     p: Plan,
@@ -489,6 +518,9 @@ struct Mill<'a> {
     parked_pages: VecDeque<u32>,
     /// bounds of games of two ticks, by key: at least, at most
     bounds: Vec<(u128, f64, f64)>,
+    /// what the answers of games of three and more ticks rest on
+    whys: whys::Whys,
+    why_not: [u64; 8],
     n: Report,
     list: Vec<RawTurn>,
     sum: Vec<f64>,
@@ -499,6 +531,7 @@ impl<'a> Mill<'a> {
         let mut gpu = LastGpu::open()?;
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
         gpu.make_room(NODES, 1 << 23);
+        (gpu.tiles, gpu.depth) = (p.tiles > 0, p.depth);
         if p.rounds > 0 {
             gpu.duo_room(NODES, 12 * p.duos);
         }
@@ -506,11 +539,11 @@ impl<'a> Mill<'a> {
         let trios = if p.rounds > 0 { p.trios.min(NODES / 8) } else { 0 };
         let born: Vec<u32> = (0..if trios > 0 { NODES as u32 / 4 } else { 0 }).collect();
         if trios > 0 {
-            gpu.trio_room(trios, &born, p.slack as f32, p.trust as f32, p.first_asks as u32);
+            gpu.trio_room(trios, &born, p.slack as f32, p.trust as f32, p.first_asks as u32, p.tiles);
         }
         let nodes = born.iter().map(|_| None).collect();
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], whys: whys::Whys::new(if p.tiles > 0 { WHYS } else { 1 }), why_not: [0; 8], n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -865,7 +898,7 @@ impl<'a> Mill<'a> {
                 self.n.lines_ms += ms;
                 self.duos_in(s);
                 if longer {
-                    self.trios_in(s);
+                    self.trios_in(s, ms);
                 }
                 Ok(())
             }
@@ -949,7 +982,7 @@ impl<'a> Mill<'a> {
                     for k in 0..l.cells {
                         let c = back.cell(first + k as usize);
                         self.n.kinds[c.what as usize] += 1;
-                        let up = Up { node: l.node, side: l.side, line: l.line, at: l.from + k, g: c.g };
+                        let up = Up { node: l.node, side: l.side, line: l.line, at: l.from + k, g: c.g, places: c.floor[0] as u16 as u32 | (c.floor[1] as u16 as u32) << 16 };
                         if !self.waits(&up) {
                             continue;
                         }
@@ -995,7 +1028,7 @@ impl<'a> Mill<'a> {
                         continue;
                     }
                     *to = f64::INFINITY;
-                    let up = Up { node: l.node, side: l.side, line: l.line, at: k as u32, g: c.g };
+                    let up = Up { node: l.node, side: l.side, line: l.line, at: k as u32, g: c.g, places: 0 };
                     if c.what == MISS {
                         news.push((c.v as u32, up));
                     } else {
@@ -1051,7 +1084,8 @@ impl<'a> Mill<'a> {
         for (m, a, k) in some {
             let keys = [k.key(), k.other()];
             if self.is_deep(a.node) {
-                self.place(a, keys, |_| k.about());
+                let known = (k.side[1] == 3).then(|| f64::from_bits(k.side[0]));
+                self.place(a, keys, known, whys::spot(a.places, k.val as usize & 7), |_| k.about());
             } else {
                 let q = self.nodes[a.node as usize].as_ref().unwrap();
                 let (e, x) = (q.e, q.x);
@@ -1116,7 +1150,7 @@ impl<'a> Mill<'a> {
                 Some(v) => v as f64,
                 None => self.h.ones.get(win.key_of(&s, x, &look).0).map_or(0.0, |v| v.v),
             };
-            return self.place(u, keys, |_| near);
+            return self.place(u, keys, None, 0, |_| near);
         }
         let v = match self.h.ones.get(keys[0]) {
             Some(k) => k.v,
@@ -1335,6 +1369,12 @@ fn near_aims(e: &Engine, s: &mut State, r: u32) {
 
 /// The number of this engine's world with the GPU, its window put there. None: the GPU cannot
 /// hold it.
+/// The lines of shots with this speed, as far as the GPU has them.
+fn far_rays(speed: i32) -> Option<&'static Rays> {
+    static ALL: std::sync::OnceLock<(i32, Rays)> = std::sync::OnceLock::new();
+    let r = ALL.get_or_init(|| (speed, Rays::new(speed, SPAN)));
+    (r.0 == speed).then_some(&r.1)
+}
 pub fn world(gpu: &mut LastGpu, all: &mut Windows, e: &'static Engine, win: &Window) -> Option<u32> {
     let l = win.laid();
     let speed = l.arms[0][3];
@@ -1348,7 +1388,7 @@ pub fn world(gpu: &mut LastGpu, all: &mut Windows, e: &'static Engine, win: &Win
     let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |p| p.amount);
     let g = GWin { seed: l.seed, arms: l.arms.map(|a| [a[1], a[2], a[3]]), at: l.arms.map(|a| a[0]), fuse: l.fuse, late: l.late, slam: l.slam, heal, lo: l.lo, hi: l.hi, walls: !l.around.is_empty() as i32, speed: if rays.is_some() { speed } else { 0 }, ..Default::default() };
     static LEGS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let legs: &[u8] = rays.map_or(&[], |_| LEGS.get_or_init(|| Rays::new(speed, SPAN).bytes()));
+    let legs: &[u8] = rays.and_then(|_| far_rays(speed)).map_or(&[], |r| LEGS.get_or_init(|| r.bytes()));
     gpu.put_window(all, w, g, &l.around, &l.reach, legs);
     Some(w)
 }
@@ -1508,7 +1548,7 @@ mod tests {
     #[test]
     fn the_gpu_plays_and_looks_up_a_line_as_the_cpu_does() {
         let mut gpu = LastGpu::open().unwrap();
-        let (last, near) = (Cache::new(16), Cache::new(16));
+        let (last, near) = (Cache::new_ones(16), Cache::new(16));
         let masks = gpu.look_in(last.memory(), near.memory());
         let mut all: Vec<(&'static Engine, victris_engine::State)> = Vec::new();
         positions(|e, s| {
@@ -1613,7 +1653,7 @@ mod tests {
         let (mut sure, mut back_of) = ([0u64; 5], [0u64; 2]);
         let (mut most, mut lost) = (0f64, 0u64);
         for (turn, (e, s)) in all.iter().step_by(9).enumerate() {
-            let (last, near) = (Cache::new(16), Cache::new(4));
+            let (last, near) = (Cache::new_ones(16), Cache::new(4));
             let masks = gpu.look_in(last.memory(), near.memory());
             let win = Window::new(e);
             let w = world(&mut gpu, &mut windows, e, &win).unwrap();

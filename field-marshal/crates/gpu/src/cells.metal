@@ -35,6 +35,31 @@ inline int2 turned(int t, int x, int y) {
     return int2(m.x * x + m.y * y, m.z * x + m.w * y);
 }
 
+inline int2 turned_back(int t, int x, int y) {
+    constant int4& m = SYMS[t];
+    return int2(m.x * x + m.z * y, m.y * x + m.w * y);
+}
+
+// The tiles a last tick's answer rests on: those the one who holds the other down is on when shots
+// fly, in the 5 x 5 around where it stands before the tick. With one more shot that touches none of
+// them the answer is the same. (A dash is on none: nothing hits it.) All of them: not known. One that is
+// pushed can be up to 4 away: it is written down 5 nearer, and whoever reads it takes both (`around8`).
+constant uint TILES_ALL = 0x1FFFFFF;
+// (in the table: they were not asked for when it was worked out; whoever needs them has it done again)
+constant uint TILES_ASK = 0x1FFFFFE;
+inline uint tiles_put(int dx, int dy) { return iabs_(dx) > 4 || iabs_(dy) > 4 ? TILES_ALL : 1u << (((dy + 7) % 5) * 5 + (dx + 7) % 5); }
+// as picture `t` shows them, and back
+inline uint tiles_turned(uint m, int t, bool back) {
+    if (m == TILES_ALL || t == 0) return m;
+    uint o = 0;
+    for (; m != 0; m &= m - 1) {
+        int k = (int)ctz(m), x = k % 5 - 2, y = k / 5 - 2;
+        int2 v = back ? turned_back(t, x, y) : turned(t, x, y);
+        o |= tiles_put(v.x, v.y);
+    }
+    return o;
+}
+
 // things with no order: the same things give the same sum
 struct Sum {
     ulong a, b;
@@ -167,11 +192,13 @@ inline void look(thread const Ctx& c, thread const Win& W, int d, thread WLook& 
     l.act = l.s[0].can_gun || l.s[1].can_gun || l.s[0].can_burst || l.s[1].can_burst || l.s[0].can_frost || l.s[1].can_frost;
 }
 
-// `Window::settled`: the gain of a last tick that takes no game.
-inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLook& l, thread int& gain) {
+// `Window::settled`: the gain of a last tick that takes no game. `on`: the tiles each fighter's answer
+// rests on.
+inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLook& l, thread int& gain, thread uint* on) {
     if (l.act || l.d != 1 || W.w->fuse < 1) return false;
     thread const TState& s = c.s;
     int lost[2] = {0, 0};
+    on[0] = on[1] = 0;
     for (int i = 0; i < 2; i++) {
         thread const GFighter& f = s.f[i];
         thread const WSide& me = l.s[i];
@@ -187,15 +214,15 @@ inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLoo
             thread const GProj& p = s.p[j];
             if (p.owner == i || cheb(p.px, p.py, f.px, f.py) > imax_(p.speed, 1) + 2) continue;
             Fl q;
-            int2 on[7];
+            int2 way[7];
             int n = 0;
-            if (!fl_of(c, W, p, q) || fl_tick(c, W, q, on, n) == 2) {
+            if (!fl_of(c, W, p, q) || fl_tick(c, W, q, way, n) == 2) {
                 c.flags |= F_RAY;
                 return false;
             }
             uint hit = 0;
             for (int k = 0; k < n; k++) {
-                int dx = on[k].x - f.px, dy = on[k].y - f.py;
+                int dx = way[k].x - f.px, dy = way[k].y - f.py;
                 if (iabs_(dx) <= 1 && iabs_(dy) <= 1) hit |= 1u << ((dy + 1) * 3 + dx + 1);
             }
             int v = hit_damage(p.damage, c.R->armor);
@@ -228,12 +255,16 @@ inline bool settled(thread Ctx& c, thread const Win& W, int x, thread const WLoo
                 if (in_blast(c, a.px, a.py, a.radius, f.px + k % 3 - 1, f.py + k / 3 - 1)) cost[k] += v;
             }
         }
-        int stay = cost[4], best = stay;
+        int stay = cost[4], best = stay, to = 12;
         if (stay != 0 && me.step <= 0) {
             for (int d = 0; d < 8; d++) {
-                if (!step_blocked(c, f.px, f.py, d)) best = imin_(best, cost[(DYS[d] + 1) * 3 + DXS[d] + 1]);
+                int v = cost[(DYS[d] + 1) * 3 + DXS[d] + 1];
+                if (v >= best || step_blocked(c, f.px, f.py, d)) continue;
+                best = v;
+                to = (DYS[d] + 2) * 5 + DXS[d] + 2;
             }
         }
+        on[i] = 1u << to;
         if (best < stay && l.meet) return false;
         lost[i] = imin_(best, f.hp);
     }
@@ -455,8 +486,8 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
     return h;
 }
 
-// `Window::key_of`
-inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook& l) {
+// `Window::key_of` (`pic`: the picture it is of)
+inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook& l, thread int& pic) {
     int rx = c.s.f[1 - x].px - c.s.f[x].px, ry = c.s.f[1 - x].py - c.s.f[x].py;
     // (which pictures there are first: the 32 plays next to each other then take their first one
     // together, whichever it is, and not one after another)
@@ -468,13 +499,22 @@ inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook
     if (rx == 0 && ry == 0) are = 1;
     // (one, or two on a line or a diagonal. As a loop over them, some plays got a key with its last
     // words 0, others each time: only with this loop, on an M5, and only the second key of a play)
-    Hsh best = print(c, W, x, l, (int)ctz(are));
+    pic = (int)ctz(are);
+    Hsh best = print(c, W, x, l, pic);
     are &= are - 1;
     if (are != 0) {
-        Hsh k = print(c, W, x, l, (int)ctz(are));
-        if (k.a < best.a || (k.a == best.a && k.b < best.b)) best = k;
+        int t = (int)ctz(are);
+        Hsh k = print(c, W, x, l, t);
+        if (k.a < best.a || (k.a == best.a && k.b < best.b)) {
+            best = k;
+            pic = t;
+        }
     }
     return best;
+}
+inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook& l) {
+    int pic;
+    return win_key(c, W, x, l, pic);
 }
 
 // ---------------------------------------------------------------- lines
@@ -546,6 +586,8 @@ struct GMiss {
 static_assert(sizeof(GNode) == 32, "GNode");
 static_assert(sizeof(GCell) == 16, "GCell");
 static_assert(sizeof(GMiss) == 64, "GMiss");
+// (the key of a position where the game is over)
+constant ulong OVER = 0x4F5645524F564552;
 constant ushort C_HIT = 0, C_EVEN = 1, C_MISS = 2, C_CPU = 3, C_FULL = 4;
 
 inline ulong side_key(thread const TState& s, int seat) {
@@ -1053,8 +1095,42 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
         outs[gid] = o;
         return;
     }
+#ifdef LEFT
+    // (instead of the floors: where the one whose line it is stands after this tick, bits 25 to 30,
+    // whether a shot could hit it in it, bit 31, and the tiles its answer to the last one rests on)
+    uint own = 1 - i;
+    uint stands_at = ((uint)c.s.f[own].px & 7) << 25 | ((uint)c.s.f[own].py & 7) << 28 | (((t[own] >> 4) & 15) >= 2 ? 0u : 1u << 31);
+    o.floor[0] = (short)(ushort)stands_at;
+    o.floor[1] = (short)(ushort)(stands_at >> 16);
+#endif
+#ifdef LEFT
+    const bool kept = false;
+#else
+    // (lim[4]: a longer game needs to know the positions its bare moves lead to, for what their answers
+    // rest on: such a one is written down like one that is not in the table, with its worth)
+    bool kept = lim[4] != 0 && d >= 2 && ln.pad[0] + gid - ln.first < q.nb[theirs ? 0 : 1];
+#endif
     if (c.s.res_set) {
         o.what = C_EVEN;
+        uint m = kept ? atomic_fetch_add_explicit(&count.n_miss, 1, memory_order_relaxed) : lim[2];
+        if (m < lim[2]) {
+            GMiss r;
+            r.k[0] = r.k[1] = r.o[0] = r.o[1] = OVER;
+            r.side[0] = 0;
+            r.side[1] = 3;
+            r.cell = gid;
+            r.here = here;
+            r.rep = m;
+            r.what = 0;
+            r.val = 0;
+            misses[m] = r;
+            o.v = m;
+            o.what = C_MISS;
+            o.floor[0] = (short)(ushort)(((uint)c.s.f[x].px & 255) | ((uint)c.s.f[x].py & 255) << 8);
+            o.floor[1] = (short)(ushort)(((uint)c.s.f[1 - x].px & 255) | ((uint)c.s.f[1 - x].py & 255) << 8);
+        } else if (kept) {
+            o.what = C_FULL;
+        }
         outs[gid] = o;
         return;
     }
@@ -1064,10 +1140,21 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     return;
 #endif
     int gain = 0;
-    if (lim[3] == 0 && settled(c, W, x, l, gain)) {
+    uint rest[2];
+#ifdef LEFT
+    o.floor[0] = (short)(ushort)(stands_at | TILES_ALL);
+    o.floor[1] = (short)(ushort)((stands_at | TILES_ALL) >> 16);
+#endif
+    if (lim[3] == 0 && settled(c, W, x, l, gain, rest)) {
         o.v = (ulong)(long)gain;
+#ifdef LEFT
+        stands_at |= rest[own];
+        o.floor[0] = (short)(ushort)stands_at;
+        o.floor[1] = (short)(ushort)(stands_at >> 16);
+#else
         o.floor[0] = (short)gain;
         o.floor[1] = (short)-gain;
+#endif
         o.what = c.flags == 0 ? C_EVEN : C_CPU;
         outs[gid] = o;
         return;
@@ -1076,7 +1163,8 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     outs[gid].v = (ulong)gain;
     return;
 #endif
-    Hsh k = win_key(c, W, x, l);
+    int pic;
+    Hsh k = win_key(c, W, x, l, pic);
 #if STOP == 5
     outs[gid].v = k.a ^ k.b;
     return;
@@ -1091,10 +1179,21 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     outs[gid].v = e.x ^ e.y ^ e.z ^ e.w;
     return;
 #endif
-    if (lim[3] == 0 && (e.x ^ e.z) == k.a && (e.y ^ rotl(e.w, 17) ^ e.z) == k.b) {
+    bool known = lim[3] == 0 && (e.x ^ e.z) == k.a && (e.y ^ rotl(e.w, 17) ^ e.z) == k.b;
+#ifdef LEFT
+    known = known && ((uint)(e.w >> 14) & TILES_ALL) != TILES_ASK;
+#endif
+    if (known && !kept) {
         o.v = e.z;
-        o.floor[0] = (short)(int)(uint)(e.w >> 32);
-        o.floor[1] = (short)(int)(uint)e.w;
+#ifdef LEFT
+        // (kept as `last_put` does)
+        stands_at |= tiles_turned((uint)(e.w >> (own == x ? 14 : 39)) & TILES_ALL, pic, true);
+        o.floor[0] = (short)(ushort)stands_at;
+        o.floor[1] = (short)(ushort)(stands_at >> 16);
+#else
+        o.floor[0] = d == 1 ? (short)((short)((ushort)e.w << 2) >> 9) : (short)(int)(uint)(e.w >> 32);
+        o.floor[1] = d == 1 ? (short)((short)((ushort)e.w << 9) >> 9) : (short)(int)(uint)e.w;
+#endif
         o.what = C_HIT;
         outs[gid] = o;
         return;
@@ -1118,7 +1217,8 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     // (not worked out in games of two ticks: it takes as long as the first key, and next to
     // nobody asks for a position from the other side)
     r.o[0] = 0;
-    r.o[1] = 0;
+    // (which picture its key is of, and whose line it is: `ones_put`, `cells_fill`)
+    r.o[1] = (ulong)pic << 60 | (ulong)(own == x ? 0 : 1) << 63;
 #else
     Hsh other = win_key(c, W, 1 - x, l);
     r.o[0] = other.a;
@@ -1193,14 +1293,25 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     }
     o.v = m;
     o.what = C_MISS;
+    if (d >= 2) {
+        // (where they stand there, ours first, and the picture its key is of)
+        o.floor[0] = (short)(ushort)(((uint)c.s.f[x].px & 255) | ((uint)c.s.f[x].py & 255) << 8);
+        o.floor[1] = (short)(ushort)(((uint)c.s.f[1 - x].px & 255) | ((uint)c.s.f[1 - x].py & 255) << 8);
+        misses[m].val = (short)pic;
+    }
     outs[gid] = o;
+    if (known) {
+        misses[m].side[0] = e.z;
+        misses[m].side[1] = 3;
+        return;
+    }
     if (d == 1 || lim[3] != 0) return;
     // a first guess at its worth, from its next tick alone: `side[1]` 1, a number of hp in
     // `side[0]`; 2, an f64 there; 0, not known
     look(c, W, 1, l);
     int even = 0;
     ulong about[2] = {0, 0};
-    if (settled(c, W, x, l, even)) {
+    if (settled(c, W, x, l, even, rest)) {
         about[0] = (ulong)(long)even;
         about[1] = 1;
     } else {

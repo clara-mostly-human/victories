@@ -187,7 +187,8 @@ kernel void trio_misses(device const uint4* of [[buffer(13)]],
         lo = dd_from(e.z);
         hi = dd_from(e.w);
     }
-    float near = r.side[1] == 1 ? (float)(long)r.side[0] : r.side[1] == 2 ? dd_from(r.side[0]).h : 0;
+    if (r.side[1] == 3) lo = hi = dd_from(r.side[0]);
+    float near = r.side[1] == 1 ? (float)(long)r.side[0] : r.side[1] >= 2 ? dd_from(r.side[0]).h : 0;
     q.lo = f2(lo);
     q.hi = f2(hi);
     q.near = clamp(near, lo.h, hi.h);
@@ -195,6 +196,8 @@ kernel void trio_misses(device const uint4* of [[buffer(13)]],
     q.g = outs[r.cell].g;
     q.trio = id;
     q.next = 0;
+    q.at = (uint)(ushort)outs[r.cell].floor[0] | (uint)(ushort)outs[r.cell].floor[1] << 16;
+    q.pic = (uint)r.val;
     q.sib = atomic_exchange_explicit(&trios[id].kids, k + 1, memory_order_relaxed);
 }
 
@@ -295,9 +298,14 @@ struct TV {
     dd lo, hi, at;
 };
 // What a look at a trio works in.
+constant uint WB = 18, WJ = 8;   // moves with shots, and turns of the other's mix, whose tiles are kept
 struct TRoom {
+    ulong on[WB][WJ][2];    // by move and turn of the other: the tiles its answer rests on
+    float2 bound[WB][WJ];   // and what it comes to at most
+    atomic_uint want[32 * 6], want_g[32];   // shots and groups to ask for, a bit each
+    uint need[1024];    // the shots of a group that touch such tiles
+    uchar open[HELD];   // a body not settled yet
     uchar more[HELD];   // a body whose shots are to be looked at
-    uchar gm[HELD], am[HELD];
     uchar gc[1024];     // a group: 1 its shots are looked at one by one, 2 some of them are not there
     float score[UNS];
     uint what[UNS];     // side | a shot can still add to it << 1 | turn << 2
@@ -319,6 +327,9 @@ struct TSee {
     device GAsk* asks;
     device GOut3& out;
     uint id;
+    device const GWhy* whys;
+    device const uchar* legs;
+    thread Ctx& c;
 };
 
 inline bool there(uint2 c) { return c.x != TAG || c.y < TON_WAY; }
@@ -366,6 +377,60 @@ inline dd dd_top(dd a) {
     return dd{h, simd_max(a.h == h ? a.l : -INFINITY)};
 }
 inline bool dd_le(dd a, dd b) { return !dd_lt(b, a); }
+
+// The tiles the answer to move `b` of side z against line `l` of the other rests on, and what it comes
+// to at most. (Not known: all of them.)
+// (`shots`: for the shots fired with that move, which fly from elsewhere than they are aimed from when it
+// is pushed: then all of them, too)
+inline void tiles3(thread const TSee& w, uint z, uint l, uint b, bool shots, thread ulong* on, thread dd& most) {
+    uint o = 1 - z;
+    on[0] = on[1] = ~0UL;
+    most = dd_of(FAR);
+    uint2 c = cell3(w.t, w.cells, o, l, b);
+    if (c.x != TAG || c.y >= TON_WAY) return;
+    device const GKid& k = w.kids[c.y];
+    uint a = w.codes[w.q.codes[o] + w.t.on[o][l]] >> 8;
+    if (k.k[0] == OVER && k.k[1] == OVER) {
+        // (the game ends there)
+        on[0] = on[1] = 0;
+        most = dd_of(z == 0 ? (float)k.g : -(float)k.g);
+        return;
+    }
+    GWhy y;
+    if ((shots && (a & 7) >= 2 && w.c.R->atk_kind[(a >> 3) & 3] == K_BURST) || !why_get(w.whys, k.k[0], k.k[1], y)) return;
+    uint at = z == 0 ? k.at >> 16 : k.at;
+    for (uint t = 0; t < 2; t++) on[t] = seen_at(y.on[z][t], (int)(at & 255), (int)((at >> 8) & 255), (int)k.pic);
+    dd g = dd_of((float)k.g);
+    most = z == 0 ? dd_add(g, dd2(y.hi)) : dd_neg(dd_add(g, dd2(y.lo)));
+}
+// Does shot `code` of side z touch none of them, nor the other fighter in this tick? (Then it comes to
+// no more than its move alone.)
+inline bool misses3(thread const TSee& w, uint z, uint l, uint b, uint code, ulong on0, ulong on1) {
+    if ((on0 & on1) == ~0UL) return false;
+    uint o = 1 - z;
+    device const GKid& k = w.kids[cell3(w.t, w.cells, o, l, b).y];
+    uint me = z == 0 ? k.at : k.at >> 16, it = z == 0 ? k.at >> 16 : k.at, a = code >> 8;
+    int mx = (int)(me & 255), my = (int)((me >> 8) & 255), ux = (int)(it & 255), uy = (int)((it >> 8) & 255);
+    bool runs = ((w.codes[w.q.codes[o] + w.t.on[o][l]] >> 4) & 15) >= 2;
+    uint gun = (a >> 3) & 7;
+    Fl f = Fl{mx, my, (int)((a >> 6) & 255) - 64 - mx, (int)((a >> 14) & 255) - 64 - my, 0, w.c.R->atk_bounces[gun]};
+    if (f.dx == 0 && f.dy == 0) return true;
+    if (w.c.R->atk_range[gun] >= 0) return false;
+    Win W;
+    W.legs = w.legs;
+    for (int t = 0; t < 3; t++) {
+        int2 way[7];
+        int m = 0;
+        int end = fl_tick(w.c, W, f, way, m);
+        if (end == 2) return false;
+        ulong here = t == 1 ? on0 : on1;
+        for (int e = 0; e < m; e++) {
+            if (t == 0 ? !runs && way[e].x == ux && way[e].y == uy : (here >> tile8(way[e].x, way[e].y) & 1) != 0) return false;
+        }
+        if (end == 1) break;
+    }
+    return true;
+}
 
 // Is turn `i` of side z in play?
 inline bool on_list(device const GTrio& t, uint z, uint k, uint i) {
@@ -454,7 +519,8 @@ constant uint T_WAIT = 0, T_AGAIN = 1, T_LATER = 2, T_DONE = 3, T_HARD = 4;
 
 // One look at a trio with nothing on its way: `Mill::pass`. (`v`, and `best`: its worth when it is done, and
 // the turns played most.) Every lane returns the same.
-inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>& room, device GFree& pool, device Trip& n, thread dd& v, thread uint2& best, thread uint& waits, uint lane) {
+// (`said`: the most either side was shown to get, FAR where nothing was)
+inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>& room, device GFree& pool, device Trip& n, thread dd& v, thread uint2& best, thread uint& waits, thread dd* said, uint lane) {
     device GTrio& t = w.t;
     device const GNode& q = w.q;
     bool full = false;
@@ -508,12 +574,18 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
         device uint2& c1 = cell3(t, w.cells, 1, j, ti);
         uint2 a = c0, b = c1;
         bool na = a.x == TAG && a.y == TNEW, nb = b.x == TAG && b.y == TNEW;
+        // (a move alone is played as one, even when what the pair is worth is known: only then the position it leads
+        // to is kept, `play_lines`)
+        bool m0 = ti < w.q.nb[0], m1 = tj < w.q.nb[1], tiles = w.th.tiles != 0;
         if (there(a) && nb) {
-            c1 = a;
+            if (tiles && m0 && !m1 && a.x != TAG) job(r, 1 | j << 1, ti, 1);
+            else c1 = a;
         } else if (there(b) && na) {
-            c0 = b;
+            if (tiles && m1 && !m0 && b.x != TAG) job(r, i << 1, tj, 1);
+            else c0 = b;
         } else if (na && nb) {
-            job(r, i << 1, tj, 1);
+            if (m0 && !m1) job(r, 1 | j << 1, ti, 1);
+            else job(r, i << 1, tj, 1);
         }
     }
     waits += ask_parts(w, r, full, lane);
@@ -617,6 +689,11 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
         dd top = dd_of(-FAR);
         float near_best = -INFINITY;
         uint near_put = NONE;
+        // (the moves that have shots, in a row)
+        uchar row[HELD];
+        uint rows = 0;
+        for (uint b = 0; b < nb; b++) row[b] = of_body[6 * b + 1] > 0 && rows < WB ? (uchar)rows++ : 255;
+        bool tiles = w.th.tiles != 0 && nm[1 - z] <= WJ;
         #define SEE(i, y, lm, gd, less) { \
             bool in = on_list(t, z, k[z], i); \
             if (dd_le(y.hi, gd)) { \
@@ -635,11 +712,11 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
         }
         for (uint b = lane; b < HELD; b += 32) {
             r.more[b] = 0;
-            r.gm[b] = 0;
-            r.am[b] = 0;
+            r.open[b] = 0;
             if (b >= nb) continue;
             TV y;
             tally(w, r, z, b, y);
+            r.open[b] = !dd_le(y.hi, ok) && !(on_list(t, z, k[z], b) && dd_add(y.hi, dd_neg(y.lo)).h < 1e-12f) ? 1 : 0;
             if (of_body[6 * b + 1] > 0) {
                 dd m = dd_add(y.hi, dd_of(adds));
                 if (dd_le(m, ok)) {
@@ -655,8 +732,66 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
             }
             SEE(b, y, lim, ok, 0u)
         }
+        for (uint i = lane; i < 192; i += 32) atomic_store_explicit(&r.want[i], 0, memory_order_relaxed);
+        for (uint i = lane; i < 32; i += 32) atomic_store_explicit(&r.want_g[i], 0, memory_order_relaxed);
         all_see();
+        if (tiles) {
+            uint mo = nm[1 - z];
+            for (uint bj = lane; bj < nb * mo; bj += 32) {
+                uint b = bj / mo, j = bj % mo;
+                if (row[b] == 255 || r.more[b] == 0) continue;
+                ulong on[2];
+                dd most;
+                tiles3(w, z, r.mi[1 - z][j], b, true, on, most);
+                r.on[row[b]][j][0] = on[0];
+                r.on[row[b]][j][1] = on[1];
+                r.bound[row[b]][j] = f2(most);
+            }
+            all_see();
+        }
+        // (0: its move's answers settle it, or will, as long as the move itself is not settled; 1: it has to be
+        // asked for)
+        #define NEEDED(i, b, to) { \
+            to = 1; \
+            if (tiles && row[b] != 255 && !is_group(list[i])) { \
+                dd sum = dd_of(0); \
+                for (uint j = 0; j < nm[1 - z]; j++) { \
+                    uint l = r.mi[1 - z][j]; \
+                    dd at; \
+                    if (misses3(w, z, l, b, list[i], r.on[row[b]][j][0], r.on[row[b]][j][1])) { \
+                        at = dd2(r.bound[row[b]][j]); \
+                    } else { \
+                        uint2 c = cell3(t, w.cells, 1 - z, l, i); \
+                        at = there(c) ? seen(w, c, z).hi : dd_of(FAR); \
+                        /* (nor to more than its move and one hit) */ \
+                        dd one_more = dd_add(seen(w, cell3(t, w.cells, 1 - z, l, b), z).hi, dd_of(adds)); \
+                        if (dd_lt(one_more, at)) at = one_more; \
+                    } \
+                    sum = dd_add(sum, dd_mul(dd2(r.mo[1 - z][j]), at)); \
+                } \
+                if (dd_le(sum, ok)) { \
+                    if (dd_lt(top, sum)) top = sum; \
+                    to = 0; \
+                } else if (r.open[b] != 0) { \
+                    to = 0; \
+                } \
+            } \
+        }
         // groups first: those that may come to more are looked at shot by shot
+        for (uint g = lane; g < ((all - singles + 31) & ~31u); g += 32) {
+            r.need[g] = 0;
+            uint i = singles + g;
+            if (i >= all) continue;
+            uint b = body[i], c = list[i], from = (c >> 8) & 0xFFFF, many = ((c >> 24) & 31) + 1;
+            if (r.more[b] == 0) continue;
+            uint need = 0, one;
+            for (uint m = 0; m < many; m++) {
+                NEEDED(from + m, b, one)
+                need |= one << m;
+            }
+            r.need[g] = need;
+        }
+        all_see();
         for (uint g = lane; g < ((all - singles + 31) & ~31u); g += 32) {
             r.gc[g] = 0;
             uint i = singles + g;
@@ -665,13 +800,15 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
             if (r.more[b] == 0) continue;
             bool in = false;
             for (uint j = 0; j < k[z]; j++) in = in || (t.on[z][j] >= from && t.on[z][j] < from + many);
-            if (in) {
+            if (r.need[g] == 0) continue;
+            // (few are left of it: one by one)
+            if (in || (tiles && popcount(r.need[g]) <= w.th.tiles)) {
                 r.gc[g] = 1;
                 continue;
             }
             TV y;
             if (!tally(w, r, z, i, y)) {
-                r.gm[b] = 1;
+                atomic_fetch_or_explicit(&r.want_g[g >> 5], 1u << (g & 31), memory_order_relaxed);
             } else if (dd_le(y.hi, ok)) {
                 if (dd_lt(top, y.hi)) top = y.hi;
             } else if (dd_le(y.at, dd_add(lim, dd_of(w.th.trust))) && dd_le(y.lo, ok)) {
@@ -692,9 +829,16 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
             bool alone = i >= of_body[6 * b + 4];
             uint g = alone ? 0 : of_body[6 * b + 2] - singles + (i - of_body[6 * b]) / of_group;
             if (!alone && (r.gc[g] & 1) == 0) continue;
+            uint one;
+            if (alone) {
+                NEEDED(i, b, one)
+            } else {
+                one = (r.need[g] >> ((i - of_body[6 * b]) % of_group)) & 1;
+            }
+            if (one == 0) continue;
             TV y;
             if (!tally(w, r, z, i, y)) {
-                if (alone) r.am[b] = 1; else r.gc[g] = 3;
+                if (i < 6144) atomic_fetch_or_explicit(&r.want[i >> 5], 1u << (i & 31), memory_order_relaxed);
                 continue;
             }
             SEE(i, y, lim, ok, 0u)
@@ -706,13 +850,18 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
         // what is not there: the groups of a body, the shots of a group, those in none
         for (uint j = 0; j < nm[1 - z]; j++) {
             uint zl = (1 - z) | r.mi[1 - z][j] << 1;
-            for (uint b = lane; b < HELD; b += 32) {
-                if (b >= nb) continue;
-                if (r.gm[b] != 0) job(r, zl, of_body[6 * b + 2], of_body[6 * b + 3]);
-                if (r.am[b] != 0) job(r, zl, of_body[6 * b + 4], of_body[6 * b + 5] - of_body[6 * b + 4]);
-            }
-            for (uint g = lane; g < ((all - singles + 31) & ~31u); g += 32) {
-                if (singles + g < all && r.gc[g] == 3) job(r, zl, (list[singles + g] >> 8) & 0xFFFF, ((list[singles + g] >> 24) & 31) + 1);
+            // (those next to each other in one part, over small gaps too)
+            for (uint i = lane; i < 192 + 32; i += 32) {
+                uint m = i < 192 ? atomic_load_explicit(&r.want[i], memory_order_relaxed) : lane < 32 ? atomic_load_explicit(&r.want_g[lane], memory_order_relaxed) : 0;
+                uint first = i < 192 ? i * 32 : singles + lane * 32;
+                while (m != 0) {
+                    uint from = ctz(m), to = from + 1;
+                    while (to < 32 && ((m >> to) & 7) != 0 && body[first + to] == body[first + from]) to++;
+                    // (`to`: past the last of them)
+                    while (((m >> (to - 1)) & 1) == 0) to--;
+                    job(r, zl, first + from, to - from);
+                    m = to >= 32 ? 0 : m & ~((1u << to) - 1);
+                }
             }
         }
         all_see();
@@ -740,7 +889,10 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
     if (unsure == 0) {
         if (waits > 0) return T_WAIT;
         if (full || cut) return T_LATER;
+        said[0] = goal == 0 ? v : dd_of(FAR);
+        said[1] = goal == 0 ? dd_neg(v) : dd_of(FAR);
         if (goal != 0) {
+            said[sz[0]] = caps[sz[0]];
             // (a bound is all that was asked: `v` stays about what it is worth)
             if (lane == 0) {
                 dd c = caps[sz[0]];
@@ -833,6 +985,65 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
     return full || cut || simd_sum(more) > 0 ? T_LATER : T_AGAIN;
 }
 
+// What the answer of a trio that is done rests on, for the CPU: `duo_why` for three ticks. (Tiles as they are on
+// the map, x and y by 8.)
+struct GWhy3 {
+    ulong on[2][3];
+    float2 lo, hi;
+};
+static_assert(sizeof(GWhy3) == 64, "GWhy3");
+inline void why3(thread const TSee& w, threadgroup TRoom& r, thread const dd* said, device GWhy3& out, uint lane) {
+    ulong all[2][3];
+    for (uint z = 0; z < 2; z++) {
+        uint o = 1 - z, nb = w.q.nb[z], k = r.nm[o];
+        ulong sum[3] = {0, 0, 0};
+        dd top = dd_add(said[z], dd_of(1e-9f + 3 * w.th.slack)), need = dd_add(top, dd_of(-w.t.worth[z].y));
+        for (uint b = lane; b < nb && said[z].h < FAR * 0.5f; b += 32) {
+            dd cap = dd_of(0);
+            for (uint j = 0; j < k; j++) cap = dd_add(cap, dd_mul(dd2(r.mo[o][j]), seen(w, cell3(w.t, w.cells, o, r.mi[o][j], b), z).hi));
+            if (!dd_lt(need, cap)) continue;
+            // (as in `duo_why`: what is left up to the bound covers a hit against some of the turns)
+            float left = dd_add(top, dd_neg(cap)).h - 1e-5f;
+            for (uint go = 0; go < 2; go++) {
+                for (uint j = 0; j < k; j++) {
+                    uint l = r.mi[o][j];
+                    uint2 c = cell3(w.t, w.cells, o, l, b);
+                    dd odds = dd2(r.mo[o][j]), most;
+                    ulong then[2];
+                    tiles3(w, z, l, b, false, then, most);
+                    // (what its tiles are known for can be a little more than it comes to)
+                    float over = odds.h * max(dd_add(most, dd_neg(seen(w, c, z).hi)).h, 0.0f);
+                    if ((then[1] == ~0UL || then[0] == ~0UL || over > 1e-6f) != (go == 0)) continue;
+                    float hit = odds.h * w.t.worth[z].y;
+                    if (hit <= left) {
+                        left -= hit;
+                        continue;
+                    }
+                    if (then[0] == ~0UL || over > max(left, 0.0f) + 1e-6f) atomic_fetch_add_explicit(&w.th.why_not[c.x != TAG ? 0 : then[0] == ~0UL ? 1 : 2], 1, memory_order_relaxed);
+                    if (over > max(left, 0.0f) + 1e-6f) then[0] = then[1] = ~0UL;
+                    else left -= over;
+                    if (c.x == TAG) {
+                        bool runs = ((w.codes[w.q.codes[o] + w.t.on[o][l]] >> 4) & 15) >= 2;
+                        uint at = w.kids[c.y].at >> (z == 0 ? 16 : 0);
+                        sum[0] |= runs ? 0 : 1UL << tile8((int)(at & 255), (int)((at >> 8) & 255));
+                    } else {
+                        sum[0] = ~0UL;
+                    }
+                    sum[1] |= then[0];
+                    sum[2] |= then[1];
+                }
+            }
+        }
+        for (uint t = 0; t < 3; t++) all[z][t] = (ulong)simd_or((uint)sum[t]) | (ulong)simd_or((uint)(sum[t] >> 32)) << 32;
+    }
+    if (lane != 0) return;
+    for (uint z = 0; z < 2; z++) {
+        for (uint t = 0; t < 3; t++) out.on[z][t] = all[z][t];
+    }
+    out.hi = f2(said[0]);
+    out.lo = f2(dd_neg(said[1]));
+}
+
 kernel void trio_pass(device GOut3& out [[buffer(9)]],
                       device GDone* done [[buffer(6)]],
                       device GAsk* asks [[buffer(10)]],
@@ -847,6 +1058,11 @@ kernel void trio_pass(device GOut3& out [[buffer(9)]],
                       device GParts3& next [[buffer(25)]],
                       device Trip& n [[buffer(26)]],
                       device ulong4* near_table [[buffer(30)]],
+                      constant GRules* worlds [[buffer(0)]],
+                      device const uchar* walls [[buffer(1)]],
+                      device const GWhy* whys [[buffer(13)]],
+                      device const uchar* legs [[buffer(24)]],
+                      device GWhy3* whys3 [[buffer(14)]],
                       uint gid [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_threadgroup]]) {
     threadgroup Room<TK, dd> room;
@@ -854,14 +1070,19 @@ kernel void trio_pass(device GOut3& out [[buffer(9)]],
     if (gid >= th.n_run) return;
     uint id = th.at[th.run * th.cap_ready + gid];
     device GTrio& t = trios[id];
-    TSee w = {t, nodes[t.node], codes, cells, kids, next, th, asks, out, id};
+    CTX(ctx)
+    ctx.R = &worlds[nodes[t.node].world_x & 127];
+    ctx.walls = walls;
+    TSee w = {t, nodes[t.node], codes, cells, kids, next, th, asks, out, id, whys, legs, ctx};
     uint how = T_AGAIN, waits = 0;
     uint2 best = uint2(0, 0);
     dd v = dd_of(0);
     uint why = simd_broadcast_first(atomic_load_explicit(&t.hard, memory_order_relaxed));
     if (why != 0) how = T_HARD;
     uint looks = 0;
-    for (; looks < 4 && how == T_AGAIN; looks++) how = look3(w, r, room, pool, n, v, best, waits, lane);
+    dd said[2] = {dd_of(FAR), dd_of(FAR)};
+    for (; looks < 4 && how == T_AGAIN; looks++) how = look3(w, r, room, pool, n, v, best, waits, said, lane);
+    if (how == T_DONE && th.tiles != 0) why3(w, r, said, whys3[id], lane);
     if (lane != 0) return;
     atomic_fetch_add_explicit(&out.passes, looks, memory_order_relaxed);
     t.tries += 1;
@@ -1233,9 +1454,10 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     }
     bool odd = c.flags != 0 || c.s.res_set || c.s.n_proj > GP;
     Hsh key = Hsh{0, 0}, other = Hsh{0, 0};
+    int pic = 0;
     if (!odd) {
         look(c, W, d, l);
-        key = win_key(c, W, (int)x, l);
+        key = win_key(c, W, (int)x, l, pic);
         other = win_key(c, W, 1 - (int)x, l);
         odd = c.flags != 0 || key.a != kids[q.kid].k[0] || key.b != kids[q.kid].k[1];
     }
@@ -1281,6 +1503,7 @@ kernel void trio_birth(constant GRules* worlds [[buffer(0)]],
     o.other[1] = other.b;
     o.goal = q.goal;
     o.cap = q.cap;
+    o.pic = th.tiles != 0 ? (uint)pic + 1 : 0;
     o.on[0][0] = t.under[0];
     o.on[1][0] = t.under[1];
     atomic_store_explicit(&o.chain, chain, memory_order_relaxed);

@@ -324,7 +324,7 @@ impl LastGpu {
         self.buf_of::<Miss>(slot, B_MISSES, most);
         self.buf_of::<GState>(slot, B_MISS_STATES, most);
         self.buf_of::<GWay>(slot, B_MISS_FLIGHTS, most * GP);
-        self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, keys_only as u32]);
+        self.buf_of::<u32>(slot, B_LIM, 5).copy_from_slice(&[masks[0], masks[1], most as u32, keys_only as u32, self.tiles as u32]);
         let stands = self.buf_of::<u32>(slot, B_STANDS, n as usize);
         let to_play = self.buf_of::<u32>(slot, B_TO_PLAY, n as usize);
         let count = self.buf_of::<u32>(slot, B_COUNT, 96);

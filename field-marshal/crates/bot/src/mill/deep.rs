@@ -7,7 +7,10 @@
 //! move that is worse by more than a shot can take are never played.
 
 use super::group::{self, GROUP};
+use super::whys::{Far, On, Rest, Ways, LONG};
 use super::*;
+use std::cell::{Cell, RefCell};
+
 use std::rc::Rc;
 
 /// A cell nobody asked for, and one that is on its way.
@@ -26,11 +29,12 @@ pub(super) struct Info {
     pub(super) codes: Vec<u32>,
     bodies: u32,
     /// for every body, where its shots start and how many there are, and its groups
-    shots: Vec<(u32, u32)>,
+    pub(super) shots: Vec<(u32, u32)>,
     groups: Vec<(u32, u32)>,
     /// and those of its shots that are in no group: from, up to
     alone: Vec<(u32, u32)>,
     body: Vec<u32>,
+    pub(super) ways: RefCell<Ways>,
 }
 impl Info {
     /// `most`: the shots of a group (less than 2: there are none).
@@ -66,7 +70,7 @@ impl Info {
         let mut groups = vec![(0, 0); bodies as usize];
         let mut alone: Vec<(u32, u32)> = shots.iter().map(|s| (s.0, s.0 + s.1)).collect();
         if most < 2 {
-            return Info { codes, bodies, shots, groups, alone, body };
+            return Info { codes, bodies, shots, groups, alone, body, ways: Default::default() };
         }
         let singles = codes.len();
         let mut by_angle: Vec<(bool, i64, u32, RawTurn)> = Vec::new();
@@ -101,7 +105,7 @@ impl Info {
             groups[b].1 = codes.len() as u32 - groups[b].0;
         }
         debug_assert!(codes[..singles].iter().all(|c| c & GROUP == 0));
-        Info { codes, bodies, shots, groups, alone, body }
+        Info { codes, bodies, shots, groups, alone, body, ways: Default::default() }
     }
     pub(super) fn bodies(&self) -> u32 {
         self.bodies
@@ -248,6 +252,8 @@ pub(super) struct Kid {
     /// the guess from two ticks: 0 not asked for, 1 on its way, 2 there; and who waits for it
     guess: u8,
     wait: Vec<u32>,
+    /// which picture its key is of, for a game of two ticks
+    pic: Option<u32>,
 }
 pub(super) const KID: usize = std::mem::size_of::<Kid>() + std::mem::size_of::<Worthy>();
 /// A position with its rules and map, the map's number with the GPU, and our seat.
@@ -257,7 +263,7 @@ impl Kid {
         self.keys[0]
     }
     fn new(keys: [u128; 2], d: u32, guess: u8) -> Kid {
-        Kid { keys, d, from: (NONE, [0; 2]), node: NONE, queued: false, refs: 0, asks: Asks::default(), top: [NONE; 2], guess, wait: Vec::new() }
+        Kid { keys, d, from: (NONE, [0; 2]), node: NONE, queued: false, refs: 0, asks: Asks::default(), top: [NONE; 2], guess, wait: Vec::new(), pic: None }
     }
 }
 
@@ -295,17 +301,26 @@ impl Small {
 
 /// A position being worked on, or asleep until more is asked of it.
 pub(super) struct Deep {
-    e: &'static Engine,
-    w: u32,
-    x: usize,
-    d: u32,
-    st: State,
+    pub(super) e: &'static Engine,
+    pub(super) w: u32,
+    pub(super) x: usize,
+    pub(super) d: u32,
+    pub(super) st: State,
     kid: u32,
-    info: [Rc<Info>; 2],
-    /// the most a shot of ours, and of theirs, adds to its move
+    pub(super) info: [Rc<Info>; 2],
+    /// the most a shot of ours, and of theirs, adds to its move, and one that is in the air already
     worth: [Option<f64>; 2],
+    pub(super) hit: [Option<f64>; 2],
+    calm: [bool; 2],
+    pub(super) far: [Far; 2],
     on: [Vec<u32>; 2],
     lines: [Vec<Vec<Small>>; 2],
+    /// for every line, where the other side's moves leave the two (`whys::spot`)
+    pub(super) spots: [Vec<Vec<Cell<u64>>>; 2],
+    /// the same for shots, by the other's turn and their own
+    pub(super) shots: [RefCell<HashMap<(u32, u32), u64>>; 2],
+    /// no shot waits for another of the same path any more
+    each: bool,
     /// when it fell asleep
     since: u64,
     /// cells and answers on their way
@@ -316,6 +331,21 @@ pub(super) struct Deep {
     root: Option<Ask>,
     /// the turns that did best in the last game under it, for one of three ticks
     under: [u32; 2],
+}
+
+impl Deep {
+    /// The position a cell waits for or got its worth from, and the tick's gain.
+    pub(super) fn cell(&self, z: usize, l: usize, t: usize) -> Option<(u32, i16)> {
+        let c = self.lines[z][l][t].get();
+        (c.kid < ON_WAY).then_some((c.kid, c.g))
+    }
+    /// The turn a line holds, as a code.
+    pub(super) fn turn(&self, z: usize, l: usize) -> u32 {
+        self.info[z].codes[self.on[z][l] as usize]
+    }
+    pub(super) fn key(&self, m: &Mill) -> u128 {
+        m.kids[self.kid as usize].keys[0]
+    }
 }
 
 enum Step {
@@ -419,10 +449,16 @@ impl<'a> Mill<'a> {
         let lines = [0, 1].map(|z| on[z].iter().map(|_| vec![Small::of(NEW_CEL); info[1 - z].codes.len()]).collect());
         self.cells += (0..2).map(|z| on[z].len() * info[1 - z].codes.len()).sum::<usize>();
         let worth = [(self.h.shot)(e, s, x, d), (self.h.shot)(e, s, 1 - x, d)];
+        let hit = [(self.h.hit)(e, s, x, d), (self.h.hit)(e, s, 1 - x, d)];
+        let win = &self.worlds.iter().find(|p| p.w == Some(w)).unwrap().win;
+        let look = win.look(s, d);
+        let far = [1 - x, x].map(|i| (s.fighters[i].pos, std::array::from_fn(|t| Window::reach(&look, i, t + 1))));
+        let calm = [x, 1 - x].map(|i| (self.h.calm)(e, s, i, d));
+        let spots = [0, 1].map(|z| on[z].iter().map(|_| vec![Cell::new(0); info[1 - z].bodies as usize]).collect());
         if self.deeps.len() <= n as usize {
             self.deeps.resize_with(n as usize + 1, || None);
         }
-        self.deeps[n as usize] = Some(Box::new(Deep { e, w, x, d, st: *s, kid: k, info, worth, on, lines, since: 0, open: 0, ask: 0, asleep: false, root: None, under: self.best[2] }));
+        self.deeps[n as usize] = Some(Box::new(Deep { e, w, x, d, st: *s, kid: k, info, worth, hit, calm, far, on, lines, spots, shots: Default::default(), each: false, since: 0, open: 0, ask: 0, asleep: false, root: None, under: self.best[2] }));
         self.kids[k as usize].node = n;
         self.alive += 1;
         self.n.led[(d as usize).min(7)] += 1;
@@ -587,6 +623,7 @@ impl<'a> Mill<'a> {
                 return;
             }
             self.kids[k as usize].node = n;
+            self.kids[k as usize].pic = (self.p.tiles > 0).then(|| self.picture(w, s, x, 2) as u32);
             if self.duo_of.len() <= n as usize {
                 self.duo_of.resize(n as usize + 1, NONE);
             }
@@ -613,7 +650,7 @@ impl<'a> Mill<'a> {
         self.gpu.put_duo(n, q.keys[0], q.keys[1], top, match goal(&q.asks) {
             Want::Exact => None,
             Want::Cap(z, t) => Some((z, t)),
-        });
+        }, q.pic);
         self.to_duos.push(n | NEW);
     }
     /// (MILL_DUMP=file: every worth and bound found, by key, to compare two runs)
@@ -900,13 +937,25 @@ impl<'a> Mill<'a> {
     /// What a pair of turns leads to is known by its key: the cell gets its worth, or the
     /// position it waits for.
     /// (`near`: about what that is worth)
-    pub(super) fn place(&mut self, u: Up, keys: [u128; 2], near: impl FnOnce(&Self) -> f64) {
-        let d = self.deeps[u.node as usize].as_ref().unwrap().d - 1;
+    /// (`known`: exactly that; `spot`: where it leaves the two)
+    pub(super) fn place(&mut self, u: Up, keys: [u128; 2], known: Option<f64>, spot: u64, near: impl FnOnce(&Self) -> f64) {
+        let q = self.deeps[u.node as usize].as_ref().unwrap();
+        let d = q.d - 1;
+        // (the positions the moves alone lead to are kept with their worth, for what that rests on)
+        let body = self.p.tiles > 0 && u.at < q.info[1 - u.side as usize].bodies;
+        if body {
+            q.spots[u.side as usize][u.line as usize][u.at as usize].set(spot);
+        }
         let mut c = Cel { v: f64::NAN, kid: NONE, g: u.g, tries: 0 };
         if let Some(k) = self.by_key.get(keys[0], |k| self.kids[k as usize].keys[0] == keys[0]) {
             c.kid = k;
-        } else if let Some(v) = self.h.near.get(keys[0]) {
-            c.v = u.g as f64 + v.v;
+        } else if let Some(v) = known.or_else(|| self.h.near.get(keys[0]).map(|v| v.v)) {
+            if body {
+                c.kid = self.new_kid(Kid::new(keys, d, 2), Worthy::is(v));
+                self.by_key.insert(keys[0], c.kid);
+            } else {
+                c.v = u.g as f64 + v;
+            }
         } else {
             let near = near(self);
             let (key, lo, hi) = self.bounds[keys[0] as usize & (BOUNDS - 1)];
@@ -944,6 +993,18 @@ impl<'a> Mill<'a> {
         let pair = pair(q, u.side as usize, u.line as usize, u.at as usize);
         let (s, says) = self.after(q, pair);
         (q.e, q.w, q.x, q.d - 1, q.st, s, (!says).then_some(if u.side == 1 { f64::INFINITY } else { f64::NEG_INFINITY }))
+    }
+    /// The position move `b` leads to against line `l` of side `o`.
+    pub(super) fn after_body(&self, q: &Deep, o: usize, l: usize, b: u32) -> State {
+        self.after(q, pair(q, o, l, b as usize)).0
+    }
+    /// The most a turn comes to against line `l` of the other side, to its own.
+    pub(super) fn cap_of(&self, q: &Deep, z: usize, l: usize, t: u32) -> f64 {
+        self.view(&q.lines[1 - z][l][t as usize].get(), z).cap
+    }
+    /// The most a turn comes to against a mix, to its own side.
+    pub(super) fn most_of(&self, q: &Deep, z: usize, mix: &[(usize, f64)], t: usize) -> f64 {
+        self.tally(q, z, mix, t).map_or(f64::INFINITY, |y| y.cap)
     }
     /// The position a pair of turns, by seat, leads to.
     fn after(&self, q: &Deep, pair: [u32; 2]) -> (State, bool) {
@@ -999,6 +1060,9 @@ impl<'a> Mill<'a> {
                     self.best[(q.d as usize).min(19)][z] = top[z];
                 }
                 self.know(self.kids[k as usize].keys, v);
+                if self.p.roots && q.d > 3 {
+                    self.tell_cells(&q, &gx, &gy);
+                }
                 if let Some(a) = q.root.take() {
                     let mix = |z: usize, odds: &[f64]| q.on[z].iter().zip(odds).filter(|k| *k.1 > 1e-9).map(|(i, w)| (RawTurn::unpack(q.info[z].codes[*i as usize]), *w as f32)).collect();
                     let answer = Answer { v, xs: mix(0, &gx), ys: mix(1, &gy) };
@@ -1011,6 +1075,46 @@ impl<'a> Mill<'a> {
                 self.close_deep(n);
                 self.kid_is(k, v, Some(top));
             }
+        }
+    }
+
+    /// What was asked for of a game that is done, by kind of turn: bare moves, frost, repulsor, shots, groups.
+    fn tell_cells(&self, q: &Deep, gx: &[f64], gy: &[f64]) {
+        for z in 0..2 {
+            let info = &q.info[1 - z];
+            let kind = |t: usize| {
+                let c = info.codes[t];
+                if t >= info.groups.iter().map(|g| g.0).min().unwrap_or(NONE) as usize && c >> 31 != 0 {
+                    return 4;
+                }
+                match (c >> 8 & 7 >= 2).then(|| &q.e.rules.attacks[(c >> 11 & 3) as usize].kind) {
+                    None => 0,
+                    Some(AttackKind::Projectile { .. }) => 3,
+                    Some(AttackKind::Burst { .. }) => 2,
+                    Some(_) => 1,
+                }
+            };
+            let (mut all, mut asked, mut kids) = ([0; 5], [0; 5], [const { std::collections::BTreeSet::new() }; 5]);
+            for t in 0..info.codes.len() {
+                all[kind(t)] += 1;
+                for l in &q.lines[z] {
+                    let c = l[t].get();
+                    if c.kid != NONE || !c.v.is_nan() {
+                        asked[kind(t)] += 1;
+                        if c.kid < ON_WAY {
+                            kids[kind(t)].insert(c.kid);
+                        }
+                    }
+                }
+            }
+            if q.d > 4 {
+                eprintln!("WHYS duos {:?} trios {:?} {:?}", self.gpu.whys_two(), self.why_not, self.gpu.why_not());
+                for b in 0..info.bodies {
+                    let r: Vec<_> = (0..q.lines[z].len()).map(|l| self.rest(q, 1 - z, l, b).map(|r| (r.most, r.pushed, r.on[..q.d as usize].iter().map(|m| m.count_ones()).collect::<Vec<_>>()))).collect();
+                    eprintln!("RESTS side {} body {b} {:?}: {r:?}", 1 - z, RawTurn::unpack(info.codes[b as usize]));
+                }
+            }
+            eprintln!("CELLS d {} side {} has {all:?} turns (bodies {}), against {} lines asked {asked:?}, positions {:?}, mix {:?}", q.d, 1 - z, info.bodies, q.lines[z].len(), kids.map(|k| k.len()), if z == 0 { gx } else { gy }.iter().filter(|w| **w > 1e-9).count());
         }
     }
 
@@ -1095,7 +1199,15 @@ impl<'a> Mill<'a> {
                 let (ti, tj) = (q.on[0][i] as usize, q.on[1][j] as usize);
                 let (c0, c1) = (q.lines[0][i][tj].get(), q.lines[1][j][ti].get());
                 let there = |c: &Cel| !c.v.is_nan() || c.kid < ON_WAY;
-                if there(&c0) && !there(&c1) && c1.kid == NONE {
+                // (a move alone is played as one, even when what the pair is worth is known: only then the position it
+                // leads to is kept, `place`)
+                let alone = [ti < q.info[0].bodies as usize, tj < q.info[1].bodies as usize];
+                let tiles = self.p.tiles > 0;
+                if tiles && alone[0] && !alone[1] && !c0.v.is_nan() && !there(&c1) && c1.kid == NONE {
+                    self.part(n, q, 1, j, ti as u32, 1);
+                } else if tiles && alone[1] && !alone[0] && !c1.v.is_nan() && !there(&c0) && c0.kid == NONE {
+                    self.part(n, q, 0, i, tj as u32, 1);
+                } else if there(&c0) && !there(&c1) && c1.kid == NONE {
                     q.lines[1][j][ti] = Small::of(c0);
                     if c0.kid < ON_WAY {
                         self.kids[c0.kid as usize].refs += 1;
@@ -1106,7 +1218,11 @@ impl<'a> Mill<'a> {
                         self.kids[c1.kid as usize].refs += 1;
                     }
                 } else if c0.kid == NONE && c1.kid == NONE && !there(&c0) {
-                    self.part(n, q, 0, i, tj as u32, 1);
+                    if alone[0] && !alone[1] {
+                        self.part(n, q, 1, j, ti as u32, 1);
+                    } else {
+                        self.part(n, q, 0, i, tj as u32, 1);
+                    }
                 }
             }
         }
@@ -1174,6 +1290,7 @@ impl<'a> Mill<'a> {
         let mut caps = [f64::NEG_INFINITY; 2];
         let mut shots: Vec<(usize, u32, u32)> = Vec::new();
         let mut grouped = [0u64; 3];
+        let (mut need, mut settled, mut later, mut by_path) = (Vec::new(), 0, 0, 0);
         for s in &scans {
             let z = s.z;
             let info = q.info[z].clone();
@@ -1208,12 +1325,38 @@ impl<'a> Mill<'a> {
                         continue;
                     }
                     let (first, groups) = info.groups[b as usize];
+                    let from0 = info.shots[b as usize].0;
+                    let open = y.cap > s.good && !(on.contains(&b) && y.cap - y.floor < 1e-12);
+                    let mut waits = 0;
+                    if self.p.tiles > 0 {
+                        let (most, n, [wait, same]) = self.needed(q, z, &mix[1 - z], b, s.good, open, &mut need);
+                        if self.p.roots && q.d > 4 && n > 0 {
+                            let r: Vec<_> = mix[1 - z].iter().map(|(l, w)| self.rest(q, z, *l, b).map(|r| (*w, r.most, r.on[..q.d as usize].iter().map(|m| m.count_ones()).collect::<Vec<_>>()))).collect();
+                            eprintln!("NEED side {z} body {b}: {n} of {many}, cap {:.3} near {:.3} good {:.3} limit {:.3} open {open} {r:?}", y.cap, y.near, s.good, s.limit);
+                        }
+                        idle = idle.max(most);
+                        settled += (many as usize - n - wait) as u64;
+                        later += wait;
+                        waits = wait;
+                        by_path += same as u64;
+                        if n == 0 {
+                            see(b, y, s.limit, s.good, &mut unsure);
+                            continue;
+                        }
+                    } else {
+                        need.clear();
+                        need.resize(many as usize, true);
+                    }
                     // groups first: those that may come to more are looked at shot by shot
                     let (mut all, mut one_by_one) = (true, Vec::new());
                     for g in first..first + groups {
                         let (f, k) = group::shots(info.codes[g as usize]);
                         let members = f as u32..(f + k) as u32;
-                        if on.iter().any(|t| members.contains(t)) {
+                        let left = members.clone().filter(|t| need[(t - from0) as usize]).count();
+                        if left == 0 {
+                            continue;
+                        }
+                        if left <= self.p.tiles as usize || waits > 0 || on.iter().any(|t| members.contains(t)) {
                             one_by_one.push(members);
                             continue;
                         }
@@ -1245,16 +1388,26 @@ impl<'a> Mill<'a> {
                         one_by_one.push(alone.0..alone.1);
                     }
                     for l in one_by_one {
-                    let (from, many) = (l.start, l.end - l.start);
-                    let mut all = true;
+                    // (what is not there: next to each other in one run, over small gaps too)
+                    let mut run: Option<(u32, u32)> = None;
                     for t in l {
+                        if !need[(t - from0) as usize] {
+                            continue;
+                        }
                         match self.tally(q, z, &mix[1 - z], t as usize) {
                             Some(y) => see(t, y, s.limit, s.good, &mut unsure),
-                            None => all = false,
+                            None => match &mut run {
+                                Some(r) if t - r.1 <= 3 => r.1 = t,
+                                r => {
+                                    if let Some(r) = r.replace((t, t)) {
+                                        shots.push((z, r.0, r.1 - r.0 + 1));
+                                    }
+                                }
+                            },
                         }
                     }
-                    if !all {
-                        shots.push((z, from, many));
+                    if let Some(r) = run {
+                        shots.push((z, r.0, r.1 - r.0 + 1));
                     }
                     }
                 }
@@ -1263,11 +1416,15 @@ impl<'a> Mill<'a> {
             caps[z] = caps[z].max(idle);
         }
         (0..3).for_each(|k| self.n.grouped[k] += grouped[k]);
+        self.n.settled += settled;
+        self.n.paths[0] += by_path;
+        self.n.paths[1] += later as u64;
         if better.iter().any(|b| b.0 != NONE) {
             for z in 0..2 {
                 if better[z].0 != NONE {
                     q.on[z].push(better[z].0);
                     q.lines[z].push(vec![Small::of(NEW_CEL); q.info[1 - z].codes.len()]);
+                    q.spots[z].push(vec![Cell::new(0); q.info[1 - z].bodies as usize]);
                     self.cells += q.info[1 - z].codes.len();
                     self.n.put_in += 1;
                 }
@@ -1283,6 +1440,18 @@ impl<'a> Mill<'a> {
         if unsure.is_empty() {
             if q.open > 0 {
                 return Step::Wait;
+            }
+            if later > 0 {
+                // (what they waited for is as good as settled: now each for itself)
+                q.each = true;
+                self.n.paths[2] += 1;
+                return Step::Again;
+            }
+            if self.p.tiles > 0 && q.root.is_none() {
+                for s in &scans {
+                    let most = if whole { [v, -v][s.z] } else { caps[s.z] };
+                    self.keep_why(q, s.z, &mix[1 - s.z], most, eps + 1e-9);
+                }
             }
             if whole {
                 return Step::Exact(v, gx, gy);
@@ -1351,6 +1520,147 @@ impl<'a> Mill<'a> {
             return Step::Again;
         }
         Step::Wait
+    }
+
+    /// Which shots of move `b` can come to more than `good` for all that is known of the move alone: not those that
+    /// touch none of the tiles its answers rest on, nor those that touch the same tiles in the same ticks as another
+    /// shot of the move that is settled, of all its own answer rests on. The most the others come to, how many are
+    /// left, and how many wait for such a one. (`open`: the move itself is not settled yet; until then all wait for it.)
+    fn needed(&self, q: &Deep, z: usize, mix: &[(usize, f64)], b: u32, good: f64, open: bool, need: &mut Vec<bool>) -> (f64, usize, [usize; 2]) {
+        let info = &q.info[z];
+        let (first, many) = info.shots[b as usize];
+        need.clear();
+        need.resize(many as usize, true);
+        let rests: Vec<_> = mix.iter().map(|(l, _)| self.rest(q, z, *l, b).filter(|r| !r.pushed).map(|r| (self.ways(q, z, b, r.from), r))).collect();
+        let ticks = (q.d as usize).min(LONG);
+        let (mut most, mut n) = (f64::NEG_INFINITY, many as usize);
+        let paths = !open && !q.each && rests.iter().all(|r| r.is_some());
+        let mut vals: Vec<f64> = Vec::new();
+        let (mut done, mut left): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for i in 0..many as usize {
+            let (mut sum, mut own_way) = (0.0, false);
+            for ((l, w), r) in mix.iter().zip(&rests) {
+                // (what it is known to come to)
+                let c = q.lines[1 - z][*l][first as usize + i].get();
+                let own = if c.v.is_nan() && c.kid >= ON_WAY { f64::INFINITY } else { self.view(&c, z).cap };
+                let val = match r {
+                    Some((ways, r)) if (0..ticks).all(|t| ways[i].on[t] & r.on[t] == 0) => r.most.min(own),
+                    _ => {
+                        // (nor more than its move does with one hit more)
+                        own_way = true;
+                        own.min(self.view(&q.lines[1 - z][*l][b as usize].get(), z).cap + q.worth[z].unwrap_or(f64::INFINITY))
+                    }
+                };
+                sum += w * val;
+                vals.push(val);
+            }
+            if sum <= good {
+                most = most.max(sum);
+                if own_way {
+                    done.push(i);
+                }
+            } else if paths {
+                left.push(i);
+                continue;
+            } else if !open {
+                continue;
+            }
+            if self.p.prove {
+                // (looked at all the same: does it come to more?)
+                if let Some(y) = self.tally(q, z, mix, first as usize + i).filter(|y| y.floor > sum + 1e-5) {
+                    if let Some(proof) = self.h.proof {
+                        for ((l, w), r) in mix.iter().zip(&rests) {
+                            let t = first as usize + i;
+                            let says = [b as usize, t].map(|t| {
+                                let s = self.after(q, pair(q, 1 - z, *l, t)).0;
+                                let c = q.lines[1 - z][*l][t].get();
+                                (proof(q.e, &s, q.x, q.d - 1), if c.kid < ON_WAY { Some(self.known[c.kid as usize]) } else { None }, c.v, c.g, s.fighters.map(|f| (f.pos, f.hp)), s.fighters.map(|f| (f.state, f.state_end, f.cd_move, f.cd_dash, f.cd_attack)), s.projectiles().len())
+                            });
+                            eprintln!("LINE {w:.4} {:?}\n  bare {:?}\n  shot {:?}\n  tiles {:x?} ways {:x?}", RawTurn::unpack(q.turn(1 - z, *l)), says[0], says[1], r.as_ref().map(|r| (r.1.most, r.1.from, r.1.on)), r.as_ref().map(|r| r.0[i].on));
+                        }
+                    }
+                    eprintln!("TILES d {} side {z} at {:x}: a shot of move {b} comes to {:.6} at least, {sum:.6} by its tiles; good {good:.6}, {:?}\n {:?} of {:?}", q.d, q.key(self) as u32, y.floor, q.st, RawTurn::unpack(info.codes[first as usize + i]), mix.iter().map(|m| (RawTurn::unpack(q.turn(1 - z, m.0)), m.1)).collect::<Vec<_>>());
+                }
+                continue;
+            }
+            need[i] = false;
+            n -= 1;
+        }
+        let (mut wait, mut by_path) = (0, 0);
+        if paths && !left.is_empty() {
+            // by what they touch of the tiles of the move alone: one of each kind is looked at first
+            let touch = |i: usize| -> Option<Vec<u32>> {
+                let mut k = Vec::new();
+                for r in &rests {
+                    let (ways, r) = r.as_ref().unwrap();
+                    k.extend(ways[i].touch(&r.on)?);
+                    k.push(!0);
+                }
+                Some(k)
+            };
+            let mut kinds: HashMap<Vec<u32>, (usize, bool)> = HashMap::new();
+            let left: Vec<_> = left.into_iter().filter_map(|i| Some((i, touch(i)?, self.tally(q, z, mix, first as usize + i)))).collect();
+            left.iter().for_each(|l| kinds.entry(l.1.clone()).or_default().0 += 1);
+            // (those whose cells are there come first, for the others may wait for them, then those that stand for most)
+            let mut left: Vec<_> = left.into_iter().map(|(i, k, y)| ((y.is_none(), usize::MAX - kinds[&k].0), i, k, y)).collect();
+            left.sort_by_key(|l| l.0);
+            // what the settled ones rest on, by line: the most, the tiles and those of them that the shot touches
+            done.retain(|a| rests.iter().all(|r| r.as_ref().unwrap().0[*a].known()));
+            let proofs: Vec<Vec<(usize, Rest, On)>> = mix.iter().zip(&rests).map(|((l, _), r)| {
+                let ways = &r.as_ref().unwrap().0;
+                let of = |a: &usize| {
+                    let r = self.rest(q, z, *l, first + *a as u32).filter(|r| !r.pushed)?;
+                    let on = std::array::from_fn(|t| ways[*a].on[t] & r.on[t]);
+                    Some((*a, r, on))
+                };
+                done.iter().filter_map(of).collect()
+            }).collect();
+            // (a few at first, then as many again and again: what one rests on settles many)
+            let mut free = (2 * done.len()).max(self.p.first_paths);
+            for (_, i, k, known) in left {
+                let mut sum = 0.0;
+                for (j, (_, w)) in mix.iter().enumerate() {
+                    let mut val = vals[i * mix.len() + j];
+                    let ways = &rests[j].as_ref().unwrap().0;
+                    let mine = &ways[i];
+                    for (a, p, on) in &proofs[j] {
+                        if p.most >= val {
+                            continue;
+                        }
+                        // (a hit less is never better, but where the game ends before the one who fires is healed.
+                        // The tiles hold all where a hit ends it before the last tick)
+                        let now: On = std::array::from_fn(|t| mine.on[t] & p.on[t]);
+                        if q.calm[z] && now == [0; LONG] || now == *on && mine.touch(&p.on).unwrap().eq(ways[*a].touch(&p.on).unwrap()) {
+                            val = p.most;
+                        }
+                    }
+                    sum += w * val;
+                }
+                let kind = kinds.get_mut(&k).unwrap();
+                if sum <= good {
+                    if self.p.prove && known.is_some_and(|y| y.floor > sum + 1e-5) {
+                        eprintln!("PATHS d {} side {z} at {:x}: a shot of move {b} comes to {:.6} at least, {sum:.6} by another's tiles; good {good:.6}, {:?}\n {:?} of {:?}", q.d, q.key(self) as u32, known.unwrap().floor, q.st, RawTurn::unpack(info.codes[first as usize + i]), mix.iter().map(|m| (RawTurn::unpack(q.turn(1 - z, m.0)), m.1)).collect::<Vec<_>>());
+                    }
+                    most = most.max(sum);
+                    by_path += 1;
+                    if self.p.prove {
+                        continue;
+                    }
+                } else if known.is_some() || !kind.1 && free > 0 {
+                    free = free.saturating_sub(1);
+                    kind.1 = true;
+                    continue;
+                } else {
+                    if self.p.prove {
+                        continue;
+                    }
+                    wait += 1;
+                }
+                need[i] = false;
+                n -= 1;
+            }
+        }
+        (most, n, [wait, by_path])
     }
 
     /// A group came to no more than `good`: is one of its shots known to come to more? Told, with

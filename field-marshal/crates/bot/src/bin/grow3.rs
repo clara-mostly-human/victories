@@ -2853,6 +2853,15 @@ fn shot_worth(e: &Engine, s: &State, i: usize, r: u32) -> Option<f64> {
     (s.fighters[1 - i].hp > most).then_some(shot as f64)
 }
 
+/// The most that shots of fighter `i` that are in the air already add over `r` ticks: as many as it can have
+/// fired before in a solve of `depth` ticks. None: the other may not live through it.
+fn hit_worth(e: &Engine, s: &State, i: usize, r: u32, depth: u32) -> Option<f64> {
+    let cooldown = e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. })).map_or(1, |a| a.cooldown.max(1));
+    let (shot, most) = harm(e, s, i, r);
+    let hits = (1 + (depth.max(1) as i32 - 1) / cooldown) * shot;
+    (s.fighters[1 - i].hp > most + hits).then_some(hits as f64)
+}
+
 /// The table of cells of one situation, NaN where not known yet. Few cells are ever asked for,
 /// so a thread keeps its tables and wipes only what was written.
 struct Cells {
@@ -4109,7 +4118,7 @@ fn main() {
     // --mode full or --plain (they are the check), nor when one-tick answers go into the store.
     // --one-check 1: every one-tick game worked out is also played pair by pair.
     let one_on = num("--one-tick", 1.0) > 0.0 && !full && !plain && (opt("--store").is_none() || store_min > 1);
-    let games = Cache::new(if one_on { num("--one-bits", 22.0) as u32 } else { 0 });
+    let games = Cache::new_ones(if one_on { num("--one-bits", 22.0) as u32 } else { 0 });
     // --near-bits N: 1 << N worths and as many bounds of situations two or more ticks from the
     // end, shared by all threads, 32 bytes each (0: every solve keeps its own)
     let near_bits = if one_on { num("--near-bits", 21.0) as u32 } else { 0 };
@@ -4238,15 +4247,27 @@ fn main() {
     let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&out_path).expect("cannot write --out"));
     // Who takes which position: everyone from the front of the list, but for the solvers of
     // `--beside`, which take from its back (the easy end, where the list is sorted so) and stop
-    // after `--beside-budget` seconds; the GPU's solver goes on with what they stopped at.
+    // after `--beside-budget` seconds; the GPU's solver goes on with what they stopped at. When
+    // they have tried all there is, they take back what the GPU has not begun, for four times as
+    // long as the last time.
     struct Queue {
         front: usize,
         back: usize,
-        given: Vec<usize>,
+        /// what they stopped at, and after how many seconds
+        given: Vec<(usize, f64)>,
         /// workers of the GPU's solver that have not seen the list empty yet
         gpu: usize,
+        /// solvers beside it that are at work
+        beside: usize,
     }
-    let queue = std::sync::Mutex::new(Queue { front: 0, back: jobs.len(), given: Vec::new(), gpu: 0 });
+    let queue = std::sync::Mutex::new(Queue { front: 0, back: jobs.len(), given: Vec::new(), gpu: 0, beside: 0 });
+    // (one solver beside it at work on a position, however it ends)
+    struct AtWork<'a>(&'a std::sync::Mutex<Queue>);
+    impl Drop for AtWork<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().beside -= 1;
+        }
+    }
     let beside_budget = num("--beside-budget", 1e9);
     let with_mills = num("--mills", 0.0) > 0.0;
     let begun = Instant::now();
@@ -4261,10 +4282,22 @@ fn main() {
                 queue.lock().unwrap().gpu += 1;
             }
             loop {
-                let j = {
+                let mut tried = beside_budget;
+                let j = loop {
                     let mut q = queue.lock().unwrap();
-                    let j = match if of_gpu { q.given.pop() } else { None } {
-                        Some(j) => Some(j),
+                    let by_time = |a: &(usize, &(usize, f64)), b: &(usize, &(usize, f64))| a.1 .1.total_cmp(&b.1 .1);
+                    let of_given = if of_gpu {
+                        q.given.iter().enumerate().max_by(by_time).map(|g| g.0)
+                    } else if beside && q.front == q.back {
+                        q.given.iter().enumerate().min_by(by_time).map(|g| g.0)
+                    } else {
+                        None
+                    };
+                    let j = match of_given.map(|g| q.given.swap_remove(g)) {
+                        Some((j, secs)) => {
+                            tried = 4.0 * secs;
+                            Some(j)
+                        }
                         None if q.front == q.back => None,
                         None if beside => {
                             q.back -= 1;
@@ -4275,12 +4308,22 @@ fn main() {
                             Some(q.front - 1)
                         }
                     };
+                    if j.is_none() && beside && q.beside > 0 && q.gpu > 0 {
+                        // (another of them may still stop at one)
+                        drop(q);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
                     if j.is_none() && of_gpu {
                         q.gpu -= 1;
                     }
-                    j
+                    if j.is_some() && beside {
+                        q.beside += 1;
+                    }
+                    break j;
                 };
                 let Some((path, tick)) = j.map(|j| &jobs[j]) else { break };
+                let _at_work = beside.then(|| AtWork(&queue));
                 let mut found: Vec<(State, [RawTurn; 2])> = Vec::new();
                 let (e, x, stem, r) = if let Some((e, j)) = given.get(*tick as usize).filter(|_| path.is_empty()) {
                     found.push((state_of(e, &j["state"]), [RawTurn::IDLE; 2]));
@@ -4452,7 +4495,7 @@ fn main() {
                     }
                     continue;
                 }
-                let limit = std::cell::Cell::new(if beside { budget.min(beside_budget) } else { budget });
+                let limit = std::cell::Cell::new(if beside { budget.min(tried) } else { budget });
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
                     let budget = limit.get();
                     let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, aside, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
@@ -4664,10 +4707,10 @@ fn main() {
                     rows
                 };
                 let mut rows = run(full, max);
-                if beside && beside_budget < budget && rows.iter().any(|r| r["stopped"] == true) {
+                if beside && tried < budget && rows.iter().any(|r| r["stopped"] == true) {
                     let mut q = queue.lock().unwrap();
                     if q.gpu > 0 {
-                        q.given.push(j.unwrap_or(0));
+                        q.given.push((j.unwrap_or(0), tried));
                         continue;
                     }
                     drop(q);
@@ -4716,6 +4759,10 @@ fn main() {
                     group: num("--mill-group", 8.0) as usize,
                     trust: num("--mill-trust", 1000.0),
                     first_asks: num("--mill-asks", 16.0) as usize,
+                    first_paths: num("--mill-paths", 8.0) as usize,
+                    tiles: num("--mill-tiles", 4.0) as u32,
+                    depth: max,
+                    roots: std::env::var("MILL_CELLS").is_ok(),
                     mem: num("--mill-mem", 3000.0) as usize * 1_000_000,
                     codes: num("--mill-codes", 256.0) as usize * 1_000_000,
                     slack: num("--mill-slack", 1e-7),
@@ -4741,7 +4788,7 @@ fn main() {
                     value(&mut c, s, r)
                 };
                 // (the same with nothing the GPU ever wrote)
-                let own_games = Cache::new(if num("--mill-check", 0.0) > 1.0 { 21 } else { 0 });
+                let own_games = Cache::new_ones(if num("--mill-check", 0.0) > 1.0 { 21 } else { 0 });
                 let proof = |e: &'static Engine, s: &State, x: usize, r: u32| {
                     let (win, rules) = (Window::new(e), OneTick::new(e));
                     let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules: &rules, games: &own_games }), kill: Default::default(), near: None, depth: r };
@@ -4765,7 +4812,7 @@ fn main() {
                         assert!(code(out) == code(&same), "a list of turns made quickly is another: {r} ticks, seat {seat}, {:?}\n{:?}\n{:?}", s.fighters, code(out), code(&same));
                     }
                 };
-                let hooks = marshal::mill::Hooks { turns: &lists, twos: &twos, turns_key: &turns_key, groups: &groups, shot: &shot_worth, last: &one, whole: &whole, proof: (num("--mill-check", 0.0) > 1.0).then_some(&proof), lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
+                let hooks = marshal::mill::Hooks { turns: &lists, twos: &twos, turns_key: &turns_key, groups: &groups, shot: &shot_worth, hit: &|e, s, i, r| hit_worth(e, s, i, r, max), calm: &|e, s, i, r| hit_worth(e, s, i, r, max).is_some() || pads_near(e, s, i, r, PadKind::Health) == 0, last: &one, whole: &whole, proof: (num("--mill-check", 0.0) > 1.0).then_some(&proof), lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
                 assert!(one_on && near_bits > 0, "--mills needs --one-bits and --near-bits");
                 let t0 = Instant::now();
                 let r = std::thread::scope(|scope| {
@@ -4796,7 +4843,7 @@ fn main() {
                         }
                     }
                 }
-                eprintln!("{}", json!({ "trios": { "cleared": [r.cleared, r.lists_gone], "lists_by_gpu": [r.lists_there, r.lists_hard, r.lists_checked], "worth": r.trios[0], "bound": r.trios[1], "hard": r.trios_hard, "there": r.trios_there / r.duo_trips.max(1), "born": r.born, "asks": r.trio_asks, "told": r.trio_told[0], "joined": r.trio_told[1], "looks": r.trio_looks, "cells": r.trio_cells, "kids": r.trio_kids, "needs": r.trio_needs, "no_slot": r.trio_waits[0], "no_page": r.trio_waits[1], "odd": r.trio_odd } }));
+                eprintln!("{}", json!({ "trios": { "cleared": [r.cleared, r.lists_gone], "lists_by_gpu": [r.lists_there, r.lists_hard, r.lists_checked], "worth": r.trios[0], "bound": r.trios[1], "hard": r.trios_hard, "there": r.trios_there / r.duo_trips.max(1), "born": r.born, "asks": r.trio_asks, "told": r.trio_told[0], "joined": r.trio_told[1], "looks": r.trio_looks, "cells": r.trio_cells, "kids": r.trio_kids, "needs": r.trio_needs, "no_slot": r.trio_waits[0], "no_page": r.trio_waits[1], "odd": r.trio_odd }, "tiles": { "settled": r.settled, "paths": r.paths, "led": [r.whys[0], r.whys[1], r.whys[2]], "trios": [r.whys[3], r.whys[4]] } }));
                 eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms, "start_ms": r.start_ms,
                     "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "deep": deep, "helped": r.helped, "forgot": r.forgot, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
                     "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));

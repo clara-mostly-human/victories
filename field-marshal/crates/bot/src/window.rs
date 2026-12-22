@@ -383,6 +383,11 @@ impl<'a> Window<'a> {
         Some(lost[1 - x] - lost[x])
     }
 
+    /// How far from where it is fighter `i` can be hit at the end of `k` ticks.
+    pub fn reach(look: &Look, i: usize, k: usize) -> i32 {
+        look.sides[i].hit[k.min(look.d)]
+    }
+
     /// The tiles of a shot's way that can matter in the ticks looked at, in one number; None: it
     /// can hit nobody.
     pub fn way(&self, s: &State, look: &Look, p: &victris_engine::state::Projectile) -> Option<(u64, u64)> {

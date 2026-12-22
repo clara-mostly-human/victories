@@ -31,7 +31,8 @@ struct GDuo {
     atomic_uint chain;      // 0: the CPU's; else the kids of games of three ticks that wait for it
     float2 cap;
     atomic_uint live;       // it is one of those, and not done
-    uint spare;
+    uint pic;               // the picture its key is of, plus one; 0: not known; bit 8: it is done, and
+                            // `v` and `cap` are what it is worth at least and at most (`duo_why`)
 };
 static_assert(sizeof(GDuo) == 4192, "GDuo");
 constant uint PART = 32;    // turns of a part
@@ -101,8 +102,10 @@ struct GKid {               // a position two ticks from the end met under one o
     int g;                  // the tick's gain that led to it
     uint trio;
     uint next, sib;         // the next that waits for the same game, of the same trio (number + 1)
+    uint at;                // where they stand there: ours, theirs, x and y in 8 bits each
+    uint pic;               // the picture its key is of
 };
-static_assert(sizeof(GKid) == 56, "GKid");
+static_assert(sizeof(GKid) == 64, "GKid");
 struct GAsk {               // a question about a kid
     uint kid, trio;
     uint at;                // side | line << 1 | turn << 8: the pair of turns that leads there
@@ -128,7 +131,10 @@ struct GTHead {
     uint births, fin;       // where those lists start
     atomic_uint n_want, n_jobs;   // (`twos.metal`)
     uint turn;
-    uint pad[5];
+    uint tiles;             // 0: shots are not settled by the tiles their move's answer rests on; else a
+                            // group with so many left or fewer is asked for one by one
+    atomic_uint why_not[4]; // moves whose tiles are not known: what they lead to is no game, it has no `GWhy`,
+                            // one that says too little
     uint at[1];             // the lists: trios to look at (twice), questions born, trios done
 };
 static_assert(sizeof(GTHead) == 132, "GTHead");
@@ -170,6 +176,70 @@ inline void answer(device GKid* kids, device GTrio* trios, device GTHead& h, uin
 // Bounds, kept like worths (`table_put`): one half written is none.
 inline void bounds_put(device ulong4* table, uint mask, ulong a, ulong b, ulong lo, ulong hi) {
     table[a & (ulong)mask] = ulong4(a ^ lo, b ^ rotl(hi, 17) ^ lo, lo, hi);
+}
+
+// What a game's answer rests on: it is worth at least `lo` and at most `hi` to us with any other shots
+// of ours in the air as long as they touch none of the tiles `on[0]` (where the other fighter is, in
+// each of the two ticks), and the same for theirs and `on[1]`. A tile is a bit, x and y each by 8, as
+// seen from where that fighter stands, in the picture of the key. Kept so that one half
+// written is none.
+struct GWhy {
+    ulong a, b;
+    float2 lo, hi;
+    ulong on[2][2];
+};
+static_assert(sizeof(GWhy) == 64, "GWhy");
+constant uint WHY_BITS = 21;
+inline Hsh why_mix(float2 lo, float2 hi, ulong o0, ulong o1, ulong o2, ulong o3) {
+    ulong l = as_type<ulong>(lo), h = as_type<ulong>(hi);
+    Hsh m;
+    m.a = l * 0x9E3779B97F4A7C15UL + rotl(h, 21) * 0xD6E8FEB86659FD93UL + rotl(o0 * 0xE7037ED1A0B428DBUL, 7) + rotl(o1 * 0x8EBC6AF09C88C6E3UL, 31) + rotl(o2 * 0x589965CC75374CC3UL, 45) + o3 * 0x1D8E4E27C47D124FUL;
+    m.b = h * 0xE7037ED1A0B428DBUL + rotl(l, 37) * 0x8EBC6AF09C88C6E3UL + rotl(o3 * 0x9E3779B97F4A7C15UL, 11) + rotl(o2 * 0xD6E8FEB86659FD93UL, 27) + rotl(o1 * 0x1D8E4E27C47D124FUL, 51) + o0 * 0x589965CC75374CC3UL;
+    m.a ^= m.a >> 29;
+    m.b ^= m.b >> 31;
+    return m;
+}
+inline bool why_get(device const GWhy* t, ulong a, ulong b, thread GWhy& w) {
+    w = t[a & ((1UL << WHY_BITS) - 1)];
+    Hsh m = why_mix(w.lo, w.hi, w.on[0][0], w.on[0][1], w.on[1][0], w.on[1][1]);
+    return (w.a ^ m.a) == a && (w.b ^ m.b) == b;
+}
+inline uint tile8(int x, int y) { return ((uint)y & 7) << 3 | ((uint)x & 7); }
+// A set of tiles seen from (x, y) in picture `pic`, and back.
+inline ulong seen_from(ulong m, int x, int y, int pic) {
+    if (m == ~0UL) return m;
+    ulong o = 0;
+    for (; m != 0; m &= m - 1) {
+        uint k = ctz(m);
+        int2 v = turned(pic, (int)(k & 7) - x, (int)(k >> 3) - y);
+        o |= 1UL << tile8(v.x, v.y);
+    }
+    return o;
+}
+inline ulong seen_at(ulong m, int x, int y, int pic) {
+    if (m == ~0UL) return m;
+    ulong o = 0;
+    for (; m != 0; m &= m - 1) {
+        uint k = ctz(m);
+        int2 v = turned_back(pic, (int)(k & 7), (int)(k >> 3));
+        o |= 1UL << tile8(v.x + x, v.y + y);
+    }
+    return o;
+}
+// The tiles of a last tick's answer (`tiles_put`) around the tile (x, y), x and y by 8. (`far`: it may
+// have been pushed.)
+inline ulong around8(uint m, int x, int y, bool far) {
+    if (m == TILES_ALL) return ~0UL;
+    ulong o = 0;
+    for (; m != 0; m &= m - 1) {
+        int k = (int)ctz(m), dx = k % 5 - 2, dy = k / 5 - 2;
+        for (int i = far ? -5 : 0; i <= (far ? 5 : 0); i += 5) {
+            for (int j = far ? -5 : 0; j <= (far ? 5 : 0); j += 5) {
+                if (iabs_(dx + i) <= 4 && iabs_(dy + j) <= 4) o |= 1UL << tile8(x + dx + i, y + dy + j);
+            }
+        }
+    }
+    return o;
 }
 
 inline uint take(device atomic_uint& n, uint k, uint most) {
@@ -394,6 +464,7 @@ kernel void duo_cells(device const uint* stands [[buffer(12)]],
                       device const GCell* outs [[buffer(20)]],
                       device const GDuo* duos [[buffer(21)]],
                       device dd* cells [[buffer(22)]],
+                      device uint* rests [[buffer(29)]],
                       uint gid [[thread_position_in_grid]]) {
     uint at = cell_line[gid];
     if (at == 0xFFFFFFFF) return;
@@ -409,8 +480,12 @@ kernel void duo_cells(device const uint* stands [[buffer(12)]],
         return;
     }
     uint e = ln.pad[0], i = gid - ln.first;
-    cells[duos[ln.node].page[(e >> 24) & 1][(e >> 25) & 31][i / PAGE] * PAGE + i % PAGE] = v;
+    uint to = duos[ln.node].page[(e >> 24) & 1][(e >> 25) & 31][i / PAGE] * PAGE + i % PAGE;
+    cells[to] = v;
+    rests[to] = (uint)(ushort)c.floor[0] | (uint)(ushort)c.floor[1] << 16;
 }
+
+constant uint BODIES8 = 64;
 
 // The last ticks that are left are the CPU's.
 kernel void duo_help(device const GState* miss_states [[buffer(4)]],
@@ -683,11 +758,16 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
             table_put(near_table, lim[1], d.other[0], d.other[1], dd_bits(dd_neg(v)), 0, 0);
         }
     }
+    if (!hard && d.pic != 0) {
+        d.pic |= 256;
+        d.cap = f2(most[0]);
+        d.v = f2(dd_neg(most[1]));
+    }
     uint chain = atomic_load_explicit(&d.chain, memory_order_relaxed);
     if (chain != 0) {
         // (one that games of three ticks here asked for: they are told, and its place is free)
         if (bound) bounds_put(bounds, th.bounds_mask, d.key[0], d.key[1], o.lo, o.hi);
-        dd v = dd{d.v.x, d.v.y};
+        dd v = dd_from(o.v);
         answer(kids, trios, th, chain, bound ? dd_neg(most[1]) : v, bound ? most[0] : v, v.h, hard, uint2(o.top[0], o.top[1]));
         atomic_store_explicit(&d.live, 0, memory_order_relaxed);
         slots.at[atomic_fetch_add_explicit(&slots.n, 1, memory_order_relaxed)] = node;
@@ -696,6 +776,128 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
         return;
     }
     done[atomic_fetch_add_explicit(&head.n_done, 1, memory_order_relaxed)] = o;
+}
+
+// The most fighter `z` can take from the other in `r` ticks, all it can still fire and more shots in the
+// air (`hits`) with it, about: with more hp than that the game does not end.
+inline int all_harm(constant GRules& R, device const GState& s, uint z, int r) {
+    int m = 0;
+    for (int k = 0; k < R.n_attacks; k++) {
+        int hurt = R.atk_damage[k] + (R.atk_kind[k] == K_BURST ? R.wall_slam_damage + R.fighter_collision_damage : 0);
+        m += hurt * (1 + (r - 1) / imax_(R.atk_cooldown[k], 1));
+    }
+    for (int k = 0; k < s.n_proj; k++) m += s.p[k].owner == (int)z ? s.p[k].damage : 0;
+    for (int k = 0; k < s.n_areas; k++) m += s.a[k].owner == (int)z ? s.a[k].damage : 0;
+    m += R.fighter_collision_damage + (R.gun >= 0 ? R.hits * R.atk_damage[R.gun] : 0);
+    if (R.pickups_on && R.has_power) m = (m * R.power_num + R.power_den - 1) / R.power_den;
+    return m + r * (R.z_dbase + R.z_dstep * ((s.f[1 - z].ticks_outside + r) / imax_(R.z_dstep_ticks, 1)));
+}
+
+// What the answers of the round's games rest on: the tiles the other is on, by the turns it is held with,
+// when the side whose worth is held down plays any of its moves. (It has a shot more in the air then, and
+// cannot fire another: `GRules::hits` is for solves so long that it can.)
+kernel void duo_why(constant GRules* worlds [[buffer(0)]],
+                    device const uint* ready [[buffer(7)]],
+                    device GWhy* whys [[buffer(8)]],
+                    device const GNode* nodes [[buffer(16)]],
+                    device const uint* codes [[buffer(17)]],
+                    device GDuo* duos [[buffer(21)]],
+                    device const dd* cells [[buffer(22)]],
+                    device Trip& n [[buffer(26)]],
+                    device const GState* states [[buffer(28)]],
+                    device const uint* rests [[buffer(29)]],
+                    uint gid [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint bare[BODIES8];
+    if (gid >= atomic_load_explicit(&n.n_ready, memory_order_relaxed)) return;
+    uint node = ready[gid];
+    device GDuo& d = duos[node];
+    uint pic = simd_broadcast_first(d.pic);
+    if (pic < 256) return;
+    device const GNode& q = nodes[node];
+    uint x = (q.world_x >> 8) & 1;
+    constant GRules& R = worlds[q.world_x & 127];
+    ulong all[2][2] = {{~0UL, ~0UL}, {~0UL, ~0UL}};
+    for (uint z = 0; z < 2; z++) {
+        uint o = 1 - z, k = d.n_mix[o], many = q.n[z], nb = q.nb[z];
+        if (k > (uint)DS || nb > BODIES8) continue;
+        device const uint* list = codes + q.codes[z];
+        device const uint* body = list + many;
+        for (uint b = lane; b < BODIES8; b += 32) bare[b] = NONE;
+        all_see();
+        for (uint i = lane; i < many; i += 32) {
+            // (a turn that is its body alone)
+            if (list[i] == body[many + body[i]]) bare[body[i]] = i;
+        }
+        all_see();
+        dd top = dd_add(z == 0 ? dd2(d.cap) : dd_neg(dd2(d.v)), dd_of(1e-9f));
+        // (a turn so bad that one hit more does not make up for it does not matter, as long as that
+        // does not end the game)
+        uint me = z == 0 ? x : 1 - x;
+        // (can its repulsor push the other in the last tick?)
+        bool far = false;
+        for (int a = 0; a < R.n_attacks; a++) far = far || (R.atk_kind[a] == K_BURST && states[node].f[me].cd_attack[a] < 2);
+        bool lives = R.gun >= 0 && states[node].f[1 - me].hp > all_harm(R, states[node], me, 2);
+        dd need = dd_add(top, dd_of(lives ? -(float)(R.hits * shot_damage(R, R.gun, true)) : -FAR));
+        ulong sum[2] = {0, 0};
+        for (uint b = lane; b < nb; b += 32) {
+            if (bare[b] == NONE) {
+                sum[0] = sum[1] = ~0UL;
+                continue;
+            }
+            dd s = dd_of(0);
+            for (uint j = 0; j < k; j++) {
+                dd v = cell_of(d, cells, o, d.mix[o][j], bare[b]);
+                s = dd_add(s, dd_mul(dd2(d.odds[o][j]), z == 0 ? v : dd_neg(v)));
+            }
+            if (!dd_lt(need, s)) continue;
+            // (what is left up to the bound covers a hit against some of the turns: first those with tiles that
+            // are not known)
+            float left = dd_add(top, dd_neg(s)).h - 1e-5f;
+            for (uint go = 0; go < 2; go++) {
+                for (uint j = 0; j < k; j++) {
+                    uint l = d.mix[o][j], w = rests[d.page[o][l][bare[b] / PAGE] * PAGE + bare[b] % PAGE];
+                    if (((w & TILES_ALL) == TILES_ALL) != (go == 0)) continue;
+                    float hit = d.odds[o][j].x * -(need.h - top.h);
+                    if (hit <= left) {
+                        left -= hit;
+                        continue;
+                    }
+                    int px = (int)(w >> 25) & 7, py = (int)(w >> 28) & 7;
+                    sum[0] |= (w >> 31) != 0 ? 1UL << tile8(px, py) : 0;
+                    sum[1] |= around8(w & TILES_ALL, px, py, far);
+                }
+            }
+        }
+        for (uint t = 0; t < 2; t++) all[z][t] = (ulong)simd_or((uint)sum[t]) | (ulong)simd_or((uint)(sum[t] >> 32)) << 32;
+        all_see();
+    }
+    if (lane != 0) return;
+    d.pic = 0;
+    GWhy w;
+    w.lo = d.v;
+    w.hi = d.cap;
+    for (uint z = 0; z < 2; z++) {
+        device const GFighter& f = states[node].f[z == 0 ? 1 - x : x];
+        for (uint t = 0; t < 2; t++) w.on[z][t] = seen_from(all[z][t], f.px, f.py, (int)(pic & 255) - 1);
+    }
+    // (what is there and says more to a side stays)
+    GWhy y;
+    if (why_get(whys, d.key[0], d.key[1], y)) {
+        for (uint z = 0; z < 2; z++) {
+            dd was = z == 0 ? dd2(y.hi) : dd_neg(dd2(y.lo)), now = z == 0 ? dd2(w.hi) : dd_neg(dd2(w.lo));
+            bool had = y.on[z][0] != ~0UL && y.on[z][1] != ~0UL, has = w.on[z][0] != ~0UL && w.on[z][1] != ~0UL;
+            uint many = popcount(y.on[z][0]) + popcount(y.on[z][1]), few = popcount(w.on[z][0]) + popcount(w.on[z][1]);
+            if (had != has ? !had : dd_lt(now, was) || (!dd_lt(was, now) && few <= many)) continue;
+            if (z == 0) w.hi = y.hi; else w.lo = y.lo;
+            w.on[z][0] = y.on[z][0];
+            w.on[z][1] = y.on[z][1];
+        }
+    }
+    Hsh m = why_mix(w.lo, w.hi, w.on[0][0], w.on[0][1], w.on[1][0], w.on[1][1]);
+    w.a = d.key[0] ^ m.a;
+    w.b = d.key[1] ^ m.b;
+    whys[d.key[0] & ((1UL << WHY_BITS) - 1)] = w;
 }
 
 kernel void duo_end(device GHead& head [[buffer(11)]],

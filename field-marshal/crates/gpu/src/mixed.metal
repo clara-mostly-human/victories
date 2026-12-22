@@ -250,10 +250,44 @@ inline int tick_gain(thread const Last& l, uint i, uint j) {
     return imax_(us, 0) - imax_(them, 0);
 }
 
+// The tiles a mix of side `z` (turns `on`, `odds`) is on, as `tiles_put` has them, where a hit there could give
+// the other side more than `most`: against each of its bodies the mix comes to so much, what is left up to `most`
+// covers a hit against some of the turns, and for the others the tile counts. (All lanes.)
+template <int K>
+inline uint tiles_mixed(thread const Last& l, uint z, thread const uint* on, thread const float* odds, int k, device const GBody* bodies, int2 from, float most, int hits, uint lane) {
+    device const GGame& q = *l.q;
+    uint m = 0;
+    for (uint a = lane; a < q.nb[1 - z]; a += 32) {
+        float s = 0;
+        for (int go = 0; go < 2; go++) {
+            float left = most - s;
+            for (int j = 0; j < k; j++) {
+                if (odds[j] <= 0) continue;
+                uint b = l.turns[q.turns[z] + on[j]].body;
+                device const GEnd& end = l.ends[q.ends + (z == 0 ? b * q.nb[1] + a : a * q.nb[1] + b)];
+                if (go == 0) {
+                    int own = end.hp[1 - z];
+                    if ((l.hits[q.first[z] + on[j]][a >> 5] >> (a & 31)) & 1) own -= l.hurt[(end.powered >> z) & 1];
+                    s += odds[j] * (float)(imax_(own, 0) - imax_(end.hp[z], 0));
+                    continue;
+                }
+                float hit = odds[j] * (float)(hits * l.hurt[(end.powered >> (1 - z)) & 1]);
+                if (bodies[q.bodies[z] + b].dash) continue;
+                if (hit <= left) {
+                    left -= hit;
+                } else {
+                    m |= tiles_put((int)end.at[2 * z] - from.x, (int)end.at[2 * z + 1] - from.y);
+                }
+            }
+        }
+    }
+    return simd_or(m);
+}
+
 // Grows the game from the turns in play until neither side has a turn that does better by
 // `gap`: 0 done, 1 a small game failed, 2 there are too many turns, 3 it goes on for too long.
 template <int K, typename N>
-inline int grow(thread const Last& l, device const int* worst, threadgroup Room<K, N>& w, thread uint (&on)[2][K], thread int* k, thread N& v, float gap, uint lane) {
+inline int grow(thread const Last& l, device const int* worst, threadgroup Room<K, N>& w, thread uint (&on)[2][K], thread int* k, thread N& v, float gap, thread float (&odds)[2][K], uint lane) {
     N x[K], y[K];
     for (int go = 0; go < 2 * K + 20; go++) {
         for (int c = (int)lane; c < k[0] * k[1]; c += 32) w.m[c] = num<N>(tick_gain(l, on[0][c / k[1]], on[1][c % k[1]]));
@@ -293,7 +327,13 @@ inline int grow(thread const Last& l, device const int* worst, threadgroup Room<
             }
         }
         if (full) return 2;
-        if (!more) return 0;
+        if (!more) {
+            // (how often each turn is played)
+            for (int z = 0; z < 2; z++) {
+                for (int j = 0; j < K; j++) odds[z][j] = j < had[z] ? hi(z == 0 ? x[j] : y[j]) : 0;
+            }
+            return 0;
+        }
     }
     return 3;
 }
@@ -301,7 +341,9 @@ inline int grow(thread const Last& l, device const int* worst, threadgroup Room<
 // (`worst`: what each turn holds against every answer, from `last_bounds`; the smallest number
 // for a turn that is none)
 kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
+                       device const GState* states [[buffer(4)]],
                        device const GGame* games [[buffer(7)]],
+                       device const GBody* bodies [[buffer(8)]],
                        device const GTurn* turns [[buffer(9)]],
                        device const GEnd* ends [[buffer(11)]],
                        device const uint2* hits [[buffer(12)]],
@@ -345,19 +387,33 @@ kernel void ones_mixed(constant GRules* worlds [[buffer(0)]],
     }
     // (in floats until they find no better turn, then in pairs)
     float rv;
-    grow<MK, float>(l, worst, rough, on, k, rv, 1e-2f, lane);
+    float odds[2][MK];
+    grow<MK, float>(l, worst, rough, on, k, rv, 1e-2f, odds, lane);
     dd v;
-    int why = grow<MK, dd>(l, worst, exact, on, k, v, 1e-7f, lane);
-    if (lane != 0) return;
+    int why = grow<MK, dd>(l, worst, exact, on, k, v, 1e-7f, odds, lane);
     if (why != 0) {
-        r.val = (short)why;
+        if (lane == 0) r.val = (short)why;
         return;
     }
+    uint2 rests = uint2(r.o[0] == 0 ? TILES_ALL : TILES_ASK);
+    if (r.o[0] == 0) {
+        uint x = (q.world_x >> 8) & 1;
+        // (what the other gets, as a lead, and a bit)
+        for (uint z = 0; z < 2; z++) {
+            device const GFighter& f = states[q.state].f[z == 0 ? x : 1 - x];
+            uint m = tiles_mixed<MK>(l, z, on[z], odds[z], k[z], bodies, int2(f.px, f.py), (z == 0 ? -v.h : v.h) - 1e-3f, R.hits, lane);
+            rests[z] = tiles_turned(m, (int)(r.o[1] >> 60) & 7, false);
+        }
+    }
+    if (lane != 0) return;
     v = dd_add(v, dd_of(-r.here));
     int lo = atomic_load_explicit(&bounds[g].floor, memory_order_relaxed) - r.here, hi = r.here - atomic_load_explicit(&bounds[g].ceiling, memory_order_relaxed);
     r.side[0] = dd_bits(v);
     r.side[1] = (ulong)(uint)lo << 32 | (ulong)(uint)hi;
     r.what = M_DONE;
-    table_put(last_table, lim[0], r.k[0], r.k[1], dd_bits(v), lo, hi);
-    if (r.o[0] != 0) table_put(last_table, lim[0], r.o[0], r.o[1], dd_bits(dd_neg(v)), hi, lo);
+    if (r.o[0] == 0) {
+        r.o[1] = (r.o[1] & 0xF000000000000000UL) | (ulong)rests.x | (ulong)rests.y << 25;
+    }
+    last_put(last_table, lim[0], r.k[0], r.k[1], dd_bits(v), lo, hi, rests);
+    if (r.o[0] != 0) last_put(last_table, lim[0], r.o[0], r.o[1], dd_bits(dd_neg(v)), hi, lo, rests);
 }

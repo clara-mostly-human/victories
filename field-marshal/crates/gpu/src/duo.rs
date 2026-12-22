@@ -3,7 +3,7 @@
 
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
-use crate::trio::In3;
+use crate::trio::{places, In3};
 use crate::{flown_on, GState, GWay, GP};
 use victris_engine::{Engine, State};
 
@@ -21,6 +21,10 @@ const D_HELP: i32 = 59;
 const D_READY: i32 = 60;
 const D_AGAIN: i32 = 61;
 const D_PARTS: i32 = 62;
+/// next to the cells: on which tiles the one whose line it is stands; and what answers rest on (`duo_why`)
+const D_RESTS: i32 = 88;
+pub(crate) const D_WHYS: i32 = 90;
+const WHY_BITS: u32 = 21;
 /// parts of lists gone over in a round
 const CAP_PARTS: usize = 1 << 18;
 const TURNS: usize = 32;
@@ -52,7 +56,7 @@ pub(crate) struct GDuo {
     chain: u32,
     cap: [f32; 2],
     pub(crate) live: u32,
-    spare: u32,
+    pic: u32,
 }
 const _: () = assert!(std::mem::size_of::<GDuo>() == 4192);
 
@@ -158,13 +162,63 @@ pub struct DuosBack<'a> {
     pub again: &'a [u32],
 }
 
+/// What the answer of a game of two ticks rests on (`GWhy` in duo.metal): as `trio::Why3`, but seen from where
+/// the fighter stands, in the picture of the key.
+#[derive(Clone, Copy, Debug)]
+pub struct Why2 {
+    pub lo: f64,
+    pub hi: f64,
+    pub on: [[u64; 2]; 2],
+}
+fn why_mix(q: &[u64; 8]) -> [u64; 2] {
+    let (l, h, o) = (q[2], q[3], &q[4..]);
+    let m = |v: u64, k: u64| v.wrapping_mul(k);
+    let mut a = m(l, 0x9E3779B97F4A7C15).wrapping_add(m(h.rotate_left(21), 0xD6E8FEB86659FD93)).wrapping_add(m(o[0], 0xE7037ED1A0B428DB).rotate_left(7)).wrapping_add(m(o[1], 0x8EBC6AF09C88C6E3).rotate_left(31)).wrapping_add(m(o[2], 0x589965CC75374CC3).rotate_left(45)).wrapping_add(m(o[3], 0x1D8E4E27C47D124F));
+    let mut b = m(h, 0xE7037ED1A0B428DB).wrapping_add(m(l.rotate_left(37), 0x8EBC6AF09C88C6E3)).wrapping_add(m(o[3], 0x9E3779B97F4A7C15).rotate_left(11)).wrapping_add(m(o[2], 0xD6E8FEB86659FD93).rotate_left(27)).wrapping_add(m(o[1], 0x1D8E4E27C47D124F).rotate_left(51)).wrapping_add(m(o[0], 0x589965CC75374CC3));
+    a ^= a >> 29;
+    b ^= b >> 31;
+    [a, b]
+}
+
 impl LastGpu {
+    /// What the answer of the game of two ticks with this key rests on. (It may be written at this moment: one
+    /// half written is none.)
+    pub fn why_two(&self, key: u128) -> Option<Why2> {
+        let at = (key >> 64) as usize & ((1 << WHY_BITS) - 1);
+        let q = &self.buf_of::<[u64; 8]>(0, D_WHYS, 1 << WHY_BITS)[at];
+        // SAFETY: eight words of the table
+        let q: [u64; 8] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile(&q[i]) });
+        let m = why_mix(&q);
+        let num = |w: u64| f32::from_bits(w as u32) as f64 + f32::from_bits((w >> 32) as u32) as f64;
+        (q[0] ^ m[0] == (key >> 64) as u64 && q[1] ^ m[1] == key as u64).then(|| Why2 { lo: num(q[2]), hi: num(q[3]), on: [[q[4], q[5]], [q[6], q[7]]] })
+    }
+
+    /// Of the games there: how many have such answers, by side and which of their two ticks are not known.
+    pub fn whys_two(&self) -> [[u64; 4]; 2] {
+        let mut n = [[0; 4]; 2];
+        let mut h = [[0u32; 65]; 4];
+        for q in self.buf_of::<[u64; 8]>(0, D_WHYS, 1 << WHY_BITS).iter().filter(|q| **q != [0; 8]) {
+            let num = |w: u64| f32::from_bits(w as u32) as f64;
+            for z in 0..2 {
+                if [num(q[3]), -num(q[2])][z] < 500.0 {
+                    h[2 * z][q[4 + 2 * z].count_ones() as usize] += 1;
+                    h[2 * z + 1][q[5 + 2 * z].count_ones() as usize] += 1;
+                    n[z][(q[4 + 2 * z] == !0) as usize + 2 * (q[5 + 2 * z] == !0) as usize] += 1;
+                }
+            }
+        }
+        eprintln!("tiles by number {h:?}");
+        n
+    }
+
     /// Room for so many games at a time (nodes under `nodes`), with `pages` pages of cells.
     pub fn duo_room(&mut self, nodes: usize, pages: usize) {
         assert!(nodes <= 1 << 24);
         self.n_duos = nodes;
         self.buf_of::<GDuo>(0, D_DUOS, nodes);
         self.buf_of::<[f32; 2]>(0, D_CELLS, pages * PAGE);
+        self.buf_of::<u32>(0, D_RESTS, pages * PAGE);
+        self.buf_of::<[u64; 8]>(0, D_WHYS, 1 << WHY_BITS);
         let pool = self.buf_of::<u32>(0, D_POOL, 16 + pages);
         pool[0] = pages as u32;
         pool[16..].iter_mut().zip(0..).for_each(|(p, k)| *p = k);
@@ -174,14 +228,15 @@ impl LastGpu {
     }
 
     /// The fingerprints the worth of node `n` is kept under, the turns to start with, as codes,
-    /// and what is asked: its worth, or whether it is more than so much to a side.
-    pub fn put_duo(&mut self, n: u32, key: u128, other: u128, start: [u32; 2], cap: Option<(u8, f64)>) {
+    /// and what is asked: its worth, or whether it is more than so much to a side. `pic`: which picture (`SYMS`)
+    /// its key is of.
+    pub fn put_duo(&mut self, n: u32, key: u128, other: u128, start: [u32; 2], cap: Option<(u8, f64)>, pic: Option<u32>) {
         let two = |k: u128| [(k >> 64) as u64, k as u64];
         let d = &mut self.buf_of::<GDuo>(0, D_DUOS, n as usize + 1)[n as usize];
         (d.key, d.other) = (two(key), two(other));
         (d.on[0][0], d.on[1][0]) = (start[0], start[1]);
         (d.goal, d.cap) = asked(cap);
-        (d.chain, d.live) = (0, 0);
+        (d.chain, d.live, d.pic) = (0, 0, pic.map_or(0, |p| p + 1));
     }
 
     /// Plays `rounds` rounds of the games that are here, with those of `what` (nodes with `NEW`,
@@ -209,7 +264,7 @@ impl LastGpu {
         self.buf_of::<Miss>(slot, B_MISSES, most);
         self.buf_of::<GState>(slot, B_MISS_STATES, most);
         self.buf_of::<GWay>(slot, B_MISS_FLIGHTS, most * GP);
-        self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, 0]);
+        self.buf_of::<u32>(slot, B_LIM, 5).copy_from_slice(&[masks[0], masks[1], most as u32, 0, self.tiles as u32]);
         let count = self.buf_of::<u32>(slot, B_COUNT, 96);
         count.fill(0);
         count[53] = cells as u32;
@@ -250,6 +305,7 @@ impl LastGpu {
             runs.extend(&chain);
             runs.extend(&plain);
             runs.extend(ours(now, next));
+            runs.extend(places(&[(29, D_RESTS)]));
             #[rustfmt::skip]
             runs.extend([
                 kernel("duo_cells"), told(63), kernel("duo_help"), as_told(36), kernel("duo_count"), told(57),
@@ -258,6 +314,8 @@ impl LastGpu {
             ]);
             runs.extend(self.duo_goes());
             runs.extend([kernel("duo_go"), told(69)]);
+            runs.extend(places(&[(8, D_WHYS)]));
+            runs.extend([kernel("duo_why"), told(77)]);
             if longer.is_some() {
                 runs.extend(&plain);
                 runs.extend(self.trio_round(k, next, &plain));

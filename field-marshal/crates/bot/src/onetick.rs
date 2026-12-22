@@ -489,6 +489,21 @@ const OFF: P = [-1000, -1000];
 pub struct Cache {
     slots: Pages,
     mask: usize,
+    /// a table of last ticks: its floors are kept short, next to the tiles the answer rests on
+    /// (`last_put` in `ones.metal`)
+    ones: bool,
+}
+
+/// What a last tick's floors are kept as, a side in 7 bits, and that it is not known on which tiles
+/// the answer rests (25 bits a side, all of them set). One that does not fit is `UNSAID`.
+const NO_TILES: u64 = !0 << 14;
+const UNSAID: i32 = -64;
+fn short_floors(f: [i32; 2]) -> u64 {
+    let q = |v: i32| (if v.abs() < 64 { v } else { UNSAID }) as u64 & 127;
+    q(f[0]) << 7 | q(f[1])
+}
+fn long_floors(l: u64) -> [i32; 2] {
+    [((l << 50) as i64 >> 57) as i32, ((l << 57) as i64 >> 57) as i32]
 }
 
 /// Slots in whole pages of memory, so that the GPU can read them where they are.
@@ -533,7 +548,12 @@ impl Cache {
     /// `1 << bits` slots of 32 bytes.
     pub fn new(bits: u32) -> Cache {
         let n = 1usize << bits;
-        Cache { slots: Pages::new(n), mask: n - 1 }
+        Cache { slots: Pages::new(n), mask: n - 1, ones: false }
+    }
+
+    /// The same for last ticks, as the GPU keeps them too.
+    pub fn new_ones(bits: u32) -> Cache {
+        Cache { ones: true, ..Cache::new(bits) }
     }
 
     /// This key is about to be looked up.
@@ -554,12 +574,16 @@ impl Cache {
         if a ^ v != (k >> 64) as u64 || b ^ l.rotate_left(17) ^ v != k as u64 {
             return None;
         }
+        if self.ones {
+            let floor = long_floors(l);
+            return (floor[0] != UNSAID && floor[1] != UNSAID).then_some(Worth { v: f64::from_bits(v), floor });
+        }
         Some(Worth { v: f64::from_bits(v), floor: [(l >> 32) as i32, l as i32] })
     }
 
     pub fn put(&self, k: u128, w: Worth) {
         let s = &self.slots[(k >> 64) as usize & self.mask];
-        let (v, l) = (w.v.to_bits(), (w.floor[0] as u32 as u64) << 32 | w.floor[1] as u32 as u64);
+        let (v, l) = (w.v.to_bits(), if self.ones { short_floors(w.floor) | NO_TILES } else { (w.floor[0] as u32 as u64) << 32 | w.floor[1] as u32 as u64 });
         s[0].store((k >> 64) as u64 ^ v, Relaxed);
         s[1].store(k as u64 ^ l.rotate_left(17) ^ v, Relaxed);
         s[2].store(v, Relaxed);
@@ -893,6 +917,14 @@ pub(crate) mod tests {
         // a slot taken by another game gives nothing, never the other's answer
         let held = (1..3000).filter(|i| c.get(key(*i)).map(|g| assert_eq!(g, w(*i))).is_some()).count();
         assert!(held <= 1024 && held > 500, "{held}");
+        // one of last ticks
+        let c = Cache::new_ones(10);
+        for f in [[0, 0], [63, -63], [-1, 1], [5, -40]] {
+            c.put(key(7), Worth { v: 0.25, floor: f });
+            assert_eq!(c.get(key(7)), Some(Worth { v: 0.25, floor: f }));
+        }
+        c.put(key(7), Worth { v: 0.25, floor: [64, 0] });
+        assert_eq!(c.get(key(7)), None);
     }
 }
 

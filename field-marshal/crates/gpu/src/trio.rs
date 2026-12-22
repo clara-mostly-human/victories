@@ -3,7 +3,7 @@
 //! the GPU itself, in numbers for positions that are set aside for that; the lists of turns they
 //! need and the GPU does not have are asked for.
 
-use crate::duo::{asked, two, Done, GDuo, D_DUOS, D_HEAD};
+use crate::duo::{asked, two, Done, GDuo, D_DUOS, D_HEAD, D_WHYS};
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
 use crate::twos::{Made, T_WANT};
@@ -28,6 +28,7 @@ const T_OUT: i32 = 78;
 const T_DONE: i32 = 79;
 const T_NEEDS: i32 = 80;
 const T_OF: i32 = 81;
+const T_WHYS: i32 = 91;
 
 const TURNS: usize = 32;
 const PAGES: usize = 12;
@@ -136,7 +137,7 @@ pub struct Out {
     /// many could not be made
     pub codes: u32,
     pub codes_end: u32,
-    n_made: u32,
+    pub n_made: u32,
     pub no_list: u32,
     pad: [u32; 4],
 }
@@ -147,6 +148,19 @@ pub struct TriosBack<'a> {
     pub done: &'a [Done],
     pub needs: &'a [Need],
     pub made: &'a [Made],
+    /// what the answers rest on, by the games' numbers (those that are done)
+    pub whys: &'a [Why3],
+}
+
+/// What the answer of a game of three ticks rests on: it is worth no more than `hi` to us with any other
+/// shot of ours in the air as long as that touches none of the tiles `on[0]` (where the other is, in each of
+/// the ticks: x and y by 8, a bit each), no less than `lo` with one of theirs and `on[1]`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Why3 {
+    pub on: [[u64; 3]; 2],
+    pub lo: [f32; 2],
+    pub hi: [f32; 2],
 }
 
 /// All that is asked of a game of three ticks, and what is known of it.
@@ -162,8 +176,9 @@ pub struct Trio {
     pub lo: f64,
     pub hi: f64,
     pub near: f64,
-    /// the most a shot of a side adds to its move, where that is sure
+    /// the most a shot of a side adds to its move, where that is sure, and the most a hit more does
     pub worth: [Option<f64>; 2],
+    pub hit: [Option<f64>; 2],
     /// the turns to start the games under it with
     pub under: [u32; 2],
 }
@@ -171,7 +186,7 @@ pub struct Trio {
 impl LastGpu {
     /// Room for so many games of three ticks at a time. `born`: numbers of positions the GPU can
     /// use for the games under them. `slack`, `trust`, `asks`: as in `marshal::mill::Plan`.
-    pub fn trio_room(&mut self, trios: usize, born: &[u32], slack: f32, trust: f32, asks: u32) {
+    pub fn trio_room(&mut self, trios: usize, born: &[u32], slack: f32, trust: f32, asks: u32, tiles: u32) {
         (self.n_trios, self.n_born) = (trios, born.len());
         let free = |g: &mut LastGpu, which: i32, n: usize| {
             let l = g.buf_of::<u32>(0, which, 16 + n);
@@ -179,7 +194,7 @@ impl LastGpu {
             l[16..].iter_mut().zip(0..).for_each(|(p, k)| *p = k);
         };
         self.buf_of::<GTrio>(0, T_TRIOS, trios);
-        self.buf_of::<[u32; 14]>(0, T_KIDS, KIDS * trios);
+        self.buf_of::<[u32; 16]>(0, T_KIDS, KIDS * trios);
         self.buf_of::<[f32; 2]>(0, T_CELLS, PAGES_EACH * trios * PAGE);
         free(self, T_POOL, PAGES_EACH * trios);
         free(self, T_SPARE, KIDS * trios);
@@ -189,6 +204,7 @@ impl LastGpu {
         let fin = births + CAP_ASK + MORE;
         let h = self.buf_of::<u32>(0, T_HEAD, HEAD + fin + trios);
         h[..HEAD].fill(0);
+        h[27] = tiles;
         h[13..24].copy_from_slice(&[trios as u32, CAP_ASK as u32, CAP_PART as u32, asks, (1 << FLIGHT_BITS) - 1, (1 << BOUND_BITS) - 1, (1 << LIST_BITS) - 1, slack.to_bits(), trust.to_bits(), births as u32, fin as u32]);
         self.buf_of::<u32>(0, T_NOW, 16 + 4 * (CAP_PART + MORE))[0] = 0;
         self.buf_of::<u32>(0, T_NEXT, 16 + 4 * (CAP_PART + MORE))[0] = 0;
@@ -208,7 +224,7 @@ impl LastGpu {
         d.node = t.node;
         (d.goal, d.cap) = asked(t.cap);
         (d.lo, d.hi, d.near) = (two(t.lo), two(t.hi), two(t.near));
-        d.worth = t.worth.map(|w| two(w.unwrap_or(FAR)));
+        d.worth = [0, 1].map(|z| [t.worth[z].unwrap_or(FAR) as f32, t.hit[z].unwrap_or(FAR) as f32]);
         d.under = t.under;
     }
 
@@ -250,6 +266,7 @@ impl LastGpu {
         self.twos_go(slot);
         self.buf_of::<Done>(slot, T_DONE, self.n_trios);
         self.buf_of::<Need>(slot, T_NEEDS, self.n_born);
+        self.buf_of::<Why3>(slot, T_WHYS, self.n_trios);
         self.buf_of::<[u32; 4]>(slot, T_OF, CAP_PART + MORE);
         let mut runs = places(&[(8, T_IN), (12, T_SLOTS), (18, T_TRIOS), (19, T_KIDS), (20, T_HEAD)]);
         runs.extend([kernel("trio_in"), l.len() as u32]);
@@ -284,7 +301,7 @@ impl LastGpu {
         runs.extend([kernel("trio_count"), told(57)]);
         runs.extend(places(&[(9, T_OUT)]));
         runs.extend([kernel("trio_ready"), 1]);
-        runs.extend(places(&[(6, T_DONE), (10, T_ASKS), (18, T_TRIOS), (19, T_KIDS), (23, T_POOL)]));
+        runs.extend(places(&[(6, T_DONE), (10, T_ASKS), (13, D_WHYS), (14, T_WHYS), (18, T_TRIOS), (19, T_KIDS), (23, T_POOL), (24, B_LEGS)]));
         runs.extend([kernel("trio_pass"), told(77), kernel("trio_wanted"), 1]);
         runs.extend(places(&[(24, T_SPARE)]));
         runs.extend([kernel("trio_free"), told(69)]);
@@ -300,9 +317,13 @@ impl LastGpu {
         runs
     }
 
+    /// Moves whose tiles are not known, by why (`GTHead`).
+    pub fn why_not(&self) -> [u32; 4] {
+        self.buf_of::<u32>(0, T_HEAD, HEAD)[HEAD - 4..].try_into().unwrap()
+    }
     pub fn trios_back(&self, slot: usize) -> TriosBack<'_> {
         let out = self.buf_of::<Out>(slot, T_OUT, 1)[0];
-        TriosBack { out, done: self.buf_of(slot, T_DONE, out.n_done as usize), needs: self.buf_of(slot, T_NEEDS, out.n_need as usize), made: self.twos_made(slot, out.n_made as usize) }
+        TriosBack { out, done: self.buf_of(slot, T_DONE, out.n_done as usize), needs: self.buf_of(slot, T_NEEDS, out.n_need as usize), made: self.twos_made(slot, out.n_made as usize), whys: self.buf_of(slot, T_WHYS, self.n_trios) }
     }
 
     /// What nobody has, while nothing is on its way: pages, kids, numbers for positions. (All of
