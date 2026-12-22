@@ -512,6 +512,8 @@ pub struct Playbook {
     /// the solved ticks after the root's are played as solved, by both, with up to so many turns each
     /// that are equally good (`guide::How::line`; true is 1)
     pub store_guide_line: u32,
+    /// bursts that land after the ticks solved are allowed for (`guide::How::ahead`)
+    pub store_guide_ahead: bool,
     /// where the solver's answers of a move and the positions the search spent most lines on are
     /// written, a line each ("": nowhere; `gather`)
     pub store_found: String,
@@ -771,6 +773,7 @@ impl Default for Playbook {
             store_guide_hp: 2.0,
             store_guide_lines: 32,
             store_guide_line: 0,
+            store_guide_ahead: false,
             store_found: String::new(),
             store_busy: String::new(),
             store_searched: String::new(),
@@ -995,6 +998,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_guide_line").and_then(|x| x.as_u64().or(x.as_bool().map(u64::from))) {
             p.store_guide_line = x as u32;
+        }
+        if let Some(x) = v.get("store_guide_ahead").and_then(Value::as_bool) {
+            p.store_guide_ahead = x;
         }
         if let Some(x) = v.get("store_guide_hp").and_then(Value::as_f64) {
             p.store_guide_hp = x.max(0.0);
@@ -2466,7 +2472,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide + 1).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
                 let among = crate::solvedplay::among();
-                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, shelf, started, end };
+                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, shelf, started, end };
                 let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, how);
                 search.guide(b.guide.clone());
                 b

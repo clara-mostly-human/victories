@@ -381,7 +381,10 @@ pub mod solver {
         /// more than the margin after all. None: not finished in time.
         /// `before`: the word on the same turns over a tick less. What it ruled out stays out and
         /// the answers it found stay, so that only the turns left are asked about.
-        pub fn judge(&mut self, d: u32, v: f64, lists: [&[RawTurn]; 2], margin: f64, before: Option<&[Judged; 2]>) -> Option<[Judged; 2]> {
+        /// With `ahead` a turn may give up as much more as the bursts can do that land after the `d`
+        /// ticks: those in the air, and its own when it throws one. What they bring is not in the worth.
+        pub fn judge(&mut self, d: u32, v: f64, lists: [&[RawTurn]; 2], margin: f64, ahead: bool, before: Option<&[Judged; 2]>) -> Option<[Judged; 2]> {
+            let late_hp = if ahead { landing(&self.s, d) } else { 0 };
             let (c, s) = (&mut self.c, self.s);
             c.depth = d;
             let node = c.memo.get(&key(&s, d))?;
@@ -422,7 +425,8 @@ pub mod solver {
                     }
                     let on: Vec<(f64, usize, usize)> = mix.iter().map(|(w, a)| if z == 0 { (*w, *q, *a) } else { (*w, *a, *q) }).collect();
                     let mut rests = [Why::of(d), Why::of(d)];
-                    let open = n >= lists[z].len() || beats_kids(c, &s, turns, &mut kids, me, &on, worth - margin - SAME, how, &mut rests).is_some();
+                    let may = margin + late_hp as f64 + if ahead { thrown(c.e, &turns[z][*q]) as f64 } else { 0.0 };
+                    let open = n >= lists[z].len() || beats_kids(c, &s, turns, &mut kids, me, &on, worth - may - SAME, how, &mut rests).is_some();
                     if late(c) {
                         return None;
                     }
@@ -492,6 +496,18 @@ pub mod solver {
         pub fn secs(&self) -> f64 {
             self.c.t0.elapsed().as_secs_f64()
         }
+    }
+
+    /// Damage of the bursts in the air at `s` that go off only after the next `d` ticks.
+    pub fn landing(s: &State, d: u32) -> i32 {
+        s.areas().iter().filter(|a| a.explodes_tick >= s.tick + d as i32).map(|a| a.damage).sum()
+    }
+
+    /// Damage of the burst a turn throws; 0 when it throws none.
+    pub fn thrown(e: &Engine, t: &RawTurn) -> i32 {
+        let AttackIn::Named { attack, .. } = t.attack else { return 0 };
+        let a = &e.rules.attacks[attack as usize];
+        if matches!(a.kind, AttackKind::Area { .. }) { a.damage } else { 0 }
     }
 }
 

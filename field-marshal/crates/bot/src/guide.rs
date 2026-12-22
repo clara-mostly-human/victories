@@ -107,6 +107,9 @@ pub struct How {
     /// those that make sure of the worth, up to this many, by the network's shares. With 1 the search branches
     /// at the root and then only past the solved ticks; 0: the turns are only cut down.
     pub line: u32,
+    /// the solver's hp leaves out the bursts that land after the ticks it solves: a turn may give up as much
+    /// more as they can do, and a position with one in the air is not played as solved
+    pub ahead: bool,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -220,7 +223,7 @@ impl Top {
         self.live.go_on(left(how));
         // (the search's lists are by fighter, the solver's ours first)
         let lists = [&l[me][..], &l[1 - me][..]];
-        let Some(j) = self.live.judge(self.depth, self.worth, lists, how.margin, self.before.as_ref()) else { return false };
+        let Some(j) = self.live.judge(self.depth, self.worth, lists, how.margin, how.ahead, self.before.as_ref()) else { return false };
         self.seen = n;
         let mut word = told(0, self.depth, &j, me);
         if let Some(a) = &how.among {
@@ -271,7 +274,7 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
         best.and_then(|n| l.remove(&n).map(|w| (n, w)))
     };
     let Some((node, mut w)) = next else { return moved };
-    if how.line > 0 {
+    if how.line > 0 && !(how.ahead && solver::landing(&w.at, solved_for(how, w.ticks)) > 0) {
         live.go_on(left(how).min(EACH));
         if let Some((keep, further)) = line(e, me, by, how, live, &w.at, w.ticks) {
             let mut s = held(&sh.said);
@@ -286,7 +289,7 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
     live.turn_to(&w.at);
     live.go_on(left(how).min(EACH));
     let Some(v) = live.worth(d) else { return true };
-    let Some(j) = live.judge(d, v, [&w.lists[me], &w.lists[1 - me]], how.margin, w.done.as_ref().map(|k| &k.1)) else { return true };
+    let Some(j) = live.judge(d, v, [&w.lists[me], &w.lists[1 - me]], how.margin, how.ahead, w.done.as_ref().map(|k| &k.1)) else { return true };
     sh.guide.tell(told(node, d, &j, me));
     {
         let mut s = held(&sh.said);
@@ -305,6 +308,11 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
     true
 }
 
+/// Ticks a position `ticks` below the root is solved for on a line.
+fn solved_for(how: &How, ticks: u32) -> u32 {
+    how.ticks.saturating_sub(ticks).clamp(1, LEAST)
+}
+
 /// How many of the network's favourites are tried at a position of a line.
 const TRIED: usize = 4;
 
@@ -319,7 +327,10 @@ fn line(e: &Engine, me: usize, by: &(&PvNet, PvConfig), how: &How, live: &mut Li
         if s.result.is_some() {
             break;
         }
-        let d = (how.ticks - k).min(LEAST);
+        let d = solved_for(how, k);
+        if how.ahead && solver::landing(&s, d) > 0 {
+            break;
+        }
         live.turn_to(&s);
         let Some(v) = live.worth(d) else { break };
         let Some(best) = live.best(d) else { break };
