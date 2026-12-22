@@ -7192,7 +7192,10 @@ fn main() {
     // --situations FILE.jsonl (in place of --list and --ticks): one position a line, whole: `state`
     // as `Engine::state_json` writes it, `map`, `x` (the seat, 0 or 1) and `g`, a name for it, as
     // the bot's list of misses has them (tools/grow3/misslist.py puts the lines in order). Each
-    // line of --out has its `state` again.
+    // line of --out has its `state` again. With `ask`, a list of turns of x (the ones a network
+    // likes best: the `asks` program), the row `asked` of the deepest solve says what each gives up,
+    // most liked first: 0 is as good as the best. A few questions to a solve whose tables are still
+    // warm, where --ties 1 asks about every turn of both.
     let given: Vec<serde_json::Value> = opt("--situations").map(|p| std::fs::read_to_string(&p).expect("cannot read --situations").lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default();
     let list = if given.is_empty() { opt("--list").expect("--list FILES.txt") } else { String::new() };
     let ticks_path = opt("--ticks").unwrap_or_default();
@@ -7655,6 +7658,16 @@ fn main() {
                                 row["gives_them"] = json!(mixed(them));
                             }
                             rows.push(row);
+                        }
+                        if let (Some(l), true) = (whole.and_then(|v| v["ask"].as_array()), d == max && !full) {
+                            c.t0 = Instant::now();
+                            let mut gives = Vec::new();
+                            for t in l {
+                                let Some(u) = gives_up(&mut c, &start, d, RawTurn::from_json(Some(t), &e.rules), v) else { break };
+                                gives.push(json!([t, (u * 1000.0).round() / 1000.0]));
+                            }
+                            c.stop = false;
+                            rows.push(json!({ "asked": d, "ours": gives, "asked_secs": c.t0.elapsed().as_secs_f64() }));
                         }
                         // --grade N: what the turns both really played give up, at the deepest
                         if grade > 0 && start.tick % grade == 0 && d == max && d > 1 && !full {

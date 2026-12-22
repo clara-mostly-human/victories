@@ -205,13 +205,19 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
                         _ => None,
                     }
                 };
+                // `ask`: some turns of x and what each gives up, instead of the whole list
+                let asked = |d: u64| -> Option<Option<Vec<RawTurn>>> {
+                    let r = v["rows"].as_array()?.iter().find(|r| r.get("asked").and_then(Value::as_u64) == Some(d))?;
+                    let good: Vec<RawTurn> = r["ours"].as_array()?.iter().filter(|t| t.get(1).and_then(Value::as_f64).is_some_and(|u| u.abs() < 0.005)).map(|t| RawTurn::from_json(t.get(0), &e.rules)).collect();
+                    (!good.is_empty()).then_some(Some(good))
+                };
                 for r in v["rows"].as_array().ok_or("no rows")? {
                     let (Some(d), Some(worth)) = (r.get("d").and_then(Value::as_u64), r.get("worth").and_then(Value::as_f64)) else { continue };
                     if (d as u32) < least {
                         continue;
                     }
                     let mix = |k: &str| -> Option<Vec<(RawTurn, f32)>> { r[k].as_array()?.iter().map(|m| Some((RawTurn::from_json(m.get(0), &e.rules), m.get(1)?.as_f64()? as f32))).collect() };
-                    add(d as u32, worth, [mix("ours").ok_or("no turns")?, mix("theirs").ok_or("no turns")?], [sure(d, "ours", &lists[0]), sure(d, "theirs", &lists[1])])?;
+                    add(d as u32, worth, [mix("ours").ok_or("no turns")?, mix("theirs").ok_or("no turns")?], [sure(d, "ours", &lists[0]).or_else(|| asked(d)), sure(d, "theirs", &lists[1])])?;
                 }
             }
             if whole && !worths.is_empty() {
