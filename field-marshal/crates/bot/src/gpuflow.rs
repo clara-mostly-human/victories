@@ -57,6 +57,9 @@ pub struct Ways {
     pub ahead: u32,
     pub join: u32,
     pub known: u32,
+    /// `FlowHow::together` and `heavy`
+    pub together: u32,
+    pub heavy: u32,
 }
 
 struct Store {
@@ -250,6 +253,7 @@ fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.store.flow.least = ways.least;
     seat.store.flow.ahead_of(ways.ahead);
     seat.store.flow.under_way(ways.waiting);
+    seat.store.flow.together(ways.together, ways.heavy);
     seat.store.flow.joining(ways.join);
     if seat.store.flow.lost() {
         seat.kept = false;
