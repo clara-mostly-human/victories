@@ -2207,6 +2207,20 @@ pub fn warm(pb: &Playbook) {
     }
 }
 
+/// Reads the networks the playbook's searches use on the processor, every map's, on a thread of its own, before the
+/// first match: a big one is 10 MB of text, which at the first decision on its map would cost ticks.
+pub fn read_ahead(pb: &Playbook) {
+    let pb = pb.clone();
+    std::thread::spawn(move || {
+        for map in victris_engine::shipped::MAP_NAMES {
+            let dir = pb.on_map(map).tree_pv_dir;
+            if !dir.is_empty() {
+                pv_net(&format!("{dir}/{map}.json"));
+            }
+        }
+    });
+}
+
 fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
     let idle = Decision { turn: RawTurn::IDLE, sims: 0, score: 0.0, note: "cannot act" };
     let Some(s) = t.belief else { return idle };

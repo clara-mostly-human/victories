@@ -384,7 +384,10 @@ fn main() {
         },
     };
     // (a few seconds' work, which the first match need not wait for)
-    [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()).for_each(marshal::policy::warm);
+    for pb in [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()) {
+        marshal::policy::warm(pb);
+        marshal::policy::read_ahead(pb);
+    }
     let cfg = Config {
         bot: args.bot.clone(),
         version: args.version.clone(),
