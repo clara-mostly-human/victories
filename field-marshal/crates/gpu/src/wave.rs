@@ -36,7 +36,7 @@ const TILES: usize = 228;
 const HEAD: i32 = 26;
 /// shots in the air a position has room for (TP in that build of the programs)
 pub const SHOTS: usize = 8;
-const GUESS: usize = 24;
+const GUESS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -559,6 +559,7 @@ impl LastGpu {
     /// What a position is likely to be worth, and each side's guess (places in its list).
     pub fn wave_hint(&mut self, i: u32, est: f32, guess: &[Vec<u16>; 2]) {
         let v = self.wave_bounds(i);
+        self.buf_of::<[u32; 4]>(0, V_ASKS, i as usize + 1)[i as usize][3] = est.clamp(v[0], v[1]).to_bits();
         self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize] = est.clamp(v[0], v[1]);
         if guess.iter().any(|g| g.is_empty()) {
             return;
@@ -569,7 +570,7 @@ impl LastGpu {
             q.on[z][..n].copy_from_slice(&g[..n]);
             q.used[z] = [0; GUESS];
             q.n[z] = n as u16;
-            q.fresh[z] = (1u32 << n) - 1;
+            q.fresh[z] = ((1u64 << n) - 1) as u32;
             q.mix[z] = [0.0; GUESS];
             q.strip[z] = [u32::MAX; GUESS];
             (q.nx[z], q.xcap[z], q.ccap[z], q.xdone[z]) = (0, 0, 0, 0);

@@ -7,7 +7,7 @@
 // back up: a floor is what one side's guess holds against every turn of the other, a ceiling likewise.
 // Nothing waits for anything within a wave, and what is known is true at any time.
 
-#define WG 24   // turns in a guess
+#define WG 32   // turns in a guess
 #define WX 2048   // shots of the other side that have cells of their own, at most (`WvNode.xat`)
 // Such a shot: its place in the list; the last wave it was needed (8 bits); to be played against the mix; its positions to be proven all
 // the way, for what they say about other shots; what is known rests on a plan made for it
@@ -75,7 +75,7 @@ static_assert(sizeof(WvNode) == 72 + 22 * WG, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
-    uint pad;
+    float aim;             // (`wave_reset`)
 };
 struct WvStrip {
     uint node, turn;       // bit 31: it is theirs
@@ -332,8 +332,10 @@ inline uint2 wv_pair(device const WvNode& q, device const uint* turns, uint turn
 inline uint wv_slot(ulong a) { return (uint)((a * 0x9E3779B97F4A7C15UL) >> 32); }
 
 // ---- a new wave: what is not known well enough yet of the positions it is all about
+// What is asked of the first positions: is it worth `aim` at least, is it worth that at most (what it seemed to be with a tick less)?
+// When the one is known, whether it is no more than that, or at least what it seems to be now.
 kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]],
-                       device uint* asked [[buffer(16)]], uint gid [[thread_position_in_grid]]) {
+                       device uint* asked [[buffer(16)]], device const float* ests [[buffer(18)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
     h.wave += 1;
     for (int k = 0; k < 17; k++) {
@@ -349,9 +351,18 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     if (atomic_load_explicit(&h.full, memory_order_relaxed) != 0) return;
     uint n = 0;
     for (uint i = 0; i < h.roots; i++) {
-        if (bounds[i].y - bounds[i].x <= wv_eps(h, h.depth)) continue;
-        atomic_store_explicit(&asks[i].a, (int)(-FULL * 65536), memory_order_relaxed);
-        atomic_store_explicit(&asks[i].b, (int)(FULL * 65536), memory_order_relaxed);
+        const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y, e = clamp(ests[i], lo, hi);
+        if (hi - lo <= eps) continue;
+        float a = asks[i].aim, b = a;
+        if (lo >= a - eps) {
+            a = lo;
+            b = max(lo + 2 * eps, e);
+        } else if (hi <= a + eps) {
+            b = hi;
+            a = min(hi - 2 * eps, e);
+        }
+        atomic_store_explicit(&asks[i].a, (int)(clamp(a, -FULL, FULL) * 65536), memory_order_relaxed);
+        atomic_store_explicit(&asks[i].b, (int)(clamp(b, -FULL, FULL) * 65536), memory_order_relaxed);
         asked[h.depth * h.lmax + n++] = i;
     }
     if (n > 0) wv_add(h.l[h.depth].asked, n);
