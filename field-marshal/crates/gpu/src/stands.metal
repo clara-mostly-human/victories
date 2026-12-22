@@ -405,7 +405,7 @@ inline uint lay_over(thread Over& o, threadgroup uchar2* map, constant GRules& R
     o.pack = R.health_amount;
     o.most = R.max_hp;
     o.radius = s.zone_radius;
-    o.win = WIN;
+    o.win = R.kill;
     for (int p = 0; p < 2; p++) {
         o.hurt[p] = R.gun >= 0 ? shot_damage(R, R.gun, p == 1) : 0;
         o.more[p] = R.hits * o.hurt[p];

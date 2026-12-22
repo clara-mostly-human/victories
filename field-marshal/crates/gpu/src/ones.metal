@@ -15,7 +15,7 @@ inline void table_put(device ulong4* table, uint mask, ulong a, ulong b, ulong v
 
 // One of last ticks, with its floors and the tiles each side's answer rests on (`Cache::get`).
 inline void last_put(device ulong4* table, uint mask, ulong a, ulong b, ulong v, int lo, int hi, uint2 on) {
-    #define SHORT7(f) ((ulong)(uint)(iabs_(f) < 64 ? (f) : -64) & 127)
+    #define SHORT7(f) ((ulong)(uint)clamp(f, -64, 63) & 127)
     ulong l = SHORT7(lo) << 7 | SHORT7(hi) | (ulong)on.x << 14 | (ulong)on.y << 39;
     table[a & (ulong)mask] = ulong4(a ^ v, b ^ rotl(l, 17) ^ v, v, l);
 }

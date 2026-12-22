@@ -532,7 +532,7 @@ impl Room {
         if self.leaves.len() > 200_000 {
             self.leaves.clear();
         }
-        let (ends, origins) = super::leaves(e, s, seat, mv, from);
+        let (ends, origins) = super::leaves_of(e, s, seat, mv, from);
         let l = Rc::new(Leaves { origins: origins.iter().map(|(end, o)| (ends.iter().position(|p| p == end).unwrap(), *o)).collect(), some: some(&ends), ends });
         self.leaves.insert(k, l.clone());
         l

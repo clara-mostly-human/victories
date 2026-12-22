@@ -13,7 +13,8 @@
 //!   - the map's edge and the zone's edge as far as they can be met, pads that can be reached
 //!     once they are stocked;
 //!   - whether the other's hits are powered, if it can hit at all;
-//!   - a fighter's exact hp only when it can lose all of it, or be healed to the full, in time.
+//!   - a fighter's exact hp only when it can lose all of it, or be healed to the full, in time;
+//!   - what a kill is worth (`KILL`), only when one can die in time.
 //!
 //! The fight can be anywhere on the map and turned or mirrored any of 8 ways (`Sym`): the key is
 //! made in a picture that depends only on how the two stand to each other, and the picture used
@@ -30,6 +31,29 @@ use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
 use victris_engine::step::zone_radius_at;
 use victris_engine::{Engine, FState, State};
+
+/// What a kill is worth on top of the hp it takes, and what dying costs on top. With 130, a
+/// fighter's full hp, no hp makes up for a certain kill or death: 129 is the most that can be lost
+/// and lived through. When both die in one tick it cancels out: the rules call that a draw. 0: a
+/// kill is worth the hp it takes and no more.
+pub static KILL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(130);
+
+#[inline]
+fn kill() -> i32 {
+    KILL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a fighter with `hp` left counts for. The lead of one over the other is the difference.
+#[inline]
+pub fn counts(hp: i32) -> i32 {
+    if hp > 0 { hp } else { -kill() }
+}
+
+/// How much less a fighter with `hp` left (over 0) counts for after losing `v` of it.
+#[inline]
+pub fn loses(v: i32, hp: i32) -> i32 {
+    if v < hp { v } else { hp + kill() }
+}
 
 /// The most ticks a key can be made for.
 pub const TICKS: usize = 16;
@@ -85,6 +109,7 @@ const FROST: u64 = 3;
 const PAD: u64 = 4;
 const EDGE: u64 = 5;
 const ZONE: u64 = 6;
+const KILLS: u64 = 7;
 
 /// The three weapons as the key needs them.
 #[derive(Clone, Copy, Default)]
@@ -98,7 +123,7 @@ struct Arm {
 }
 
 pub struct Window<'a> {
-    e: &'a Engine,
+    pub e: &'a Engine,
     seed: u64,
     gun: Arm,
     burst: Arm,
@@ -325,11 +350,18 @@ impl<'a> Window<'a> {
     /// game: neither can hit the other or get to a pad or out of the zone, and what each has to
     /// lose to what is already in the air it can have whatever the other does.
     pub fn settled(&self, s: &State, x: usize, look: &Look) -> Option<i32> {
+        self.settled_on(s, x, look).map(|v| v.0)
+    }
+
+    /// `settled`, and for each fighter the tile it is on when it loses no more than that (none
+    /// for a dash, which cannot be hit).
+    pub fn settled_on(&self, s: &State, x: usize, look: &Look) -> Option<(i32, [Option<P>; 2])> {
         if look.act || look.d != 1 || self.fuse < 1 {
             return None;
         }
         let map = &self.e.map;
         let mut lost = [0; 2];
+        let mut on = [None; 2];
         for i in 0..2 {
             let (f, me) = (&s.fighters[i], &look.sides[i]);
             let far = me.far[1];
@@ -370,17 +402,23 @@ impl<'a> Window<'a> {
                 }
             }
             let stay = cost[4];
-            let best = if stay == 0 || me.wait.step > 0 {
-                stay
-            } else {
-                (0..8u8).filter(|d| !map.step_blocked(f.pos, *d)).map(|d| cost[at([f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]])]).fold(stay, i32::min)
-            };
+            let mut best = stay;
+            on[i] = Some(f.pos);
+            if stay != 0 && me.wait.step <= 0 {
+                for d in (0..8u8).filter(|d| !map.step_blocked(f.pos, *d)) {
+                    let p = [f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]];
+                    if cost[at(p)] < best {
+                        best = cost[at(p)];
+                        on[i] = Some(p);
+                    }
+                }
+            }
             if best < stay && look.meet {
                 return None;
             }
-            lost[i] = best.min(f.hp);
+            lost[i] = loses(best, f.hp);
         }
-        Some(lost[1 - x] - lost[x])
+        Some((lost[1 - x] - lost[x], on))
     }
 
     /// How far from where it is fighter `i` can be hit at the end of `k` ticks.
@@ -409,6 +447,16 @@ impl<'a> Window<'a> {
         self.key_of(s, x, &self.look(s, d))
     }
 
+    /// The key of every position in which nothing can happen to either fighter for `d` ticks.
+    pub fn quiet(&self, s: &State, d: u32) -> u128 {
+        let d = (d as usize).min(TICKS);
+        let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
+        h.add(d as u64 | ((self.e.rules.max_ticks - s.tick).clamp(0, d as i32) as u64) << 8);
+        h.add(1 << 63);
+        h.add(1 << 63);
+        ((h.0 as u128) << 64) | h.1 as u128
+    }
+
     /// `key` of a position already looked at.
     pub fn key_of(&self, s: &State, x: usize, look: &Look) -> (u128, Sym) {
         let pos = [s.fighters[0].pos, s.fighters[1].pos];
@@ -416,13 +464,13 @@ impl<'a> Window<'a> {
         // stand on a line or a diagonal two pictures show that: the lesser key is taken)
         let rel = [pos[1 - x][0] - pos[x][0], pos[1 - x][1] - pos[x][1]];
         if rel == [0, 0] {
-            return (self.print(s, x, look, SYMS[0]), SYMS[0]);
+            return (self.print(s, x, look, SYMS[0]).0, SYMS[0]);
         }
         let mut best = (u128::MAX, SYMS[0]);
         for t in SYMS {
             let v = t.v(rel);
             if v[0] >= v[1] && v[1] >= 0 {
-                let k = self.print(s, x, look, t);
+                let k = self.print(s, x, look, t).0;
                 if k < best.0 {
                     best = (k, t);
                 }
@@ -431,8 +479,18 @@ impl<'a> Window<'a> {
         best
     }
 
-    /// The key in one picture.
-    fn print(&self, s: &State, x: usize, look: &Look, t: Sym) -> u128 {
+    /// Can a fighter lose all it has in the next `d` ticks? (Never no when one can.)
+    pub fn can_die(&self, s: &State, d: u32) -> bool {
+        self.print(s, 0, &self.look(s, d), SYMS[0]).1
+    }
+
+    /// The tiles shot `p` crosses in the next `ticks` ticks, with no fighter in the way.
+    pub fn flight(&self, p: &victris_engine::state::Projectile, ticks: i32, see: impl FnMut(i32, P)) {
+        flown(self.rays, &self.e.map, p, ticks, see);
+    }
+
+    /// The key in one picture, and whether a fighter can lose all it has in the time.
+    fn print(&self, s: &State, x: usize, look: &Look, t: Sym) -> (u128, bool) {
         let (d, sides) = (look.d, &look.sides);
         let (e, map, di) = (self.e, &self.e.map, d as i32);
         let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
@@ -567,6 +625,7 @@ impl<'a> Window<'a> {
             let v = t.v([b[0] - a[0], b[1] - a[1]]);
             h.add(((v[0] + 512) as u64) << 16 | (v[1] + 512) as u64);
         }
+        let mut dies = false;
         for (i, Around { mut sum, mut most, hurt, heals, stir }) in [x, 1 - x].into_iter().zip(both) {
             let (f, o) = (&s.fighters[i], 1 - i);
             let (me, it) = (&sides[i], &sides[o]);
@@ -619,6 +678,7 @@ impl<'a> Window<'a> {
             let runs = if hits && left != NO_BUFF { (left - s.tick).clamp(0, di - 1) + 1 } else { 0 };
             let gets = map.pads.iter().enumerate().any(|(k, p)| matches!(p.kind, PadKind::Power) && cheb(p.pos, s.fighters[o].pos) <= it.far[d] && (s.pads[k].available || s.pads[k].respawn_tick - s.tick < di));
             let most = if runs > 0 || gets { most[1] } else { most[0] };
+            dies |= f.hp <= most;
             let hp = if f.hp <= most || (heals > 0 && f.hp + heal * heals > e.rules.max_hp) { f.hp.max(0) as u64 + 1 } else { 0 };
             let w = &me.wait;
             let when = |on: bool, v: i32| (if on { v } else { di }) as u64;
@@ -626,6 +686,10 @@ impl<'a> Window<'a> {
             h.add(sum.0);
             h.add(sum.1);
         }
-        ((h.0 as u128) << 64) | h.1 as u128
+        // (where nobody can die an answer is the same whatever a kill is worth)
+        if dies && kill() != 0 {
+            h.add(KILLS << 56 | kill() as u32 as u64);
+        }
+        (((h.0 as u128) << 64) | h.1 as u128, dies)
     }
 }

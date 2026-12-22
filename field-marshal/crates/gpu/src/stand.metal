@@ -39,7 +39,7 @@ constant uint STAND = 1u << 31;  // (among those asked for: a stand, not a list)
 
 inline uint mask_of(GTurn t) { return (uint)(ushort)t.ax | (uint)(ushort)t.ay << 16; }
 inline int2 went_to(uint e) { return int2((int)((e >> 12) & 31) - 16, (int)((e >> 17) & 31) - 16); }
-// a fighter's hp as the lead has it: with a rule that a kill is worth more, one who is dead costs that
+// what a fighter with `hp` left counts for (`counts`, with the rule in hand)
 inline int worth_of(int hp, int win) { return hp > 0 ? hp : -win; }
 
 inline uint stand_pair(device const GStandGame& q, uint side, uint own, uint other) {
@@ -47,7 +47,3 @@ inline uint stand_pair(device const GStandGame& q, uint side, uint own, uint oth
 }
 constant uint CAP_STANDS = 1024;                // made in a round, at the most (half of `CAP_NEED`)
 constant uint STAND_MASK = (1u << 18) - 1;      // (`STAND_BITS`)
-#ifndef WIN
-#define WIN 0                                   // hp a kill is worth on top of what it takes
-#endif
-

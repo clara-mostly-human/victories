@@ -268,7 +268,7 @@ kernel void last_bounds(constant GRules* worlds [[buffer(0)]],
         int me = end.hp[z], you = end.hp[1 - z];
         if ((mask[o >> 5] >> (o & 31)) & 1) you = imax_(you - hurt[(end.powered >> z) & 1], 0);
         if ((back[o][own >> 5] >> (own & 31)) & 1) me = imax_(me - hurt[(end.powered >> (1 - z)) & 1], 0);
-        worst = imin_(worst, imax_(me, 0) - imax_(you, 0));
+        worst = imin_(worst, counts(R, me) - counts(R, you));
     }
     turn_game[gid] = (uint)worst;
     if (z == 0) {

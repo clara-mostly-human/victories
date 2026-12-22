@@ -14,6 +14,7 @@ use victris_engine::geom::P;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
 use crate::flight::{flown, Rays};
+use crate::window::counts;
 use victris_engine::step::{fired, walked, Go};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
@@ -62,6 +63,24 @@ struct Taken {
     steps: u64,
 }
 
+/// Where both fighters end for every pair of bodies (moves with or without the repulsor), side 0
+/// the one it was asked for: the tile as the bit `Slab::spot` of it, no bit for a dash, which
+/// cannot be hit, and every bit for a tile that has none.
+pub struct Ends {
+    pub at: [Vec<u128>; 2],
+    /// for every turn its body
+    pub of: [Vec<usize>; 2],
+    pub bodies: [usize; 2],
+}
+
+impl Ends {
+    /// Every tile side `z` can be on in the tick with its turn `t`, whatever the other does.
+    pub fn on(&self, z: usize, t: usize) -> u128 {
+        let (b, [na, nb]) = (self.of[z][t], self.bodies);
+        if z == 0 { self.at[0][b * nb..(b + 1) * nb].iter().fold(0, |a, v| a | v) } else { (0..na).fold(0, |a, i| a | self.at[1][i * nb + b]) }
+    }
+}
+
 /// `v` hp of a weapon's damage from a powered fighter.
 fn powered(e: &Engine, v: i32) -> i32 {
     match e.rules.pickups.as_ref().and_then(|p| p.power) {
@@ -80,7 +99,7 @@ impl<'a> OneTick<'a> {
         OneTick { e, fly, rays: if fly > 0 { Rays::of(fly) } else { None } }
     }
 
-    /// The change in fighter `x`'s hp lead over one tick for every pair of turns, row by row
+    /// The change in fighter `x`'s lead (`counts`) over one tick for every pair of turns, row by row
     /// (`ours[a]` against `theirs[b]` is at `a * theirs.len() + b`), and the engine ticks it
     /// took. Turns that are the same as their move alone are taken out of the lists first:
     /// frost thrown now hurts nobody this tick, nor does a shot that meets nobody.
@@ -88,19 +107,34 @@ impl<'a> OneTick<'a> {
     /// Most pairs of moves only bring both to a tile, and what a tile costs is worked out once.
     /// The engine plays the pairs where more happens: a repulsor that hits, a pad taken.
     pub fn table(&self, s: &State, x: usize, ours: &mut Vec<RawTurn>, theirs: &mut Vec<RawTurn>) -> (Vec<i32>, u64) {
+        let (g, _, steps) = self.table_on(s, x, ours, theirs);
+        (g, steps)
+    }
+
+    /// `table`, and where both end.
+    pub fn table_on(&self, s: &State, x: usize, ours: &mut Vec<RawTurn>, theirs: &mut Vec<RawTurn>) -> (Vec<i32>, Ends, u64) {
         let t = self.taken(s, x, ours, theirs);
         let nb = t.dashes[1].len();
         let na = t.dashes[0].len();
         let hp = [s.fighters[x].hp, s.fighters[1 - x].hp];
-        let here = hp[0].max(0) - hp[1].max(0);
+        let here = counts(hp[0]) - counts(hp[1]);
         let mut gains = Vec::with_capacity(ours.len() * theirs.len());
         for (i, a) in t.of[0].iter().enumerate() {
             for (j, b) in t.of[1].iter().enumerate() {
                 let end = &t.ends[a * nb + b];
-                gains.push((end.hp[0] - t.takes[1][j * na + a]).max(0) - (end.hp[1] - t.takes[0][i * nb + b]).max(0) - here);
+                gains.push(counts(end.hp[0] - t.takes[1][j * na + a]) - counts(end.hp[1] - t.takes[0][i * nb + b]) - here);
             }
         }
-        (gains, t.steps)
+        let from = [s.fighters[x].pos, s.fighters[1 - x].pos];
+        let mut at = [vec![0u128; na * nb], vec![0u128; na * nb]];
+        for (n, end) in t.ends.iter().enumerate() {
+            for z in 0..2 {
+                if !t.dashes[z][if z == 0 { n / nb } else { n % nb }] {
+                    at[z][n] = Slab::spot(from[z], end.at[z]).map_or(u128::MAX, |v| 1 << v);
+                }
+            }
+        }
+        (gains, Ends { at, of: t.of, bodies: [na, nb] }, t.steps)
     }
 
     /// `table` before every pair's gain is written out: enough for the floor and the ceiling.
@@ -109,7 +143,7 @@ impl<'a> OneTick<'a> {
         let t = self.taken(s, x, ours, theirs);
         let of = |l: &[usize]| l.iter().map(|k| *k as u32).collect();
         let [ta, tb] = t.takes;
-        Tick { rows: of(&t.of[0]), cols: of(&t.of[1]), nb: [t.dashes[0].len(), t.dashes[1].len()], hp: t.ends.iter().map(|k| k.hp).collect(), ta, tb, here: hp[0].max(0) - hp[1].max(0), steps: t.steps }
+        Tick { rows: of(&t.of[0]), cols: of(&t.of[1]), nb: [t.dashes[0].len(), t.dashes[1].len()], hp: t.ends.iter().map(|k| k.hp).collect(), ta, tb, here: counts(hp[0]) - counts(hp[1]), steps: t.steps }
     }
 
     /// What every pair of bodies (moves with or without the repulsor) comes to, and what every
@@ -319,22 +353,24 @@ impl<'a> OneTick<'a> {
 /// The game of one tick with nothing in the air, in a form to which shots in the air can be
 /// added: which tiles they cross in that tick is all it takes to know what they change.
 ///
-/// The hp only count as differences, so it holds for fighters that cannot die in the tick or be
-/// healed past the full (`Slab::holds`).
+/// It is made of what each side loses, so it serves fighters with any hp: who loses all it has
+/// loses no more (and what dying costs: `window::loses`). Only one that a pad may heal to the full has its own hp in it (`own_hp`).
 pub struct Slab {
     /// for every pair of bodies: the tiles both end on, as `Slab::spot` of each; `NO` for a
     /// fighter that dashes and cannot be hit; and whether each one's shots are powered
     pub at: [Vec<u8>; 2],
     pub powered: [Vec<bool>; 2],
     pub bodies: [usize; 2],
+    /// all of those tiles, by side
+    pub all: [u128; 2],
+    /// for every pair of bodies what side 0 loses, the other's best shot with it included
+    pub loses: Vec<i16>,
     /// the turns of side 0 none of which does as well as another against every body: the body,
-    /// and against every body of the other its gain when that one adds its best shot
-    pub rows: Vec<(u16, Vec<i16>)>,
-    /// the most each side can lose in the tick, and whether it can be healed
-    loss: [i32; 2],
-    heals: [bool; 2],
-    /// a tile or a heal this has no room for
-    bad: bool,
+    pub rows: Vec<u16>,
+    /// and what each body of the other loses to it, turn after turn
+    pub lost: Vec<i16>,
+    /// something this has no room for
+    pub bad: bool,
 }
 
 /// how far a fighter can end from its tile without a dash (a step and a push)
@@ -351,12 +387,6 @@ impl Slab {
         let (x, y) = (p[0] - from[0] + SLAB_FAR, p[1] - from[1] + SLAB_FAR);
         let n = 2 * SLAB_FAR + 1;
         (x >= 0 && y >= 0 && x < n && y < n).then_some((y * n + x) as u8)
-    }
-
-    /// Does it hold for fighters with these hp, when shots in the air can take `more` besides?
-    pub fn holds(&self, e: &Engine, hp: [i32; 2], more: [i32; 2]) -> bool {
-        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
-        !self.bad && (0..2).all(|z| hp[z] > self.loss[z] + more[z] && (!self.heals[z] || hp[z] + heal <= e.rules.max_hp))
     }
 }
 
@@ -378,8 +408,22 @@ impl<'a> OneTick<'a> {
         on
     }
 
+    /// Whether a pad may heal fighter `i` to the full, so that its hp matters to a slab.
+    pub fn own_hp(&self, s: &State, i: usize) -> bool {
+        let (e, f) = (self.e, &s.fighters[i]);
+        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
+        f.hp + heal > e.rules.max_hp && e.map.pads.iter().zip(&s.pads).any(|(p, q)| q.available && p.kind == victris_engine::map::PadKind::Health && cheb(f.pos, p.pos) <= NEAR + 1)
+    }
+
+    fn slab_hp(&self, s: &State, i: usize) -> i32 {
+        if self.own_hp(s, i) { s.fighters[i].hp } else { SLAB_HP }
+    }
+
     /// Everything the game of one tick depends on when nothing is in the air, but for the hp.
-    pub fn slab_key(&self, s: &State, x: usize) -> u128 {
+    /// `lists`: of each fighter a digest of its turns, which say all that its timers and its
+    /// state can (two that differ only in a weapon that reaches nobody have one list), and how
+    /// far it can be from where it is by the end of the tick, pushed or not.
+    pub fn slab_key(&self, s: &State, x: usize, lists: [(u64, i32); 2]) -> u128 {
         let e = self.e;
         let mut h = (0x9E37_79B9_7F4A_7C15u64, e as *const Engine as u64);
         let mut add = |v: i64| {
@@ -388,25 +432,26 @@ impl<'a> OneTick<'a> {
         };
         for i in [x, 1 - x] {
             let f = &s.fighters[i];
-            add(f.pos[0] as i64 | (f.pos[1] as i64) << 16 | (f.state as i64) << 32 | ((f.state_end - s.tick).clamp(-2, 3) as i64 & 15) << 40 | (f.invulnerable as i64) << 48 | (f.alive as i64) << 49);
-            let ready = |v: i32| (v <= 0) as i64;
-            let mut r = ready(f.cd_move) | ready(f.cd_dash) << 1;
-            for (n, v) in f.cd_attack[..e.rules.attacks.len()].iter().enumerate() {
-                r |= ready(*v) << (2 + n);
-            }
+            add(f.pos[0] as i64 | (f.pos[1] as i64) << 16 | (f.invulnerable as i64) << 48 | (f.alive as i64) << 49);
             let power = if f.power_until == NO_BUFF { 7 } else { (f.power_until - s.tick).clamp(-2, 2) as i64 & 7 };
             // (the zone where it can get out of it, and what being outside costs by now)
-            let out = cheb(f.pos, e.map.center) + 2 * NEAR > s.zone_radius;
-            add(r | power << 16 | (if out { s.zone_radius as i64 + 1 } else { 0 }) << 24 | (if out { f.ticks_outside as i64 + 1 } else { 0 }) << 40);
+            let out = cheb(f.pos, e.map.center) + lists[i].1 > s.zone_radius;
+            add(lists[i].0 as i64);
+            add(self.slab_hp(s, i) as i64);
+            add(power << 16 | (if out { s.zone_radius as i64 + 1 } else { 0 }) << 24 | (if out { f.ticks_outside as i64 + 1 } else { 0 }) << 40);
         }
         if e.rules.pickups.is_some() {
             for (n, (p, q)) in e.map.pads.iter().zip(&s.pads).enumerate() {
-                if q.available && s.fighters.iter().any(|f| cheb(f.pos, p.pos) <= 2 * NEAR) {
+                if q.available && s.fighters.iter().zip(&lists).any(|(f, l)| cheb(f.pos, p.pos) <= l.1) {
                     add(1000 + n as i64);
                 }
             }
         }
         for a in s.areas().iter().filter(|a| a.explodes_tick == s.tick) {
+            let them = 1 - a.owner as usize;
+            if cheb(a.pos, s.fighters[them].pos) > a.radius + lists[them].1 {
+                continue;
+            }
             let v = a.pos[0] as i64 | (a.pos[1] as i64) << 8 | (a.radius as i64) << 16 | (a.damage as i64) << 24 | ((a.owner as usize == x) as i64) << 40 | 1 << 41;
             add(v);
         }
@@ -415,18 +460,18 @@ impl<'a> OneTick<'a> {
 
     /// `ours` and `theirs`: every turn of both, fighter `x`'s first.
     pub fn slab(&self, s: &State, x: usize, mut ours: Vec<RawTurn>, mut theirs: Vec<RawTurn>) -> Slab {
-        let e = self.e;
         let mut st = s.clone();
         st.n_projectiles = 0;
-        st.fighters[0].hp = SLAB_HP;
-        st.fighters[1].hp = SLAB_HP;
+        for i in 0..2 {
+            st.fighters[i].hp = self.slab_hp(s, i);
+        }
+        let hp = [st.fighters[x].hp, st.fighters[1 - x].hp];
         let t = self.taken(&st, x, &mut ours, &mut theirs);
         let (na, nb) = (t.dashes[0].len(), t.dashes[1].len());
         let who = [st.fighters[x].pos, st.fighters[1 - x].pos];
         let mut bad = st.fighters.iter().any(|f| f.invulnerable || !f.alive) || nb > 64;
         let mut at = [vec![NO; na * nb], vec![NO; na * nb]];
         let mut power = [vec![false; na * nb], vec![false; na * nb]];
-        let (mut loss, mut heals) = ([0; 2], [false; 2]);
         for a in 0..na {
             for b in 0..nb {
                 let n = a * nb + b;
@@ -439,37 +484,49 @@ impl<'a> OneTick<'a> {
                             None => bad = true,
                         }
                     }
-                    loss[z] = loss[z].max(SLAB_HP - end.hp[z]);
-                    heals[z] |= end.hp[z] > SLAB_HP;
-                    bad |= end.hp[z] >= e.rules.max_hp || end.hp[z] <= 0;
+                    bad |= end.hp[z] <= 0;
                 }
             }
         }
         // against each body the best shot the other can add to it
-        let mut worst = vec![0; na * nb];
+        let mut loses = vec![0i16; na * nb];
         for (j, b) in t.of[1].iter().enumerate() {
             for a in 0..na {
-                worst[a * nb + b] = worst[a * nb + b].max(t.takes[1][j * na + a]);
+                loses[a * nb + b] = loses[a * nb + b].max(t.takes[1][j * na + a] as i16);
             }
         }
-        loss[0] += worst.iter().max().unwrap_or(&0);
-        loss[1] += t.takes[0].iter().max().unwrap_or(&0);
-        let mut rows: Vec<(u16, Vec<i16>)> = Vec::new();
+        for (l, end) in loses.iter_mut().zip(&t.ends) {
+            *l += (hp[0] - end.hp[0]) as i16;
+        }
+        let (mut rows, mut lost): (Vec<u16>, Vec<i16>) = (Vec::with_capacity(na), Vec::with_capacity(na * nb));
+        let mut row = vec![0i16; nb];
         for (i, a) in t.of[0].iter().enumerate() {
-            let row: Vec<i16> = (0..nb)
-                .map(|b| {
-                    let end = &t.ends[a * nb + b];
-                    (end.hp[0] - worst[a * nb + b] - end.hp[1] + t.takes[0][i * nb + b]) as i16
-                })
-                .collect();
-            let under = |p: &(u16, Vec<i16>), q: &[i16]| p.0 == *a as u16 && p.1.iter().zip(q).all(|(p, q)| p <= q);
-            if rows.iter().any(|r| r.0 == *a as u16 && r.1.iter().zip(&row).all(|(r, q)| r >= q)) {
+            for (b, v) in row.iter_mut().enumerate() {
+                *v = (hp[1] - t.ends[a * nb + b].hp[1] + t.takes[0][i * nb + b]) as i16;
+            }
+            let a = *a as u16;
+            if rows.iter().zip(lost.chunks_exact(nb)).any(|(r, l)| *r == a && l.iter().zip(&row).all(|(r, q)| r >= q)) {
                 continue;
             }
-            rows.retain(|r| !under(r, &row));
-            rows.push((*a as u16, row));
+            // (those no better than it anywhere go)
+            let mut kept = 0;
+            for k in 0..rows.len() {
+                if rows[k] == a && lost[k * nb..(k + 1) * nb].iter().zip(&row).all(|(p, q)| p <= q) {
+                    continue;
+                }
+                if kept < k {
+                    rows[kept] = rows[k];
+                    lost.copy_within(k * nb..(k + 1) * nb, kept * nb);
+                }
+                kept += 1;
+            }
+            rows.truncate(kept);
+            lost.truncate(kept * nb);
+            rows.push(a);
+            lost.extend_from_slice(&row);
         }
-        Slab { at, powered: power, bodies: [na, nb], rows, loss, heals, bad }
+        let all = [0, 1].map(|z| at[z].iter().filter(|v| **v != NO).fold(0u128, |a, v| a | 1 << v));
+        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, lost, bad }
     }
 }
 
@@ -495,15 +552,17 @@ pub struct Cache {
 }
 
 /// What a last tick's floors are kept as, a side in 7 bits, and that it is not known on which tiles
-/// the answer rests (25 bits a side, all of them set). One that does not fit is `UNSAID`.
+/// the answer rests (25 bits a side, all of them set). One over 63 is kept as 63, which holds too; for
+/// one under -63 nothing is said, `UNSAID`, and it comes back as `NO_FLOOR`.
 const NO_TILES: u64 = !0 << 14;
 const UNSAID: i32 = -64;
+const NO_FLOOR: i32 = -1000;
 fn short_floors(f: [i32; 2]) -> u64 {
-    let q = |v: i32| (if v.abs() < 64 { v } else { UNSAID }) as u64 & 127;
+    let q = |v: i32| v.clamp(UNSAID, 63) as u64 & 127;
     q(f[0]) << 7 | q(f[1])
 }
 fn long_floors(l: u64) -> [i32; 2] {
-    [((l << 50) as i64 >> 57) as i32, ((l << 57) as i64 >> 57) as i32]
+    [((l << 50) as i64 >> 57) as i32, ((l << 57) as i64 >> 57) as i32].map(|v| if v == UNSAID { NO_FLOOR } else { v })
 }
 
 /// Slots in whole pages of memory, so that the GPU can read them where they are.
@@ -568,22 +627,30 @@ impl Cache {
     }
 
     pub fn get(&self, k: u128) -> Option<Worth> {
+        let (v, l) = self.bits(k)?;
+        if self.ones {
+            return Some(Worth { v: f64::from_bits(v), floor: long_floors(l) });
+        }
+        Some(Worth { v: f64::from_bits(v), floor: [(l >> 32) as i32, l as i32] })
+    }
+
+    /// Two numbers kept under `k`.
+    pub fn bits(&self, k: u128) -> Option<(u64, u64)> {
         let s = &self.slots[(k >> 64) as usize & self.mask];
         let (a, b, v, l) = (s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed));
         // (an empty slot is all zeros, and no key is)
         if a ^ v != (k >> 64) as u64 || b ^ l.rotate_left(17) ^ v != k as u64 {
             return None;
         }
-        if self.ones {
-            let floor = long_floors(l);
-            return (floor[0] != UNSAID && floor[1] != UNSAID).then_some(Worth { v: f64::from_bits(v), floor });
-        }
-        Some(Worth { v: f64::from_bits(v), floor: [(l >> 32) as i32, l as i32] })
+        Some((v, l))
     }
 
     pub fn put(&self, k: u128, w: Worth) {
+        self.put_bits(k, w.v.to_bits(), if self.ones { short_floors(w.floor) | NO_TILES } else { (w.floor[0] as u32 as u64) << 32 | w.floor[1] as u32 as u64 });
+    }
+
+    pub fn put_bits(&self, k: u128, v: u64, l: u64) {
         let s = &self.slots[(k >> 64) as usize & self.mask];
-        let (v, l) = (w.v.to_bits(), if self.ones { short_floors(w.floor) | NO_TILES } else { (w.floor[0] as u32 as u64) << 32 | w.floor[1] as u32 as u64 });
         s[0].store((k >> 64) as u64 ^ v, Relaxed);
         s[1].store(k as u64 ^ l.rotate_left(17) ^ v, Relaxed);
         s[2].store(v, Relaxed);
@@ -672,7 +739,7 @@ pub(crate) mod tests {
 
     /// The gains of every pair, played by the engine, frost turns left out.
     fn played(e: &Engine, s: &State, x: usize, ours: &[RawTurn], theirs: &[RawTurn]) -> Vec<i32> {
-        let lead = |s: &State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
+        let lead = |s: &State| counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp);
         let mut out = Vec::new();
         for a in ours {
             for b in theirs {
@@ -955,7 +1022,7 @@ impl Tick {
         for (i, a) in self.rows.iter().enumerate() {
             for (j, b) in self.cols.iter().enumerate() {
                 let hp = &self.hp[*a as usize * nb + *b as usize];
-                gains.push((hp[0] - self.tb[j * na + *a as usize]).max(0) - (hp[1] - self.ta[i * nb + *b as usize]).max(0) - self.here);
+                gains.push(counts(hp[0] - self.tb[j * na + *a as usize]) - counts(hp[1] - self.ta[i * nb + *b as usize]) - self.here);
             }
         }
         gains
@@ -986,7 +1053,7 @@ impl Tick {
                 let t = mb[b * na + a];
                 if t >= 0 {
                     let hp = &self.hp[a * nb + b];
-                    least = least.min((hp[0] - t).max(0) - (hp[1] - self.ta[i * nb + b]).max(0));
+                    least = least.min(counts(hp[0] - t) - counts(hp[1] - self.ta[i * nb + b]));
                 }
             }
             floor = floor.max(least);
@@ -999,7 +1066,7 @@ impl Tick {
                 let t = ma[a * nb + b];
                 if t >= 0 {
                     let hp = &self.hp[a * nb + b];
-                    best = best.max((hp[0] - self.tb[j * na + a]).max(0) - (hp[1] - t).max(0));
+                    best = best.max(counts(hp[0] - self.tb[j * na + a]) - counts(hp[1] - t));
                 }
             }
             ceiling = ceiling.min(best);
