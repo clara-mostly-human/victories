@@ -443,7 +443,8 @@ pub struct Playbook {
     /// sight, read on the GPU in batches (`Search::iterate_batched`, `crate::gpu`). On a map it
     /// has none for, until it is open, and whenever the GPU does not answer in time, the search
     /// is today's with the network of `tree_pv_dir`, inside the same think time. On
-    /// `tree_pv_gpu_threads` cores. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the default): off.
+    /// `tree_pv_gpu_threads` cores. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the
+    /// default): off.
     pub tree_pv_gpu_dir: String,
     /// With `tree_pv_gpu_dir`: lines under way at once (each is chosen without the results of
     /// the others); a batch goes to the GPU at a quarter of them.
@@ -1888,12 +1889,12 @@ thread_local! {
     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// How the playbook's searches on the GPU run.
 /// The most cores a search on the GPU takes; `crate::gpu::CORES` may hold it to fewer at any time.
 fn gpu_cores(pb: &Playbook) -> usize {
     pb.tree_pv_gpu_threads.max(1) as usize
 }
 
+/// How the playbook's searches on the GPU run.
 fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching<'static> {
     let flight = pb.tree_pv_flight as usize;
     victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, cores: Some(&crate::gpu::CORES), ..Default::default() }
