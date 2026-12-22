@@ -372,12 +372,13 @@ static void flow_split(Flow& f, FlowLine& l) {
 // One position on; `v`: the result when the line is done.
 // The line counts as one that waits, at every position on its way from the moment it comes by. Until it has its result it counts
 // with the average of the pair of turns it took, without itself: that is known at the position they lead to.
-PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
+// (`GROUP`: the line may stand for several. The others take the same way without all that is about groups)
+template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
     FlowLine& l = f.lines[slot];
     uint node = l.node, len = l.len;
     GNode& d = f.nodes[node];
     // (a pair of turns may be new where each of them is not)
-    while (l.many > 1 && d.n < f.H.heavy * l.many) flow_split(f, l);
+    while (GROUP && l.many > 1 && d.n < f.H.heavy * l.many) flow_split(f, l);
     if (len > 0) {
         if ((d.q == N_READY) | (len >= f.H.depth)) {
             // (the line ends here after all)
@@ -390,7 +391,7 @@ PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
         }
         float m = (d.v + d.w) / (float)(1 + d.n);
         // (a line by itself is seen by nobody before it ends, and without the averages the sums stay exact)
-        if (!alone) flow_as(f, l.step[len - 1], m, -m, (float)l.many);
+        if (!alone) flow_as(f, l.step[len - 1], m, -m, GROUP ? (float)l.many : 1.0f);
     }
     uint n = d.n;
     if (node != f.root && d.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(n - d.weave))) return L_FULL;
@@ -398,8 +399,8 @@ PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
     float c_root = f.H.c * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;
     uint i, j;
     if (f.first >= 0 && node == f.root) {
-        i = f.first == 0 ? f.first_turn : flow_reply(f, l.many);
-        j = f.first == 0 ? flow_reply(f, l.many) : f.first_turn;
+        i = f.first == 0 ? f.first_turn : flow_reply(f, GROUP ? l.many : 1);
+        j = f.first == 0 ? flow_reply(f, GROUP ? l.many : 1) : f.first_turn;
     } else {
         i = flow_best(a, d.len & 0xffff, d.hi[0], c_root, un0);
         j = flow_best(b, d.len >> 16, d.hi[1], c_root, un1);
@@ -409,7 +410,7 @@ PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
     b += j;
     FlowKid* k = flow_next(f, node, pair);
     bool leads = k != NULL && ((k->acts[0] | k->acts[1]) & 0xffffff) != 0;
-    while (l.many > 1 && !(leads && std::min(a->n, b->n) >= f.H.heavy * l.many && len + 1 < f.H.depth)) {
+    while (GROUP && l.many > 1 && !(leads && std::min(a->n, b->n) >= f.H.heavy * l.many && len + 1 < f.H.depth)) {
         if (f.first >= 0 && node == f.root) {
             // (the others ask again)
             f.given[f.first == 0 ? j : i] -= l.many / 2;
@@ -417,7 +418,7 @@ PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
         }
         flow_split(f, l);
     }
-    uint many = l.many;
+    uint many = GROUP ? l.many : 1;
     // (which of the two it is nobody can guess, so both are worked out)
     float qa = a->w / (float)a->n, qb = b->w / (float)b->n;
     float ga = alone ? 0.0f : (a->n > 0 ? qa : un0), gb = alone ? 0.0f : (b->n > 0 ? qb : un1);
@@ -486,7 +487,7 @@ static int flow_walk(Flow& f, int lines) {
         for (size_t k = 0; k < f.walk.size();) {
             uint slot = f.walk[k];
             float v = 0.0f;
-            int how = flow_on(f, slot, alone, v);
+            int how = f.lines[slot].many > 1 ? flow_on<true>(f, slot, alone, v) : flow_on<false>(f, slot, alone, v);
             if (how == L_ON) {
                 k++;
                 continue;
