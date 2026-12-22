@@ -99,6 +99,7 @@ extern "C" {
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_walkers(f: *mut c_void, lines: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
@@ -277,11 +278,22 @@ pub struct Flow<C: Chip> {
     pub batches: u64,
     pub worked: u64,
     pub idle: f64,
+    /// where the core's time goes, when that is asked for (`Spent`)
+    pub spent: Option<Spent>,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+}
+
+/// Seconds of the core: lines going down, answers taken in, batches picked, batches handed to the chip.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spent {
+    pub walk: f64,
+    pub settle: f64,
+    pub pick: f64,
+    pub start: f64,
 }
 
 // The C++ side is owned by the `Flow` alone.
@@ -308,7 +320,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), least: 0.0 }
     }
 
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
@@ -318,6 +330,10 @@ impl<C: Chip> Flow<C> {
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {
         unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
+    }
+    /// How many lines are on their way down at once from now on, up to `FlowHow::walkers`.
+    pub fn going_down(&mut self, walkers: u32) {
+        unsafe { gs_flow_walkers(self.f, walkers.clamp(1, self.how.walkers)) };
     }
 
     /// Whether the GPU fell silent. Nothing runs then until `recover`; the root can still be read.
@@ -334,14 +350,23 @@ impl<C: Chip> Flow<C> {
         !self.lost
     }
 
+    /// `work`, its time counted by `part` when that is asked for.
+    fn timed<T>(&mut self, part: impl FnOnce(&mut Spent) -> &mut f64, work: impl FnOnce(&mut Self) -> T) -> T {
+        let from = self.spent.map(|_| Instant::now());
+        let r = work(self);
+        if let (Some(t), Some(s)) = (from, &mut self.spent) {
+            *part(s) += t.elapsed().as_secs_f64();
+        }
+        r
+    }
     fn hand_over(&mut self) -> bool {
         let slot = self.next;
         let most = self.chip.batch();
-        let n = unsafe { gs_flow_batch(self.f, self.chip.asks(slot).as_mut_ptr(), most as u32) } as usize;
+        let n = self.timed(|s| &mut s.pick, |f| unsafe { gs_flow_batch(f.f, f.chip.asks(slot).as_mut_ptr(), most as u32) }) as usize;
         if n == 0 {
             return false;
         }
-        self.chip.start(slot, n);
+        self.timed(|s| &mut s.start, |f| f.chip.start(slot, n));
         self.out.push_back((slot, n));
         self.next = (slot + 1) % SLOTS;
         self.batches += 1;
@@ -360,8 +385,10 @@ impl<C: Chip> Flow<C> {
     }
     fn settle(&mut self) {
         let (slot, n) = self.out.pop_front().unwrap();
-        let (a, g) = self.chip.answers(slot);
-        unsafe { gs_flow_settle(self.f, a.as_ptr(), g.as_ptr(), n as u32) };
+        self.timed(|s| &mut s.settle, |f| {
+            let (a, g) = f.chip.answers(slot);
+            unsafe { gs_flow_settle(f.f, a.as_ptr(), g.as_ptr(), n as u32) };
+        });
     }
     /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after
     /// `until`; the lines still under way count with their turns' averages, and whoever goes on with
@@ -559,7 +586,7 @@ impl<C: Chip> Flow<C> {
                     continue;
                 }
             }
-            if unsafe { gs_flow_walk(self.f, 8) } == 0 {
+            if self.timed(|s| &mut s.walk, |f| unsafe { gs_flow_walk(f.f, 8) }) == 0 {
                 if self.out.len() < ahead && self.hand_over() {
                     continue;
                 }

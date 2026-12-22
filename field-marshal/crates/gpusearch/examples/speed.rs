@@ -3,37 +3,38 @@
 //!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP] [WAYS]
 //! WAYS, one after the other on the same ticks, with commas between: how many batches are out at once,
 //! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
-//! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0).
-//! As in 2,3k3,3x1w2048. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
+//! `d` lines on their way down at once (6). As in 2,3k3,3x1w2048.
+//! In the environment, GPUSEARCH_SIDE=1: batches side by side on the GPU; GPUSEARCH_SPENT=1: where the core's time goes.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{PvConfig, Rng};
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow};
+use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow, Spent};
 use victris_gpusearch::Tables;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 3])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 4])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0];
+        let mut v = [1.0, 1024.0, 0.0, 6.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwx".find(c));
+            what = p.chars().last().and_then(|c| "kwxd".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
-    let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), ..FlowHow::with_room(room) };
+    let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), walkers: ways.iter().fold(6, |m, w| m.max(w.2[3] as u32)), ..FlowHow::with_room(room) };
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -50,7 +51,9 @@ fn main() {
         let ahead = *ahead;
         f.ahead_of(set[0] as u32);
         f.under_way(set[1] as u32);
+        f.going_down(set[3] as u32);
         f.least = set[2];
+        f.spent = std::env::var_os("GPUSEARCH_SPENT").map(|_| Spent::default());
         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
         let mut rng = Rng::new(9);
         let mut s = e.new_match(3);
@@ -98,5 +101,10 @@ fn main() {
             maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
         f.moved = (0, 0.0);
+        if let Some(c) = f.spent {
+            // (the waiting between moves counts too)
+            let each = |s: f64| s * 1e9 / ((sum[0] + sum[2]) * ticks as f64);
+            println!("  the core, nanoseconds a line: {:.0} going down, {:.0} taking answers in, {:.0} picking batches, {:.0} handing them over ({:.0} us a batch)", each(c.walk), each(c.settle), each(c.pick), each(c.start), c.start * 1e6 / (sum[4] * ticks as f64 * (1.0 + sum[2] / sum[0])));
+        }
     }
 }
