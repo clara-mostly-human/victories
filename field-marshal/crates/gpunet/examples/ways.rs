@@ -1,5 +1,5 @@
-//! Lines a second of the search on the GPU, lines under way counted turn by turn and by pair (`Batching::by_pair` and
-//! `Batching::again`), one move after the other on the same position, in turns:
+//! Lines a second of the search on the GPU, lines under way counted turn by turn and by pair (`Batching::by_pair`,
+//! `again` and `cap` 1), one move after the other on the same position, in turns:
 //!   ways MAP NET.json MOVES MS FLIGHT CORES
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
@@ -23,7 +23,7 @@ fn main() {
             while !g.rested() { std::thread::sleep(Duration::from_micros(50)); }
             let mut q = Search::new(&e, &net, PvConfig { max_nodes: 600_000, ..Default::default() });
             let t = Instant::now();
-            let r = q.iterate_batched(&s, u32::MAX, cores, Some(t + Duration::from_millis(ms)), &g, Batching { flight, least: flight / 4, loss: 0.0, by_pair: new, again: new, grace: Duration::ZERO, ..Default::default() });
+            let r = q.iterate_batched(&s, u32::MAX, cores, Some(t + Duration::from_millis(ms)), &g, Batching { flight, least: flight / 4, loss: 0.0, by_pair: new, again: new, cap: new as u32 as f32, grace: Duration::ZERO, ..Default::default() });
             row[new as usize] = r.lines as f64 / t.elapsed().as_secs_f64();
             waits[new as usize] += r.waits as f64 / r.lines.max(1) as f64 / moves as f64;
             if r.gave_up { println!("move {k}: gave up"); }

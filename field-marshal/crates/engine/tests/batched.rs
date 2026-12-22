@@ -114,13 +114,13 @@ fn batches_count_what_they_search() {
         for (threads, loss, by_pair, again) in [(1, 1.0, false, false), (3, 1.0, false, true), (1, 0.0, true, true), (2, 0.0, true, false), (3, 0.4, false, false), (4, 0.0, true, true)] {
             let r = Fake::new(&net, u32::MAX, false);
             let mut se = Search::new(&e, &net, PvConfig { lead_at: 256, max_nodes: 3000, ..Default::default() });
-            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, patience: Duration::from_secs(60), ..Default::default() });
+            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, cap: if again { 1.0 } else { 0.0 }, patience: Duration::from_secs(60), ..Default::default() });
             assert_eq!((got.lines, got.gave_up, got.cut), (9000, false, false));
             whole(&se, 9000);
             assert!(se.nodes() <= 3000);
             // more lines under our turn, as the bot does between ticks
             let ours: RawTurn = se.best(0);
-            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
+            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, cap: if again { 1.0 } else { 0.0 }, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
             assert_eq!(more.lines, 500);
             whole(&se, 9500);
         }
@@ -136,7 +136,7 @@ fn a_dead_reader_is_given_up_on() {
         let r = Fake::new(&net, good, breaks);
         let mut se = Search::new(&e, &net, PvConfig::default());
         let t = Instant::now();
-        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, again: good == 12, ..Default::default() });
+        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, again: good == 12, cap: 0.5 * (threads - 1) as f32, ..Default::default() });
         assert!(got.gave_up && !got.cut);
         assert!(t.elapsed() < Duration::from_secs(5));
         whole(&se, got.lines);
@@ -289,7 +289,7 @@ fn counted_by_pair_the_choices_go_less_in_step() {
     let step = |flight: usize, new: bool| {
         let r = Fake::new(&net, u32::MAX, false);
         let mut se = Search::new(&e, &net, PvConfig::default());
-        se.iterate_batched(&s, 6000, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: 0.0, by_pair: new, again: new, patience: Duration::from_secs(60), ..Default::default() });
+        se.iterate_batched(&s, 6000, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: 0.0, by_pair: new, again: new, cap: new as u32 as f32, patience: Duration::from_secs(60), ..Default::default() });
         whole(&se, 6000);
         se.in_step(100)
     };
