@@ -463,17 +463,22 @@ fn treads(e: &Engine, a: &Aim) -> (Vec<Tiles>, Vec<Tiles>) {
 
 /// Lists of offsets by what they hang on, for all threads. They are kept end to end in one piece:
 /// millions of small ones that stay, made between others that go, hold on to memory all over.
-#[derive(Default)]
-struct Shelf(std::sync::RwLock<(ByAim<(u32, u32)>, Vec<[i8; 2]>)>);
+struct Shelf<K = Aim, H = Asis>(std::sync::RwLock<(HashMap<K, (u32, u32), std::hash::BuildHasherDefault<H>>, Vec<[i8; 2]>)>);
 
-impl Shelf {
-    fn get(&self, a: &Aim) -> Option<Vec<[i8; 2]>> {
+impl<K, H: Default> Default for Shelf<K, H> {
+    fn default() -> Self {
+        Shelf(Default::default())
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, H: std::hash::Hasher + Default> Shelf<K, H> {
+    fn get(&self, a: &K) -> Option<Vec<[i8; 2]>> {
         let q = self.0.read().unwrap();
         q.0.get(a).map(|(from, n)| q.1[*from as usize..(*from + *n) as usize].to_vec())
     }
 
     /// `v` for each of `all`; with `most` of them it starts again.
-    fn put(&self, all: &[Aim], v: &[[i8; 2]], most: usize) {
+    fn put(&self, all: &[K], v: &[[i8; 2]], most: usize) {
         let mut q = self.0.write().unwrap();
         if q.0.len() >= most {
             q.0.clear();
@@ -487,7 +492,7 @@ impl Shelf {
     }
 
     /// `a` has the list that `like` has: then that.
-    fn same(&self, a: Aim, like: &Aim) -> Option<Vec<[i8; 2]>> {
+    fn same(&self, a: K, like: &K) -> Option<Vec<[i8; 2]>> {
         let at = self.0.read().unwrap().0.get(like).copied()?;
         let mut q = self.0.write().unwrap();
         // (another thread can have started it again in between)
@@ -537,6 +542,28 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
     // (from every tile the other can be on to the lines that cross it), a digest of them and
     // how many they are: many aims are the same line
     let (tiles, lines) = ((e.map.w * e.map.h) as usize, ways.lines.first.len());
+    // (that is all the list hangs on: on another part of the map, or with the other's timers
+    // different, it is often the same)
+    let blend = |h: (u64, u64), w: u64| ((h.0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29), (h.1.rotate_left(31) ^ w).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+    let mut h = blend((1, a.best as u64), some as *const Apart as u64);
+    h = fans.iter().fold(blend(h, ways as *const Ways as u64), |h, (end, _)| blend(h, *end as u64));
+    for (k, on) in ground.on.iter().enumerate() {
+        for t in spots(on) {
+            let at = k * tiles + t;
+            if fans.iter().any(|(_, f)| f.told[at] != 0) {
+                h = fans.iter().fold(h, |h, (_, f)| blend(h, f.told[at]));
+            }
+        }
+    }
+    let same = (h.0 as u128) << 64 | h.1 as u128;
+    static LIKE: [std::sync::OnceLock<Shelf<u128, Asis128>>; 64] = [const { std::sync::OnceLock::new() }; 64];
+    let like = LIKE[(h.1 >> 58) as usize].get_or_init(Default::default);
+    let mine: Vec<Aim> = [Some(a), plain].into_iter().flatten().collect();
+    let had = like.get(&same);
+    if let (Some(v), false) = (&had, SLAB_CHECK.load(std::sync::atomic::Ordering::Relaxed)) {
+        shelf.put(&mine, v, 14_000);
+        return v.clone();
+    }
     let mut all = vec![0u64; fans.len() * lines * words];
     for ((_, fan), all) in fans.iter().zip(all.chunks_exact_mut(lines * words)) {
         let mut b = 0usize;
@@ -601,7 +628,13 @@ fn aims(e: &Engine, gun: usize, a: Aim, s: &State, seat: usize, mv: RawTurn) -> 
         order = top.into_iter().map(|k| k.1).collect();
     }
     let v: Vec<[i8; 2]> = order.into_iter().map(|k| some.aims[kept[k].0 as usize]).collect();
-    shelf.put(&[Some(a), plain].into_iter().flatten().collect::<Vec<_>>(), &v, 14_000);
+    if let Some(had) = had {
+        if FOLDED[(had != v) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && had != v {
+            eprintln!("SHOTS WRONG from another place, at tick {}: {}", s.tick, short_state(s));
+        }
+    }
+    shelf.put(&mine, &v, 14_000);
+    like.put(&[same], &v, 14_000);
     v
 }
 
@@ -4545,6 +4578,8 @@ struct Fan {
     /// `by[starts[k * tiles + t]..starts[k * tiles + t + 1]]`
     starts: Vec<u32>,
     by: Vec<u16>,
+    /// for each of these lists a number that tells it from others (0: empty)
+    told: Vec<u64>,
 }
 
 impl Fan {
@@ -4573,7 +4608,7 @@ impl Ways {
     fn from(&'static self, p: P) -> &'static Fan {
         let e = self.e;
         self.of[(p[1] * e.map.w + p[0]) as usize].get_or_init(|| {
-            let mut f = Fan { ends: vec![0], tiles: Vec::new(), starts: Vec::new(), by: Vec::new() };
+            let mut f = Fan { ends: vec![0], tiles: Vec::new(), starts: Vec::new(), by: Vec::new(), told: Vec::new() };
             let mut now = Vec::new();
             for d in &self.lines.first {
                 let mut p = victris_engine::step::fired(&e.rules, self.attack, p, *d).unwrap();
@@ -4598,6 +4633,7 @@ impl Ways {
             }
             f.starts.push(0);
             for l in on {
+                f.told.push(if l.is_empty() { 0 } else { l.iter().fold(l.len() as u64, |h, i| (h ^ *i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)) | 1 });
                 f.by.extend(l);
                 f.starts.push(f.by.len() as u32);
             }
@@ -6400,7 +6436,7 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                     continue;
                 }
                 let on = [if z == 0 { (1.0, q, against) } else { (1.0, against, q) }];
-                if beats_kids(c, s, lists, kids, if z == 0 { c.x } else { 1 - c.x }, &on, need, Try::Limits, &mut rests[z]).is_some() {
+                if beats_kids(c, s, lists, kids, if z == 0 { c.x } else { 1 - c.x }, &on, need, if r >= PLAIN_BOUNDS.load(std::sync::atomic::Ordering::Relaxed) { Try::Bounds } else { Try::Limits }, &mut rests[z]).is_some() {
                     better = Some(q);
                     break;
                 }
@@ -6805,6 +6841,11 @@ static LEAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3
 
 /// --limits 0: a turn left out that the bounds cannot rule out is always solved in full
 static LIMITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// --plain-bounds R: with `R` ticks to go or more one turn a side answers `limit` only as far as the
+/// bounds show it (default 5; 0: never). Else each pair they do not settle asks `limit` in turn,
+/// which does the same a tick lower, and so on down.
+static PLAIN_BOUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
 
 /// Whether fighter `seat` gets no more than `t` from `s` over `r` ticks when both choose without
 /// seeing the other's turn: then the most it can get as far as shown, and what that rests on.
@@ -8278,6 +8319,7 @@ fn main() {
     SMALLEST.store(num("--smallest", 2.0) as usize, std::sync::atomic::Ordering::Relaxed);
     SWEEP.store(num("--sweep", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     GUESS.store(match num("--guess", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    PLAIN_BOUNDS.store(match num("--plain-bounds", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     DEFER.store(match num("--defer", 3.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     USED.store(num("--used", 6.0) as u32, std::sync::atomic::Ordering::Relaxed);
     SEEMS.store(match num("--seems", 9.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
