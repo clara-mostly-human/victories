@@ -19,6 +19,9 @@ const D_DONE: i32 = 58;
 const D_HELP: i32 = 59;
 const D_READY: i32 = 60;
 const D_AGAIN: i32 = 61;
+const D_PARTS: i32 = 62;
+/// parts of lists gone over in a round
+const CAP_PARTS: usize = 1 << 18;
 const TURNS: usize = 16;
 const PAGES: usize = 12;
 const PAGE: usize = 512;
@@ -37,8 +40,15 @@ struct GDuo {
     hard: u32,
     on: [[u32; TURNS]; 2],
     page: [[[u32; PAGES]; TURNS]; 2],
+    // (the GPU's own)
+    v: [f32; 2],
+    n_mix: [u32; 2],
+    mix: [[u32; TURNS]; 2],
+    odds: [[[f32; 2]; TURNS]; 2],
+    chunk: [u32; 2],
+    pad: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<GDuo>() == 1712);
+const _: () = assert!(std::mem::size_of::<GDuo>() == 2128);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -170,11 +180,13 @@ impl LastGpu {
         let count = self.buf_of::<u32>(slot, B_COUNT, 96);
         count.fill(0);
         count[53] = cells as u32;
+        count[73] = CAP_PARTS as u32;
+        self.buf_of::<[u32; 4]>(slot, D_PARTS, CAP_PARTS);
         let chain = self.chain(slot, most);
         let told = |word: u32| as_told(4 * word);
         let plain: Vec<u32> = [4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 29, 30].into_iter().flat_map(|w| [at_place(w), w as u32]).collect();
         let ours = |now: i32, next: i32| {
-            [(21, D_DUOS), (22, D_CELLS), (23, D_POOL), (24, now), (25, next), (6, D_DONE), (7, D_READY), (8, D_IN), (9, D_HELP), (11, D_HEAD), (13, D_AGAIN)].into_iter().flat_map(|(p, b)| [at_place(p), b as u32]).collect::<Vec<u32>>()
+            [(21, D_DUOS), (22, D_CELLS), (23, D_POOL), (24, now), (25, next), (6, D_DONE), (7, D_READY), (8, D_IN), (9, D_HELP), (11, D_HEAD), (13, D_AGAIN), (14, D_PARTS)].into_iter().flat_map(|(p, b)| [at_place(p), b as u32]).collect::<Vec<u32>>()
         };
         let mut runs = ours(D_NOW, D_NEXT);
         runs.extend([kernel("duo_in"), what.len() as u32]);
@@ -195,7 +207,8 @@ impl LastGpu {
             #[rustfmt::skip]
             runs.extend([
                 kernel("duo_cells"), told(63), kernel("duo_help"), as_told(36), kernel("duo_count"), told(57),
-                kernel("duo_ready"), 1, kernel("duo_go"), told(69),
+                kernel("duo_ready"), 1, kernel("duo_solve"), told(69), kernel("part_groups"), 1,
+                kernel("duo_best"), told(74), kernel("duo_go"), told(69),
             ]);
         }
         runs.extend(ours(D_NOW, D_NEXT));

@@ -187,6 +187,23 @@ impl Pause<'_> {
 /// Keys that are well mixed already.
 #[derive(Default)]
 struct Asis(u64);
+/// A quick one for small numbers.
+#[derive(Default)]
+struct Stir(u64);
+impl Hasher for Stir {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 29
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
 impl Hasher for Asis {
     fn finish(&self) -> u64 {
         self.0
@@ -271,7 +288,7 @@ struct Mill<'a> {
     alive: usize,
     by_key: ByKey<u32>,
     /// lists of turns with the GPU, by world and `turns_key`
-    lists: HashMap<(u32, u64), List>,
+    lists: HashMap<(u32, u64), List, BuildHasherDefault<Stir>>,
     n_codes: usize,
     /// the turns that did best lately, by ticks left and side
     best: Vec<[u32; 2]>,
@@ -301,7 +318,7 @@ impl<'a> Mill<'a> {
         if p.rounds > 0 {
             gpu.duo_room(NODES, 3 << 15);
         }
-        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: HashMap::new(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {

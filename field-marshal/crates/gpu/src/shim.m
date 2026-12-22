@@ -167,7 +167,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // same buffers. The kernels are compiled once for all the queues that use them.
 
 // (31 of them can be bound at a time)
-#define NBUF2 62
+#define NBUF2 63
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
 static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || (w >= 28 && w <= 31) || w == 46 || w == 47 || (w >= 51 && w <= 55); }
