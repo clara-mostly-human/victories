@@ -153,6 +153,41 @@ pub trait Sea {
     fn worked(&mut self) -> f64 { 0.0 }
 }
 
+impl<C: Sea + ?Sized> Sea for Box<C> {
+    fn turn_to(&mut self, map: usize) { (**self).turn_to(map) }
+    fn store(&mut self) -> Store<'_> { (**self).store() }
+    fn tables(&mut self) -> &mut Tables { (**self).tables() }
+    fn repack(&mut self) { (**self).repack() }
+    fn aims(&mut self) -> &mut GAims { (**self).aims() }
+    fn go(&mut self, ask: &WAsk, plant: bool) { (**self).go(ask, plant) }
+    fn done(&mut self, wait: f64) -> Result<bool, Lost> { (**self).done(wait) }
+    fn back(&mut self) -> bool { (**self).back() }
+    fn away(&self) -> bool { (**self).away() }
+    #[cfg(gpusearch)]
+    fn gather(&mut self, ask: crate::gather::Gathering) -> Option<Result<(u32, u32), Lost>> { (**self).gather(ask) }
+    fn engine(&mut self, of_8: u8) { (**self).engine(of_8) }
+    fn idle(&mut self) -> bool { (**self).idle() }
+    fn stay_ready(&mut self) { (**self).stay_ready() }
+    fn spent(&mut self) -> (usize, f64) { (**self).spent() }
+    fn worked(&mut self) -> f64 { (**self).worked() }
+}
+
+/// The search in waves on this Mac's GPU. `beside`: 1, the core works out boards while it would only wait; 2, the Neural Engine does
+/// too, with the models `MAP.whole.v512.mlmodelc` in folder `models`.
+#[cfg(gpusearch)]
+pub fn open(maps: Vec<(&'static PvNet, Tables)>, how: &WaveHow, beside: u32, models: &std::path::Path) -> Result<Box<dyn Sea + Send>, String> {
+    let paths: Vec<String> = maps.iter().map(|m| models.join(format!("{}.whole.v{PLACE_VIEWS}.mlmodelc", m.0.map)).to_string_lossy().to_string()).collect();
+    let mut o = crate::ocean::Ocean::open(maps, how)?;
+    if beside > 0 {
+        let missing = paths.iter().find(|p| !std::path::Path::new(p).exists());
+        if let (2.., Some(p)) = (beside, missing) { eprintln!("gpu waves: {p} is not there: the Neural Engine is left alone"); }
+        o.engine(if beside > 1 && missing.is_none() { &paths } else { &[] }, &Default::default())?;
+    }
+    Ok(Box::new(o))
+}
+#[cfg(not(gpusearch))]
+pub fn open(_: Vec<(&'static PvNet, Tables)>, _: &WaveHow, _: u32, _: &std::path::Path) -> Result<Box<dyn Sea + Send>, String> { Err("built without the GPU search".into()) }
+
 /// How long after its time a search still waits for the waves that are out.
 const GRACE: Duration = Duration::from_millis(15);
 /// While the others have the GPU, a search looks this often whether its part has changed.
@@ -718,6 +753,7 @@ pub(crate) fn sizes_agree() -> bool {
 }
 
 /// Bytes of a wave's own memory (`SC_ALL`).
+#[cfg(gpusearch)]
 pub(crate) fn own_bytes() -> usize { unsafe { gs_wave_sizes(7) as usize } }
 
 /// This processor in the GPU's place.
@@ -749,6 +785,8 @@ pub struct Slow<'a> {
     pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
     /// A Neural Engine in play: a wave may fill so many of its places, and their answers are there so many waves later.
     pub engine: Option<(usize, u32)>,
+    /// For tests: while this is set nothing comes back, as from a GPU that fell silent.
+    pub silent: Option<&'static std::sync::atomic::AtomicBool>,
     of_8: u8,
     away: Vec<WAway>,
     filled: Vec<u32>,
@@ -766,13 +804,14 @@ impl<'a> Slow<'a> {
             maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
             nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
             boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, silent: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
         }
     }
 }
 impl Slow<'_> {
     /// For measuring: the positions the tree has.
     pub fn nodes(&self) -> &[WNode] { &self.nodes[..self.count.nodes as usize] }
+    fn quiet(&self) -> bool { self.silent.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) }
     pub fn tree(&self) -> (&[WNode], &[GAct], &[WKid]) { (self.nodes(), &self.acts, &self.kids) }
 }
 impl Sea for Slow<'_> {
@@ -835,6 +874,10 @@ impl Sea for Slow<'_> {
     }
     fn away(&self) -> bool { self.due.iter().any(|d| *d != 0) }
     fn engine(&mut self, of_8: u8) { self.of_8 = of_8; }
-    fn done(&mut self, _: f64) -> Result<bool, Lost> { Ok(true) }
-    fn back(&mut self) -> bool { true }
+    fn done(&mut self, _: f64) -> Result<bool, Lost> { if self.quiet() { Err(Lost) } else { Ok(true) } }
+    fn back(&mut self) -> bool {
+        if self.quiet() { return false; }
+        self.due = [0; PLACES];
+        true
+    }
 }

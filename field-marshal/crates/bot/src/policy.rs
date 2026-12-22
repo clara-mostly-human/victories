@@ -407,6 +407,10 @@ pub struct Playbook {
     /// The searches over guesses at a hidden opponent have the shots ahead of a moving target too
     /// (`tree_pv_lead`), as the search at an opponent in sight has.
     pub tree_pv_unseen_lead: bool,
+    /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an eighth of the
+    /// time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot forget them: the next guess
+    /// starts again from where the opponent was last seen.
+    pub tree_pv_carry: bool,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -514,6 +518,13 @@ pub struct Playbook {
     /// With `tree_pv_flow`: so many batches wait on the GPU ahead of time, written down by a thread of its own, and the search
     /// only gives the word for each (`FlowHow::armed`, up to 24; 12 is what was measured). 0, the default: none.
     pub tree_pv_flow_armed: u32,
+    /// With `tree_pv_flow`: the GPU goes down the tree as well, so many lines at once at most (0, the default: it does not; up to
+    /// 8,192). Its store wants room for 4,000,000 positions (`tree_pv_flow_nodes`, about 700 bytes each); of the other settings
+    /// only `tree_pv_flow_out` and `tree_pv_flow_known` count then (`victris_gpusearch::wave`).
+    pub tree_pv_waves: u32,
+    /// With `tree_pv_waves`: who reads the network beside the GPU. 0: nobody, 1: the search's core while it would only wait, 2 (the
+    /// default): the Neural Engine too, if its models are in `tree_pv_gpu_dir` (`MAP.whole.v512.mlmodelc`).
+    pub tree_pv_waves_beside: u32,
     /// With `tree_pv_flow`: a small file, the same for all the machine's bots, in which each says when it is on the clock and how
     /// much hangs on its move (`stake`), so that others hold back on the GPU they share (`gpusearch::turns`). A bot that
     /// waits for its next tick while another is on the clock keeps to `tree_pv_flow_turns_wait`, batches out and lines waiting ([1, 512]);
@@ -763,6 +774,7 @@ impl Default for Playbook {
             tree_pv_wall_shots: false,
             tree_pv_unseen_frost: false,
             tree_pv_unseen_lead: false,
+            tree_pv_carry: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -787,6 +799,8 @@ impl Default for Playbook {
             tree_pv_flow_together: 1,
             tree_pv_flow_heavy: 128,
             tree_pv_flow_armed: 0,
+            tree_pv_waves: 0,
+            tree_pv_waves_beside: 2,
             tree_pv_flow_turns: String::new(),
             tree_pv_flow_turns_wait: [1, 512],
             tree_pv_flow_turns_less: [2, 1024],
@@ -839,7 +853,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, sharing }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1095,6 +1109,9 @@ impl Playbook {
         if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
             p.tree_pv_unseen_lead = x;
         }
+        if let Some(x) = v.get("tree_pv_carry").and_then(Value::as_bool) {
+            p.tree_pv_carry = x;
+        }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
         }
@@ -1147,7 +1164,7 @@ impl Playbook {
             p.tree_pv_flow = x;
         }
         if let Some(x) = v.get("tree_pv_flow_nodes").and_then(Value::as_u64) {
-            p.tree_pv_flow_nodes = (x as u32).clamp(10_000, 2_000_000);
+            p.tree_pv_flow_nodes = (x as u32).clamp(10_000, 6_000_000);
         }
         if let Some(x) = v.get("tree_pv_flow_join").and_then(Value::as_u64) {
             p.tree_pv_flow_join = x.min(2) as u32;
@@ -1163,6 +1180,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_armed").and_then(Value::as_u64) {
             p.tree_pv_flow_armed = x.min(24) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_waves").and_then(Value::as_u64) {
+            p.tree_pv_waves = x.min(victris_gpusearch::wave::WMAX as u64) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_waves_beside").and_then(Value::as_u64) {
+            p.tree_pv_waves_beside = x.min(2) as u32;
         }
         if let Some(x) = v.get("tree_pv_flow_turns").and_then(Value::as_str) {
             p.tree_pv_flow_turns = x.to_string();
@@ -2284,6 +2307,14 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     // standing in the opponent's frostburst before it goes off
     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
     if my.state != FState::Idle {
+        let near = t.enemy_last_seen.map_or(pb.tree_pv_open && t.from_spawn, |(tick, _)| s.tick - tick <= pb.tree_pv_fog_ticks as i32);
+        let map = pb.tree_pv_fog_maps.is_empty() || pb.tree_pv_fog_maps.iter().any(|m| *m == e.map.name);
+        if pb.tree_pv_carry && pb.search && view.enemy.is_none() && near && map && !pb.tree_pv_dir.is_empty() {
+            if let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) {
+                let short = Playbook { tree_iters: (pb.tree_iters / 8).max((pb.tree_iters > 0) as u32), ..pb.clone() };
+                let _ = pv_guess_decide(t, &short, net, &s, started, t.think_cap_ms(pb.tree_ms) / 8);
+            }
+        }
         return idle;
     }
     // The opening book, while we are on its line and the opponent is out of sight (it only
