@@ -168,7 +168,12 @@ pub fn place(m: &Moved, r: &Rules) -> (usize, usize) {
 pub fn summary(moves: &[Moved], rules: &Rules) -> String {
     let mut out = String::new();
     let (n, avg, two) = cores(moves.iter());
-    out.push_str(&format!("{n} moves, {avg:.2} cores a move on average, {:.0}% of moves with a second core or more for at least half their time\n\n", two * 100.0));
+    out.push_str(&format!("{n} moves, {avg:.2} cores a move on average, {:.0}% of moves with a second core or more for at least half their time\n", two * 100.0));
+    let work: f64 = moves.iter().map(|m| m.work).sum();
+    if work > 0.0 {
+        out.push_str(&format!("about {:.2} times the lines of one core each\n", work / moves.iter().map(|m| m.think_us as f64).sum::<f64>().max(1.0)));
+    }
+    out.push('\n');
     out.push_str(&format!("{:<20}{:>24}{:>24}{:>24}\n", "average cores", LEAD[0], LEAD[1], LEAD[2]));
     for (row, name) in SIGHT.iter().enumerate() {
         out.push_str(&format!("{name:<20}"));
