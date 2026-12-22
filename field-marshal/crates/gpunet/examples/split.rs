@@ -126,7 +126,7 @@ fn child(e: &Engine, net: &PvNet, model: &str, ms: u64, positions: u64, spec: &s
         }
         println!("{} {} {} {} {} {} {} {} {} {} {}", d, r.lines, se.nodes(), r.batches, r.waited.as_secs_f64(), (c.busy() - b0).as_secs_f64(), had[0].as_secs_f64(), had[1].as_secs_f64(), sent[0], sent[1], cpu);
         if r.gave_up {
-            eprintln!("gave up on the chip");
+            eprintln!("{spec}: gave up on the chip after {:.0} ms", 1e3 * d);
         }
     }
 }

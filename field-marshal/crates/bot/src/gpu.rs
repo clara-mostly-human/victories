@@ -6,11 +6,17 @@
 //! aside for a while; after `GIVE_UP` such times it stays off until the process starts again.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_gpunet::GpuNet;
+
+/// Cores this process's searches on the GPU may use now, never more than
+/// `Playbook::tree_pv_gpu_threads`. Whoever shares the machine's cores out among our bots sets
+/// it, from any thread, before a move or during one: a search goes down to it within a few
+/// microseconds and up to it within 2 ms. Unless it is set, it holds nothing back.
+pub static CORES: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Batches a reader has room for: enough for 1,024 lines under way in batches of an eighth.
 const SLOTS: usize = 10;
