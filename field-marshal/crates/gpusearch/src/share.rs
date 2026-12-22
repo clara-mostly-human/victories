@@ -5,6 +5,10 @@
 //! word, so the parts always belong together and nobody ever waits. Until a router answers it says
 //! `Part::WHOLE`: everybody hands over all it can, and the GPU, which takes what it is given in the order it is given,
 //! shares itself out evenly.
+//!
+//! Before each hand-over a search takes `SHARE.now()`, asks its `Purse` whether a wave may go, keeps `Part::out` waves out at
+//! most and fills them with `Part::lines` lines. (How exactly the parts come out in a queue is tested with the router:
+//! `chip.rs` of the bot.)
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -31,12 +35,16 @@ impl Part {
         self.cores == 0 || self.gpu <= 0.0 && self.ane == 0
     }
 
-    /// Lines of a wave, and to send one only every so many times it could: `full` lines are the most that go in one, and
-    /// below `least` a wave costs the GPU about as much as one of `least`. (The two together always make `wave`.)
-    pub fn waves(&self, full: u32, least: u32) -> (u32, u32) {
-        let size = (self.wave.clamp(0.0, 1.0) as f64 * full as f64).max(1.0);
-        let every = (least.min(full) as f64 / size).ceil().max(1.0);
-        ((size * every).round().min(full as f64) as u32, every as u32)
+    /// Whether nothing limits it but its own core: the search with the largest part, whose waves fill what the others leave.
+    pub fn first(&self) -> bool {
+        self.wave >= 1.0
+    }
+
+    /// Lines of its waves, when `full` are the most that go in one and fewer than `least` cost the GPU about as much
+    /// time as `least` do. (Smaller than a full one for a small part: so many lines are chosen before one of
+    /// them has its result, and a search with fewer lines in all stands fewer of those. `Purse` does the rest.)
+    pub fn lines(&self, full: u32, least: u32) -> u32 {
+        ((self.wave.clamp(0.0, 1.0) as f64 * full as f64).round() as u32).max(least).min(full)
     }
 
     fn word(&self) -> u64 {
@@ -67,6 +75,32 @@ impl Share {
     }
 }
 
+/// Keeps a search to its part of the GPU's time. It gets the part as time goes by, pays with the time
+/// that its waves took there, and hands no wave over while it owes. The first search (`Part::first`) never has to
+/// wait, so that no time is left unused. Seconds of any clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Purse {
+    has: f64,
+    at: f64,
+}
+
+impl Purse {
+    /// What it can have put by at most: a pause (our own core was busy with the tree) must not end in a rush that
+    /// holds the others up.
+    const MOST: f64 = 0.002;
+
+    /// Whether a wave may go now. Asked again and again; it never waits.
+    pub fn may(&mut self, now: f64, part: &Part) -> bool {
+        self.has = (self.has + (now - self.at).max(0.0) * part.gpu as f64).min(Self::MOST);
+        self.at = now;
+        !part.holds() && (part.first() || self.has >= 0.0)
+    }
+    /// A wave has been handed over that takes the GPU `seconds` (as the last one of its size did).
+    pub fn pays(&mut self, seconds: f64) {
+        self.has = (self.has - seconds).max(-0.02);
+    }
+}
+
 /// This process's.
 pub static SHARE: Share = Share::whole();
 
@@ -89,17 +123,34 @@ mod tests {
     }
 
     #[test]
-    fn small_parts_send_fewer_waves_and_not_smaller_ones() {
-        let at = |wave: f32| Part { wave, ..Part::WHOLE }.waves(4096, 1024);
-        assert_eq!([at(1.0), at(0.5), at(0.25)], [(4096, 1), (2048, 1), (1024, 1)]);
-        assert_eq!(at(0.125), (1024, 2));
-        assert_eq!(at(0.0).0, 1024);
-        for k in 1..=1000 {
-            let (n, every) = at(k as f32 / 1000.0);
-            assert!((1024..=4096).contains(&n));
-            assert!((n as f64 / every as f64 / 4096.0 - k as f64 / 1000.0).abs() < 0.001, "{k}: {n} every {every}");
-        }
+    fn a_small_part_makes_smaller_waves_down_to_what_pays() {
+        let at = |wave: f32| Part { wave, ..Part::WHOLE }.lines(4096, 1024);
+        assert_eq!([at(1.0), at(0.5), at(0.25), at(0.125), at(0.0)], [4096, 2048, 1024, 1024, 1024]);
         // a full wave smaller than what pays goes out as it is
-        assert_eq!(Part::WHOLE.waves(512, 1024), (512, 1));
+        assert_eq!(Part::WHOLE.lines(512, 1024), 512);
+        assert!(Part::WHOLE.first() && !Part { wave: 0.99, ..Part::WHOLE }.first());
+    }
+
+    #[test]
+    fn a_purse_holds_a_search_to_its_part_of_the_time() {
+        let small = Part { gpu: 0.2, wave: 0.4, out: 1, ..Part::WHOLE };
+        let (mut p, mut first, mut spent, mut most) = (Purse::default(), Purse::default(), 0.0, 0.0);
+        for k in 0..100_000 {
+            let now = k as f64 * 1e-5;
+            // (a stop of 50 ms in the middle)
+            if (50_000..55_000).contains(&k) {
+                continue;
+            }
+            if p.may(now, &small) {
+                p.pays(0.0005);
+                spent += 0.0005;
+            }
+            assert!(first.may(now, &Part::WHOLE), "the first search never waits");
+            first.pays(0.001);
+            most = f64::max(most, spent - 0.2 * now);
+        }
+        assert!((0.188..0.2).contains(&spent), "{spent}");
+        assert!(most < 0.003, "{most}");
+        assert!(!p.may(2.0, &Part { gpu: 0.5, ane: 0, cores: 0, ..small }), "told to stand still, it stands still");
     }
 }
