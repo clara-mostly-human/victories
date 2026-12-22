@@ -454,6 +454,10 @@ pub struct Playbook {
     /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
     /// about as many new ones a tick as it runs lines, 100,000 and more.
     pub tree_pv_gpu_nodes: u32,
+    /// With `tree_pv_gpu_dir`: the searches over guesses at a hidden opponent (`tree_pv_fog_ticks`)
+    /// read the big network on the GPU too (on, the default), or stay with the network of
+    /// `tree_pv_dir`.
+    pub tree_pv_gpu_guess: bool,
     /// Fixed search size: stop after this many iterations instead of at `tree_ms` (still never
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
     /// every time from the same seed.
@@ -685,6 +689,7 @@ impl Default for Playbook {
             tree_pv_flight: 512,
             tree_pv_flight_loss: 1.0,
             tree_pv_gpu_nodes: 300_000,
+            tree_pv_gpu_guess: true,
             tree_iters: 0,
             engine_023: false,
             book: std::collections::HashMap::new(),
@@ -1006,6 +1011,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_gpu_nodes").and_then(Value::as_u64) {
             p.tree_pv_gpu_nodes = (x as u32).clamp(10_000, 4_000_000);
+        }
+        if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
+            p.tree_pv_gpu_guess = x;
         }
         if let Some(x) = v.get("tree_turn_model").and_then(Value::as_str) {
             p.tree_turn_model = x.to_string();
@@ -1871,10 +1879,6 @@ thread_local! {
     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// A search on the GPU starts no new line in the last milliseconds of its think time: those
-/// under way take this long to come back.
-const GPU_LANDING_MS: u64 = 5;
-
 /// How the playbook's searches on the GPU run.
 fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching {
     let flight = pb.tree_pv_flight as usize;
@@ -2031,7 +2035,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     }
     if !pb.tree_pv_gpu_dir.is_empty() {
         // (starts opening the networks at the match's first decision, seen or not)
-        let _ = crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name);
+        crate::gpu::warm(&pb.tree_pv_gpu_dir);
     }
     // standing in the opponent's frostburst before it goes off
     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
@@ -2244,14 +2248,13 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let mut finished = false;
             if let Some(b) = &seat {
                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
-                // the lines still out when no more are started take a few milliseconds to come back
-                let until = started + std::time::Duration::from_millis(plain_until.saturating_sub(GPU_LANDING_MS));
-                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), gpu_batching(pb));
+                // the lines still out when the time is up are left out: a few hundred of the move's
+                // tens of thousands, and waiting for them took 5 ms on a quiet machine, 20 on a busy one
+                let until = started + std::time::Duration::from_millis(plain_until);
+                let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb) };
+                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), how);
                 done = r.lines;
                 finished = !r.gave_up;
-                if r.cut {
-                    note = "pv-gpu-cut";
-                }
                 if r.gave_up {
                     b.stalled();
                     // The tree is whole. With enough of the think time left, today's search starts
@@ -3508,6 +3511,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     let mut guesses: Vec<PvGuess> = Vec::new();
     let mut first: Option<(State, [Vec<(RawTurn, u32, f64)>; 2], f64)> = None;
     let (mut done, mut spent) = (0u32, 0.0f32);
+    // the big network on the GPU, when this map has one and the GPU is well
+    let mut seat = if pb.tree_pv_known || !pb.tree_pv_model_dir.is_empty() || !pb.tree_pv_gpu_guess { None } else { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) };
+    let mut note = if seat.is_some() { "pv-gpu-guess" } else { "pv-guess" };
     // the searches' values of their roots for fighter 0, weighted by their guesses
     let mut value_sum = 0.0f32;
     // with tree_pv_blind_spread every guess's search may aim our blind attacks at any guess's
@@ -3527,12 +3533,42 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() });
-        search.root_known = pv_known(t, pb, s);
-        pv_model(&mut search, pb, &e.map.name, me);
+        let search_with = |net: &'static victris_engine::pvnet::PvNet| {
+            let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() });
+            search.root_known = pv_known(t, pb, s);
+            pv_model(&mut search, pb, &e.map.name, me);
+            search
+        };
+        let mut search = search_with(seat.as_ref().map_or(net, |b| b.net()));
         let mut lines = 0u32;
-        loop {
-            let chunk = if share > 0 { (share - lines).min(500) } else { 500 };
+        // on the GPU: a guess with a small part of the time has fewer lines under way, about the
+        // same part of its lines as a whole move's; one with next to none left gets 3 ms
+        let mut on_gpu = false;
+        if let Some(b) = seat.as_ref().filter(|b| b.rested()) {
+            let left = until.saturating_sub(started.elapsed().as_millis() as u64).max(3);
+            let most = pb.tree_pv_flight as usize;
+            let whole = gpu_batching(pb);
+            let flight = if share > 0 { share as usize / 100 } else { most * left as usize / deadline.max(1) as usize }.clamp(64.min(most), most);
+            let how = victris_engine::pvsearch::Batching { flight, least: flight / 4, grace: std::time::Duration::ZERO, ..whole };
+            let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
+            let r = search.iterate_batched(&root, if share > 0 { share } else { u32::MAX }, 1, end, b.gpu(), how);
+            lines = r.lines;
+            if r.gave_up {
+                b.stalled();
+            }
+            on_gpu = !r.gave_up && lines > 0;
+        }
+        if seat.is_some() && !on_gpu {
+            // the GPU went quiet: this guess and the rest of them as without it
+            seat = None;
+            note = "pv-guess-lost";
+            if lines < 1000 {
+                search = search_with(net);
+                lines = 0;
+            }
+        }
+        while !on_gpu {
+            let chunk = if share > 0 { share.saturating_sub(lines).min(500) } else { 500 };
             search.iterate(&root, chunk);
             lines += chunk;
             if (share > 0 && lines >= share) || (share == 0 && started.elapsed().as_millis() as u64 >= until) {
@@ -3565,6 +3601,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             first = Some((root, [wide(0), wide(1)], search.value() as f64));
         }
         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
+        search.end();
     }
     let (mut turn, _, mut q) = pooled.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).copied()?;
     if pb.tree_pv_blind_shots {
@@ -3603,7 +3640,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         g.retain(|other, _| other.0 == key.0);
         g.insert(key, PvGuesses { tick: s.tick, ours: turn, guesses });
     });
-    Some(Decision { turn, sims: done, score: q as f64, note: "pv-guess" })
+    Some(Decision { turn, sims: done, score: q as f64, note })
 }
 
 /// Pondering for the learned search: after `decide` has sent its turn, more lines under that

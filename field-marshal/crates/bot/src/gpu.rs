@@ -16,6 +16,8 @@ use victris_gpunet::GpuNet;
 const SLOTS: usize = 10;
 /// How long the GPU is left alone after a search gave up on it.
 const REST: Duration = Duration::from_secs(10);
+/// How long a search waits for the batches the one before it left out (0.3 to 0.5 ms each).
+const LANDING: Duration = Duration::from_millis(10);
 /// Give-ups after which it stays off.
 const GIVE_UP: u32 = 20;
 
@@ -41,6 +43,17 @@ impl Seat {
     }
     pub fn gpu(&self) -> &'static GpuNet {
         &self.big.gpu
+    }
+    /// Waits up to `LANDING` for the batches the last search left out; whether they are back.
+    pub fn rested(&self) -> bool {
+        let asked = Instant::now();
+        while !self.big.gpu.rested() {
+            if asked.elapsed() > LANDING {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        true
     }
     /// The search gave up on the GPU: it is left alone for a while.
     pub fn stalled(&self) {
@@ -98,7 +111,15 @@ fn open(dir: &str) -> HashMap<String, Big> {
     all
 }
 
+/// Starts opening a folder's networks, if that has not begun.
+pub fn warm(dir: &str) {
+    if !dir.is_empty() {
+        folder(dir);
+    }
+}
+
 /// The big network for `map`, when there is one, it is open, and the GPU is free and well.
+/// A search that ended on time left its last batches out: they get up to `LANDING` to finish.
 pub fn seat(dir: &str, map: &str) -> Option<Seat> {
     if dir.is_empty() {
         return None;
@@ -112,10 +133,11 @@ pub fn seat(dir: &str, map: &str) -> Option<Seat> {
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    if lock(&big.rest_until).is_some_and(|u| Instant::now() < u) || !big.gpu.rested() {
+    if lock(&big.rest_until).is_some_and(|u| Instant::now() < u) {
         return None;
     }
-    Some(Seat { big, _busy: busy })
+    let seat = Seat { big, _busy: busy };
+    seat.rested().then_some(seat)
 }
 
 /// Waits until a folder's networks are open (for tests and the offline arena, where the first

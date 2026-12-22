@@ -88,13 +88,13 @@ fn batches_count_what_they_search() {
         for (threads, loss) in [(1, 1.0), (3, 1.0), (1, 0.0), (3, 0.4)] {
             let r = Fake::new(&net, u32::MAX, false);
             let mut se = Search::new(&e, &net, PvConfig { lead_at: 256, max_nodes: 3000, ..Default::default() });
-            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, ..Default::default() });
+            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, patience: Duration::from_secs(60), ..Default::default() });
             assert_eq!((got.lines, got.gave_up, got.cut), (9000, false, false));
             whole(&se, 9000);
             assert!(se.nodes() <= 3000);
             // more lines under our turn, as the bot does between ticks
             let ours: RawTurn = se.best(0);
-            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, ..Default::default() }).unwrap();
+            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
             assert_eq!(more.lines, 500);
             whole(&se, 9500);
         }
@@ -132,4 +132,22 @@ fn late_answers_are_not_waited_for() {
     assert!(got.cut && !got.gave_up);
     assert!(t.elapsed() < Duration::from_secs(3));
     whole(&se, got.lines);
+}
+
+#[test]
+fn the_time_is_kept_when_nothing_is_waited_for() {
+    let e = Engine::shipped("arena-21");
+    let net = PvNet::blank("arena-21", 32, 64, 5);
+    let s = middle(&e);
+    let r = Fake::new(&net, u32::MAX, false);
+    let mut se = Search::new(&e, &net, PvConfig::default());
+    let how = Batching { flight: 96, least: 24, grace: Duration::ZERO, ..Default::default() };
+    let t = Instant::now();
+    let got = se.iterate_batched(&s, u32::MAX, 1, Some(t + Duration::from_millis(200)), &r, how);
+    assert!(got.lines > 0 && !got.gave_up);
+    assert!(t.elapsed() >= Duration::from_millis(200));
+    whole(&se, got.lines);
+    // a count is always run to its end
+    let got = se.iterate_batched(&s, 500, 1, Some(Instant::now() + Duration::from_secs(60)), &r, how);
+    assert_eq!((got.lines, got.cut), (500, false));
 }

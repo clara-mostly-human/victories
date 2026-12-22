@@ -326,7 +326,8 @@ pub struct Batching {
     pub deep: usize,
     /// give up on the reader when a batch is out and nothing has come back for this long
     pub patience: std::time::Duration,
-    /// lines still out this long after `until` are not waited for any longer
+    /// lines still out this long after `until` are not waited for any longer; zero: `until` is
+    /// kept to the microsecond and the lines out (half a percent of a move's) are always left out
     pub grace: std::time::Duration,
     /// what a turn is credited with for a line still under way through it, between two marks:
     /// 1, a lost game; 0, the turn's result so far, so that only its count goes up. Lost games
@@ -1431,7 +1432,8 @@ impl<'a> Search<'a> {
                 }
                 while !closing && !full && fl.active < flight && some < 16 {
                     if self.nodes.len() >= self.cfg.max_nodes { full = true; break; }
-                    if started >= count || late(started) { closing = true; break; }
+                    if started >= count { closing = true; break; }
+                    if late(started) { (closing, cut) = (true, grace.is_zero()); break; }
                     if first.is_none() { self.lead_when_due(root); }
                     let pair = first.as_mut().map(|f| f.next());
                     started += 1;
@@ -1445,7 +1447,8 @@ impl<'a> Search<'a> {
                     grab(&jobs).extend(fl.out.drain(..));
                     asked.fetch_add(n, Ordering::Relaxed);
                 }
-                if closing && fl.active == 0 { break; }
+                if closing && fl.active == 0 { cut = false; break; }
+                if cut { break; }
                 if threads > 1 && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
                 // nothing to choose and nothing back (or no other thread): this one does the others' work too
                 if b.take(e, net, even, aim, &outs, &answered, &mut self.pass, &mut self.buf) { idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
@@ -2207,6 +2210,13 @@ impl<'a> Search<'a> {
         }
         let mut slots: Vec<Option<Node>> = old.into_iter().map(Some).collect();
         self.nodes = order.iter().filter_map(|id| slots[*id as usize].take()).collect();
+        let_go(slots, order.len());
+    }
+
+    /// Done with this search: a big tree is freed on another thread, since that takes about 15 ms
+    /// for 100,000 positions, all of it the move's.
+    pub fn end(mut self) {
+        let_go(std::mem::take(&mut self.nodes), 0);
     }
 
     /// Room for new positions when the tree holds `full` of them or more: it is cut down to
@@ -2231,6 +2241,15 @@ impl<'a> Search<'a> {
         let (_, first_out, _) = lines.select_nth_unstable_by(target, |a, b| b.cmp(a));
         let least = *first_out + 1;
         self.keep_under(0, least);
+    }
+}
+
+/// Frees what is left of a tree, on another thread when that is a lot (`kept`: how many of its
+/// positions are not in it any more).
+fn let_go<T: Send + 'static>(left: Vec<T>, kept: usize) {
+    if left.len() - kept.min(left.len()) > 20_000 {
+        // (when no thread can be had, what it was given is freed here)
+        let _ = std::thread::Builder::new().spawn(move || drop(left));
     }
 }
 
