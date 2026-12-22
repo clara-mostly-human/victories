@@ -77,7 +77,7 @@ fn main() {
                 s.fighters[1 - x].pos = [0, 1].map(|k| g[0][k].as_i64().expect("a tile") as i32);
                 s
             }).collect();
-            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
+            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, ends: pb.store_guide_end, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
             let r = marshal::guide::refuse(e, n as i64, at, x, asked);
             std::thread::sleep(std::time::Duration::from_millis(ms + 20));
             let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at])).collect();
@@ -101,7 +101,7 @@ fn main() {
                     continue;
                 }
                 let from = Instant::now();
-                let Some(j) = live.judge(d, w, [&l[0], &l[1]], margin, false, before.as_ref()) else { break };
+                let Some(j) = live.judge(d, w, [&l[0], &l[1]], margin, [&[]; 2], false, before.as_ref()) else { break };
                 let of = |z: usize| json!([l[z].len(), j[z].open.iter().filter(|o| **o).count(), j[z].more.len(), j[z].sure, j[z].answers.len()]);
                 rows.push(json!({ "ticks": d, "worth": w, "solve": solved, "judge": from.elapsed().as_secs_f64(), "ours": of(0), "theirs": of(1), "parts": j[0].secs }));
                 before = Some(j);
@@ -173,7 +173,7 @@ fn main() {
                 if worths.len() == 5 {
                     for m in [0.0, 0.5, 1.0, 2.0, 4.0] {
                         live.go_on(10.0);
-                        let Some(j) = live.judge(5, worths[4], [&l[0], &l[1]], m, false, None) else { break };
+                        let Some(j) = live.judge(5, worths[4], [&l[0], &l[1]], m, [&[]; 2], false, None) else { break };
                         let of = |z: usize| {
                             let a = &acts[if z == 0 { x } else { 1 - x }];
                             let all: u32 = a.iter().map(|a| a.1).sum();

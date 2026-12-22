@@ -148,6 +148,9 @@ pub struct How {
     /// a turn is ruled out only when it gives up more than the margin over both of the last two depths it was asked about for
     /// (what a tick more brings, a pad reached or a shot landed, is often the whole of what it gave up), and asked anew at each depth
     pub twice: bool,
+    /// how much what a position is worth beyond the solved ticks counts beside their hp (`endworth`; 0: not at all): a turn of the
+    /// root that leaves more may give up as much more, and with `price` it is taken into what a turn is charged
+    pub ends: f64,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -275,6 +278,8 @@ pub struct Asked {
     pub ticks: u32,
     pub margin: f64,
     pub ahead: bool,
+    /// as `How::ends`: a way to move that leaves more may give up as much more
+    pub ends: f64,
     /// when our turn is chosen; it goes on for `after` longer, with what the next tick's guesses come from
     pub end: Instant,
     pub after: Duration,
@@ -344,7 +349,7 @@ pub fn refuse(e: &Engine, game: i64, guesses: Vec<State>, me: usize, asked: Aske
 
 /// One tick of `refuse`.
 fn at_guesses(live: &mut Live, r: &Round) {
-    let Asked { ticks, margin, ahead, end, after } = r.asked;
+    let Asked { ticks, margin, ahead, ends, end, after } = r.asked;
     let left = || (end + after).saturating_duration_since(Instant::now()).as_secs_f64();
     let from = Instant::now();
     let mut worths: Vec<Vec<f64>> = vec![Vec::new(); r.guesses.len()];
@@ -361,7 +366,10 @@ fn at_guesses(live: &mut Live, r: &Round) {
                 worths.push(w);
             }
             let solved = from.elapsed().as_secs_f32() * 1e3;
-            let mut stand = |d: u32, w: f64| live.judge(d, w, [&r.ways, &[]], margin, ahead, Some(&none)).map(|j| j[0].open.clone());
+            let mut stand = |d: u32, w: f64| {
+                let more = if ends > 0.0 { spared(live, d, 0, &r.ways, ends).0 } else { Vec::new() };
+                live.judge(d, w, [&r.ways, &[]], margin, [&more, &[]], ahead, Some(&none)).map(|j| j[0].open.clone())
+            };
             if last.is_empty() && d > LEAST {
                 let Some(open) = stand(d - 1, worths[d as usize - 2]) else { return };
                 *last = open;
@@ -372,6 +380,17 @@ fn at_guesses(live: &mut Live, r: &Round) {
             held(&r.said)[i] = Word { ticks: d, open, at: [solved, from.elapsed().as_secs_f32() * 1e3] };
         }
     }
+}
+
+/// For each of `turns` of side `z` by how much it leaves more at the end of `d` ticks than the best mix does, times `by` (0: not
+/// more); and what each leaves against that mix, below as above it.
+fn spared(live: &Live, d: u32, z: usize, turns: &[RawTurn], by: f64) -> (Vec<f64>, Vec<f64>) {
+    let of = |l: &[RawTurn]| live.ends(d, z, l);
+    let mix: Vec<RawTurn> = live.best(d).map_or(Vec::new(), |b| b[z].iter().map(|m| m.0).collect());
+    let (Some(all), Some(top)) = (of(turns), of(&mix)) else { return Default::default() };
+    let top = top.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let left: Vec<f64> = all.iter().map(|w| by * (w - top)).collect();
+    (left.iter().map(|w| w.max(0.0)).collect(), left)
 }
 
 impl Refused {
@@ -479,6 +498,10 @@ struct Top {
     /// `How::busy`: the ticks each of its turns was last asked about for
     asked: [Vec<u32>; 2],
     /// `How::price`: hp each of them gives up, as far as it is known
+    given: [Vec<f32>; 2],
+    /// `How::ends`: what each leaves at the end of the ticks solved, against what the best mix leaves
+    ends: [Vec<f64>; 2],
+    /// `How::price`: what each is charged, both together
     cost: [Vec<f32>; 2],
     /// `How::twice`: whether each stood the last time it was asked about, and what it gave up by itself then
     last: [Vec<(Last<bool>, Last<f32>)>; 2],
@@ -492,13 +515,13 @@ struct Top {
 /// `How::busy`: up to this many ticks all turns are asked about.
 const ALL: u32 = 4;
 /// `How::price`: hp the turns are priced to: at most the first a turn that holds for it, half way between the two about it for the others.
-const PRICES: [f64; 7] = [0.25, 1.0, 2.0, 3.0, 4.5, 6.0, 9.0];
+const PRICES: [f64; 9] = [0.25, 1.0, 2.0, 3.0, 4.5, 6.0, 9.0, 13.0, 18.0];
 /// `How::busy`: share of a side's lines from which a turn is asked about before the root is solved deeper.
 const SHARE: f32 = 0.04;
 
 impl Top {
     fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), cost: Default::default(), last: Default::default(), refused: Default::default(), before: None, over: false }
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), given: Default::default(), ends: Default::default(), cost: Default::default(), last: Default::default(), refused: Default::default(), before: None, over: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -553,7 +576,8 @@ impl Top {
             Some(b) if how.twice => Some([0, 1].map(|z| Judged { answers: b[z].answers.clone(), ..Default::default() })),
             b => b.clone(),
         };
-        let Some(mut j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, known.as_ref()) else { return false };
+        let more = [0, 1].map(|z| if how.ends > 0.0 { spared(&self.live, self.depth, z, &l[z], how.ends).0 } else { Vec::new() });
+        let Some(mut j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, [&more[0], &more[1]], how.ahead, known.as_ref()) else { return false };
         for z in 0..2 {
             self.last[z].resize(l[z].len(), Default::default());
             self.refused[z].resize(l[z].len(), false);
@@ -569,8 +593,9 @@ impl Top {
             }
         }
         self.asked = [0, 1].map(|z| vec![if how.price > 0.0 { self.depth - 1 } else { self.depth }; l[z].len()]);
-        (0..2).for_each(|z| self.cost[z].resize(l[z].len(), 0.0));
+        (0..2).for_each(|z| self.given[z].resize(l[z].len(), 0.0));
         (self.seen, self.lists, self.before) = (n, l, Some(j));
+        self.weigh(how);
         self.say(sh, how, me, true);
         true
     }
@@ -631,11 +656,6 @@ impl Top {
         best.1
     }
 
-    /// Whether turn `t` of side `z` stands over `d` ticks. None: not finished in time.
-    fn stands(&mut self, how: &How, z: usize, t: RawTurn, d: u32) -> Option<bool> {
-        self.holds(how, z, t, d, how.margin)
-    }
-
     /// Whether it gives up no more than `margin` hp over `d` ticks. None: not finished in time.
     fn holds(&mut self, how: &How, z: usize, t: RawTurn, d: u32, margin: f64) -> Option<bool> {
         self.live.go_on(left(how));
@@ -644,14 +664,44 @@ impl Top {
         lists[z] = &one;
         // (nothing known before, and no answers looked for)
         let blank: [Judged; 2] = Default::default();
-        self.live.judge(d, self.worths[d as usize - 1], lists, margin, how.ahead, Some(&blank)).map(|j| j[z].open[0])
+        self.live.judge(d, self.worths[d as usize - 1], lists, margin, [&[]; 2], how.ahead, Some(&blank)).map(|j| j[z].open[0])
+    }
+
+    /// `How::ends`: what each turn of the lists leaves at the end of the ticks solved, and with `How::price` what it is charged.
+    fn weigh(&mut self, how: &How) {
+        if how.ends > 0.0 {
+            self.ends = [0, 1].map(|z| spared(&self.live, self.depth, z, &self.lists[z], how.ends).1);
+        }
+        if how.price > 0.0 {
+            for z in 0..2 {
+                self.charge(how, z);
+            }
+        }
+    }
+
+    /// The charge for each turn of side `z`: by how much it does worse than the best of them, the hp it gives up and what it leaves
+    /// taken together. True when one changed.
+    fn charge(&mut self, how: &How, z: usize) -> bool {
+        let left = |i: usize| self.ends[z].get(i).map_or(0.0, |w| *w as f32);
+        // (the turns of the best mix give up nothing, and the best of them leaves 0)
+        let top = (0..self.given[z].len()).map(|i| left(i) - self.given[z][i]).fold(0.0, f32::max);
+        let most = how.margin as f32 * if how.ends > 0.0 { 2.0 } else { 1.0 };
+        let cost: Vec<f32> = (0..self.given[z].len()).map(|i| (top - left(i) + self.given[z][i]).clamp(0.0, most)).collect();
+        let new = cost.len() != self.cost[z].len() || cost.iter().zip(&self.cost[z]).any(|c| (c.0 - c.1).abs() > 0.01);
+        self.cost[z] = cost;
+        new
+    }
+
+    /// The hp turn `i` of side `z` may give up: `How::margin`, and as much more as it leaves more.
+    fn bar(&self, how: &How, z: usize, i: usize) -> f64 {
+        how.margin + self.ends[z].get(i).map_or(0.0, |w| w.max(0.0))
     }
 
     fn ask(&mut self, sh: &Shared, how: &How, me: usize, z: usize, i: usize) -> bool {
         if how.price > 0.0 {
             return self.price(sh, how, me, z, i);
         }
-        let Some(ok) = self.stands(how, z, self.lists[z][i], self.depth) else { return false };
+        let Some(ok) = self.holds(how, z, self.lists[z][i], self.depth, self.bar(how, z, i)) else { return false };
         self.asked[z][i] = self.depth;
         if self.rule(how, z, i, ok) {
             self.say(sh, how, me, false);
@@ -676,7 +726,8 @@ impl Top {
     /// What turn `i` of side `z` gives up over the ticks solved, to within the steps of `PRICES`; above `How::margin` it is ruled out.
     fn price(&mut self, sh: &Shared, how: &How, me: usize, z: usize, i: usize) -> bool {
         let t = self.lists[z][i];
-        let steps: Vec<f64> = PRICES.iter().copied().filter(|p| *p < how.margin).chain([how.margin]).collect();
+        let bar = self.bar(how, z, i);
+        let steps: Vec<f64> = PRICES.iter().copied().filter(|p| *p < bar).chain([bar]).collect();
         // (most give up nothing; then by halves)
         let (mut low, mut high, mut at) = (0, steps.len(), 0);
         while low < high {
@@ -688,15 +739,16 @@ impl Top {
         held(&sh.said).priced[z] += 1;
         let cost = match low {
             0 => 0.0,
-            k if k == steps.len() => how.margin,
+            k if k == steps.len() => bar,
             k => 0.5 * (steps[k - 1] + steps[k]),
         } as f32;
         // (with `twice`: the less of the last two)
         let last = &mut self.last[z][i].1;
         last.put(self.depth, cost);
         let cost = last.before.filter(|_| how.twice).map_or(cost, |b| b.min(cost));
-        if self.rule(how, z, i, low < steps.len()) || (cost - self.cost[z][i]).abs() > 0.01 {
-            self.cost[z][i] = cost;
+        self.given[z][i] = cost;
+        let changed = self.rule(how, z, i, low < steps.len());
+        if self.charge(how, z) || changed {
             self.say(sh, how, me, false);
         }
         true
@@ -707,19 +759,20 @@ impl Top {
     fn join(&mut self, sh: &Shared, how: &How, me: usize, n: u32, l: [Vec<RawTurn>; 2]) -> bool {
         for z in 0..2 {
             for i in self.lists[z].len()..l[z].len() {
-                let Some(ok) = self.stands(how, z, l[z][i], LEAST) else { return false };
+                let Some(ok) = self.holds(how, z, l[z][i], LEAST, how.margin) else { return false };
                 let Some(j) = &mut self.before else { return false };
                 // (it may be one the solver brought in itself)
                 let known = j[z].more.iter().position(|m| *m == l[z][i]).map(|k| j[z].more.remove(k)).is_some();
                 j[z].open.push(ok || known || how.twice);
                 self.asked[z].push(if how.price > 0.0 { LEAST - 1 } else { LEAST });
-                self.cost[z].push(0.0);
+                self.given[z].push(0.0);
                 self.last[z].push(Default::default());
                 self.last[z][i].0.put(LEAST, ok);
                 self.refused[z].push(false);
             }
         }
         (self.seen, self.lists) = (n, l);
+        self.weigh(how);
         self.say(sh, how, me, false);
         true
     }
@@ -734,7 +787,7 @@ impl Top {
                         Some(i) => {
                             (j[z].open[i], self.asked[z][i]) = (true, self.depth);
                             self.last[z][i].0.put(self.depth, true);
-                            self.refused[z][i] = false;
+                            (self.refused[z][i], self.given[z][i]) = (false, 0.0);
                         }
                         None if !j[z].more.contains(t) => j[z].more.push(*t),
                         None => {}
@@ -742,6 +795,7 @@ impl Top {
                 }
             }
         }
+        self.weigh(how);
         self.say(sh, how, me, true);
     }
 }
@@ -799,7 +853,7 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
     live.turn_to(&w.at);
     live.go_on(left(how).min(EACH));
     let Some(v) = live.worth(d) else { return true };
-    let Some(j) = live.judge(d, v, [&w.lists[me], &w.lists[1 - me]], how.margin, how.ahead, w.done.as_ref().map(|k| &k.1)) else { return true };
+    let Some(j) = live.judge(d, v, [&w.lists[me], &w.lists[1 - me]], how.margin, [&[]; 2], how.ahead, w.done.as_ref().map(|k| &k.1)) else { return true };
     sh.guide.tell(told(node, d, &j, me));
     {
         let mut s = held(&sh.said);

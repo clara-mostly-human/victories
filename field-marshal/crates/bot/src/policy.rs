@@ -524,6 +524,10 @@ pub struct Playbook {
     /// With `store_guide`: a turn is ruled out only when it gives up too much over both of the last two depths, and is asked about
     /// anew at each depth. Off: what one depth ruled out stays out.
     pub store_guide_twice: bool,
+    /// How much what a position is worth beyond the solved ticks counts in the solver's word at the root and at the guesses, beside
+    /// the hp won in them (`endworth`: who is sooner at the pads, the power-up, what was spent; 1: as measured, 0: not at all). A turn that
+    /// leaves more may give up as much more hp, and `store_guide_price` is taken of both together. Stored answers count hp alone.
+    pub store_guide_end: f64,
     /// With the opponent out of sight and the search over guesses at where it stands (`tree_pv_fog_ticks`): one thread more solves
     /// `store_guide_ticks` ticks from every guess, and a turn whose move gives up more than this many hp at one of them is not
     /// played; the search chooses among the rest. 0 (the default): off.
@@ -795,6 +799,7 @@ impl Default for Playbook {
             store_guide_price: 0.0,
             store_guide_hidden: 0.0,
             store_guide_twice: false,
+            store_guide_end: 0.0,
             store_guide_between: 0,
             store_found: String::new(),
             store_busy: String::new(),
@@ -1027,6 +1032,9 @@ impl Playbook {
             }
         }
         p.store_guide_twice = v.get("store_guide_twice").and_then(Value::as_bool).unwrap_or(p.store_guide_twice);
+        if let Some(x) = v.get("store_guide_end").and_then(Value::as_f64) {
+            p.store_guide_end = x.max(0.0);
+        }
         if let Some(x) = v.get("store_guide_hidden").and_then(Value::as_f64) {
             p.store_guide_hidden = x.max(0.0);
         }
@@ -2511,7 +2519,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
                 let among = crate::solvedplay::among();
-                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, twice: pb.store_guide_twice, shelf, started, end };
+                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, twice: pb.store_guide_twice, ends: pb.store_guide_end, shelf, started, end };
                 let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, how);
                 search.guide(b.guide.clone());
                 b
@@ -3851,6 +3859,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             ticks: pb.store_guide_ticks,
             margin: pb.store_guide_hidden,
             ahead: pb.store_guide_ahead,
+            ends: pb.store_guide_end,
             end: started + std::time::Duration::from_millis(deadline),
             after: std::time::Duration::from_millis(80),
         };

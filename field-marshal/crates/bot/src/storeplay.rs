@@ -367,6 +367,24 @@ pub mod solver {
             (!n.xs.is_empty() && !n.ys.is_empty()).then(|| [n.xs.clone(), n.ys.clone()])
         }
 
+        /// What each of `turns` of side `z` (0: the one this was made for) leaves at the end of the `d` ticks beside the hp
+        /// (`endworth`), to that side, against the other's best mix over them; after `worth(d)`.
+        pub fn ends(&self, d: u32, z: usize, turns: &[RawTurn]) -> Option<Vec<f64>> {
+            let mix = &self.best(d)?[1 - z];
+            let all: f64 = mix.iter().map(|m| m.1 as f64).sum();
+            let me = if z == 0 { self.c.x } else { 1 - self.c.x };
+            let of = |t: &RawTurn| {
+                mix.iter()
+                    .map(|(o, w)| {
+                        let mut st = self.s;
+                        self.c.e.step(&mut st, &if me == 0 { [*t, *o] } else { [*o, *t] });
+                        *w as f64 / all * crate::endworth::end_worth(self.c.e, &st, me, d as i32 - 1).sum()
+                    })
+                    .sum()
+            };
+            Some(turns.iter().map(of).collect())
+        }
+
         /// What `t` gives up over `d` ticks against best play (after `solve` to `d`, its worth `v`).
         pub fn gives_up(&mut self, d: u32, t: RawTurn, v: f64) -> Option<f64> {
             self.c.depth = d;
@@ -401,7 +419,8 @@ pub mod solver {
         /// the answers it found stay, so that only the turns left are asked about.
         /// With `ahead` a turn may give up as much more as the bursts can do that land after the `d`
         /// ticks: those in the air, and its own when it throws one. What they bring is not in the worth.
-        pub fn judge(&mut self, d: u32, v: f64, lists: [&[RawTurn]; 2], margin: f64, ahead: bool, before: Option<&[Judged; 2]>) -> Option<[Judged; 2]> {
+        /// `more`: for each turn of the lists the hp it may give up on top of the margin (none: empty).
+        pub fn judge(&mut self, d: u32, v: f64, lists: [&[RawTurn]; 2], margin: f64, more: [&[f64]; 2], ahead: bool, before: Option<&[Judged; 2]>) -> Option<[Judged; 2]> {
             let late_hp = if ahead { landing(&self.s, d) } else { 0 };
             let (c, s) = (&mut self.c, self.s);
             c.depth = d;
@@ -443,7 +462,7 @@ pub mod solver {
                     }
                     let on: Vec<(f64, usize, usize)> = mix.iter().map(|(w, a)| if z == 0 { (*w, *q, *a) } else { (*w, *a, *q) }).collect();
                     let mut rests = [Why::of(d), Why::of(d)];
-                    let may = margin + late_hp as f64 + if ahead { thrown(c.e, &turns[z][*q]) as f64 } else { 0.0 };
+                    let may = margin + more[z].get(n).unwrap_or(&0.0) + late_hp as f64 + if ahead { thrown(c.e, &turns[z][*q]) as f64 } else { 0.0 };
                     let open = n >= lists[z].len() || beats_kids(c, &s, turns, &mut kids, me, &on, worth - may - SAME, how, &mut rests).is_some();
                     if late(c) {
                         return None;
@@ -470,8 +489,9 @@ pub mod solver {
                 let other = if z == 0 { 1 - c.x } else { c.x };
                 let worth = if z == 0 { v } else { -v };
                 let mut answers: Vec<usize> = (0..turns[1 - z].len()).collect();
-                let open: Vec<usize> = at[z].iter().enumerate().filter(|(n, _)| out[z].open.get(*n).copied().unwrap_or(true)).map(|(_, q)| *q).collect();
-                for q in open {
+                let open: Vec<(usize, usize)> = at[z].iter().copied().enumerate().filter(|(n, _)| out[z].open.get(*n).copied().unwrap_or(true)).collect();
+                for (n, q) in open {
+                    let margin = margin + more[z].get(n).unwrap_or(&0.0);
                     let mut by = None;
                     for (i, a) in answers.iter().enumerate() {
                         let on = [if z == 0 { (1.0, q, *a) } else { (1.0, *a, q) }];
@@ -502,9 +522,9 @@ pub mod solver {
             self.c.stop
         }
 
-        /// Its tables hold as much as they may: it has to start afresh.
+        /// Its own tables hold as much as they should in a solver that stays (about 50 MB): it has to start afresh. What all share stays.
         pub fn full(&self) -> bool {
-            self.c.memo.len() + self.c.pure[0].len() + self.c.pure[1].len() > self.c.max_entries / 2
+            self.c.memo.len() + self.c.pure[0].len() + self.c.pure[1].len() > self.c.max_entries / 10
         }
 
         /// The answers found on the way, for a store: fingerprint and answer.
