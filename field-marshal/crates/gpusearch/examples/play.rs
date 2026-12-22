@@ -4,6 +4,8 @@
 //! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25;
 //!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one.
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
+//! PLAY_MOVES=1: a line for every move of a search in waves: STORE game tick, new lines on top of the kept ones, positions in the store
+//! (and with lists) and its room, how often it was moved together in this move and how many ms that took, waves, dropped lines, ms late.
 //! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
 //! A line a game as it ends (GAME, twice its start's number and one more with the seats swapped, A's points, how much more hp A had
 //! left, ticks, lines a move of A and of B, the latest move of each in ms), the score at the end.
@@ -165,6 +167,7 @@ fn main() {
     let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f32) { match by { Side::Waves(w) => (w.root(), w.value()), Side::Flow(f, _) => (f.root(), f.value()) } };
     let say = std::env::var("PLAY_SAY").ok().map(|v| v.parse::<f64>().unwrap());
     let anew = std::env::var_os("PLAY_NEW").is_some();
+    let each_move = std::env::var_os("PLAY_MOVES").is_some();
     let mut got = Vec::new();
     for k in first..first + pairs {
         let mut both = 0.0;
@@ -172,6 +175,7 @@ fn main() {
             let (mut s, mut rng) = (e.new_match(9000 + k as i64), Rng::new(177 + k as u64));
             let (mut before, mut moves, mut lines, mut late): (Option<State>, u32, [f64; 2], [f64; 2]) = (None, 0, [0.0; 2], [0.0; 2]);
             let mut sums = vec![[0f64; 6]; by.len()];
+            let mut store = [(0u64, 0f64, 0u64, 0u64); 2];
             while s.result.is_none() {
                 let mut pair = [RawTurn::IDLE; 2];
                 if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
@@ -188,6 +192,14 @@ fn main() {
                                 Side::Flow(..) => String::new(),
                             };
                             println!("FEW {} tick {} {}: {l} new lines on top of {}, {ms:.1} ms late; {how}", 2 * k + swap, s.tick, ["A", "B"][p], root[0].iter().map(|t| t.1 as u64).sum::<u64>() - l as u64);
+                        }
+                        if let (true, Side::Waves(w)) = (each_move, &mut *q) {
+                            let (t, all) = (w.told(), w.visits());
+                            // (a new tree counts its moves from 0 again)
+                            let was = std::mem::replace(&mut store[p], (w.moved.0 as u64, w.moved.1, t.waves as u64, t.capped as u64));
+                            let (moved, took) = if w.moved.0 as u64 >= was.0 { (w.moved.0 as u64 - was.0, w.moved.1 - was.1) } else { (w.moved.0 as u64, w.moved.1) };
+                            let since = |now: u32, was: u64| if now as u64 >= was { now as u64 - was } else { now as u64 };
+                            println!("STORE {} {} {}: {l} new on {}, {} positions, {} with lists, room {}, moved {moved} times in {:.1} ms, {} waves, {} dropped, {ms:.1} ms late", 2 * k + swap, s.tick, ["A", "B"][p], all.saturating_sub(l), t.nodes, t.grown, rooms[0], took * 1e3, since(t.waves, was.2), since(t.capped, was.3));
                         }
                         (lines[p], late[p]) = (lines[p] + l as f64, late[p].max(ms));
                         pair[seat] = pick(&root[seat], if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);

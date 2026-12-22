@@ -764,7 +764,13 @@ impl<C: Sea> Waves<C> {
         }
         self.to = to;
         self.moved = (self.moved.0 + 1, self.moved.1 + t0.elapsed().as_secs_f64());
-        m + 2 * WMAX < self.how.grown as usize
+        self.enough(m)
+    }
+
+    /// Whether two more waves have room beside `m` positions with lists.
+    fn enough(&mut self, m: usize) -> bool {
+        let wide = ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width).min(WMAX as u32);
+        m + 2 * (wide as usize) < self.how.grown as usize
     }
 
     /// `make_room` where the store lies, if that can do it.
@@ -792,7 +798,7 @@ impl<C: Sea> Waves<C> {
         }
         (k.count.nodes, k.count.grown, k.count.acts, k.count.full) = (m, m, acts, 0);
         self.root = 0;
-        Some(m as usize + 2 * WMAX < self.how.grown as usize)
+        Some(self.enough(m as usize))
     }
 
     /// Lines that went through the root.
