@@ -215,13 +215,42 @@ kernel void sides_shots(constant GRules* worlds [[buffer(0)]],
         }
         list = on_way ? aims[2 + d] : aims[1];
     }
+    // Most of them leave us where we went: those go on a map, tile by tile, and a shot's line is
+    // walked once for all of them.
+    const int MAP = 6;
+    uint2 map[(2 * MAP + 1) * (2 * MAP + 1)];
+    int wide = 2 * reach + 1, k_far = k;
+    char2 stand = at[0].xy, went = moved[0];
+    if (reach <= MAP) {
+        for (int i = 0; i < wide * wide; i++) map[i] = uint2(0);
+        k_far = 0;
+        for (int o = 0; o < k; o++) {
+            if (all(at[o].xy == stand) && all(moved[o] == went)) {
+                map[(at[o].w - stand.y + reach) * wide + at[o].z - stand.x + reach][who[o] >> 5] |= 1u << (who[o] & 31);
+            } else {
+                at[k_far] = at[o];
+                moved[k_far] = moved[o];
+                who[k_far++] = who[o];
+            }
+        }
+    }
     uint2 hit[SK];
     short2 aim[SK];
     int n_kept = 0;
     for (int a = list.x; a < list.x + list.y; a++) {
         int ax = cx + aims[a].x, ay = cy + aims[a].y;
         uint2 mask = uint2(0);
-        for (int o = 0; o < k; o++) {
+        int mx = ax - went.x, my = ay - went.y;
+        if (k_far < k && (mx != 0 || my != 0)) {
+            device const GSweep& s = sweeps[off + (my + SWD) * SWS + mx + SWD];
+            // (each of them is hit by the first tile that is its own, and stops nothing else)
+            for (int t = 0; t < s.n; t++) {
+                int dx = s.tx[t], dy = s.ty[t], px = stand.x + dx, py = stand.y + dy;
+                if (px < 0 || py < 0 || px >= R.w || py >= R.h || walls[R.walls_off + py * R.w + px] != 0) break;
+                if (iabs_(dx) <= reach && iabs_(dy) <= reach) mask |= map[(dy + reach) * wide + dx + reach];
+            }
+        }
+        for (int o = 0; o < k_far; o++) {
             int dx = ax - moved[o].x, dy = ay - moved[o].y;
             if (dx == 0 && dy == 0) continue;
             device const GSweep& s = sweeps[off + (dy + SWD) * SWS + dx + SWD];

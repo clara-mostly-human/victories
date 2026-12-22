@@ -122,7 +122,6 @@ kernel void duo_round(device GQueue& now [[buffer(24)]],
     atomic_store_explicit(&n.n_slots, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_ready, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_parts, 0, memory_order_relaxed);
-    atomic_store_explicit(&n.n_more, 0, memory_order_relaxed);
 }
 
 // A line gets pages for its cells and a place in the round, or waits for the next.
@@ -169,8 +168,10 @@ kernel void duo_lay(device uint* base_line [[buffer(10)]],
     o.pad[1] = 0;
     uint at = atomic_fetch_add_explicit(&n.n_lines, 1, memory_order_relaxed);
     lines[at] = o;
-    for (uint i = 0; i < cells; i++) cell_line[first + i] = at;
-    for (uint i = 0; i < nb; i++) base_line[base + i] = at;
+    uint i = 0;
+    for (; i + 4 <= cells; i += 4) *(device packed_uint4*)(cell_line + first + i) = packed_uint4(at);
+    for (; i < cells; i++) cell_line[first + i] = at;
+    for (i = 0; i < nb; i++) base_line[base + i] = at;
 }
 
 kernel void duo_laid(device uint* base_line [[buffer(10)]],
@@ -265,6 +266,8 @@ kernel void duo_ready(device GHead& head [[buffer(11)]],
                       uint gid [[thread_position_in_grid]]) {
     uint k = atomic_load_explicit(&n.n_ready, memory_order_relaxed), cells = atomic_load_explicit(&n.n_cells, memory_order_relaxed);
     groups(n.g_ready, k);
+    // (a group for each)
+    groups(n.g_solve, 32 * k);
     head.games += k;
     head.cells += cells;
     head.lines += atomic_load_explicit(&n.n_lines, memory_order_relaxed);
@@ -286,19 +289,24 @@ kernel void duo_solve(device const uint* ready [[buffer(7)]],
                       device GDuo* duos [[buffer(21)]],
                       device const dd* cells [[buffer(22)]],
                       device Trip& n [[buffer(26)]],
-                      uint gid [[thread_position_in_grid]]) {
+                      uint gid [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup Room<DT, dd> w;
     if (gid >= atomic_load_explicit(&n.n_ready, memory_order_relaxed)) return;
     uint node = ready[gid];
     device GDuo& d = duos[node];
     device const GNode& q = nodes[node];
     int k[2] = {(int)d.n_on[0], (int)d.n_on[1]};
-    d.n_mix[0] = 0;
-    if (atomic_load_explicit(&d.hard, memory_order_relaxed) != 0) return;
-    dd m[DT * DT], odds[2][DT], v = dd_of(0);
-    for (int i = 0; i < k[0]; i++) {
-        for (int j = 0; j < k[1]; j++) m[i * k[1] + j] = cell_of(d, cells, 0, i, d.on[1][j]);
+    bool hard = atomic_load_explicit(&d.hard, memory_order_relaxed) != 0;
+    dd odds[2][DT], v = dd_of(0);
+    if (!hard) {
+        for (int c = (int)lane; c < k[0] * k[1]; c += 32) w.m[c] = cell_of(d, cells, 0, c / k[1], d.on[1][c % k[1]]);
+        all_see();
+        hard = !small_game<DT>(w, k[0], k[1], v, odds[0], odds[1], lane);
     }
-    if (!small_game<DT>(m, k[0], k[1], v, odds[0], odds[1])) return;
+    if (lane != 0) return;
+    d.n_mix[0] = 0;
+    if (hard) return;
     d.v = float2(v.h, v.l);
     for (uint z = 0; z < 2; z++) {
         uint c = 0;

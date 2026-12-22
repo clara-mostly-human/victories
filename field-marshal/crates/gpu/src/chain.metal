@@ -24,8 +24,7 @@ struct Trip {
     uint g_lay[3], g_lines[3], g_base[3], g_cells[3], g_slots[3], g_ready[3];
     atomic_uint n_parts;
     uint cap_parts, g_parts[3];
-    atomic_uint n_more;
-    uint g_more[3];
+    uint g_solve[3];
 };
 struct GSide {
     ulong key;   // (with the other two mixed in, so that one half written is none)

@@ -207,7 +207,7 @@ impl LastGpu {
             #[rustfmt::skip]
             runs.extend([
                 kernel("duo_cells"), told(63), kernel("duo_help"), as_told(36), kernel("duo_count"), told(57),
-                kernel("duo_ready"), 1, kernel("duo_solve"), told(69), kernel("part_groups"), 1,
+                kernel("duo_ready"), 1, kernel("duo_solve"), told(77), kernel("part_groups"), 1,
                 kernel("duo_best"), told(74), kernel("duo_go"), told(69),
             ]);
         }

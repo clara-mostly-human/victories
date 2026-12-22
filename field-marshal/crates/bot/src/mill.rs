@@ -123,6 +123,8 @@ pub struct Report {
     pub ones_ms: f64,
     pub wait_ms: f64,
     pub busy_ms: f64,
+    /// time before the first trip: the GPU's programs are made ready
+    pub start_ms: f64,
 }
 impl Report {
     fn add(&mut self, o: &Report) {
@@ -153,6 +155,7 @@ impl Report {
         self.ones_ms += o.ones_ms;
         self.wait_ms += o.wait_ms;
         self.busy_ms += o.busy_ms;
+        self.start_ms = self.start_ms.max(o.start_ms);
     }
 }
 
@@ -822,7 +825,10 @@ pub fn run(p: &Plan, h: &Hooks, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report
             .map(|_| {
                 scope.spawn(move || {
                     class_of_work(p.qos);
-                    one(Mill::new(*p, h)?, work)
+                    let t0 = Instant::now();
+                    let mut m = Mill::new(*p, h)?;
+                    m.n.start_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    one(m, work)
                 })
             })
             .collect();
