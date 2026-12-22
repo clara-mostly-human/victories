@@ -50,6 +50,7 @@
 //!       (blast: frost going off within 3 ticks with its victim close by)
 //!   --fire N: both fire for N ticks first, so that several shots of each are in the air
 //!   --low N: both fighters have 1 to N hp, so that either or both can die in any tick
+//!   --end N: the match ends on the clock within 1 to N ticks
 //!   --volleys R: the solver rules shots out in groups from R ticks to go on (its default is 6),
 //!     and always tries to
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
@@ -171,6 +172,25 @@ fn wild(e: &Engine, s: &State, g: &mut Rng) -> State {
         }
     }
     s
+}
+
+/// `s` moved in time, with all that is timed in it, to where the match has `left` ticks to go.
+fn late(e: &Engine, s: &mut State, left: i32) {
+    let by = e.rules.max_ticks - left - s.tick;
+    s.tick += by;
+    for f in &mut s.fighters {
+        f.state_end += by;
+        if f.power_until != victris_engine::state::NO_BUFF {
+            f.power_until += by;
+        }
+    }
+    for a in &mut s.areas[..s.n_areas as usize] {
+        a.launched_tick += by;
+        a.explodes_tick += by;
+    }
+    for p in &mut s.pads[..e.map.pads.len()] {
+        p.respawn_tick += by;
+    }
 }
 
 /// Both fighters fire for `ticks` ticks, wherever a shot can still matter, so that several shots of
@@ -383,6 +403,7 @@ fn main() {
     let wilds = num("--wild", 0.0);
     let fire = num("--fire", 0.0) as usize;
     let low = num("--low", 0.0) as usize;
+    let end = num("--end", 0.0) as usize;
     let pick = opt("--pick");
     let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
@@ -482,6 +503,10 @@ fn main() {
                         f.hp = 1 + g.below(low) as i32;
                     }
                     q.at += &format!(" (made up: low, seed {seed} job {j})");
+                }
+                if end > 0 {
+                    late(e, &mut q.s, 1 + g.below(end) as i32);
+                    q.at += &format!(" (made up: late, seed {seed} job {j})");
                 }
                 if fire > 0 {
                     fire_some(e, &solver::audit_turns, &mut q.s, fire, &mut g);
