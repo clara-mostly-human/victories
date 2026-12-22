@@ -816,6 +816,8 @@ impl<C: Sea> Waves<C> {
     }
     /// Each fighter's turns at the root with their lines and mean result (`pvsearch::Search::root`).
     pub fn root(&mut self) -> [Vec<(RawTurn, u32, f32)>; 2] { self.lists().map(|l| l.iter().map(|a| (a.turn(), a.n, if a.n > 0 { a.w / a.n as f32 } else { 0.0 })).collect()) }
+    /// The network's share for each of these turns.
+    pub fn priors(&mut self) -> [Vec<f32>; 2] { self.lists().map(|l| l.iter().map(|a| a.prior).collect()) }
     /// The root's value for fighter 0 (`pvsearch::Search::value`).
     pub fn value(&mut self) -> f32 {
         let root = self.root as usize;

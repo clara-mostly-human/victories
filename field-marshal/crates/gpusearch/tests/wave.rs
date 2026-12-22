@@ -123,3 +123,51 @@ fn orders(both: bool) {
         }
     }
 }
+
+/// A few lines that come to a position go to the turns that are next by the rule, for each fighter, and none to a turn far behind
+/// them. (The search for the level at which they are shared out once stopped a line early, and the last line went to any turn: in a
+/// group of five a fifth of the lines, at every step down the tree, and dangers were seen late.)
+#[test]
+fn small_groups_go_to_the_best_turns() {
+    let (mut groups, mut stray) = (0, Vec::new());
+    for map in ["columns-21", "pillars-21"] {
+        let (e, n) = (Engine::shipped(map), net(map));
+        let how = WaveHow { width: 1024, first: 1024, ring: 1 << 18, ..WaveHow::with_room(60_000) };
+        for seed in 0..4 {
+            let mut w = Waves::new(Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how), &how);
+            w.plant(0, &start(&e, &n, seed), &PvConfig::default()).unwrap();
+            w.set_width(16);
+            w.run(1_500, None, 1, None).unwrap();
+            for k in 0..100 {
+                let q = [5, 6, 8, 11, 16, 24, 40][k % 7];
+                w.set_width(q);
+                let (value, visits, before, waves) = (w.sea.nodes()[w.at_root() as usize].v, w.visits(), w.root(), w.told().waves);
+                w.run(q, None, 1, None).unwrap();
+                if w.told().waves > waves + 1 { continue; } // (some found no room further down, and others came after them)
+                let after = w.root();
+                let priors = w.priors();
+                let c = how.c * (visits as f32 + 0.5 * q as f32).sqrt();
+                for x in 0..2 {
+                    let un = if x == 0 { value } else { -value } - how.fpu;
+                    // what the turn's line number `more` from here on is worth
+                    let worth = |i: usize, more: u32| {
+                        let (_, had, mean) = before[x][i];
+                        (if had > 0 { mean } else { un }) + c * priors[x][i] / (had + more) as f32
+                    };
+                    let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q.min(1 + (how.cap * before[x][i].1 as f32) as u32)).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
+                    all.sort_by(|a, b| b.total_cmp(a));
+                    let (last, top) = (all[(q as usize).min(all.len()) - 1], all[0]);
+                    let slack = 1e-5 + 2e-3 * (top - last).abs();
+                    // (one fighter's turns have exactly their lines, the other's are met by them in proportion: with luck, one more or less)
+                    for i in 0..before[x].len() {
+                        let got = after[x][i].1 - before[x][i].1;
+                        if got > 0 && worth(i, 1) < last - slack { stray.push((map, seed, q, x, i, got, worth(i, 1), last, top)); }
+                    }
+                    groups += 1;
+                }
+            }
+        }
+    }
+    assert!(groups > 200, "{groups} groups");
+    assert!(stray.is_empty(), "{} of {groups} groups: {:?}", stray.len(), &stray[..stray.len().min(4)]);
+}
