@@ -478,10 +478,9 @@ pub struct Playbook {
     /// `tree_pv_dir`.
     pub tree_pv_gpu_guess: bool,
     /// With `tree_pv_gpu_dir`: the whole search but its tree runs on the GPU (`crate::gpuflow`), in
-    /// sight, over guesses (with `tree_pv_gpu_guess`) and pondering. It has up to `tree_pv_flight`
-    /// lines under way (best at 1,024), which count as with `tree_pv_flight_pairs`, and takes one
-    /// core; the other settings of `tree_pv_flight_` and `tree_pv_gpu_threads` are for the search
-    /// without this one. That one plays wherever `gpuflow::seat` has no store to give, and inside
+    /// sight, over guesses (with `tree_pv_gpu_guess`) and pondering. Its lines under way count as
+    /// with `tree_pv_flight_pairs`, and it takes one core; the settings of `tree_pv_flight` and
+    /// `tree_pv_gpu_threads` are for the search without this one. That one plays wherever `gpuflow::seat` has no store to give, and inside
     /// the same think time when the GPU falls silent part-way. Not with `tree_pv_known`,
     /// `tree_pv_model_dir` or `tree_pv_weigh`. Off by default.
     pub tree_pv_flow: bool,
@@ -491,6 +490,9 @@ pub struct Playbook {
     /// of the store) are moved together in the wait for the next tick; where the store holds less
     /// than about one and a half ticks' worth that takes the search's own time too.
     pub tree_pv_flow_nodes: u32,
+    /// With `tree_pv_flow`: how many lines may be under way at once (1,024, the default; 16 to 2,048).
+    /// More of them fill larger batches, and a search of few lines chooses worse for it.
+    pub tree_pv_flow_waiting: u32,
     /// With `tree_pv_flow`: batches out at once (1 to 4), and whether the GPU may work on two of them
     /// side by side. Which is fastest depends on the machine, and a wrong one costs more than half
     /// of the lines: `cargo run --release -p victris-gpusearch --example speed` tells them apart.
@@ -738,6 +740,7 @@ impl Default for Playbook {
             tree_pv_gpu_guess: true,
             tree_pv_flow: false,
             tree_pv_flow_nodes: 1_000_000,
+            tree_pv_flow_waiting: 1024,
             tree_pv_flow_out: 2,
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
@@ -781,7 +784,7 @@ impl Playbook {
 
     /// The settings of `tree_pv_flow`.
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1084,6 +1087,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_nodes").and_then(Value::as_u64) {
             p.tree_pv_flow_nodes = (x as u32).clamp(10_000, 2_000_000);
+        }
+        if let Some(x) = v.get("tree_pv_flow_waiting").and_then(Value::as_u64) {
+            p.tree_pv_flow_waiting = x.clamp(16, crate::gpuflow::MOST as u64) as u32;
         }
         if let Some(x) = v.get("tree_pv_flow_out").and_then(Value::as_u64) {
             p.tree_pv_flow_out = x.clamp(1, 4) as u32;
@@ -2344,7 +2350,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
                 let lines = if pb.tree_iters > 0 { pb.tree_iters } else { u32::MAX };
                 let from = flown.filter(|k| k.tick + 1 == s.tick).map(|k| k.root);
-                let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), pb.tree_pv_flight, from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
+                let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
                 silent = matches!(found, Err(crate::gpuflow::Nothing::Silent));
                 if let Ok(f) = found {
                     let Some((turn, q)) = pv_turn(t, pb, &s, &f.root) else { return idle };
@@ -3692,7 +3698,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             // (a guess with next to none of the time left gets 3 ms, as below)
             let left = until.saturating_sub(started.elapsed().as_millis() as u64).max(3);
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
-            match f.search(e, &root, &config, pb.tree_pv_flight, None, if share > 0 { share } else { u32::MAX }, end) {
+            match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end) {
                 Ok(f) if f.stamp.is_some() => found = Some(f),
                 other => {
                     // the rest of the guesses, and this one if it found nothing, as without the setting: on
@@ -3846,7 +3852,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let (count, end) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
     if let Some(mut k) = PV_FLOWN.with(|k| k.borrow_mut().remove(&key)) {
         let seat = crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, Some(k.stamp));
-        let more = seat.and_then(|mut s| s.ponder(t.me, &k.ours, pb.tree_pv_flight, count, end));
+        let more = seat.and_then(|mut s| s.ponder(t.me, &k.ours, count, end));
         let done = more.as_ref().map_or(0, |m| m.0);
         if let Some((_, theirs)) = more {
             k.theirs = theirs;

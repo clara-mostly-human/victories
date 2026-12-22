@@ -8,6 +8,7 @@
 use crate::tree::{root, GAct, GNode, NONE};
 use crate::*;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
@@ -149,8 +150,9 @@ pub trait Chip {
     /// where the next batch's asks go (one of `SLOTS` places, by turns)
     fn asks(&mut self, slot: usize) -> &mut [GAsk];
     fn start(&mut self, slot: usize, n: usize);
-    /// Whether the oldest batch is done; with `wait` only when it is, or when it took too long.
-    fn done(&mut self, slot: usize, wait: bool) -> Result<bool, Lost>;
+    /// Whether the oldest batch is done, after a wait of up to `wait` seconds. Err: it took longer
+    /// than a batch ever should, and was waited for as long as that.
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost>;
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]);
     /// After a loss: whether nothing is out any more, so that the store may be used again.
     fn back(&mut self) -> bool;
@@ -186,7 +188,7 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn start(&mut self, slot: usize, n: usize) {
         (**self).start(slot, n)
     }
-    fn done(&mut self, slot: usize, wait: bool) -> Result<bool, Lost> {
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
         (**self).done(slot, wait)
     }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
@@ -215,6 +217,13 @@ pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool,
 
 /// Most positions that stay when the store is moved together: 10 to 15 ms of work.
 const KEEP: f64 = 300_000.0;
+/// How long after its time a search still waits for the answers it asked for, which else takes 1 to
+/// 3 ms. After that it ends without them: a move that is late is worth less than a few lines.
+const GRACE: Duration = Duration::from_millis(15);
+/// Searches that ended late, of which the first hundred say so.
+static LATE: AtomicU32 = AtomicU32::new(0);
+/// For `Chip::done`: as long as the chip thinks a batch may take.
+pub const PATIENT: f64 = f64::MAX;
 
 /// The GPU gave no answer in time, or an error. What it was to write may still be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,8 +267,12 @@ pub struct Flow<C: Chip> {
     pace: f64,
     lines: f64,
     think: f64,
-    /// seconds it took to move the store together last
+    /// seconds it takes to move the store together, going by the last times
     tidy: f64,
+    /// the last search ended with batches out (`GRACE`), and their lines are still under way
+    open: bool,
+    /// when the last search began to end
+    last: Instant,
     /// batches, positions worked out and seconds the core stood waiting since the tree was planted
     pub batches: u64,
     pub worked: u64,
@@ -277,7 +290,7 @@ unsafe impl<C: Chip + Send> Send for Flow<C> {}
 impl<C: Chip> Drop for Flow<C> {
     fn drop(&mut self) {
         while let (false, Some((slot, _))) = (self.lost, self.out.pop_front()) {
-            self.lost = self.chip.done(slot, true).is_err();
+            self.lost = self.chip.done(slot, PATIENT).is_err();
         }
         unsafe { gs_flow_close(self.f) };
         // a GPU that fell silent keeps its memory: it may still write there
@@ -295,7 +308,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.0, batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
     }
 
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
@@ -335,22 +348,32 @@ impl<C: Chip> Flow<C> {
         self.worked += n as u64;
         true
     }
-    fn done(&mut self, wait: bool) -> Result<bool, Lost> {
+    /// Whether the oldest batch is back, after a wait of up to `wait` seconds.
+    fn done(&mut self, wait: f64) -> Result<bool, Lost> {
         let r = self.chip.done(self.out[0].0, wait);
         self.lost |= r.is_err();
         r
+    }
+    /// The same after a wait that is over `GRACE` after `until`.
+    fn done_by(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        self.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()))
     }
     fn settle(&mut self) {
         let (slot, n) = self.out.pop_front().unwrap();
         let (a, g) = self.chip.answers(slot);
         unsafe { gs_flow_settle(self.f, a.as_ptr(), g.as_ptr(), n as u32) };
     }
-    /// Every line gets its result, and nothing is out any more.
-    fn drain(&mut self) -> Result<(), Lost> {
+    /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after
+    /// `until`; the lines still under way count with their turns' averages, and whoever goes on with
+    /// the tree has to do this first.
+    fn drain(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         unsafe { gs_flow_finish(self.f) };
+        self.open = true;
         loop {
             while !self.out.is_empty() {
-                self.done(true)?;
+                if !self.done_by(until)? {
+                    return Ok(false);
+                }
                 self.settle();
             }
             if self.told().2 == 0 || !self.hand_over() {
@@ -358,7 +381,15 @@ impl<C: Chip> Flow<C> {
             }
         }
         unsafe { gs_flow_unstop(self.f) };
-        Ok(())
+        self.open = false;
+        Ok(true)
+    }
+    /// Whether nothing is under way any more that a search before this left (`GRACE`).
+    fn closed(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        if self.lost {
+            return Err(Lost);
+        }
+        if self.open { self.drain(until) } else { Ok(true) }
     }
 
     /// Forgets the tree and starts one at `s`, a position of map `map` (as the chip counts them).
@@ -369,9 +400,10 @@ impl<C: Chip> Flow<C> {
         }
         // (a search that ended in a panic may have left some out)
         while !self.out.is_empty() {
-            self.done(true)?;
+            self.done(PATIENT)?;
             self.out.pop_front();
         }
+        self.open = false;
         self.chip.turn_to(map);
         let p = self.chip.tables().pack(s).map_err(Not::Covered)?;
         self.aim(s, cfg);
@@ -380,7 +412,7 @@ impl<C: Chip> Flow<C> {
         unsafe { gs_flow_plant(self.f) };
         (self.batches, self.worked, self.idle, self.moved, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0);
         self.hand_over();
-        self.done(true)?;
+        self.done(PATIENT)?;
         self.settle();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())
@@ -454,14 +486,15 @@ impl<C: Chip> Flow<C> {
         if kept {
             self.chip.lists_from(ends);
         }
-        self.tidy = t0.elapsed().as_secs_f64();
-        self.moved = (self.moved.0 + 1, self.moved.1 + self.tidy);
+        let took = t0.elapsed().as_secs_f64();
+        self.tidy = took.max(0.8 * self.tidy);
+        self.moved = (self.moved.0 + 1, self.moved.1 + took);
         kept && !unsafe { gs_flow_full(self.f) }
     }
 
     /// Lines until `lines` more have their result or `until` is past; `ahead` batches out at once.
-    /// Lines still waiting at the end get their results too (one or two batches). Returns how many
-    /// it was.
+    /// Lines still waiting at the end get their results too (one or two batches), if those come
+    /// within `GRACE`. Returns how many it was.
     pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         let (t0, was) = (Instant::now(), self.worked);
         let r = self.go(lines, until, 0.0, ahead, lead);
@@ -470,13 +503,17 @@ impl<C: Chip> Flow<C> {
             (self.pace, self.think) = ((self.worked - was) as f64 / took, took);
             self.lines = r.unwrap_or(0) as f64 / took;
         }
+        let late = until.map_or(0.0, |u| u.elapsed().as_secs_f64() * 1e3);
+        if late > 8.0 && LATE.fetch_add(1, Relaxed) < 100 {
+            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", self.last.elapsed().as_secs_f64() * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy * 1e3);
+        }
         r
     }
     /// (`more`: seconds that the tree is searched on after this)
     fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         assert!((1..=SLOTS).contains(&ahead));
-        if self.lost {
-            return Err(Lost);
+        if !self.closed(until)? {
+            return Ok(0);
         }
         let from = self.told().0.lines;
         let to = from.saturating_add(lines);
@@ -489,7 +526,7 @@ impl<C: Chip> Flow<C> {
         // the oldest batch has been waited for: its word is taken, and it is not asked again
         let mut waited = false;
         loop {
-            while !self.out.is_empty() && (waited || self.done(false)?) {
+            while !self.out.is_empty() && (waited || self.done(0.0)?) {
                 self.settle();
                 waited = false;
             }
@@ -508,8 +545,7 @@ impl<C: Chip> Flow<C> {
                 if until.is_some_and(|u| u.saturating_duration_since(Instant::now()).as_secs_f64() < 2.0 * self.tidy) {
                     break;
                 }
-                self.drain()?;
-                if !self.make_room(None) {
+                if !self.drain(until)? || !self.make_room(None) {
                     break;
                 }
                 continue;
@@ -531,12 +567,12 @@ impl<C: Chip> Flow<C> {
                     break;
                 }
                 let t = Instant::now();
-                self.done(true)?;
+                waited = self.done_by(until)?;
                 self.idle += t.elapsed().as_secs_f64();
-                waited = true;
             }
         }
-        self.drain()?;
+        self.last = Instant::now();
+        self.drain(until)?;
         Ok(self.told().0.lines - from)
     }
 
@@ -544,8 +580,8 @@ impl<C: Chip> Flow<C> {
     /// in the shares they have now (`pvsearch::Search::ponder`). None: that turn is not one of the
     /// root's, or nothing was searched yet.
     pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, mut until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
-        if self.lost {
-            return Err(Lost);
+        if !self.closed(until)? {
+            return Ok(Some(0));
         }
         if self.visits() == 0 {
             return Ok(None);
@@ -572,7 +608,7 @@ impl<C: Chip> Flow<C> {
     /// it. false, and nothing changed: it is not in the tree, or the game ends there. (`plant` is
     /// next then.)
     pub fn advance(&mut self, turns: &[RawTurn; 2], cfg: &PvConfig) -> bool {
-        if self.lost {
+        if self.closed(None).is_err() {
             return false;
         }
         let l = self.lists();
@@ -582,7 +618,7 @@ impl<C: Chip> Flow<C> {
     /// The same when only the position the game came to is known (`pvsearch::Search::advance_to`): of
     /// the pairs of turns that lead to `now`, the one most lines went through.
     pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
-        if self.lost {
+        if self.closed(None).is_err() {
             return false;
         }
         let l = self.lists();
@@ -639,6 +675,15 @@ impl<C: Chip> Flow<C> {
         l.map(|a| earned(cfg, n, &a))
     }
 }
+
+/// A chip whose answers are held back (`Slow::silent`), asked with `wait` when a batch may take
+/// `patience` seconds: the time goes by, and nothing comes.
+pub(crate) fn silence(wait: f64, patience: f64) -> Result<bool, Lost> {
+    std::thread::sleep(Duration::from_secs_f64(wait.min(patience)));
+    if wait >= patience { Err(Lost) } else { Ok(false) }
+}
+/// How long that takes with `Slow`: as with the GPU.
+const SILENCE: f64 = 0.06;
 
 /// This processor in the GPU's place: the same work, one position after another.
 pub struct Slow<'a> {
@@ -721,12 +766,12 @@ impl Chip for Slow<'_> {
         }
         unsafe { gs_flow_learn(&w, self.pos.as_ptr(), &self.aim, asks.as_ptr(), got.as_mut_ptr(), n as u32, self.out.as_ptr(), self.even, self.acts.as_mut_ptr(), &mut self.n_acts[slot]) };
     }
-    fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
-        if self.silent.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-            return if wait { Err(Lost) } else { Ok(false) };
+    fn done(&mut self, _: usize, wait: f64) -> Result<bool, Lost> {
+        if self.silent.is_some_and(|s| s.load(Relaxed)) {
+            return silence(wait, SILENCE);
         }
         self.asked += 1;
-        if wait || self.asked > self.lag {
+        if wait > 0.0 || self.asked > self.lag {
             self.asked = 0;
             return Ok(true);
         }
@@ -736,6 +781,6 @@ impl Chip for Slow<'_> {
         (&self.asks[slot * self.size..][..self.size], &self.got[slot * self.size..][..self.size])
     }
     fn back(&mut self) -> bool {
-        !self.silent.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+        !self.silent.is_some_and(|s| s.load(Relaxed))
     }
 }

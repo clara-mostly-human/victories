@@ -1,6 +1,6 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
-use crate::flow::{buckets, parts, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
+use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
@@ -340,17 +340,24 @@ impl Chip for Metal {
     fn start(&mut self, slot: usize, n: usize) {
         self.hand_over(slot, n);
     }
-    fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
-        let patience = match (wait, self.last.elapsed().as_secs_f64() > 1.0) {
-            (false, _) => 0.0,
-            (_, true) => COLD,
-            _ => PATIENCE,
-        };
+    fn done(&mut self, _: usize, wait: f64) -> Result<bool, Lost> {
+        let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         if self.is_silent() {
-            std::thread::sleep(std::time::Duration::from_secs_f64(patience));
-            return if wait { Err(Lost) } else { Ok(false) };
+            return silence(wait, patience);
         }
-        match unsafe { gm_poll(self.maps[self.now].g.0, patience, if wait { COLD } else { 0.0 }) } {
+        let g = self.maps[self.now].g.0;
+        let r = if wait >= patience {
+            unsafe { gm_poll(g, patience, COLD) }
+        } else {
+            let from = Instant::now();
+            loop {
+                match unsafe { gm_poll(g, 0.0, 0.0) } {
+                    0 if from.elapsed().as_secs_f64() < wait => std::hint::spin_loop(),
+                    r => break r,
+                }
+            }
+        };
+        match r {
             r if r < 0 => Err(Lost),
             0 => Ok(false),
             _ => {

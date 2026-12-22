@@ -13,7 +13,7 @@ fn main() {
     use victris_engine::pvnet::PvNet;
     use victris_engine::pvsearch::PvConfig;
     use victris_engine::{Engine, RawTurn};
-    use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, SLOTS};
+    use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, PATIENT, SLOTS};
     use victris_gpusearch::gpu::Metal;
     use victris_gpusearch::tree::list;
     use victris_gpusearch::Tables;
@@ -91,7 +91,7 @@ fn main() {
                 // (the lists' parts are full after a while)
                 if i % 60 == 0 {
                     for _ in 0..if i == 0 { 0 } else { out } {
-                        chip.done(0, true).unwrap();
+                        chip.done(0, PATIENT).unwrap();
                     }
                     let took = t.elapsed();
                     chip.clear();
@@ -100,11 +100,11 @@ fn main() {
                         chip.start((i + k) % SLOTS, n);
                     }
                 }
-                chip.done(0, true).unwrap();
+                chip.done(0, PATIENT).unwrap();
                 chip.start((i + out) % SLOTS, n);
             }
             for _ in 0..out {
-                chip.done(0, true).unwrap();
+                chip.done(0, PATIENT).unwrap();
             }
             let each = t.elapsed().as_secs_f64() / batches as f64;
             line += &format!("  {:.0} ({:.2}M)", each * 1e6, n as f64 / each / 1e6);
@@ -144,12 +144,12 @@ fn main() {
         for (k, end) in ends.iter().enumerate() {
             let mut done = 0;
             while t0.elapsed() < Duration::from_millis(*end) {
-                chip.done(0, true).unwrap();
+                chip.done(0, PATIENT).unwrap();
                 (i, done) = (i + 1, done + 1);
                 // (the lists' parts are full after a while: all are waited for, and they start again)
                 if i % 60 == 0 {
                     for _ in 1..out {
-                        chip.done(0, true).unwrap();
+                        chip.done(0, PATIENT).unwrap();
                     }
                     chip.clear();
                     for k in 0..out - 1 {
@@ -162,7 +162,7 @@ fn main() {
             at = Instant::now();
         }
         for _ in 0..out {
-            chip.done(0, true).unwrap();
+            chip.done(0, PATIENT).unwrap();
         }
         println!("{line}");
     }

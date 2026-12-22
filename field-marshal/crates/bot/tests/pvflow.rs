@@ -21,7 +21,7 @@ fn counts() -> [u64; 5] {
 fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
     let dir = dir.to_str().unwrap();
-    let book = |flow: bool| Playbook::from_json("test", &json!({ "tree_ms": 5000, "tree_iters": 200, "tree_pv_dir": dir, "tree_pv_gpu_dir": dir, "tree_pv_fog_ticks": 10, "tree_pv_lead": 64, "tree_pv_ponder": 60, "tree_pv_nodes": 2000, "tree_pv_flight": 64, "tree_pv_flow": flow, "tree_pv_flow_nodes": 10_000, "tree_pv_flow_out": 3, "tree_pv_flow_least": 0.5 }));
+    let book = |flow: bool| Playbook::from_json("test", &json!({ "tree_ms": 5000, "tree_iters": 200, "tree_pv_dir": dir, "tree_pv_gpu_dir": dir, "tree_pv_fog_ticks": 10, "tree_pv_lead": 64, "tree_pv_ponder": 60, "tree_pv_nodes": 2000, "tree_pv_flight": 64, "tree_pv_flow": flow, "tree_pv_flow_nodes": 10_000, "tree_pv_flow_waiting": 64, "tree_pv_flow_out": 3, "tree_pv_flow_least": 0.5 }));
     let (with, without) = (book(true), book(false));
     STAND_IN.store(true, Relaxed);
     STORES.store(2, Relaxed);

@@ -34,17 +34,22 @@ fn count(what: usize, n: u32) {
     COUNTS[what].fetch_add(n as u64, Relaxed);
 }
 
-/// Most positions of a batch; about 500 come together at a thousand lines waiting.
+/// Most positions of a batch; about 600 come together at a thousand lines waiting.
 const BATCH: usize = 1024;
+/// Most lines a search may have waiting (`tree_pv_flow_waiting`).
+pub const MOST: u32 = 2048;
 /// Lines from which a tree cut short by a silence is worth more than a new search in a tenth of a second.
 const ENOUGH: u32 = 1000;
 const SHORT: Duration = Duration::from_millis(100);
+/// How long a search waits for a store that another one has.
+const BUSY: Duration = Duration::from_millis(10);
 
 /// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
 /// folder says how its stores are opened: `nodes` and `side` count from then on for all of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Ways {
     pub nodes: u32,
+    pub waiting: u32,
     pub side: bool,
     pub out: u32,
     pub least: f32,
@@ -122,7 +127,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             _ => eprintln!("gpu search: {} is not a network of a map this release knows", path.display()),
         }
     }
-    let how = FlowHow::with_room(ways.nodes);
+    let how = FlowHow { most: MOST, ..FlowHow::with_room(ways.nodes) };
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
@@ -171,7 +176,8 @@ pub struct Found {
     /// lines run, and lines the kept tree had already
     pub lines: u32,
     pub reused: u32,
-    /// where the tree can be found again; None: the GPU fell silent on the way, and it cannot
+    /// where the tree can be found again; None: the GPU fell silent on the way, and it cannot. (Answers
+    /// that are only late at the end are waited for before the tree goes on.)
     pub stamp: Option<u64>,
 }
 
@@ -202,19 +208,29 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
         return None;
     }
     let mut free: Option<MutexGuard<'static, Store>> = None;
-    for s in &folder.stores {
-        let store = match s.try_lock() {
-            Ok(g) => g,
-            // (a panic in a search leaves lines under way; the next one plants anew, which forgets them)
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(TryLockError::WouldBlock) => continue,
-        };
-        if kept == Some(store.stamp) {
-            return ready(Seat { folder, store, map, kept: true, out: 0 }, ways);
+    let asked = Instant::now();
+    // (what keeps the memory at hand between searches has a store for a moment, twice a second)
+    while free.is_none() && !folder.stores.is_empty() {
+        for s in &folder.stores {
+            let store = match s.try_lock() {
+                Ok(g) => g,
+                // (a panic in a search leaves lines under way; the next one plants anew, which forgets them)
+                Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(TryLockError::WouldBlock) => continue,
+            };
+            if kept == Some(store.stamp) {
+                return ready(Seat { folder, store, map, kept: true, out: 0 }, ways);
+            }
+            // (of two free ones the tree that was left alone the longest goes)
+            if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
+                free = Some(store);
+            }
         }
-        // (of two free ones the tree that was left alone the longest goes)
-        if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
-            free = Some(store);
+        if free.is_none() {
+            if asked.elapsed() > BUSY {
+                return None;
+            }
+            std::thread::sleep(Duration::from_micros(50));
         }
     }
     ready(Seat { folder, store: free?, map, kept: false, out: 0 }, ways)
@@ -224,6 +240,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
 fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
     seat.store.flow.least = ways.least;
+    seat.store.flow.under_way(ways.waiting);
     if seat.store.flow.lost() {
         seat.kept = false;
         if !seat.store.flow.recover() {
@@ -240,13 +257,12 @@ impl Seat {
         self.store.stamp
     }
 
-    /// Searches `s` with up to `waiting` lines under way: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
+    /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. With `Nothing` the search without the setting is next.
-    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, waiting: u32, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
+    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let flow = &mut self.store.flow;
-        flow.under_way(waiting);
         let mut reused = 0;
         if from.is_some_and(|old| kept && flow.advance_to(e, old, s, cfg)) {
             flow.aim(s, cfg);
@@ -284,12 +300,11 @@ impl Seat {
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how
     /// many, and the other fighter's turns with their lines now; None when the tree is not to be used
     /// any more, or never had that turn.
-    pub fn ponder(&mut self, me: usize, ours: &RawTurn, waiting: u32, lines: u32, until: Option<Instant>) -> Option<(u32, Vec<(RawTurn, u32)>)> {
+    pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>) -> Option<(u32, Vec<(RawTurn, u32)>)> {
         if !self.kept {
             return None;
         }
         let flow = &mut self.store.flow;
-        flow.under_way(waiting);
         match flow.ponder(me, ours, lines, until, self.out) {
             Ok(n) => {
                 count(3, n?);

@@ -170,6 +170,50 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
 }
 
 #[test]
+fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+    let (how, cfg, ms) = (FlowHow::with_room(20_000), PvConfig::default(), Duration::from_millis);
+    static SILENT: AtomicBool = AtomicBool::new(false);
+    let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2);
+    chip.silent = Some(&SILENT);
+    let mut f = Flow::new(chip, &how);
+    let mut s = e.new_match(5);
+    f.plant(0, &s, &cfg).unwrap();
+    for turn in 0..6 {
+        // no answers from 20 ms before the end on
+        let until = Instant::now() + ms(80);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(ms(60));
+                SILENT.store(true, Relaxed);
+            });
+            f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
+        });
+        let late = until.elapsed();
+        assert!(late >= ms(14) && late < ms(35), "it ended {late:?} after its time");
+        assert!(!f.lost() && f.told().2 > 0, "nothing was under way at the end");
+        let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
+        SILENT.store(false, Relaxed);
+        // the tree is whole, whichever way it goes on
+        let old = s;
+        e.step(&mut s, &best);
+        match turn % 3 {
+            0 => assert!(f.ponder(0, &best[0], 200, None, 2).unwrap().unwrap() > 0),
+            1 => assert_eq!(f.run(200, None, 2, None), Ok(200)),
+            _ => {}
+        }
+        assert!(f.advance_to(&e, &old, &s, &cfg), "the tree has the position its best turns lead to");
+        f.aim(&s, &cfg);
+        assert_eq!(f.run(200, None, 2, None), Ok(200));
+        let (told, n, waiting) = f.told();
+        assert!(told.bad == 0 && waiting == 0);
+        let at = f.root_at();
+        let (nodes, _, acts, _) = f.chip.tree();
+        adds_up(&nodes[..n], acts, at).unwrap();
+    }
+}
+
+#[test]
 fn it_ends_on_time_where_every_turn_ends_the_game() {
     // the last tick of a match: no line gets further than one turn, and each has its result at once
     let (e, net) = (Engine::shipped("columns-21"), net("columns-21"));

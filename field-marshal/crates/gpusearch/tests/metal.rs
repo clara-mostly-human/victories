@@ -128,5 +128,25 @@ fn check(side: bool) {
                 assert!(back.elapsed() < Duration::from_secs(1), "{}: its batches never ended", maps[m]);
             }
         }
+        // Silent only from just before the end on, it ends on time all the same, and goes on from there.
+        for _ in 0..3 {
+            f.plant(m, &s, &cfg).unwrap();
+            let until = Instant::now() + Duration::from_millis(100);
+            std::thread::scope(|t| {
+                t.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(80));
+                    SILENT.store(true, Relaxed);
+                });
+                f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
+            });
+            assert!(until.elapsed() < Duration::from_millis(25), "{}: it ended {:?} after its time", maps[m], until.elapsed());
+            SILENT.store(false, Relaxed);
+            assert_eq!(f.run(1000, None, 3, None), Ok(1000));
+            let (told, n, waiting) = f.told();
+            assert!(told.bad == 0 && waiting == 0);
+            let at = f.root_at();
+            let (nodes, _, acts, _) = f.chip.tree();
+            adds_up(&nodes[..n], acts, at).unwrap();
+        }
     }
 }
