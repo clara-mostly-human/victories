@@ -114,13 +114,13 @@ fn batches_count_what_they_search() {
         for (threads, loss, by_pair, apart) in [(1, 1.0, false, 0.0), (3, 1.0, false, 0.0), (1, 0.0, true, 0.0), (2, 0.0, true, 0.0), (3, 0.4, false, 0.5), (4, 0.0, true, 1.0)] {
             let r = Fake::new(&net, u32::MAX, false);
             let mut se = Search::new(&e, &net, PvConfig { lead_at: 256, max_nodes: 3000, ..Default::default() });
-            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, apart, patience: Duration::from_secs(60), ..Default::default() });
+            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, apart, again: threads % 2 == 0, patience: Duration::from_secs(60), ..Default::default() });
             assert_eq!((got.lines, got.gave_up, got.cut), (9000, false, false));
             whole(&se, 9000);
             assert!(se.nodes() <= 3000);
             // more lines under our turn, as the bot does between ticks
             let ours: RawTurn = se.best(0);
-            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, apart, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
+            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, apart, again: threads % 2 == 0, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
             assert_eq!(more.lines, 500);
             whole(&se, 9500);
         }
@@ -136,7 +136,7 @@ fn a_dead_reader_is_given_up_on() {
         let r = Fake::new(&net, good, breaks);
         let mut se = Search::new(&e, &net, PvConfig::default());
         let t = Instant::now();
-        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, apart: 0.5 * (threads - 1) as f32, ..Default::default() });
+        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, again: good == 12, apart: 0.5 * (threads - 1) as f32, ..Default::default() });
         assert!(got.gave_up && !got.cut);
         assert!(t.elapsed() < Duration::from_secs(5));
         whole(&se, got.lines);

@@ -55,17 +55,19 @@ fn main() {
         starts.push(s);
     }
     for t in &a[3..] {
-        let mut o = [0.0f32; 7];
+        let mut o = [0.0f32; 8];
         for (i, v) in t.split(',').enumerate() { o[i] = v.parse().unwrap(); }
-        let (mut root, mut deep) = (0.0, 0.0);
+        let (mut root, mut deep, mut new, mut long, mut waits) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for s in &starts {
             let mut q = Search::new(&e, &net, PvConfig::default());
             if o[1] == 0.0 { q.iterate(s, o[0] as u32); }
-            else { let f = o[1] as usize; q.iterate_batched(s, o[0] as u32, 1, None, &r, Batching { flight: f, least: (f / 4).max(1), loss: o[2], hope: o[3], shake: o[4], apart: o[5], by_pair: o[6] > 0.0, ..Batching::default() }); }
+            else { let f = o[1] as usize; waits += q.iterate_batched(s, o[0] as u32, 1, None, &r, Batching { flight: f, least: (f / 4).max(1), loss: o[2], hope: o[3], shake: o[4], apart: o[5], by_pair: o[6] > 0.0, again: o[7] > 0.0, ..Batching::default() }).waits as f64 / o[0] as f64; }
             root += q.in_step(o[0] as u32 * 9 / 10);
             deep += q.in_step(100);
+            new += q.nodes() as f64 / o[0] as f64;
+            long += q.depth_hist.iter().enumerate().map(|(d, n)| d as f64 * *n as f64).sum::<f64>() / q.depth_hist.iter().sum::<u64>() as f64;
         }
         let n = starts.len() as f64;
-        println!("{t:>18}: in step {:.4} nats at the root, {:.4} over all positions of 100 lines and more", root / n, deep / n);
+        println!("{t:>18}: in step {:.4} nats at the root, {:.4} over all positions of 100 lines and more; {:.4} positions a line, lines {:.3} long, {:.4} waits a line", root / n, deep / n, new / n, long / n, waits / n);
     }
 }

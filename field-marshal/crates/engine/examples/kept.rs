@@ -1,6 +1,6 @@
 //! What a decision loses with lines chosen in batches, over whole games with trees kept from tick to tick:
 //!   kept MAP NET.json GAMES THREADS DEEP FIRST_GAME SETTING...
-//! SETTING: LINES,FLIGHT[,LOSS[,HOPE[,SHAKE[,APART[,BY_PAIR]]]]]; FLIGHT 0 is the search that runs one line at a time. All settings search every
+//! SETTING: LINES,FLIGHT[,LOSS[,HOPE[,SHAKE[,APART[,BY_PAIR[,AGAIN]]]]]]; FLIGHT 0 is the search that runs one line at a time. All settings search every
 //! position of the same game; the game is played by each of them in turn (game by game, both fighters), so that none
 //! is always the guest. The loss is against a search of DEEP new lines a tick, one at a time, its tree kept too.
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -45,7 +45,7 @@ fn main() {
     let (e, net) = (Engine::shipped(&a[0]), PvNet::load(std::path::Path::new(&a[1])).unwrap());
     let n = |i: usize| a[i].parse::<usize>().unwrap();
     let (games, threads, deep, first) = (n(2), n(3), n(4) as u32, n(5));
-    let sets: Vec<[f32; 7]> = a[6..].iter().map(|s| { let mut o = [0.0; 7]; for (i, v) in s.split(',').enumerate() { o[i] = v.parse().unwrap(); } o }).collect();
+    let sets: Vec<[f32; 8]> = a[6..].iter().map(|s| { let mut o = [0.0; 8]; for (i, v) in s.split(',').enumerate() { o[i] = v.parse().unwrap(); } o }).collect();
     let next = AtomicUsize::new(0);
     // by game, by setting: per decision [loss of the turn played, loss of a turn drawn by visits, deep's own turn, share of visits on the turn played, mean line length]
     let all = std::sync::Mutex::new(Vec::<Vec<Vec<[f64; 5]>>>::new());
@@ -79,7 +79,7 @@ fn main() {
                             q.depth_hist = [0; 64];
                             let (lines, flight) = (set[0] as u32, set[1] as usize);
                             if flight == 0 { q.iterate(&s, lines); }
-                            else { q.iterate_batched(&s, lines, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: set[2], hope: set[3], shake: set[4], apart: set[5], by_pair: set[6] > 0.0, ..Batching::default() }); }
+                            else { q.iterate_batched(&s, lines, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: set[2], hope: set[3], shake: set[4], apart: set[5], by_pair: set[6] > 0.0, again: set[7] > 0.0, ..Batching::default() }); }
                         }
                         truth.iterate(&s, deep);
                         let real = truth.root();
