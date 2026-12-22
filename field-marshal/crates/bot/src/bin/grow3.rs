@@ -2007,6 +2007,36 @@ fn kept_engine(e: &Engine) -> &'static Engine {
     all[all.len() - 1]
 }
 
+/// NOTE_GAMES=FILE: the games met, for `accel/games`: kind (0: the last tick, floor and ceiling agree, 1: the last
+/// tick, 2: a game grown turn by turn, 3: all turns of both), ticks to go, rows, columns as u32, then the cells as
+/// f64. NOTE_EVERY=A,B,C,D: one in so many of each kind.
+fn note_game(kind: usize, r: u32, m: &[f64], nr: usize, nc: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TO: std::sync::OnceLock<Option<(std::sync::Mutex<std::fs::File>, Vec<u64>)>> = std::sync::OnceLock::new();
+    static MET: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+    let to = TO.get_or_init(|| {
+        let f = std::fs::File::create(std::env::var("NOTE_GAMES").ok()?).unwrap();
+        Some((std::sync::Mutex::new(f), std::env::var("NOTE_EVERY").unwrap_or("64,64,4,1".into()).split(',').map(|n| n.parse().unwrap()).collect()))
+    });
+    let Some((f, every)) = to else { return };
+    let n = MET[kind * 8 + (r as usize & 7)].fetch_add(1, Relaxed);
+    if n % every[kind] != 0 {
+        return;
+    }
+    let mut out = Vec::with_capacity(16 + 8 * m.len());
+    for v in [kind as u32, r, nr as u32, nc as u32] {
+        out.extend(v.to_le_bytes());
+    }
+    m.iter().for_each(|v| out.extend(v.to_le_bytes()));
+    std::io::Write::write_all(&mut *f.lock().unwrap(), &out).unwrap();
+}
+
+/// NOTE_FULL=N: every pair of turns of the position itself (r = the ticks asked for), and of one in N of those met on the way.
+fn note_full(k: u64, r: u32, depth: u32) -> bool {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    r > 1 && N.get_or_init(|| std::env::var("NOTE_FULL").ok().map(|n| n.parse().unwrap())).is_some_and(|n| r == depth || (n > 0 && k % n == 0))
+}
+
 /// The game with equal rows and equal columns taken once, and which rows and columns those are.
 fn distinct(g: &[i32], nr: usize, nc: usize) -> (Vec<f64>, Vec<usize>, Vec<usize>) {
     let mut seen = std::collections::HashSet::new();
@@ -2029,6 +2059,7 @@ fn last(c: &mut Ctx, l: &Last, s: &State) -> Node {
     c.n.steps += t.steps;
     let (m, rows, cols) = distinct(&t.gains(), ours.len(), theirs.len());
     c.n.lps += 1;
+    note_game(1, 1, &m, rows.len(), cols.len());
     let (v, x, y) = lp_game(&m, rows.len(), cols.len());
     c.n.rows_used += rows.len() as u64;
     c.n.cols_used += cols.len() as u64;
@@ -2079,9 +2110,14 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
         eprintln!("GPU LAST TICK WRONG: {far:?} v {floor} {ceiling} at tick {}: {:?}", s.tick, s);
     }
     let v = if floor == ceiling {
+        if std::env::var_os("NOTE_GAMES").is_some() {
+            let (m, rows, cols) = distinct(&t.gains(), nr, nc);
+            note_game(0, 1, &m, rows.len(), cols.len());
+        }
         floor as f64
     } else {
         let (m, rows, cols) = distinct(&t.gains(), nr, nc);
+        note_game(1, 1, &m, rows.len(), cols.len());
         lp_game(&m, rows.len(), cols.len()).0
     };
     let w = Worth { v, floor: [floor, -ceiling] };
@@ -2131,6 +2167,10 @@ fn one_tick_on(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     let high: Vec<i32> = (0..nc).map(|j| (0..nr).map(|i| g[i * nc + j]).max().unwrap()).collect();
     let (floor, ceiling) = (*low.iter().max().unwrap(), *high.iter().min().unwrap());
     let (v, on) = if floor == ceiling {
+        if std::env::var_os("NOTE_GAMES").is_some() {
+            let (m, rows, cols) = distinct(&g, nr, nc);
+            note_game(0, 1, &m, rows.len(), cols.len());
+        }
         // of the turns that do, the one that can be on the fewest tiles
         let a = (0..nr).filter(|i| low[*i] == floor).map(|i| ends.on(0, i)).min_by_key(|t| t.count_ones()).unwrap();
         let b = (0..nc).filter(|j| high[*j] == ceiling).map(|j| ends.on(1, j)).min_by_key(|t| t.count_ones()).unwrap();
@@ -2142,6 +2182,7 @@ fn one_tick_on(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
         seen.clear();
         let cols: Vec<usize> = (0..nc).filter(|j| seen.insert(rows.iter().map(|i| g[i * nc + j]).collect())).collect();
         let m: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |j| (i, *j))).map(|(i, j)| g[i * nc + j] as f64).collect();
+        note_game(1, 1, &m, rows.len(), cols.len());
         let (v, xs, ys) = lp_game(&m, rows.len(), cols.len());
         let a = rows.iter().zip(&xs).filter(|k| *k.1 > 1e-12).fold(0, |a, k| a | ends.on(0, *k.0));
         let b = cols.iter().zip(&ys).filter(|k| *k.1 > 1e-12).fold(0, |a, k| a | ends.on(1, *k.0));
@@ -5890,6 +5931,7 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
             }
         }
         c.n.lps += 1;
+        note_game(2, r, &m, rr.len(), cc.len());
         let (gv, gx, gy) = lp_game(&m, rr.len(), cc.len());
         if lazy && ask.is_none() {
             // the worth hangs on the cells both play: each has to be known, the likeliest first
@@ -6569,7 +6611,8 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         c.memo.insert(k, n);
         return v;
     }
-    if r > 1 && c.last.is_some() && c.gpu.is_none() {
+    let all_turns = note_full(k as u64 ^ (k >> 64) as u64, r, c.depth);
+    if r > 1 && c.last.is_some() && c.gpu.is_none() && !all_turns {
         let on = (r < c.depth && c.kill.uses_holds()).then(|| Stand::at(c, s, r, k));
         if let Some(on) = &on {
             // (each held to what the other makes sure of)
@@ -6702,7 +6745,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         }};
     }
     let (v, x, y, used_r, used_c): (f64, Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
-    if c.full || r == 1 || (mr <= 2 && mc <= 2) {
+    if c.full || all_turns || r == 1 || (mr <= 2 && mc <= 2) {
         let mut m = vec![0.0; mr * mc];
         for i in 0..mr {
             for j in 0..mc {
@@ -6713,6 +6756,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
             }
         }
         c.n.lps += 1;
+        note_game(3, r, &m, mr, mc);
         let (gv, gx, gy) = lp_game(&m, mr, mc);
         (v, x, y, used_r, used_c) = (gv, gx, gy, (0..mr).collect(), (0..mc).collect());
     } else {
