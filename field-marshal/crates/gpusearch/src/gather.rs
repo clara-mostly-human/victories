@@ -45,7 +45,7 @@ impl Gather {
     }
     pub fn stay_ready(&self) { unsafe { gm_ready(self.g.0) } }
     fn steps(&self, n: u32) -> Vec<Step> {
-        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, wave: 0, groups: [groups, 1, 1], threads: [32, 1, 1] };
+        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, wave: 0, groups: [groups, 1, 1], threads: [32, 1, 1], with: 0 };
         let by = |k: i32, at: usize| Step { args: (offset_of!(Got, args) + 16 * at) as i32, ..s(k, 0) };
         let one = Step { threads: [1; 3], ..s(3, 1) };
         let blocks = n.div_ceil(BLOCK);

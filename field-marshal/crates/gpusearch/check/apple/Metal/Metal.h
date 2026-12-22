@@ -5,6 +5,8 @@ MTLSize MTLSizeMake(NSUInteger w, NSUInteger h, NSUInteger d);
 typedef NSUInteger MTLResourceOptions;
 enum { MTLResourceStorageModeShared = 0, MTLResourceStorageModePrivate = 32, MTLResourceHazardTrackingModeUntracked = 256, MTLResourceHazardTrackingModeTracked = 512 };
 typedef enum { MTLCommandBufferStatusNotEnqueued, MTLCommandBufferStatusEnqueued, MTLCommandBufferStatusCommitted, MTLCommandBufferStatusScheduled, MTLCommandBufferStatusCompleted, MTLCommandBufferStatusError } MTLCommandBufferStatus;
+typedef enum { MTLDispatchTypeSerial, MTLDispatchTypeConcurrent } MTLDispatchType;
+typedef enum { MTLBarrierScopeBuffers = 1 } MTLBarrierScope;
 typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @protocol MTLBuffer
 @property(readonly) void* contents;
@@ -37,6 +39,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p;
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s;
 - (void)endEncoding;
 @end
 @protocol MTLCommandBuffer
@@ -44,6 +47,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @property(readonly) NSError* error;
 @property(readonly) double GPUStartTime, GPUEndTime;
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder;
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t;
 - (void)encodeWaitForEvent:(id<MTLSharedEvent>)e value:(uint64_t)v;
 - (void)encodeSignalEvent:(id<MTLSharedEvent>)e value:(uint64_t)v;
 - (void)commit;

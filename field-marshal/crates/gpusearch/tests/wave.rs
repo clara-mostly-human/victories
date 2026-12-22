@@ -89,10 +89,14 @@ fn games(engine: Option<(usize, u32)>, share: &'static Share) {
 
 /// Nothing hangs on the order in which a step's items are done, but for the last bit of a sum of floats: that grows into another
 /// tree after some thousand lines. So the first waves are the ones to compare, also when the GPU's tree is held against this one.
+/// With two waves at once the one finds what the other has brought back by then, so there it holds together and has the same values.
 #[test]
 fn any_order_makes_the_same_tree() {
+    for both in [false, true] { orders(both); }
+}
+fn orders(both: bool) {
     let (e, n) = (Engine::shipped("columns-21"), net("columns-21"));
-    let how = WaveHow { width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
+    let how = WaveHow { both, width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
     let s = start(&e, &n, 3);
     let trees = [[0, 1], [1, 1], [77, 1], [0, 8], [9, 8]].map(|mixed| {
         let mut slow = Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how);
@@ -107,6 +111,12 @@ fn any_order_makes_the_same_tree() {
     });
     for t in &trees[1..] {
         for (a, b) in t.iter().zip(&trees[0]) {
+            if both {
+                let (mut same, mut other) = (0, 0);
+                for (k, v) in a { if let Some(o) = b.get(k) { if (o.2 - v.2).abs() > 1e-6 { other += 1 } else { same += 1 } } }
+                assert!(other == 0 && same * 3 > a.len(), "{same} of {} positions in both trees, {other} with another value", a.len());
+                continue;
+            }
             assert_eq!(a.len(), b.len());
             let other = a.iter().filter(|(k, v)| b.get(k).is_none_or(|o| o.0 != v.0 || (o.2 - v.2).abs() > 1e-6)).count();
             assert_eq!(other, 0, "of {} positions", a.len());

@@ -4,7 +4,7 @@
 //! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
 //! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out.
 //! GPUSEARCH_NINE=MODEL,MODEL,MODEL (or `core`) and GPUSEARCH_NINE_HOW: the Neural Engine and the core beside it (`Ocean::open`).
-//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2,other=1: other settings of `WaveHow`.
+//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2,other=1,both=1,pieces=1/2/4/4: other settings of `WaveHow`.
 
 #[cfg(not(target_os = "macos"))]
 fn main() { println!("this needs the GPU of a Mac"); }
@@ -39,6 +39,8 @@ fn main() {
             "seq" => how.seq = v.parse().unwrap(),
             "several" => how.several = v.parse().unwrap(),
             "other" => how.other = v.parse().unwrap(),
+            "both" => how.both = v != "0",
+            "pieces" => for (p, v) in how.pieces.iter_mut().zip(v.split('/')) { *p = v.parse().unwrap(); },
             _ => panic!("no setting {k}"),
         }
     }
@@ -62,7 +64,7 @@ fn main() {
             let s = &games[m][ticks as usize / 2].0;
             let mut table: Vec<(String, Vec<f64>)> = Vec::new();
             let mut facts: Vec<(&str, Vec<f64>)> = ["lines", "new positions", "lists made", "boards new", "boards known", "lines alone", "steps alone", "met", "capped", "stopped"].map(|n| (n, Vec::new())).into();
-            let mut wholes = Vec::new();
+            let (mut wholes, mut beside) = (Vec::new(), Vec::new());
             for &width in &widths {
                 w.set_width(width);
                 w.plant(m, s, &cfg).unwrap();
@@ -73,7 +75,8 @@ fn main() {
                 w.run(20 * width, None, 2, None).unwrap();
                 let (t, n) = (w.told(), (w.told().waves - was.waves) as f64);
                 wholes.push([w.sea.worked() * 1e6 / n, t0.elapsed().as_secs_f64() * 1e6 / n]);
-                let ask = WAsk::new(0, width);
+                assert!(w.quiet());
+                let ask = w.next_ask(false);
                 let (was, times, mut sum, mut boards) = (t, 20, Vec::new(), [0f64; 2]);
                 for _ in 0..times {
                     let t = w.sea.time(&ask).unwrap();
@@ -88,7 +91,19 @@ fn main() {
                     table[k].1.push(v * 1e6 / times as f64);
                 }
                 let d = [t.lines - was.lines, t.nodes - was.nodes, t.grown - was.grown, 0, 0, 0, t.steps - was.steps, t.met - was.met, t.capped - was.capped, t.stopped - was.stopped].map(|v| v as f64 / times as f64);
-                for (k, f) in facts.iter_mut().enumerate() { f.1.push(match k { 3 | 4 => boards[k - 3] / times as f64, 5 => t.lines_now as f64, _ => d[k] }); }
+                if how.both {
+                    // (each stage of two waves at once in a hand-over of its own; the first one only goes down)
+                    let ask = w.next_ask(true);
+                    w.sea.time(&ask).unwrap();
+                    let mut sum: Vec<(String, f64)> = Vec::new();
+                    for _ in 0..times {
+                        let t = w.sea.time(&ask).unwrap();
+                        if sum.is_empty() { sum = t } else { sum.iter_mut().zip(t).for_each(|(s, t)| s.1 += t.1) }
+                    }
+                    assert!(w.quiet());
+                    beside.push((width, sum.into_iter().map(|s| (s.0, s.1 * 1e6 / times as f64)).collect::<Vec<_>>()));
+                }
+                for (k, f) in facts.iter_mut().enumerate() { f.1.push(match k { 3 | 4 => boards[k - 3] / times as f64, 5 => t.last().lines_now as f64, _ => d[k] }); }
             }
             println!("\n{map}: microseconds of each step, a hand-over each, at a tree of 500,000 lines; waves of at most");
             println!("{:>16}{}", "", widths.iter().map(|w| format!("{w:>9}")).collect::<String>());
@@ -98,6 +113,10 @@ fn main() {
             line("in one hand-over", &wholes.iter().map(|w| w[0]).collect::<Vec<_>>());
             line("wave to wave", &wholes.iter().map(|w| w[1]).collect::<Vec<_>>());
             for (name, v) in &facts { line(name, v); }
+            for (width, t) in &beside {
+                println!("\n{map}, waves of {width}, two at once: microseconds of each stage, {:.1} in all", t.iter().map(|t| t.1).sum::<f64>());
+                for (name, v) in t { println!("{v:9.1}  {name}"); }
+            }
         }
     }
     if only == "steps" { return; }

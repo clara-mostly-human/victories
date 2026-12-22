@@ -80,8 +80,8 @@ static void wave_plant(const Wave& t) {
     N.begun += 1;
     N.away = N.may = 0;
     *t.fresh = GFresh{N.now, 0, 0, 0};
-    memset(N.args, 0, sizeof N.args);
-    N.lines_now = N.leaves = N.growing = 1;
+    memset(t.O, 0, sizeof *t.O);
+    t.O->lines_now = t.O->leaves = t.O->growing = 1;
     WLine L;
     memset(&L, 0, sizeof L);
     L.item = NONE;
@@ -92,9 +92,9 @@ static void wave_plant(const Wave& t) {
     t.leaf_pos[0] = t.pos[0];
     t.leaf_row[0] = 0;
 }
-// SIMD group `g`: a position that a second line came to, and both fighters' lists there
+// SIMD group `g`: a position that a second line came to, and one fighter's list there
 static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) {
-    if (g / 2 >= t.N->growing) return;
+    if (g / 2 >= t.O->growing) return;
     uint x = g & 1, node = t.lines[t.grow[g / 2]].node;
     WNode& d = t.nodes[node];
     uint code[TURNS_MAX];
@@ -103,7 +103,7 @@ static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) 
     shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
     uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
     for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
-    lists_at(t, node, x, at, (uint)n);
+    lists_at(t, g / 2, x, at, (uint)n);
 }
 
 // The items of a step, in the order they come or, with `mixed`, in another one each time: nothing may hang on it.
@@ -139,7 +139,7 @@ template <class F> static void each(uint many, uint* how, F body) {
 
 extern "C" {
 unsigned gs_wave_sizes(int k) {
-    const unsigned z[16] = {sizeof(WNode), sizeof(WKid), sizeof(WBoard), sizeof(WCfg), sizeof(WAsk), sizeof(WCount), WMAX, SC_ALL, WAVE_BITS, A_ALL, sizeof(GFresh), sizeof(GRow) * OUT, sizeof(WAway), PLACES_, PLACE_VIEWS, PLACES_MOST};
+    const unsigned z[16] = {sizeof(WNode), sizeof(WKid), sizeof(WBoard), sizeof(WCfg), sizeof(WAsk), sizeof(WCount), WMAX, 2 * SC_ALL, WAVE_BITS, A_ALL, sizeof(GFresh), sizeof(GRow) * OUT, sizeof(WAway), PLACES_, PLACE_VIEWS, PLACES_MOST};
     return z[k];
 }
 struct WaveAt {  // (as `RawWave` in wave.rs)
@@ -162,8 +162,8 @@ struct WaveAt {  // (as `RawWave` in wave.rs)
     ushort* cnt;
 };
 static Wave wave_at(const WaveAt* w, const WAsk* a) {
-    char* s = w->scratch;
-    return Wave{w->C, a, w->N, w->nodes, w->pos, w->acts, w->kids, w->boards, w->rows, w->fresh, w->seen, w->away, w->filled, (WItem*)(s + SC_ITEMS), (WSum*)(s + SC_SUMS), (uint*)(s + SC_TODO), (WLine*)(s + SC_LINES), (WStep*)(s + SC_TAILS), (uint*)(s + SC_LEAF), (uint*)(s + SC_GROW), (GPos*)(s + SC_POS), (uint*)(s + SC_ROW), (uint*)(s + SC_AWAY)};
+    char* s = w->scratch + (a->now & 1) * SC_ALL;
+    return Wave{w->C, a, w->N, &w->N->own[a->now & 1], w->nodes, w->pos, w->acts, w->kids, w->boards, w->rows, w->fresh, w->seen, w->away, w->filled, (WItem*)(s + SC_ITEMS), (WSum*)(s + SC_SUMS), (uint*)(s + SC_TODO), (WLine*)(s + SC_LINES), (WStep*)(s + SC_TAILS), (uint*)(s + SC_LEAF), (uint*)(s + SC_GROW), (uint*)(s + SC_LISTED), (GPos*)(s + SC_POS), (uint*)(s + SC_ROW), (uint*)(s + SC_AWAY)};
 }
 // where a board that goes to the Neural Engine stands there; its view, NONE: there is none
 unsigned gs_wave_view(const WaveAt* at, const WAsk* a, uint i) {
@@ -172,51 +172,68 @@ unsigned gs_wave_view(const WaveAt* at, const WAsk* a, uint i) {
     wave_send(t, i, v);
     return v;
 }
-// the Neural Engine's answers `y`, OUT a board, in the places to be emptied
-static void answers(const Wave& t, const float* y, uint* how) {
-    each(t.A->late * PLACE_VIEWS, how, [&](uint i) {
-        WAway w;
-        uint k;
-        if (late_at(t, i, w, k)) {
-            row_put(t.rows + (size_t)(w.row & (t.C->ring - 1)) * OUT, y + k * OUT);
-            wave_late(t, w);
-        }
-    });
-    each(t.A->late * PLACE_VIEWS, how, [&](uint i) { wave_mend(t, i); });
-}
-// a wave as far as the network; `plant`: the first position of all instead
-void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, int plant, const float* y, uint* how) {
+// The first position of all, as far as the network, and what is left once that has read it (`out`: its numbers, OUT a board).
+void gs_wave_plant(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, const float* out) {
     Wave t = wave_at(at, a);
     World c = world(w);
-    WCount& N = *t.N;
-    if (plant) {
+    if (out == nullptr) {
         wave_plant(t);
         for (uint v = 0; v < 2; v++) wave_read(t, c, v, at->idx, at->val, at->cnt);
         return;
     }
-    answers(t, y, how);
-    wave_open(t);
-    WAsk one = *a;
-    Wave l = wave_at(at, &one);
-    for (one.level = 0; one.level < one.levels; one.level++) each(N.args[A_SPLIT + one.level][0], how, [&](uint i) { wave_split(l, i, 0); });
-    each(32 * N.args[A_WALK][0], how, [&](uint i) { wave_walk(t, i); });
-    each(32 * N.args[A_GROW][0], how, [&](uint i) { wave_grow(t, c, i); });
-    each(N.args[A_LISTS][0], how, [&](uint i) { wave_lists(t, c, *aim, i); });
-    each(32 * N.args[A_LEAF][0], how, [&](uint i) {
-        wave_leaf(t, c, i);
-        for (uint x = 0; x < 2; x++) wave_read(t, c, 2 * i + x, at->idx, at->val, at->cnt);
-    });
+    wave_back(t, out, 0);
+    for (uint x = 0; x < 2; x++) wave_lists(t, c, *aim, x);
+    wave_show(t, 0);
 }
-// `out`: the network's numbers for the new boards, OUT a board
-void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* aim, int plant, const float* out, uint* how) {
-    Wave t = wave_at(at, a);
-    if (plant) {
-        World c = world(w);
-        wave_back(t, out, 0);
-        for (uint x = 0; x < 2; x++) wave_lists(t, c, *aim, x);
+// A step (`Do` in wave.rs) of the wave that `a` says, but for the network's. `y`: the Neural Engine's numbers, OUT a board of its places.
+static void step_of(const Tables* w, const WaveAt* at, WAsk a, const GAims* aim, uint what, uint level, const float* out, const float* y, uint* how) {
+    a.level = level;
+    Wave t = wave_at(at, &a);
+    World c = world(w);
+    auto groups = [&](uint k) { return t.O->args[k][0]; };
+    switch (what) {
+    case 0: each(a.late * PLACE_VIEWS, how, [&](uint i) {
+            WAway b;
+            uint k;
+            if (!late_at(t, i, b, k)) return;
+            row_put(t.rows + (size_t)(b.row & (t.C->ring - 1)) * OUT, y + k * OUT);
+            wave_late(t, b);
+        }); break;
+    case 1: each(a.late * PLACE_VIEWS, how, [&](uint i) { wave_mend(t, i); }); break;
+    case 2: wave_open(t); break;
+    case 3: each(groups(A_SPLIT + level), how, [&](uint g) { wave_split(t, g, 0); }); break;
+    case 4: each(32 * groups(A_WALK), how, [&](uint i) { wave_walk(t, i); }); break;
+    case 5: wave_next(t); break;
+    case 6: each(32 * groups(A_GROW), how, [&](uint i) { wave_grow(t, c, in_piece(level, i)); }); break;
+    case 7: each(groups(A_LISTS), how, [&](uint g) { wave_lists(t, c, *aim, piece_of(level, g)); }); break;
+    case 8: each(32 * groups(A_SHOW), how, [&](uint i) { wave_show(t, i); }); break;
+    case 9: each(32 * groups(A_LEAF), how, [&](uint i) {
+            i = in_piece(level, i);
+            wave_leaf(t, c, i);
+            for (uint x = 0; x < 2; x++) wave_read(t, c, 2 * i + x, at->idx, at->val, at->cnt);
+        }); break;
+    case 14: each(32 * groups(A_BACK), how, [&](uint i) { wave_back(t, out, in_piece(level, i)); }); break;
+    case 15: each(32 * groups(A_UP), how, [&](uint i) { wave_up(t, i); }); break;
+    }
+}
+// Steps that may run at the same time, `steps` of them: what each is, its wave among `asks`, its level. They do with several threads
+// (`how`), and come in either order with one.
+struct StepAt { uint what, wave, level; };
+void gs_wave_stage(const Tables* w, const WaveAt* at, const WAsk* asks, const GAims* aim, const StepAt* s, uint steps, const float* out, const float* y, uint* how) {
+    if (how[1] < 2 || steps < 2) {
+        bool turned = how[0] != 0 && (how[0] >> 7 & 1) != 0;
+        for (uint k = 0; k < steps; k++) {
+            const StepAt& e = s[turned ? steps - 1 - k : k];
+            step_of(w, at, asks[e.wave], aim, e.what, e.level, out, y, how);
+        }
         return;
     }
-    each(32 * t.N->args[A_BACK][0], how, [&](uint i) { wave_back(t, out, i); });
-    each(32 * t.N->args[A_UP][0], how, [&](uint i) { wave_up(t, i); });
+    std::vector<Worker> all;
+    for (uint k = 0; k < steps; k++) all.emplace_back([=] {
+        uint own[2] = {how[0] == 0 ? 0 : how[0] + k, how[1]};
+        step_of(w, at, asks[s[k].wave], aim, s[k].what, s[k].level, out, y, own);
+    });
+    for (auto& a : all) a.join();
+    if (how[0] != 0) how[0] = how[0] * 1664525u + 1013904223u;
 }
 }

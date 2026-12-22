@@ -3,7 +3,7 @@
 //! network on the processor (`Waves::audit`):
 //!   audit MAP NET.json START MOVES LINES WAY [WALKS]
 //! LINES: 700000, or a time such as 150ms. WAY: `w8192k2`, waves of so many lines at most and so many in a hand-over; `slow8192` the
-//! same on this processor instead of the GPU. ROOM: positions the store has room for
+//! same on this processor instead of the GPU. BOTH=1 in the environment: two waves at once. ROOM: positions the store has room for
 //! (3000000), RING: boards whose numbers are kept, a power of two.
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
@@ -54,7 +54,7 @@ fn main() {
     let set = |k: &str, or: u32| std::env::var(k).map_or(or, |v| v.parse().expect("a number"));
     let (e, net) = (Engine::shipped(&a[0]), PvNet::load(std::path::Path::new(&a[1])).expect("the map's network"));
     let wide = net.widened();
-    let how = WaveHow { ring: set("RING", 1 << 20), ..WaveHow::with_room(set("ROOM", 3_000_000)) };
+    let how = WaveHow { both: set("BOTH", 0) != 0, ring: set("RING", 1 << 20), ..WaveHow::with_room(set("ROOM", 3_000_000)) };
     if let Some(width) = a[5].strip_prefix("slow") {
         let how = WaveHow { width: width.parse().unwrap(), ..how };
         return game(Waves::new(Slow::new(vec![(&wide, Tables::new(&e, true).unwrap())], &how), &how), &e, &net, &a);

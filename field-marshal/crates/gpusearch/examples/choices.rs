@@ -3,6 +3,7 @@
 //! SEARCH: NAME:WAITING:CAP:GUESSES:LINES ON THEIR WAY:ASKED:OUT:LEAST[:STORE:TOGETHER:HEAVY] (a batch is back once it was asked after
 //! ASKED times), or NAME:waves:WIDTH:SHARE:FIRST:CAP:PAIR_N:SEQ[:GROW:SLOTS:LATE] for the search in waves (with SLOTS of the Neural
 //! Engine's places a wave to fill, whose answers come LATE waves later), NAME:gpuwaves:.. for the same on the GPU, one position at a time. ROOT lines have both fighters' turns with their lines and results. ROOM: turns a position has room for (80).
+//! BOTH=1 in the environment: two waves at once (`WaveHow::both`).
 use std::fmt::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use victris_engine::pvnet::PvNet;
@@ -42,7 +43,7 @@ fn waves<C: Sea>(q: &mut Waves<C>, name: &str, p: usize, way: &Way, s: &State, l
     q.quiet();
     let (t, root) = (q.told(), q.root());
     let steps: f64 = q.sea.store().nodes[..t.nodes as usize].iter().map(|d| d.n as f64).sum();
-    told(name, p, &format!("lines {} waves {} positions {} with lists {} moved {} stopped {} met {} capped {} again {} alone {} deepest {} away {} position {:08x}", t.lines, t.waves, t.nodes, t.grown, q.moved.0, t.stopped, t.met, t.capped, t.again, t.steps, t.deep, t.gone, format!("{s:?}").bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))), t.lines, steps / t.lines as f64, &root)
+    told(name, p, &format!("lines {} waves {} positions {} with lists {} moved {} stopped {} met {} capped {} again {} rows {} alone {} deepest {} away {} position {:08x}", t.lines, t.waves, t.nodes, t.grown, q.moved.0, t.stopped, t.met, t.capped, t.again, t.rows, t.steps, t.deep, t.gone, format!("{s:?}").bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))), t.lines, steps / t.lines as f64, &root)
 }
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -83,7 +84,7 @@ fn main() {
                     let n = |i: usize| f[i].parse::<usize>().unwrap();
                     if f[1].ends_with("waves") {
                         let r = |i: usize| f[i].parse::<f32>().unwrap();
-                        let how = WaveHow { width: n(2) as u32, share: r(3), first: n(4) as u32, cap: r(5), pair_n: n(6) as u32, seq: n(7) as u32, grow: f.get(8).map_or(r(5), |v| v.parse().unwrap()), known: 1 << 18, ..WaveHow::with_room(2 * lines + 60_000) };
+                        let how = WaveHow { width: n(2) as u32, share: r(3), first: n(4) as u32, cap: r(5), pair_n: n(6) as u32, seq: n(7) as u32, grow: f.get(8).map_or(r(5), |v| v.parse().unwrap()), known: 1 << 18, fill: std::env::var("FILL").map_or(0, |v| v.parse().unwrap()), both: std::env::var("BOTH").is_ok_and(|v| v != "0"), ..WaveHow::with_room(2 * lines + 60_000) };
                         let tables = Tables::new(&e, f[1] == "gpuwaves").unwrap();
                         #[cfg(gpusearch)]
                         if f[1] == "gpuwaves" {

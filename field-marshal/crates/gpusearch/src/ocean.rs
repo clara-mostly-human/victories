@@ -17,13 +17,10 @@ use victris_engine::pvnet::PvNet;
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
 /// What `gather.metal` builds on: all but the steps of a wave.
 const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
-const NAMES: [&str; 17] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow", "w_up"];
+const NAMES: [&str; 19] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow", "w_up", "w_next", "w_show"];
 const PLANT: i32 = 8;
 const READ: i32 = 9;
 const BEAT: i32 = 10;
-const OPEN: i32 = 14;
-const GROW: i32 = 15;
-const UP: i32 = 16;
 
 /// Waves in one hand-over, at most.
 const SEVERAL: u32 = 8;
@@ -39,30 +36,49 @@ pub(crate) struct Step {
     pub(crate) wave: u32,
     pub(crate) groups: [u32; 3],
     pub(crate) threads: [u32; 3],
+    /// 1: it runs at the same time as the one before it
+    pub(crate) with: u32,
 }
-/// Kernel `kernel` over as many thread groups as `WCount::args[at]` says (`A_WALK` and so on in `wave.h`).
-fn step(kernel: i32, at: usize) -> Step {
+/// Kernel `kernel` over as many thread groups as `WOwn::args[at]` says (`A_WALK` and so on in `wave.h`); `odd`: of the two waves'.
+fn step(kernel: i32, at: usize, odd: u32) -> Step {
     let threads = if NAMES[kernel as usize] == "first" { [32, 4, 1] } else { [32, 1, 1] };
-    Step { kernel, args: (offset_of!(WCount, args) + 12 * at) as i32, level: 0, wave: 0, groups: [0; 3], threads }
+    Step { kernel, args: (offset_of!(WCount, own) + odd as usize * size_of::<WOwn>() + offset_of!(WOwn, args) + 12 * at) as i32, level: 0, wave: 0, groups: [0; 3], threads, with: 0 }
 }
-/// The steps of a wave with a name for each.
-fn wave_steps() -> Vec<(String, Step)> {
-    let one = Step { kernel: OPEN, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
-    // (the levels stand behind the nine others in `WCount::args`)
-    let mut s: Vec<Step> = std::iter::once(one).chain((0..LEVELS).map(|l| Step { level: l as u32, ..step(0, STEPS - LEVELS + l) })).collect();
-    // (walk, lists, leaf, the network's three, back: as they come in `NAMES` and in `WCount::args`)
-    s.extend((0..7).map(|k| step(1 + k as i32, k)));
-    s.insert(2 + LEVELS, step(GROW, 7));
-    s.push(step(UP, 8));
-    s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string() + &if s.kernel == 0 { format!(" {}", s.level) } else { String::new() }, s)).collect()
+/// What `Do` says, on the GPU. `asks`: the hand-over's waves.
+fn step_of(d: &Do, asks: &[WAsk]) -> Step {
+    let ask = &asks[d.wave as usize];
+    let by_name = |name: &str| NAMES.iter().position(|k| *k == name).unwrap() as i32;
+    let one = |name: &str| Step { kernel: by_name(name), args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3], with: 0 };
+    // (the first `n` of the Neural Engine's places that the wave names, a thread a board)
+    let places = |name: &str, n: u32| Step { groups: [n * PLACE_VIEWS as u32 / 32, 1, 1], threads: [32, 1, 1], ..one(name) };
+    let many = |name: &str, at: usize| step(by_name(name), at, ask.now & 1);
+    let s = match d.what {
+        What::Late => places("w_late", ask.late),
+        What::Mend => places("w_mend", ask.late),
+        What::Open => one("w_open"),
+        What::Split => many("w_split", STEPS - LEVELS + d.level as usize),
+        What::Walk => many("w_walk", 0),
+        What::Next => one("w_next"),
+        What::Grow => many("w_grow", 7),
+        What::Lists => many("w_lists", 1),
+        What::Show => many("w_show", 9),
+        What::Leaf => many("w_leaf", 2),
+        What::Send => places("w_send", ask.away),
+        What::First => many("first", 3),
+        What::Second => many("second", 4),
+        What::Third => many("third", 5),
+        What::Back => many("w_back", 6),
+        What::Up => many("w_up", 8),
+    };
+    Step { level: d.level, wave: d.wave, ..s }
 }
-/// The first `n` places of the Neural Engine that a hand-over names, a thread a board.
-fn places(kernel: &str, n: u32) -> Step {
-    Step { kernel: NAMES.iter().position(|k| *k == kernel).unwrap() as i32, args: -1, level: 0, wave: 0, groups: [n * PLACE_VIEWS as u32 / 32, 1, 1], threads: [32, 1, 1] }
+fn steps_of(stages: &[Vec<Do>], asks: &[WAsk]) -> Vec<Step> {
+    stages.iter().flat_map(|s| s.iter().enumerate().map(|(i, d)| Step { with: (i > 0) as u32, ..step_of(d, asks) })).collect()
 }
-fn plant_steps() -> Vec<Step> {
-    let one = Step { kernel: PLANT, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
-    vec![one, step(READ, 2), step(4, 3), step(5, 4), step(6, 5), step(7, 6), step(2, 1)]
+/// What the first position of all goes through.
+fn plant_steps(now: u32) -> Vec<Step> {
+    let one = Step { kernel: PLANT, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3], with: 0 };
+    std::iter::once(one).chain([(READ, 2), (4, 3), (5, 4), (6, 5), (7, 6), (2, 1), (18, 9)].map(|(kernel, at)| step(kernel, at, now & 1))).collect()
 }
 
 /// One map's part: its kernels, tables and network.
@@ -160,8 +176,9 @@ impl Nine {
         self.fill = self.fill.clamp(1, (self.how.most * self.of_8.min(8) as u32).div_ceil(8).clamp(1, PLACES_MOST as u32));
     }
     fn state(&self, p: usize) -> i32 { unsafe { gm_nine_state(self.q, p as i32) } }
-    /// The places that the wave empties and fills. False: the Neural Engine failed.
-    fn share(&mut self, ask: &mut WAsk, lines: u32) -> bool {
+    /// The places that a hand-over empties, and fills if a wave's boards are read in it at all (`send`): `late` and `away` of `ask`, and
+    /// which. False: the Neural Engine failed.
+    fn share(&mut self, ask: &mut WAsk, lines: u32, send: bool) -> bool {
         // (a wave without lines takes in all that is still out)
         let from = Instant::now();
         while ask.width == 0 && (0..PLACES).any(|p| self.state(p) == 1) && from.elapsed().as_secs_f64() < PATIENCE {
@@ -170,7 +187,7 @@ impl Nine {
         let s: Vec<i32> = (0..PLACES).map(|p| self.state(p)).collect();
         if s[0] < 0 { return false; }
         let sent = s.iter().filter(|s| **s == 1).count() as u32;
-        let on = ask.width > 0 && lines >= self.how.from && self.of_8 > 0;
+        let on = send && ask.width > 0 && lines >= self.how.from && self.of_8 > 0;
         if on { self.pace(&s); }
         let may = if on { self.fill.min(self.how.waiting.saturating_sub(sent)) } else { 0 };
         for p in 0..PLACES {
@@ -214,16 +231,14 @@ pub struct Ocean {
     /// boards in each of the Neural Engine's places, and behind them which (`WAway`)
     filled: Buf<u32>,
     nine: Option<Nine>,
-    wave: Vec<(String, Step)>,
-    plant: Vec<Step>,
-    /// waves handed over so far, and the ones that came back; `WCount::now` and `begun` when none had
-    handed: u32,
-    came: u32,
-    /// the waves of each hand-over that is out; and hand-overs so far
+    /// the wave that has only gone down the tree
+    half: Option<WAsk>,
+    /// the last wave's number, and `WCount::begun` once all that was handed over is back
+    now_at: u32,
+    begun: u32,
+    /// halves of waves in each hand-over that is out (`begun` counts them); and hand-overs so far
     each: VecDeque<u32>,
     turn: i32,
-    began: u32,
-    begun: u32,
     broke: bool,
     last: Instant,
     /// moves the store together; none: the core does
@@ -272,7 +287,7 @@ impl Ocean {
             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
             boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None,
-            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, each: VecDeque::new(), turn: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
+            half: None, now_at: 0, begun: 0, each: VecDeque::new(), turn: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
         };
         for m in &o.maps[1..] {
             for (slot, id) in [(10, o.cfg.id), (11, o.count.id), (12, o.fresh.id), (13, o.seen.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id), (19, o.rows.id), (20, o.boards.id), (21, o.filled.id)] {
@@ -324,7 +339,7 @@ impl Ocean {
     /// Has the Neural Engine and the core take a part of the boards from now on. `models`: for each map its whole network as a
     /// compiled Core ML model, `PLACE_VIEWS` boards at a time, `x` in and `out` out in half floats; none: the core alone.
     pub fn engine(&mut self, models: &[String], how: &EngineHow) -> Result<(), String> {
-        assert!((models.is_empty() || models.len() == self.maps.len()) && self.handed == self.came && self.nine.is_none());
+        assert!((models.is_empty() || models.len() == self.maps.len()) && self.each.is_empty() && self.nine.is_none());
         let how = &EngineHow { threads: if models.is_empty() { 0 } else { how.threads }, ..*how };
         let paths: Vec<CString> = models.iter().map(|p| CString::new(p.as_str()).unwrap()).collect();
         let (paths, gs): (Vec<_>, Vec<_>) = (paths.iter().map(|p| p.as_ptr()).collect(), self.maps.iter().map(|m| m.g.0).collect());
@@ -345,29 +360,66 @@ impl Ocean {
         t
     }
     fn counts(&self) -> i32 { self.count.id }
-    /// What the next hand-over says, with the wave's number in it.
-    fn numbered(&mut self, ask: &WAsk) -> WAsk {
-        if self.handed == self.came { (self.began, self.begun, self.handed, self.came) = (self.count[0].now, self.count[0].begun, 0, 0); }
-        WAsk { now: self.began.wrapping_add(self.handed).wrapping_add(1), ..*ask }
+    /// The hand-over's waves: the one that is half done, and `n` as `ask` says with their numbers. (`plant` and `forget` keep the number.)
+    fn numbered(&mut self, ask: &WAsk, n: u32) -> Vec<WAsk> {
+        if self.each.is_empty() { (self.now_at, self.begun) = (self.count[0].now, self.count[0].begun); }
+        let from = self.now_at;
+        self.now_at = from.wrapping_add(n);
+        self.half.take().into_iter().chain((1..=n).map(|k| WAsk { now: from.wrapping_add(k), ..*ask })).collect()
     }
-    /// Whether the waves that just came back were begun by the GPU at all.
+    /// Whether the GPU was at the hand-over that just came back at all.
     fn whole(&mut self) -> bool {
-        self.came = self.came.wrapping_add(self.each.pop_front().unwrap_or(1));
-        // (the GPU may be at work on the next one, which counts on)
+        self.begun = self.begun.wrapping_add(self.each.pop_front().unwrap_or(1));
+        // (it may be at work on the next one, which counts on)
         let now = unsafe { std::ptr::read_volatile(&(*self.count.p).begun) };
-        let ok = now.wrapping_sub(self.begun.wrapping_add(self.came)) as i32 >= 0;
+        let ok = now.wrapping_sub(self.begun) as i32 >= 0;
         self.broke |= !ok;
         ok
     }
+    /// The hand-over's steps, and what is written down for it. `asks`: its waves; `close`: only the first one's second half.
+    fn planned(&mut self, asks: &mut Vec<WAsk>, half: bool, close: bool) -> Vec<Vec<Do>> {
+        // the last wave whose positions are worked out in it: that one fills the Neural Engine's places, and the first takes its answers in
+        let last = if asks[0].both == 0 || close { asks.len() } else { asks.len() - 1 };
+        if let Some(n) = &mut self.nine {
+            let (lines, at) = (self.nodes[asks[0].root as usize].n, last.max(1) - 1);
+            let mut a = asks[at];
+            self.broke |= !n.share(&mut a, lines, last > 0);
+            asks[0] = WAsk { late: a.late, from: a.from, y_at: a.y_at, x_row: a.x_row, y_row: a.y_row, ..asks[0] };
+            asks[at] = WAsk { away: a.away, into: a.into, x_at: a.x_at, x_row: a.x_row, y_row: a.y_row, ..asks[at] };
+            n.waves[0] = n.waves[0].wrapping_add(1);
+            n.out.push_back(a.from[..a.late as usize].to_vec());
+        }
+        let all = stages(asks, half, close);
+        self.each.push_back(all.iter().flatten().filter(|d| matches!(d.what, What::Open | What::Next)).count() as u32);
+        if last < asks.len() { self.half = asks.last().map(|a| WAsk { late: 0, away: 0, ..*a }); }
+        all
+    }
+    fn hand(&mut self, mut asks: Vec<WAsk>, half: bool, close: bool) {
+        let all = self.planned(&mut asks, half, close);
+        self.send(&asks, &steps_of(&all, &asks));
+    }
+    fn send(&mut self, asks: &[WAsk], steps: &[Step]) {
+        // (each of those out has an event of its own)
+        let place = self.turn & 7;
+        self.turn = self.turn.wrapping_add(1);
+        unsafe { gm_wave(self.maps[self.now].g.0, asks.as_ptr() as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };
+        if let Some(n) = &self.nine {
+            for a in asks { for p in &a.into[..a.away as usize] { unsafe { gm_nine_put(n.q, self.maps[self.now].g.0, self.now as i32, place, *p as i32) }; } }
+        }
+    }
     /// For measuring, with nothing out: the store moved together with each step in a hand-over of its own.
     pub fn time_gather(&mut self, ask: Gathering) -> Result<Vec<(String, f64)>, Lost> { self.gather.as_mut().ok_or(Lost)?.time(ask) }
-    /// For measuring, with nothing out: a wave with each step in a hand-over of its own. The seconds the GPU worked on each.
+    /// For measuring, with nothing out: a wave with each stage in a hand-over of its own. The seconds the GPU worked on each. With
+    /// `WAsk::both`: the second half of the last one beside the first half of this one, so the first call has only that.
     pub fn time(&mut self, ask: &WAsk) -> Result<Vec<(String, f64)>, Lost> {
-        let ask = &self.numbered(ask);
-        let (steps, mut t): (Vec<Step>, _) = (self.wave.iter().map(|s| s.1).collect(), vec![0.0; self.wave.len()]);
-        let ok = unsafe { gm_wave_time(self.maps[self.now].g.0, ask as *const WAsk as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), t.as_mut_ptr()) };
-        (self.handed, self.came) = (self.handed.wrapping_add(1), self.came.wrapping_add(1));
-        if ok == 1 { Ok(self.wave.iter().map(|s| s.0.clone()).zip(t).collect()) } else { Err(Lost) }
+        let half = self.half.is_some();
+        let mut asks = self.numbered(ask, 1);
+        let all = self.planned(&mut asks, half, false);
+        let (steps, mut t) = (steps_of(&all, &asks), vec![0.0; all.len()]);
+        let ok = unsafe { gm_wave_time(self.maps[self.now].g.0, asks.as_ptr() as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), t.as_mut_ptr()) };
+        if ok != 1 || !self.whole() { return Err(Lost); }
+        let name = |d: &Do| format!("{:?}", d.what).to_lowercase() + &if d.what == What::Split { format!(" {}", d.level) } else if d.level > 0 { format!(" {}/{}", (d.level & 0xffff) + 1, d.level >> 16) } else { String::new() };
+        Ok(all.iter().map(|s| s.iter().map(name).collect::<Vec<_>>().join(" + ")).zip(t).collect())
     }
     /// For tests, after a wave and with nothing out: what the network said of each board that was new in it, by the board's name.
     pub fn said(&self) -> Vec<([u32; 2], Vec<f32>)> {
@@ -393,44 +445,21 @@ impl Sea for Ocean {
     }
     fn aims(&mut self) -> &mut GAims { &mut self.maps[self.now].aim[0] }
     fn go(&mut self, ask: &WAsk, plant: bool) {
-        let mut ask = self.numbered(ask);
-        let mut steps: Vec<Step> = if plant { self.plant.clone() } else { self.wave.iter().map(|s| s.1).filter(|s| s.level < ask.levels).collect() };
+        let half = self.half.is_some();
+        let asks = self.numbered(ask, if plant { 1 } else { ask.waves.clamp(1, SEVERAL) });
+        if !plant { return self.hand(asks, half, false); }
         if let Some(n) = &mut self.nine {
-            if !plant {
-                let lines = self.nodes[ask.root as usize].n;
-                self.broke |= !n.share(&mut ask, lines);
-                // (its boards are written before the network's first layer, whose numbers go to the same memory for the rest of them)
-                let first = steps.iter().position(|s| NAMES[s.kernel as usize] == "first").unwrap();
-                if ask.away > 0 { steps.insert(first, places("w_send", ask.away)); }
-                if ask.late > 0 { steps.splice(0..0, [places("w_late", ask.late), places("w_mend", ask.late)]); }
-            }
             n.waves[0] = n.waves[0].wrapping_add(1);
-            n.out.push_back(ask.from[..ask.late as usize].to_vec());
+            n.out.push_back(Vec::new());
         }
-        // (several waves one after another: what the Neural Engine has done goes in with the first, and the last one fills its places)
-        let waves = if plant { 1 } else { ask.waves.clamp(1, SEVERAL) };
-        let mut asks = vec![ask; waves as usize];
-        let n = steps.len();
-        for k in 1..waves {
-            asks[k as usize].now = ask.now.wrapping_add(k);
-            asks[k as usize].late = 0;
-            asks[k as usize - 1].away = 0;
-            steps.extend_from_within(..n);
-        }
-        for (k, s) in steps.iter_mut().enumerate() { s.wave = (k / n) as u32; }
-        if waves > 1 {
-            let name = |s: &Step| NAMES[s.kernel as usize];
-            steps.retain(|s| match name(s) { "w_late" | "w_mend" => s.wave == 0, "w_send" => s.wave + 1 == waves, _ => true });
-        }
-        self.each.push_back(waves);
-        // (each of those out has an event of its own)
-        let place = self.turn & 7;
-        self.turn = self.turn.wrapping_add(1);
-        unsafe { gm_wave(self.maps[self.now].g.0, asks.as_ptr() as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };
-        if let Some(n) = &self.nine {
-            for p in &ask.into[..ask.away as usize] { unsafe { gm_nine_put(n.q, self.maps[self.now].g.0, self.now as i32, place, *p as i32) }; }
-        }
-        self.handed = self.handed.wrapping_add(waves);
+        self.each.push_back(1);
+        self.send(&asks, &plant_steps(asks[0].now));
+    }
+    fn close(&mut self) -> bool {
+        if self.half.is_none() { return false; }
+        let asks = self.numbered(&WAsk::new(0, 0), 0);
+        self.hand(asks, true, true);
+        true
     }
     fn several(&self) -> u32 { SEVERAL }
     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
@@ -479,7 +508,7 @@ impl Sea for Ocean {
             }
         }
         if all {
-            self.came = self.handed;
+            self.half = None;
             self.each.clear();
             if std::mem::take(&mut self.broke) {
                 let new = self.maps.iter().filter(|m| unsafe { gm_anew(m.g.0) == 1 }).count();

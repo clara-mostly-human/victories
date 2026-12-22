@@ -99,7 +99,7 @@ impl Sea for Heard {
 #[test]
 fn it_is_the_processors_tree() {
     let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
-    let how = WaveHow { width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
+    let how = WaveHow { both: false, width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
     let Some(sea) = open(&nets, &engines, &how, true) else { return };
     let mut w = Waves::new(Heard(sea, HashMap::new()), &how);
     let lines = [30, 100, 200, 700, 4000];
