@@ -49,6 +49,7 @@
 //!   --pick pads|power|zone|frost|blast|blast+shots|kill|touch|wall: only positions where that is close at hand
 //!       (blast: frost going off within 3 ticks with its victim close by)
 //!   --fire N: both fire for N ticks first, so that several shots of each are in the air
+//!   --low N: both fighters have 1 to N hp, so that either or both can die in any tick
 //!   --volleys R: the solver rules shots out in groups from R ticks to go on (its default is 6),
 //!     and always tries to
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
@@ -381,6 +382,7 @@ fn main() {
     let n = num("--n", if secs < 1e18 { 1e12 } else { 200.0 }) as usize;
     let wilds = num("--wild", 0.0);
     let fire = num("--fire", 0.0) as usize;
+    let low = num("--low", 0.0) as usize;
     let pick = opt("--pick");
     let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
@@ -474,6 +476,12 @@ fn main() {
                 if (g.below(1000) as f64) < wilds * 1000.0 {
                     q.s = wild(e, &q.s, &mut g);
                     q.at += &format!(" (made up, seed {seed} job {j})");
+                }
+                if low > 0 {
+                    for f in &mut q.s.fighters {
+                        f.hp = 1 + g.below(low) as i32;
+                    }
+                    q.at += &format!(" (made up: low, seed {seed} job {j})");
                 }
                 if fire > 0 {
                     fire_some(e, &solver::audit_turns, &mut q.s, fire, &mut g);
