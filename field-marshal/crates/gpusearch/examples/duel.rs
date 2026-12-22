@@ -6,6 +6,7 @@
 //!          pLINES,UNDER_WAY   the same with `tree_pv_flight_pairs`
 //!          fLINES,WAITING,OUT,ASKED,POSITIONS[,LEAST,C,JOIN,GUESSES,TOGETHER,HEAVY]   `tree_pv_flow`: a batch is back once it was asked after ASKED times (8
 //!                             walks each; 60 is the time a batch takes on the M4), a store of POSITIONS
+//!          wLINES,WIDTH,POSITIONS[,OTHER,SHARE]   the search in waves of at most WIDTH lines (`WaveHow`), a store of POSITIONS
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
 //! swapped, A's points, how much more hp A had left), the score at the end.
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -14,6 +15,7 @@ use victris_engine::pvsearch::{pick, Batching, PvConfig, Reader, Rng, Search};
 use victris_engine::state::FState;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Flow, FlowHow, Slow};
+use victris_gpusearch::wave::{self, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
 type Cell<T> = std::cell::UnsafeCell<T>;
@@ -68,6 +70,7 @@ enum One<'a> {
     Batched(Search<'a>, u32, Batching<'static>),
     /// (.. whether its tree is of the game as it stands)
     Flow(Box<Flow<Slow<'a>>>, u32, usize, bool),
+    Waves(Box<Waves<wave::Slow<'a>>>, u32, bool),
 }
 
 fn main() {
@@ -80,7 +83,7 @@ fn main() {
     let next = AtomicUsize::new(0);
     let got = std::sync::Mutex::new(vec![0f64; pairs]);
     let make = |s: &str| -> One {
-        let v: Vec<f32> = s.trim_start_matches(['b', 'p', 'f']).split(',').map(|v| v.parse().expect("a setting")).collect();
+        let v: Vec<f32> = s.trim_start_matches(['b', 'p', 'f', 'w']).split(',').map(|v| v.parse().expect("a setting")).collect();
         match &s[..1] {
             "b" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, ..Batching::default() }),
             "p" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, by_pair: true, again: true, cap: 1.0, ..Batching::default() }),
@@ -89,6 +92,10 @@ fn main() {
                 let mut f = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 1024, v[3] as usize), &how);
                 f.least = v.get(5).copied().unwrap_or(0.0);
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)
+            }
+            "w" => {
+                let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), ..WaveHow::with_room(v[2] as u32) };
+                One::Waves(Box::new(Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how), &how)), v[0] as u32, false)
             }
             _ => One::Alone(Search::new(&e, &net, cfg), v[0] as u32),
         }
@@ -108,7 +115,7 @@ fn main() {
                     for q in &mut by {
                         match q {
                             One::Alone(q, _) | One::Batched(q, _, _) => q.clear(),
-                            One::Flow(_, _, _, on) => *on = false,
+                            One::Flow(_, _, _, on) | One::Waves(_, _, on) => *on = false,
                         }
                     }
                     while s.result.is_none() {
@@ -134,6 +141,15 @@ fn main() {
                                         *on = true;
                                         f.root()
                                     }
+                                    One::Waves(w, lines, on) => {
+                                        if !*on {
+                                            w.plant(0, &s, &cfg).unwrap();
+                                        }
+                                        w.aim(&s, &cfg);
+                                        w.run(*lines, None, 1, None).unwrap();
+                                        *on = true;
+                                        w.root()
+                                    }
                                 };
                                 // (the first turns are drawn from the lines, so that no two starts are one game)
                                 pair[seat] = pick(&root[seat].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);
@@ -146,6 +162,7 @@ fn main() {
                                     q.advance(&pair[0], &pair[1]);
                                 }
                                 One::Flow(f, _, _, on) => *on = *on && f.advance(&pair, &cfg),
+                                One::Waves(w, _, on) => *on = *on && w.advance(&pair, &cfg),
                             }
                         }
                     }

@@ -31,8 +31,9 @@
 #define WMAX (1u << WAVE_BITS) /* most lines of a wave */
 #define LEVELS 32        /* steps of `wave_split`, at most */
 #define ITEMS (4 * WMAX) /* positions of a wave where several lines come to, at most */
-#define ITEMS_LEFT 8192  /* kept free: every SIMD group may be about to add 32 */
-#define TODO (2 * ITEMS) /* what `wave_split` has to do: a position with many lines is there several times, once for each part of its work */
+#define ITEMS_LEFT WMAX  /* kept free when a level begins: it adds no more than half of that */
+#define TODO_LEVEL (WMAX / 2) /* what `wave_split` has to do at a level: a position with many lines is there several times, once for each part of its work, but not more often than half its lines */
+#define TODO (LEVELS * TODO_LEVEL)
 #define SEQ_MOST 16      /* lines of a position picked one after another, at most */
 #define NODE_BITS_ 23
 #define KIDS 4           /* places in a bucket of the table of children: 64 bytes */
@@ -77,6 +78,7 @@ struct WItem {          // several lines at one position
     uint node, q, at[2];
     uint up, x, y;      // the item before it, and the two turns taken there
     uint way;           // a number made of the turns that lead here: the same whatever order the threads came in
+    uint n, len;        // the position's own, as in `WNode`
 };
 struct WLine {
     uint item, x, y;    // the item it comes from, and the two turns taken there
@@ -169,7 +171,7 @@ struct Wave {
     // of the wave
     device WItem* items;
     device WSum* sums;
-    device uint* todo;         // `TODO_OF`, one level after another
+    device uint* todo;         // `TODO_OF`, TODO_LEVEL a level
     device WLine* lines;
     device WStep* tails;       // TAIL a line
     device uint* leaf;         // the line of each new position
@@ -198,8 +200,15 @@ inline uint more(device uint* count, device uint* groups, uint total, uint by) {
     if (g != 0) aadd(groups, g);
     return base;
 }
-// SIMD groups that work on a position with `q` lines: where there are many there are many pairs of turns to go through
-inline uint parts_of(uint q) { return q >= 1024 ? 8 : (q >= 256 ? 4 : (q >= 96 ? 2 : 1)); }
+// Whether `q` lines at a position that had `n` pick their turns one after another.
+inline bool one_by_one(thread const Wave& t, uint n, uint q) { return q <= t.C->seq || (n < t.C->pair_n && q <= SEQ_MOST); }
+// SIMD groups that work on a position with `q` lines that don't: each goes through some of one fighter's turns, and the fewer
+// those are the sooner the level is done. (No more than half the lines: TODO_LEVEL.)
+#define PARTS_2 5u
+#define PARTS_4 16u
+#define PARTS_8 40u
+#define PARTS_16 160u
+inline uint parts_of(uint q) { return q >= PARTS_16 ? 16 : (q >= PARTS_8 ? 8 : (q >= PARTS_4 ? 4 : (q >= PARTS_2 ? 2 : 1))); }
 
 inline bool kid_free(thread const Wave& t, uint from) { return from >> NODE_BITS_ != t.C->round; }
 inline WKid kid_of(uint4 e) { WKid k; k.from = e.x; k.id = e.y; k.at[0] = e.z; k.at[1] = e.w; return k; }
@@ -258,7 +267,7 @@ inline void put_item(thread const Wave& t, uint k, thread const WItem& c, uint p
     s.spare = 0;
     t.sums[k] = s;
 }
-#define TODO_OF(item, part) ((item) << 3 | (part))
+#define TODO_OF(item, part) ((item) << 4 | (part))
 inline void wave_open(thread const Wave& t) {
     device WCount& N = *t.N;
     N.begun += 1;
@@ -291,7 +300,7 @@ inline void wave_open(thread const Wave& t) {
     args_to(N.args[A_BACK], 0, 1);
     N.reach -= (N.begun & 15) == 0 && N.reach > 0 ? 1 : 0;
     EACH for (uint k = 1; k < LEVELS; k++) args_to(N.args[A_SPLIT + k], 0, 1);
-    uint parts = wide == 0 ? 0 : parts_of(wide);
+    uint parts = wide == 0 ? 0 : (t.A->first_x < 0 && one_by_one(t, n, wide) ? 1 : parts_of(wide));
     if (wide != 0) {
         device const WNode& d = t.nodes[t.A->root];
         WItem r;
@@ -301,6 +310,8 @@ inline void wave_open(thread const Wave& t) {
         r.at[1] = d.at[1];
         r.up = NONE;
         r.x = r.y = r.way = 0;
+        r.n = n;
+        r.len = d.len;
         put_item(t, 0, r, parts);
         for (uint k = 0; k < parts; k++) t.todo[k] = TODO_OF(0, k);
     }
@@ -341,43 +352,57 @@ inline void part_done(thread const Wave& t, uint item, uint n, float w) {
     }
 }
 
-// Where a level begins in `todo`, once the ones before it are done.
-inline uint first_of(thread const Wave& t, uint level) {
-    uint at = 0;
-    for (uint k = 0; k < level; k++) at += t.N->args[A_SPLIT + k][0];
-    return at;
-}
-
 // Pairs of turns, a thread each: the child + 1 or 0, where its lists are, and how many lines of a wave may go there: one where
 // there is nothing yet, none while its board is with the Neural Engine, 1 + grow * the lines it had, or any number where the game is over.
+// The lines it had, its lists' lengths, and what a line there is worth so far, if that is known (`here`: 1).
 struct Pairs {
-    vu id, k0, k1, room;
+    vu id, k0, k1, room, n, len, here;
+    vf mean;
 };
+inline void no_pairs(thread Pairs& p) {
+    p.id = p.k0 = p.k1 = p.n = p.len = p.here = vu(0u);
+    p.room = vu(1u);
+    p.mean = vf(0.0f);
+}
 inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread Pairs& p) {
     LANES(who) {
         WKid k = find_kid(t, node, AT(i), AT(j));
-        uint at = k.at[0] & 0xffffffu;
+        uint at = k.at[0] & 0xffffffu, n = 0, len = 0, here = 0;
+        float mean = 0.0f;
+        if (k.id != 0) {
+            device const WNode& d = t.nodes[k.id - 1];
+            uint4 head = *(device const uint4*)&d;
+            here = d.state != W_AWAY ? 1 : 0;
+            n = head.x;
+            len = head.w;
+            mean = (as_type<float>(head.z) + as_type<float>(head.y)) / (float)(1 + n);
+        }
         AT(p.id) = k.id;
         AT(p.k0) = at;
         AT(p.k1) = k.at[1] & 0xffffffu;
-        AT(p.room) = at == ENDED ? 1u << 20 : (k.id == 0 ? 1u : (at == 0 ? (t.nodes[k.id - 1].state == W_AWAY ? 0u : 1u) : 1u + (uint)(t.C->grow * (float)t.nodes[k.id - 1].n)));
+        AT(p.room) = at == ENDED ? 1u << 20 : (at != 0 ? 1u + (uint)(t.C->grow * (float)n) : (k.id == 0 ? 1u : here));
+        AT(p.n) = n;
+        AT(p.len) = len;
+        AT(p.here) = here;
+        AT(p.mean) = mean;
     }
 }
-// Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
-inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, thread const Pairs& p, uint m) {
+// Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own. Without `deeper` (there
+// is no room for more items, or no level after this one) those that would go on together are one, by itself.
+inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, thread const Pairs& p, bool deeper, uint m) {
     vu id = p.id, k0 = p.k0, k1 = p.k1;
     vb some = many > vu(0u), over = k0 == vu(ENDED);
     if (!lanes_any(some)) return;
-    // (without room for more items, and after the last level, those that would go on together are one, by itself)
-    uint had = 0;
-    ONE_LANE had = aload(&t.N->items);
-    vb down = some && many > vu(from_one(had) > ITEMS - ITEMS_LEFT || t.A->level + 1 >= t.A->levels ? NONE : 1u) && k0 != vu(0u) && !over;
+    vb down = some && many > vu(deeper ? 1u : NONE) && k0 != vu(0u) && !over;
     vb line = some && !down;
     vu one = select(vu(0u), vu(1u), down), two = select(vu(0u), vu(1u), line), three = select(vu(0u), many - vu(1u), line && !over);
     uint n1 = simd_sum(one), n2 = simd_sum(two), n3 = simd_sum(three);
     vu p1 = simd_prefix_exclusive_sum(one), p2 = simd_prefix_exclusive_sum(two);
     uint b1 = 0, b2 = 0, b3 = 0;
-    vu parts = select(vu(0u), select(select(select(vu(1u), vu(2u), many >= vu(96u)), vu(4u), many >= vu(256u)), vu(8u), many >= vu(1024u)), down);
+    vb alone = many < vu(t.C->seq + 1) || (p.n < vu(t.C->pair_n) && many < vu(SEQ_MOST + 1));
+    vu parts = select(vu(1u), vu(2u), many >= vu(PARTS_2));
+    parts = select(select(select(parts, vu(4u), many >= vu(PARTS_4)), vu(8u), many >= vu(PARTS_8)), vu(16u), many >= vu(PARTS_16));
+    parts = select(vu(0u), select(parts, vu(1u), alone), down);
     uint n4 = n1 != 0 ? simd_sum(parts) : 0;
     vu p4 = simd_prefix_exclusive_sum(parts);
     ONE_LANE {
@@ -395,7 +420,7 @@ inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0
     b1 = from_one(b1);
     b2 = from_one(b2);
     if (n1 != 0) {
-        b3 = from_one(b3) + first_of(t, t.A->level + 1);
+        b3 = from_one(b3) + (t.A->level + 1) * TODO_LEVEL;
         LANES(down) {
             WItem c;
             c.node = AT(id) - 1;
@@ -406,6 +431,8 @@ inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0
             c.x = at0 * ACT_STEP + AT(i);
             c.y = at1 * ACT_STEP + AT(j);
             c.way = way * 29 + (AT(i) << 5) + AT(i) + AT(j) * 5 + 1;
+            c.n = AT(p.n);
+            c.len = AT(p.len);
             put_item(t, b1 + AT(p1), c, AT(parts));
         }
         LANES(down) {
@@ -432,11 +459,8 @@ inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0
 
 // The lists of a position, `R` turns of each a thread, and how `q` lines share them.
 template <uint R>
-inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I, uint part, uint m) {
-    uint node = I.node, q = I.q, at0 = I.at[0], at1 = I.at[1];
-    device const WNode& d = t.nodes[node];
-    uint n = d.n, len[2] = {d.len & 0xffff, d.len >> 16};
-    float value = d.v, un[2] = {value - t.C->fpu, -value - t.C->fpu};
+inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I, uint part, bool deeper, uint m) {
+    uint node = I.node, q = I.q, at0 = I.at[0], at1 = I.at[1], n = I.n, len[2] = {I.len & 0xffff, I.len >> 16};
     vu me = lane_numbers(m);
     vf prior[2 * R], w[2 * R];
     vu had[2 * R];
@@ -454,95 +478,101 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             AT(w[k]) = a.w;
         }
     }
-    float c = t.C->c;
+    float value = t.nodes[node].v, un[2] = {value - t.C->fpu, -value - t.C->fpu}, c = t.C->c;
     bool given = I.up == NONE && t.A->first_x >= 0;
-    if (!given && (q <= t.C->seq || (n < t.C->pair_n && q <= SEQ_MOST))) {
-        // One after another: a line under way counts as a visit with the average of the pair of turns it took.
-        if (part != 0) return;
+    if (!given && one_by_one(t, n, q)) {
+        // One after another: a line under way counts as a visit with the average of the pair of turns it took. What there is after a
+        // pair is known only once it is looked up, and to do that for one line after the other takes long. So all pick first, as if
+        // nothing was there after the pairs that are not known yet; those are looked up together, and all pick again, until nobody
+        // comes to a pair that is not known.
         // One that finds no more room there is worth a loss: the next ones go elsewhere.
-        vu i = vu(0u), j = vu(0u), many = vu(0u);
+        vu i = vu(0u), j = vu(0u), many = vu(0u), last = vu(0u);  // each thread's pair, its lines, and the round it was last picked in
         Pairs p;
-        p.id = p.k0 = p.k1 = vu(0u);
-        p.room = vu(1u);
-        for (uint k = 0; k < q; k++) {
-            float c_root = c * sqrt((float)max(n + k, 1u));
-            uint to[2];
-            float best[2];
-            vf u[2 * R];
-            EACH for (uint x = 0; x < 2; x++) {
-                float top = -1e30f;
-                EACH for (uint r = 0; r < R; r++) {
-                    uint a = 2 * r + x;
-                    vf lines = to_f(had[a]);
-                    u[a] = select(select(vf(un[x]), w[a] / lines, had[a] > vu(0u)) + vf(c_root) * prior[a] / (vf(1.0f) + lines), vf(-1e30f), prior[a] < vf(0.0f));
-                    top = max(top, simd_max(u[a]));
-                }
-                best[x] = top;
-                to[x] = NONE;
-                EACH for (uint r = 0; r < R; r++) to[x] = min(to[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
+        no_pairs(p);
+        for (uint round = 1;; round++) {
+            vf sum[2 * R];
+            vu lines[2 * R];
+            EACH for (uint k = 0; k < 2 * R; k++) {
+                sum[k] = w[k];
+                lines[k] = had[k];
             }
-            // (the threads before this one hold the picks before it: one of them has the same pair already, or this one is new)
-            vb same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
-            bool again = lanes_any(same);
-            vb mine = me == vu(k);
-            bool known = false;
-            if (t.C->other != 0) {
-                if (!again) look_up(t, node, vu(to[0]), vu(to[1]), mine, p);
-                known = true;
-                vb full = again ? same && many >= p.room : mine && p.room == vu(0u);
-                if (t.C->other == 1) full = full && p.room == vu(0u);
-                if (lanes_any(full)) {
-                    // the next best turn of the fighter who loses less by it
-                    uint next[2];
-                    float less[2];
-                    EACH for (uint x = 0; x < 2; x++) {
-                        float top = -1e30f;
-                        EACH for (uint r = 0; r < R; r++) {
-                            uint a = 2 * r + x;
-                            u[a] = select(u[a], vf(-1e30f), me + vu(32 * r) == vu(to[x]));
-                            top = max(top, simd_max(u[a]));
+            many = vu(0u);
+            vb fresh = many > vu(0u);
+            bool all_known = true;
+            for (uint k = 0; k < q; k++) {
+                float c_root = c * sqrt((float)max(n + k, 1u)), best[2];
+                uint to[2];
+                vf u[2 * R];
+                EACH for (uint x = 0; x < 2; x++) {
+                    float top = -1e30f;
+                    EACH for (uint r = 0; r < R; r++) {
+                        uint a = 2 * r + x;
+                        vf so_far = to_f(lines[a]);
+                        u[a] = select(select(vf(un[x]), sum[a] / so_far, lines[a] > vu(0u)) + vf(c_root) * prior[a] / (vf(1.0f) + so_far), vf(-1e30f), prior[a] < vf(0.0f));
+                        top = max(top, simd_max(u[a]));
+                    }
+                    best[x] = top;
+                    to[x] = NONE;
+                    EACH for (uint r = 0; r < R; r++) to[x] = min(to[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
+                }
+                vb same = i == vu(to[0]) && j == vu(to[1]) && last > vu(0u);
+                if (t.C->other != 0) {
+                    vb full = same && !fresh && many >= p.room;
+                    if (t.C->other == 1) full = full && p.room == vu(0u);
+                    if (lanes_any(full)) {
+                        // the next best turn of the fighter who loses less by it
+                        uint next[2];
+                        float less[2];
+                        EACH for (uint x = 0; x < 2; x++) {
+                            float top = -1e30f;
+                            EACH for (uint r = 0; r < R; r++) {
+                                uint a = 2 * r + x;
+                                u[a] = select(u[a], vf(-1e30f), me + vu(32 * r) == vu(to[x]));
+                                top = max(top, simd_max(u[a]));
+                            }
+                            less[x] = best[x] - top;
+                            next[x] = NONE;
+                            EACH for (uint r = 0; r < R; r++) next[x] = min(next[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
                         }
-                        less[x] = best[x] - top;
-                        next[x] = NONE;
-                        EACH for (uint r = 0; r < R; r++) next[x] = min(next[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
+                        uint x = less[0] <= less[1] ? 0 : 1;
+                        if (less[x] < 1e20f) {
+                            to[x] = next[x];
+                            same = i == vu(to[0]) && j == vu(to[1]) && last > vu(0u);
+                        }
                     }
-                    uint x = less[0] <= less[1] ? 0 : 1;
-                    if (less[x] < 1e20f) {
-                        to[x] = next[x];
-                        same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
-                        again = lanes_any(same);
-                        known = false;
+                }
+                if (!lanes_any(same)) {
+                    // the thread whose pair was picked longest ago takes this one (there are twice as many as lines)
+                    uint oldest = simd_min(last);
+                    same = me == vu(simd_min(select(vu(NONE), me, last == vu(oldest))));
+                    i = select(i, vu(to[0]), same);
+                    j = select(j, vu(to[1]), same);
+                    many = select(many, vu(0u), same);
+                    fresh = fresh || same;
+                    all_known = false;
+                }
+                many = select(many, many + vu(1u), same);
+                last = select(last, vu(round), same);
+                if (k + 1 == q) break;
+                float mean = simd_max(select(vf(-1e30f), p.mean, same && !fresh && p.here > vu(0u)));
+                bool there = mean > -1e29f;
+                EACH for (uint x = 0; x < 2; x++) {
+                    EACH for (uint r = 0; r < R; r++) {
+                        uint a = 2 * r + x;
+                        vb one = me + vu(32 * r) == vu(to[x]);
+                        vf own = select(vf(un[x]), sum[a] / to_f(lines[a]), lines[a] > vu(0u));
+                        sum[a] = select(sum[a], sum[a] + (there ? vf(x == 0 ? mean : -mean) : own), one);
+                        lines[a] = select(lines[a], lines[a] + vu(1u), one);
                     }
                 }
             }
-            many = select(many, many + vu(1u), same);
-            i = select(i, vu(to[0]), mine);
-            j = select(j, vu(to[1]), mine);
-            many = select(many, vu(again ? 0u : 1u), mine);
-            if (!again && !known) look_up(t, node, i, j, mine, p);
-            if (k + 1 == q) break;
-            WKid kid = find_kid(t, node, to[0], to[1]);
-            bool there = false;
-            float mean = 0.0f;
-            if (kid.id != 0) {
-                device const WNode& s = t.nodes[kid.id - 1];
-                there = s.state != W_AWAY;
-                mean = (s.v + s.w) / (float)(1 + s.n);
-            }
-            EACH for (uint x = 0; x < 2; x++) {
-                EACH for (uint r = 0; r < R; r++) {
-                    uint a = 2 * r + x;
-                    vb one = me + vu(32 * r) == vu(to[x]);
-                    vf own = select(vf(un[x]), w[a] / to_f(had[a]), had[a] > vu(0u));
-                    w[a] = select(w[a], w[a] + (there ? vf(x == 0 ? mean : -mean) : own), one);
-                    had[a] = select(had[a], had[a] + vu(1u), one);
-                }
-            }
+            if (all_known) break;
+            look_up(t, node, i, j, fresh, p);
         }
         vu over = select(vu(0u), many - p.room, many > p.room);
         uint lost = simd_sum(over);
         ONE_LANE if (lost != 0) aadd(&t.N->capped, lost);
-        go_on(t, item, I.way, node, at0, at1, i, j, many - over, p, m);
+        go_on(t, item, I.way, node, at0, at1, i, j, many - over, p, deeper, m);
         return;
     }
     // All at once: each fighter's turns get the lines that they would one after another, with their averages as they are, but for
@@ -646,8 +676,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             EACH for (uint s = 0; s < R; s++) {
                 vf a = vf(lines) * before[s] / vf(all) + vf(off), b = vf(lines) * (before[s] + add[2 * s + 1]) / vf(all) + vf(off);
                 many[s] = vu(floor(b) - floor(a));
-                p[s].id = p[s].k0 = p[s].k1 = vu(0u);
-                p[s].room = vu(1u);
+                no_pairs(p[s]);
                 if (!lanes_any(many[s] > vu(0u))) continue;
                 look_up(t, node, vu(32 * r + i), me + vu(32 * s), many[s] > vu(0u), p[s]);
                 lost += simd_sum(select(vu(0u), many[s] - p[s].room, many[s] > p[s].room));
@@ -666,21 +695,25 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
                 }
                 if (at < lost) ONE_LANE aadd(&t.N->capped, lost - at);
             }
-            EACH for (uint s = 0; s < R; s++) go_on(t, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many[s], p[s], m);
+            EACH for (uint s = 0; s < R; s++) go_on(t, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many[s], p[s], deeper, m);
         }
     }
 }
 // `g`: the SIMD group, `m`: the thread's number in it
 inline void wave_split(thread const Wave& t, uint g, uint m) {
-    uint level = t.A->level;
-    if (g >= t.N->args[A_SPLIT + level][0]) return;
-    if (g == 0) ONE_LANE if (level > t.N->reach) t.N->reach = level;
-    uint e = t.todo[first_of(t, level) + g], item = e >> 3, part = e & 7;
+    uint level = t.A->level, had = 0;
+    ONE_LANE had = aload(&t.N->items);
+    uint e = t.todo[level * TODO_LEVEL + g], item = e >> 4, part = e & 15, most = 0;
     WItem I = t.items[item];
-    uint len = t.nodes[I.node].len;
-    if (max(len & 0xffff, len >> 16) <= 32) wave_split_by<1>(t, item, I, part, m);
-    else wave_split_by<TURNS_MAX / 32>(t, item, I, part, m);
-    ONE_LANE part_done(t, item, 0, 0.0f);
+    bool deeper = from_one(had) <= ITEMS - ITEMS_LEFT && level + 1 < t.A->levels;
+    most = max(I.len & 0xffff, I.len >> 16);
+    if (most <= 32) wave_split_by<1>(t, item, I, part, deeper, m);
+    else if (most <= 64) wave_split_by<2>(t, item, I, part, deeper, m);
+    else wave_split_by<TURNS_MAX / 32>(t, item, I, part, deeper, m);
+    ONE_LANE {
+        part_done(t, item, 0, 0.0f);
+        if (g == 0) amax(&t.N->reach, level);
+    }
 }
 
 // The best turn of a list for one more line. The turns stand by their share, and all but a few before the last one that was tried
