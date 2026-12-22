@@ -216,6 +216,11 @@ pub mod solver {
             best
         }
 
+        /// `budget` seconds more, from now, also after its time ran out: what was solved stays.
+        pub fn go_on(&mut self, budget: f64) {
+            (self.c.stop, self.c.t0, self.c.budget) = (false, Instant::now(), budget);
+        }
+
         /// Is `t` for certain worth `need` over `d` ticks, whatever the other does? None: not
         /// settled in time.
         /// (Its time is counted from the first such question.)

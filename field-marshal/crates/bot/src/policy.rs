@@ -495,6 +495,11 @@ pub struct Playbook {
     pub store_solve_ms: u64,
     /// `store_miss` "live" (`solvedplay`): the most ticks the live solve looks ahead
     pub store_live_ticks: u32,
+    /// `store_miss` "live": the live solve's turn is held against the exact solver, which solves the
+    /// same position for hp alone on a thread of its own, up to this many ticks. A turn that gives
+    /// up more than `store_check_hp` there makes way for the next best. 0: off.
+    pub store_check_ticks: u32,
+    pub store_check_hp: f64,
     /// "store": the answer is played as it is; "net": the learned search's own turn instead where
     /// it is for certain exactly as good over the answer's ticks
     pub store_ties: String,
@@ -739,6 +744,8 @@ impl Default for Playbook {
             store_miss: "net".to_string(),
             store_solve_ms: 400,
             store_live_ticks: 3,
+            store_check_ticks: 0,
+            store_check_hp: 2.0,
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
@@ -949,6 +956,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_dist").and_then(Value::as_i64) {
             p.store_dist = x as i32;
+        }
+        if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
+            p.store_check_ticks = x.min(7) as u32;
+        }
+        if let Some(x) = v.get("store_check_hp").and_then(Value::as_f64) {
+            p.store_check_hp = x.max(0.0);
         }
         if let Some(x) = v.get("store_live_ticks").and_then(Value::as_u64) {
             p.store_live_ticks = (x as u32).clamp(1, 6);

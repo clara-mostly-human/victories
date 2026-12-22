@@ -55,6 +55,9 @@ struct Counts {
     held: BTreeMap<u32, u64>,
     looks: Vec<f32>,
     refused: u64,
+    /// live solves by the ticks the exact solver got to beside them, and how many turns it changed
+    exact: BTreeMap<u32, u64>,
+    changed: u64,
     /// offline only: in sight, but the believed position is another than the true one
     wrong: [u64; 2],
 }
@@ -87,6 +90,9 @@ pub fn line() -> Option<String> {
     }
     let deep: Vec<String> = c.deep.iter().map(|((d, w), n)| format!("{d} ticks with {w} turns: {n}")).collect();
     out += &format!("  live solves by where they got: {}\n", deep.join(", "));
+    if !c.exact.is_empty() {
+        out += &format!("  the exact solver beside them got to (ticks: solves) {:?} and changed {} turns\n", c.exact, c.changed);
+    }
     out += &format!("  turns refused because the solver showed they lose hp: {}; in sight, {} of {} believed positions were not the true one", c.refused, c.wrong[0], c.wrong[1]);
     Some(out)
 }
@@ -147,6 +153,75 @@ fn expected(mix: &[(RawTurn, f32)], rated: &[(RawTurn, f64)]) -> Vec<(RawTurn, u
     mix.iter().for_each(|m| put(m.0, (1.0 - part) * m.1 as f64));
     near.iter().for_each(|r| put(r.0, part * r.1 / sum));
     out
+}
+
+/// Part of a turn's time that is kept for holding the chosen turn against the exact solver.
+const KEPT: f64 = 0.25;
+/// Turns asked about at most.
+const ASKED: usize = 6;
+
+/// A live solve held against the exact solver.
+pub struct Checked {
+    pub solve: Option<Solve>,
+    /// the turn to play
+    pub turn: RawTurn,
+    /// ticks the exact solver got to, its worth, and what each turn asked about gives up there
+    pub depth: u32,
+    pub worth: f64,
+    pub gives: Vec<(RawTurn, f64)>,
+}
+
+/// The live solve (`netsolve`) on all threads but one, and the exact solver for hp alone on that
+/// one. The network sees far but the solve weighs only the replies it likes; the exact solver
+/// weighs every reply over its few ticks. So the live solve's turn is played (by its odds, `u`),
+/// unless the exact solver shows it gives up more than `store_check_hp`: then the next best that
+/// does not, and if there is none the exact solver's own.
+pub fn checked(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, me: usize, pb: &Playbook, started: Instant, cap: u64, u: f64) -> Checked {
+    let end = started + Duration::from_millis(cap);
+    let half = started + Duration::from_millis((cap as f64 * (1.0 - KEPT)) as u64);
+    let threads = (pb.tree_pv_threads.max(1) as usize).saturating_sub(1).max(1);
+    let (give, take) = std::sync::mpsc::channel::<Vec<RawTurn>>();
+    std::thread::scope(|sc| {
+        let exact = sc.spawn(move || {
+            let left = |to: Instant| to.saturating_duration_since(Instant::now()).as_secs_f64();
+            let mut x = solver::Live::new(e, s, me, left(half), None, false);
+            let got = x.solve(pb.store_check_ticks);
+            let list = take.recv().unwrap_or_default();
+            let mut gives = Vec::new();
+            let Some(got) = got else { return (None, gives) };
+            x.go_on(left(end));
+            for t in list {
+                let Some(g) = x.gives_up(got.depth, t, got.worth) else { break };
+                gives.push((t, g));
+                if g <= pb.store_check_hp {
+                    break;
+                }
+            }
+            (Some(got), gives)
+        });
+        let g = solve(e, net, s, me, &Asked { among: None, until: half, threads, most: pb.store_live_ticks });
+        let mut list: Vec<RawTurn> = Vec::new();
+        if let Some(g) = &g {
+            list.push(drawn(&g.mix, u));
+            for t in g.mix.iter().map(|m| m.0).chain(g.rated.iter().map(|r| r.0)) {
+                if list.len() < ASKED && !list.contains(&t) {
+                    list.push(t);
+                }
+            }
+        }
+        let first = list.first().copied();
+        let _ = give.send(list);
+        let (got, gives) = exact.join().expect("the exact solver");
+        let least = gives.iter().min_by(|a, b| a.1.total_cmp(&b.1));
+        let turn = match (gives.last(), &got) {
+            // the last asked about is the first that holds
+            (Some((t, g)), _) if *g <= pb.store_check_hp => *t,
+            // none does: the solver's own (unless time ran out before the first was settled)
+            (Some(_), Some(x)) if !x.mix.is_empty() && least.is_some_and(|l| l.1 > pb.store_check_hp) => drawn(&x.mix, u),
+            _ => first.unwrap_or(RawTurn::IDLE),
+        };
+        Checked { solve: g, turn, depth: got.as_ref().map_or(0, |x| x.depth), worth: got.as_ref().map_or(0.0, |x| x.worth), gives }
+    })
 }
 
 /// The turn for `s`, what we believe with the opponent in sight. None: the learned search's.
@@ -217,8 +292,19 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
         return Some(play);
     }
     let from = Instant::now();
-    let got = live(None, 0);
-    let mut line = json!({ "by": "solve", "ms": ms(from).round() });
+    let mut line = json!({ "by": "solve" });
+    let (got, turn) = if pb.store_check_ticks > 0 && net.is_some() {
+        let k = checked(e, net?, s, me, pb, started, cap, u);
+        count(|c| {
+            *c.exact.entry(k.depth).or_default() += 1;
+            c.changed += (k.gives.len() > 1 || k.gives.last().is_some_and(|g| g.1 > pb.store_check_hp)) as u64;
+        });
+        line["exact"] = json!([k.depth, (k.worth * 1e3).round() / 1e3, k.gives.iter().map(|g| (g.1 * 100.0).round() / 100.0).collect::<Vec<_>>()]);
+        (k.solve, Some(k.turn))
+    } else {
+        (live(None, 0), None)
+    };
+    line["ms"] = json!(ms(from).round());
     if !pb.store_misses.is_empty() {
         line["state"] = crate::situation::to_json(e, s);
         line["key"] = json!(store.map(|b| b.keys(e, s, me)).unwrap_or_default().first().map(|k| format!("{:032x}", k.1)));
@@ -236,7 +322,7 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
         *c.deep.entry((g.depth, g.wide)).or_default() += 1;
         c.ms.entry("a live solve").or_default().push(ms(from));
     });
-    Some(Play { turn: drawn(&g.mix, u), worth: g.worth, note: "solve", reads: g.reads as u32, theirs: theirs(Some(&g)) })
+    Some(Play { turn: turn.unwrap_or_else(|| drawn(&g.mix, u)), worth: g.worth, note: "solve", reads: g.reads as u32, theirs: theirs(Some(&g)) })
 }
 
 fn drawn(mix: &[(RawTurn, f32)], u: f64) -> RawTurn {

@@ -8,7 +8,8 @@
 //!   live    the live solve (`marshal::netsolve`) in the playbook's `tree_ms`, 3 ticks at most:
 //!           its turns and odds
 //!   longer  the same with 5 ticks at most
-//! Turns are written as in grow3's "ours". The positions are taken in a mixed order (the same each
+//!   checked the same held against the exact solver, and what the turns asked about give up there
+//! --lines 0 leaves the search out. Turns are written as in grow3's "ours". The positions are taken in a mixed order (the same each
 //! time), so that the first lines are a fair sample; those already in OUT are left out.
 
 use marshal::netsolve::{solve, Asked};
@@ -63,15 +64,22 @@ fn main() {
             continue;
         }
         let from = Instant::now();
-        let d = decide(&t, &view, &pb);
+        // (--lines 0: only the live solve)
+        let d = (lines > 0).then(|| decide(&t, &view, &pb));
         let took = from.elapsed().as_secs_f64();
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
         let [live, longer] = [3, 5].map(|most| solve(e, net, &s, x, &Asked { among: None, until: Instant::now() + Duration::from_millis(ms), threads, most }));
+        // the same with the exact solver beside it (`store_check_ticks` 5), at the least margin: the
+        // turns asked about with what they give up say what a wider one would have played
+        let check = Playbook { store_check_ticks: 5, store_check_hp: 0.5, store_live_ticks: 5, tree_pv_threads: threads as u32, ..pb.clone() };
+        let k = marshal::solvedplay::checked(e, net, &s, x, &check, Instant::now(), ms, 0.5);
+        let gives: Vec<Value> = k.gives.iter().map(|g| json!([turn_json(s.tick, &g.0, e), g.1])).collect();
+        let checked = json!([[turn_json(s.tick, &k.turn, e), 1.0]]);
         let mix = |g: &Option<marshal::netsolve::Solve>| g.as_ref().map(|g| g.mix.iter().map(|m| json!([turn_json(s.tick, &m.0, e), m.1])).collect::<Vec<_>>());
         let l = json!({
-            "key": v["key"], "g": v["g"], "x": x, "note": d.note, "engine_ticks": d.sims, "secs": (took * 100.0).round() / 100.0,
-            "search": [[turn_json(s.tick, &d.turn, e), 1.0]],
-            "live": mix(&live), "live_ticks": live.as_ref().map(|g| g.depth), "longer": mix(&longer), "longer_ticks": longer.as_ref().map(|g| g.depth),
+            "key": v["key"], "g": v["g"], "x": x, "note": d.as_ref().map(|d| d.note), "engine_ticks": d.as_ref().map(|d| d.sims), "secs": (took * 100.0).round() / 100.0,
+            "search": d.as_ref().map(|d| json!([[turn_json(s.tick, &d.turn, e), 1.0]])),
+            "live": mix(&live), "live_ticks": live.as_ref().map(|g| g.depth), "checked": checked, "checked_ticks": k.depth, "gives": gives, "longer": mix(&longer), "longer_ticks": longer.as_ref().map(|g| g.depth),
         });
         writeln!(file, "{l}").and_then(|_| file.flush()).expect("cannot write");
     }
