@@ -98,7 +98,7 @@ struct Arm {
 }
 
 pub struct Window<'a> {
-    e: &'a Engine,
+    pub e: &'a Engine,
     seed: u64,
     gun: Arm,
     burst: Arm,
@@ -303,11 +303,18 @@ impl<'a> Window<'a> {
     /// game: neither can hit the other or get to a pad or out of the zone, and what each has to
     /// lose to what is already in the air it can have whatever the other does.
     pub fn settled(&self, s: &State, x: usize, look: &Look) -> Option<i32> {
+        self.settled_on(s, x, look).map(|v| v.0)
+    }
+
+    /// `settled`, and for each fighter the tile it is on when it loses no more than that (none
+    /// for a dash, which cannot be hit).
+    pub fn settled_on(&self, s: &State, x: usize, look: &Look) -> Option<(i32, [Option<P>; 2])> {
         if look.act || look.d != 1 || self.fuse < 1 {
             return None;
         }
         let map = &self.e.map;
         let mut lost = [0; 2];
+        let mut on = [None; 2];
         for i in 0..2 {
             let (f, me) = (&s.fighters[i], &look.sides[i]);
             let far = me.far[1];
@@ -348,23 +355,39 @@ impl<'a> Window<'a> {
                 }
             }
             let stay = cost[4];
-            let best = if stay == 0 || me.wait.step > 0 {
-                stay
-            } else {
-                (0..8u8).filter(|d| !map.step_blocked(f.pos, *d)).map(|d| cost[at([f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]])]).fold(stay, i32::min)
-            };
+            let mut best = stay;
+            on[i] = Some(f.pos);
+            if stay != 0 && me.wait.step <= 0 {
+                for d in (0..8u8).filter(|d| !map.step_blocked(f.pos, *d)) {
+                    let p = [f.pos[0] + DIR_VEC[d as usize][0], f.pos[1] + DIR_VEC[d as usize][1]];
+                    if cost[at(p)] < best {
+                        best = cost[at(p)];
+                        on[i] = Some(p);
+                    }
+                }
+            }
             if best < stay && look.meet {
                 return None;
             }
             lost[i] = best.min(f.hp);
         }
-        Some(lost[1 - x] - lost[x])
+        Some((lost[1 - x] - lost[x], on))
     }
 
     /// The key of `s` for the next `d` ticks seen from fighter `x`, and the picture it was made
     /// in (`Sym::v` takes a tile as seen from the fighter into the picture).
     pub fn key(&self, s: &State, x: usize, d: u32) -> (u128, Sym) {
         self.key_of(s, x, &self.look(s, d))
+    }
+
+    /// The key of every position in which nothing can happen to either fighter for `d` ticks.
+    pub fn quiet(&self, s: &State, d: u32) -> u128 {
+        let d = (d as usize).min(TICKS);
+        let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
+        h.add(d as u64 | ((self.e.rules.max_ticks - s.tick).clamp(0, d as i32) as u64) << 8);
+        h.add(1 << 63);
+        h.add(1 << 63);
+        ((h.0 as u128) << 64) | h.1 as u128
     }
 
     /// `key` of a position already looked at.
