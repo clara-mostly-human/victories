@@ -2103,10 +2103,11 @@ fn one_tick_by_slab(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     Some((Worth { v, floor: [floor, -ceiling] }, on))
 }
 
-/// Up to how many hp a push in the last tick can kill fighter `i` on its way to a health pad, which
-/// would have healed it with more: a slab knows only what both come to together. 0: no such pad.
+/// Up to how many hp a push in the last tick can kill fighter `i` on its way to a pad, which would
+/// have healed it with more or given its shots their power: a slab knows only what both come to
+/// together. 0: no such pad.
 fn brittle(c: &Ctx, s: &State, i: usize) -> i32 {
-    if pads_near(c.e, s, i, 1, PadKind::Health) == 0 {
+    if [PadKind::Health, PadKind::Power].iter().all(|kind| pads_near(c.e, s, i, 1, *kind) == 0) {
         return 0;
     }
     let rules = c.last.unwrap().rules;
