@@ -247,3 +247,33 @@ fn its_own_pauses_are_not_held_against_the_reader() {
     assert_eq!((got.lines, got.gave_up), (200, false));
     whole(&se, 200);
 }
+
+/// Quick answers, but once the thread that helps is held up for `pause` over a position it is writing.
+struct Held<'a> { r: Fake<'a>, owner: std::thread::ThreadId, puts: AtomicU32, pause: Duration }
+impl Reader for Held<'_> {
+    fn slots(&self) -> usize { self.r.slots() }
+    fn room(&self) -> usize { self.r.room() }
+    fn put(&self, k: usize, v: usize, x: &Inputs) {
+        if std::thread::current().id() != self.owner && self.puts.fetch_add(1, SeqCst) == 40 { std::thread::sleep(self.pause); }
+        self.r.put(k, v, x)
+    }
+    fn go(&self, k: usize, views: usize) { self.r.go(k, views) }
+    fn done(&self, k: usize) -> bool { self.r.done(k) }
+    fn failed(&self) -> bool { false }
+    fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) { self.r.out(k, v, to) }
+}
+
+/// On a busy machine a helping thread can lose its core for longer than the patience, with a batch
+/// closed that waits for its position. That batch has not gone out: the reader is not silent.
+#[test]
+fn a_helper_held_up_is_not_taken_for_a_silent_reader() {
+    let e = Engine::shipped("arena-21");
+    let net = PvNet::blank("arena-21", 32, 64, 5);
+    let s = middle(&e);
+    let r = Held { r: Fake::new(&net, u32::MAX, false), owner: std::thread::current().id(), puts: AtomicU32::new(0), pause: Duration::from_millis(150) };
+    let mut se = Search::new(&e, &net, PvConfig::default());
+    let got = se.iterate_batched(&s, 4000, 2, None, &r, Batching { flight: 64, least: 16, loss: 0.0, patience: Duration::from_millis(30), ..Default::default() });
+    assert!(r.puts.load(SeqCst) > 40, "the helper was never held up");
+    assert_eq!((got.lines, got.gave_up), (4000, false));
+    whole(&se, 4000);
+}
