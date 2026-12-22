@@ -258,8 +258,9 @@ pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool,
     }
 }
 
-/// Most positions that stay when the store is moved together: 10 to 15 ms of work.
-const KEEP: f64 = 300_000.0;
+/// Most positions that stay when the store is moved together, about 10 ms of work. A larger store has more room for new ones,
+/// not for old ones that few lines came to: with 1.4 million positions a move of 450 ms ends before it is full.
+const KEEP: f64 = 125_000.0;
 /// How long after its time a search still waits for the answers it asked for, which else takes 1 to
 /// 3 ms. After that it ends without them: a move that is late is worth less than a few lines.
 const GRACE: Duration = Duration::from_millis(15);
