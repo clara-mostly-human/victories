@@ -8,7 +8,7 @@
 // Nothing waits for anything within a wave, and what is known is true at any time.
 
 #define WG 24   // turns in a guess
-#define WX 128   // shots of the other side that have cells of their own (`x`)
+#define WX 32   // shots of the other side that have cells of their own (`x`)
 #define WP TP
 // (NONE: a cell's worth is all in its gain; duo.metal has it)
 constant uint BAD = 0xFFFFFFFE, WAITS = 0xFFFFFFFD;
@@ -77,7 +77,8 @@ struct WvCell {
     // known by; from bit 20 on: ours, theirs cannot be hit in this tick, ours, theirs hits with power; what is left takes no game;
     // nothing can happen any more; ours, theirs could die with one more hit; from bit 28 on what was done with the gun (0 nothing, 1 a shot, 2 used without one), ours and theirs
     uint where;
-    uint moved;            // like the first 16 bits of `where`, before anything was pushed: a shot is aimed from there
+    uint moved;            // like the first 16 bits of `where`, before anything was pushed: a shot is aimed from there; bits 16 and 17: ours,
+                           // theirs may have power in what is left
 };
 struct WvTodo {
     uint cell, strip;
@@ -111,7 +112,7 @@ struct WvHead {
     uint now_groups[3];
     atomic_uint cused;      // cells given out
     uint tmax;              // cells that can be played in a wave
-    uint fs;                // bytes of a side's chances (`wave_field`) at a position with two ticks to go or more
+    uint fs;                // numbers of a side's chances (`fl_side`) at a position with two ticks to go or more
     uint tries;             // turns put into a guess at once beside those the mixes ask for
 };
 
@@ -440,6 +441,18 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     if (at < h.lmax) act[at] = id;
 }
 
+// Can fighter `i` hit with power on the tick `t` from here (1: the next one)? `dash`: the ticks until it can dash, `push`: until the
+// other can push it
+inline bool may_power(thread const Ctx& c, int i, int t, int dash, int push) {
+    if (c.s.f[i].power_until != NO_BUFF) return true;
+    const int far = t + 1 + (dash < t ? 3 : 0) + (push < t ? 3 : 0);
+    for (int k = 0; k < c.R->n_pads; k++) {
+        if (c.R->pad_kind[k] == 0 || !(c.s.pad_avail[k] || c.s.pad_respawn[k] - c.s.tick < t)) continue;
+        if (cheb(c.R->pad_x[k], c.R->pad_y[k], c.s.f[i].px, c.s.f[i].py) <= far) return true;
+    }
+    return false;
+}
+
 // ---- the cells: a tick is played, and the position it leads to looked up
 kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], device const ulong2* keys [[buffer(9)]],
                       device const uint* table [[buffer(10)]], device const WvStrip* strips [[buffer(11)]], device WvCell* cells [[buffer(12)]],
@@ -507,6 +520,7 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     const int hit = W.w->gun_at < 0 ? 0 : powered(c, hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor)), slam = 2 * powered(c, c.R->fighter_collision_damage);
     for (int z = 0; z < 2; z++) {
         if (c.s.f[z == 0 ? x : 1 - x].hp <= hit + slam + (known ? c.loss[z] : 60)) o.where |= 1u << (26 + z);
+        if (fine && o.child == NONE && may_power(c, z == 0 ? x : 1 - x, (int)r, 0, 0)) o.moved |= 1u << (16 + z);
     }
     if (c.flags != 0) {
         atomic_fetch_add_explicit(&h.bad, 1, memory_order_relaxed);

@@ -41,7 +41,7 @@ pub struct Went {
 pub struct By<'a> {
     /// what a last tick is worth to the seat of position `i`
     /// (and how likely its plan and the other's are on each tile: `one_tick_chances`)
-    pub last: &'a dyn Fn(usize, &State) -> (f64, [[u8; 121]; 2]),
+    pub last: &'a dyn Fn(usize, &State) -> (f64, [[u16; 121]; 2]),
     /// a side's turns with so many ticks to go, and a number for the list
     pub turns: &'a dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn>,
     pub key: &'a dyn Fn(usize, &State, usize, u32) -> u128,
@@ -187,7 +187,12 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                         }
                         let (v, on) = (by.last)(i, &st);
                         let v = v as f32;
-                        gpu.wave_on(b.node, on);
+                        // (a pad it can come to, by its own step or pushed there)
+                        let power = [1 - g.x, g.x].map(|o| {
+                            let f = &st.fighters[o];
+                            f.power_until != victris_engine::state::NO_BUFF || (0..g.e.map.pads.len()).any(|k| g.e.map.pads[k].kind == victris_engine::map::PadKind::Power && (st.pads[k].available || st.pads[k].respawn_tick <= st.tick + 1) && (g.e.map.pads[k].pos[0] - f.pos[0]).abs().max((g.e.map.pads[k].pos[1] - f.pos[1]).abs()) <= 4)
+                        });
+                        gpu.wave_on(b.node, on, power);
                         if dump.is_some() {
                             worth.push(v + lead(&st, g.x) as f32);
                         }
@@ -226,6 +231,11 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
         (went.lists, went.turns) = (lists.at.len(), lists.used);
         if went.told.full != 0 {
             return Err(format!("no room: {went:?}"));
+        }
+        if std::env::var("WAVE_SHOW").is_ok_and(|v| v == "2") {
+            for l in (2..depth).rev().flat_map(|r| gpu.wave_worked(r, 3)) {
+                eprintln!("  {l}");
+            }
         }
         if std::env::var("WAVE_SHOW").is_ok() {
             let v = gpu.wave_bounds(0);

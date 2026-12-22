@@ -2267,9 +2267,9 @@ fn one_tick_on(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
 }
 
 /// `one_tick_on` with chances in place of tiles: how likely at most each of the two is on a tile (`Slab::spot`) when shots fly, in
-/// 255ths, whatever the other does. (The tables are made again each time: for trying things out.)
+/// 65535ths, whatever the other does. (The tables are made again each time: for trying things out.)
 #[cfg(feature = "gpu")]
-fn one_tick_chances(c: &mut Ctx, s: &State) -> Option<(f64, [[u8; 121]; 2])> {
+fn one_tick_chances(c: &mut Ctx, s: &State) -> Option<(f64, [[u16; 121]; 2])> {
     let l = c.last?;
     if s.result.is_some() {
         return Some((0.0, [[0; 121]; 2]));
@@ -2279,7 +2279,7 @@ fn one_tick_chances(c: &mut Ctx, s: &State) -> Option<(f64, [[u8; 121]; 2])> {
         for (m, w) in masks {
             (0..121).filter(|b| m == u128::MAX || m >> b & 1 == 1).for_each(|b| p[b] += w);
         }
-        p.map(|p| (p * 255.0 + 0.01).ceil().min(255.0) as u8)
+        p.map(|p| (p * 65535.0 + 0.01).ceil().min(65535.0) as u16)
     };
     let look = c.win.look(s, 1);
     if let Some((v, on)) = c.win.settled_on(s, c.x, &look) {

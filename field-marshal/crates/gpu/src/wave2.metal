@@ -2,7 +2,7 @@
 kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]],
                       device float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device ulong2* keys [[buffer(9)]],
                       device uint* table [[buffer(10)]], device const WvStrip* strips [[buffer(11)]], device const WvMiss* misses [[buffer(14)]],
-                      device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]], device float* ests [[buffer(18)]], device const uint* born [[buffer(15)]], device uchar* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
+                      device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]], device float* ests [[buffer(18)]], device const uint* born [[buffer(15)]], device Chance* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.born, h.mmax)) return;
     device const WvMiss& m = misses[born[tid]];
@@ -31,7 +31,7 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         }
         v = float2(-loss[0] - more[1], loss[1] + more[0]);
         nodes[n].made = 0;
-        for (int z = 0; z < 2; z++) fl_first(fields, h, n, z, (int)r - 1, k.s[0].can_burst || k.s[1].can_burst);
+        for (int z = 0; z < 2; z++) fl_first(c, k, fields, h, n, z, z == 0 ? x : 1 - x, (int)r - 1, states[n].pic);
     }
     bounds[n] = v;
     ests[n] = clamp(0.0f, v.x, v.y);
@@ -416,7 +416,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
 kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device float2* bounds [[buffer(7)]], device const WvCell* cells [[buffer(12)]], device const uint* act [[buffer(17)]],
                        device float* ests [[buffer(18)]], device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]],
-                       device const WvAims* aims [[buffer(27)]], device uchar* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                       device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];

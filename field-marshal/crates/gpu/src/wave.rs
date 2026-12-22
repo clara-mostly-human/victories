@@ -30,14 +30,14 @@ const V_LAYER: i32 = 112;
 const V_TODO: i32 = 111;
 const V_AIMS: i32 = 80;
 const V_FIELDS: i32 = 81;
-/// Bytes of a side's chances for one tick (`wave_field` in wave.metal), and tiles in a row.
+/// A side's chances for one tick, 2 bytes each (field.metal).
 const TILES: usize = 228;
 const HEAD: i32 = 26;
 /// shots in the air a position has room for (TP in that build of the programs)
 pub const SHOTS: usize = 8;
 const GUESS: usize = 24;
 /// Shots of the other side that have cells of their own, a position and side.
-const APART: usize = 128;
+const APART: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -283,7 +283,7 @@ pub struct Room {
 impl Room {
     pub fn bytes(&self, depth: u32) -> usize {
         let all = self.nodes + self.lasts;
-        all * (std::mem::size_of::<WvState>() + 8 + 4 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 32) + self.cells * 16 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 2 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
+        all * (std::mem::size_of::<WvState>() + 8 + 4 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 32) + self.cells * 16 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
     }
 }
 
@@ -353,8 +353,8 @@ impl LastGpu {
         self.buf_of::<[u32; 4]>(0, V_STRIPS, room.strips);
         self.buf_of::<Cell>(0, V_CELLS, room.cells);
         self.buf_of::<[u32; 2]>(0, V_TODO, room.todo);
-        self.buf_of::<[u32; 20]>(0, V_AIMS, room.asked * 2);
-        self.buf_of::<u8>(0, V_FIELDS, 2 * TILES * (room.nodes * (depth as usize - 1) + room.lasts));
+        self.buf_of::<[u32; 8]>(0, V_AIMS, room.asked * 2);
+        self.buf_of::<u16>(0, V_FIELDS, 2 * TILES * (room.nodes * (depth as usize - 1) + room.lasts));
         self.buf_of::<u32>(0, V_TURNS, room.turns);
         self.buf_of::<[u64; 4]>(0, V_MISSES, room.misses);
         self.buf_of::<u32>(0, V_BORN, room.misses);
@@ -464,17 +464,18 @@ impl LastGpu {
         self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize] = (v[0] + v[1]) * 0.5;
     }
     /// How likely each side's plan for a last tick is on a tile when shots fly, 11 x 11 of them around where it stands.
-    pub fn wave_on(&mut self, i: u32, on: [[u8; 121]; 2]) {
+    /// `power`: the other may hit with power then.
+    pub fn wave_on(&mut self, i: u32, on: [[u16; 121]; 2], power: [bool; 2]) {
         const SYMS: [[i32; 4]; 8] = [[1, 0, 0, 1], [-1, 0, 0, 1], [1, 0, 0, -1], [-1, 0, 0, -1], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, -1, 0], [0, -1, -1, 0]];
         let m = SYMS[self.wave_state(i).pic as usize];
         let h = self.buf_of::<Head>(0, HEAD, 1)[0];
         let at = 2 * h.nmid as usize * h.fs as usize + 2 * (h.nmax - 1 - i) as usize * TILES;
-        let to = &mut self.buf_of::<u8>(0, V_FIELDS, at + 2 * TILES)[at..];
-        for (to, on) in to.chunks_mut(TILES).zip(on) {
+        let to = &mut self.buf_of::<u16>(0, V_FIELDS, at + 2 * TILES)[at..];
+        for ((to, on), power) in to.chunks_mut(TILES).zip(on).zip(power) {
             to.fill(0);
             for (b, p) in on.iter().enumerate().filter(|p| *p.1 > 0) {
                 let (x, y) = (b as i32 % 11 - 5, b as i32 / 11 - 5);
-                to[((m[2] * x + m[3] * y + 7) * 15 + m[0] * x + m[1] * y + 7) as usize] = *p;
+                to[((m[2] * x + m[3] * y + 7) * 15 + m[0] * x + m[1] * y + 7) as usize] = if power { *p } else { (*p as u32 * 2).div_ceil(3) as u16 };
             }
         }
     }
@@ -581,8 +582,20 @@ impl LastGpu {
     /// For a look: of the first position worked on in the last wave (a root), what the other side's shots do to each side's mix: the
     /// least it has against them, how many are under what it is to hold, and by less than 0.5 hp.
     pub fn wave_bites(&self) -> [(f32, u32, u32); 2] {
-        let a = self.buf_of::<[u32; 20]>(0, V_AIMS, 2);
-        [0, 1].map(|z| (f32::from_bits(a[z][0]), a[z][18], a[z][19]))
+        let a = self.buf_of::<[u32; 8]>(0, V_AIMS, 2);
+        [0, 1].map(|z| (f32::from_bits(a[z][0]), a[z][6], a[z][7]))
+    }
+    /// For a look: the first positions worked on in layer `r` in the last wave: number, bounds, what was asked, the guesses, the shots.
+    pub fn wave_worked(&self, r: u32, most: usize) -> Vec<String> {
+        let l = &self.buf_of::<Head>(0, HEAD, 1)[0].l[r as usize];
+        let (from, n) = (l.act_from as usize, l.act.n as usize);
+        let act = self.buf_of::<u32>(0, V_ACT, from + n);
+        let a = self.buf_of::<[u32; 8]>(0, V_AIMS, 2 * (from + n));
+        (from..from + n.min(most)).map(|k| {
+            let q = &self.buf_of::<Node>(0, V_NODES, act[k] as usize + 1)[act[k] as usize];
+            let bites = [0, 1].map(|z| (f32::from_bits(a[2 * k + z][0]), a[2 * k + z][1], a[2 * k + z][6], a[2 * k + z][7]));
+            format!("{r}: node {} {:?} asked {:?} made {} {:?} shots {:?} {:?}", act[k], self.wave_bounds(act[k]), q.ab, q.made, self.wave_look(act[k]), q.nx, bites)
+        }).collect()
     }
     /// Turns from place `at` on.
     pub fn wave_turns(&mut self, at: u32, l: &[u32]) {

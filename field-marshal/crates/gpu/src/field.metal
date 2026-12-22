@@ -1,7 +1,7 @@
 #ifdef WAVE
 // What all shots of the other side that have no cells of their own come to against a side's mix (`wave_aims`): the
 // least this side has for sure against any of them (from its own side), and those that are worst.
-#define WTELL 32
+#define WTELL 8
 struct WvAims {
     float least;           // (before that: what the side's guess is to hold)
     uint n;
@@ -12,12 +12,16 @@ struct WvAims {
 // ---- where a side's plan can be found
 //
 // For each position and side: how likely at most, whatever the other does, the plan behind its floor (their ceiling) stands on a
-// tile when the shots of the tick 1, 2 .. from there fly. In 255ths, rounded up, FW x FW tiles around where it stands
-// before, as its picture shows them. One more shot of the other side in the air costs that plan its damage times the sum along its
-// path at most: against all that the other can do, so the floor less that much is a floor of the position with the shot.
+// tile when the shots of the tick 1, 2 .. from there fly. For sure is ONCE, and half as much again where the other hits with power
+// then; rounded up, FW x FW tiles around where it stands before, as its picture shows them. One more shot of the other side in the
+// air costs that plan its damage times the sum along its path at most: against all that the other can do, so the floor less
+// that much is a floor of the position with the shot.
+#define ONCE 43690
+#define TWICE 65535   // (with power)
+typedef ushort Chance;
 #define FW 15
 #define FT 228   // (FW * FW, and up to a whole number of words)
-inline device uchar* fl_side(device uchar* fields, device const WvHead& h, uint n, int z) {
+inline device Chance* fl_side(device Chance* fields, device const WvHead& h, uint n, int z) {
     if (n < h.nmid) return fields + (ulong)(2 * n + z) * h.fs;
     return fields + (ulong)2 * h.nmid * h.fs + (ulong)(2 * (h.nmax - 1 - n) + z) * FT;
 }
@@ -27,29 +31,48 @@ inline int2 wv_come(uint where, int z) {
     return int2((int)(v & 15) - 8, (int)((v >> 4) & 15) - 8);
 }
 // of the position a cell leads to, with `d` ticks to go there: `v` from where side `z` stands
-inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device uchar* fields, device const WvHead& h) {
+inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device Chance* fields, device const WvHead& h) {
     if (k > d) return 0;
     if (o.child == NONE) {
-        if ((o.where >> 25) & 1) return all(v == 0) ? 255 : 0;            // (nothing can happen: it stays)
-        if ((o.where >> 24) & 1) return all(abs(v) <= 1) ? 255 : 0;       // (a last tick without a game: on one of these)
+        const int hit = (o.moved >> (17 - z)) & 1 ? TWICE : ONCE;
+        if ((o.where >> 25) & 1) return all(v == 0) ? hit : 0;            // (nothing can happen: it stays)
+        if ((o.where >> 24) & 1) return all(abs(v) <= 1) ? hit : 0;       // (a last tick without a game: on one of these)
         return 0;
     }
-    if (o.child >= WAITS) return 255;
+    if (o.child >= WAITS) return TWICE;
     int t = fl_tile(turned((int)(o.where >> 16) & 7, v.x, v.y));
-    if (t < 0) return 255;
+    if (t < 0) return TWICE;
     return fl_side(fields, h, o.child, z)[(k - 1) * FT + t];
 }
-// (what is known holds whatever is done there: for standing still, say, unless the other can push)
-inline void fl_first(device uchar* fields, device const WvHead& h, uint n, int z, int d, bool pushes) {
-    device uint* to = (device uint*)fl_side(fields, h, n, z);
-    for (uint i = 0; i < h.fs / 4; i++) to[i] = pushes ? 0xFFFFFFFF : 0;
-    if (!pushes) for (int i = 0; i < d; i++) ((device uchar*)to)[i * FT + (FW * FW) / 2] = 255;
+// Of a new position, with `d` ticks to go: what is known holds whatever is done there. So for standing still, say, but for one push
+// of the other's repulsor (it is not ready a second time).
+inline void fl_first(thread const Ctx& c, thread const WLook& l, device Chance* fields, device const WvHead& h, uint n, int z, int i, int d, int pic) {
+    device Chance* to = fl_side(fields, h, n, z);
+    for (uint k = 0; k < h.fs / 2; k++) ((device uint*)to)[k] = 0;
+    thread const WSide& me = l.s[z];
+    thread const WSide& it = l.s[1 - z];
+    const int px = c.s.f[i].px, py = c.s.f[i].py, ready = it.can_burst ? it.burst : 99;
+    const int far = c.win->w->burst_at < 0 ? 0 : c.R->atk_push[c.win->w->burst_at];
+    for (int t = 1; t <= d; t++, to += FT) {
+        const Chance hit = may_power(c, 1 - i, t, it.dash, me.can_burst ? me.burst : 99) ? TWICE : ONCE;
+        to[fl_tile(int2(0))] = hit;
+        if (ready >= t) continue;
+        for (int dir = 0; dir < 8; dir++) {
+            int x = px, y = py;
+            for (int k = 0; k < far && !step_blocked(c, x, y, dir); k++) {
+                x += DXS[dir];
+                y += DYS[dir];
+                int at = fl_tile(turned(pic, x - px, y - py));
+                if (at >= 0) to[at] = hit;
+            }
+        }
+    }
 }
 // A side's floor has got better: the chances of the plan behind it, from the mix `p` (`whole` in all) over its guessed turns.
 // 32 lanes together, `r` ticks to go here.
-inline void fl_plan(device uchar* fields, device const WvHead& h, uint id, int z, int pic, int r, thread const float* p, float whole, thread const uint* strip, uint many,
+inline void fl_plan(device Chance* fields, device const WvHead& h, uint id, int z, int pic, int r, thread const float* p, float whole, thread const uint* strip, uint many,
                     device const WvCell* cells, uint lane) {
-    device uchar* to = fl_side(fields, h, id, z);
+    device Chance* to = fl_side(fields, h, id, z);
     for (int k = 1; k <= r; k++) {
         for (uint t = lane; t < FW * FW; t += 32) {
             int2 v = int2((int)(t % FW) - FW / 2, (int)(t / FW) - FW / 2);
@@ -62,14 +85,14 @@ inline void fl_plan(device uchar* fields, device const WvHead& h, uint id, int z
                     WvCell o = cells[strip[i] + j];
                     int2 come = wv_come(o.where, z);
                     if (k == 1) {
-                        w += all(come == v) && !((o.where >> (20 + z)) & 1) ? p[i] * 255 : 0;
+                        w += all(come == v) && !((o.where >> (20 + z)) & 1) ? p[i] * ((o.where >> (23 - z)) & 1 ? TWICE : ONCE) : 0;
                     } else {
                         w += p[i] * wv_chance(o, z, k - 1, r - 1, v - come, fields, h);
                     }
                 }
                 most = max(most, w);
             }
-            to[(k - 1) * FT + t] = (uchar)min(ceil(most / whole + 0.01f), 255.0f);
+            to[(k - 1) * FT + t] = (Chance)min(ceil(most / whole + 0.3f), (float)TWICE);
         }
     }
 }
@@ -78,13 +101,13 @@ inline void fl_plan(device uchar* fields, device const WvHead& h, uint id, int z
 //
 // All shots a body can fire lead to the same position but for the shot itself: that position is there (kind 4), with
 // its floor and its chances. A lane a shot.
-kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], device const WvNode* nodes [[buffer(6)]], device const float2* bounds [[buffer(7)]],
+kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device const float2* bounds [[buffer(7)]],
                       device const WvStrip* strips [[buffer(11)]], device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
                       device const uint* act [[buffer(17)]], device const float* mixes [[buffer(19)]], device WvAims* aims [[buffer(27)]],
-                      device uchar* fields [[buffer(28)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                      device Chance* fields [[buffer(28)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid;
-    device const WvNode& q = nodes[act[place]];
+    device WvNode& q = nodes[act[place]];
     device const WvState& s = states[act[place]];
     WV_CTX(c, W, s.world)
     const int gun = W.w->gun_at, x = s.x;
@@ -93,7 +116,7 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         const float goal = aims[place * 2 + z].least;
         const uint few = q.few[1 - z], nt = q.nt[1 - z];
         float least = INFINITY, bad = INFINITY;
-        uint worst = 0, bites = 0, near = 0;
+        uint worst = 0, bites = 0, near = 0, serves = 0;
         if (gun >= 0 && nt > few) {
             float p[WG], sum = 0;
             uint strip[WG];
@@ -104,53 +127,97 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             }
             device const WvF& you = s.f[z == 0 ? 1 - x : x];
             device const uint* list = turns + q.list[1 - z];
-            // (a hit takes more with power, which it may still get)
-            bool gets = false;
-            for (int k = 0; k < c.R->n_pads; k++) {
-                gets = gets || (c.R->pad_kind[k] != 0 && cheb(c.R->pad_x[k], c.R->pad_y[k], you.px, you.py) <= (int)r + 3 && (((s.pads >> k) & 1) != 0 || s.respawn[k] - s.tick < (int)r));
-            }
-            const int plain = hit_damage(c.R->atk_damage[gun], c.R->armor), more = powered(c, plain);
+            const int plain = hit_damage(c.R->atk_damage[gun], c.R->armor), bounces = c.R->atk_bounces[gun];
+            const int2 here = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py), there = int2(you.px, you.py);
             for (uint t = few + lane; t < nt; t += 32) {
-                bool own = false;
-                for (int k = 0; k < q.nx[1 - z]; k++) own = own || q.x[1 - z][k] == t;
-                if (own) continue;
+                const int nx = q.nx[1 - z];
+                // (one that has cells of its own: only whether it needs them, or another's plan does for it too)
+                int self = -1;
+                for (int k = 0; k < nx; k++) self = q.x[1 - z][k] == t ? k : self;
                 const uint u = list[t], body = u & 31;
                 uint col = few;
                 while (col > 0 && list[col - 1] != (body | 4 << 5)) col--;
                 if (col == 0) {
-                    least = -1000;
+                    if (self < 0) least = -1000;
                     continue;
                 }
                 col--;
-                float v = 0;
+                // (what there is to spare: a plan that takes no more is good enough, and the first such one is taken, so that few serve all)
+                float v = 0, spare = 0;
+                uint by = 0;
                 for (int i = 0; i < WG; i++) {
                     if (p[i] == 0) continue;
-                    WvCell o = cells[strip[i] + col];
-                    float2 b = o.child == NONE ? float2(0) : o.child >= WAITS ? float2(-1000, 1000) : bounds[o.child];
-                    float w = z == 0 ? b.x + o.gain : -(b.y + o.gain);
-                    const int2 from = int2(you.px, you.py) + wv_come(o.where, 1 - z), me = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py) + wv_come(o.where, z);
-                    const int hit = gets || ((o.where >> (23 - z)) & 1) ? more : plain;
-                    const float dmg = ((o.where >> (26 + z)) & 1) ? hit + c.R->kill : hit;
+                    const WvCell o = cells[strip[i] + col];
+                    const float2 b = o.child == NONE ? float2(0) : o.child >= WAITS ? float2(-1000, 1000) : bounds[o.child];
+                    spare += p[i] * (z == 0 ? b.x + o.gain : -(b.y + o.gain));
+                }
+                spare = max(spare / sum - goal, 0.0f);
+                for (int i = 0; i < WG; i++) {
+                    if (p[i] == 0) continue;
+                    const WvCell o = cells[strip[i] + col];
                     // (aimed from where its step took it, fired from where it was pushed to)
-                    const int2 aim = int2((int)((u >> 8) & 255), (int)((u >> 16) & 255)) - 64 - int2(you.px, you.py) - wv_come(o.moved, 1 - z);
-                    Fl f = Fl{from.x, from.y, aim.x, aim.y, 0, c.R->atk_bounces[gun]};
-                    int hurt = 0;
-                    for (int k = 1; k <= (int)r && hurt < 255; k++) {
-                        int2 on[7];
-                        int n = 0, end = fl_tick(c, W, f, on, n);
-                        if (end == 2) hurt = 255;
-                        for (int j = 0; j < n; j++) {
-                            if (k == 1) {
-                                if (all(on[j] == me) && !((o.where >> (20 + z)) & 1)) hurt = 255;
-                            } else {
-                                hurt += wv_chance(o, z, k - 1, (int)r - 1, on[j] - me, fields, h);
-                            }
+                    const int2 from = there + wv_come(o.where, 1 - z), me = here + wv_come(o.where, z), before = there + wv_come(o.moved, 1 - z);
+                    const int2 aim = int2((int)((u >> 8) & 255), (int)((u >> 16) & 255)) - 64 - before;
+                    const bool dies = (o.where >> (26 + z)) & 1;
+                    float top = -INFINITY;
+                    int who = -1;
+                    float enough = INFINITY;
+                    // The shot is seen before the next tick: so any plan there is may answer it, the one for no shot (k = -1) or one made
+                    // for another shot of that body. Where that other one is too, it has been paid for.
+                    for (int k = -1; k < (self >= 0 ? self : nx); k++) {
+                        WvCell a = o;
+                        int2 other = 0;
+                        if (k >= 0) {
+                            const uint w = list[q.x[1 - z][k]];
+                            if ((w & 31) != body) continue;
+                            a = cells[strip[i] + few + k];
+                            if (a.gain != o.gain || (a.child != NONE && a.child >= WAITS)) continue;
+                            other = int2((int)((w >> 8) & 255), (int)((w >> 16) & 255)) - 64 - before;
                         }
-                        if (end != 0) break;
+                        const float2 b = a.child == NONE ? float2(0) : a.child >= WAITS ? float2(-1000, 1000) : bounds[a.child];
+                        const float w = z == 0 ? b.x + a.gain : -(b.y + a.gain);
+                        if (w <= top && k >= 0) continue;
+                        Fl f = Fl{from.x, from.y, aim.x, aim.y, 0, bounces}, g = Fl{from.x, from.y, other.x, other.y, 0, bounces};
+                        bool more = k >= 0;
+                        int hurt = 0;
+                        for (int j = 1; j <= (int)r && hurt < TWICE; j++) {
+                            int2 on[7], of[7];
+                            int n = 0, m = 0, end = fl_tick(c, W, f, on, n);
+                            if (end == 2) hurt = TWICE;
+                            if (more) {
+                                int e = fl_tick(c, W, g, of, m);
+                                more = e == 0;
+                                if (e == 2) m = 0;
+                            }
+                            for (int y = 0; y < n; y++) {
+                                if (j == 1) {
+                                    if (all(on[y] == me) && !((o.where >> (20 + z)) & 1)) hurt = (o.where >> (23 - z)) & 1 ? TWICE : ONCE;
+                                } else {
+                                    bool paid = false;
+                                    for (int y2 = 0; y2 < m; y2++) paid = paid || all(on[y] == of[y2]);
+                                    if (!paid) hurt += wv_chance(a, z, j - 1, (int)r - 1, on[y] - me, fields, h);
+                                }
+                            }
+                            if (end != 0 || (j == 1 && hurt > 0)) break;
+                        }
+                        const float is = min(hurt, TWICE) * (1.0f / ONCE);
+                        const float e = w - plain * is - (dies ? c.R->kill * min(is, 1.0f) : 0.0f);
+                        if (e > top) {
+                            top = e;
+                            who = k;
+                        }
+                        if (k < 0) enough = w - spare;
+                        if (top >= enough) break;
                     }
-                    v += p[i] * (w - dmg * min(hurt, 255) / 255.0f);
+                    v += p[i] * top;
+                    if (who >= 0) by |= 1u << who;
                 }
                 v = v / sum - 1e-4f;
+                if (self >= 0) {
+                    if (v < goal) serves |= 1u << self;
+                    continue;
+                }
+                if (v >= goal) serves |= by;
                 least = min(least, v);
                 bites += v < goal;
                 near += v < goal && v > goal - 0.5f;
@@ -160,21 +227,43 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 }
             }
         }
+        serves = simd_or(serves);
+        if (lane == 0) for (; serves != 0; serves &= serves - 1) q.xused[1 - z][ctz(serves)] = h.wave & 255;
         least = simd_min(least);
         bites = simd_sum(bites);
         near = simd_sum(near);
-        // the worst, of different bodies if there are such
+        // The worst, but of those that cross the same tile in the same tick, where the plan can be, only one: the same dodge does for them.
         uint n = 0;
         ushort turn[WTELL] = {};
-        const uint body = nt > few ? turns[q.list[1 - z] + min(worst, nt - 1u)] & 31 : 0;
-        uint had = 0;
-        for (int k = 0; k < WTELL; k++) {
-            float m = simd_min(bad < goal ? bad + (((had >> body) & 1) ? 2.0f : 0.0f) : INFINITY);
+        int first = -1;
+        for (int i = WG - 1; i >= 0; i--) first = mixes[place * 2 * WG + z * WG + i] > 0 ? i : first;
+        for (int k = 0; k < WTELL && first >= 0; k++) {
+            float m = simd_min(bad < goal ? bad : INFINITY);
             if (m == INFINITY) break;
-            uint l = simd_min(bad < goal && bad + (((had >> body) & 1) ? 2.0f : 0.0f) == m ? lane : 99u);
-            turn[n++] = (ushort)simd_max(lane == l ? worst : 0u);
-            had |= 1u << simd_max(lane == l ? body : 0u);
+            const uint l = simd_min(bad < goal && bad == m ? lane : 99u), t = simd_max(lane == l ? worst : 0u);
+            turn[n++] = (ushort)t;
             if (lane == l) bad = INFINITY;
+            if (bad >= goal) continue;
+            device const uint* list = turns + q.list[1 - z];
+            if (((list[t] ^ list[worst]) & 31) != 0) continue;
+            uint col = few;
+            while (col > 0 && list[col - 1] != ((list[t] & 31) | 4 << 5)) col--;
+            const WvCell o = cells[strips[q.strip[z][first]].at + col - 1];
+            device const WvF& you = s.f[z == 0 ? 1 - x : x];
+            const int2 there = int2(you.px, you.py), from = there + wv_come(o.where, 1 - z), before = there + wv_come(o.moved, 1 - z);
+            const int2 me = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py) + wv_come(o.where, z);
+            const int2 a = int2((int)((list[t] >> 8) & 255), (int)((list[t] >> 16) & 255)) - 64 - before, b = int2((int)((list[worst] >> 8) & 255), (int)((list[worst] >> 16) & 255)) - 64 - before;
+            Fl f = Fl{from.x, from.y, a.x, a.y, 0, c.R->atk_bounces[gun]}, g = Fl{from.x, from.y, b.x, b.y, 0, c.R->atk_bounces[gun]};
+            bool same = false;
+            for (int j = 1; j <= (int)r && !same; j++) {
+                int2 on[7], of[7];
+                int n1 = 0, n2 = 0, e1 = fl_tick(c, W, f, on, n1), e2 = fl_tick(c, W, g, of, n2);
+                for (int y = 0; y < n1; y++) for (int y2 = 0; y2 < n2; y2++) {
+                    if (all(on[y] == of[y2])) same = same || (j == 1 ? all(on[y] == me) : wv_chance(o, z, j - 1, (int)r - 1, on[y] - me, fields, h) > 0);
+                }
+                if (e1 != 0 || e2 != 0) break;
+            }
+            if (same) bad = INFINITY;
         }
         if (lane == 0) {
             aims[place * 2 + z].least = least;
