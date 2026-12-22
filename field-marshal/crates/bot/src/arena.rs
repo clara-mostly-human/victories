@@ -162,6 +162,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
+    let picture = std::env::var_os("ARENA_PICTURE").is_some();
     let changed: u32 = std::env::var("ARENA_CHANGED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // ARENA_WAIT=ms: both bots ponder that long after each of their turns, as a live one does until
     // the next turn is there (`tree_pv_ponder` does it by lines).
@@ -191,6 +192,11 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
                     eprintln!("mismatch: map {} seed {seed} tick {} fighter {}: {}\n  events {}", engine.map.name, view.tick, i + 1,
                         trackers[i].last_mismatch.clone().unwrap_or_default(), Value::Array(told.clone()));
                 }
+            }
+            // ARENA_PICTURE=1: a line a turn with the position as this fighter believes it to be and as it is
+            if let (true, Some(b)) = (picture, trackers[i].belief) {
+                let of = |s: &victris_engine::state::State| crate::situation::to_json(engine, s);
+                println!("PICTURE {}", serde_json::json!({ "x": i, "seen": view.enemy.is_some(), "believed": of(&b), "state": of(&s) }));
             }
             // ARENA_ORACLE=name: that playbook's learned search is told the true state while
             // the opponent is out of sight (an experiment: the worth of a perfect guess). The
