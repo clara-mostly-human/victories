@@ -25,7 +25,7 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
             })
             .collect();
         let (from, d, margin) = (Instant::now(), 3, 2.0);
-        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
         let round = start_round(e, &at, me, how);
         let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
         // (the second search begins when the first has been told something)
@@ -97,7 +97,7 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
     let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
     let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
     let from = Instant::now();
-    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
     let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
     let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
     for (b, name) in [(one, "in sight"), (round, "hidden")] {
@@ -137,7 +137,7 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
     let net: &'static PvNet = Box::leak(Box::new(net));
     for (twice, round) in [(false, false), (true, false), (false, true), (true, true)] {
         let from = Instant::now();
-        let how = How { threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let how = How { threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
         b.guide.show(list.clone());
         // what was said over 3, 4 and 5 ticks

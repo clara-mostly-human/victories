@@ -8,6 +8,8 @@
 //! `--judge` lines (a value from -1 to 1 for us), and the hp it gives up on the true position over 3, 4, ... ticks by the exact solver
 //! (that also where they agree with `--all 1`). `real`: the hp lead won with the turn the opponent sent, and with best play of both
 //! over 1, 2, ... ticks after it: no network in it. `--seen N`: every Nth turn with the opponent in sight too.
+//! `--refused HP`: only turns in sight, and of those only where the turn our bot really sent gives up HP or more over 4 and over 5
+//! ticks; that turn is weighed beside the playbooks'. One line (`cost`) for every turn looked at: what both sent turns give up.
 use marshal::policy::{decide, Playbook};
 use marshal::session::turn_json;
 use marshal::storeplay::solver::{lasting, Live};
@@ -33,6 +35,7 @@ fn main() {
     let (every, judge, ticks, ms) = (num(take("--every", "7")), num(take("--judge", "100000")), num(take("--ticks", "6")), num(take("--ms", "3000")));
     let seen = num(take("--seen", "0"));
     let all = num(take("--all", "0")) > 0;
+    let refused = num(take("--refused", "0")) as f64;
     let (against, unseen) = (take("--against", "songbird"), num(take("--unseen", "1")) > 0);
     let books: Vec<Playbook> = args[0]
         .split(',')
@@ -83,7 +86,25 @@ fn main() {
             }
             if !(near && seen == 0) && s.fighters.iter().all(|f| f.alive) && s.fighters[x].state == FState::Idle {
                 let n = if near { shown_n += 1; shown_n % seen } else { hidden += 1; hidden % every };
-                if n == 0 {
+                let mut wanted = n == 0 && (near || refused == 0.0);
+                if wanted && refused > 0.0 {
+                    let gives = |z: usize| -> Option<[f64; 2]> {
+                        let mut live = Live::new(long, &s, z, ms as f64 / 1e3, None, false);
+                        let mut out = [0.0; 2];
+                        for d in 1..=5 {
+                            let v = live.worth(d)?;
+                            if d > 3 {
+                                out[d as usize - 4] = live.at_least(d, v, &[q.turns[z]], &STEPS, false)?[0];
+                            }
+                        }
+                        Some(out)
+                    };
+                    let both = [gives(x), gives(1 - x)];
+                    let ours = both[0];
+                    writeln!(out, "{}", json!({ "cost": both, "game": name, "bot": head["bots"][x]["name"], "tick": s.tick })).unwrap();
+                    wanted = ours.is_some_and(|c| c[0] >= refused && c[1] >= refused);
+                }
+                if wanted {
                     let mut told: Vec<Value> = Vec::new();
                     let said: Vec<_> = books
                         .iter()
@@ -96,6 +117,9 @@ fn main() {
                         .collect();
                     let mut turns: Vec<RawTurn> = Vec::new();
                     said.iter().for_each(|d| if !turns.contains(&d.turn) { turns.push(d.turn) });
+                    if refused > 0.0 && !turns.contains(&q.turns[x]) {
+                        turns.push(q.turns[x]);
+                    }
                     let (mut worths, mut costs, mut real): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = Default::default();
                     if turns.len() > 1 {
                         for u in &turns {
@@ -134,7 +158,9 @@ fn main() {
                             json!({ "turn": shown(&d.turn), "note": d.note, "solver": told, "lines": d.sims, "worth": worths.get(i), "real": real.get(i), "gives": costs.iter().map(|c| c[i]).collect::<Vec<_>>() })
                         })
                         .collect();
-                    let v = json!({ "game": name, "map": e.map.name, "tick": s.tick, "seat": x, "since": if near { 0 } else { s.tick - last }, "hp": [s.fighters[x].hp, s.fighters[1 - x].hp], "at": [s.fighters[x].pos, s.fighters[1 - x].pos], "sent": shown(&q.turns[x]), "books": rows });
+                    let i = turns.iter().position(|u| *u == q.turns[x]);
+                    let was = i.map(|i| json!({ "worth": worths.get(i), "real": real.get(i), "gives": costs.iter().map(|c| c[i]).collect::<Vec<_>>() }));
+                    let v = json!({ "was": was, "bot": head["bots"][x]["name"], "game": name, "map": e.map.name, "tick": s.tick, "seat": x, "since": if near { 0 } else { s.tick - last }, "hp": [s.fighters[x].hp, s.fighters[1 - x].hp], "at": [s.fighters[x].pos, s.fighters[1 - x].pos], "sent": shown(&q.turns[x]), "books": rows });
                     writeln!(out, "{v}").unwrap();
                 }
             }

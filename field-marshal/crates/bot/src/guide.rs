@@ -119,6 +119,8 @@ pub struct How {
     /// a turn is refused only when it costs more than the margin over the last two numbers of ticks solved, each asked anew. (What a
     /// turn costs over 3 or 4 ticks is often gone a tick later: a pad is reached or a shot lands only then.)
     pub twice: bool,
+    /// only our own turns are refused, never the opponent's: hp over a few ticks says nothing of a pad it walks to
+    pub own: bool,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -288,7 +290,7 @@ fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc
         // (the search on this position has to know of the answers to turns of theirs, played or not)
         let look = |t: &RawTurn| ok(t) || j[0].answers.contains(t);
         let us = Keep::Open(p.lists[0].iter().map(look).collect(), j[0].more.iter().filter(|t| look(t)).copied().collect());
-        let them = Keep::Open((0..p.lists[1].len()).map(|i| j[1].open.get(i).copied().unwrap_or(true)).collect(), j[1].more.clone());
+        let them = if how.own { Keep::All } else { Keep::Open((0..p.lists[1].len()).map(|i| j[1].open.get(i).copied().unwrap_or(true)).collect(), j[1].more.clone()) };
         let left = [p.lists[0].iter().filter(|t| ok(t)).count(), j[1].open.iter().filter(|o| **o).count() + j[1].more.len()];
         sh.guide.tell(Told { node: 0, ticks: p.depth, keep: if me == 0 { [us, them] } else { [them, us] }, further: Vec::new() });
         held(&sh.said).only = j[0].answers.iter().filter(|t| !ok(t)).copied().collect();
@@ -430,6 +432,9 @@ impl Top {
     fn say(&self, sh: &Shared, how: &How, me: usize, new: bool) {
         let Some(j) = &self.before else { return };
         let mut word = told(0, self.depth, j, me);
+        if how.own {
+            word.keep[1 - me] = Keep::All;
+        }
         if let Some(a) = &how.among {
             word.keep[me] = Keep::Among(a.clone());
         }
