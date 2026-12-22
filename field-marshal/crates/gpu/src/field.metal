@@ -116,7 +116,7 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         const float goal = aims[place * 2 + z].least;
         const uint few = q.few[1 - z], nt = q.nt[1 - z];
         float least = INFINITY, bad = INFINITY;
-        uint worst = 0, bites = 0, near = 0, serves = 0;
+        uint worst = 0, bites = 0, near = 0, serves[WX / 32] = {};
         if (gun >= 0 && nt > few) {
             float p[WG], sum = 0;
             uint strip[WG];
@@ -144,7 +144,7 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 col--;
                 // (what there is to spare: a plan that takes no more is good enough, and the first such one is taken, so that few serve all)
                 float v = 0, spare = 0;
-                uint by = 0;
+                uint by[WX / 32] = {};
                 for (int i = 0; i < WG; i++) {
                     if (p[i] == 0) continue;
                     const WvCell o = cells[strip[i] + col];
@@ -210,14 +210,14 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                         if (top >= enough) break;
                     }
                     v += p[i] * top;
-                    if (who >= 0) by |= 1u << who;
+                    if (who >= 0) by[who / 32] |= 1u << (who & 31);
                 }
                 v = v / sum - 1e-4f;
                 if (self >= 0) {
-                    if (v < goal) serves |= 1u << self;
+                    if (v < goal) serves[self / 32] |= 1u << (self & 31);
                     continue;
                 }
-                if (v >= goal) serves |= by;
+                if (v >= goal) for (int k = 0; k < WX / 32; k++) serves[k] |= by[k];
                 least = min(least, v);
                 bites += v < goal;
                 near += v < goal && v > goal - 0.5f;
@@ -227,8 +227,10 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 }
             }
         }
-        serves = simd_or(serves);
-        if (lane == 0) for (; serves != 0; serves &= serves - 1) q.xused[1 - z][ctz(serves)] = h.wave & 255;
+        for (int k = 0; k < WX / 32; k++) {
+            uint all_of = simd_or(serves[k]);
+            if (lane == 0) for (; all_of != 0; all_of &= all_of - 1) q.xused[1 - z][32 * k + ctz(all_of)] = h.wave & 255;
+        }
         least = simd_min(least);
         bites = simd_sum(bites);
         near = simd_sum(near);

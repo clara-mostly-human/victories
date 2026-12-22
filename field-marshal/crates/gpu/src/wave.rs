@@ -37,7 +37,7 @@ const HEAD: i32 = 26;
 pub const SHOTS: usize = 8;
 const GUESS: usize = 24;
 /// Shots of the other side that have cells of their own, a position and side.
-const APART: usize = 32;
+const APART: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -215,11 +215,12 @@ struct Node {
     xfresh: [[u32; APART / 32]; 2],
     on: [[u16; GUESS]; 2],
     x: [[u16; APART]; 2],
+    mix: [[f32; GUESS]; 2],
     used: [[u8; GUESS]; 2],
     xused: [[u8; APART]; 2],
     made: u32,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 44 + 14 * GUESS + 6 * APART + APART / 4);
+const _: () = assert!(std::mem::size_of::<Node>() == 44 + 22 * GUESS + 6 * APART + APART / 4);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -550,6 +551,7 @@ impl LastGpu {
             q.used[z] = [0; GUESS];
             q.n[z] = n as u16;
             q.fresh[z] = (1u32 << n) - 1;
+            q.mix[z] = [0.0; GUESS];
             (q.nx[z], q.xfresh[z]) = (0, [0; APART / 32]);
         }
         q.made = 1;

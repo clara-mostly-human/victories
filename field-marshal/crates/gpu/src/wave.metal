@@ -8,7 +8,7 @@
 // Nothing waits for anything within a wave, and what is known is true at any time.
 
 #define WG 24   // turns in a guess
-#define WX 32   // shots of the other side that have cells of their own (`x`)
+#define WX 128   // shots of the other side that have cells of their own (`x`)
 #define WP TP
 // (NONE: a cell's worth is all in its gain; duo.metal has it)
 constant uint BAD = 0xFFFFFFFE, WAITS = 0xFFFFFFFD;
@@ -55,11 +55,12 @@ struct WvNode {
     uint xfresh[2][WX / 32];
     ushort on[2][WG];      // which turns
     ushort x[2][WX];
+    float mix[2][WG];      // the last mix
     uchar used[2][WG];     // and the last wave each was in the mix
     uchar xused[2][WX];
     uint made;             // 1: there is a guess; 2 and 4: our floor, their ceiling is worked on in this wave
 };
-static_assert(sizeof(WvNode) == 8 + 8 * WG + 32 + WX / 4 + 4 * WG + 4 * WX + 2 * WG + 2 * WX + 4, "WvNode");
+static_assert(sizeof(WvNode) == 8 + 16 * WG + 32 + WX / 4 + 4 * WG + 4 * WX + 2 * WG + 2 * WX + 4, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -391,6 +392,7 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
             q.fresh[z] = 1;
             q.on[z][0] = 0;
             q.used[z][0] = 0;
+            for (int i = 0; i < WG; i++) q.mix[z][i] = 0;
             q.nx[z] = 0;
             for (int k = 0; k < WX / 32; k++) q.xfresh[z][k] = 0;
         }

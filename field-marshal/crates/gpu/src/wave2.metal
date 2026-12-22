@@ -317,6 +317,23 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         for (int i = 0; i < n; i++) strip[i] = strips[q.strip[z][i]].at;
         int steps;
         wv_best(mix[z], strip, n, many, sign, 0.1f * h.eps, cells, bounds, ests, shared, lane, steps);
+        // The mix there was stays as long as this one does not seem better: what was proven for it is not lost.
+        float was = INFINITY, sum = 0;
+        for (int i = 0; i < n; i++) sum += q.mix[z][i];
+        if (sum > 0) {
+            for (uint k = lane; k < many; k += 32) {
+                float v = 0;
+                for (int i = 0; i < n; i++) {
+                    if (q.mix[z][i] != 0) v += q.mix[z][i] * wv_side(cells, bounds, ests, strip[i] + k, sign);
+                }
+                was = min(was, v / sum);
+            }
+            was = simd_min(was);
+            if (was >= mix[z].holds - 0.25f * eps) {
+                for (int i = 0; i < WG; i++) mix[z].p[i] = q.mix[z][i];
+                mix[z].holds = was;
+            }
+        }
         if (lane == 0) {
             atomic_fetch_add_explicit(&h.games, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&h.steps, steps, memory_order_relaxed);
@@ -404,6 +421,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     for (int z = 0; z < 2; z++) {
         for (int i = 0; i < WG; i++) {
             mixes[place * 2 * WG + z * WG + i] = mix[z].p[i];
+            if ((work >> (1 + z)) & 1) q.mix[z][i] = mix[z].p[i];
             if (mix[z].p[i] > 0) q.used[z][i] = h.wave & 255;
         }
     }
