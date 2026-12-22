@@ -14,6 +14,7 @@ static FOLD_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 static FOLDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 R
 grep -q '^static SLAB_CHECK' crates/bot/src/bin/grow3.rs || echo 'static SLAB_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);' >> target/audit/solver.rs
+grep -q '^static SLABS' crates/bot/src/bin/grow3.rs || echo 'static SLABS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);' >> target/audit/solver.rs
 if [ -n "$MINE" ]; then
     sed 's/^fn every_turn(/fn every_turn_own(/' target/audit/solver.rs > target/audit/t.rs && mv target/audit/t.rs target/audit/solver.rs
     cat >> target/audit/solver.rs <<'R'

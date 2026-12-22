@@ -26,8 +26,13 @@
 //!   audit proof --list FILES.txt --r 4
 //!       the solver's answer against every turn of this checker's lists, with the solver's own
 //!       worths one tick shallower: for depths and positions `worth` is too slow for
+//!   audit bounds --list FILES.txt --r 2 --threads 1
+//!       the solver's yes/no bounds against the engine
+//!   audit kids --list FILES.txt --r 3
+//!       pairs of turns the solver counts as one though their fingerprints differ: one worth?
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
+//!   --state FILE: the position printed in FILE by SLAB WRONG or FOLD WRONG (give the list of its map, --n 1)
 //!   --ats FILE: the positions of FILE (GAME:TICK a line); --show 1: name every position done
 //!   --frosty 2: the same, and the only gun is the thrower's, ready in the last tick
 //!   --frosty 1: guns and dashes are not ready and one fighter's frost is, which leaves lists short
@@ -161,6 +166,50 @@ fn describe(e: &Engine, s: &State) -> String {
     };
     let shots: Vec<_> = s.projectiles().iter().map(|p| (p.owner, p.origin, p.target, p.traveled, p.bounces_left)).collect();
     format!("tick {} zone {} {} {} shots {:?} frost {:?}", s.tick, s.zone_radius, f(0), f(1), shots, s.areas().iter().map(|a| (a.owner, a.pos, a.explodes_tick)).collect::<Vec<_>>())
+}
+
+/// A position as Rust prints it (what the solver prints with SLAB WRONG or FOLD WRONG), put into `s`.
+fn read_state(text: &str, s: &mut State) {
+    fn all<'a>(t: &'a str, name: &str) -> Vec<&'a str> {
+        t.split(&format!("{name} {{")).skip(1).map(|p| p.split('}').next().unwrap()).collect()
+    }
+    fn nums(t: &str, key: &str) -> Vec<i32> {
+        let t = t.split(&format!("{key}: ")).nth(1).unwrap_or_else(|| panic!("no {key}"));
+        let t = if let Some(l) = t.strip_prefix('[') { l.split(']').next().unwrap() } else { t.split([',', '}']).next().unwrap() };
+        t.split(',').map(|n| n.trim().parse().unwrap()).collect()
+    }
+    let yes = |t: &str, key: &str| t.contains(&format!("{key}: true"));
+    let body = &text[text.find("State {").expect("no State") + 7..];
+    s.tick = nums(body, "tick")[0];
+    for (f, t) in s.fighters.iter_mut().zip(all(body, "Fighter")) {
+        f.pos = [nums(t, "pos")[0], nums(t, "pos")[1]];
+        f.hp = nums(t, "hp")[0];
+        f.state = if t.contains("state: Idle") { FState::Idle } else if t.contains("state: Stunned") { FState::Stunned } else { FState::Recovering };
+        (f.state_end, f.cd_move, f.cd_dash, f.ticks_outside, f.power_until) = (nums(t, "state_end")[0], nums(t, "cd_move")[0], nums(t, "cd_dash")[0], nums(t, "ticks_outside")[0], nums(t, "power_until")[0]);
+        for (c, v) in f.cd_attack.iter_mut().zip(nums(t, "cd_attack")) {
+            *c = v;
+        }
+        (f.invulnerable, f.alive) = (yes(t, "invulnerable"), yes(t, "alive"));
+    }
+    s.n_projectiles = nums(body, "n_projectiles")[0] as _;
+    for (p, t) in s.projectiles.iter_mut().zip(all(body, "Projectile")) {
+        let two = |k: &str| [nums(t, k)[0], nums(t, k)[1]];
+        (p.origin, p.target, p.pos, p.exact_pos) = (two("origin"), two("target"), two("pos"), two("exact_pos"));
+        (p.id, p.owner, p.attack) = (nums(t, "id")[0] as _, nums(t, "owner")[0] as _, nums(t, "attack")[0] as _);
+        (p.traveled, p.max_travel) = (nums(t, "traveled")[0] as _, nums(t, "max_travel")[0] as _);
+        (p.speed, p.damage, p.bounces_left) = (nums(t, "speed")[0] as _, nums(t, "damage")[0] as _, nums(t, "bounces_left")[0] as _);
+    }
+    s.n_areas = nums(body, "n_areas")[0] as _;
+    for (a, t) in s.areas.iter_mut().zip(all(body, "Area")) {
+        (a.owner, a.attack, a.launched_tick, a.explodes_tick) = (nums(t, "owner")[0] as _, nums(t, "attack")[0] as _, nums(t, "launched_tick")[0], nums(t, "explodes_tick")[0]);
+        (a.pos, a.origin) = ([nums(t, "pos")[0], nums(t, "pos")[1]], [nums(t, "origin")[0], nums(t, "origin")[1]]);
+        (a.radius, a.damage, a.slow) = (nums(t, "radius")[0], nums(t, "damage")[0], nums(t, "slow")[0]);
+    }
+    for (p, t) in s.pads.iter_mut().zip(all(body, "Pad")) {
+        (p.available, p.respawn_tick) = (yes(t, "available"), nums(t, "respawn_tick")[0]);
+    }
+    s.zone_radius = nums(body, "zone_radius")[0];
+    s.result = None;
 }
 
 /// An answer (its worth to fighter 1 and both mixes) against EVERY turn the server takes, valid
@@ -363,6 +412,10 @@ fn main() {
                 if (g.below(1000) as f64) < wilds * 1000.0 {
                     q.s = wild(e, &q.s, &mut g);
                     q.at += &format!(" (made up, seed {seed} job {j})");
+                }
+                if let Some(f) = opt("--state") {
+                    read_state(&std::fs::read_to_string(f).unwrap(), &mut q.s);
+                    q.at = "from a file (made up)".into();
                 }
                 let p = kept.entry(e as *const Engine as usize).or_insert_with(|| {
                     let mut p = Plain::new(e, wide);
@@ -730,6 +783,50 @@ fn main() {
                             println!("DIFF proof r{r} {} {}: solver {v:.4}{out}\n  {}", q.at, e.map.name, describe(e, &q.s));
                         }
                     }
+                    "kids" => {
+                        // pairs of turns the solver answers from one another though their fingerprints
+                        // differ: is what they lead to worth the same?
+                        let mut l = Vec::new();
+                        let n = solver::audit_kids(&desk, &q.s, r, &mut |a, x, b, y| l.push((a, *x, b, *y)));
+                        count("pairs", n[0]);
+                        count("pairs of one code, two fingerprints", n[1]);
+                        let mut wrong = 0;
+                        for (a, x, b, y) in l {
+                            let (v, w) = (lead(&x) as f64 + p.worth(&x, r - 1), lead(&y) as f64 + p.worth(&y, r - 1));
+                            if (v - w).abs() <= 1e-3 && x.result.is_some() == y.result.is_some() {
+                                count("  worth the same", 1);
+                                continue;
+                            }
+                            count("  WORTH OTHER", 1);
+                            wrong += 1;
+                            if wrong <= 2 {
+                                println!("DIFF kids r{r} {} {}: {} / {} comes to {v:.4}, {} / {} to {w:.4}\n  {}\n  first {}\n  second {}", q.at, e.map.name, show(e, &a[0]), show(e, &a[1]), show(e, &b[0]), show(e, &b[1]), describe(e, &q.s), describe(e, &x), describe(e, &y));
+                            }
+                        }
+                        count(&format!("{set}: {}", if wrong > 0 { "A PAIR ANSWERED WRONG" } else { "pairs right" }), 1);
+                    }
+                    "bounds" => {
+                        // what a fighter can be sure of when the other knows its turns: the solver's
+                        // quick bound and its long one against the engine
+                        for i in 0..2 {
+                            let sure = p.sure(&q.s, i, r, -1000, 1000, &mut HashMap::new());
+                            if show_each {
+                                println!("fighter {} is sure of {sure}", i + 1);
+                            }
+                            for a in sure - 3..=sure + 2 {
+                                for quick in [true, false] {
+                                    let says = solver::audit_bound(&desk, &q.s, i, r, a, quick);
+                                    let name = if quick { "quick bound" } else { "long bound" };
+                                    if says == (sure > a) {
+                                        count(&format!("{name}: right"), 1);
+                                    } else {
+                                        count(&format!("{name}: WRONG, says {}", if says { "more than it is" } else { "less than it is" }), 1);
+                                        println!("DIFF bounds r{r} {} {}: fighter {} is sure of {sure}, the {name} says {} than {a}\n  {}", q.at, e.map.name, i + 1, if says { "more" } else { "no more" }, describe(e, &q.s));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     "ice" => {
                         // the solver's own answer against every frost target after every move, what
                         // is left being worth what the solver says: is there one it does not know?
@@ -818,7 +915,7 @@ fn main() {
                             }
                         }
                     }
-                    _ => panic!("worth, lists, keys, raw, proof, frost, ice, wide or real"),
+                    _ => panic!("worth, lists, keys, raw, proof, bounds, kids, frost, ice, wide or real"),
                 }
                 }
                 }

@@ -56,3 +56,44 @@ pub fn audit_fold(on: bool) -> [u64; 2] {
 pub fn audit_slab(on: bool) {
     SLAB_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+/// Can fighter `seat` be sure of more than `alpha` over `r` ticks, the other knowing its turn each
+/// tick? By the solver's quick bound or by its long one, with nothing remembered.
+pub fn audit_bound(k: &Desk, s: &State, seat: usize, r: u32, alpha: i32, quick: bool) -> bool {
+    let sh = audit_shelves(8);
+    let last = Some(Last { rules: &k.rules, games: &sh.games });
+    let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
+    let mut c = Ctx { e: k.e, win: &k.win, x: 0, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: 50_000_000, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r + 1 };
+    SLABS.store(quick, std::sync::atomic::Ordering::Relaxed);
+    let v = pure(&mut c, seat, s, r, alpha, alpha + 1);
+    SLABS.store(true, std::sync::atomic::Ordering::Relaxed);
+    v > alpha
+}
+/// Every pair of turns of `s` the solver would answer from another pair (one `Fold` code) though
+/// what they lead to has another fingerprint: the two situations, for the caller to compare.
+pub fn audit_kids(k: &Desk, s: &State, r: u32, f: &mut dyn FnMut([RawTurn; 2], &State, [RawTurn; 2], &State)) -> [u64; 2] {
+    let sh = audit_shelves(8);
+    let last = Some(Last { rules: &k.rules, games: &sh.games });
+    let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
+    let mut c = Ctx { e: k.e, win: &k.win, x: 0, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: 50_000_000, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r + 1 };
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    turns(c.e, s, 0, r, &mut ours);
+    turns(c.e, s, 1, r, &mut theirs);
+    let mut fold = Fold::new(&c, [&ours, &theirs], r);
+    let mut got: HashMap<u64, (State, [RawTurn; 2], Vec<u128>)> = HashMap::new();
+    let mut n = [0, 0];
+    for i in 0..ours.len() {
+        for j in 0..theirs.len() {
+            let h = fold.code(&mut c, s, i, j);
+            let st = step(&mut c, s, ours[i], theirs[j]);
+            let key = if st.result.is_some() { 0 } else { c.win.key(&st, 0, r - 1).0 };
+            let e = got.entry(h).or_insert_with(|| (st, [ours[i], theirs[j]], vec![key]));
+            n[0] += 1;
+            if !e.2.contains(&key) || lead(&st, 0) != lead(&e.0, 0) {
+                n[1] += 1;
+                e.2.push(key);
+                f(e.1, &e.0, [ours[i], theirs[j]], &st);
+            }
+        }
+    }
+    n
+}

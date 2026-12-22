@@ -419,6 +419,57 @@ impl<'a> Plain<'a> {
         v
     }
 
+    /// The most fighter `i` can be sure of over `r` ticks when the other knows its turn each tick:
+    /// for each of its turns the worst answer, played by the engine. Between `a` and `b` only.
+    pub fn sure(&mut self, s: &State, i: usize, r: u32, a: i32, b: i32, seen: &mut HashMap<(u32, Vec<i32>), (i32, i32)>) -> i32 {
+        if r == 0 || s.result.is_some() {
+            return 0;
+        }
+        let k = (r, self.whole(s, r));
+        let (lo, hi) = seen.get(&k).copied().unwrap_or((-1000, 1000));
+        if lo >= b || lo == hi {
+            return lo;
+        }
+        if hi <= a {
+            return hi;
+        }
+        let (mine, theirs) = (self.turns(s, i, r), self.turns(s, 1 - i, r));
+        let here = lead(s);
+        let mut best = -1000;
+        let mut first = 0;
+        let mut order: Vec<usize> = (0..theirs.len()).collect();
+        for t in mine {
+            let mut v = 1000;
+            // the answer that was worst last time first
+            order.swap(0, first);
+            for q in 0..order.len() {
+                let o = theirs[order[q]];
+                let st = if i == 0 { self.step(s, t, o) } else { self.step(s, o, t) };
+                let d = if i == 0 { lead(&st) - here } else { here - lead(&st) };
+                let w = d + self.sure(&st, i, r - 1, a.max(best) - d, b.min(v) - d, seen);
+                if w < v {
+                    v = w;
+                    first = q;
+                }
+                if v <= a.max(best) {
+                    break;
+                }
+            }
+            best = best.max(v);
+            if best >= b {
+                break;
+            }
+        }
+        let e = seen.entry(k).or_insert((-1000, 1000));
+        if best > a {
+            e.0 = e.0.max(best);
+        }
+        if best < b {
+            e.1 = e.1.min(best);
+        }
+        best
+    }
+
     /// All of a position that the next `r` ticks can depend on.
     pub fn whole(&mut self, s: &State, r: u32) -> Vec<i32> {
         let d = r as i32;
