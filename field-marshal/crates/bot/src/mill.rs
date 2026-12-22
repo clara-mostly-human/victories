@@ -10,6 +10,8 @@
 //! The code that asks for a position's worth stands still meanwhile, on a stack of its own
 //! (`Pause::solve`).
 
+mod deep;
+
 use crate::feed::class_of_work;
 use crate::flight::Rays;
 use crate::onetick::{Cache, Worth};
@@ -52,6 +54,8 @@ pub struct Plan {
     /// and how many the GPU has going at a time (each keeps its lines there, about 12 pages of
     /// 4 KB)
     pub duos: usize,
+    /// left-out turns a longer game asks about at first
+    pub first_asks: usize,
     /// bytes of a solve's stack
     pub stack: usize,
 }
@@ -61,6 +65,8 @@ pub struct Hooks<'a> {
     /// a seat's turns with so many ticks left, and all that the list depends on in one number
     pub turns: &'a (dyn Fn(&Engine, &State, usize, u32, &mut Vec<RawTurn>) + Sync),
     pub turns_key: &'a (dyn Fn(&Engine, &State, usize, u32) -> u64 + Sync),
+    /// the most a seat's shot fired now adds to its move over so many ticks, where that is sure
+    pub shot: &'a (dyn Fn(&Engine, &State, usize, u32) -> Option<f64> + Sync),
     /// a last tick, and a longer game, worked out on the CPU
     pub last: &'a (dyn Fn(&'static Engine, &State, usize) -> Worth + Sync),
     pub whole: &'a (dyn Fn(&'static Engine, &State, usize, u32) -> f64 + Sync),
@@ -125,6 +131,14 @@ pub struct Report {
     pub duos_there: u64,
     pub helped: u64,
     pub forgot: u64,
+    /// longer games: positions met, those asked for their worth and for a bound, bounds that
+    /// were enough, looks at a game, turns put in play, shots left out with their move
+    pub kids: u64,
+    pub wants: [u64; 2],
+    pub rests: u64,
+    pub passes: u64,
+    pub put_in: u64,
+    pub idle: u64,
     /// time the GPU worked on lines, on last ticks, and this thread waited for it, and worked
     pub lines_ms: f64,
     pub ones_ms: f64,
@@ -160,6 +174,12 @@ impl Report {
         self.duos_there += o.duos_there;
         self.helped += o.helped;
         self.forgot += o.forgot;
+        self.kids += o.kids;
+        (0..2).for_each(|k| self.wants[k] += o.wants[k]);
+        self.rests += o.rests;
+        self.passes += o.passes;
+        self.put_in += o.put_in;
+        self.idle += o.idle;
         self.lines_ms += o.lines_ms;
         self.ones_ms += o.ones_ms;
         self.wait_ms += o.wait_ms;
@@ -261,7 +281,8 @@ struct Node {
     open: u32,
     /// the GPU does it from start to end
     duo: bool,
-    up: Vec<Up>,
+    /// the position it is under others (`deep`)
+    kid: u32,
     /// the solve that asked for it
     root: Option<Ask>,
 }
@@ -278,6 +299,11 @@ struct Sent {
     side: u8,
     line: u16,
     cells: u32,
+    /// the turn that stays, and where in the other side's list the cells and their bodies start
+    turn: u32,
+    from: u32,
+    from_body: u32,
+    bodies: u32,
 }
 
 enum Slot {
@@ -298,7 +324,17 @@ struct Mill<'a> {
     nodes: Vec<Option<Box<Node>>>,
     free: Vec<u32>,
     alive: usize,
+    /// longer games: by their number, the positions met under them, and which has which key
+    deeps: Vec<Option<Box<deep::Deep>>>,
+    kids: Vec<deep::Kid>,
+    free_kids: Vec<u32>,
     by_key: ByKey<u32>,
+    infos: HashMap<u32, std::rc::Rc<deep::Info>, BuildHasherDefault<Stir>>,
+    /// positions that wait to be opened: of two ticks, and longer ones by ticks left
+    duo_kids: VecDeque<u32>,
+    to_open: Vec<VecDeque<u32>>,
+    /// the turns that did best in games of two ticks
+    tops: ByKey<[u32; 2]>,
     /// lists of turns with the GPU, by world and `turns_key`
     lists: HashMap<(u32, u64), List, BuildHasherDefault<Stir>>,
     n_codes: usize,
@@ -316,7 +352,7 @@ struct Mill<'a> {
     /// for the next trip of the games of two ticks: new ones, and lines that waited for the CPU;
     /// how many games are with the GPU, and trips
     to_duos: Vec<u32>,
-    new_duos: VecDeque<u32>,
+    to_duos_new: usize,
     duos: usize,
     duo_trips: usize,
     n: Report,
@@ -332,7 +368,7 @@ impl<'a> Mill<'a> {
         if p.rounds > 0 {
             gpu.duo_room(NODES, 12 * p.duos);
         }
-        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, by_key: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), new_duos: VecDeque::new(), duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -353,6 +389,7 @@ impl<'a> Mill<'a> {
             return l;
         }
         (self.h.turns)(e, s, seat, r, &mut self.list);
+        let info = (r > 2).then(|| deep::Info::of(e, &mut self.list));
         if let Some(l) = had {
             let codes: Vec<u32> = self.list.iter().map(|t| t.pack().unwrap()).collect();
             assert_eq!(codes, self.gpu.codes(l.at as usize, l.n as usize), "a list of turns that is not what its key says: {s:?}");
@@ -361,6 +398,10 @@ impl<'a> Mill<'a> {
         let l = self.gpu.put_list(e, self.n_codes, &self.list);
         self.n_codes += l.room();
         self.lists.insert(k, l);
+        if let Some(i) = info {
+            assert_eq!(l.bodies, i.bodies());
+            self.infos.insert(l.at, std::rc::Rc::new(i));
+        }
         self.n.longest = self.n.longest.max(l.n as u64);
         self.n.lists += 1;
         l
@@ -389,7 +430,7 @@ impl<'a> Mill<'a> {
     fn hold(&mut self, n: u32, e: &'static Engine, w: u32, x: usize, r: u32, keys: [u128; 2], l: [List; 2], duo: bool) {
         self.alive += 1;
         self.n.led[(r as usize).min(7)] += !duo as u64;
-        self.nodes[n as usize] = Some(Box::new(Node { e, w, x, r, key: keys[0], other: keys[1], turns: l, on: Default::default(), lines: Default::default(), open: 0, duo, up: Vec::new(), root: None }));
+        self.nodes[n as usize] = Some(Box::new(Node { e, w, x, r, key: keys[0], other: keys[1], turns: l, on: Default::default(), lines: Default::default(), open: 0, duo, kid: NONE, root: None }));
     }
 
     /// Puts a turn in play: its line is asked for.
@@ -400,7 +441,8 @@ impl<'a> Mill<'a> {
         q.lines[side].push(vec![f64::NAN; cells as usize]);
         q.open += cells;
         let line = q.on[side].len() as u16 - 1;
-        self.asks[(q.r as usize).min(19)].push_back(Sent { node: n, side: side as u8, line, cells });
+        let bodies = q.turns[1 - side].bodies;
+        self.asks[(q.r as usize).min(19)].push_back(Sent { node: n, side: side as u8, line, cells, turn, from: 0, from_body: 0, bodies });
         self.pending += cells as usize;
     }
 
@@ -427,10 +469,19 @@ impl<'a> Mill<'a> {
         let q = &self.worlds[i];
         let look = q.win.look(&a.s, a.r);
         let keys = [q.win.key_of(&a.s, a.x, &look).0, q.win.key_of(&a.s, 1 - a.x, &look).0];
-        let n = q.w.and_then(|w| self.open(a.e, w, &a.s, a.x, a.r, keys));
+        let w = q.w;
+        let from = a.from.each_ref().map(|l| l.iter().filter_map(|t| t.pack()).collect());
+        let (mut a, mut n) = (a, None);
+        if let (Some(w), true) = (w, a.r > 2) {
+            match self.deep_root(a, w, keys, from.clone()) {
+                Some(back) => a = back,
+                None => return,
+            }
+        } else if let Some(w) = w {
+            n = self.open(a.e, w, &a.s, a.x, a.r, keys);
+        }
         match n {
             Some(n) => {
-                let from = a.from.each_ref().map(|l| l.iter().filter_map(|t| t.pack()).collect());
                 self.nodes[n as usize].as_mut().unwrap().root = Some(a);
                 self.start(n, from);
             }
@@ -443,54 +494,6 @@ impl<'a> Mill<'a> {
                 self.woken.push(a.which);
             }
         }
-    }
-
-    /// What `s` is worth over `d` ticks goes to `up`, now or once it is known.
-    fn child(&mut self, e: &'static Engine, w: u32, s: &State, x: usize, d: u32, keys: [u128; 2], up: Up) {
-        if let Some(n) = self.by_key.get(&keys[0]) {
-            self.nodes[*n as usize].as_mut().unwrap().up.push(up);
-            return;
-        }
-        if let Some(k) = self.h.near.get(keys[0]) {
-            return self.fill(up, k.v);
-        }
-        match self.open(e, w, s, x, d, keys) {
-            Some(n) => {
-                self.nodes[n as usize].as_mut().unwrap().up.push(up);
-                self.by_key.insert(keys[0], n);
-                self.start(n, Default::default());
-            }
-            None => {
-                self.n.whole += 1;
-                let v = (self.h.whole)(e, s, x, d);
-                self.know(keys, v);
-                self.fill(up, v);
-            }
-        }
-    }
-
-    /// The same for two ticks, by the GPU alone. False: it cannot.
-    fn duo(&mut self, e: &'static Engine, w: u32, s: &State, x: usize, keys: [u128; 2], up: Up) -> bool {
-        if let Some(k) = self.h.near.get(keys[0]) {
-            self.fill(up, k.v);
-            return true;
-        }
-        let l = [self.list_of(w, e, s, x, 2), self.list_of(w, e, s, 1 - x, 2)];
-        if l[0].n.max(l[1].n) > MOST_TURNS {
-            return false;
-        }
-        let n = self.slot();
-        // (not as the miss is: it does not say what a shot is after its next tick)
-        if !self.gpu.put_node(n, e, s, w, x, 1, l) {
-            self.free.push(n);
-            return false;
-        }
-        self.gpu.put_duo(n, keys[0], keys[1]);
-        self.hold(n, e, w, x, 2, keys, l, true);
-        self.nodes[n as usize].as_mut().unwrap().up.push(up);
-        self.by_key.insert(keys[0], n);
-        self.new_duos.push_back(n | NEW);
-        true
     }
 
     fn know(&self, keys: [u128; 2], v: f64) {
@@ -564,13 +567,12 @@ impl<'a> Mill<'a> {
             // SAFETY: the solve stands still until it is woken
             unsafe { (*a.to).set(Some(answer)) };
             self.woken.push(a.which);
-        } else {
-            self.by_key.remove(&q.key);
         }
         self.free.push(n);
         self.alive -= 1;
-        for u in &q.up {
-            self.fill(*u, v);
+        if q.kid != NONE {
+            let top = [0, 1].map(|z| self.best[(q.r as usize).min(19)][z]);
+            self.kid_is(q.kid, v, Some(top));
         }
     }
 
@@ -587,14 +589,18 @@ impl<'a> Mill<'a> {
         }
         // (a second trip of them follows on the first while there is much to do)
         loop {
-            let room = (self.p.duos - self.duos).min(self.new_duos.len());
+            let room = (self.p.duos - self.duos).min(self.duo_kids.len());
             let most = if self.duos + room > 512 { 2 } else { 1 };
             if self.duos + room == 0 || self.duo_trips >= most {
                 break;
             }
             let Some(s) = self.slots.iter().position(|s| matches!(s, Slot::Free)) else { break };
-            self.to_duos.extend(self.new_duos.drain(..room));
-            self.duos += room;
+            self.to_duos_new = 0;
+            self.open_duos(room);
+            self.duos += self.to_duos_new;
+            if self.duos == 0 {
+                break;
+            }
             self.gpu.send_duos(s, &self.to_duos, self.best[2], self.masks, self.p.most, self.p.misses, self.p.rounds)?;
             self.to_duos.clear();
             self.n.behind[self.flying.len().min(2)] += 1;
@@ -608,19 +614,14 @@ impl<'a> Mill<'a> {
             let Some(s) = self.slots.iter().position(|s| matches!(s, Slot::Free)) else { break };
             let (mut asked, mut lines, mut cells) = (Vec::new(), Vec::new(), 0u32);
             'all: for r in 0..self.asks.len() {
-                // (a longer game's line opens many shorter ones: not while there are too many)
-                if r > 2 && self.alive > self.p.nodes && !(asked.is_empty() && self.flying.is_empty()) {
-                    break;
-                }
                 while let Some(l) = self.asks[r].front() {
                     if cells > 0 && cells as usize + l.cells as usize > self.p.most {
                         break 'all;
                     }
                     let l = self.asks[r].pop_front().unwrap();
-                    let q = self.nodes[l.node as usize].as_ref().unwrap();
-                    lines.push(Line { node: l.node, theirs: l.side == 1, turn: q.on[l.side as usize][l.line as usize], cells: l.cells, bodies: q.turns[1 - l.side as usize].bodies });
+                    lines.push(Line { node: l.node, theirs: l.side == 1, turn: l.turn, cells: l.cells, bodies: l.bodies, from: l.from, from_body: l.from_body });
                     cells += l.cells;
-                    self.n.led_cells[(q.r as usize).min(7)] += l.cells as u64;
+                    self.n.led_cells[r.min(7)] += l.cells as u64;
                     asked.push(l);
                 }
             }
@@ -692,23 +693,55 @@ impl<'a> Mill<'a> {
             self.n.nodes += 1;
             self.n.duos += 1;
             self.best[2] = d.top;
-            self.by_key.remove(&q.key);
             self.free.push(d.node());
             self.alive -= 1;
-            for u in &q.up {
-                self.fill(*u, v);
-            }
+            self.kid_is(q.kid, v, Some(d.top));
         }
     }
 
     fn lines_in(&mut self, s: usize, asked: Vec<Sent>, cells: u32) -> Result<(), String> {
         // (pairs that wait: which miss, and the cell)
         let (mut news, mut by_hand): (Vec<(u32, Up)>, Vec<Up>) = Default::default();
+        let mut deep: Vec<(Up, f64)> = Vec::new();
         {
             let back = self.gpu.lines_back(s, cells, self.p.misses);
             self.n.played += back.played as u64;
             let mut first = 0;
             for l in &asked {
+                if self.is_deep(l.node) {
+                    // (runs of cells there was no room for: asked for again, and only those, since
+                    // the others may be on their way still)
+                    let mut full: Vec<(u32, u32)> = Vec::new();
+                    for k in 0..l.cells {
+                        let c = back.cell(first + k as usize);
+                        self.n.kinds[c.what as usize] += 1;
+                        let up = Up { node: l.node, side: l.side, line: l.line, at: l.from + k, g: c.g };
+                        if !self.waits(&up) {
+                            continue;
+                        }
+                        if let Some(v) = c.worth() {
+                            deep.push((up, v));
+                        } else if c.what == FULL {
+                            match full.last_mut() {
+                                Some(f) if f.0 + f.1 == up.at => f.1 += 1,
+                                _ => full.push((up.at, 1)),
+                            }
+                        } else if c.what == MISS {
+                            news.push((c.v as u32, up));
+                        } else {
+                            (0..11).for_each(|k| self.n.why[k] += c.v >> k & 1);
+                            by_hand.push(up);
+                        }
+                    }
+                    for (from, cells) in full {
+                        let r = self.ticks(l.node).min(19);
+                        let on = self.bodies_of(l.node, 1 - l.side as usize, from, cells);
+                        self.asks[r].push_back(Sent { cells, from, from_body: on.0, bodies: on.1, ..*l });
+                        self.pending += cells as usize;
+                    }
+                    first += l.cells as usize;
+                    continue;
+                }
                 let q = self.nodes[l.node as usize].as_mut().unwrap();
                 let line = &mut q.lines[l.side as usize][l.line as usize];
                 let (mut got, mut full) = (0, false);
@@ -747,6 +780,9 @@ impl<'a> Mill<'a> {
                 first += l.cells as usize;
             }
         }
+        for (u, v) in deep {
+            self.put_worth(u, v);
+        }
         let misses: Vec<Miss> = self.gpu.lines_back(s, cells, self.p.misses).misses.to_vec();
         for q in misses.iter().zip(0..).filter(|m| m.0.rep == m.1).map(|m| m.0) {
             self.n.ones += (q.what != OPEN) as u64;
@@ -772,11 +808,13 @@ impl<'a> Mill<'a> {
     fn some_news(&mut self) {
         let Some((s, mut l)) = self.news.pop_front() else { return };
         for (m, a) in l.by_ref().take(64) {
-            let q = self.nodes[a.node as usize].as_ref().unwrap();
-            let (e, w, x, r) = (q.e, q.w, q.x, q.r);
             let k: Miss = self.gpu.miss(s, m as usize);
             let keys = [k.key(), k.other()];
-            if r == 2 {
+            if self.is_deep(a.node) {
+                self.place(a, keys, |t| t.gpu.miss_state(s, m as usize));
+            } else {
+                let q = self.nodes[a.node as usize].as_ref().unwrap();
+                let (e, x) = (q.e, q.x);
                 // (a last tick the GPU could not work out: once, though many may wait for it)
                 let v = match self.h.ones.get(keys[0]) {
                     Some(w) => w.v,
@@ -789,13 +827,6 @@ impl<'a> Mill<'a> {
                     }
                 };
                 self.fill(a, v);
-            } else if let Some(n) = self.by_key.get(&keys[0]) {
-                self.nodes[*n as usize].as_mut().unwrap().up.push(a);
-            } else {
-                let st = self.gpu.miss_state(s, m as usize);
-                if r != 3 || self.p.rounds == 0 || !self.duo(e, w, &st, x, keys, a) {
-                    self.child(e, w, &st, x, r - 1, keys, a);
-                }
             }
         }
         if l.len() > 0 {
@@ -807,21 +838,28 @@ impl<'a> Mill<'a> {
 
     /// A pair of turns the GPU sent back.
     fn play_by_hand(&mut self, mut u: Up) {
-        let q = self.nodes[u.node as usize].as_ref().unwrap();
-        let (e, w, x, d) = (q.e, q.w, q.x, q.r - 1);
-        let stay = q.on[u.side as usize][u.line as usize];
-        let at = if u.side == 0 { [stay, u.at] } else { [u.at, stay] };
-        let mut pair = [RawTurn::IDLE; 2];
-        for z in 0..2 {
-            pair[if z == 0 { x } else { 1 - x }] = RawTurn::unpack(self.gpu.codes(q.turns[z].at as usize, q.turns[z].n as usize)[at[z] as usize]);
+        let deep = self.is_deep(u.node);
+        let (e, w, x, d, mut s, pair);
+        if deep {
+            (e, w, x, d, s, pair) = self.pair_of(&u);
+        } else {
+            let q = self.nodes[u.node as usize].as_ref().unwrap();
+            (e, w, x, d) = (q.e, q.w, q.x, q.r - 1);
+            let stay = q.on[u.side as usize][u.line as usize];
+            let at = if u.side == 0 { [stay, u.at] } else { [u.at, stay] };
+            let mut p = [RawTurn::IDLE; 2];
+            for z in 0..2 {
+                p[if z == 0 { x } else { 1 - x }] = RawTurn::unpack(self.gpu.codes(q.turns[z].at as usize, q.turns[z].n as usize)[at[z] as usize]);
+            }
+            pair = p;
+            s = self.gpu.node(u.node);
         }
-        let mut s = self.gpu.node(u.node);
         let lead = |s: &State| s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0);
         let before = lead(&s);
         e.step(&mut s, &pair);
         u.g = (lead(&s) - before) as i16;
         if s.result.is_some() {
-            return self.fill(u, 0.0);
+            return if deep { self.put_worth(u, u.g as f64) } else { self.fill(u, 0.0) };
         }
         let win = &self.worlds.iter().find(|q| q.w == Some(w)).unwrap().win;
         let look = win.look(&s, d);
@@ -829,8 +867,8 @@ impl<'a> Mill<'a> {
             return self.fill(u, v as f64);
         }
         let keys = [win.key_of(&s, x, &look).0, win.key_of(&s, 1 - x, &look).0];
-        if d > 1 {
-            return self.child(e, w, &s, x, d, keys, u);
+        if deep {
+            return self.place(u, keys, |_| s);
         }
         let v = match self.h.ones.get(keys[0]) {
             Some(k) => k.v,
@@ -900,9 +938,17 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
             }
         }
         while let Some(n) = m.ready.pop() {
-            m.go_on(n);
+            if m.is_deep(n) {
+                m.deep_on(n);
+            } else {
+                m.go_on(n);
+            }
         }
         if !m.woken.is_empty() {
+            continue;
+        }
+        m.open_more();
+        if !m.ready.is_empty() {
             continue;
         }
         m.send()?;
@@ -1071,7 +1117,7 @@ mod tests {
                 for k in 0..4usize {
                     let theirs = k % 2 == 1;
                     let own = &l[theirs as usize];
-                    lines.push(Line { node: n as u32, theirs, turn: (k * 7919 % own.len()) as u32, cells: l[!theirs as usize].len() as u32, bodies: at[!theirs as usize].bodies });
+                    lines.push(Line { node: n as u32, theirs, turn: (k * 7919 % own.len()) as u32, cells: l[!theirs as usize].len() as u32, bodies: at[!theirs as usize].bodies, from: 0, from_body: 0 });
                 }
                 lists.push(l);
             }
@@ -1153,7 +1199,7 @@ mod tests {
             let l = [turns(e, s, 0), turns(e, s, 1)];
             let at = [gpu.put_list(e, 0, &l[0]), gpu.put_list(e, 200_000, &l[1])];
             gpu.put_node(0, e, s, w, 0, 1, at);
-            let lines: Vec<Line> = (0..3).map(|k| Line { node: 0, theirs: k % 2 == 1, turn: (k * 7) % at[k as usize % 2].n, cells: at[1 - k as usize % 2].n, bodies: at[1 - k as usize % 2].bodies }).collect();
+            let lines: Vec<Line> = (0..3).map(|k| Line { node: 0, theirs: k % 2 == 1, turn: (k * 7) % at[k as usize % 2].n, cells: at[1 - k as usize % 2].n, bodies: at[1 - k as usize % 2].bodies, from: 0, from_body: 0 }).collect();
             for pass in 0..2 {
                 let n = gpu.send_lines(0, &lines, masks, 1 << 16, true, true, false).unwrap();
                 gpu.wait(0).unwrap();

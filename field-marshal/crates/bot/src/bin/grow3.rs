@@ -4551,6 +4551,7 @@ fn main() {
                     fold: num("--mill-fold", 1.0) > 0.0,
                     rounds: num("--mill-rounds", 4.0) as usize,
                     duos: num("--mill-duos", 8192.0) as usize,
+                    first_asks: num("--mill-asks", 16.0) as usize,
                     stack: plan.stack,
                 };
                 let one = |e: &'static Engine, s: &State, x: usize| {
@@ -4572,7 +4573,7 @@ fn main() {
                     let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules: &rules, games: &games }), kill: Default::default(), near, depth: r };
                     value(&mut c, s, r)
                 };
-                let hooks = marshal::mill::Hooks { turns: &turns, turns_key: &turns_key, last: &one, whole: &whole, lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
+                let hooks = marshal::mill::Hooks { turns: &turns, turns_key: &turns_key, shot: &shot_worth, last: &one, whole: &whole, lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
                 assert!(one_on && near_bits > 0, "--mills needs --one-bits and --near-bits");
                 let t0 = Instant::now();
                 let r = std::thread::scope(|scope| {
@@ -4588,8 +4589,9 @@ fn main() {
                 for (k, ms, runs) in victris_gpu::last::by_kernel() {
                     eprintln!("{k:>14} {ms:9.1} ms {runs:6} runs");
                 }
+                let deep = json!({ "kids": r.kids, "wants": r.wants, "rests": r.rests, "passes": r.passes, "put_in": r.put_in, "idle": r.idle });
                 eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms, "start_ms": r.start_ms,
-                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "helped": r.helped, "forgot": r.forgot, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
+                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "played": r.played, "left": r.left, "ones_lists": r.ones_lists, "led": r.led, "led_cells": r.led_cells, "longest": r.longest, "duos": r.duos, "duos_hard": r.duos_hard, "rounds": r.rounds, "duo_trips": r.duo_trips, "behind": r.behind, "duos_there": r.duos_there / r.duo_trips.max(1), "deep": deep, "helped": r.helped, "forgot": r.forgot, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
                     "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));
             }
         } else if feeds {

@@ -175,6 +175,9 @@ pub struct Line {
     pub cells: u32,
     /// and the bodies they are on
     pub bodies: u32,
+    /// the first turn of the list, and the first body, where the cells are a part of the line
+    pub from: u32,
+    pub from_body: u32,
 }
 
 /// What a trip brought.
@@ -276,7 +279,7 @@ impl LastGpu {
         let (mut n, mut nb, mut slots) = (0, 0, 0);
         for (l, o) in lines.iter().zip(out) {
             let room = (l.cells + l.cells / 2).next_power_of_two();
-            *o = GLine { node: l.node, first: n, turn: l.turn | (l.theirs as u32) << 31, base: nb, slots, mask: room - 1, pad: [0; 2] };
+            *o = GLine { node: l.node, first: n, turn: l.turn | 1 << 30 | (l.theirs as u32) << 31, base: nb, slots, mask: room - 1, pad: [l.from, l.from_body] };
             n += l.cells;
             nb += l.bodies;
             slots += room;

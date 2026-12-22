@@ -456,9 +456,11 @@ struct GLine {
     uint base;     // its bodies start here
     uint slots;    // its part of the table of kinds starts here
     uint mask;     // the last slot of it
-    uint pad[2];
+    uint pad[2];   // bit 30 of `turn`: its cells start at this turn of the list, its bodies at that one
 };
 static_assert(sizeof(GLine) == 32, "GLine");
+inline uint first_turn(device const GLine& l) { return (l.turn >> 30) & 1 ? l.pad[0] : 0; }
+inline uint first_body(device const GLine& l) { return (l.turn >> 30) & 1 ? l.pad[1] : 0; }
 // A line's turn against one body of the other side, no shot fired by it.
 struct GBase {
     short mx, my;  // where its move ends: a shot is aimed from there
@@ -563,8 +565,8 @@ kernel void line_bodies(constant GRules* worlds [[buffer(0)]],
     c.flights = flights + (ulong)ln.node * GP;
     load(c, states[ln.node]);
     uint t[2];
-    t[i] = codes[q.codes[z] + 2 * q.n[z] + gid - ln.base];
-    t[o] = codes[q.codes[1 - z] + (ln.turn & 0x7FFFFFFF)];
+    t[i] = codes[q.codes[z] + 2 * q.n[z] + first_body(ln) + gid - ln.base];
+    t[o] = codes[q.codes[1 - z] + (ln.turn & 0x3FFFFFFF)];
     Turn t0 = decode(c, t[0]);
     Turn t1 = decode(c, t[1]);
     GBase b;
@@ -616,7 +618,7 @@ kernel void line_shots(constant GRules* worlds [[buffer(0)]],
     device const GLine& ln = lines[cell_line[gid]];
     device const GNode& q = nodes[ln.node];
     int d = (int)(q.world_x >> 9);
-    uint z = (ln.turn >> 31) != 0 ? 0 : 1, run = gid - ln.first;
+    uint z = (ln.turn >> 31) != 0 ? 0 : 1, run = first_turn(ln) + gid - ln.first;
     uint code = codes[q.codes[z] + run], body = codes[q.codes[z] + q.n[z] + run];
     Ctx c;
     c.R = &worlds[q.world_x & 127];
@@ -625,7 +627,7 @@ kernel void line_shots(constant GRules* worlds [[buffer(0)]],
     // (its body alone: 0)
     ulong kind = (ulong)body << 3;
     if ((a & 7) == 4 && c.R->atk_kind[(a >> 3) & 7] == 0) {
-        device const GBase& b = bases[ln.base + body];
+        device const GBase& b = bases[ln.base + body - first_body(ln)];
         Win W;
         W.w = &wins[q.world_x & 127];
         W.legs = legs;
@@ -766,7 +768,7 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     o.floor[1] = 0;
     o.what = C_CPU;
     int before = lead(c.s, x);
-    uint t[2], run = gid - ln.first, stay = ln.turn & 0x7FFFFFFF;
+    uint t[2], run = first_turn(ln) + gid - ln.first, stay = ln.turn & 0x3FFFFFFF;
     bool theirs = (ln.turn >> 31) != 0;
     t[x] = codes[q.codes[0] + (theirs ? run : stay)];
     t[1 - x] = codes[q.codes[1] + (theirs ? stay : run)];
