@@ -17,6 +17,8 @@ pub struct BotLine {
     pub release: String,
     pub version: String,
     pub day: Record,
+    /// every game of the version playing now: a new label starts at 0-0-0
+    pub version_record: Record,
     pub hour_games: i64,
     pub rating: Option<f64>,
     /// place on the ladder, when this version is ranked
@@ -300,6 +302,14 @@ fn snapshot_inner(root: &Path, store: &Store, cfg: &Config, games: Vec<GameLine>
                 }
             }
         }
+        // The record on the page is that of the version playing now, over all its games, so it
+        // starts afresh by itself when the label changes. Older games stay in the store.
+        let version = st.as_ref().and_then(|s| s.version.clone()).or_else(|| last("version")).unwrap_or_else(|| "-".into());
+        let version_record = store
+            .records("all", &Filter { bot: Some(b.name.clone()), version: Some(version.clone()), ..Filter::default() })
+            .ok()
+            .and_then(|r| r.first().map(|r| r.record))
+            .unwrap_or_default();
         bots.push(BotLine {
             name: b.name.clone(),
             role: b.role.clone(),
@@ -322,7 +332,8 @@ fn snapshot_inner(root: &Path, store: &Store, cfg: &Config, games: Vec<GameLine>
                 .or_else(|| st.as_ref().and_then(|s| s.release.clone()))
                 .or_else(|| last("release"))
                 .unwrap_or_else(|| "-".into()),
-            version: st.as_ref().and_then(|s| s.version.clone()).or_else(|| last("version")).unwrap_or_else(|| "-".into()),
+            version,
+            version_record,
             day: rec.map(|r| r.0).unwrap_or_default(),
             hour_games: one(store, "SELECT COUNT(*) FROM matches WHERE bot = ?1 AND result IS NOT NULL AND started_ms >= ?2", rusqlite::params![b.name, now - 3_600_000]).unwrap_or(0),
             rating,
@@ -774,7 +785,7 @@ pub fn html(s: &Snapshot) -> String {
     let mut bots = String::new();
     for b in &s.bots {
         let (word, class) = state(b);
-        let (lo, hi) = b.day.interval();
+        let (lo, hi) = b.version_record.interval();
         bots.push_str(&format!(
             "<tr><td><strong><a href=\"/?bot={0}\">{0}</a></strong><span class=\"sub\">{1}</span></td><td><span class=\"pill {class}\">{word}</span></td><td>{2}<span class=\"sub\">{3}</span></td><td class=\"n\">{4}</td><td class=\"n\">{5}<span class=\"sub\">{rank}{6:+.0} on this version</span></td><td class=\"n\">{7}<span class=\"sub\">{8} last hour</span></td><td class=\"n\">{9}&ndash;{10}&ndash;{11}</td><td class=\"n\">{12}<span class=\"sub\">{13}</span></td><td class=\"n\">{14}</td><td>{16}</td><td>{15}</td></tr>\n",
             esc(&b.name),
@@ -786,11 +797,11 @@ pub fn html(s: &Snapshot) -> String {
             b.rating_day,
             b.day.games(),
             b.hour_games,
-            b.day.wins,
-            b.day.losses,
-            b.day.draws,
-            if b.day.games() > 0 { format!("{:.0}%", 100.0 * b.day.score()) } else { "&ndash;".into() },
-            if b.day.games() > 0 { format!("{:.0} to {:.0}%", 100.0 * lo, 100.0 * hi) } else { String::new() },
+            b.version_record.wins,
+            b.version_record.losses,
+            b.version_record.draws,
+            if b.version_record.games() > 0 { format!("{:.0}%", 100.0 * b.version_record.score()) } else { "&ndash;".into() },
+            if b.version_record.games() > 0 { format!("{:.0} to {:.0}%", 100.0 * lo, 100.0 * hi) } else { String::new() },
             b.think_p99_ms.map(|p| format!("{p:.0} ms")).unwrap_or_else(|| "&ndash;".into()),
             net_cell(b),
             lost_cell(b),
@@ -994,7 +1005,7 @@ h2 a.all {{ font-weight: 400; text-transform: none; letter-spacing: 0; margin-le
 
 <h2>Bots</h2>
 <div class="wrap"><table>
-<tr><th>Bot</th><th>State</th><th>Release</th><th class="n">Version</th><th class="n">Rating</th><th class="n">Games, 24 h</th><th class="n">W&ndash;L&ndash;D</th><th class="n">Score</th><th class="n">Think p99</th><th>Turns lost</th><th>Network (click for details)</th></tr>
+<tr><th>Bot</th><th>State</th><th>Release</th><th class="n">Version</th><th class="n">Rating</th><th class="n">Games, 24 h</th><th class="n">W&ndash;L&ndash;D, this version</th><th class="n">Score, this version</th><th class="n">Think p99</th><th>Turns lost</th><th>Network (click for details)</th></tr>
 {bots}</table></div>
 {dialogs}
 <p class="note">Score counts a draw as half a win; the range under it is the 95% interval. Think p99 is over the last 90 seconds of play, or the last finished game when the bot is between matches. State is the gateway's verdict for a bot behind the gateway: it says "playing" only while turns are being answered. Network is the bot's socket to the ladder: the badge is its last ping, the line its ping over the last hour (the dashed line is 120 ms), then how long it has had this socket, how many it was given in the last hour, and whether a rotation is due. Click it for everything.</p>
@@ -1201,7 +1212,8 @@ pub fn state_json(s: &Snapshot) -> serde_json::Value {
         "bots": s.bots.iter().map(|b| serde_json::json!({
             "bot": b.name, "role": b.role, "state": state(b).0, "release": b.release, "version": b.version,
             "rating": b.rating.map(|r| r.round()), "rank": b.rank, "score": b.score.map(|r| r.round()), "rating_change_24h": b.rating_day.round(), "games_24h": b.day.games(), "games_last_hour": b.hour_games,
-            "wins": b.day.wins, "losses": b.day.losses, "draws": b.day.draws, "score_pct": pct(&b.day), "think_p99_ms": b.think_p99_ms.map(|p| p.round()),
+            "wins": b.day.wins, "losses": b.day.losses, "draws": b.day.draws, "score_pct": pct(&b.day),
+            "version_wins": b.version_record.wins, "version_losses": b.version_record.losses, "version_draws": b.version_record.draws, "version_score_pct": pct(&b.version_record), "think_p99_ms": b.think_p99_ms.map(|p| p.round()),
             "last_turn_s": b.last_turn_s.map(|t| t.round()), "ping_ms": b.ping_ms.map(|p| p.round()), "wire_ms": b.wire_ms.map(|p| p.round()),
             "socket_id": b.net.as_ref().and_then(|n| n.socket.as_ref().map(|s| s.id)),
             "ping_5m_ms": b.net.as_ref().and_then(|n| n.ping[1].map(|a| a.mean.round())), "wire_5m_ms": b.net.as_ref().and_then(|n| n.wire[1].map(|a| a.mean.round())),
