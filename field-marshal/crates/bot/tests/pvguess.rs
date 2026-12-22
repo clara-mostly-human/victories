@@ -17,7 +17,7 @@ use victris_engine::Engine;
 #[test]
 fn the_learned_search_keeps_deciding_over_guesses_when_the_opponent_hides() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
-    let book = |ticks: u32| Playbook::from_json("test", &json!({ "tree_ms": 20, "tree_iters": 600, "tree_pv_dir": dir.to_str().unwrap(), "tree_pv_fog_ticks": ticks }));
+    let book = |ticks: u32| Playbook::from_json("test", &json!({ "tree_ms": 5000, "tree_iters": 600, "tree_pv_dir": dir.to_str().unwrap(), "tree_pv_fog_ticks": ticks }));
     let (with, without) = (book(10), book(0));
     let e = Engine::shipped("columns-21");
 

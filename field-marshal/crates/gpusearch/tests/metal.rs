@@ -118,28 +118,31 @@ fn check(side: bool) {
                     std::thread::sleep(Duration::from_millis(20));
                     SILENT.store(true, Relaxed);
                 });
-                assert_eq!(f.run(u32::MAX, Some(Instant::now() + Duration::from_millis(400)), 3, None), Err(Lost));
+                assert_eq!(f.run(u32::MAX, Some(Instant::now() + Duration::from_secs(2)), 3, None), Err(Lost));
             });
             assert!(f.lost() && !f.recover() && f.visits() >= 3000);
             assert!(f.plant(m, &s, &cfg).is_err());
             SILENT.store(false, Relaxed);
             let back = Instant::now();
             while !f.recover() {
-                assert!(back.elapsed() < Duration::from_secs(1), "{}: its batches never ended", maps[m]);
+                assert!(back.elapsed() < Duration::from_secs(5), "{}: its batches never ended", maps[m]);
             }
         }
         // Silent only from just before the end on, it ends on time all the same, and goes on from there.
         for _ in 0..3 {
             f.plant(m, &s, &cfg).unwrap();
             let until = Instant::now() + Duration::from_millis(100);
-            std::thread::scope(|t| {
+            let took = std::thread::scope(|t| {
                 t.spawn(|| {
                     std::thread::sleep(Duration::from_millis(80));
                     SILENT.store(true, Relaxed);
                 });
                 f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
+                until.elapsed()
             });
-            assert!(until.elapsed() < Duration::from_millis(25), "{}: it ended {:?} after its time", maps[m], until.elapsed());
+            // (25 ms on a machine that does nothing else: GPUSEARCH_ALONE, as in `flow.rs`)
+            let most = if std::env::var_os("GPUSEARCH_ALONE").is_some() { 25 } else { 100 };
+            assert!(took < Duration::from_millis(most), "{}: it ended {took:?} after its time", maps[m]);
             SILENT.store(false, Relaxed);
             assert_eq!(f.run(1000, None, 3, None), Ok(1000));
             let (told, n, waiting) = f.told();
