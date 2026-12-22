@@ -4580,8 +4580,15 @@ fn main() {
                     let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules: &rules, games: &games }), kill: Default::default(), near, depth: r };
                     value(&mut c, s, r)
                 };
+                // (the same with nothing the GPU ever wrote)
+                let own_games = Cache::new(if num("--mill-check", 0.0) > 1.0 { 21 } else { 0 });
+                let proof = |e: &'static Engine, s: &State, x: usize, r: u32| {
+                    let (win, rules) = (Window::new(e), OneTick::new(e));
+                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules: &rules, games: &own_games }), kill: Default::default(), near: None, depth: r };
+                    value(&mut c, s, r)
+                };
                 let groups = |e: &Engine, s: &State, i: usize, r: u32| sooner_is_better(e, s, i, r) && pads_near(e, s, i, r, PadKind::Health) == 0;
-                let hooks = marshal::mill::Hooks { turns: &turns, turns_key: &turns_key, groups: &groups, shot: &shot_worth, last: &one, whole: &whole, lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
+                let hooks = marshal::mill::Hooks { turns: &turns, turns_key: &turns_key, groups: &groups, shot: &shot_worth, last: &one, whole: &whole, proof: (num("--mill-check", 0.0) > 1.0).then_some(&proof), lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
                 assert!(one_on && near_bits > 0, "--mills needs --one-bits and --near-bits");
                 let t0 = Instant::now();
                 let r = std::thread::scope(|scope| {

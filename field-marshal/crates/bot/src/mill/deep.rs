@@ -175,7 +175,7 @@ impl Asks {
 type From = (u32, [u32; 2]);
 
 /// What a position is worth to us: at least, at most, and about.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Worthy {
     lo: f64,
     hi: f64,
@@ -578,6 +578,35 @@ impl<'a> Mill<'a> {
         });
         self.to_duos.push(n | NEW);
     }
+    /// (MILL_DUMP=file: every worth and bound found, by key, to compare two runs)
+    fn write_down(&self, k: u32, lo: f64, hi: f64) {
+        type Out = Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>;
+        static TO: std::sync::OnceLock<Out> = std::sync::OnceLock::new();
+        let to = TO.get_or_init(|| std::env::var("MILL_DUMP").ok().map(|p| std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap()))));
+        if let Some(to) = to {
+            let q = &self.kids[k as usize];
+            use std::io::Write;
+            writeln!(to.lock().unwrap(), "{:032x} {:032x} {} {lo:.7} {hi:.7}", q.keys[0], q.keys[1], q.d).unwrap();
+        }
+    }
+    /// Works a game of two ticks out on the CPU: is its worth where the GPU says?
+    pub(super) fn prove_duo(&self, k: u32, (lo, hi): (f64, f64), d: &victris_gpu::duo::Done) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let (Some(proof), q) = (self.h.proof, &self.kids[k as usize]) else { return };
+        let (e, _, x, s) = self.see(q.from);
+        let v = proof(e, &s, x, 2);
+        let n = SEEN[0].fetch_add(1, Relaxed);
+        if v < lo - 2e-5 || v > hi + 2e-5 {
+            let bad = SEEN[1].fetch_add(1, Relaxed);
+            if bad < 20 {
+                eprintln!("DUO {n} ({bad} wrong before it): {v:.6} here, the GPU says {lo:.6} to {hi:.6}, asked {:?}, its turns {:x?}, seat {x}, from the pair {:x?}: {s:?}", goal(&q.asks), d.top, q.from.1);
+            }
+        }
+        if n % 50_000 == 49_999 {
+            eprintln!("{} games of two ticks looked at again, {} differ", n + 1, SEEN[1].load(Relaxed));
+        }
+    }
     /// What was asked first of a game of two ticks is settled. If more is asked of it, it begins
     /// again.
     pub(super) fn duo_bound(&mut self, n: u32, lo: f64, hi: f64, near: f64, top: [u32; 2]) {
@@ -592,6 +621,7 @@ impl<'a> Mill<'a> {
         }
         w.near = near.clamp(w.lo, w.hi);
         let (lo, hi) = (w.lo, w.hi);
+        self.write_down(k, lo, hi);
         let q = &mut self.kids[k as usize];
         q.top = top;
         let key = q.keys[0];
@@ -624,6 +654,9 @@ impl<'a> Mill<'a> {
         let (w, x, l) = self.gpu.node_of(n);
         self.duo_pages -= LastGpu::duo_needs(&l);
         let k = self.duo_of[n as usize];
+        if self.h.check {
+            eprintln!("BY LINES {:032x} known {:?} lists {l:?} asked {:?}", self.kids[k as usize].keys[0], self.known[k as usize], goal(&self.kids[k as usize].asks));
+        }
         let e = self.worlds.iter().find(|q| q.w == Some(w)).unwrap().e;
         self.alive -= 1;
         self.hold(n, e, w, x, 2, self.kids[k as usize].keys, l);
@@ -675,6 +708,7 @@ impl<'a> Mill<'a> {
 
     /// The worth of a position is known (and in the table).
     pub(super) fn kid_is(&mut self, k: u32, v: f64, top: Option<[u32; 2]>) {
+        self.write_down(k, v, v);
         let q = &mut self.kids[k as usize];
         self.known[k as usize] = Worthy::is(v);
         q.node = NONE;

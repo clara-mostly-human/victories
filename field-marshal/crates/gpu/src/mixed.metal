@@ -175,7 +175,9 @@ template <int K, typename N>
         can = can && hi(add(q, neg(from_lane(q, least)))) <= Near0<N>::tie;
         uint first = simd_min(can ? (uint)basis[lane < (uint)K ? lane : 0] : NONE32);
         uint lv = simd_min(can && (uint)basis[lane < (uint)K ? lane : 0] == first ? lane : NONE32);
-        if ((int)lane <= a) r.col[lane] = t[lane * W + en];
+        if ((int)lane < a) r.col[lane] = t[lane * W + en];
+        // (with 32 rows the last one has no lane of its own)
+        if (lane == 0) r.col[a] = t[a * W + en];
         all_see();
         N p = r.col[lv];
         for (int j = (int)lane; j < w; j += 32) {
@@ -205,16 +207,17 @@ template <int K, typename N>
     N sx = num<N>(-1), sy = num<N>(-1);
     for (int i = 0; i < a; i++) sx = add(sx, x[i]);
     for (int j = 0; j < b; j++) sy = add(sy, y[j]);
-    bool bad = fabs(hi(sx)) > Near0<N>::odds || fabs(hi(sy)) > Near0<N>::odds;
+    // (put so that what is no number is bad)
+    bool bad = !(fabs(hi(sx)) <= Near0<N>::odds) || !(fabs(hi(sy)) <= Near0<N>::odds);
     if ((int)lane < b) {
         N s = neg(v);
         for (int i = 0; i < a; i++) s = add(s, mul(x[i], m[i * b + (int)lane]));
-        bad = bad || hi(s) < -Near0<N>::out;
+        bad = bad || !(hi(s) >= -Near0<N>::out);
     }
     if ((int)lane < a) {
         N s = neg(v);
         for (int j = 0; j < b; j++) s = add(s, mul(y[j], m[(int)lane * b + j]));
-        bad = bad || hi(s) > Near0<N>::out;
+        bad = bad || !(hi(s) <= Near0<N>::out);
     }
     return !simd_any(bad);
 }

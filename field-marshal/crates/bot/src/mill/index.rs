@@ -127,7 +127,8 @@ mod tests {
             if k % 3 > 0 {
                 let gone = all.swap_remove(z as usize % all.len());
                 let i = b.remove(&gone).unwrap();
-                a.remove(gone, i + 1);
+                // (a number that is not there)
+                a.remove(gone, i + 1_000_000);
                 a.remove(gone, i);
                 assert_eq!(a.get(gone, |q| q == i), None);
             }

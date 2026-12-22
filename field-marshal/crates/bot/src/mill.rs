@@ -92,6 +92,9 @@ pub struct Hooks<'a> {
     /// a last tick, and a longer game, worked out on the CPU
     pub last: &'a (dyn Fn(&'static Engine, &State, usize) -> Worth + Sync),
     pub whole: &'a (dyn Fn(&'static Engine, &State, usize, u32) -> f64 + Sync),
+    /// the same with nothing the GPU wrote: every game of two ticks is worked out once more with
+    /// it, and what differs is told (`--mill-check 2`)
+    pub proof: Option<&'a (dyn Fn(&'static Engine, &State, usize, u32) -> f64 + Sync)>,
     /// a game's worth and both sides' odds
     pub lp: fn(&[f64], usize, usize) -> (f64, Vec<f64>, Vec<f64>),
     /// the worths found so far, by every thread: of last ticks, and of longer games
@@ -779,6 +782,9 @@ impl<'a> Mill<'a> {
             self.n.nodes += 1;
             self.n.duos += 1;
             self.best[2] = d.top;
+            if self.h.proof.is_some() {
+                self.prove_duo(self.duo_of[d.node() as usize], d.bound().unwrap_or((v, v)), &d);
+            }
             if let Some((lo, hi)) = d.bound() {
                 self.duo_bound(d.node(), lo, hi, v, d.top);
                 continue;
@@ -874,8 +880,8 @@ impl<'a> Mill<'a> {
         for (u, v) in deep {
             self.put_worth(u, v);
         }
-        let misses: Vec<Miss> = self.gpu.lines_back(s, cells, self.p.misses).misses.to_vec();
-        for q in misses.iter().zip(0..).filter(|m| m.0.rep == m.1).map(|m| m.0) {
+        let back = self.gpu.lines_back(s, cells, self.p.misses);
+        for q in back.misses.iter().zip(0..).filter(|m| m.0.rep == m.1).map(|m| m.0) {
             self.n.ones += (q.what != OPEN) as u64;
             match (q.what, q.val) {
                 (BACK, 0x2000) => self.n.left[0] += 1,
