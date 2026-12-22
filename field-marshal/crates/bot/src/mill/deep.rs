@@ -503,6 +503,11 @@ impl<'a> Mill<'a> {
                 continue;
             }
             let (d, s) = (q.d, self.see(from));
+            if self.by_hold(k, &s) {
+                self.kids[k as usize].queued = false;
+                self.let_go(k);
+                continue;
+            }
             if self.ask_lists(&s, d) {
                 self.open_long(k, &s);
             } else {
@@ -1677,6 +1682,24 @@ impl<'a> Mill<'a> {
                 if sum <= good {
                     if self.p.prove && known.is_some_and(|y| y.floor > sum + 1e-5) {
                         eprintln!("PATHS d {} side {z} at {:x}: a shot of move {b} comes to {:.6} at least, {sum:.6} by another's tiles; good {good:.6}, {:?}\n {:?} of {:?}", q.d, q.key(self) as u32, known.unwrap().floor, q.st, RawTurn::unpack(info.codes[first as usize + i]), mix.iter().map(|m| (RawTurn::unpack(q.turn(1 - z, m.0)), m.1)).collect::<Vec<_>>());
+                    }
+                    if let (true, Some(proof)) = (self.p.sure, self.h.proof) {
+                        // (is that so for each line, worked out on the CPU?)
+                        for (j, (l, _)) in mix.iter().enumerate() {
+                            let t = first + i as u32;
+                            let s = self.after_body(q, 1 - z, *l, t);
+                            let c = s.fighters[q.x].hp.max(0) - s.fighters[1 - q.x].hp.max(0) - q.st.fighters[q.x].hp.max(0) + q.st.fighters[1 - q.x].hp.max(0);
+                            let v = proof(q.e, &s, q.x, q.d - 1) + c as f64;
+                            let v = if z == 0 { v } else { -v };
+                            if v > each[j] + 1e-4 {
+                                let by = proofs[j].iter().filter(|p| p.1.most <= each[j] + 1e-9 && p.1.most < vals[i * mix.len() + j]).map(|p| {
+                                    let w = &rests[j].as_ref().unwrap().0[p.0];
+                                    (RawTurn::unpack(info.codes[first as usize + p.0]), p.1.most, p.1.from, p.1.on, w.on, w.fires())
+                                }).next();
+                                let r = &rests[j].as_ref().unwrap();
+                                eprintln!("SURE d {} side {z} line {:?}: shot {:?} comes to {v:.5}, said {:.5} (by its own {:.5}); its way {:x?} fires {}, bare {:.5} from {:?} on {:x?}\n by {by:x?}\n calm {:?} {:?}", q.d, RawTurn::unpack(q.turn(1 - z, *l)), RawTurn::unpack(info.codes[t as usize]), each[j], vals[i * mix.len() + j], r.0[i].on, r.0[i].fires(), r.1.most, r.1.from, r.1.on, q.calm, q.st);
+                            }
+                        }
                     }
                     most = most.max(sum);
                     by_path += 1;

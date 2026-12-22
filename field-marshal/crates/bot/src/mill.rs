@@ -13,6 +13,7 @@
 mod deep;
 mod desk;
 mod group;
+mod holds;
 mod index;
 mod shelves;
 mod trios;
@@ -75,6 +76,8 @@ pub struct Plan {
     pub trust: f64,
     /// the shots a group rules out are looked at all the same, and what does not fit is told
     pub prove: bool,
+    /// a shot settled by another's tiles is worked out on the CPU too
+    pub sure: bool,
     /// games of two ticks are worked out only as far as it takes, too
     pub caps: bool,
     /// left-out turns a longer game asks about at first
@@ -84,6 +87,8 @@ pub struct Plan {
     /// shots are settled by the tiles their move's answer rests on, and a group with so many left or
     /// fewer is asked for one by one; 0: they are not
     pub tiles: u32,
+    /// what is known of one position is used in those that are no better for the side it holds down
+    pub holds: bool,
     /// tells what was asked for of every longer game
     pub roots: bool,
     /// ticks of the longest solve
@@ -116,6 +121,8 @@ pub struct Hooks<'a> {
     /// is one hit fewer never better for a side: the other lives through it all, or the side gets to no health pad
     /// (else a hit may end the game before it is healed)
     pub calm: &'a (dyn Fn(&Engine, &State, usize, u32) -> bool + Sync),
+    /// the health pads a seat can get to in so many ticks
+    pub pads: &'a (dyn Fn(&Engine, &State, usize, u32) -> i32 + Sync),
     /// a last tick, and a longer game, worked out on the CPU
     pub last: &'a (dyn Fn(&'static Engine, &State, usize) -> Worth + Sync),
     pub whole: &'a (dyn Fn(&'static Engine, &State, usize, u32) -> f64 + Sync),
@@ -187,6 +194,8 @@ pub struct Report {
     /// shots of longer games settled by the tiles their move's answer rests on; answers with such tiles, those that
     /// lack them for one of the moves, and where they are of a weaker answer; those of games of three ticks, and without
     pub settled: u64,
+    /// longer games asked for, by their ticks: those nothing was known of from others, and those something was
+    pub holds: [[u64; 2]; 8],
     pub whys: [u64; 5],
     /// shots settled by another of the same path, times that one waited for such a one, and that they then went on
     /// each for itself
@@ -277,6 +286,7 @@ impl Report {
         (0..8).for_each(|k| self.trios_hard[k] += o.trios_hard[k]);
         self.trios_there += o.trios_there;
         self.settled += o.settled;
+        (0..8).for_each(|k| (0..2).for_each(|i| self.holds[k][i] += o.holds[k][i]));
         self.whys.iter_mut().zip(o.whys).for_each(|(a, b)| *a += b);
         self.few_lines.iter_mut().zip(o.few_lines).for_each(|(a, b)| *a += b);
         self.paths.iter_mut().zip(o.paths).for_each(|(a, b)| *a += b);
@@ -524,6 +534,7 @@ struct Mill<'a> {
     /// what the answers of games of three and more ticks rest on
     whys: whys::Whys,
     why_not: [u64; 8],
+    holds: holds::Holds,
     n: Report,
     list: Vec<RawTurn>,
     sum: Vec<f64>,
@@ -546,7 +557,7 @@ impl<'a> Mill<'a> {
         }
         let nodes = born.iter().map(|_| None).collect();
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], whys: whys::Whys::new(if p.tiles > 0 { WHYS } else { 1 }), why_not: [0; 8], n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], whys: whys::Whys::new(if p.tiles > 0 { WHYS } else { 1 }), why_not: [0; 8], holds: Default::default(), n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {

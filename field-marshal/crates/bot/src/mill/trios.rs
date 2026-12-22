@@ -190,13 +190,20 @@ impl Mill<'_> {
     /// What its answer rests on is written down.
     fn trio_why(&mut self, id: u32, y: &victris_gpu::trio::Why3) {
         let t = self.trios[id as usize].as_ref().unwrap();
-        let (key, (_, w, x, s)) = (self.kids[t.k as usize].keys[0], *t.s);
+        let (key, seen) = (self.kids[t.k as usize].keys[0], *t.s);
+        let (_, w, x, s) = seen;
+        let stand = self.p.holds.then(|| self.stand(&seen, 3));
         for (z, v) in [y.hi, y.lo.map(|v| -v)].into_iter().enumerate() {
             let most = v[0] as f64 + v[1] as f64;
             if most < 500.0 {
                 self.n.whys[3 + y.on[z].contains(&!0) as usize] += 1;
                 self.why_not[(0..3).map(|t| ((y.on[z][t] == !0) as usize) << t).sum::<usize>()] += 1;
                 self.tiles_of(key, z, w, &s, x, 3, most, &y.on[z]);
+                if let Some(q) = &stand {
+                    let mut on = [!0; super::whys::LONG];
+                    on[..3].copy_from_slice(&y.on[z]);
+                    self.hold_put(q, z, most, &on);
+                }
             }
         }
     }

@@ -295,6 +295,10 @@ impl Mill<'_> {
         }
         self.n.whys[0] += 1;
         self.tiles_of(q.key(self), z, q.w, &q.st, q.x, q.d, most, &all);
+        if self.p.holds {
+            let stand = self.stand(&(q.e, q.w, q.x, q.st), q.d);
+            self.hold_put(&stand, z, most, &all);
+        }
     }
     /// The same with the tiles as they are on the map.
     #[allow(clippy::too_many_arguments)]
