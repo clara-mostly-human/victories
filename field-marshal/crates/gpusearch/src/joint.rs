@@ -118,6 +118,8 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.flow.apart(self.part, self.how.grain);
         let (w, f) = (self.waves.at_root(), self.flow.root_at() as u32);
         self.shared.push(Shared { w, f, at: Default::default(), turns: Default::default(), all: (0, 0.0), on: false, up: None });
+        // (before the core's first line: it is to pick from the waves' list, and what it counts there stays. A wave that is out changes no list)
+        self.begin(0);
         Ok(())
     }
 
