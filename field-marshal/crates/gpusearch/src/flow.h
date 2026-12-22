@@ -52,6 +52,7 @@ struct FlowHow {
     uint depth, most;     // most: lines waiting at once
     uint kids;            // pairs of turns worked out ahead, a position that a line waited for
     uint walkers;         // lines on their way down at once
+    uint together;        // lines that start at once and go down level by level, those at one position together; 0: `walkers`, by turns
     uint again;           // how often a line that was stopped goes on from there when answers have come, before it is given up
     uint max_nodes, max_acts;
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
@@ -164,13 +165,17 @@ static inline uint flow_look(const Flow& f, const FlowKid* b, uint node, uint pa
     return BUCKET;
 #endif
 }
-// the child's place in the table, NULL: none
-static inline FlowKid* flow_next(const Flow& f, uint node, uint pair) {
+// the child's place in the table, NULL: none, and `room` is the place for it
+static inline FlowKid* flow_next(const Flow& f, uint node, uint pair, FlowKid*& room) {
     FlowKid* b = flow_home(f, node);
     for (uint h = key_of(node, pair);; h++) {
         uint k = flow_look(f, b, node, pair);
         if (k < BUCKET) return b + k;
-        if (flow_free(f, b[BUCKET - 1])) return NULL;  // (a bucket fills from the front)
+        if (flow_free(f, b[BUCKET - 1])) {  // (a bucket fills from the front)
+            for (k = BUCKET - 1; k > 0 && flow_free(f, b[k - 1]);) k--;
+            room = b + k;
+            return NULL;
+        }
         b = f.table + (size_t)(h & (f.buckets - 1)) * BUCKET;
     }
 }
@@ -196,14 +201,14 @@ static void flow_forget(Flow& f) {
         f.round = 1;
     }
 }
-static uint flow_new(Flow& f, uint from, uint pair) {
+// `k`: the place in the table that `flow_next` found for it
+static uint flow_new(Flow& f, uint from, uint pair, FlowKid* k) {
     uint id = f.n_nodes++;
     GNode& d = f.nodes[id];
     memset((void*)&d, 0, sizeof d);
     d.parent = from;
     d.pair = pair;
     if (from != NONE) {
-        FlowKid* k = flow_kid(f, from, pair, true);
         *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24, (pair & 0xffff) << 24}};
         d.spare = (uint)(k - f.table);
         f.asks.push_back({id, from, {f.acts[f.nodes[from].acts[0] + (pair >> 16)].code, f.acts[f.nodes[from].acts[1] + (pair & 0xffff)].code}});
@@ -277,10 +282,10 @@ static uint flow_reply(Flow& f) {
 // from the position `node` by the pair of turns that the line has taken there
 static inline int flow_follow(Flow& f, uint slot, uint node, uint pair, float& v) {
     FlowLine& l = f.lines[slot];
-    FlowKid* k = flow_next(f, node, pair);
+    FlowKid *room = NULL, *k = flow_next(f, node, pair, room);
     if (k == NULL) {
         if (flow_full(f)) return L_FULL;
-        uint to = flow_new(f, node, pair);
+        uint to = flow_new(f, node, pair, room);
         f.told.asked++;
         f.nodes[to].place = slot + 1;
         return L_WAITS;
@@ -387,9 +392,238 @@ static void flow_end(Flow& f, uint slot, int how, float v) {
         f.waiting++;
     }
 }
+// Lines at one position, that pick their turns there one after another: its lists are read and worked out once.
+struct FlowGroup { uint node, acts[2], from, n; };  // its lines: `n` from place `from` on
+#define TOGETHER 32
+struct FlowLevel {
+    FlowGroup group[TOGETHER];
+    uint slot[TOGETHER], groups, slots;
+    void add(uint node, uint acts0, uint acts1, uint n) {
+        group[groups++] = {node, {acts0, acts1}, slots, n};
+    }
+};
+// a list as its picks need it: the average of each turn (a pick counts with it, so it stays) and its part of the share's bonus
+struct FlowSide {
+    float q[TURNS_MAX + ROOT_ROOM], r[TURNS_MAX + ROOT_ROOM];
+    GAct* a;
+    uint len, hi, have;
+    float unseen;
+    // eight more
+    void more() {
+#ifdef __ARM_NEON
+        for (uint x = 0; x < 2; x++) {
+            float32x4x4_t v = vld4q_f32((const float*)(a + have + 4 * x));
+            float32x4_t n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.val[2]));
+            vst1q_f32(q + have + 4 * x, vbslq_f32(vcgtq_f32(n, vdupq_n_f32(0.0f)), vdivq_f32(v.val[3], n), vdupq_n_f32(unseen)));
+            vst1q_f32(r + have + 4 * x, vdivq_f32(v.val[1], vaddq_f32(vdupq_n_f32(1.0f), n)));
+        }
+#else
+        for (uint k = have; k < have + 8 && k < len; k++) {
+            float n = (float)a[k].n;
+            q[k] = a[k].n > 0 ? a[k].w / n : unseen;
+            r[k] = a[k].prior / (1.0f + n);
+        }
+#endif
+        have += 8;
+        for (uint k = len; k < have; k++) q[k] = -1e30f, r[k] = 0.0f;
+    }
+    void open(GAct* list, uint length, uint tried, float un) {
+        a = list; len = length; hi = tried; unseen = un; have = 0;
+        // (as in `flow_best`: no untried turn but the first can win)
+        do more(); while (have < len && have <= hi);
+    }
+    uint best(float c) const {
+#ifdef __ARM_NEON
+        float32x4_t top = vdupq_n_f32(-2e30f);
+        uint32x4_t at = vdupq_n_u32(0), i = {0, 1, 2, 3}, four = vdupq_n_u32(4);
+        for (uint k = 0; k < have; k += 4) {
+            float32x4_t u = vfmaq_n_f32(vld1q_f32(q + k), vld1q_f32(r + k), c);
+            uint32x4_t up = vcgtq_f32(u, top);
+            top = vbslq_f32(up, u, top);
+            at = vbslq_u32(up, i, at);
+            i = vaddq_u32(i, four);
+        }
+        return vminvq_u32(vorrq_u32(at, vmvnq_u32(vceqq_f32(top, vdupq_n_f32(vmaxvq_f32(top))))));
+#else
+        uint at = 0;
+        for (uint k = 1; k < have; k++)
+            if (q[k] + c * r[k] > q[at] + c * r[at]) at = k;
+        return at;
+#endif
+    }
+    // turn `i` is picked once more
+    void pick(uint i) {
+        GAct& t = a[i];
+        t.n++;
+        t.w += q[i];
+        r[i] = t.prior / (float)(1 + t.n);
+        if (i >= hi) {
+            hi = i + 1;
+            if (have <= hi && have < len) more();
+        }
+    }
+};
+static void flow_out(Flow& f, uint slot, const FlowGroup& g, int how, float v) {
+    FlowLine& l = f.lines[slot];
+    l.node = g.node;
+    l.acts[0] = g.acts[0];
+    l.acts[1] = g.acts[1];
+    f.walking--;
+    flow_end(f, slot, how, v);
+}
+// one position on for the lines of a group (two or more), as `flow_there`, `flow_on` and `flow_follow` do for one
+static void flow_share(Flow& f, const FlowGroup& g, const uint* slot, FlowLevel& next) {
+    GNode& d = f.nodes[g.node];
+    uint k = 0, m = g.n, len = f.lines[slot[0]].len;
+    if (len > 0 && d.q == N_READY) {
+        if (f.H.kids > 0) f.kids.push_back({g.node, 0});
+        d.q = N_SEEN;
+        flow_out(f, slot[k++], g, L_DONE, d.v);
+    }
+    if (len >= f.H.depth)
+        while (k < m) flow_out(f, slot[k++], g, L_DONE, d.v);
+    if (g.node != f.root && d.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(d.n - d.weave)))
+        while (k < m) flow_out(f, slot[k++], g, L_FULL, 0.0f);
+    if (k == m) return;
+    slot += k;
+    m -= k;
+    FlowSide A, B;
+    A.open(f.acts + g.acts[0], d.len & 0xffff, d.hi[0], d.v - f.H.fpu);
+    B.open(f.acts + g.acts[1], d.len >> 16, d.hi[1], -d.v - f.H.fpu);
+    bool given = f.first >= 0 && g.node == f.root;
+    uint n = d.n, pairs[TOGETHER], many[TOGETHER], of[TOGETHER], kinds = 0;
+    float w = d.w;
+    for (k = 0; k < m; k++) {
+        float c = f.H.c * sqrtf((float)(n > 0 ? n : 1));
+        uint i, j;
+        if (given) {
+            i = f.first == 0 ? f.first_turn : flow_reply(f);
+            j = f.first == 0 ? flow_reply(f) : f.first_turn;
+            while (A.have <= i) A.more();
+            while (B.have <= j) B.more();
+        } else {
+            i = A.best(c);
+            j = B.best(c);
+        }
+        uint pair = i << 16 | j;
+        FlowLine& l = f.lines[slot[k]];
+        l.step[l.len++] = {g.node, pair, A.q[i], B.q[j]};
+        n++;
+        w += A.q[i];
+        A.pick(i);
+        B.pick(j);
+        uint x = 0;
+        while (x < kinds && pairs[x] != pair) x++;
+        if (x == kinds) {
+            pairs[kinds] = pair;
+            many[kinds++] = 0;
+        }
+        many[x]++;
+        of[k] = x;
+    }
+    d.n = n;
+    d.w = w;
+    d.hi[0] = A.hi;
+    d.hi[1] = B.hi;
+    f.told.levels += m;
+    for (uint x = 0; x < kinds; x++) {
+        // the lines that took this pair, in the order in which they did
+        uint mine[TOGETHER], c = 0;
+        for (k = 0; c < many[x]; k++)
+            if (of[k] == x) mine[c++] = slot[k];
+        FlowKid *room = NULL, *t = flow_next(f, g.node, pairs[x], room);
+        if (t != NULL && ((t->acts[0] & 0xffffff) != 0 || (t->acts[1] & 0xffffff) != 0)) {
+            uint to = t->id - 1, a0 = (t->acts[0] & 0xffffff) * LIST_STEP, a1 = (t->acts[1] & 0xffffff) * LIST_STEP;
+            fetch(f.nodes + to);
+            fetch_line(f.acts + a0);
+            fetch_line(f.acts + a1);
+            fetch_line(flow_home(f, to));
+            next.add(to, a0, a1, c);
+            for (uint y = 0; y < c; y++) next.slot[next.slots++] = mine[y];
+            continue;
+        }
+        uint y = 0;
+        if (t == NULL) {
+            if (!flow_full(f)) {
+                uint to = flow_new(f, g.node, pairs[x], room);
+                f.told.asked++;
+                f.nodes[to].place = mine[0] + 1;
+                flow_out(f, mine[y++], g, L_WAITS, 0.0f);
+            }
+        } else if (GNode& u = f.nodes[t->id - 1]; u.q != N_AWAY) {
+            u.q = N_SEEN;
+            while (y < c) flow_out(f, mine[y++], g, L_DONE, u.v);
+        } else if (u.place == 0) {
+            u.place = mine[0] + 1;
+            flow_out(f, mine[y++], g, L_WAITS, 0.0f);
+        }
+        while (y < c) flow_out(f, mine[y++], g, L_FULL, 0.0f);
+    }
+}
+// `together` lines from the top to their end, or as many as may start. Returns how many went down
+static int flow_down(Flow& f) {
+    FlowLevel level[2];
+    FlowLevel *now = &level[0], *next = &level[1];
+    now->groups = now->slots = 0;
+    uint most = std::min(f.H.together, (uint)TOGETHER), n = 0, top = 0;
+    // (those that go on from where they were stopped come first, each by itself)
+    while (n < most && flow_begin(f)) n++;
+    for (uint slot : f.walk) {
+        const FlowLine& l = f.lines[slot];
+        if (l.len == 0) {
+            top++;
+            continue;
+        }
+        now->add(l.node, l.acts[0], l.acts[1], 1);
+        now->slot[now->slots++] = slot;
+    }
+    if (top > 0) {
+        now->add(f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1], top);
+        for (uint slot : f.walk)
+            if (f.lines[slot].len == 0) now->slot[now->slots++] = slot;
+    }
+    f.walk.clear();
+    while (now->groups > 0) {
+        next->groups = next->slots = 0;
+        for (uint x = 0; x < now->groups; x++) {
+            const FlowGroup& g = now->group[x];
+            if (g.n > 1) {
+                flow_share(f, g, now->slot + g.from, *next);
+                continue;
+            }
+            uint slot = now->slot[g.from];
+            FlowLine& l = f.lines[slot];
+            float v = 0.0f;
+            int how = L_ON;
+            l.node = g.node;
+            l.acts[0] = g.acts[0];
+            l.acts[1] = g.acts[1];
+            if (l.held) {
+                l.held = 0;
+                how = flow_follow(f, slot, l.node, l.step[l.len - 1].pair, v);
+            } else {
+                if (l.len > 0) how = flow_there(f, slot, v);
+                if (how == L_ON) how = flow_on(f, slot, v);
+            }
+            if (how == L_ON) {
+                next->add(l.node, l.acts[0], l.acts[1], 1);
+                next->slot[next->slots++] = slot;
+                continue;
+            }
+            f.walking--;
+            flow_end(f, slot, how, v);
+        }
+        std::swap(now, next);
+    }
+    return (int)n;
+}
 // lines until `lines` have gone down or nothing can be done before the next answers. Returns how many went down
 static int flow_walk(Flow& f, int lines) {
     int ended = 0;
+    if (f.H.together > 1 && f.walk.empty()) {
+        for (int n; ended < lines && (n = flow_down(f)) > 0;) ended += n;
+        return ended;
+    }
     while (ended < lines) {
         while (f.walk.size() < f.H.walkers && flow_begin(f)) {}
         if (f.walk.empty()) break;
@@ -702,8 +936,9 @@ static uint flow_batch(Flow& f, GAsk* out, uint most) {
         if (!flow_wanted(f, d)) continue;
         for (uint r = 0; r < f.H.kids && r < 6 && f.asks.size() < most && !flow_full(f); r++) {
             uint pair = order[r];
-            if ((pair >> 16) >= (d.len & 0xffff) || (pair & 0xffff) >= (d.len >> 16) || flow_kid(f, k.first, pair, false) != NULL) continue;
-            flow_new(f, k.first, pair);
+            FlowKid* room = NULL;
+            if ((pair >> 16) >= (d.len & 0xffff) || (pair & 0xffff) >= (d.len >> 16) || flow_next(f, k.first, pair, room) != NULL) continue;
+            flow_new(f, k.first, pair, room);
             f.told.ahead++;
         }
     }

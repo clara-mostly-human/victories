@@ -4,7 +4,9 @@
 //! WAYS, one after the other on the same ticks, with commas between: how many batches are out at once,
 //! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0).
-//! As in 2,3k3,3x1w2048. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! `f` the least positions of a batch while the core has other lines to walk (1), `t` lines that go down
+//! together (0) and `a` how often a line that was stopped goes on from there (0). As in 2,3k3,3x1w2048f512t16.
+//! GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
@@ -14,19 +16,32 @@ use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::Tables;
 
+/// instructions and processor cycles of this thread so far (0 where nobody counts them)
+fn work() -> [u64; 2] {
+    let mut b = [0u64; 2];
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn thread_selfcounts(kind: u32, to: *mut u64, size: usize) -> i32;
+        }
+        unsafe { thread_selfcounts(1, b.as_mut_ptr(), 16) };
+    }
+    b
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 3])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 6])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0];
+        let mut v = [1.0, 1024.0, 0.0, 1.0, 0.0, 0.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwx".find(c));
+            what = p.chars().last().and_then(|c| "kwxfta".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
@@ -51,17 +66,20 @@ fn main() {
         f.ahead_of(set[0] as u32);
         f.under_way(set[1] as u32);
         f.least = set[2];
+        f.few = set[3] as u32;
+        f.go_down(set[4] as u32, set[5] as u32);
         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
         let mut rng = Rng::new(9);
         let mut s = e.new_match(3);
         let mut last = None;
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
-        let mut sum = [0f64; 9];
+        // (and turns picked, cycles of the core)
+        let mut sum = [0f64; 12];
         let (mut late, mut moved) = (0f64, (0, 0f64));
         for t in 0..ticks {
             let begun = Instant::now();
             let kept = last.is_some_and(|old| f.advance_to(e, &old, &s, &cfg));
-            let (was, idle) = if kept { ((f.batches, f.worked, f.told().0.walks), f.idle) } else { ((0, 0, 0), 0.0) };
+            let (was, idle) = if kept { ((f.batches, f.worked, f.told().0.walks, f.told().0.levels), f.idle) } else { ((0, 0, 0, 0), 0.0) };
             if kept {
                 f.aim(&s, &cfg);
             } else {
@@ -69,7 +87,9 @@ fn main() {
                 f.plant(m, &s, &cfg).unwrap();
             }
             let had = if kept { f.visits() } else { 0 };
+            let c = work();
             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: &s })).unwrap();
+            let c = [0, 1].map(|x| work()[x] - c[x]);
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             late = late.max(over);
             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
@@ -83,7 +103,7 @@ fn main() {
                 if t % 8 == 7 { drawn } else { best }.map_or(RawTurn::IDLE, |a| a.0)
             });
             let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap().unwrap_or(0);
-            for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64]) {
+            for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64, (f.told().0.levels - was.3) as f64, c[1] as f64, c[0] as f64]) {
                 *s += v / ticks as f64;
             }
             last = Some(s);
@@ -94,8 +114,8 @@ fn main() {
         }
         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
         println!(
-            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
-            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks and {:.2} turns picked a line, {:.0} cycles of the core and {:.0} instructions, and it waits {:.0}% of the time; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[9] / sum[0].max(1.0), sum[10] / sum[0].max(1.0), sum[11] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
         f.moved = (0, 0.0);
     }

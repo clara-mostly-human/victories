@@ -29,6 +29,9 @@ pub struct FlowHow {
     pub kids: u32,
     /// lines on their way down at once, so that one goes on while another waits for memory
     pub walkers: u32,
+    /// lines that start at once and go down level by level: those at one position read its lists once and
+    /// pick there one after another. At most 32; 0: `walkers` lines by turns, each by itself
+    pub together: u32,
     /// how often a line that was stopped goes on from there when answers have come, before it is given up
     pub again: u32,
     /// positions and turns the store has room for
@@ -43,7 +46,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, again: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, together: 0, again: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
     }
 }
 
@@ -104,6 +107,7 @@ extern "C" {
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_down(f: *mut c_void, together: u32, again: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
@@ -322,6 +326,11 @@ impl<C: Chip> Flow<C> {
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {
         unsafe { gs_flow_kids(self.f, kids) };
+    }
+    /// How many lines go down together, and how often one that was stopped goes on (`FlowHow`), from now on.
+    pub fn go_down(&mut self, together: u32, again: u32) {
+        (self.how.together, self.how.again) = (together, again);
+        unsafe { gs_flow_down(self.f, together, again) };
     }
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {

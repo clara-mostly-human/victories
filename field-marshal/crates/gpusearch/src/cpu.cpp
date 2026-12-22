@@ -93,7 +93,7 @@ void gs_flow_plant(Flow* f) {
     f->room.clear(); f->ghosts.clear(); f->back.clear(); f->backs = 0; f->asks.clear(); f->kids.clear();
     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
     f->told = FlowTold{};
-    flow_new(*f, NONE, 0);
+    flow_new(*f, NONE, 0, NULL);
 }
 // lines until `lines` have gone down or there is nothing to do before the next answers; returns how many went down
 int gs_flow_walk(Flow* f, int lines) { return flow_walk(*f, lines); }
@@ -108,6 +108,8 @@ void gs_flow_finish(Flow* f) {
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
+// lines that go down together, and how often one that was stopped goes on (`FlowHow`)
+void gs_flow_down(Flow* f, unsigned together, unsigned again) { f->H.together = together; f->H.again = again; }
 // pairs of turns worked out ahead, a position that a line waited for
 void gs_flow_kids(Flow* f, unsigned kids) { f->H.kids = kids; }
 // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
