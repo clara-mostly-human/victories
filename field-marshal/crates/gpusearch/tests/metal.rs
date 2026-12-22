@@ -42,7 +42,7 @@ fn check(side: bool) {
         let mut s = e.new_match(5);
         let (mut looked, mut ends, mut worst) = (0, 0, [0f32; 2]);
         for turn in 0..6 {
-            let cfg = PvConfig { corner: [2, 1], blind: [true, false], ..PvConfig::default() };
+            let cfg = PvConfig { corner: [3, 1], blind: [true, false], ..PvConfig::default() };
             f.joining(0);
             f.plant(m, &s, &cfg).unwrap();
             f.least = [0.0, 1.0][turn / 2 % 2];

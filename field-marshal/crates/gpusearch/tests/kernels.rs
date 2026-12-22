@@ -15,7 +15,7 @@ fn as_the_engine(map: &str) {
     let (rows, first) = (t.rows(&net), &net.w[net.layout().t1..]);
     let mut rng = Rng::new(77);
     let (mut buf, mut p, mut x) = (Vec::new(), Pass::default(), Inputs::default());
-    let (mut ticks, mut shots, mut blasts) = (0, 0, 0);
+    let (mut ticks, mut shots, mut blasts, mut thrown, mut fewer) = (0, 0, 0, 0, Vec::new());
     for g in 0..60 {
         let mut s = e.new_match(g as i64);
         // most games start in the middle: any tiles, hp and tick
@@ -37,7 +37,7 @@ fn as_the_engine(map: &str) {
         }
         // what may be aimed at out of sight, and how much of the shots past corners
         let blind = [[Some([rng.below(21) as i32, rng.below(21) as i32]), if g % 2 == 0 { Some(s.fighters[0].pos) } else { None }, None], [None; 3]];
-        let corner = [(g % 3) as u8, 2];
+        let corner = [(g % 4) as u8, 3 - (g % 2) as u8];
         let aims = GAims::new(&blind, corner);
         let bold = rng.unit();
         while s.result.is_none() {
@@ -75,6 +75,10 @@ fn as_the_engine(map: &str) {
                 out[f * OUT] = p.g;
                 out[f * OUT + 1..][..CLASSES].copy_from_slice(&p.logits);
                 turns_full(&e, &s, f, &blind[f], corner[f], &mut buf);
+                if corner[f] > 2 {
+                    turns_full(&e, &s, f, &blind[f], 2, &mut fewer);
+                    thrown += buf.len() - fewer.len();
+                }
                 let attacks: Vec<RawTurn> = buf.iter().filter(|t| t.attack != RawTurn::IDLE.attack).copied().collect();
                 pair[f] = if !attacks.is_empty() && rng.unit() < bold { attacks[rng.below(attacks.len())] } else { buf[rng.below(buf.len())] };
                 lists.push(buf.clone());
@@ -105,7 +109,8 @@ fn as_the_engine(map: &str) {
             blasts = blasts.max(s.n_areas);
         }
     }
-    println!("{map}: {ticks} ticks, up to {shots} shots and {blasts} blasts in the air");
+    println!("{map}: {ticks} ticks, up to {shots} shots and {blasts} blasts in the air; {thrown} times a throw at a fighter out of sight on offer");
+    assert!(thrown > 200 || map == "arena-21", "{map}: a throw at a fighter out of sight was on offer only {thrown} times");
     assert!(ticks > 2000 && shots >= 3 && blasts >= 1, "{map}: {ticks} ticks, {shots} shots, {blasts} blasts are too few to show much");
 }
 

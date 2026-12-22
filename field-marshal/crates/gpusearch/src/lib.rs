@@ -139,7 +139,7 @@ impl Tables {
             let (mut p, mut n) = (at(i), 0);
             while n < 15 && !m.step_blocked(p, d) { (p, n) = ([p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]], n + 1); }
             b | n << (4 * d)
-        })).collect();
+        })).chain((0..w * h).map(|i| m.blasts_round(at(i)).iter().enumerate().fold(0, |b, (k, r)| b | (r.1 as u32) << (4 * k)))).collect();
         let mut los = vec![0u8; w * h * 17 * 17];
         for i in 0..w * h {
             for k in 0..17 * 17 {

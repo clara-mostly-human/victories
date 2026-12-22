@@ -400,6 +400,13 @@ pub struct Playbook {
     /// whoever has the shots past a corner. On columns-21 and pillars-21 that covers most of the
     /// tiles within sight radius that no straight ray reaches.
     pub tree_pv_wall_shots: bool,
+    /// With the shots off a wall: a frost burst at a fighter out of sight is on offer too, at its
+    /// tile where a step brings that into view, else beside it where the blast takes it in
+    /// (`MapData::throw_aim`), on the maps and for the fighters that have those shots.
+    pub tree_pv_unseen_frost: bool,
+    /// The searches over guesses at a hidden opponent have the shots ahead of a moving target too
+    /// (`tree_pv_lead`), as the search at an opponent in sight has.
+    pub tree_pv_unseen_lead: bool,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -749,6 +756,8 @@ impl Default for Playbook {
             tree_pv_corner_shots: false,
             tree_pv_corner_theirs: None,
             tree_pv_wall_shots: false,
+            tree_pv_unseen_frost: false,
+            tree_pv_unseen_lead: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -813,7 +822,7 @@ impl Playbook {
         if !self.tree_pv_corner_maps.is_empty() && !self.tree_pv_corner_maps.iter().any(|m| m == map) {
             return [0; 2];
         }
-        let level = |on: bool| if on { 1 + self.tree_pv_wall_shots as u8 } else { 0 };
+        let level = |on: bool| if on { 1 + self.tree_pv_wall_shots as u8 * (1 + self.tree_pv_unseen_frost as u8) } else { 0 };
         let mut b = [level(self.tree_pv_corner_theirs.unwrap_or(self.tree_pv_corner_shots)); 2];
         b[me] = level(self.tree_pv_corner_shots);
         b
@@ -1073,6 +1082,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_wall_shots").and_then(Value::as_bool) {
             p.tree_pv_wall_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_unseen_frost").and_then(Value::as_bool) {
+            p.tree_pv_unseen_frost = x;
+        }
+        if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
+            p.tree_pv_unseen_lead = x;
         }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -3802,7 +3817,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let config = PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
+        let config = PvConfig { lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
