@@ -52,6 +52,7 @@ struct FlowHow {
     uint depth, most;     // most: lines waiting at once
     uint kids;            // pairs of turns worked out ahead, a position that a line waited for
     uint walkers;         // lines on their way down at once
+    uint again;           // how often a line that was stopped goes on from there when answers have come, before it is given up
     uint max_nodes, max_acts;
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
 };
@@ -60,11 +61,11 @@ struct FlowStep {
     float a, b;           // what the line counts as here now, for fighter 0's turn (and the position) and for fighter 1's
 };
 struct FlowLine {
-    uint len, stopped, node, acts[2], spare[3];
+    uint len, stopped, node, acts[2], again, held, spare;   // held: goes on with its last pair of turns, not with a new one
     FlowStep step[80];
 };
 struct FlowTold {
-    uint lines, at_once, walks, stopped, asked, ahead, deep, bad;
+    uint lines, at_once, walks, stopped, asked, ahead, deep, bad, again, levels;
 };
 struct Flow {
     FlowHow H;
@@ -88,6 +89,8 @@ struct Flow {
     std::vector<GAct> hold;
     std::vector<FlowLine> lines;
     std::vector<uint> room, ghosts;             // lines not in use; lines stopped
+    std::vector<uint> back;                     // lines stopped before the last answers came: they go on before any new one
+    size_t backs;                               // how many of `back` have
     std::vector<uint> walk;                     // the lines on their way down
     std::vector<GAsk> asks;                     // wanted, not handed over yet
     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
@@ -229,12 +232,25 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) 
 }
 // a line from the top, when one may start
 static bool flow_begin(Flow& f) {
-    if (f.waiting + f.walking >= f.H.most || f.tired >= 256 || f.room.empty() || f.told.lines + f.waiting + f.walking >= f.goal) return false;
+    if (f.waiting + f.walking >= f.H.most || f.told.lines + f.waiting + f.walking >= f.goal) return false;
+    if (f.backs < f.back.size()) {
+        uint slot = f.back[f.backs++];
+        FlowLine& l = f.lines[slot];
+        fetch(f.nodes + l.node);
+        fetch_line(flow_home(f, l.node));
+        l.held = l.node == l.step[l.len - 1].at;
+        l.again++;
+        f.walk.push_back(slot);
+        f.walking++;
+        f.told.again++;
+        return true;
+    }
+    if (f.tired >= 256 || f.room.empty()) return false;
     uint slot = f.room.back();
     f.room.pop_back();
     FlowLine& l = f.lines[slot];
     l.len = 0;
-    l.stopped = 0;
+    l.stopped = l.again = l.held = 0;
     flow_enter(f, l, f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1]);
     f.walk.push_back(slot);
     f.walking++;
@@ -256,6 +272,33 @@ static uint flow_reply(Flow& f) {
     }
     f.given[at]++;
     return at;
+}
+// from the position `node` by the pair of turns that the line has taken there
+static inline int flow_follow(Flow& f, uint slot, uint node, uint pair, float& v) {
+    FlowLine& l = f.lines[slot];
+    FlowKid* k = flow_next(f, node, pair);
+    if (k == NULL) {
+        if (flow_full(f)) return L_FULL;
+        uint to = flow_new(f, node, pair);
+        f.told.asked++;
+        f.nodes[to].place = slot + 1;
+        return L_WAITS;
+    }
+    uint to = k->id - 1;
+    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
+        // no lists: its answer is not there, or the game ends there
+        GNode& t = f.nodes[to];
+        if (t.q == N_AWAY) {
+            if (t.place != 0) return L_FULL;
+            t.place = slot + 1;
+            return L_WAITS;
+        }
+        t.q = N_SEEN;
+        v = t.v;
+        return L_DONE;
+    }
+    flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
+    return L_ON;
 }
 // one position on; `v`: the result when the line is done
 static inline int flow_on(Flow& f, uint slot, float& v) {
@@ -289,29 +332,8 @@ static inline int flow_on(Flow& f, uint slot, float& v) {
     b->w += gb;
     if (d.hi[0] <= i) d.hi[0] = i + 1;
     if (d.hi[1] <= j) d.hi[1] = j + 1;
-    FlowKid* k = flow_next(f, node, pair);
-    if (k == NULL) {
-        if (flow_full(f)) return L_FULL;
-        uint to = flow_new(f, node, pair);
-        f.told.asked++;
-        f.nodes[to].place = slot + 1;
-        return L_WAITS;
-    }
-    uint to = k->id - 1;
-    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
-        // no lists: its answer is not there, or the game ends there
-        GNode& t = f.nodes[to];
-        if (t.q == N_AWAY) {
-            if (t.place != 0) return L_FULL;
-            t.place = slot + 1;
-            return L_WAITS;
-        }
-        t.q = N_SEEN;
-        v = t.v;
-        return L_DONE;
-    }
-    flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
-    return L_ON;
+    f.told.levels++;
+    return flow_follow(f, slot, node, pair, v);
 }
 // the line that `flow_on` has brought to a position with lists: whether it ends there after all
 static inline int flow_there(Flow& f, uint slot, float& v) {
@@ -374,7 +396,15 @@ static int flow_walk(Flow& f, int lines) {
             uint slot = f.walk[k];
             FlowLine& l = f.lines[slot];
             float v = 0.0f;
-            int how = l.len > 0 ? flow_there(f, slot, v) : L_ON;
+            int how = L_ON;
+            if (l.held) {
+                l.held = 0;
+                how = flow_follow(f, slot, l.node, l.step[l.len - 1].pair, v);
+                if (how == L_ON) {
+                    k++;
+                    continue;
+                }
+            } else if (l.len > 0) how = flow_there(f, slot, v);
             if (how == L_ON) how = flow_on(f, slot, v);
             if (how == L_ON) {
                 k++;
@@ -393,19 +423,35 @@ static int flow_walk(Flow& f, int lines) {
     return ended;
 }
 
-// the lines that were stopped take their visits back
+// a line that was stopped takes its visits back
+static inline void flow_undo(Flow& f, uint slot) {
+    FlowLine& l = f.lines[slot];
+    for (uint k = 0; k < l.len; k++) {
+        FlowStep& s = l.step[k];
+        GNode& d = f.nodes[s.at];
+        flow_as(f, s, 0.0f, 0.0f);
+        d.n--;
+        f.acts[d.acts[0] + (s.pair >> 16)].n--;
+        f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
+    }
+    f.room.push_back(slot);
+}
+// all of them do
 static void flow_unstop(Flow& f) {
+    for (uint slot : f.ghosts) flow_undo(f, slot);
+    for (size_t i = f.backs; i < f.back.size(); i++) flow_undo(f, f.back[i]);
+    f.ghosts.clear();
+    f.back.clear();
+    f.backs = 0;
+    f.tired = 0;
+}
+// answers have come: they go on from where they were stopped, but for those that have done so often enough
+static void flow_onward(Flow& f) {
+    f.back.erase(f.back.begin(), f.back.begin() + (long)f.backs);
+    f.backs = 0;
     for (uint slot : f.ghosts) {
-        FlowLine& l = f.lines[slot];
-        for (uint k = 0; k < l.len; k++) {
-            FlowStep& s = l.step[k];
-            GNode& d = f.nodes[s.at];
-            flow_as(f, s, 0.0f, 0.0f);
-            d.n--;
-            f.acts[d.acts[0] + (s.pair >> 16)].n--;
-            f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
-        }
-        f.room.push_back(slot);
+        if (f.lines[slot].again < f.H.again) f.back.push_back(slot);
+        else flow_undo(f, slot);
     }
     f.ghosts.clear();
     f.tired = 0;
@@ -560,7 +606,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
 
 // the answers of a batch: `asks` as they were handed over
 static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
-    flow_unstop(f);
+    flow_onward(f);
     if (n > 0) {
         while (!f.cuts.empty() && f.cuts.back() >= asks[0].id) f.cuts.pop_back();
         f.cuts.push_back(asks[0].id);
