@@ -8,6 +8,11 @@ cd "$(dirname "$0")/../.."
 mkdir -p target/audit
 grep -v '^//!' crates/bot/src/bin/grow3.rs > target/audit/solver.rs
 cat crates/bot/src/bin/audit/glue.rs >> target/audit/solver.rs
+# (a solver from before its two-tick shortcut has no test of it to switch on)
+grep -q '^static FOLD_CHECK' crates/bot/src/bin/grow3.rs || cat >> target/audit/solver.rs <<'R'
+static FOLD_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FOLDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+R
 if [ -n "$MINE" ]; then
     sed 's/^fn every_turn(/fn every_turn_own(/' target/audit/solver.rs > target/audit/t.rs && mv target/audit/t.rs target/audit/solver.rs
     cat >> target/audit/solver.rs <<'R'

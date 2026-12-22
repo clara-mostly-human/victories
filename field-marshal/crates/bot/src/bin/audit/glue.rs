@@ -38,3 +38,9 @@ pub fn audit_key(k: &Desk, s: &State, x: usize, r: u32) -> u128 {
 pub fn audit_best(on: bool) {
     BEST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+/// The solver's own test of its two-tick shortcut: every pair it answers from another is also
+/// played (it prints those that come out other). Returns how many were tested, and how many wrong.
+pub fn audit_fold(on: bool) -> [u64; 2] {
+    FOLD_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+    [FOLDED[0].load(std::sync::atomic::Ordering::Relaxed), FOLDED[1].load(std::sync::atomic::Ordering::Relaxed)]
+}

@@ -17,7 +17,7 @@
 //!   - frost thrown with 3 ticks or fewer left is left out (`frost` checks that it does nothing).
 
 use std::collections::{HashMap, HashSet};
-use victris_engine::geom::{DIR_VEC, P};
+use victris_engine::geom::{ray_point, sub_to_tile, Ray, P};
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
 use victris_engine::step::{fired, fly_on};
@@ -227,14 +227,15 @@ impl<'a> Plain<'a> {
 
     /// What one path can hit, in one number: 0 nothing.
     fn sign_one(&self, path: &[(u8, P)], you: P, reach: &[i32]) -> u64 {
-        let (mut h, mut any) = (7u64, false);
+        // (a start no tile can cancel: from 7 the tile [0, 7] in tick 0 came out as 0, "nothing")
+        let (mut h, mut any) = (0x5D3A_91C7_E24B_6F19u64, false);
         for (k, t) in path {
             if (*k as usize) < reach.len() && (!self.near_only || cheb(*t, you) <= reach[*k as usize]) {
                 h = mix(h, (*k as u64) << 40 | (t[0] as u64) << 20 | t[1] as u64);
                 any = true;
             }
         }
-        if any { h } else { 0 }
+        if any { h | 1 } else { 0 }
     }
 
     /// Where the shooter `i` can be after its move `m` (what the aim is counted from) and after
@@ -277,12 +278,12 @@ impl<'a> Plain<'a> {
     /// The signs from every tile it can leave in one. `None`: from there it is no shot at all
     /// and the gun stays ready, which it does not after another shot.
     fn sign_all(one: impl Iterator<Item = Option<u64>>) -> u64 {
-        let (mut h, mut any) = (1u64, false);
+        let (mut h, mut any) = (0x71B5_0E8D_43F6_2AC3u64, false);
         for g in one {
             h = mix(h, g.unwrap_or(99));
             any |= g.is_some_and(|g| g != 0);
         }
-        if any { h } else { 0 }
+        if any { h | 1 } else { 0 }
     }
 
     /// The tiles near the other that the shot of `sign` crosses, by launch tile and tick.
@@ -394,7 +395,7 @@ impl<'a> Plain<'a> {
             let o = 1 - p.owner as usize;
             let you = s.fighters[o].pos;
             let mut p = *p;
-            let (mut h, mut any) = (mix(5, p.owner as u64), false);
+            let (mut h, mut any) = (mix(0x2C68_F1D5_9A07_BE43, p.owner as u64), false);
             for t in 0..d {
                 let flies = fly_on(&self.e.map, &mut p, &mut on);
                 let reach = self.reach(s, o, t, false);
@@ -610,12 +611,12 @@ pub fn turned(e: &Engine, s: &State, t: usize) -> Option<State> {
     for p in &mut n.projectiles[..k] {
         p.origin = q(p.origin);
         p.target = q(p.target);
-        p.pos = q(p.pos);
-        // the exact point, in thousandths of a tile
-        let x = [p.exact_pos[0], p.exact_pos[1]];
-        let x = if t & 1 != 0 { [(w - 1) * 1000 - x[0], x[1]] } else { x };
-        let x = if t & 2 != 0 { [x[0], (h - 1) * 1000 - x[1]] } else { x };
-        p.exact_pos = if t & 4 != 0 { [x[1], x[0]] } else { x };
+        // where it rests is not a mirror image: on the line between two tiles the engine takes
+        // the higher one, so it is worked out again
+        let x = ray_point(&Ray::new(p.origin, p.target), p.traveled as i64);
+        p.exact_pos = [x[0] as i32, x[1] as i32];
+        let t = sub_to_tile(x);
+        p.pos = [t[0] as i32, t[1] as i32];
     }
     let k = s.n_areas as usize;
     for a in &mut n.areas[..k] {
@@ -642,10 +643,6 @@ pub fn show(e: &Engine, t: &RawTurn) -> String {
         }
         _ => mv,
     }
-}
-
-pub fn next(p: P, d: u8) -> P {
-    [p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]]
 }
 
 /// `Plain::turns` for the solver to play with (`MINE=1 tools/audit/build.sh`).

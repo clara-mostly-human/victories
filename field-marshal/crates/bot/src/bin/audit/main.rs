@@ -13,6 +13,15 @@
 //!       does frost thrown with 3 ticks left or fewer ever change hp
 //!   audit real --list FILES.txt --r 2
 //!       the turns really played put on both lists: does the worth move
+//!   audit raw --list FILES.txt --r 1 [--far 50] [--mine 1]
+//!       the solver's own answer (its worth and both its mixes) against EVERY turn the server
+//!       takes, valid or not: every pairing of move and dash, every attack, every target tile
+//!       up to --far tiles outside the map (1000 is all there are), each played by the engine
+//!       against each turn of the other's mix. No list, nothing told apart, nothing left out.
+//!       What is left after the first tick is worth what `plain.rs` says (nothing is left at
+//!       --r 1, so that is the engine alone). --mine 1: the same for this checker's own answer,
+//!       which tests everything `plain.rs` leaves out or puts together.
+//!   --folds 1: the solver also plays every pair of turns it would answer from another
 //!   --ready P: this share of positions has some timers set to 0 at random (richer lists)
 //!   --at STEM:TICK: only that position
 //!   --pick pads|power|zone|frost|kill|touch|wall: only positions where that is close at hand
@@ -30,7 +39,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use victris_engine::replay::parse_replay;
-use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
+use victris_engine::turn::{AttackIn, DirIn, RawTurn, ShoutIn, TargetIn};
 use victris_engine::{Engine, FState, State};
 
 struct Rng(u64);
@@ -139,13 +148,99 @@ fn describe(e: &Engine, s: &State) -> String {
     format!("tick {} zone {} {} {} shots {:?} frost {:?}", s.tick, s.zone_radius, f(0), f(1), shots, s.areas().iter().map(|a| (a.owner, a.pos, a.explodes_tick)).collect::<Vec<_>>())
 }
 
+/// An answer (its worth to fighter 1 and both mixes) against EVERY turn the server takes, valid
+/// or not: every pairing of move and dash, every attack, every target tile up to `far` tiles
+/// outside the map, each played by the engine against each turn of the other's mix. No list,
+/// nothing told apart, nothing left out. What is left after the first tick is worth what
+/// `Plain` says. Returns the turns that do better, and how many were played.
+fn every(e: &'static Engine, desk: &solver::Desk, p: &mut Plain<'static>, s: &State, r: u32, (v, xs, ys): (f64, &[(RawTurn, f32)], &[(RawTurn, f32)]), far: i32) -> (Vec<String>, u64) {
+    let here = lead(s);
+    let bound = [e.map.w.max(e.map.h) + far, -far];
+    let mut bad = Vec::new();
+    let mut played = 0u64;
+    for who in 0..2 {
+        let against = if who == 0 { ys } else { xs };
+        let sum: f64 = against.iter().map(|k| k.1 as f64).sum();
+        let mut best: Option<(f64, RawTurn)> = None;
+        let mut play = |t: RawTurn, p: &mut Plain<'static>| {
+            let mut w = 0.0;
+            for (o, pr) in against {
+                let mut st = *s;
+                e.step(&mut st, &if who == 0 { [t, *o] } else { [*o, t] });
+                w += *pr as f64 / sum * ((lead(&st) - here) as f64 + if r > 1 { p.worth(&st, r - 1) } else { 0.0 });
+            }
+            played += against.len() as u64;
+            let w = if who == 0 { w } else { -w };
+            if best.is_none_or(|b| w > b.0) {
+                best = Some((w, t));
+            }
+        };
+        let dirs = || [DirIn::None, DirIn::Bad].into_iter().chain((0..8).map(DirIn::Dir));
+        for mv in dirs() {
+            for dash in dirs() {
+                let m = RawTurn { mv, dash, ..RawTurn::IDLE };
+                for shout in [ShoutIn::None, ShoutIn::Bad, ShoutIn::Text { chars: 5 }, ShoutIn::Text { chars: 500 }] {
+                    play(RawTurn { shout, ..m }, p);
+                }
+                play(RawTurn { attack: AttackIn::Unknown, ..m }, p);
+                // a turn with one part that is refused is the rest of it: those with targets on
+                // and around the map only
+                let odd = mv == DirIn::Bad || dash == DirIn::Bad || (mv != DirIn::None && dash != DirIn::None);
+                for attack in 0..e.rules.attacks.len() as u8 {
+                    for target in [TargetIn::Missing, TargetIn::Bad] {
+                        play(RawTurn { attack: AttackIn::Named { attack, target }, ..m }, p);
+                    }
+                    if e.rules.attacks[attack as usize].is_burst() {
+                        continue;
+                    }
+                    let (hi, lo) = if odd || attack as usize == p.arms.frost { (e.map.w.max(e.map.h), -1) } else { (bound[0], bound[1]) };
+                    for y in lo..=hi {
+                        for x in lo..=hi {
+                            play(m.with_attack(attack, [x, y]), p);
+                        }
+                    }
+                }
+            }
+        }
+        let (w, t) = best.unwrap();
+        let has = if who == 0 { v } else { -v };
+        if w > has + 2e-3 {
+            let listed = solver::audit_turns(e, s, who, r).contains(&t);
+            let mut out = format!("fighter {}: {} gives {w:.4}, the answer says {has:.4} (on the solver's list as such: {listed})", who + 1, show(e, &t));
+            for (o, pr) in against {
+                let mut st = *s;
+                e.step(&mut st, &if who == 0 { [t, *o] } else { [*o, t] });
+                let left = if r > 1 { p.worth(&st, r - 1) } else { 0.0 };
+                let own = if r > 1 { solver::audit_value(desk, &solver::audit_shelves(14), &st, 0, r - 1).0 } else { 0.0 };
+                out += &format!("\n      v {} ({pr:.3}): {} this tick, {left:.4} left (the solver says {own:.4})", show(e, o), lead(&st) - here);
+                if r == 2 && (left - own).abs() > 1e-3 {
+                    // one of the two is wrong about a last tick: the engine alone settles which
+                    let a = solver::audit_value(desk, &solver::audit_shelves(14), &st, 0, 1);
+                    let b = p.solve(&st, 1, [&[], &[]]);
+                    let used = |l: &[RawTurn], x: &[f64]| l.iter().zip(x).filter(|q| *q.1 > 1e-9).map(|(t, p)| (*t, *p as f32)).collect::<Vec<_>>();
+                    let (bx, by) = (used(&b.rows, &b.x), used(&b.cols, &b.y));
+                    out += &format!("\n        {}", describe(e, &st));
+                    for (n, (v, x, y)) in [("solver", (a.0, &a.1, &a.2)), ("plain", (b.v, &bx, &by))] {
+                        let l = |l: &[(RawTurn, f32)]| l.iter().map(|q| format!("{} {:.3}", show(e, &q.0), q.1)).collect::<Vec<_>>().join("; ");
+                        out += &format!("\n        {n} {v:.4}: 1 {} | 2 {} | every turn against it: {}", l(x), l(y), every(e, desk, p, &st, 1, (v, x, y), 20).0.join("; "));
+                    }
+                }
+            }
+            bad.push(out);
+        } else if w < has - 2e-3 {
+            // its own mix would hold less than it says
+            bad.push(format!("fighter {}: nothing gets more than {w:.4}, the answer says {has:.4}", who + 1));
+        }
+    }
+    (bad, played)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().cloned().unwrap_or_default();
     let opt = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
     let num = |n: &str, d: f64| opt(n).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
     let r = num("--r", 2.0) as u32;
-    let n = num("--n", 200.0) as usize;
     let maxdist = num("--maxdist", 6.0) as i32;
     let threads = num("--threads", 4.0) as usize;
     let seed = num("--seed", 1.0) as u64;
@@ -154,15 +249,22 @@ fn main() {
     let cap = num("--cap", 1e18) as u64;
     // no new position is begun after this long
     let secs = num("--secs", 1e18);
+    let n = num("--n", if secs < 1e18 { 1e12 } else { 200.0 }) as usize;
     let wilds = num("--wild", 0.0);
     let pick = opt("--pick");
+    let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
     let quiet = num("--quiet", 0.0) > 0.0;
     solver::audit_best(num("--best", 1.0) > 0.0);
+    let folds = num("--folds", 0.0) > 0.0;
+    solver::audit_fold(folds);
     let files: Vec<String> = std::fs::read_to_string(opt("--list").expect("--list FILES.txt")).unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
     let only: Option<(String, i32)> = opt("--at").and_then(|v| v.split_once(':').map(|(a, b)| (a.to_string(), b.parse().unwrap())));
     let shelves = solver::audit_shelves(20);
-    let next = AtomicUsize::new(0);
+    // --job J: only draw J of this seed (with the same --wild, --each, --pick, --maxdist)
+    let job = opt("--job").and_then(|v| v.parse::<usize>().ok());
+    let n = job.map_or(n, |j| j + 1);
+    let next = AtomicUsize::new(job.unwrap_or(0));
     let tally: Mutex<std::collections::BTreeMap<String, u64>> = Default::default();
     let count = |k: &str, v: u64| *tally.lock().unwrap().entry(k.to_string()).or_default() += v;
     let keyed: Mutex<HashMap<(u128, u32), (f64, String)>> = Default::default();
@@ -229,6 +331,8 @@ fn main() {
                 let p = kept.entry(e as *const Engine as usize).or_insert_with(|| Plain::new(e, wide));
                 p.clear();
                 p.cap = cap;
+                // counted by map, and real positions apart from others
+                let set = format!("{} r{r} {}", e.map.name, if q.at.contains("made up") { "made up" } else if q.at.contains("changed") { "timers changed" } else { "real" });
                 match mode.as_str() {
                     "worth" | "real" => {
                         let more: [&[RawTurn]; 2] = if mode == "real" { [&q.real[..1], &q.real[1..]] } else { [&[], &[]] };
@@ -252,9 +356,11 @@ fn main() {
                         count("plain ms", (mine * 1e3) as u64);
                         if (v - a.v).abs() <= 1e-3 {
                             count("same", 1);
+                            count(&format!("{set}: same"), 1);
                             continue;
                         }
                         count("DIFFERENT", 1);
+                        count(&format!("{set}: DIFFERENT"), 1);
                         count("gap in 1/1000 hp", ((v - a.v).abs() * 1000.0) as u64);
                         // is it the list, or something the solver remembered from elsewhere?
                         let fresh = solver::audit_value(&desk, &solver::audit_shelves(16), &q.s, 0, r).0;
@@ -306,6 +412,56 @@ fn main() {
                         let mixes = |l: &[RawTurn], x: &[f64]| l.iter().zip(x).filter(|q| *q.1 > 1e-6).map(|(t, p)| format!("{} {:.3}", show(e, t), p)).collect::<Vec<_>>().join("; ");
                         let theirs = |l: &[(RawTurn, f32)]| l.iter().map(|q| format!("{} {:.3}", show(e, &q.0), q.1)).collect::<Vec<_>>().join("; ");
                         out += &format!("  plain 1: {}\n  plain 2: {}\n  solver 1: {}\n  solver 2: {}", mixes(&a.rows, &a.x), mixes(&a.cols, &a.y), theirs(&xs), theirs(&ys));
+                        // the shallowest position on the way where the two differ
+                        let (mut at, mut d, mut a, mut sol, mut path) = (q.s, r, a, (xs, ys), Vec::new());
+                        while d > 1 {
+                            let used = |l: &[RawTurn], x: &[f64], o: &[(RawTurn, f32)]| -> Vec<RawTurn> {
+                                let mut v: Vec<RawTurn> = o.iter().map(|k| k.0).collect();
+                                v.extend(l.iter().zip(x).filter(|k| *k.1 > 1e-9).map(|k| *k.0));
+                                v
+                            };
+                            let mut found = None;
+                            'all: for t in used(&a.rows, &a.x, &sol.0) {
+                                for o in used(&a.cols, &a.y, &sol.1) {
+                                    let st = p.step(&at, t, o);
+                                    if st.result.is_some() {
+                                        continue;
+                                    }
+                                    let mine = p.worth(&st, d - 1);
+                                    let w = solver::audit_value(&desk, &solver::audit_shelves(14), &st, 0, d - 1);
+                                    if (w.0 - mine).abs() > 1e-3 {
+                                        found = Some((st, t, o, w, mine));
+                                        break 'all;
+                                    }
+                                }
+                            }
+                            let Some((st, t, o, w, mine)) = found else { break };
+                            path.push(format!("{} / {}", show(e, &t), show(e, &o)));
+                            at = st;
+                            d -= 1;
+                            a = p.solve(&at, d, [&[], &[]]);
+                            out += &format!("\n  UNDER IT after {}: r{d} solver {:.4} plain {mine:.4}: {}", path.join(", "), w.0, describe(e, &at));
+                            sol = (w.1, w.2);
+                        }
+                        if d < r {
+                            let here = lead(&at);
+                            for (who, l, against) in [(0usize, &a.rows, &sol.1), (1, &a.cols, &sol.0)] {
+                                let mut best: Option<(f64, RawTurn)> = None;
+                                for t in l {
+                                    let mut w = 0.0;
+                                    for (o, pr) in against {
+                                        let st = if who == 0 { p.step(&at, *t, *o) } else { p.step(&at, *o, *t) };
+                                        w += *pr as f64 * ((lead(&st) - here) as f64 + p.worth(&st, d - 1));
+                                    }
+                                    if best.is_none_or(|b| if who == 0 { w > b.0 } else { w < b.0 }) {
+                                        best = Some((w, *t));
+                                    }
+                                }
+                                if let Some((w, t)) = best {
+                                    out += &format!("\n    fighter {} best there v the solver's mix: {} gives {w:.4}; it can fire from {:?}; on the solver's list: {}", who + 1, show(e, &t), p.launches(&at, who, RawTurn { attack: AttackIn::None, ..t }), solver::audit_turns(e, &at, who, d).contains(&t));
+                                }
+                            }
+                        }
                         println!("{out}");
                     }
                     "lists" => {
@@ -397,15 +553,56 @@ fn main() {
                                     Some((w, first)) => {
                                         if (v - w).abs() <= 1e-3 {
                                             count("met again, same worth", 1);
+                                            count(&format!("{set}: met again, same worth"), 1);
                                         } else {
                                             count("ONE KEY, TWO WORTHS", 1);
+                                            count(&format!("{set}: ONE KEY, TWO WORTHS"), 1);
                                             if !quiet {
+                                                // (what the solver itself says of each, with nothing remembered)
+                                                let own = solver::audit_value(&desk, &solver::audit_shelves(16), &s, 0, r);
+                                                println!("  every turn against the solver's: {}", every(e, &desk, p, &s, r, (own.0, &own.1, &own.2), 20).0.join("; "));
+                                                let a = p.solve(&s, r, [&[], &[]]);
+                                                let mix = |l: &[RawTurn], x: &[f64]| l.iter().zip(x).filter(|q| *q.1 > 1e-6).map(|(t, p)| format!("{} {:.3}", show(e, t), p)).collect::<Vec<_>>().join("; ");
+                                                println!("  the second: solver {:.4}, plain 1: {}, plain 2: {}", own.0, mix(&a.rows, &a.x), mix(&a.cols, &a.y));
+                                                if let Some(m) = (1..8).filter_map(|t| turned(e, &s, t)).find(|m| describe(e, m) == first.split_once(": ").unwrap().1) {
+                                                    let own = solver::audit_value(&desk, &solver::audit_shelves(16), &m, 0, r);
+                                                    println!("  every turn against the solver's: {}", every(e, &desk, p, &m, r, (own.0, &own.1, &own.2), 20).0.join("; "));
+                                                    let a = p.solve(&m, r, [&[], &[]]);
+                                                    let pairs = |l: &[RawTurn], x: &[f64]| l.iter().zip(x).filter(|q| *q.1 > 1e-9).map(|(t, p)| (*t, *p as f32)).collect::<Vec<_>>();
+                                                    println!("  every turn against plain's: {:?}", every(e, &desk, p, &m, r, (a.v, &pairs(&a.rows, &a.x), &pairs(&a.cols, &a.y)), 20));
+                                                    println!("  the first: solver {:.4}, plain {:.4} 1: {}, plain 2: {}", own.0, a.v, mix(&a.rows, &a.x), mix(&a.cols, &a.y));
+                                                }
                                                 println!("KEY r{r}: {w:.4} {first}\n     v {v:.4} {name} fighter {} on {}: {}", x + 1, e.map.name, describe(e, &s));
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+                    "raw" => {
+                        // (--mine 1: this checker's own answer instead, which tests what `Plain` leaves out)
+                        let (v, xs, ys) = if num("--mine", 0.0) > 0.0 {
+                            let a = p.solve(&q.s, r, [&[], &[]]);
+                            let used = |l: &[RawTurn], x: &[f64]| l.iter().zip(x).filter(|q| *q.1 > 1e-9).map(|(t, p)| (*t, *p as f32)).collect::<Vec<_>>();
+                            (a.v, used(&a.rows, &a.x), used(&a.cols, &a.y))
+                        } else {
+                            solver::audit_value(&desk, &shelves, &q.s, 0, r)
+                        };
+                        let (bad, played) = every(e, &desk, p, &q.s, r, (v, &xs, &ys), far);
+                        count("turns played by the engine", played);
+                        for k in kinds(e, &q.s) {
+                            count(&format!("  with {k}"), 1);
+                        }
+                        if bad.is_empty() {
+                            count(&format!("{set}: no turn does better"), 1);
+                            // (these take a minute or more each: shown as they come)
+                            if r > 2 || far > 500 {
+                                println!("ok raw r{r} {} {}: {played} turns, targets up to {far} tiles outside the map", q.at, e.map.name);
+                            }
+                        } else {
+                            count(&format!("{set}: A TURN DOES BETTER"), 1);
+                            println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
                         }
                     }
                     "wide" => {
@@ -450,13 +647,17 @@ fn main() {
                             }
                         }
                     }
-                    _ => panic!("worth, lists, keys, frost, wide or real"),
+                    _ => panic!("worth, lists, keys, raw, frost, wide or real"),
                 }
                 }
                 }
             });
         }
     });
+    if folds {
+        let [right, wrong] = solver::audit_fold(false);
+        println!("pairs the solver answered from another, played: {right} the same, {wrong} OTHER");
+    }
     println!("== {mode} r{r} seed {seed} {:.1} s", t0.elapsed().as_secs_f64());
     for (k, v) in tally.lock().unwrap().iter() {
         println!("   {k}: {v}");
