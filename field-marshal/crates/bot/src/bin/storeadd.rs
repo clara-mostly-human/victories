@@ -123,9 +123,10 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
             let joined = v.get("answers").is_some();
             // solved with a kill counted as winning
             let kill = v.get("kill").is_some_and(|k| k.as_bool() == Some(true) || k.as_f64().is_some_and(|k| k > 0.0));
+            let map = v.get("map").and_then(Value::as_str).or(of_file);
             let (e, s) = match v.get("state") {
-                Some(st) => maps.of(st, v.get("map").and_then(Value::as_str).or(of_file))?,
-                None => {
+                Some(st) if map.is_some() || v.get("g").and_then(Value::as_str).is_none_or(|g| !games.contains_key(g)) => maps.of(st, map)?,
+                _ => {
                     let g = v["g"].as_str().ok_or("no game")?;
                     let t = v["t"].as_i64().ok_or("no tick")? as usize;
                     let path = games.get(g).ok_or("its game is not in --games")?;
@@ -315,7 +316,10 @@ fn main() {
             faults += other;
             let by: Vec<String> = (0..17).filter(|d| deep[*d] > 0).map(|d| format!("{d}: {}", deep[d])).collect();
             println!("{}: {} lines, answers by ticks {{{}}}, new {new}, held already {same} (now with their equals {told}), solved again with the kill rule {again}, other worth {other}, not used {:?}", group[i].display(), r.lines, by.join(", "), r.bad);
-            taken.push(name(&group[i]));
+            // (a file with lines of no use is read again the next time: its games may be there then)
+            if r.bad.is_empty() {
+                taken.push(name(&group[i]));
+            }
         }
     }
     let mut keys: Vec<&u128> = all.keys().collect();

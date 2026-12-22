@@ -5,7 +5,11 @@
 //!   grow3 --list FILES.txt --ticks TICKS.txt --vs NAME --out OUT.jsonl [--max 15] [--budget 100]
 //!         [--mode drop|full] [--merge 1] [--waste 1] [--check D] [--threads T] [--maxdist 99]
 //!
-//! Worth = the change in hp lead over the window, nothing after.
+//! Worth = the change in hp lead over the window, nothing after. A kill counts for --win hp more
+//! than it takes (default 130, full hp), dying costs the same, and both in one tick neither.
+//! Lines solved so have `"kill": true`; --win 0: only the hp. `dies_in`: within how many ticks
+//! one of them could lose all it has (none: not within --max, or --dies D: with --max 0 nothing
+//! else is worked out).
 //! --mode full: every pair of turns at every situation.
 //! --mode drop: moves that are certain never to be chosen are left out, three ways:
 //!   1. --merge: two turns of one fighter that lead to the same situation against every turn
@@ -65,7 +69,7 @@ use marshal::onetick::{Slab, NO, Cache, OneTick, Worth};
 use victris_engine::geom::P;
 use victris_engine::map::PadKind;
 use marshal::store::{self, Answer, Store, Sym};
-use marshal::window::Window;
+use marshal::window::{counts, loses, Window, KILL};
 
 struct Hsh(u64, u64);
 impl Hsh {
@@ -146,7 +150,7 @@ fn key(s: &State, r: u32) -> u128 {
 }
 
 fn lead(s: &State, x: usize) -> i32 {
-    s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0)
+    counts(s.fighters[x].hp) - counts(s.fighters[1 - x].hp)
 }
 
 /// --every 0: the short list of aims the solver had before Dec 22 (it misses shots: only to compare)
@@ -1012,7 +1016,7 @@ impl Listed {
 
 /// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
 /// step to this tick.
-pub fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
+fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
     if !EVERY.load(std::sync::atomic::Ordering::Relaxed) {
         return listed_turns(e, s, seat, r, out);
     }
@@ -3090,6 +3094,22 @@ struct Kid {
     /// what its worth rests on, when that is known, and its key
     whole: Option<Whole>,
     key: Option<(u128, u8)>,
+    /// its keys for fewer ticks, by ticks (0: not made yet)
+    keys: Vec<u128>,
+}
+
+impl Kid {
+    /// Its key for `d` ticks seen from `x`, made once.
+    fn key_for(&mut self, win: &Window, x: usize, d: u32) -> u128 {
+        let d = d as usize;
+        if self.keys.len() <= d {
+            self.keys.resize(d + 1, 0);
+        }
+        if self.keys[d] == 0 {
+            self.keys[d] = win.key(&self.st, x, d as u32).0;
+        }
+        self.keys[d]
+    }
 }
 
 impl Kids {
@@ -3689,7 +3709,7 @@ impl Kids {
         let g = lead(&st, c.x) - lead(s, c.x);
         let over = st.result.is_some();
         let (least, most) = if over { ([0; 2], [0; 2]) } else { ([-INF; 2], [INF; 2]) };
-        self.list.push(Kid { st, moves: (self.fold.side[0].arm[i].0, self.fold.side[1].arm[j].0), g, worth: if over { 0.0 } else { f64::NAN }, near: if over { 0.0 } else { f64::NAN }, asked: over, least, most, why: Default::default(), whole: None, key: None });
+        self.list.push(Kid { st, moves: (self.fold.side[0].arm[i].0, self.fold.side[1].arm[j].0), g, worth: if over { 0.0 } else { f64::NAN }, near: if over { 0.0 } else { f64::NAN }, asked: over, least, most, why: Default::default(), whole: None, key: None, keys: Vec::new() });
         self.got.insert(h, self.list.len() as u32 - 1);
         self.list.len() - 1
     }
@@ -3728,33 +3748,39 @@ impl Kids {
         k.near
     }
 
-    /// What a situation not solved yet seems worth to `c.x`: what it is worth with a tick less
-    /// than is asked here where that is known, else with one tick.
+    /// What a situation not solved yet seems worth to `c.x`: what it is worth with as many ticks
+    /// as is known, else with the few that are quickly solved (`--seems`).
     fn seems(&mut self, c: &mut Ctx, n: usize) -> f64 {
         let r = self.fold.r;
-        let k = &self.list[n];
+        let k = &mut self.list[n];
         if k.st.result.is_some() {
             return 0.0;
         }
-        match c.near.filter(|_| r > 3).and_then(|t| t.worths.get(c.win.key(&k.st, c.x, r - 2).0)) {
-            Some(w) => w.v,
-            None => self.near(c, n),
+        let quick = r.saturating_sub(SEEMS.load(std::sync::atomic::Ordering::Relaxed)).max(1);
+        for d in (quick + 1..r.saturating_sub(1)).rev() {
+            if let Some(w) = c.near.and_then(|t| t.worths.get(k.key_for(c.win, c.x, d))) {
+                return w.v;
+            }
         }
+        if quick > 1 {
+            let had = (c.kill.whole.take(), c.kill.seed.take());
+            let v = value(c, &self.list[n].st, quick);
+            (c.kill.whole, c.kill.seed) = had;
+            return v;
+        }
+        self.near(c, n)
     }
 
     /// Side `z`'s turns against the other's mix, by what they seem worth: with a tick less than
     /// is asked here where that is known, else with one tick.
     fn likely(&mut self, c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], z: usize, met: &[(f64, usize)]) -> Vec<usize> {
-        let r = self.fold.r;
         let mut l: Vec<(f64, usize)> = (0..lists[z].len())
             .map(|q| {
                 let v: f64 = met
                     .iter()
                     .map(|(w, o)| {
                         let n = if z == 0 { self.at(c, s, lists[0], lists[1], q, *o) } else { self.at(c, s, lists[0], lists[1], *o, q) };
-                        let k = &self.list[n];
-                        let v = if k.st.result.is_some() { Some(0.0) } else { c.near.filter(|_| r > 3).and_then(|t| t.worths.get(c.win.key(&k.st, c.x, r - 2).0)).map(|w| w.v) };
-                        w * (k.g as f64 + v.unwrap_or_else(|| self.near(c, n)))
+                        w * (self.list[n].g as f64 + self.seems(c, n))
                     })
                     .sum();
                 (if z == 0 { -v } else { v }, q)
@@ -4339,7 +4365,7 @@ impl Brink<'_> {
         t[other] = if t[other].attack == AttackIn::None || !shoots(c.e, &t[other]) { t[other] } else { RawTurn { attack: AttackIn::None, ..t[other] } };
         let st = if self.seat == c.x { step(c, self.s, t[0], t[1]) } else { step(c, self.s, t[1], t[0]) };
         let d = self.duels[n].as_mut().unwrap();
-        let v = (lead(&st, self.seat) - lead(self.s, self.seat) - d.gain).abs();
+        let v = d.hp[other] - st.fighters[if other == 0 { self.seat } else { 1 - self.seat }].hp;
         d.now[z] = Some(v);
         v
     }
@@ -4354,11 +4380,12 @@ impl Brink<'_> {
         let d = self.duels[n].as_ref().unwrap();
         let s = d.slab[fired].as_ref().unwrap();
         let hp = [d.hp[0] - hits[0], d.hp[1] - hits[1]];
-        let t = self.t - d.gain + hits[0] - hits[1];
         if hp[0] <= 0 || hp[1] <= 0 {
-            // (the game is over: they have lost what they had)
-            return Needs { rows: Vec::new(), more: 0, stays: t + hp[1].min(0) - hp[0].min(0) < 0 };
+            // (the game is over)
+            let v = d.gain - loses(hits[0], d.hp[0]) + loses(hits[1], d.hp[1]);
+            return Needs { rows: Vec::new(), more: 0, stays: v > self.t };
         }
+        let t = self.t - d.gain + hits[0] - hits[1];
         let nb = s.bodies[1];
         let mut all: Vec<u128> = Vec::new();
         let mut more_on = 0u128;
@@ -4377,8 +4404,8 @@ impl Brink<'_> {
                     if add[1] >> s.at[0][k] & 1 != 0 {
                         v += took;
                     }
-                    mine[b] = v.min(hp[0]);
-                    hurt[b] = (v + took).min(hp[0]);
+                    mine[b] = loses(v, hp[0]);
+                    hurt[b] = loses(v + took, hp[0]);
                     let mut v = d.air[1].get(k).map_or(0, |v| *v as i32);
                     let takes = self.hit[s.powered[0][k] as usize];
                     if add[0] >> s.at[1][k] & 1 != 0 {
@@ -4390,14 +4417,14 @@ impl Brink<'_> {
             }
             let (mut need, mut twice) = (0u128, 0u128);
             for b in 0..nb {
-                let v = (g[b] as i32 + theirs[b]).min(hp[1]) - mine[b];
+                let v = loses(g[b] as i32 + theirs[b], hp[1]) - mine[b];
                 if open == 0 {
                     if v <= t {
                         let you = s.at[1][from + b];
-                        if you == NO || hp[1] - mine[b] <= t {
+                        if you == NO || loses(hp[1], hp[1]) - mine[b] <= t {
                             continue 'rows;
                         }
-                        if (g[b] as i32 + more[b]).min(hp[1]) - mine[b] <= t {
+                        if loses(g[b] as i32 + more[b], hp[1]) - mine[b] <= t {
                             more_on |= 1 << you;
                             continue 'rows;
                         }
@@ -4408,7 +4435,7 @@ impl Brink<'_> {
                         continue 'rows;
                     }
                     let me = s.at[0][from + b];
-                    if me != NO && v + mine[b] - hp[0] <= t {
+                    if me != NO && v + mine[b] - loses(hp[0], hp[0]) <= t {
                         if v + mine[b] - hurt[b] <= t {
                             need |= 1 << me;
                         } else {
@@ -5548,6 +5575,8 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
         let [a, b] = met;
         (rr, cc) = if zs == 0 { (a, b) } else { (b, a) };
     }
+    // the side whose turns are tried first
+    let mut lead_off = 0;
     loop {
         let mut m = vec![0.0; rr.len() * cc.len()];
         // (cells not known yet: what they seem worth stands in for them)
@@ -5617,9 +5646,15 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                 best[1 - z].1 = -t - (has - t).min(2e-7) / 2.0;
             }
         }
-        for (z, n) in [(0, nr), (1, nc)] {
+        for z in [lead_off, 1 - lead_off] {
+            let n = [nr, nc][z];
             if only.is_some_and(|o| o != z) {
                 continue;
+            }
+            // (a side that does better plays another mix next: what the other side can do about
+            // this one is not worth looking at)
+            if BY_TURNS.load(std::sync::atomic::Ordering::Relaxed) <= r && best[1 - z].0.is_some() {
+                break;
             }
             let (own, other, odds) = if z == 0 { (&rr, &cc, &gy) } else { (&cc, &rr, &gx) };
             let sign = if z == 0 { 1.0 } else { -1.0 };
@@ -5771,6 +5806,9 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                     on.push(q);
                 }
             }
+        }
+        if BY_TURNS.load(std::sync::atomic::Ordering::Relaxed) <= r {
+            lead_off = best[0].0.is_some() as usize;
         }
         c.n.put_back += best.iter().filter(|b| b.0.is_some()).count() as u64;
     }
@@ -6141,6 +6179,14 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
 static LAZY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
 /// --more N: and it begins with up to `N` turns more that did well lately
 static MORE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+
+/// --by-turns R: with `R` ticks to go or more, once a turn of one side does better the game is solved
+/// again before the other side's are tried (default 5; 0: never)
+static BY_TURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
+
+/// --seems N: a turn is judged beforehand by what it leads to with as many ticks as that is known for, else
+/// with `N` ticks less than there are to go, one at least (default 9)
+static SEEMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(9);
 
 /// --sweep 1 (default): once a shot is ruled out, all others of its move that do nothing where that counts
 /// are too, without looking at each
@@ -7158,6 +7204,8 @@ fn main() {
     // answers from another is played, and held against that other (`merge_check`)
     let merge_checks = num("--merge-check", 0.0) > 0.0;
     let budget = num("--budget", 100.0);
+    let dies = num("--dies", max as f64) as u32;
+    KILL.store(num("--win", 130.0) as i32, std::sync::atomic::Ordering::Relaxed);
     // --growth N: a depth is not begun when N times what the one before it took is more than the
     // time left (each takes 8 to 10 times the last)
     let growth = num("--growth", 0.0);
@@ -7237,6 +7285,8 @@ fn main() {
     SMALLEST.store(num("--smallest", 2.0) as usize, std::sync::atomic::Ordering::Relaxed);
     SWEEP.store(num("--sweep", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     GUESS.store(match num("--guess", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    SEEMS.store(match num("--seems", 9.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    BY_TURNS.store(match num("--by-turns", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     LIMITS.store(num("--limits", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     AGAIN.store(num("--again", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
     WHY_FROM.store(num("--why-from", 0.0) as i32, std::sync::atomic::Ordering::Relaxed);
@@ -7259,6 +7309,7 @@ fn main() {
     let pool = if num("--gpu", 0.0) > 0.0 {
         let p = victris_gpu::pool::Pool::start_deep(num("--gpu-tg", 64.0) as u32, num("--gpu-batch", 1_000_000.0) as usize, num("--gpu-depth", 2.0) as usize).expect("cannot open the GPU");
         eprintln!("gpu: {}", p.name);
+        assert!(num("--win", 130.0) == 0.0, "the GPU counts hp only: --win 0");
         Some(p)
     } else {
         None
@@ -7276,12 +7327,17 @@ fn main() {
     });
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
     let mut order: Vec<(String, i32)> = Vec::new();
+    // (a line of --ticks may end in seat0 or seat1: whose worth is asked for, whatever --vs says)
+    let mut seats: HashMap<(String, i32), usize> = HashMap::new();
     let ticks_text = if all_ticks > 0 { String::new() } else { std::fs::read_to_string(&ticks_path).expect("cannot read --ticks (or give --all-ticks STEP)") };
     for l in ticks_text.lines() {
         let mut it = l.split_whitespace();
         if let (Some(g), Some(t)) = (it.next(), it.next().and_then(|t| t.parse().ok())) {
             wanted.entry(g.to_string()).or_default().push(t);
             order.push((g.to_string(), t));
+            if let Some(x) = it.next().and_then(|x| ["seat0", "seat1"].iter().position(|n| *n == x)) {
+                seats.insert((g.to_string(), t), x);
+            }
         }
     }
     let files: Vec<String> = if given.is_empty() { std::fs::read_to_string(&list).expect("cannot read the list") } else { String::new() }.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -7321,8 +7377,10 @@ fn main() {
                     if r.bots.len() < 2 {
                         continue;
                     }
-                    let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
-                    (r, x, std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+                    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let seat = seats.get(&(stem.clone(), *tick)).copied();
+                    let Some(x) = seat.or_else(|| (0..2).find(|&x| named(&vs, &r.bots[1 - x]))) else { continue };
+                    (r, x, stem)
                 };
                 let e = kept_engine(&r.engine);
                 #[cfg(feature = "gpu")]
@@ -7786,6 +7844,8 @@ fn main() {
                     line["state"] = v["state"].clone();
                     line["map"] = v["map"].clone();
                 }
+                line["kill"] = json!(KILL.load(std::sync::atomic::Ordering::Relaxed) != 0);
+                line["dies_in"] = json!((1..=dies).find(|d| win.can_die(&start, *d)));
                 if lists > 0 {
                     // all of the situation, and what there is to choose from
                     let mut state = String::new();

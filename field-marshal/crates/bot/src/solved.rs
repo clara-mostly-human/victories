@@ -16,7 +16,7 @@
 //! has a key of its own.
 //!
 //! Most answers were solved for hp alone. Where a fighter can die within the ticks they are not
-//! given out (`Window::deadly`): a kill is to count as winning, and those are solved again with
+//! given out (`Window::can_die`): a kill is to count as winning, and those are solved again with
 //! that rule (`store::Answer::kill`).
 //!
 //! It is read from what the seat believes: pass the tracker's belief, never the true state.
@@ -169,7 +169,7 @@ impl Book {
         let at = |d: u32| -> Option<Found> {
             let (key, sym): (u128, Sym) = win.key(s, x, d);
             let a = open.store.get(key)?;
-            if !a.kill && win.deadly(s, d) != [false; 2] {
+            if !a.kill && win.can_die(s, d) {
                 self.left_out.fetch_add(1, Relaxed);
                 return None;
             }
