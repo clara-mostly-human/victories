@@ -66,24 +66,26 @@ fn main() {
         starts.push(s);
     }
     let (lines, flight) = (a[3].parse::<u32>().unwrap(), a[4].parse::<usize>().unwrap());
-    let mut rows: Vec<[f64; 4]> = Vec::new();
+    // by_pair, again, cap
+    let ways = [("turn by turn", false, false, 0.0), ("by pair", true, false, 0.0), ("by pair, again", true, true, 0.0), ("and limit 1", true, true, 1.0), ("and limit 0.25", true, true, 0.25)];
+    let mut rows: Vec<Vec<f64>> = Vec::new();
     for (k, s) in starts.iter().enumerate() {
         // the least of five: a slow core or a cold cache only ever adds time
-        let mut row = [f64::MAX; 4];
-        for i in 0..20 {
-            let w = (i + k) % 4;
+        let mut row = vec![f64::MAX; ways.len()];
+        for i in 0..5 * ways.len() {
+            let w = (i + k) % ways.len();
             let mut q = Search::new(&e, &net, PvConfig { max_nodes: 2 * lines as usize, ..PvConfig::default() });
             r.spent.store(0, std::sync::atomic::Ordering::Relaxed);
             let t = cpu();
-            q.iterate_batched(s, lines, 1, None, &r, Batching { flight, least: flight / 4, loss: 0.0, by_pair: w > 0, again: w > 1, above: [0, 0, 0, 1][w], ..Batching::default() });
+            q.iterate_batched(s, lines, 1, None, &r, Batching { flight, least: flight / 4, loss: 0.0, by_pair: ways[w].1, again: ways[w].2, cap: ways[w].3, ..Batching::default() });
             row[w] = row[w].min((cpu() - t - r.spent.load(std::sync::atomic::Ordering::Relaxed)) as f64 / lines as f64);
         }
         rows.push(row);
     }
     let n = rows.len() as f64;
     let m = |v: Vec<f64>| { let m = v.iter().sum::<f64>() / n; (m, 1.96 * (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n / n).sqrt()) };
-    for (w, name) in ["turn by turn", "by pair", "by pair, and again", "again, one above"].iter().enumerate() {
+    for (w, way) in ways.iter().enumerate() {
         let (t, d) = (m(rows.iter().map(|r| r[w]).collect()), m(rows.iter().map(|r| r[w] / r[0] - 1.0).collect()));
-        println!("{} {n} positions, {lines} lines, {flight} under way, {name:>18}: {:.0} ns a line, {:+.1}% +- {:.1}", a[0], t.0, 100.0 * d.0, 100.0 * d.1);
+        println!("{} {n} positions, {lines} lines, {flight} under way, {:>14}: {:.0} ns a line, {:+.1}% +- {:.1}", a[0], way.0, t.0, 100.0 * d.0, 100.0 * d.1);
     }
 }
