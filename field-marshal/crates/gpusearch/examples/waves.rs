@@ -4,6 +4,8 @@
 //! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
 //! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out. WAVES_NEW=1: every move with a new
 //! tree and no waiting, so that all ways have the same positions to search.
+//! WAVES_FROM=1766412345: every map begins at its moment, the first at that second of the clock, as with `speed`'s GPUSEARCH_FROM: beside a
+//! `speed` with the same times and moves both go through the same positions at once. With one width only.
 //! GPUSEARCH_NINE=MODEL,MODEL,MODEL (or `core`) and GPUSEARCH_NINE_HOW: the Neural Engine and the core beside it (`Ocean::open`).
 //! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2,other=1,lap=1,both=1,pieces=1/2/4/4: other settings of `WaveHow`.
 
@@ -125,9 +127,20 @@ fn main() {
     }
     if only == "steps" { return; }
     println!();
+    let from = std::env::var("WAVES_FROM").ok().map(|v| std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(v.parse().expect("a second of the clock")));
     for (m, map) in maps.iter().enumerate() {
         for &width in &widths {
             w.set_width(width);
+            if let Some(from) = from {
+                let begin = from + ((think + wait) * ticks + Duration::from_millis(1500)) * m as u32;
+                if let Ok(late) = std::time::SystemTime::now().duration_since(begin) {
+                    println!("{map}: begins {:.0} ms after its time, so not all of it is at the same time as the other", late.as_secs_f64() * 1e3);
+                }
+                while let Ok(left) = begin.duration_since(std::time::SystemTime::now()) {
+                    w.sea.stay_ready();
+                    std::thread::sleep(left.min(Duration::from_millis(500)));
+                }
+            }
             // sums over the ticks: lines, lines kept, lines while waiting, tick over time, waves, tree kept, waiting, met, capped, deepest
             let mut sum = [0f64; 10];
             let mut read = 0f64;
