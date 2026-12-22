@@ -38,7 +38,7 @@ pub struct JointHow {
     pub little: f64,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 60, think: 0.45, grain: 0.1, calm: 0.8, shared: 24, given: 512, little: 0.01 } }
+    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 60, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -86,6 +86,8 @@ pub struct Joint<C: Chip, S: Sea> {
     /// the waves' new lines then; what each half did lately; the core's part of all lines
     seen: u32,
     can: [f64; 2],
+    /// waves so far, and their lines that ended at pairs of the core's
+    sent: [u32; 2],
     part: f64,
     map: usize,
     /// the waves still had some out at the end of the last search: their tree is not whole, and the core's root is what counts
@@ -105,7 +107,7 @@ fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
 
 impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], part: how.core, map: 0, late: false, batches: 0 }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, map: 0, late: false, batches: 0 }
     }
     /// The core's half starts anew at the waves' root, `s`: a position of map `map`. Nothing of the waves may be out.
     pub fn join(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
@@ -114,10 +116,13 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         (self.did, self.was, self.waves.held) = (Did::default(), 0, true);
         self.flow.plant_by(map, s, cfg, until)?;
         (self.can, self.part) = ([0.0; 2], self.how.core);
-        self.seen = self.waves.told().lines - self.waves.told().lent;
+        let told = self.waves.told();
+        (self.seen, self.sent) = (told.lines - told.lent, [told.waves, told.lent]);
         self.flow.apart(self.part, self.how.grain);
         let (w, f) = (self.waves.at_root(), self.flow.root_at() as u32);
         self.shared.push(Shared { w, f, at: Default::default(), turns: Default::default(), all: (0, 0.0), on: false, up: None });
+        // (before the core's first line: it is to pick from the waves' list, and what it counts there stays. A wave that is out changes no list)
+        self.begin(0);
         Ok(())
     }
 
@@ -320,7 +325,11 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         // Each half gets of the lines what it can do of them: the core all that it had the time for, the waves the new lines they brought.
         let told = self.waves.told();
         let now = told.lines - told.lent;
-        let (a, b) = (own + self.how.less * self.flow.far() as f64, now.wrapping_sub(self.seen) as f64);
+        // (as many of the waves' lines as ended at pairs of the core's would have brought as much elsewhere)
+        let (begun, lent) = (((told.waves - self.sent[0]) * self.waves.wide()) as f64, (told.lent - self.sent[1]) as f64);
+        self.sent = [told.waves, told.lent];
+        let b = now.wrapping_sub(self.seen) as f64 / (1.0 - lent / begun.max(1.0)).max(0.1);
+        let a = own + self.how.less * self.flow.far() as f64;
         self.seen = now;
         self.can = [self.can[0] * self.how.calm + a, self.can[1] * self.how.calm + b];
         self.part = (self.can[0] / (self.can[0] + self.can[1]).max(1.0)).clamp(0.05, self.how.core);
@@ -466,11 +475,13 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         let (t0, from) = (Instant::now(), self.waves.visits());
         let told = self.waves.told();
         let whole = until.map_or(self.how.think, |u| u.saturating_duration_since(t0).as_secs_f64());
+        // (too short for two halves, as a tick in which nobody can do anything)
+        if whole < 0.004 { return self.waves.run(lines, until, ahead, Some(lead)); }
         // (the first wave goes while the core's half gets its root)
         self.waves.held = true;
         self.waves.turn(until, ahead, false)?;
         match self.join(self.map, lead.root, lead.cfg, until) {
-            Ok(()) => self.seen = told.lines - told.lent,
+            Ok(()) => (self.seen, self.sent) = (told.lines - told.lent, [told.waves, told.lent]),
             Err(Not::Late) => return self.end(until).map(|_| 0),
             Err(_) => return Err(Lost),
         }
