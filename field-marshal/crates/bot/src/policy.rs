@@ -498,7 +498,7 @@ pub struct Playbook {
     pub tree_pv_flow_join: u32,
     /// With `tree_pv_flow`: boards whose numbers from the network the GPU keeps, so that a position that looks to the network
     /// like an earlier one skips it (`FlowHow::known`): 0 none, else a power of two, 160 bytes of the GPU's memory each. At
-    /// half a million a third to half of all boards are spared. Not with `tree_pv_flow_side`.
+    /// half a million a third to half of all boards are spared.
     pub tree_pv_flow_known: u32,
     /// With `tree_pv_flow`: batches out at once (1 to 4), and whether the GPU may work on two of them
     /// side by side. Which is fastest depends on the machine, and a wrong one costs more than half

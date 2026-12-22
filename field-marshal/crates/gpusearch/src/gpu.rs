@@ -158,7 +158,7 @@ impl Map {
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize)], side)?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("SIDE", side as usize)], side)?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -253,8 +253,7 @@ impl Metal {
         let maps = maps.into_iter().enumerate().map(|(i, (net, t))| Map::open(net, t, how, size, side, i)).collect::<Result<Vec<_>, _>>()?;
         let first = maps.first().ok_or("no map")?;
         let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, how.max_acts as usize)?);
-        // (side by side one batch would read what the other writes)
-        let boards = if side { 0 } else { how.known as usize };
+        let boards = how.known as usize;
         assert!(boards == 0 || boards.is_power_of_two(), "the number of boards that are kept must be a power of two");
         let known: Buf<GKnown> = first.g.shared(16, boards.max(1))?;
         let kept = first.g.buffer(17, boards.max(1) * OUT * 2, true)?;
