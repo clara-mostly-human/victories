@@ -1,6 +1,6 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
-use crate::flow::{buckets, Chip, FlowHow, GAsk, GGot, Kid, Lost, LIST0, SLOTS};
+use crate::flow::{buckets, parts, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
@@ -9,10 +9,11 @@ use victris_engine::pvnet::{PvNet, CLASSES};
 extern "C" {
     fn gm_open(src: *const c_char, names: *const *const c_char, n: i32) -> *mut c_void;
     fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
+    fn gm_stride(g: *mut c_void, slot: i32, bytes: usize);
     fn gm_ptr(g: *mut c_void, b: i32) -> *mut c_void;
     fn gm_bind(g: *mut c_void, slot: i32, b: i32);
     fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
-    fn gm_go(g: *mut c_void, c: *const Cmd, n: i32);
+    fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
     fn gm_poll(g: *mut c_void, wait: f64) -> i32;
     fn gm_out(g: *mut c_void) -> i32;
     fn gm_worked(g: *mut c_void) -> f64;
@@ -87,6 +88,13 @@ impl Gpu {
         let id = self.buffer(slot, len * std::mem::size_of::<T>(), false)?;
         Ok(Buf { p: unsafe { gm_ptr(self.0, id) } as *mut T, len, id })
     }
+    /// A buffer that only the GPU sees, of `bytes` bytes for each batch out.
+    fn hidden(&self, slot: i32, bytes: usize) -> Result<(), String> {
+        let bytes = bytes.next_multiple_of(256);
+        self.buffer(slot, bytes * SLOTS, true)?;
+        unsafe { gm_stride(self.0, slot, bytes) };
+        Ok(())
+    }
     fn hold<T: Copy>(&self, slot: i32, from: &[T]) -> Result<Buf<T>, String> {
         let mut b = self.shared(slot, from.len())?;
         b.copy_from_slice(from);
@@ -127,15 +135,15 @@ impl Map {
         g.hold(8, &t.bounce)?;
         let aim = g.shared(9, 1)?;
         g.hold(10, &[GCfg { even: how.even, max_acts: how.max_acts }])?;
-        let n_acts = g.shared(11, 1)?;
+        let n_acts = g.shared(11, SLOTS)?;
         let (asks, got) = (g.shared(18, size * SLOTS)?, g.shared(19, size * SLOTS)?);
         // the network's inputs, their values and how many, the layers between, the numbers that come out
-        g.buffer(22, views * CAPIN * 2, true)?;
-        g.buffer(23, views * CAPIN * 4, true)?;
-        g.buffer(24, views * 2, true)?;
-        g.buffer(27, views * net.h1 * 2, true)?;
-        g.buffer(28, views * net.h2 * 2, true)?;
-        g.buffer(29, views * OUT * 4, true)?;
+        g.hidden(22, views * CAPIN * 2)?;
+        g.hidden(23, views * CAPIN * 4)?;
+        g.hidden(24, views * 2)?;
+        g.hidden(27, views * net.h1 * 2)?;
+        g.hidden(28, views * net.h2 * 2)?;
+        g.hidden(29, views * OUT * 4)?;
         // all weights in one buffer, the biases in another; the score and the kinds of turn side by side
         let (l, h1, h2) = (net.layout(), net.h1, net.h2);
         let mut last = vec![0.0f32; h2 * OUT];
@@ -224,14 +232,15 @@ impl Chip for Metal {
         self.size
     }
     fn clear(&mut self) {
+        let max_acts = self.acts.len as u32;
         let m = &mut self.maps[self.now];
         let k = m.t.rules.kmax as usize;
         m.dirs[DIR_EXTRA..].copy_from_slice(&m.t.dirs[DIR_EXTRA..]);
         m.sweeps[DIR_EXTRA * k..].copy_from_slice(&m.t.sweeps[DIR_EXTRA * k..]);
-        m.n_acts[0] = LIST0;
+        m.n_acts.copy_from_slice(&parts(max_acts));
     }
-    fn lists_from(&mut self, at: u32) {
-        self.maps[self.now].n_acts[0] = at;
+    fn lists_from(&mut self, at: [u32; SLOTS]) {
+        self.maps[self.now].n_acts.copy_from_slice(&at);
     }
     fn asks(&mut self, slot: usize) -> &mut [GAsk] {
         &mut self.maps[self.now].asks[slot * self.size..][..self.size]
@@ -249,7 +258,7 @@ impl Chip for Metal {
             step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
             step(5, [views, 1, 1], simd),
         ];
-        unsafe { gm_go(m.g.0, c.as_ptr(), c.len() as i32) }
+        unsafe { gm_go(m.g.0, c.as_ptr(), c.len() as i32, slot as i32) }
     }
     fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
         match unsafe { gm_poll(self.maps[self.now].g.0, if wait { PATIENCE } else { 0.0 }) } {

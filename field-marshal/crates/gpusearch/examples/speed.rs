@@ -1,6 +1,6 @@
 //! What a move gets at live speed: games of a network against itself, with the tree kept from tick to
 //! tick and lines while waiting, as the bot plays them.
-//!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP]
+//!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP] [BATCHES OUT]
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 2_000_000), number(4, 30));
+    let ahead = number(5, 2) as usize;
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
@@ -34,13 +35,13 @@ fn main() {
         let mut rng = Rng::new(9);
         let mut s = e.new_match(3);
         let mut last = None;
-        // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept
-        let mut sum = [0f64; 8];
+        // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
+        let mut sum = [0f64; 9];
         let (mut late, mut moved) = (0f64, (0, 0f64));
         for t in 0..ticks {
             let begun = Instant::now();
             let kept = last.is_some_and(|old| f.advance_to(e, &old, &s, &cfg));
-            let (was, idle) = if kept { ((f.batches, f.worked), f.idle) } else { ((0, 0), 0.0) };
+            let (was, idle) = if kept { ((f.batches, f.worked, f.told().0.walks), f.idle) } else { ((0, 0, 0), 0.0) };
             if kept {
                 f.aim(&s, &cfg);
             } else {
@@ -48,10 +49,10 @@ fn main() {
                 f.plant(m, &s, &cfg).unwrap();
             }
             let had = if kept { f.visits() } else { 0 };
-            let lines = f.run(u32::MAX, Some(begun + think), 2, Some(&Lead { e, cfg: &cfg, root: &s })).unwrap();
+            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: &s })).unwrap();
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             late = late.max(over);
-            let did = [f.batches - was.0, f.worked - was.1];
+            let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
             let idle = f.idle - idle;
             // (one move in eight is drawn from the lines, so that the games are not all one)
             let pair = f.root().map(|l| {
@@ -61,8 +62,8 @@ fn main() {
                 let best = l.iter().max_by_key(|a| a.1);
                 if t % 8 == 7 { drawn } else { best }.map_or(RawTurn::IDLE, |a| a.0)
             });
-            let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), 2).unwrap().unwrap_or(0);
-            for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64]) {
+            let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap().unwrap_or(0);
+            for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64]) {
                 *s += v / ticks as f64;
             }
             last = Some(s);
@@ -73,8 +74,8 @@ fn main() {
         }
         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
         println!(
-            "{}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
-            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+            "{}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
         f.moved = (0, 0.0);
     }

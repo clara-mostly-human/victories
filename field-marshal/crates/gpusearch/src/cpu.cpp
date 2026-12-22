@@ -4,6 +4,7 @@ typedef unsigned long ulong;  // (macOS has uint and ushort but not this one)
 #endif
 // (all of the library's headers before gs.h, which gives `thread` and `constant` a meaning of their own)
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -75,6 +76,7 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->lines.resize(how->most + 256 + 64 + how->walkers);
     f->round = 0;
     f->goal = ~0u;
+    f->part = PART_LEN(how->max_acts);
     return f;
 }
 void gs_flow_close(Flow* f) { delete f; }
@@ -84,7 +86,7 @@ void gs_flow_plant(Flow* f) {
     f->first = -1;
     f->cuts.clear();
     f->root = 0;
-    f->top = LIST0;
+    for (uint p = 0; p < PARTS; p++) f->tops[p] = flow_part(*f, p);
     f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
     f->walk.clear();
     f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
@@ -116,8 +118,12 @@ unsigned gs_flow_child(const Flow* f, unsigned i, unsigned j) {
     return k->id - 1;
 }
 void gs_flow_root(Flow* f, unsigned id) { flow_root(*f, id); }
-// (see `flow_keep`) returns where the lists end now, 0 when nothing could be done
-unsigned gs_flow_keep(Flow* f, int x, unsigned turn, unsigned most) { return flow_keep(*f, x, turn, most) ? (f->top + LIST_STEP - 1) / LIST_STEP * LIST_STEP : 0; }
+// (see `flow_keep`) `ends`: where the lists of each part end now; false when nothing could be done
+bool gs_flow_keep(Flow* f, int x, unsigned turn, unsigned most, unsigned* ends) {
+    if (!flow_keep(*f, x, turn, most)) return false;
+    for (uint p = 0; p < PARTS; p++) ends[p] = f->tops[p];
+    return true;
+}
 // lines from now on begin with turn `turn` of fighter `x`, the other's turns in the shares they have at the root now; x < 0: no longer
 void gs_flow_first(Flow* f, int x, unsigned turn) {
     f->first = x;
@@ -130,7 +136,13 @@ void gs_flow_first(Flow* f, int x, unsigned turn) {
     f->given.assign(len, 0);
     for (uint i = 0; i < len; i++) f->odds[i] = (double)f->acts[d.acts[1 - x] + i].n / (double)(d.n > 0 ? d.n : 1);
 }
-void gs_flow_room(const Flow* f, unsigned* nodes, unsigned* acts) { *nodes = f->n_nodes; *acts = f->top; }
+// positions in the store, and the room their lists take, going by the fullest part
+void gs_flow_room(const Flow* f, unsigned* nodes, unsigned* acts) {
+    uint most = 0;
+    for (uint p = 0; p < PARTS; p++) most = std::max(most, f->tops[p] - p * f->part);
+    *nodes = f->n_nodes;
+    *acts = PARTS * most;
+}
 unsigned gs_flow_batch(Flow* f, GAsk* out, unsigned most) { return flow_batch(*f, out, most); }
 bool gs_flow_full(const Flow* f) { return flow_full(*f); }
 unsigned gs_flow_wants(const Flow* f) { return (uint)(f->asks.size() + f->kids.size()); }

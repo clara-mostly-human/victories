@@ -1,8 +1,13 @@
 // A thin layer over Metal: compiles the kernels from source, holds the buffers, and hands the GPU a list of steps in one
 // command buffer. Every kernel sees the same table of buffers, so a list needs them set once.
+// Metal is told not to look for hand-overs that touch the same buffers: two that are out at once then run side by side. That
+// they do not disturb each other is the caller's part: each has a place of its own in the buffers it writes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+#define PLACES 8
 
 @interface Search : NSObject {
 @public
@@ -11,10 +16,12 @@
     NSMutableArray<id<MTLComputePipelineState>>* kernels;
     NSMutableArray<id<MTLBuffer>>* buffers;
     int bound[30];                                // the buffer in each slot, -1 none
+    size_t stride[30];                            // the bytes from one place's part of it to the next's
     NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
+    int places[PLACES];                           // theirs
     NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked
-    id<MTLSharedEvent> event;                     // raised by the GPU itself after each, which is seen sooner than the
-    uint64_t sent, seen;                          // command buffer's own word
+    id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
+    uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
     double last;
 }
 @end
@@ -34,7 +41,7 @@ void* gm_open(const char* src, const char** names, int n) {
         g->dev = MTLCreateSystemDefaultDevice();
         if (!g->dev) return NULL;
         g->queue = [g->dev newCommandQueue];
-        g->event = [g->dev newSharedEvent];
+        for (int i = 0; i < PLACES; i++) g->events[i] = [g->dev newSharedEvent];
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
         g->out = [NSMutableArray new];
@@ -69,35 +76,38 @@ void gm_close(void* p) {
 // a buffer of `len` bytes, all zero, that only the GPU sees when `hidden`; returns its number, -1 when there is no room
 int gm_buffer(void* p, size_t len, int hidden) {
     Search* g = (__bridge Search*)p;
-    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (getenv("GPUSEARCH_TRACKED") ? MTLResourceHazardTrackingModeTracked : MTLResourceHazardTrackingModeUntracked)];
     if (!b) return -1;
     [g->buffers addObject:b];
     return (int)g->buffers.count - 1;
 }
 void* gm_ptr(void* p, int b) { return ((__bridge Search*)p)->buffers[b].contents; }
 void gm_bind(void* p, int slot, int b) { ((__bridge Search*)p)->bound[slot] = b; }
+// the kernels of place k see the buffer in this slot from `bytes` * k on
+void gm_stride(void* p, int slot, size_t bytes) { ((__bridge Search*)p)->stride[slot] = bytes; }
 // binds buffer `b` of one to a slot of another
 void gm_lend(void* from, int b, void* to, int slot) {
     Search* g = (__bridge Search*)to;
     [g->buffers addObject:((__bridge Search*)from)->buffers[b]];
     g->bound[slot] = (int)g->buffers.count - 1;
 }
-// hands the steps over, one after another
-void gm_go(void* p, const Cmd* c, int n) {
+// hands the steps over, one after another; nothing else is out in that place
+void gm_go(void* p, const Cmd* c, int n, int place) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         for (int i = 0; i < 30; i++)
-            if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
+            if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:g->stride[i] * place atIndex:i];
         for (int i = 0; i < n; i++) {
             if (i == 0 || c[i].value != c[i - 1].value) [e setBytes:&c[i].value length:4 atIndex:30];
             [e setComputePipelineState:g->kernels[c[i].kernel]];
             [e dispatchThreadgroups:MTLSizeMake(c[i].groups[0], c[i].groups[1], c[i].groups[2]) threadsPerThreadgroup:MTLSizeMake(c[i].threads[0], c[i].threads[1], c[i].threads[2])];
         }
         [e endEncoding];
-        [cb encodeSignalEvent:g->event value:++g->sent];
+        [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
         [cb commit];
+        g->places[g->out.count] = place;
         [g->out addObject:cb];
     }
 }
@@ -105,7 +115,7 @@ void gm_go(void* p, const Cmd* c, int n) {
 static int back(Search* g) {
     id<MTLCommandBuffer> cb = g->out[0];
     [g->out removeObjectAtIndex:0];
-    g->seen++;
+    for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
     if (cb.status == MTLCommandBufferStatusError) {
         fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
         return -1;
@@ -120,8 +130,10 @@ int gm_poll(void* p, double wait) {
     if (!g->out.count) return 0;
     @autoreleasepool {
         double from = 0;
+        id<MTLSharedEvent> event = g->events[g->places[0]];
+        uint64_t want = g->sent[g->places[0]];
         for (unsigned k = 1;; k++) {
-            if (g->event.signaledValue > g->seen) return back(g);
+            if (event.signaledValue >= want) return back(g);
             if (wait <= 0) return 0;
             if (k % 4096 == 0) {
                 if (g->out[0].status == MTLCommandBufferStatusError) return back(g);
@@ -150,6 +162,7 @@ double gm_worked(void* p) {
         for (id<MTLCommandBuffer> cb in g->past) {
             [cb waitUntilCompleted];
             double from = cb.GPUStartTime > g->last ? cb.GPUStartTime : g->last;
+            if (cb.GPUEndTime <= from) continue;
             sum += cb.GPUEndTime - from;
             g->last = cb.GPUEndTime;
         }

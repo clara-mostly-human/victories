@@ -36,11 +36,12 @@ kernel void f_learn(TABLES, constant GAims& aim [[buffer(9)]], constant GCfg& cf
     GF f = pos[id].f[x], o = pos[id].f[1 - x];
     Listed l;
     listed(c, f, o, (int)x, aim, out + v * OUT + 1, cfg.even, m, pool, l);
-    uint from = simd_broadcast_first(m == 0 ? aadd(n_acts, (l.total + LIST_STEP - 1) / LIST_STEP * LIST_STEP) : 0u);
+    uint part = (value & 0xffff) / (NV / 2);
+    uint from = simd_broadcast_first(m == 0 ? aadd(n_acts + part, (l.total + LIST_STEP - 1) / LIST_STEP * LIST_STEP) : 0u);
     if (m == 0) {
         g.acts[x] = from;
         g.len[x] = l.total;
     }
-    if (from + TURNS_MAX > cfg.max_acts) return;
+    if (from + TURNS_MAX > (part + 1) * PART_LEN(cfg.max_acts)) return;
     for (uint i = 0; i < l.n; i++) new_act(acts[from + l.place[i]], l.code[i], l.prior[i]);
 }

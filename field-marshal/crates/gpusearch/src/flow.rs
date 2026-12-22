@@ -40,7 +40,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000).min(8 << 24) as u32 / 8 * 8, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
     }
 }
 
@@ -102,7 +102,7 @@ extern "C" {
     fn gs_flow_at(f: *const c_void) -> u32;
     fn gs_flow_child(f: *const c_void, i: u32, j: u32) -> u32;
     fn gs_flow_root(f: *mut c_void, id: u32);
-    fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32) -> u32;
+    fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32, ends: *mut [u32; SLOTS]) -> bool;
     fn gs_flow_first(f: *mut c_void, x: i32, turn: u32);
     fn gs_flow_room(f: *const c_void, nodes: *mut u32, acts: *mut u32);
     fn gs_flow_batch(f: *mut c_void, out: *mut GAsk, most: u32) -> u32;
@@ -114,12 +114,20 @@ extern "C" {
     fn gs_flow_learn(w: *const RawTables, pos: *const GPos, aim: *const GAims, asks: *const GAsk, got: *mut GGot, n: u32, out: *const f32, even: f32, acts: *mut GAct, n_acts: *mut u32);
 }
 
-/// Batches that may be out at once.
-pub const SLOTS: usize = 4;
+/// Batches that may be out at once. The store of lists has a part for each (`PARTS` in `flow.h`).
+pub const SLOTS: usize = 3;
 /// Turns the root's lists have room for, and where the other lists begin (as in `flow.h`).
 pub const ROOT_ROOM: usize = 256;
 pub(crate) const LIST0: u32 = 8 + 2 * ROOT_ROOM as u32;
 const NODE_BITS: u32 = 21;
+/// Where the lists of each part begin when there are none.
+pub(crate) fn parts(max_acts: u32) -> [u32; SLOTS] {
+    std::array::from_fn(|p| if p == 0 { LIST0 } else { p as u32 * part_len(max_acts) })
+}
+/// `PART_LEN` in `flow.h`.
+pub(crate) fn part_len(max_acts: u32) -> u32 {
+    max_acts / SLOTS as u32 / 8 * 8
+}
 
 /// Where the tree lies, and who works positions out. It may know several maps, one at a time.
 pub trait Chip {
@@ -134,8 +142,8 @@ pub trait Chip {
     /// A new first position has been packed: every list of turns is forgotten, and the tables count
     /// as they are now.
     fn clear(&mut self);
-    /// The tree was moved together: the next list goes to `at`.
-    fn lists_from(&mut self, at: u32);
+    /// The tree was moved together: the next lists of each part go to `at`.
+    fn lists_from(&mut self, at: [u32; SLOTS]);
     /// where the next batch's asks go (one of `SLOTS` places, by turns)
     fn asks(&mut self, slot: usize) -> &mut [GAsk];
     fn start(&mut self, slot: usize, n: usize);
@@ -165,7 +173,7 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn clear(&mut self) {
         (**self).clear()
     }
-    fn lists_from(&mut self, at: u32) {
+    fn lists_from(&mut self, at: [u32; SLOTS]) {
         (**self).lists_from(at)
     }
     fn asks(&mut self, slot: usize) -> &mut [GAsk] {
@@ -425,13 +433,14 @@ impl<C: Chip> Flow<C> {
         let a_node = (acts as f64 / n.max(1) as f64).max(1.0);
         let most = ((self.how.max_nodes as f64).min(self.how.max_acts as f64 / a_node) / 4.0).min(KEEP);
         let (x, turn) = first.map_or((-1, 0), |(x, i)| (x as i32, i as u32));
-        let at = unsafe { gs_flow_keep(self.f, x, turn, most as u32) };
-        if at > 0 {
-            self.chip.lists_from(at);
+        let mut ends = [0; SLOTS];
+        let kept = unsafe { gs_flow_keep(self.f, x, turn, most as u32, &mut ends) };
+        if kept {
+            self.chip.lists_from(ends);
         }
         self.tidy = t0.elapsed().as_secs_f64();
         self.moved = (self.moved.0 + 1, self.moved.1 + self.tidy);
-        at > 0 && !unsafe { gs_flow_full(self.f) }
+        kept && !unsafe { gs_flow_full(self.f) }
     }
 
     /// Lines until `lines` more have their result or `until` is past; `ahead` batches out at once.
@@ -621,7 +630,7 @@ pub struct Slow<'a> {
     pos: Vec<GPos>,
     acts: Vec<GAct>,
     table: Vec<Kid>,
-    n_acts: u32,
+    n_acts: [u32; SLOTS],
     asks: Vec<GAsk>,
     got: Vec<GGot>,
     idx: Vec<u16>,
@@ -638,7 +647,7 @@ impl<'a> Slow<'a> {
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
             maps, now: 0, aim: GAims::default(), lag, asked: 0, silent: None, even: how.even, size,
-            nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); how.max_acts as usize], table: vec![Kid::default(); buckets(n)], n_acts: LIST0,
+            nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); how.max_acts as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts),
             asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
             idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(),
         }
@@ -662,9 +671,9 @@ impl Chip for Slow<'_> {
         self.size
     }
     fn clear(&mut self) {
-        self.n_acts = LIST0;
+        self.n_acts = parts(self.acts.len() as u32);
     }
-    fn lists_from(&mut self, at: u32) {
+    fn lists_from(&mut self, at: [u32; SLOTS]) {
         self.n_acts = at;
     }
     fn asks(&mut self, slot: usize) -> &mut [GAsk] {
@@ -673,7 +682,7 @@ impl Chip for Slow<'_> {
     fn start(&mut self, slot: usize, n: usize) {
         let (net, tables) = &self.maps[self.now];
         let (w, asks, got) = (tables.raw(), &self.asks[slot * self.size..][..n], &mut self.got[slot * self.size..][..n]);
-        assert!(self.n_acts as usize + n * 2 * LISTS <= self.acts.len());
+        assert!(self.n_acts[slot] as usize + n * 2 * LISTS <= (slot + 1) * part_len(self.acts.len() as u32) as usize);
         unsafe { gs_flow_step(&w, self.pos.as_mut_ptr(), asks.as_ptr(), got.as_mut_ptr(), n as u32, self.idx.as_mut_ptr(), self.val.as_mut_ptr(), self.cnt.as_mut_ptr()) };
         for v in 0..2 * n {
             let k = self.cnt[v] as usize;
@@ -684,7 +693,7 @@ impl Chip for Slow<'_> {
             self.out[v * OUT] = self.p.g;
             self.out[v * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
         }
-        unsafe { gs_flow_learn(&w, self.pos.as_ptr(), &self.aim, asks.as_ptr(), got.as_mut_ptr(), n as u32, self.out.as_ptr(), self.even, self.acts.as_mut_ptr(), &mut self.n_acts) };
+        unsafe { gs_flow_learn(&w, self.pos.as_ptr(), &self.aim, asks.as_ptr(), got.as_mut_ptr(), n as u32, self.out.as_ptr(), self.even, self.acts.as_mut_ptr(), &mut self.n_acts[slot]) };
     }
     fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
         if self.silent.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
