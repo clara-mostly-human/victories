@@ -161,12 +161,28 @@ pub trait Reader: Sync {
     fn done(&self, slot: usize) -> bool;
     /// a batch came back broken: its answers never will be
     fn failed(&self) -> bool;
+    /// chips it reads on, at most `CHIPS`: each has `Batching::deep` batches out at once
+    fn chips(&self) -> usize { 1 }
+    /// the chip a slot belongs to
+    fn chip(&self, _slot: usize) -> usize { 0 }
+    /// positions this slot holds, at most `room`
+    fn fits(&self, _slot: usize) -> usize { self.room() }
+    /// how long a batch takes on a chip, against the others: the next batch goes where it would be back first
+    fn cost(&self, _chip: usize) -> f32 { 1.0 }
     /// the view's score and its number for each kind of turn
     fn out(&self, slot: usize, view: usize, to: &mut [f32; 1 + crate::pvnet::CLASSES]);
 }
 
+/// Most chips a `Reader` reads on.
+pub const CHIPS: usize = 2;
+
+/// When a chip had a batch out: since when it has, and for how long it had before.
+#[derive(Default)]
+struct Spell { since: Option<std::time::Instant>, had: std::time::Duration }
+
 /// A position waiting in a batch.
-struct Held { line: u32, key: u64, s: State, between: Option<std::sync::Arc<State>> }
+/// (`s`, the position, only when its turn lists are made as soon as its answers are back)
+struct Held { line: u32, key: u64, s: Option<Box<State>>, between: Option<std::sync::Arc<State>> }
 
 /// The batch being filled, the slots free, and the answers back but not yet taken.
 struct Fill { cur: Option<usize>, n: usize, free: Vec<usize>, back: Vec<(usize, usize, usize)> }
@@ -176,8 +192,8 @@ struct Batches<'r> {
     /// send a batch once it has this many positions and the reader has fewer than `deep` under way
     least: usize,
     deep: usize,
-    /// one thread does everything: turn lists are left until a line is played on from the position
-    lazy: bool,
+    /// the search is over: whoever still waits for a free slot gives its position up
+    over: std::sync::atomic::AtomicBool,
     fill: std::sync::Mutex<Fill>,
     items: Vec<Vec<std::cell::UnsafeCell<Option<Held>>>>,
     written: Vec<std::sync::atomic::AtomicUsize>,
@@ -185,7 +201,10 @@ struct Batches<'r> {
     left: Vec<std::sync::atomic::AtomicUsize>,
     /// 0 filling or free, 1 sent, 2 answers taken up
     phase: Vec<std::sync::atomic::AtomicUsize>,
-    flying: std::sync::atomic::AtomicUsize,
+    /// batches out, by chip
+    flying: [std::sync::atomic::AtomicUsize; CHIPS],
+    spells: [std::sync::Mutex<Spell>; CHIPS],
+    sent_to: [std::sync::atomic::AtomicUsize; CHIPS],
     sent: std::sync::atomic::AtomicUsize,
     /// groups of answers back, so that a thread with nothing to do need not take the lock to see there are none
     ready: std::sync::atomic::AtomicUsize,
@@ -193,16 +212,41 @@ struct Batches<'r> {
 unsafe impl Sync for Batches<'_> {}
 
 impl<'r> Batches<'r> {
-    fn new(r: &'r dyn Reader, least: usize, deep: usize, lazy: bool) -> Batches<'r> {
+    fn new(r: &'r dyn Reader, least: usize, deep: usize) -> Batches<'r> {
         use std::sync::atomic::AtomicUsize;
         let k = r.slots();
         let zeros = || (0..k).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
         Batches {
-            r, least: least.min(r.room()), deep, lazy,
+            r, least: least.min(r.room()), deep, over: false.into(),
             fill: std::sync::Mutex::new(Fill { cur: None, n: 0, free: (0..k).collect(), back: Vec::new() }),
             items: (0..k).map(|_| (0..r.room()).map(|_| std::cell::UnsafeCell::new(None)).collect()).collect(),
-            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: AtomicUsize::new(0), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
+            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
         }
+    }
+    /// Whether any batch is out.
+    fn any_out(&self) -> bool {
+        self.flying.iter().any(|f| f.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+    /// Since when some chip has had a batch out without a break (None: nothing is out).
+    fn out_since(&self) -> Option<std::time::Instant> {
+        self.spells.iter().filter_map(|s| grab(s).since).min()
+    }
+    /// Batches out on `chip` before and after one more, or one fewer; keeps its spells.
+    fn count(&self, chip: usize, up: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut s = grab(&self.spells[chip]);
+        if up {
+            if self.flying[chip].fetch_add(1, SeqCst) == 0 { s.since = Some(std::time::Instant::now()); }
+        } else if self.flying[chip].fetch_sub(1, SeqCst) == 1 {
+            if let Some(t) = s.since.take() { s.had += t.elapsed(); }
+        }
+    }
+    /// A free slot for the next batch: on the chip where it would be back first.
+    fn pick(&self, f: &mut Fill) -> Option<usize> {
+        if self.r.chips() == 1 { return f.free.pop(); }
+        let when = |c: usize| (self.flying[c].load(std::sync::atomic::Ordering::Relaxed) + 1) as f32 * self.r.cost(c);
+        let i = (0..f.free.len()).min_by(|a, b| when(self.r.chip(f.free[*a])).total_cmp(&when(self.r.chip(f.free[*b]))))?;
+        Some(f.free.swap_remove(i))
     }
     /// Sends slot `k` when it is closed and all its positions are written (once).
     fn send(&self, k: usize) {
@@ -211,6 +255,7 @@ impl<'r> Batches<'r> {
         if n > 0 && self.written[k].load(SeqCst) == n && self.closed[k].compare_exchange(n, 0, SeqCst, SeqCst).is_ok() {
             self.left[k].store(n, SeqCst);
             self.sent.fetch_add(1, SeqCst);
+            self.sent_to[self.r.chip(k)].fetch_add(1, SeqCst);
             self.r.go(k, 2 * n);
             self.phase[k].store(1, SeqCst);
         }
@@ -218,12 +263,12 @@ impl<'r> Batches<'r> {
     /// Closes the batch being filled if it is worth sending now.
     fn close(&self, least: usize) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        if self.flying.load(SeqCst) >= self.deep { return false; }
+        if (0..self.r.chips()).all(|c| self.flying[c].load(SeqCst) >= self.deep) { return false; }
         // (a look without the lock would do as well; this one is rare)
         let mut f = grab(&self.fill);
         let Some(k) = f.cur else { return false };
-        if f.n < least { return false; }
-        self.flying.fetch_add(1, SeqCst);
+        if f.n < least.min(self.r.fits(k)) || self.flying[self.r.chip(k)].load(SeqCst) >= self.deep { return false; }
+        self.count(self.r.chip(k), true);
         self.closed[k].store(f.n, SeqCst);
         f.cur = None;
         f.n = 0;
@@ -237,7 +282,7 @@ impl<'r> Batches<'r> {
         use crate::pvnet::CLASSES;
         for k in 0..self.phase.len() {
             if self.phase[k].load(SeqCst) == 1 && self.r.done(k) && self.phase[k].compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
-                self.flying.fetch_sub(1, SeqCst);
+                self.count(self.r.chip(k), false);
                 let n = self.left[k].load(SeqCst);
                 let mut f = grab(&self.fill);
                 for a in (0..n).step_by(8) { f.back.push((k, a, (a + 8).min(n))); }
@@ -257,10 +302,10 @@ impl<'r> Batches<'r> {
                 rest[f * CLASSES..(f + 1) * CLASSES].copy_from_slice(&o[f][1..]);
             }
             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
-            let child = if self.lazy {
-                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None }
-            } else {
-                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None }
+            // alone, a thread leaves the turn lists until a line is played on from the position
+            let child = match &h.s {
+                None => Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
+                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
             };
             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
         }
@@ -274,8 +319,9 @@ impl<'r> Batches<'r> {
         }
         true
     }
-    /// Plays a job out and puts the position it leads to in the batch being filled.
-    fn play(&self, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
+    /// Plays a job out and puts the position it leads to in the batch being filled; with `lists`
+    /// its turn lists are made as soon as its answers are back.
+    fn play(&self, lists: bool, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
         use std::sync::atomic::Ordering::SeqCst;
         let mut s = match &job.base { Some(state) => **state, None => *root };
         let mut between = None;
@@ -291,12 +337,12 @@ impl<'r> Batches<'r> {
         }
         let (k, i) = loop {
             let mut f = grab(&self.fill);
-            if f.cur.is_none() { f.cur = f.free.pop(); f.n = 0; }
+            if f.cur.is_none() { f.cur = self.pick(&mut f); f.n = 0; }
             if let Some(k) = f.cur {
                 let i = f.n;
                 f.n += 1;
-                if f.n == self.r.room() {
-                    self.flying.fetch_add(1, SeqCst);
+                if f.n == self.r.fits(k) {
+                    self.count(self.r.chip(k), true);
                     self.closed[k].store(f.n, SeqCst);
                     f.cur = None;
                     f.n = 0;
@@ -304,13 +350,14 @@ impl<'r> Batches<'r> {
                 break (k, i);
             }
             drop(f);
+            if self.over.load(SeqCst) { return; }
             if !self.take(e, net, even, aim, outs, answered, pass, buf) { std::hint::spin_loop(); }
         };
         for f in 0..2 {
             encode(e, &s, f, x);
             self.r.put(k, 2 * i + f, x);
         }
-        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s, between }) };
+        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s: lists.then(|| Box::new(s)), between }) };
         self.written[k].fetch_add(1, SeqCst);
         self.send(k);
     }
@@ -318,7 +365,7 @@ impl<'r> Batches<'r> {
 
 /// How a search in batches runs (`Search::iterate_batched`).
 #[derive(Clone, Copy, Debug)]
-pub struct Batching {
+pub struct Batching<'a> {
     /// lines under way at once
     pub flight: usize,
     /// a batch goes once it has this many positions and fewer than `deep` are out
@@ -333,11 +380,15 @@ pub struct Batching {
     /// 1, a lost game; 0, the turn's result so far, so that only its count goes up. Lost games
     /// spread the lines wider, and with many under way over turns that are worse.
     pub loss: f32,
+    /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
+    /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
+    /// and there are never more than the search was started with. None: all of those.
+    pub cores: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
-impl Default for Batching {
-    fn default() -> Batching {
-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY }
+impl Default for Batching<'_> {
+    fn default() -> Self {
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, cores: None }
     }
 }
 
@@ -353,6 +404,11 @@ pub struct Batched {
     /// the time was up and the last lines were not back yet (`Batching::grace`): they were taken
     /// back in the same way, and the same holds for the slots. Nothing is wrong with the reader.
     pub cut: bool,
+    /// how long the tree's owner had nothing to do but wait for a batch
+    pub waited: std::time::Duration,
+    /// by chip: how long it had a batch out, and batches sent to it
+    pub had: [std::time::Duration; CHIPS],
+    pub sent_to: [usize; CHIPS],
 }
 
 pub struct Search<'a> {
@@ -551,10 +607,60 @@ fn select_in(nd: &Node, x: usize, cfg: &PvConfig) -> usize {
     }
     let root_n = (nd.n.max(1) as f32).sqrt();
     let unseen = if x == 0 { nd.v } else { -nd.v } - cfg.fpu;
+    #[cfg(target_arch = "aarch64")]
+    if list.len() >= 8 {
+        return select_wide(list, cfg.c, root_n, unseen);
+    }
+    select_plain(list, cfg.c, root_n, unseen)
+}
+
+/// `select_in`'s turn, four turns at a time: the same sums in the same order, so the same turn.
+#[cfg(target_arch = "aarch64")]
+fn select_wide(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
+    use std::arch::aarch64::*;
+    const { assert!(std::mem::size_of::<Act>() == 16 && std::mem::offset_of!(Act, prior) == 4 && std::mem::offset_of!(Act, n) == 8 && std::mem::offset_of!(Act, w) == 12) };
+    let whole = list.len() / 4;
+    // (NEON is part of every aarch64 processor)
+    let (top, at) = unsafe {
+        let (one, zero, vc, vr, vu) = (vdupq_n_f32(1.0), vdupq_n_f32(0.0), vdupq_n_f32(c), vdupq_n_f32(root_n), vdupq_n_f32(unseen));
+        let (mut top, mut at) = (vdupq_n_f32(f32::MIN), vdupq_n_u32(0));
+        let mut i = vcombine_u32(vcreate_u32(1 << 32), vcreate_u32(2 | 3 << 32));
+        let four = vdupq_n_u32(4);
+        for k in 0..whole {
+            let v = vld4q_f32(list.as_ptr().add(4 * k) as *const f32);
+            let n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.2));
+            let q = vbslq_f32(vcgtq_f32(n, zero), vdivq_f32(v.3, n), vu);
+            let u = vaddq_f32(q, vdivq_f32(vmulq_f32(vmulq_f32(vc, v.1), vr), vaddq_f32(one, n)));
+            let up = vcgtq_f32(u, top);
+            (top, at) = (vbslq_f32(up, u, top), vbslq_u32(up, i, at));
+            i = vaddq_u32(i, four);
+        }
+        let (mut a, mut b) = ([0.0f32; 4], [0u32; 4]);
+        vst1q_f32(a.as_mut_ptr(), top);
+        vst1q_u32(b.as_mut_ptr(), at);
+        (a, b)
+    };
+    let mut best = (f32::MIN, 0usize);
+    for l in 0..4 {
+        if top[l] > best.0 || (top[l] == best.0 && (at[l] as usize) < best.1) {
+            best = (top[l], at[l] as usize);
+        }
+    }
+    for (i, a) in list.iter().enumerate().skip(4 * whole) {
+        let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
+        if u > best.0 {
+            best = (u, i);
+        }
+    }
+    best.1
+}
+
+fn select_plain(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
     let mut best = (f32::MIN, 0);
     for (i, a) in list.iter().enumerate() {
         let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
-        let u = q + cfg.c * a.prior * root_n / (1.0 + a.n as f32);
+        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
         if u > best.0 {
             best = (u, i);
         }
@@ -1378,38 +1484,44 @@ impl<'a> Search<'a> {
         use std::sync::Mutex;
         assert!(!self.cfg.known && self.model.is_none());
         let mut first = first;
-        let Batching { flight, least, deep, patience, grace, loss } = how;
+        let Batching { flight, least, deep, patience, grace, loss, cores } = how;
+        // whether thread `i` (the owner is 0) may work now
+        let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
         self.room(self.cfg.max_nodes / 4 * 3);
         let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
         let (e, net, even, aim) = (self.e, self.net, self.cfg.even, self.aim);
         let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
         let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
         let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
-        let b = Batches::new(reader, least, deep, threads <= 1);
+        let b = Batches::new(reader, least, deep);
         let mut done = 0u32;
         let (mut gave_up, mut cut) = (false, false);
+        let mut waited = std::time::Duration::ZERO;
         std::thread::scope(|sc| {
-            for _ in 1..threads {
-                sc.spawn(|| {
+            let (stop, b, jobs, outs, asked, answered, may) = (&stop, &b, &jobs, &outs, &asked, &answered, &may);
+            let others: Vec<_> = (1..threads).map(|i| {
+                sc.spawn(move || {
                     let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
                     let mut idle = 0u32;
                     while !stop.load(Ordering::Relaxed) {
-                        if b.take(e, net, even, aim, &outs, &answered, &mut pass, &mut buf) { idle = 0; continue; }
+                        // (nothing of the search is in this thread's hands between two rounds)
+                        if !may(i) { std::thread::park_timeout(std::time::Duration::from_millis(2)); continue; }
+                        if b.take(e, net, even, aim, outs, answered, &mut pass, &mut buf) { idle = 0; continue; }
                         let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
                         if let Some(job) = job {
                             asked.fetch_sub(1, Ordering::Relaxed);
-                            b.play(e, net, root, even, aim, job, &outs, &answered, &mut x, &mut pass, &mut buf);
+                            b.play(true, e, net, root, even, aim, job, outs, answered, &mut x, &mut pass, &mut buf);
                             b.close(b.least);
                             idle = 0;
                             continue;
                         }
                         // nothing to play: what there is goes off, if the reader has nothing else
                         idle += 1;
-                        if idle > 64 && b.flying.load(Ordering::Relaxed) == 0 { b.close(1); }
+                        if idle > 64 && !b.any_out() { b.close(1); }
                         if idle % 4096 == 0 { std::thread::yield_now(); } else { std::hint::spin_loop(); }
                     }
-                });
-            }
+                }).thread().clone()
+            }).collect();
             let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
@@ -1418,11 +1530,17 @@ impl<'a> Search<'a> {
             let mut full = false;
             // when something last came back, or the first batch went out
             let mut heard = std::time::Instant::now();
-            let mut strikes = 0u32;
+            let (mut strikes, mut struck) = (0u32, heard);
+            // since when there has been nothing to do
+            let mut quiet: Option<std::time::Instant> = None;
             loop {
+                let helped = threads > 1 && may(1);
                 if answered.load(Ordering::Relaxed) > 0 {
                     std::mem::swap(&mut *grab(&outs), &mut taken);
                     answered.fetch_sub(taken.len(), Ordering::Relaxed);
+                    if let Some(t) = quiet.take() { waited += t.elapsed(); }
+                    // (the other threads take the answers up too: this is how the owner hears of those)
+                    if threads > 1 { heard = std::time::Instant::now(); strikes = 0; }
                     for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
                 }
                 let mut some = 0;
@@ -1449,38 +1567,44 @@ impl<'a> Search<'a> {
                 }
                 if closing && fl.active == 0 { cut = false; break; }
                 if cut { break; }
-                if threads > 1 && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
+                if helped && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
                 // nothing to choose and nothing back (or no other thread): this one does the others' work too
-                if b.take(e, net, even, aim, &outs, &answered, &mut self.pass, &mut self.buf) { idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
+                if b.take(e, net, even, aim, outs, answered, &mut self.pass, &mut self.buf) { if let Some(t) = quiet.take() { waited += t.elapsed(); } idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
                 let mut played = 0;
-                while played < if threads > 1 { 1 } else { 16 } {
+                while played < if helped { 1 } else { 16 } {
                     let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
                     let Some(job) = job else { break };
                     asked.fetch_sub(1, Ordering::Relaxed);
-                    b.play(e, net, root, even, aim, job, &outs, &answered, &mut self.x, &mut self.pass, &mut self.buf);
+                    b.play(helped, e, net, root, even, aim, job, outs, answered, &mut self.x, &mut self.pass, &mut self.buf);
                     b.close(b.least);
                     played += 1;
                 }
-                if played > 0 || some > 0 { idle = 0; continue; }
+                if played > 0 || some > 0 { if let Some(t) = quiet.take() { waited += t.elapsed(); } idle = 0; continue; }
                 idle += 1;
-                if idle > 4 && b.flying.load(Ordering::Relaxed) == 0 && b.close(1) { heard = std::time::Instant::now(); }
+                if quiet.is_none() { quiet = Some(std::time::Instant::now()); }
+                if idle > 4 && !b.any_out() && b.close(1) { heard = std::time::Instant::now(); }
                 if idle % 64 == 0 {
                     let now = std::time::Instant::now();
-                    let out = b.flying.load(Ordering::Relaxed) > 0;
+                    // (quiet only counts from when a batch went out: making room in a full tree can
+                    // take longer than the patience, with nothing out meanwhile)
+                    let out = b.out_since().is_some_and(|t| now > t.max(heard) + patience);
                     // (with all lines out nobody looks at the time above, so not only when closing)
                     let last = until.map(|u| now > u + grace).unwrap_or(false);
-                    let over = (out && now > heard + patience) || last;
+                    let over = out || last;
                     // (seen twice: this thread itself may just have been kept waiting for its core)
-                    strikes = if over { strikes + 1 } else { 0 };
+                    if !over { strikes = 0; } else if last || strikes == 0 || now > struck + std::time::Duration::from_millis(2) { (strikes, struck) = (strikes + 1, now); }
                     if reader.failed() || strikes >= 2 {
-                        cut = last && !reader.failed() && now <= heard + patience;
+                        cut = last && !reader.failed() && !out;
                         gave_up = !cut;
                         break;
                     }
                 }
                 std::hint::spin_loop();
             }
+            b.over.store(true, Ordering::SeqCst);
             stop.store(true, Ordering::Relaxed);
+            // (one that was not to work may be asleep)
+            for t in &others { t.unpark(); }
             if gave_up || cut {
                 // the lines still out never started
                 for (path, marks) in fl.paths.iter().zip(fl.marks.iter()) {
@@ -1496,24 +1620,22 @@ impl<'a> Search<'a> {
                 }
             }
         });
-        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut }
+        let had = [0, 1].map(|c| { let s = grab(&b.spells[c]); s.had + s.since.map(|t| t.elapsed()).unwrap_or_default() });
+        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut, waited, had, sent_to: [0, 1].map(|c| b.sent_to[c].load(Ordering::Relaxed)) }
     }
 
     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
-    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> State {
-        let (mut s, mut from) = (*root, 0);
-        for k in (1..path.len()).rev() {
-            if let Some(state) = &self.nodes[path[k].0 as usize].state {
-                s = **state;
-                from = k;
-                break;
-            }
-        }
-        for &(n, i0, i1) in &path[from..] {
+    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> std::sync::Arc<State> {
+        let kept = (1..path.len()).rev().find_map(|k| self.nodes[path[k].0 as usize].state.as_deref().map(|s| (s, k)));
+        let (from, k) = kept.unwrap_or((root, 0));
+        // (played out where it will be kept: every copy of a position is 1.4 KB)
+        let mut at = std::sync::Arc::new(*from);
+        let s = std::sync::Arc::get_mut(&mut at).unwrap();
+        for &(n, i0, i1) in &path[k..] {
             let nd = &self.nodes[n as usize];
-            self.e.step(&mut s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
+            self.e.step(s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
         }
-        s
+        at
     }
 
     /// A line under way (`iterate_threads`) goes down the tree from `node`, by the counts
@@ -1529,7 +1651,7 @@ impl<'a> Search<'a> {
                 let s = self.state_at(root, &path);
                 self.lists(node, &s, self.cfg.even);
                 if node > 0 {
-                    self.nodes[node].state = Some(std::sync::Arc::new(s));
+                    self.nodes[node].state = Some(s);
                 }
             }
             let (i0, i1) = match first {
@@ -1573,8 +1695,7 @@ impl<'a> Search<'a> {
                             let (above, j0, j1) = path[path.len() - 2];
                             let up = &self.nodes[above as usize];
                             if above > 0 && up.state.is_none() {
-                                let s = self.state_at(root, &path[..path.len() - 1]);
-                                let state = std::sync::Arc::new(s);
+                                let state = self.state_at(root, &path[..path.len() - 1]);
                                 self.nodes[node].state = Some(state.clone());
                                 Job { line, key, base: Some(state), pairs: [last, last], steps: 1, known }
                             } else {
@@ -2292,4 +2413,28 @@ pub fn pick(visits: &[(RawTurn, u32)], wander: f64, rng: &mut Rng) -> RawTurn {
         }
     }
     visits.iter().max_by_key(|v| v.1).map(|v| v.0).unwrap_or(RawTurn::IDLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// `select_wide` picks the turn `select_plain` picks, with ties and turns never tried among them.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn four_at_a_time_is_one_at_a_time() {
+        let mut rng = Rng::new(5);
+        for round in 0..200_000 {
+            let len = 8 + rng.below(60);
+            let list: Vec<Act> = (0..len)
+                .map(|_| {
+                    let most = 1 << rng.below(16);
+                    let n = if rng.below(3) == 0 { 0 } else { rng.below(most) as u32 };
+                    Act { code: 0, prior: rng.below(12) as f32 / 40.0, n, w: if n == 0 { 0.0 } else { ((rng.below(9) as f32 - 4.0) / 4.0) * n as f32 } }
+                })
+                .collect();
+            let (root_n, unseen) = ((1.0 + rng.below(4000) as f32).sqrt(), rng.unit() as f32 - 0.5);
+            assert_eq!(select_wide(&list, 1.5, root_n, unseen), select_plain(&list, 1.5, root_n, unseen), "round {round}");
+        }
+        println!("Node {} State {} Job {} Seen {} Held {} Inputs {}", std::mem::size_of::<Node>(), std::mem::size_of::<State>(), std::mem::size_of::<Job>(), std::mem::size_of::<Seen>(), std::mem::size_of::<Held>(), std::mem::size_of::<Inputs>());
+    }
 }

@@ -442,8 +442,9 @@ pub struct Playbook {
     /// A folder of bigger networks (`<map>.json`) for the learned search with the opponent in
     /// sight, read on the GPU in batches (`Search::iterate_batched`, `crate::gpu`). On a map it
     /// has none for, until it is open, and whenever the GPU does not answer in time, the search
-    /// is today's with the network of `tree_pv_dir`, inside the same think time. One thread, as
-    /// before. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the default): off.
+    /// is today's with the network of `tree_pv_dir`, inside the same think time. On
+    /// `tree_pv_gpu_threads` cores. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the
+    /// default): off.
     pub tree_pv_gpu_dir: String,
     /// With `tree_pv_gpu_dir`: lines under way at once (each is chosen without the results of
     /// the others); a batch goes to the GPU at a quarter of them.
@@ -454,6 +455,11 @@ pub struct Playbook {
     /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
     /// about as many new ones a tick as it runs lines, 100,000 and more.
     pub tree_pv_gpu_nodes: u32,
+    /// With `tree_pv_gpu_dir`: processor cores a search on the GPU uses, in sight, out of sight and
+    /// pondering (1, the default, to 4): one chooses the lines, the others play their last turns
+    /// and prepare the batches. The most: `crate::gpu::CORES` can hold a search to fewer, also
+    /// part-way through a move. `tree_pv_threads` stays for the searches that are not on the GPU.
+    pub tree_pv_gpu_threads: u32,
     /// With `tree_pv_gpu_dir`: the searches over guesses at a hidden opponent (`tree_pv_fog_ticks`)
     /// read the big network on the GPU too (on, the default), or stay with the network of
     /// `tree_pv_dir`.
@@ -689,6 +695,7 @@ impl Default for Playbook {
             tree_pv_flight: 512,
             tree_pv_flight_loss: 1.0,
             tree_pv_gpu_nodes: 300_000,
+            tree_pv_gpu_threads: 1,
             tree_pv_gpu_guess: true,
             tree_iters: 0,
             engine_023: false,
@@ -1011,6 +1018,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_gpu_nodes").and_then(Value::as_u64) {
             p.tree_pv_gpu_nodes = (x as u32).clamp(10_000, 4_000_000);
+        }
+        if let Some(x) = v.get("tree_pv_gpu_threads").and_then(Value::as_u64) {
+            p.tree_pv_gpu_threads = (x as u32).clamp(1, 4);
         }
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;
@@ -1879,10 +1889,15 @@ thread_local! {
     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// The most cores a search on the GPU takes; `crate::gpu::CORES` may hold it to fewer at any time.
+fn gpu_cores(pb: &Playbook) -> usize {
+    pb.tree_pv_gpu_threads.max(1) as usize
+}
+
 /// How the playbook's searches on the GPU run.
-fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching {
+fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching<'static> {
     let flight = pb.tree_pv_flight as usize;
-    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, ..Default::default() }
+    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, cores: Some(&crate::gpu::CORES), ..Default::default() }
 }
 
 /// The learned search's tree kept between ticks, per match (seed) and seat.
@@ -2252,7 +2267,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 // tens of thousands, and waiting for them took 5 ms on a quiet machine, 20 on a busy one
                 let until = started + std::time::Duration::from_millis(plain_until);
                 let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb) };
-                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), how);
+                let r = search.iterate_batched(&s, count, gpu_cores(pb), Some(until), b.gpu(), how);
                 done = r.lines;
                 finished = !r.gave_up;
                 if r.gave_up {
@@ -3551,7 +3566,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             let flight = if share > 0 { share as usize / 100 } else { most * left as usize / deadline.max(1) as usize }.clamp(64.min(most), most);
             let how = victris_engine::pvsearch::Batching { flight, least: flight / 4, grace: std::time::Duration::ZERO, ..whole };
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
-            let r = search.iterate_batched(&root, if share > 0 { share } else { u32::MAX }, 1, end, b.gpu(), how);
+            let r = search.iterate_batched(&root, if share > 0 { share } else { u32::MAX }, gpu_cores(pb), end, b.gpu(), how);
             lines = r.lines;
             if r.gave_up {
                 b.stalled();
@@ -3676,7 +3691,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         // between; a batch takes longer than such a slice, so here it is 5 ms of batches instead
         let live = lines <= 512 && until.is_none();
         let (count, until) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
-        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, pb.tree_pv_threads.max(1) as usize, until, b.gpu(), gpu_batching(pb)) {
+        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, gpu_cores(pb), until, b.gpu(), gpu_batching(pb)) {
             done = r.lines;
             if r.gave_up {
                 b.stalled();
