@@ -231,8 +231,9 @@ struct Node {
     mix: [[f32; GUESS]; 2],
     used: [[u8; GUESS]; 2],
     made: u32,
+    hope: [f32; 2],
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 72 + 22 * GUESS);
+const _: () = assert!(std::mem::size_of::<Node>() == 80 + 22 * GUESS);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -296,7 +297,7 @@ pub struct Room {
 impl Room {
     pub fn bytes(&self, depth: u32) -> usize {
         let all = self.nodes + self.lasts;
-        all * (std::mem::size_of::<WvState>() + 8 + 4 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 64 + 160 * JOBS) + self.cells * 17 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
+        all * (std::mem::size_of::<WvState>() + 8 + 8 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 64 + 160 * JOBS) + self.cells * 17 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
     }
 }
 
@@ -358,7 +359,7 @@ impl LastGpu {
         self.buf_of::<Node>(0, V_NODES, room.nodes);
         self.buf_of::<[f32; 2]>(0, V_BOUNDS, n);
         self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes);
-        self.buf_of::<f32>(0, V_ESTS, n);
+        self.buf_of::<[f32; 2]>(0, V_ESTS, n);
         self.buf_of::<[u64; 2]>(0, V_KEYS, n);
         let slots = (2 * n).next_power_of_two();
         let table = self.buf_of::<u32>(0, V_TABLE, slots);
@@ -382,7 +383,7 @@ impl LastGpu {
         }
         if std::env::var("WAVE_TOUCH").is_ok() {
             let t0 = std::time::Instant::now();
-            for (b, n) in [(V_FIELDS, 4 * TILES * (room.nodes * (depth as usize - 1) + room.lasts)), (V_STATES, n * std::mem::size_of::<WvState>()), (V_NODES, room.nodes * std::mem::size_of::<Node>()), (V_CELLS, 16 * room.cells), (V_KEYS, 16 * n), (V_BOUNDS, 8 * n), (V_ESTS, 4 * n), (V_ASKS, 16 * room.nodes), (V_STRIPS, 16 * room.strips)] {
+            for (b, n) in [(V_FIELDS, 4 * TILES * (room.nodes * (depth as usize - 1) + room.lasts)), (V_STATES, n * std::mem::size_of::<WvState>()), (V_NODES, room.nodes * std::mem::size_of::<Node>()), (V_CELLS, 16 * room.cells), (V_KEYS, 16 * n), (V_BOUNDS, 8 * n), (V_ESTS, 8 * n), (V_ASKS, 16 * room.nodes), (V_STRIPS, 16 * room.strips)] {
                 let to = self.buf_of::<u8>(0, b, n);
                 for at in (0..n).step_by(16384) {
                     unsafe { std::ptr::write_volatile(&mut to[at], std::ptr::read_volatile(&to[at])) };
@@ -394,7 +395,7 @@ impl LastGpu {
             self.buf_of::<WvState>(0, V_STATES, n)[i] = *s;
             self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node::default();
             self.buf_of::<[f32; 2]>(0, V_BOUNDS, n)[i] = [-1000.0, 1000.0];
-            self.buf_of::<f32>(0, V_ESTS, n)[i] = 0.0;
+            self.buf_of::<[f32; 2]>(0, V_ESTS, n)[i] = [0.0; 2];
             self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes)[i] = [i32::MAX as u32, i32::MIN as u32, 0, 0];
             // (two of them can be the same: each is worked out by itself, and nothing leads to them)
             self.buf_of::<[u64; 2]>(0, V_KEYS, n)[i] = [(k >> 64) as u64, *k as u64];
@@ -495,7 +496,7 @@ impl LastGpu {
     }
     pub fn wave_set(&mut self, i: u32, v: [f32; 2]) {
         self.buf_of::<[f32; 2]>(0, V_BOUNDS, i as usize + 1)[i as usize] = v;
-        self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize] = (v[0] + v[1]) * 0.5;
+        self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize] = [(v[0] + v[1]) * 0.5; 2];
     }
     /// How likely each side's plan for a last tick is on a tile when shots fly, 11 x 11 of them around where it stands.
     /// `power`: the other may hit with power then.
@@ -555,7 +556,7 @@ impl LastGpu {
         put("nodes", bytes(&self.buf_of::<Node>(0, V_NODES, n)[..n]))?;
         put("states", bytes(&self.buf_of::<WvState>(0, V_STATES, all)[..n]))?;
         put("bounds", bytes(&self.buf_of::<[f32; 2]>(0, V_BOUNDS, all)[..n]))?;
-        put("ests", bytes(&self.buf_of::<f32>(0, V_ESTS, all)[..n]))?;
+        put("ests", bytes(&self.buf_of::<[f32; 2]>(0, V_ESTS, all)[..n]))?;
         put("lasts_states", bytes(&self.buf_of::<WvState>(0, V_STATES, all).iter().rev().take(m).copied().collect::<Vec<_>>()))?;
         put("lasts_bounds", bytes(&self.buf_of::<[f32; 2]>(0, V_BOUNDS, all).iter().rev().take(m).copied().collect::<Vec<_>>()))?;
         put("cells", bytes(&self.buf_of::<Cell>(0, V_CELLS, cells)[..cells]))?;
@@ -574,7 +575,7 @@ impl LastGpu {
     pub fn wave_hint(&mut self, i: u32, est: f32, guess: &[Vec<u16>; 2]) {
         let v = self.wave_bounds(i);
         self.buf_of::<[u32; 4]>(0, V_ASKS, i as usize + 1)[i as usize][3] = est.clamp(v[0], v[1]).to_bits();
-        self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize] = est.clamp(v[0], v[1]);
+        self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize] = [est.clamp(v[0], v[1]); 2];
         if guess.iter().any(|g| g.is_empty()) {
             return;
         }
@@ -590,6 +591,11 @@ impl LastGpu {
             (q.nx[z], q.xcap[z], q.ccap[z], q.xdone[z]) = (0, 0, 0, 0);
         }
         q.made = 1;
+        q.hope = [1000.0, -1000.0];
+    }
+    fn est(&self, i: u32) -> f32 {
+        let e = self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize];
+        (e[0] + e[1]) * 0.5
     }
     /// What the waves came to at a position: what it is likely to be worth, and the turns of each side's last mix.
     pub fn wave_plan(&self, i: u32) -> Option<(f32, [Vec<u32>; 2])> {
@@ -601,7 +607,7 @@ impl LastGpu {
             let last = q.used[z][..q.n[z] as usize].iter().max().copied().unwrap_or(0);
             (0..q.n[z] as usize).filter(|k| q.used[z][*k] == last).map(|k| q.list[z] + q.on[z][k] as u32).map(|at| self.buf_of::<u32>(0, V_TURNS, at as usize + 1)[at as usize]).collect()
         });
-        Some((self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize], l))
+        Some((self.est(i), l))
     }
     pub fn wave_list(&self, at: u32, n: u16) -> Vec<u32> {
         self.buf_of::<u32>(0, V_TURNS, at as usize + n as usize)[at as usize..].to_vec()
@@ -614,7 +620,7 @@ impl LastGpu {
             let last = q.used[z][..n].iter().max().copied().unwrap_or(0);
             [n, q.fresh[z].count_ones() as usize, (0..n).filter(|k| q.used[z][*k] == last).count(), q.nt[z] as usize]
         });
-        (self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize], l)
+        (self.est(i), l)
     }
     /// For a look: of the first position worked on in the last wave (a root), what the other side's shots do to each side's mix: the
     /// least it has against them, how many are under what it is to hold, and by less than 0.5 hp.
@@ -647,7 +653,7 @@ impl LastGpu {
             let on: Vec<String> = (0..q.n[1 - z] as usize).filter(|j| q.mix[1 - z][*j] > 0.0).map(|j| {
                 let at = self.buf_of::<[u32; 4]>(0, V_STRIPS, q.strip[1 - z][j] as usize + 1)[q.strip[1 - z][j] as usize][2] + few + i as u32;
                 let c = self.buf_of::<Cell>(0, V_CELLS, at as usize + 1)[at as usize];
-                if c.child < 0xFFFF_FFF0 { format!("{} {:?} {:.3}", c.gain, self.wave_bounds(c.child), self.buf_of::<f32>(0, V_ESTS, c.child as usize + 1)[c.child as usize]) } else { format!("{:x} {}", c.child, c.gain) }
+                if c.child < 0xFFFF_FFF0 { format!("{} {:?} {:.3}", c.gain, self.wave_bounds(c.child), self.est(c.child)) } else { format!("{:x} {}", c.child, c.gain) }
             }).collect();
             format!("{} [{}] need {} full {}", say(turn(z, self.extra(q, z, i) & 0xFFFF)), on.join("; "), self.extra(q, z, i) >> 24 & 1, self.extra(q, z, i) >> 25 & 1)
         }).collect::<Vec<_>>().join("\n     "))).join("\n")
@@ -669,7 +675,7 @@ impl LastGpu {
                         if c.child < 0xFFFF_FFF0 {
                             let v = self.wave_bounds(c.child);
                             let g = c.gain as f32;
-                            out += &format!("=#{}[{:.2},{:.2},{:.2}]", c.child, v[0] + g, self.buf_of::<f32>(0, V_ESTS, c.child as usize + 1)[c.child as usize] + g, v[1] + g);
+                            out += &format!("=#{}[{:.2},{:.2},{:.2}]", c.child, v[0] + g, self.est(c.child) + g, v[1] + g);
                         } else if c.child == u32::MAX {
                             out += &format!("={}", c.gain);
                         } else {

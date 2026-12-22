@@ -70,8 +70,9 @@ struct WvNode {
     float mix[2][WG];      // the last mix
     uchar used[2][WG];     // and the last wave each was in the mix
     uint made;             // 1: there is a guess; 2 and 4: our floor, their ceiling is worked on in this wave
+    float hope[2];         // what each side's guess could come to (as a worth to us), if all it hopes for were so (`ests`)
 };
-static_assert(sizeof(WvNode) == 72 + 22 * WG, "WvNode");
+static_assert(sizeof(WvNode) == 80 + 22 * WG, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -336,7 +337,7 @@ inline uint wv_slot(ulong a) { return (uint)((a * 0x9E3779B97F4A7C15UL) >> 32); 
 // What is asked of the first positions: is it worth `aim` at least, is it worth that at most (what it seemed to be with a tick less)?
 // When the one is known, whether it is no more than that, or at least what it seems to be now.
 kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]],
-                       device uint* asked [[buffer(16)]], device const float* ests [[buffer(18)]], uint gid [[thread_position_in_grid]]) {
+                       device uint* asked [[buffer(16)]], device const float2* ests [[buffer(18)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
     h.wave += 1;
     for (int k = 0; k < 17; k++) {
@@ -352,15 +353,15 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     if (atomic_load_explicit(&h.full, memory_order_relaxed) != 0) return;
     uint n = 0;
     for (uint i = 0; i < h.roots; i++) {
-        const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y, e = clamp(ests[i], lo, hi);
+        const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y;
         if (hi - lo <= eps) continue;
         float a = asks[i].aim, b = a;
         if (lo >= a - eps) {
             a = lo;
-            b = max(lo + 2 * eps, e);
+            b = max(lo + 2 * eps, min(ests[i].y, hi));
         } else if (hi <= a + eps) {
             b = hi;
-            a = min(hi - 2 * eps, e);
+            a = min(hi - 2 * eps, max(ests[i].x, lo));
         }
         atomic_store_explicit(&asks[i].a, (int)(clamp(a, -FULL, FULL) * 65536), memory_order_relaxed);
         atomic_store_explicit(&asks[i].b, (int)(clamp(b, -FULL, FULL) * 65536), memory_order_relaxed);
@@ -404,7 +405,7 @@ kernel void wave_part(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
 kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device WvStrip* strips [[buffer(11)]],
                        device WvCell* cells [[buffer(12)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
-                       device const float* ests [[buffer(18)]], device WvTodo* todo [[buffer(20)]], device const uint* turns [[buffer(13)]], device uint* extras [[buffer(29)]], uint tid [[thread_position_in_grid]]) {
+                       device const float2* ests [[buffer(18)]], device WvTodo* todo [[buffer(20)]], device const uint* turns [[buffer(13)]], device uint* extras [[buffer(29)]], uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.asked, h.lmax)) return;
     uint id = asked[r * h.lmax + tid];
@@ -428,11 +429,14 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
             q.nx[z] = q.xcap[z] = q.ccap[z] = q.xdone[z] = 0;
             q.full[z] = 0;
         }
+        q.hope[0] = 1000;
+        q.hope[1] = -1000;
     }
-    // Only what is likely to be so gets proven: that it is worth `b` at least, or `a` at most; both only
-    // if it seems to be worth something in between.
-    float e = ests[id];
-    q.made = 1 | (e > a + eps || e >= b - eps ? 2 : 0) | (e < b - eps || e <= a + eps ? 4 : 0);
+    // It is to be proven that it is worth `b` at least, or `a` at most: by the side that hopes for it, by the likely one if both do. If
+    // neither has a guess that could do it, both look for a better one.
+    const bool ours = min(q.hope[0], v.y) >= b - eps, theirs = max(q.hope[1], v.x) <= a + eps;
+    const float2 e = clamp(ests[id], v.x, v.y);
+    q.made = 1 | (ours == theirs ? (ours ? (e.x + e.y >= a + b ? 2 : 4) : 6) : ours ? 2 : 4);
     q.a = a;
     q.b = b;
     for (int z = 0; z < 2; z++) {

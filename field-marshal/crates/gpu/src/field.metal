@@ -165,13 +165,12 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
     out = (Chance)min(ceil(most / whole + 0.3f), (float)TWICE);
 }
 
-// What a cell is worth to side `z`: for sure, and likely.
-inline float2 fl_worth(WvCell o, int z, device const float2* bounds, device const float* ests) {
+// What a cell is worth to side `z`: for sure, what it can hope for, and likely (`wv_likely`).
+inline float3 fl_worth(WvCell o, int z, device const float2* bounds, device const float2* ests) {
     if (o.child == NONE) return z == 0 ? o.gain : -o.gain;
-    if (o.child >= LATER) return float2(-1000, o.gain);
-    const float2 b = bounds[o.child];
-    const float e = clamp(ests[o.child], b.x, b.y);
-    return z == 0 ? float2(b.x, e) + o.gain : -(float2(b.y, e) + o.gain);
+    if (o.child >= LATER) return float3(-1000, o.gain, o.gain);
+    const float2 b = bounds[o.child], e = clamp(ests[o.child], b.x, b.y);
+    return z == 0 ? float3(b.x, e.y, e.x) + o.gain : -(float3(b.y, e.x, e.y) + o.gain);
 }
 
 // ---- all shots at once: what those of the other side that have no cells of their own can do to a side's mix
@@ -231,7 +230,7 @@ inline void fl_way(thread const Ctx& c, thread const Win& W, Fl f, int r, thread
 #define WK 64   // other shots whose plans a group looks at
 kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], device const WvNode* nodes [[buffer(6)]], device const float2* bounds [[buffer(7)]], device WvJob* jobs [[buffer(8)]],
                        device float* bites [[buffer(9)]], device const WvStrip* strips [[buffer(11)]], device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
-                       device const uint* act [[buffer(17)]], device const float* mixes [[buffer(19)]], device const float* ests [[buffer(18)]], device const WvAims* aims [[buffer(27)]],
+                       device const uint* act [[buffer(17)]], device const float* mixes [[buffer(19)]], device const float2* ests [[buffer(18)]], device const WvAims* aims [[buffer(27)]],
                        device Chance* fields [[buffer(28)]], device atomic_uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup ushort mates[WK];   // the shots with cells of their own, of the bodies here
     threadgroup Way ways[WK];
@@ -298,7 +297,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     }
     spare = max(spare / sum - goal, 0.0f);
     // `v`: what it comes to for sure, and likely: when all is proven that seems to be so
-    float2 v = 0;
+    float3 v = 0;
     short by[WG];
     bool there = true, plain_one = false;
     for (int i = 0; i < WG; i++) by[i] = -1;
@@ -337,7 +336,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
             const WvCell o = cells[strip[i] + col];
             const int2 me = here + wv_come(o.where, z);
             const bool dies = (o.where >> (26 + z)) & 1;
-            float2 top = -INFINITY;
+            float3 top = -INFINITY;
             int who = -1, tried = 0;
             float enough = INFINITY;
             // The shot is seen before the next tick: so any plan there is may answer it, the one for no shot (k = -1) or one made
@@ -350,7 +349,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                     a = cells[strip[i] + few + e];
                     if (a.gain != o.gain || (a.child != NONE && a.child >= LATER)) continue;
                 }
-                const float2 w = fl_worth(a, z, bounds, ests);
+                const float3 w = fl_worth(a, z, bounds, ests);
                 // (another shot's plan only once it is one: before that nobody knows where it leads)
                 if (w.y <= top.y || (e >= 0 && w.y - w.x > wv_eps(h, r))) continue;
                 tried++;
@@ -371,7 +370,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                     if (j == 0 && hurt > 0) break;
                 }
                 const float is = min(hurt, TWICE) * (1.0f / ONCE);
-                const float2 g = w - plain * is - (dies ? c.R->kill * min(is, 1.0f) : 0.0f);
+                const float3 g = w - plain * is - (dies ? c.R->kill * min(is, 1.0f) : 0.0f);
                 if (g.y > top.y || (g.y == top.y && g.x > top.x)) {
                     who = e;
                     top = g;
@@ -385,7 +384,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                 if (a.child == LATER) {
                     there = false;
                 } else if (a.child == NONE || a.child < LATER) {
-                    const float2 w = fl_worth(a, z, bounds, ests);
+                    const float3 w = fl_worth(a, z, bounds, ests);
                     if (w.y > top.y || (w.y == top.y && w.x > top.x)) {
                         who = self;
                         top = w;
@@ -397,14 +396,14 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
             plain_one = plain_one || who < 0;
         }
     }
-    v = fine_col ? v / sum - 1e-4f : float2(-1000, INFINITY);
+    v = fine_col ? v / sum - 1e-4f : float3(-1000, INFINITY, INFINITY);
     const bool sure = v.x >= goal, fine = v.y >= goal;
     for (int i = 0; i < WG && fine_col; i++) {
         if (by[i] >= 0) atomic_fetch_or_explicit(ex + by[i], XREST | (fine ? XUSED : 0) | (fine && !sure ? XFULL : 0), memory_order_relaxed);
     }
     if (!fine && self >= 0) atomic_fetch_or_explicit(ex + self, XUSED | (there ? 0 : XNEED), memory_order_relaxed);
     if (is_one) bites[tid * 32 + lane] = !fine && self < 0 ? v.y : INFINITY;
-    const float least = simd_min(is_one ? v.x : INFINITY), likely = simd_min(is_one && (fine || self >= 0) ? v.y : INFINITY);
+    const float least = simd_min(is_one ? v.x : INFINITY), likely = simd_min(is_one && (fine || self >= 0) ? v.z : INFINITY);
     const uint bad = simd_sum(is_one && !fine ? 1u : 0u), near = simd_sum(is_one && !sure ? 1u : 0u), bodies = simd_or(is_one && fine && !sure && plain_one ? 1u << body : 0u);
     if (lane == 0) {
         device WvJob& j = jobs[tid];
