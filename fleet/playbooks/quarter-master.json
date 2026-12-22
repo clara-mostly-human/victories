@@ -1,6 +1,6 @@
 {
   "default": {
-    "name": "learned/wide+unseen+timers",
+    "name": "learned/wide+unseen+picture",
     "tree_ms": 450,
     "tree_value": 1.0,
     "tree_gen": 13,
@@ -26,8 +26,9 @@
       "pillars-21"
     ],
     "track_unseen": true,
-    "tree_pv_fog_timers": true
+    "tree_pv_fog_timers": true,
+    "track_shot_origin": true
   },
   "opponents": {},
-  "_note": "quarter-master, Dec 22 2026: as in r72-da53bdf (track_unseen), plus tree_pv_fog_timers: where the opponent is out of sight, every guess at it gets what is known of its guns and power-up from its shots and blasts in view, in place of guns that are ready. Way back: take tree_pv_fog_timers out."
+  "_note": "quarter-master, Dec 22 2026: as in r72-da53bdf (track_unseen), plus tree_pv_fog_timers: where the opponent is out of sight, every guess at it gets what is known of its guns and power-up from its shots and blasts in view, in place of guns that are ready; and track_shot_origin: a shot in view says on which tile it stood when it fired. Way back: take both out."
 }
