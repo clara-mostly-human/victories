@@ -3728,33 +3728,39 @@ impl Kids {
         k.near
     }
 
-    /// What a situation not solved yet seems worth to `c.x`: what it is worth with a tick less
-    /// than is asked here where that is known, else with one tick.
+    /// What a situation not solved yet seems worth to `c.x`: what it is worth with as many ticks
+    /// as is known, else with the few that are quickly solved (`--seems`).
     fn seems(&mut self, c: &mut Ctx, n: usize) -> f64 {
         let r = self.fold.r;
         let k = &self.list[n];
         if k.st.result.is_some() {
             return 0.0;
         }
-        match c.near.filter(|_| r > 3).and_then(|t| t.worths.get(c.win.key(&k.st, c.x, r - 2).0)) {
-            Some(w) => w.v,
-            None => self.near(c, n),
+        let quick = r.saturating_sub(SEEMS.load(std::sync::atomic::Ordering::Relaxed)).max(1);
+        for d in (quick + 1..r.saturating_sub(1)).rev() {
+            if let Some(w) = c.near.and_then(|t| t.worths.get(c.win.key(&k.st, c.x, d).0)) {
+                return w.v;
+            }
         }
+        if quick > 1 {
+            let had = (c.kill.whole.take(), c.kill.seed.take());
+            let v = value(c, &self.list[n].st, quick);
+            (c.kill.whole, c.kill.seed) = had;
+            return v;
+        }
+        self.near(c, n)
     }
 
     /// Side `z`'s turns against the other's mix, by what they seem worth: with a tick less than
     /// is asked here where that is known, else with one tick.
     fn likely(&mut self, c: &mut Ctx, s: &State, lists: [&[RawTurn]; 2], z: usize, met: &[(f64, usize)]) -> Vec<usize> {
-        let r = self.fold.r;
         let mut l: Vec<(f64, usize)> = (0..lists[z].len())
             .map(|q| {
                 let v: f64 = met
                     .iter()
                     .map(|(w, o)| {
                         let n = if z == 0 { self.at(c, s, lists[0], lists[1], q, *o) } else { self.at(c, s, lists[0], lists[1], *o, q) };
-                        let k = &self.list[n];
-                        let v = if k.st.result.is_some() { Some(0.0) } else { c.near.filter(|_| r > 3).and_then(|t| t.worths.get(c.win.key(&k.st, c.x, r - 2).0)).map(|w| w.v) };
-                        w * (k.g as f64 + v.unwrap_or_else(|| self.near(c, n)))
+                        w * (self.list[n].g as f64 + self.seems(c, n))
                     })
                     .sum();
                 (if z == 0 { -v } else { v }, q)
@@ -5548,6 +5554,8 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
         let [a, b] = met;
         (rr, cc) = if zs == 0 { (a, b) } else { (b, a) };
     }
+    // the side whose turns are tried first
+    let mut lead_off = 0;
     loop {
         let mut m = vec![0.0; rr.len() * cc.len()];
         // (cells not known yet: what they seem worth stands in for them)
@@ -5617,9 +5625,15 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                 best[1 - z].1 = -t - (has - t).min(2e-7) / 2.0;
             }
         }
-        for (z, n) in [(0, nr), (1, nc)] {
+        for z in [lead_off, 1 - lead_off] {
+            let n = [nr, nc][z];
             if only.is_some_and(|o| o != z) {
                 continue;
+            }
+            // (a side that does better plays another mix next: what the other side can do about
+            // this one is not worth looking at)
+            if BY_TURNS.load(std::sync::atomic::Ordering::Relaxed) <= r && best[1 - z].0.is_some() {
+                break;
             }
             let (own, other, odds) = if z == 0 { (&rr, &cc, &gy) } else { (&cc, &rr, &gx) };
             let sign = if z == 0 { 1.0 } else { -1.0 };
@@ -5771,6 +5785,9 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                     on.push(q);
                 }
             }
+        }
+        if BY_TURNS.load(std::sync::atomic::Ordering::Relaxed) <= r {
+            lead_off = best[0].0.is_some() as usize;
         }
         c.n.put_back += best.iter().filter(|b| b.0.is_some()).count() as u64;
     }
@@ -6141,6 +6158,14 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
 static LAZY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
 /// --more N: and it begins with up to `N` turns more that did well lately
 static MORE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+
+/// --by-turns R: with `R` ticks to go or more, once a turn of one side does better the game is solved
+/// again before the other side's are tried (default 5; 0: never)
+static BY_TURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
+
+/// --seems N: a turn is judged beforehand by what it leads to with as many ticks as that is known for, else
+/// with `N` ticks less than there are to go, one at least (default 9)
+static SEEMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(9);
 
 /// --sweep 1 (default): once a shot is ruled out, all others of its move that do nothing where that counts
 /// are too, without looking at each
@@ -7232,6 +7257,8 @@ fn main() {
     SMALLEST.store(num("--smallest", 2.0) as usize, std::sync::atomic::Ordering::Relaxed);
     SWEEP.store(num("--sweep", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     GUESS.store(match num("--guess", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    SEEMS.store(match num("--seems", 9.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    BY_TURNS.store(match num("--by-turns", 5.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     LIMITS.store(num("--limits", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     AGAIN.store(num("--again", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
     WHY_FROM.store(num("--why-from", 0.0) as i32, std::sync::atomic::Ordering::Relaxed);
