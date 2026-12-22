@@ -652,6 +652,36 @@ impl LastGpu {
             format!("{} [{}] need {} full {}", say(turn(z, self.extra(q, z, i) & 0xFFFF)), on.join("; "), self.extra(q, z, i) >> 24 & 1, self.extra(q, z, i) >> 25 & 1)
         }).collect::<Vec<_>>().join("\n     "))).join("\n")
     }
+    /// And every guessed turn against each of the other side's: what a cell is worth, to us.
+    pub fn wave_table(&self, id: u32) -> String {
+        let q = &self.buf_of::<Node>(0, V_NODES, id as usize + 1)[id as usize];
+        let say = |t: u32| format!("{}{}{}", t & 31, ["-", "s", "b", "f", "g"][(t >> 5 & 7) as usize], if t >> 5 & 7 == 1 || t >> 5 & 7 == 3 { format!("({},{})", (t >> 8 & 255) as i32 - 64, (t >> 16 & 255) as i32 - 64) } else { String::new() });
+        let turn = |z: usize, at: u32| self.buf_of::<u32>(0, V_TURNS, (q.list[z] + at) as usize + 1)[(q.list[z] + at) as usize];
+        let mut out = format!("made {} asked [{}, {}]\n", q.made, q.ab[0], q.ab[1]);
+        for z in 0..2 {
+            for i in 0..q.n[z] as usize {
+                out += &format!("side {z} {} mix {:.3} fresh {}:", say(turn(z, q.on[z][i] as u32)), q.mix[z][i], q.fresh[z] >> i & 1);
+                if q.strip[z][i] < 0xFFFF_FFF0 && q.fresh[z] >> i & 1 == 0 {
+                    let at = self.buf_of::<[u32; 4]>(0, V_STRIPS, q.strip[z][i] as usize + 1)[q.strip[z][i] as usize][2];
+                    for k in 0..(q.few[1 - z] + q.xdone[1 - z]) as u32 {
+                        let c = self.buf_of::<Cell>(0, V_CELLS, (at + k) as usize + 1)[(at + k) as usize];
+                        out += &format!(" {}", say(turn(1 - z, c.turn as u32)));
+                        if c.child < 0xFFFF_FFF0 {
+                            let v = self.wave_bounds(c.child);
+                            let g = c.gain as f32;
+                            out += &format!("=#{}[{:.2},{:.2},{:.2}]", c.child, v[0] + g, self.buf_of::<f32>(0, V_ESTS, c.child as usize + 1)[c.child as usize] + g, v[1] + g);
+                        } else if c.child == u32::MAX {
+                            out += &format!("={}", c.gain);
+                        } else {
+                            out += "=?";
+                        }
+                    }
+                }
+                out += "\n";
+            }
+        }
+        out
+    }
     /// Turns from place `at` on.
     pub fn wave_turns(&mut self, at: u32, l: &[u32]) {
         let to = at as usize + l.len();

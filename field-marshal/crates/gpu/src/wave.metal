@@ -90,7 +90,7 @@ struct WvCell {
     // nothing can happen any more; ours, theirs could die with one more hit; from bit 28 on what was done with the gun (0 nothing, 1 a shot, 2 used without one), ours and theirs
     uint where;
     uint moved;            // like the first 16 bits of `where`, before anything was pushed: a shot is aimed from there; bits 16 and 17: ours,
-                           // theirs may have power in what is left
+                           // theirs may have power in what is left; 18 and 19: ours, theirs could be healed up to full, so that a hit may take less than it does
 };
 struct WvTodo {
     uint cell, strip;
@@ -587,6 +587,7 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     const int hit = W.w->gun_at < 0 ? 0 : powered(c, hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor)), slam = 2 * powered(c, c.R->fighter_collision_damage);
     for (int z = 0; z < 2; z++) {
         if (c.s.f[z == 0 ? x : 1 - x].hp <= hit + slam + (known ? c.loss[z] : 60)) o.where |= 1u << (26 + z);
+        if (!known || (c.heal[z] > 0 && c.s.f[z == 0 ? x : 1 - x].hp + W.w->heal * c.heal[z] > c.R->max_hp)) o.moved |= 1u << (18 + z);
         if (fine && o.child == NONE && may_power(c, z == 0 ? x : 1 - x, (int)r, 0, 0)) o.moved |= 1u << (16 + z);
     }
     if (c.flags != 0) {

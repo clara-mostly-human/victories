@@ -563,7 +563,7 @@ kernel void wave_hits(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 if (a.child != LATER || a.moved != 0) continue;
                 cells[first + k].moved = 1;
                 WvCell o = cells[first + k - a.where];
-                if ((o.child != NONE && o.child >= LATER) || ((o.where >> (20 + z)) & 1) || ((o.where >> (26 + z)) & 1)) continue;
+                if ((o.child != NONE && o.child >= LATER) || ((o.where >> (20 + z)) & 1) || ((o.where >> (26 + z)) & 1) || ((o.moved >> (18 + z)) & 1)) continue;
                 const uint u = list[a.turn];
                 const int2 from = there + wv_come(o.where, 1 - z), me = here + wv_come(o.where, z), before = there + wv_come(o.moved, 1 - z);
                 const int2 aim = int2((int)((u >> 8) & 255), (int)((u >> 16) & 255)) - 64 - before;

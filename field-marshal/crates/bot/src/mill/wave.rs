@@ -238,6 +238,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             }
             if went.waves % 10 == 0 {
                 eprintln!("{:?}\n{}", all[0].s, gpu.wave_node(0));
+                eprintln!("table\n{}", gpu.wave_table(std::env::var("WAVE_ID").map_or(0, |v| v.parse().unwrap())));
             }
         }
         if std::env::var("WAVE_SHOW").is_ok() {
