@@ -103,7 +103,7 @@ struct Flow {
     std::vector<FlowName> places;               // with `join`: every position's place
     std::vector<GName> names;                   // and its name
     uint names_round;
-    std::vector<uint> to, heads, nexts, ways;   // (for `flow_keep`: `to` is where each position goes)
+    std::vector<uint> to, from, ways;           // (for `flow_keep`: `to` is where each position goes)
     std::vector<uint> aims, counts;             // (and with `join`: where each place leads, and the lines there)
     std::vector<uint> stay;                     // (and those that stay)
     std::vector<std::array<uint, PARTS>> pasts; // (and there: before where in each part no list of each batch lies)
@@ -773,41 +773,43 @@ static uint flow_least(const std::vector<uint>& with, uint most) {
 // is stays when both that one and the position before it do. A position whose own way is gone takes over another way's.
 static void flow_reach(Flow& f, int x, uint turn, uint most) {
     uint n = f.n_nodes, root = f.root;
-    std::vector<uint>&to = f.to, &heads = f.heads, &nexts = f.nexts, &ways = f.ways, &aims = f.aims, &counts = f.counts;
-    if (heads.size() < n)
-        for (auto* v : {&heads, &nexts, &ways, &aims, &counts}) v->resize(f.H.max_nodes);
-    // (the way through the tree goes to and fro in the store: what it needs of a position lies close together here)
-    std::fill(heads.begin(), heads.begin() + n, NONE);
-    for (uint i = n; i-- > 0;) {
+    std::vector<uint>&to = f.to, &from = f.from, &ways = f.ways, &aims = f.aims, &counts = f.counts;
+    if (from.size() < n)
+        for (auto* v : {&from, &ways, &aims, &counts}) v->resize(f.H.max_nodes);
+    std::vector<uint> backs;  // places that lie before the position that leads there, whose way was once taken over
+    // what this needs of each place, close together: the position before it (`n` when none counts), where it leads, the lines there
+    for (uint i = 0; i < n; i++) {
         const GNode& d = f.nodes[i];
-        uint p = d.parent;
+        bool out = d.parent == NONE || i == root || (d.parent == root && x >= 0 && (x == 0 ? d.pair >> 16 : d.pair & 0xffff) != turn);
+        from[i] = out ? n : d.parent;
         aims[i] = d.q == N_SAME ? d.same : i;
         counts[i] = d.n;
-        if (p == NONE || i == root) continue;
-        if (p == root && x >= 0 && (x == 0 ? d.pair >> 16 : d.pair & 0xffff) != turn) continue;
-        nexts[i] = heads[p];
-        heads[p] = i;
+        if (!out && d.parent > i) backs.push_back(i);
     }
-    std::vector<uint> with(1 << 12), next;
+    std::vector<uint> with(1 << 12);
     uint many = (uint)with.size() - 1;
+    // Once through is enough but for the positions that only a later place leads to: from the first of those on, once more.
     auto go = [&](uint least) {
-        std::fill(to.begin(), to.begin() + n, NONE);
+        std::fill(to.begin(), to.begin() + n + 1, NONE);
         to[root] = 0;
-        next.assign(1, root);
-        while (!next.empty()) {
-            uint p = next.back();
-            next.pop_back();
-            for (uint i = heads[p]; i != NONE; i = nexts[i]) {
-                uint t = aims[i];
-                if (counts[t] < least) continue;
-                bool first = to[t] == NONE;
-                to[i] = 0;
-                if (first || t == i) ways[t] = i;
-                if (first) {
-                    to[t] = 0;
-                    next.push_back(t);
-                }
+        uint again;
+        auto way = [&](uint i) {
+            if (to[from[i]] == NONE) return;
+            uint t = aims[i];
+            if (counts[t] < least) return;
+            bool first = to[t] == NONE;
+            if (first || t == i) ways[t] = i;
+            to[i] = to[t] = 0;
+            if (first && t < again) again = t;
+        };
+        for (uint i = 0; i < n; i = again) {
+            again = n;
+            for (; i < n; i++) {
+                uint before = again;
+                way(i);
+                if (again >= i) again = before;  // (what comes after it is still to come)
             }
+            for (uint b : backs) way(b);
         }
     };
     go(0);
@@ -847,7 +849,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
     bool joined = f.H.join != 0;
     uint n = f.n_nodes, m = 0, root = f.root, from = joined ? 0 : root;
     std::vector<uint>& to = f.to;
-    if (to.size() < n) to.resize(f.H.max_nodes);
+    if (to.size() <= n) to.resize((size_t)f.H.max_nodes + 1);
     if (joined) {
         flow_reach(f, x, turn, most);
     } else {
