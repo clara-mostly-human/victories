@@ -590,6 +590,10 @@ pub struct Playbook {
     pub store_guide_ahead: bool,
     /// `guide::How::busy`
     pub store_guide_busy: bool,
+    /// The solver works on while the opponent is out of sight too (with `tree_pv_flow`): it goes round the tiles the opponent is thought
+    /// to be on, and a turn is refused when what it gives up on each, by the tiles' weights, comes to `store_guide_hp` more than for
+    /// the best turn (`guide::start_round`).
+    pub store_guide_hidden: bool,
     /// where the solver's answers of a move and the positions the search spent most lines on are
     /// written, a line each ("": nowhere; `gather`)
     pub store_found: String,
@@ -871,6 +875,7 @@ impl Default for Playbook {
             store_guide_line: 0,
             store_guide_ahead: false,
             store_guide_busy: false,
+            store_guide_hidden: false,
             store_found: String::new(),
             store_busy: String::new(),
             store_searched: String::new(),
@@ -1103,7 +1108,7 @@ impl Playbook {
         if let Some(x) = v.get("store_guide_line").and_then(|x| x.as_u64().or(x.as_bool().map(u64::from))) {
             p.store_guide_line = x as u32;
         }
-        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy)] {
+        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden)] {
             if let Some(x) = v.get(name).and_then(Value::as_bool) {
                 *to = x;
             }
@@ -3905,6 +3910,40 @@ fn standing(root: &[Vec<(RawTurn, u32, f32)>; 2], me: usize, settled: Option<&[b
     out
 }
 
+/// What a solver said after the search beside it had ended, for fighter `me`: `settled` for the turns of `list` by its last word.
+fn heard_since(g: &victris_engine::pvsearch::Guide, me: usize, list: &[(RawTurn, u32, f32)], settled: &mut Option<Vec<bool>>) {
+    for w in g.heard() {
+        if let victris_engine::pvsearch::Keep::Open(open, more) = &w.keep[me] {
+            let l: Vec<bool> = list.iter().enumerate().map(|(i, a)| open.get(i).copied().unwrap_or(false) || more.contains(&a.0)).collect();
+            if open.len() <= list.len() && l.contains(&true) {
+                *settled = Some(l);
+            }
+        }
+    }
+}
+
+/// Our turns over all guesses at a hidden opponent, with the lines each took by the guesses' weights and their mean result, without
+/// those the solver refused (it says the same of a turn on every guess it was asked on). None where it left nothing that lines went to.
+fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)]) -> Option<Vec<(RawTurn, f32, f32)>> {
+    let said = |t: &RawTurn, what: bool| guesses.iter().any(|g| g.2.as_ref().is_some_and(|l| g.1.iter().position(|a| a.0 == *t).is_some_and(|i| l[i] == what)));
+    let mut out: Vec<(RawTurn, f32, f32)> = Vec::new();
+    for (weight, list, _) in guesses {
+        let list: Vec<_> = list.iter().filter(|a| a.1 > 0 && (said(&a.0, true) || !said(&a.0, false))).collect();
+        let lines = list.iter().map(|a| a.1 as f32).sum::<f32>().max(1.0);
+        for a in list {
+            let part = weight * a.1 as f32 / lines;
+            match out.iter_mut().find(|b| b.0 == a.0) {
+                Some(b) => {
+                    b.2 = (b.2 * b.1 + a.2 * part) / (b.1 + part).max(1e-9);
+                    b.1 += part;
+                }
+                None => out.push((a.0, part, a.2)),
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// How the playbook wants the solver beside a search (`store_guide`).
 fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, started: Instant, end: Instant) -> crate::guide::How {
     crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, shelf, started, end }
@@ -4079,6 +4118,23 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             blind_tiles[me][i] = Some(p.0.pos);
         }
     }
+    // `store_guide_hidden`: the exact solver goes round the same positions meanwhile
+    let known = s.fighters[1 - me];
+    let beside: Vec<crate::guide::Beside> = if pb.store_guide_hidden && pb.store_guide > 0 && flow.is_some() {
+        let at: Vec<(State, f32)> = places
+            .iter()
+            .map(|(o, w)| {
+                let mut root = *s;
+                root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
+                (root, *w)
+            })
+            .collect();
+        crate::guide::start_round(e, &at, me, guide_how(pb, None, started, started + std::time::Duration::from_millis(deadline)))
+    } else {
+        Vec::new()
+    };
+    // for each guess its weight, our turns there, and those the solver left standing
+    let mut stood: Vec<(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)> = Vec::new();
     // for each search on the GPU: ms since the turn came at its start, its end, and when it ended
     let mut times: Vec<[u64; 3]> = Vec::new();
     for (o, w) in places.iter() {
@@ -4105,6 +4161,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             let left = until.saturating_sub(from).max(3);
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
             times.push([from, from + left, 0]);
+            f.guide = beside.get(guesses.len()).map(|b| b.guide.clone());
             match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end) {
                 Ok(f) if f.stamp.is_some() => found = Some(f),
                 Err(crate::gpuflow::Nothing::Late) if done > 0 => break,
@@ -4120,6 +4177,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
                 }
             }
         }
+        let settled = found.as_mut().and_then(|f| f.settled[me].take());
         let (r, gained, value, lines) = if let Some(f) = found {
             if let Some(t) = times.last_mut() {
                 t[2] = started.elapsed().as_millis() as u64;
@@ -4179,6 +4237,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             found
         };
         done += lines;
+        if !beside.is_empty() {
+            stood.push((weight, r[me].clone(), settled));
+        }
         let visits: f32 = r[me].iter().map(|a| a.1 as f32).sum::<f32>().max(1.0);
         for a in gained[me].iter() {
             let part = weight * a.1 / visits;
@@ -4203,6 +4264,21 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             first = Some((root, [wide(0), wide(1)], value as f64));
         }
         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
+    }
+    if !beside.is_empty() {
+        for (b, (_, list, settled)) in beside.iter().zip(&mut stood) {
+            heard_since(&b.guide, me, list, settled);
+        }
+        let most = |l: &[(RawTurn, f32, f32)]| l.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0);
+        let was = most(&pooled);
+        if let Some(l) = standing_somewhere(&stood) {
+            pooled = l;
+        }
+        // (the solver got as far as this on all of them)
+        let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
+        let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
+        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was })));
+        note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
     }
     let took = started.elapsed().as_millis() as u64;
     if !times.is_empty() && pb.tree_iters == 0 && took > deadline + 15 {

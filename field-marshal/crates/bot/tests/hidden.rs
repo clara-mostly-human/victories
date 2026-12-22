@@ -1,0 +1,87 @@
+//! The exact solver while the opponent is out of sight (`guide::start_round`): what it refuses is what costs too much over the tiles
+//! the opponent may be on, by their likelihoods, counted here turn by turn; and a whole game with it.
+
+use marshal::guide::{start_round, How};
+use marshal::storeplay::solver::{lasting, Live};
+use std::time::{Duration, Instant};
+use victris_engine::pvnet::PvNet;
+use victris_engine::pvsearch::{shares, Keep, PvConfig};
+use victris_engine::{Engine, RawTurn, State};
+
+#[test]
+fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
+    std::env::set_var("VICTRIS_STORE_BITS", "18");
+    let (mut refused, mut stood, mut only_one) = (0, 0, 0);
+    for (map, us, tiles, me) in [("columns-21", [7, 9], [([10, 9], 0.85), ([7, 12], 0.15)], 0), ("arena-21", [8, 8], [([10, 9], 0.5), ([6, 7], 0.5)], 1), ("pillars-21", [9, 6], [([11, 8], 0.4), ([12, 6], 0.6)], 0)] {
+        let e = lasting(&Engine::shipped(map));
+        let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened();
+        let at: Vec<(State, f32)> = tiles
+            .iter()
+            .map(|(t, odds)| {
+                let mut s = e.new_match(7);
+                s.fighters[me].pos = us;
+                s.fighters[1 - me].pos = *t;
+                (s, *odds)
+            })
+            .collect();
+        let (from, d, margin) = (Instant::now(), 3, 2.0);
+        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+        let round = start_round(e, &at, me, how);
+        let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
+        // (the second search begins when the first has been told something)
+        let mut words: Vec<Option<victris_engine::pvsearch::Told>> = (0..2).map(|_| None).collect();
+        for (i, b) in round.iter().enumerate() {
+            b.guide.show(lists[i].clone());
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(700) || words[i].is_none() {
+                assert!(from.elapsed() < Duration::from_secs(19), "{map}: the solver says nothing");
+                for (w, b) in words.iter_mut().zip(&round) {
+                    if let Some(t) = b.guide.heard().pop() {
+                        (*w, quiet) = (Some(t), Instant::now());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // the same by hand: what each turn gives up against the other's best mix on each tile
+        let mut all: Vec<RawTurn> = Vec::new();
+        let mut solved = Vec::new();
+        for (i, (s, odds)) in at.iter().enumerate() {
+            let mut live = Live::new(e, s, me, 60.0, None, false);
+            let v = live.worth(d).unwrap();
+            let [ours, theirs] = live.best(d).unwrap();
+            lists[i][me].iter().chain(ours.iter().map(|m| &m.0)).for_each(|t| if !all.contains(t) { all.push(*t) });
+            solved.push((*s, *odds as f64, v, theirs));
+        }
+        let lead = |s: &State| (s.fighters[me].hp - s.fighters[1 - me].hp) as f64;
+        let cost = |t: &RawTurn, (s, _, v, theirs): &(State, f64, f64, Vec<(RawTurn, f32)>)| -> f64 {
+            let sum: f64 = theirs.iter().map(|m| m.1 as f64).sum();
+            let got: f64 = theirs
+                .iter()
+                .map(|(u, odds)| {
+                    let (mut next, mut pair) = (*s, [RawTurn::IDLE; 2]);
+                    (pair[me], pair[1 - me]) = (*t, *u);
+                    e.step(&mut next, &pair);
+                    assert!(next.result.is_none());
+                    *odds as f64 / sum * (lead(&next) - lead(s) + Live::new(e, &next, me, 60.0, None, false).worth(d - 1).unwrap())
+                })
+                .sum();
+            v - got
+        };
+        let sums: Vec<(f64, Vec<f64>)> = all.iter().map(|t| { let by: Vec<f64> = solved.iter().map(|p| cost(t, p)).collect(); (by.iter().zip(&solved).map(|(c, p)| c * p.1).sum(), by) }).collect();
+        let best = sums.iter().map(|s| s.0).fold(f64::MAX, f64::min);
+        for (i, w) in words.iter().enumerate() {
+            let Keep::Open(open, more) = &w.as_ref().unwrap().keep[me] else { panic!("nothing said of our turns") };
+            assert_eq!(open.len(), lists[i][me].len());
+            for (t, ok) in lists[i][me].iter().zip(open).chain(more.iter().map(|t| (t, &true))) {
+                let (sum, by) = &sums[all.iter().position(|q| q == t).unwrap()];
+                assert!(*ok || *sum >= best + margin - 0.01, "{map}: {t:?} refused at {sum:.2} hp ({by:?}), the best costs {best:.2}");
+                assert!(!*ok || *sum < best + 12.0, "{map}: {t:?} stands at {sum:.2} hp ({by:?}), the best costs {best:.2}");
+                (refused, stood) = (refused + !*ok as u32, stood + *ok as u32);
+                only_one += (!*ok && by.iter().any(|c| *c <= margin)) as u32;
+            }
+        }
+        println!("{map}: best {best:.2} hp, {} turns, {refused} refused and {stood} standing so far, words after {:.0?}", all.len(), from.elapsed());
+    }
+    assert!(refused > 20 && stood > 20 && only_one > 0, "{refused} refused, {stood} standing, {only_one} refused that cost next to nothing on one tile");
+}

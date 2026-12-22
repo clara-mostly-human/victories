@@ -144,6 +144,121 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
     Beside { guide, shared }
 }
 
+/// The same for the positions the board may be in while the opponent is out of sight, likeliest first, each with its likelihood and
+/// a search of its own that may begin later. One thread goes round them: all are solved for a tick more before any goes on.
+/// A turn of ours is refused on all of them alike: when what it gives up on each, by the likelihoods, comes to `How::margin` more
+/// than for the best turn. (It may be sure to lose on one position and right on the others.) Until each is solved for `LEAST`
+/// ticks nothing is said.
+pub fn start_round(e: &Engine, at: &[(State, f32)], me: usize, how: How) -> Vec<Beside> {
+    let e = solver::lasting(e);
+    let shared: Vec<Arc<Shared>> = at.iter().map(|_| Arc::new(Shared { guide: Arc::new(Guide::new(u32::MAX, 0, None)), view: None, waiting: Default::default(), said: Default::default() })).collect();
+    let (sh, at) = (shared.clone(), at.to_vec());
+    std::thread::spawn(move || round(e, &at, me, &how, &sh));
+    shared.into_iter().map(|shared| Beside { guide: shared.guide.clone(), shared }).collect()
+}
+
+/// One of the positions of `start_round`.
+struct Place {
+    live: Live,
+    /// its likelihood, all together 1
+    odds: f64,
+    depth: u32,
+    worths: Vec<f64>,
+    over: bool,
+    /// the number of its search's lists last seen, and those lists, ours first
+    seen: u32,
+    lists: [Vec<RawTurn>; 2],
+    /// what was asked last: how many of our turns (`Round::ours`) and of theirs, for how many ticks, and the answer
+    asked: (usize, usize, u32),
+    judged: Option<[Judged; 2]>,
+    /// what each of our turns gives up at least and at most
+    cost: Vec<[f64; 2]>,
+}
+
+/// The steps by which it is found out how much a refused turn gives up, in margins.
+const STEPS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
+
+fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>]) {
+    let all: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
+    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new() };
+    let mut places: Vec<Place> = at.iter().map(new).collect();
+    // our turns in all the searches, in the order they came up
+    let mut ours: Vec<RawTurn> = Vec::new();
+    while left(how) > 0.001 {
+        for (p, sh) in places.iter_mut().zip(sh) {
+            if let Some((n, l)) = sh.guide.root(p.seen) {
+                (p.seen, p.lists) = (n, ours_first(l, me));
+                p.lists[0].iter().for_each(|t| if !ours.contains(t) { ours.push(*t) });
+            }
+        }
+        // first what is solved but was not asked about every turn, the likeliest before the others
+        let due = |p: &Place| !ours.is_empty() && p.depth >= LEAST && p.asked != (ours.len(), p.lists[1].len(), p.depth);
+        if let Some(i) = places.iter().position(due) {
+            let p = &mut places[i];
+            let asked = (ours.len(), p.lists[1].len(), p.depth);
+            if p.judge(&ours, how).is_none() {
+                break;
+            }
+            p.asked = asked;
+            if let Some(j) = &p.judged {
+                // (turns only the solver knows are looked at on every position)
+                j[0].more.iter().for_each(|t| if !ours.contains(t) { ours.push(*t) });
+            }
+            if !places.iter().any(|p| p.judged.is_none()) {
+                say_round(&places, &ours, how, me, sh);
+            }
+            continue;
+        }
+        let Some(i) = (0..places.len()).filter(|i| !places[*i].over).min_by_key(|i| places[*i].depth) else {
+            std::thread::sleep(Duration::from_micros(50));
+            continue;
+        };
+        let p = &mut places[i];
+        p.live.go_on(left(how));
+        let Some(v) = p.live.worth(p.depth + 1) else { break };
+        p.depth += 1;
+        p.worths.push(v);
+        p.over = p.depth >= how.ticks.max(how.further);
+    }
+}
+
+impl Place {
+    /// What each turn gives up here over the ticks solved. None: not finished in time.
+    fn judge(&mut self, ours: &[RawTurn], how: &How) -> Option<()> {
+        self.live.go_on(left(how));
+        let (d, v) = (self.depth, self.worths[self.depth as usize - 1]);
+        // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
+        let j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, how.ahead, self.judged.as_ref())?;
+        let out: Vec<usize> = (0..ours.len()).filter(|i| !j[0].open[*i]).collect();
+        let low = self.live.at_least(d, v, &out.iter().map(|i| ours[*i]).collect::<Vec<_>>(), &STEPS.map(|s| s * how.margin), how.ahead)?;
+        let best = self.live.best(d)?;
+        self.cost = ours.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
+        for (i, low) in out.into_iter().zip(low) {
+            let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
+            self.cost[i] = [low, next];
+        }
+        self.judged = Some(j);
+        Some(())
+    }
+}
+
+/// Tells each search which turns stand.
+fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc<Shared>]) {
+    // (a turn that came up since the last question of a position is not known there)
+    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.cost.get(i).map_or([0.0, 100.0][k], |c| c[k])).sum::<f64>();
+    let best = (0..ours.len()).map(|i| sum(i, 1)).fold(f64::MAX, f64::min);
+    let stands: Vec<bool> = (0..ours.len()).map(|i| sum(i, 0) < best + how.margin - 1e-6).collect();
+    let ok = |t: &RawTurn| ours.iter().position(|q| q == t).is_none_or(|i| stands[i]);
+    for (p, sh) in places.iter().zip(sh) {
+        let Some(j) = p.judged.as_ref().filter(|_| p.seen > 0) else { continue };
+        let us = Keep::Open(p.lists[0].iter().map(ok).collect(), j[0].more.iter().filter(|t| ok(t)).copied().collect());
+        let them = Keep::Open((0..p.lists[1].len()).map(|i| j[1].open.get(i).copied().unwrap_or(true)).collect(), j[1].more.clone());
+        let left = [p.lists[0].iter().filter(|t| ok(t)).count(), j[1].open.iter().filter(|o| **o).count() + j[1].more.len()];
+        sh.guide.tell(Told { node: 0, ticks: p.depth, keep: if me == 0 { [us, them] } else { [them, us] }, further: Vec::new() });
+        held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worths[p.depth as usize - 1], at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
+    }
+}
+
 /// Seconds left.
 fn left(how: &How) -> f64 {
     how.end.saturating_duration_since(Instant::now()).as_secs_f64()

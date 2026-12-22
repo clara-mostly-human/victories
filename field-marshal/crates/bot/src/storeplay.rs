@@ -479,6 +479,56 @@ pub mod solver {
             Some(out)
         }
 
+        /// For turns of ours that `judge` ruled out over `d` ticks: the highest of `steps` (rising, from its margin on) that each gives
+        /// up more than against the other's best mix, 0 when not even the first. None: not finished in time.
+        pub fn at_least(&mut self, d: u32, v: f64, list: &[RawTurn], steps: &[f64], ahead: bool) -> Option<Vec<f64>> {
+            if list.is_empty() {
+                return Some(Vec::new());
+            }
+            let late_hp = if ahead { landing(&self.s, d) } else { 0 };
+            let (c, s) = (&mut self.c, self.s);
+            c.depth = d;
+            let theirs = c.memo.get(&key(&s, d))?.ys.clone();
+            let all: f64 = theirs.iter().map(|m| m.1 as f64).sum();
+            let mut side = [listed(c.e, &s, c.x, d), listed(c.e, &s, 1 - c.x, d)];
+            let mut at: [Vec<usize>; 2] = Default::default();
+            for (z, asked) in [list.to_vec(), theirs.iter().map(|m| m.0).collect()].into_iter().enumerate() {
+                let (own, mut new) = (side[z].turns.len(), Vec::<RawTurn>::new());
+                for t in &asked {
+                    let i = side[z].find(t).or_else(|| new.iter().position(|q| q == t).map(|i| own + i)).unwrap_or_else(|| {
+                        new.push(*t);
+                        own + new.len() - 1
+                    });
+                    at[z].push(i);
+                }
+                if !new.is_empty() {
+                    side[z] = std::rc::Rc::new(Listed::new(c.e, side[z].turns.iter().copied().chain(new).collect()));
+                }
+            }
+            let turns = [&side[0].turns[..], &side[1].turns[..]];
+            let mut kids = Kids::new(c, &s, side.clone(), d);
+            let mut out = Vec::with_capacity(list.len());
+            for q in &at[0] {
+                let on: Vec<(f64, usize, usize)> = theirs.iter().zip(&at[1]).map(|(m, a)| (m.1 as f64 / all, *q, *a)).collect();
+                let more = late_hp as f64 + if ahead { thrown(c.e, &turns[0][*q]) as f64 } else { 0.0 };
+                let mut low = 0.0;
+                for step in steps {
+                    let mut rests = [Why::of(d), Why::of(d)];
+                    let how = if on.len() == 1 { Try::Limits } else { Try::Worths };
+                    let holds = beats_kids(c, &s, turns, &mut kids, c.x, &on, v - step - more - SAME, how, &mut rests).is_some();
+                    if c.stop || c.t0.elapsed().as_secs_f64() > c.budget {
+                        return None;
+                    }
+                    if holds {
+                        break;
+                    }
+                    low = *step;
+                }
+                out.push(low);
+            }
+            Some(out)
+        }
+
         pub fn stopped(&self) -> bool {
             self.c.stop
         }
