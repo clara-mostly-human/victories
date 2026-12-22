@@ -3,8 +3,9 @@
 
 use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, IN};
 use victris_engine::pvsearch::Rng;
+use victris_engine::state::Projectile;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::{cpu, GAims, Tables, CAPIN, LISTS, OUT};
+use victris_gpusearch::{cpu, GAims, Tables, CAPIN, LISTS, OUT, REACH};
 
 fn as_the_engine(map: &str) {
     let e = Engine::shipped(map);
@@ -108,6 +109,65 @@ fn as_the_engine(map: &str) {
     assert!(ticks > 2000 && shots >= 3 && blasts >= 1, "{map}: {ticks} ticks, {shots} shots, {blasts} blasts are too few to show much");
 }
 
+/// Shots from any tile in any direction, six at a time, until all have ended: more ways to meet a wall than whole games have.
+fn shots_as_the_engine(map: &str) {
+    let e = Engine::shipped(map);
+    let mut t = Tables::new(&e, false).unwrap();
+    let gun = t.rules.kind_of[0] as usize;
+    let floor: Vec<_> = e.map.floor_tiles().collect();
+    let (mut rng, mut ticks, mut bounces) = (Rng::new(5), 0, 0);
+    for g in 0..4000 {
+        let mut s = e.new_match(g);
+        for f in &mut s.fighters {
+            f.pos = floor[rng.below(floor.len())];
+        }
+        if s.fighters[0].pos == s.fighters[1].pos {
+            continue;
+        }
+        for k in 0..6 {
+            let from = floor[rng.below(floor.len())];
+            let far = [2, 6, 12, REACH][rng.below(4)];
+            let to = [0, 1].map(|x| from[x] + rng.below(2 * far as usize + 1) as i32 - far);
+            if to == from {
+                continue;
+            }
+            s.projectiles[s.n_projectiles as usize] = Projectile {
+                id: k, owner: (k % 2) as u8, attack: gun as u8, origin: from, target: to, traveled: 0, max_travel: victris_engine::step::UNLIMITED_TRAVEL as i32, pos: from,
+                exact_pos: from.map(|v| v * victris_engine::geom::SUB as i32), speed: t.rules.aspeed[gun], damage: t.rules.ad[gun], bounces_left: rng.below(4) as i32,
+            };
+            s.n_projectiles += 1;
+        }
+        for _ in 0..40 {
+            if s.n_projectiles == 0 || s.result.is_some() {
+                break;
+            }
+            ticks += 1;
+            let from = t.pack(&s).unwrap();
+            let next = cpu::step(&t, &[from], &[[RawTurn::IDLE.pack().unwrap(); 2]])[0];
+            let old = s;
+            e.step(&mut s, &[RawTurn::IDLE; 2]);
+            bounces += s.projectiles().iter().filter(|p| p.traveled == 0).count();
+            if let Err(why) = t.same(&next, &s) {
+                panic!("{map}, shots {g}, tick {}: {why}\n from {:?}", s.tick, old.projectiles());
+            }
+        }
+    }
+    println!("{map}: {ticks} ticks of made-up shots, {bounces} thrown back by a wall");
+    assert!(bounces > 10_000);
+}
+
+#[test]
+fn shots_fly_on_arena_as_in_the_engine() {
+    shots_as_the_engine("arena-21");
+}
+#[test]
+fn shots_fly_on_columns_as_in_the_engine() {
+    shots_as_the_engine("columns-21");
+}
+#[test]
+fn shots_fly_on_pillars_as_in_the_engine() {
+    shots_as_the_engine("pillars-21");
+}
 #[test]
 fn arena_is_as_the_engine_plays_it() {
     as_the_engine("arena-21");
