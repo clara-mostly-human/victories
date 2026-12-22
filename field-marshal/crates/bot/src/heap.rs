@@ -12,7 +12,8 @@ const PIECE: usize = 1 << 21;
 /// Four sizes from each power of two to the next, from 16 bytes on.
 const SIZES: usize = 44;
 
-pub struct Heap;
+/// With `false` it is the system's memory as ever.
+pub struct Heap(pub bool);
 
 struct Own {
     /// for every size the last block given back; a free block holds the address of the next
@@ -91,6 +92,9 @@ fn big(l: Layout, zeroed: bool) -> *mut u8 {
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if !self.0 {
+            return System.alloc(l);
+        }
         if !ours(l) {
             return big(l, false);
         }
@@ -107,7 +111,7 @@ unsafe impl GlobalAlloc for Heap {
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if !ours(l) {
+        if !self.0 || !ours(l) {
             return System.dealloc(p, l);
         }
         OWN.with(|own| {
@@ -118,6 +122,9 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        if !self.0 {
+            return System.alloc_zeroed(l);
+        }
         if !ours(l) {
             return big(l, true);
         }
@@ -130,6 +137,9 @@ unsafe impl GlobalAlloc for Heap {
 
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if !self.0 {
+            return System.realloc(p, l, n);
+        }
         let new = Layout::from_size_align_unchecked(n, l.align());
         match (ours(l), ours(new)) {
             (false, false) => System.realloc(p, l, n),
@@ -165,7 +175,7 @@ mod tests {
     #[test]
     fn blocks_do_not_overlap() {
         // (blocks of many sizes, some given back on another thread)
-        let h = Heap;
+        let h = Heap(true);
         let mut have: Vec<(usize, Layout, u8)> = Vec::new();
         let mut x = 7u64;
         for i in 0..200_000u32 {
@@ -182,7 +192,7 @@ mod tests {
                         h.dealloc(q, Layout::from_size_align(n, 8).unwrap());
                     } else if i % 97 == 0 {
                         let a = p as usize;
-                        std::thread::spawn(move || Heap.dealloc(a as *mut u8, l)).join().unwrap();
+                        std::thread::spawn(move || Heap(true).dealloc(a as *mut u8, l)).join().unwrap();
                     } else {
                         h.dealloc(p, l);
                     }

@@ -33,8 +33,10 @@
 //!   shot or frost in the air taken out) and it is solved again; reported per change: the new
 //!   worth and what the first answer, moved with the change, loses there (0 = still right).
 
+// Only for the program itself: where this text is built into a library (the bot that plays from
+// the store does that) no program built on it gets the pool, which gives nothing back.
 #[global_allocator]
-static HEAP: marshal::heap::Heap = marshal::heap::Heap;
+static HEAP: marshal::heap::Heap = marshal::heap::Heap(option_env!("CARGO_BIN_NAME").is_some());
 
 use serde_json::json;
 use std::collections::HashMap;
