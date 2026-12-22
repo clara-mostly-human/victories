@@ -669,6 +669,17 @@ impl Tracker {
         }
         // What we are told it did this tick.
         for v in events.iter().filter(|v| of(v, "fighter") || of(v, "owner")) {
+            // The zone hurts by how long it has been outside: the damage shown says which step it is on.
+            if let (Some("zone_damage"), Some(d)) = (v.get("kind").and_then(Value::as_str), v.get("damage").and_then(Value::as_i64)) {
+                let z = &e.rules.zone;
+                if z.damage_step > 0 && s.result.is_none() {
+                    let k = ((d as i32 - z.damage_base) / z.damage_step).max(0);
+                    // (believed on another step: it has just come onto this one, as far as we know)
+                    if (o.ticks_outside - 1).div_euclid(z.damage_step_ticks) != k {
+                        o.ticks_outside = k * z.damage_step_ticks + 1;
+                    }
+                }
+            }
             if let (Some("attack" | "repulse" | "area_spawn" | "projectile_spawn"), Some(a)) = (v.get("kind").and_then(Value::as_str), v.get("attack").and_then(Value::as_str).and_then(|a| e.rules.attack_index(a))) {
                 o.cd_attack[a as usize] = o.cd_attack[a as usize].max(e.rules.attacks[a as usize].cooldown - 1);
             }

@@ -69,3 +69,29 @@ fn a_first_sighting_from_a_corner_takes_no_pads() {
     let b = t.belief.unwrap();
     assert!((0..4).all(|i| b.pads[i].available == s.pads[i].available));
 }
+
+#[test]
+fn the_zone_damage_shown_says_how_long_it_has_been_outside() {
+    let e = Engine::shipped("columns-21");
+    let mut t = Tracker::for_engine(e.clone(), 0, 7);
+    t.unseen_deeds = true;
+    let mut s = e.new_match(7);
+    // out of sight and in the zone's way, and not where the tracker believes it
+    (s.fighters[0].pos, s.fighters[1].pos) = ([1, 19], [19, 1]);
+    let (mut events, mut last, mut steps) = (Vec::new(), None, [0; 2]);
+    while s.result.is_none() {
+        let view = View::from_state(&e, &s, 0);
+        let told: Vec<Value> = visible_events(&e, &s, 0, &events).iter().map(|v| v.to_json(&e)).collect();
+        t.observe(&view, &told, last);
+        assert!(view.enemy.is_none(), "in view at tick {}", s.tick);
+        let (is, held) = (s.fighters[1].ticks_outside, t.belief.unwrap().fighters[1].ticks_outside);
+        if is > 0 {
+            let on = |ticks: i32| (ticks - 1).div_euclid(e.rules.zone.damage_step_ticks);
+            assert_eq!(on(is), on(held), "tick {}: {is} ticks outside, believed {held}", s.tick);
+            steps[on(is) as usize] += 1;
+        }
+        last = Some(RawTurn::IDLE);
+        e.step_events(&mut s, &[RawTurn::IDLE; 2], &mut events);
+    }
+    assert!(steps[0] == 20 && steps[1] > 0, "{steps:?}");
+}

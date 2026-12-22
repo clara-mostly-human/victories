@@ -280,6 +280,9 @@ pub struct Playbook {
     pub tree_pv_fog_maps: Vec<String>,
     /// With `tree_pv_fog_ticks`: how many guesses at the hidden opponent are searched (1 to 8).
     pub tree_pv_fog_guesses: u32,
+    /// Every guess gets what is known of the hidden opponent's guns and power-up (the tracker's, from its shots and blasts in view
+    /// and with `track_unseen`), in place of those of a fighter that has not attacked since it went out of sight.
+    pub tree_pv_fog_timers: bool,
     /// With `tree_pv_dir`: the learned search also decides the ticks before the opponent is
     /// first seen, over its guesses as under `tree_pv_fog_ticks` (on every map with a network,
     /// whatever `tree_pv_fog_maps` says). The first guess is the opponent on its spawn, which
@@ -516,6 +519,8 @@ pub struct Playbook {
     pub store_guide_ahead: bool,
     /// `guide::How::busy`
     pub store_guide_busy: bool,
+    /// `guide::How::price`
+    pub store_guide_price: f64,
     /// threads of `tree_pv_threads` the solver takes while the search ponders (`guide::between`)
     pub store_guide_between: u32,
     /// where the solver's answers of a move and the positions the search spent most lines on are
@@ -723,6 +728,7 @@ impl Default for Playbook {
             track_unseen: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
+            tree_pv_fog_timers: false,
             tree_pv_open: false,
             tree_pv_wander: 0.0,
             tree_pv_wander_seed: 0,
@@ -779,6 +785,7 @@ impl Default for Playbook {
             store_guide_line: 0,
             store_guide_ahead: false,
             store_guide_busy: false,
+            store_guide_price: 0.0,
             store_guide_between: 0,
             store_found: String::new(),
             store_busy: String::new(),
@@ -1010,6 +1017,9 @@ impl Playbook {
                 *to = x;
             }
         }
+        if let Some(x) = v.get("store_guide_price").and_then(Value::as_f64) {
+            p.store_guide_price = x.max(0.0);
+        }
         if let Some(x) = v.get("store_guide_hp").and_then(Value::as_f64) {
             p.store_guide_hp = x.max(0.0);
         }
@@ -1054,6 +1064,7 @@ impl Playbook {
         if let Some(x) = v.get("tree_pv_fog_guesses").and_then(Value::as_u64) {
             p.tree_pv_fog_guesses = (x as u32).clamp(1, 8);
         }
+        p.tree_pv_fog_timers = v.get("tree_pv_fog_timers").and_then(Value::as_bool).unwrap_or(p.tree_pv_fog_timers);
         if let Some(x) = v.get("tree_pv_open").and_then(Value::as_bool) {
             p.tree_pv_open = x;
         }
@@ -2485,7 +2496,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
                 let among = crate::solvedplay::among();
-                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, shelf, started, end };
+                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, shelf, started, end };
                 let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, how);
                 search.guide(b.guide.clone());
                 b
@@ -3798,6 +3809,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
         let known = root.fighters[1 - me];
         root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
+        if pb.tree_pv_fog_timers {
+            let o = &mut root.fighters[1 - me];
+            o.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
+            o.power_until = o.power_until.max(known.power_until);
+        }
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };

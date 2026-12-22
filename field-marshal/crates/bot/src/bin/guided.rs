@@ -7,7 +7,10 @@
 //! `tree_pv_threads` given to the solver (0: the search alone), in the same time on the clock; 11 and
 //! 12: one and two threads, and the solved ticks after the root's played as solved; 22, 32: with up to
 //! two or three turns each where they are equally good; 100 more: the root up to 7 ticks when time allows;
-//! 1000 more: bursts that land after the solved ticks are allowed for; 2000: and past four ticks only turns with lines are asked about.
+//! 1000 more: bursts that land after the solved ticks are allowed for; 2000: and past four ticks only turns with lines are asked about;
+//! 3000: and what a turn gives up is taken off its results, only those above 8 hp are ruled out; 4000: as 1000, ruled out above 8 hp;
+//! 5000: as 3000, but only told of: nothing below 20 hp is ruled out, and nothing is taken off.
+//! `acts`: our turns with a hundredth of the lines and more, with their lines and their mean result.
 //! OUT, one line a position: for each way the turn, the lines and their average length, how the
 //! root's lists were cut down and what was looked up and solved inside the tree.
 //! --between MS (0: none): the list has the position a tick later as `next`. Once the search has decided the first, our turn
@@ -49,7 +52,14 @@ fn main() {
     for (n, l) in std::fs::read_to_string(list).expect("the list").lines().enumerate().filter(|(n, _)| n % parts == part) {
         let v: Value = serde_json::from_str(l).expect("a position");
         let map = v["map"].as_str().expect("a map");
-        let e = engines.entry(map.to_string()).or_insert_with(|| Engine::shipped(map));
+        let e = engines.entry(map.to_string()).or_insert_with(|| {
+            // (a playbook may give a turn more time than a tick has)
+            let mut e = Engine::shipped(map);
+            let l = &mut e.rules.limits;
+            (l.tick_ms, l.match_budget_ms) = (l.tick_ms.max(pb.tree_ms as _), l.match_budget_ms.max(pb.tree_ms as i32 * 1000));
+            l.tick_ms += 400;
+            e
+        });
         let mut s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
         let x = v["x"].as_u64().expect("a seat") as usize;
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
@@ -87,7 +97,7 @@ fn main() {
                 let mut t = Tracker::for_engine(e.clone(), x, (n * 100 + *w as usize) as i64 + 1);
                 t.belief = Some(s);
                 LAST_GUIDED.with(|l| *l.borrow_mut() = None);
-                let pb = Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 % 10 * 7, store_guide_ahead: *w >= 1000, store_guide_busy: *w >= 2000, store_guide_lines: if *w / 10 % 10 > 0 { 4 } else { pb.store_guide_lines }, ..pb.clone() };
+                let pb = Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 % 10 * 7, store_guide_ahead: *w >= 1000, store_guide_busy: matches!(*w / 1000, 2 | 3 | 5), store_guide_price: [0.0, 0.0, 0.0, 0.012, 0.0, 1e-6][*w as usize / 1000], store_guide_hp: [pb.store_guide_hp, pb.store_guide_hp, pb.store_guide_hp, 8.0, 8.0, 20.0][*w as usize / 1000], store_guide_lines: if *w / 10 % 10 > 0 { 4 } else { pb.store_guide_lines }, ..pb.clone() };
                 let mut d = decide(&t, &view, &pb);
                 if let Some(ms) = between {
                     let n = marshal::situation::from_json(e, &v["next"]).expect("the position after it");
@@ -119,9 +129,12 @@ fn main() {
                 let (lines, depth) = g.depth();
                 let said = g.said.map(|k| json!({ "answer": k.answer.map(|a| turn_json(s.tick, &a, e)),
                     "root": k.root.iter().map(|r| json!([r.ticks, r.at.round(), r.of, r.left, (r.worth * 1e3).round() / 1e3])).collect::<Vec<_>>(),
-                    "looks": g.found.map(|f| f[0]), "hits": g.found.map(|f| f[1]), "solved": k.solved, "inside": k.inside,
+                    "looks": g.found.map(|f| f[0]), "hits": g.found.map(|f| f[1]), "solved": k.solved, "inside": k.inside, "priced": k.priced, "cost": k.cost.iter().map(|c| json!([turn_json(s.tick, &c.0, e), c.1])).collect::<Vec<_>>(),
                 }));
-                row[format!("way{w}")] = json!({ "turn": [[turn_json(s.tick, &d.turn, e), 1.0]], "score": d.score, "note": d.note, "lines": lines, "depth": (depth * 1e3).round() / 1e3, "lengths": g.lengths[..24], "held": g.held, "passed": g.passed[..12], "said": said });
+                let ours = marshal::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| r.acts[x].clone())).unwrap_or_default();
+                let all: u32 = ours.iter().map(|a| a.1).sum();
+                let acts: Vec<_> = ours.iter().filter(|a| a.1 * 100 >= all.max(1)).map(|a| json!([turn_json(s.tick, &a.0, e), a.1, (a.2 * 1e5).round() / 1e5])).collect();
+                row[format!("way{w}")] = json!({ "acts": acts, "turn": [[turn_json(s.tick, &d.turn, e), 1.0]], "score": d.score, "note": d.note, "lines": lines, "depth": (depth * 1e3).round() / 1e3, "lengths": g.lengths[..24], "held": g.held, "passed": g.passed[..12], "said": said });
                 // (what the solver's threads still have under way must not cost the next one)
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }

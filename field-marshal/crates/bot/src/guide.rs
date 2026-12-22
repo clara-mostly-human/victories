@@ -63,6 +63,9 @@ pub struct Said {
     pub stand: Option<Vec<RawTurn>>,
     /// the turn most lines went through, when it was such an answer
     pub answer: Option<RawTurn>,
+    /// `How::price`: turns priced, ours and theirs, and what ours that are not free cost by the last word
+    pub priced: [u32; 2],
+    pub cost: Vec<(RawTurn, f32)>,
 }
 
 impl Said {
@@ -137,6 +140,9 @@ pub struct How {
     /// past four ticks only the root's turns that lines go through are asked about, those with most lines first,
     /// so that the solver gets deeper
     pub busy: bool,
+    /// what an hp counts at an even position, in the search's results (`Guide::per_hp`; 0: off). Then `margin` is only where a
+    /// turn is ruled out, and the turns of the root that lines go through are priced: what one gives up is taken off its results
+    pub price: f32,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -255,6 +261,7 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
         }) as Look
     });
     let mut guide = Guide::new(how.least, SOLVED_AHEAD.min(how.ticks.saturating_sub(1)), look);
+    guide.per_hp = how.price;
     guide.recall = how.shelf.map(|l| Box::new(|s: &State| l.find(s)) as Recall);
     let guide = Arc::new(guide);
     let shared = Arc::new(Shared { guide: guide.clone(), view, waiting: Default::default(), said: Default::default() });
@@ -311,6 +318,8 @@ struct Top {
     lists: [Vec<RawTurn>; 2],
     /// `How::busy`: the ticks each of its turns was last asked about for
     asked: [Vec<u32>; 2],
+    /// `How::price`: hp each of them gives up, as far as it is known
+    cost: [Vec<f32>; 2],
     before: Option<[Judged; 2]>,
     /// solved as deep as it goes
     over: bool,
@@ -318,12 +327,14 @@ struct Top {
 
 /// `How::busy`: up to this many ticks all turns are asked about.
 const ALL: u32 = 4;
+/// `How::price`: hp the turns are priced to: at most the first a turn that holds for it, half way between the two about it for the others.
+const PRICES: [f64; 7] = [0.25, 1.0, 2.0, 3.0, 4.5, 6.0, 9.0];
 /// `How::busy`: share of a side's lines from which a turn is asked about before the root is solved deeper.
 const SHARE: f32 = 0.04;
 
 impl Top {
     fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, over: false }
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), cost: Default::default(), before: None, over: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -375,7 +386,8 @@ impl Top {
         self.live.go_on(left(how));
         let v = self.worths[self.depth as usize - 1];
         let Some(j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, self.before.as_ref()) else { return false };
-        self.asked = [0, 1].map(|z| vec![self.depth; l[z].len()]);
+        self.asked = [0, 1].map(|z| vec![if how.price > 0.0 { self.depth - 1 } else { self.depth }; l[z].len()]);
+        (0..2).for_each(|z| self.cost[z].resize(l[z].len(), 0.0));
         (self.seen, self.lists, self.before) = (n, l, Some(j));
         self.say(sh, how, me, true);
         true
@@ -385,6 +397,7 @@ impl Top {
     fn say(&self, sh: &Shared, how: &How, me: usize, new: bool) {
         let Some(j) = &self.before else { return };
         let mut word = told(0, self.depth, j, me);
+        word.cost = [0, 1].map(|f| self.cost[(f != me) as usize].clone());
         if let Some(a) = &how.among {
             word.keep[me] = Keep::Among(a.clone());
         }
@@ -395,6 +408,7 @@ impl Top {
         let front = lines[0].iter().enumerate().filter(|l| *l.1 > 0).max_by_key(|l| *l.1).map(|l| l.0).filter(|i| j[0].open.get(*i) == Some(&false));
         let mut s = held(&sh.said);
         s.stand = how.among.is_none().then(|| j[0].stand(&self.lists[0]));
+        s.cost = self.lists[0].iter().zip(&self.cost[0]).filter(|c| *c.1 > 0.0).map(|c| (*c.0, *c.1)).collect();
         if let Some(t) = front.and_then(|i| self.lists[0].get(i)).filter(|t| s.turned.last().is_none_or(|l| l.2 != **t)) {
             s.turned.push((self.depth, how.started.elapsed().as_secs_f64() * 1e3, *t));
         }
@@ -426,22 +440,59 @@ impl Top {
 
     /// Whether turn `t` of side `z` stands over `d` ticks. None: not finished in time.
     fn stands(&mut self, how: &How, z: usize, t: RawTurn, d: u32) -> Option<bool> {
+        self.holds(how, z, t, d, how.margin)
+    }
+
+    /// Whether it gives up no more than `margin` hp over `d` ticks. None: not finished in time.
+    fn holds(&mut self, how: &How, z: usize, t: RawTurn, d: u32, margin: f64) -> Option<bool> {
         self.live.go_on(left(how));
         let one = [t];
         let mut lists: [&[RawTurn]; 2] = [&[], &[]];
         lists[z] = &one;
         // (nothing known before, and no answers looked for)
         let blank: [Judged; 2] = Default::default();
-        self.live.judge(d, self.worths[d as usize - 1], lists, how.margin, how.ahead, Some(&blank)).map(|j| j[z].open[0])
+        self.live.judge(d, self.worths[d as usize - 1], lists, margin, how.ahead, Some(&blank)).map(|j| j[z].open[0])
     }
 
     fn ask(&mut self, sh: &Shared, how: &How, me: usize, z: usize, i: usize) -> bool {
+        if how.price > 0.0 {
+            return self.price(sh, how, me, z, i);
+        }
         let Some(ok) = self.stands(how, z, self.lists[z][i], self.depth) else { return false };
         self.asked[z][i] = self.depth;
         if !ok {
             if let Some(j) = &mut self.before {
                 j[z].open[i] = false;
             }
+            self.say(sh, how, me, false);
+        }
+        true
+    }
+
+    /// What turn `i` of side `z` gives up over the ticks solved, to within the steps of `PRICES`; above `How::margin` it is ruled out.
+    fn price(&mut self, sh: &Shared, how: &How, me: usize, z: usize, i: usize) -> bool {
+        let t = self.lists[z][i];
+        let steps: Vec<f64> = PRICES.iter().copied().filter(|p| *p < how.margin).chain([how.margin]).collect();
+        // (most give up nothing; then by halves)
+        let (mut low, mut high, mut at) = (0, steps.len(), 0);
+        while low < high {
+            let Some(ok) = self.holds(how, z, t, self.depth, steps[at]) else { return false };
+            if ok { high = at } else { low = at + 1 }
+            at = (low + high) / 2;
+        }
+        self.asked[z][i] = self.depth;
+        held(&sh.said).priced[z] += 1;
+        let cost = match low {
+            0 => 0.0,
+            k if k == steps.len() => how.margin,
+            k => 0.5 * (steps[k - 1] + steps[k]),
+        } as f32;
+        let out = low == steps.len();
+        if let (true, Some(j)) = (out, &mut self.before) {
+            j[z].open[i] = false;
+        }
+        if out || (cost - self.cost[z][i]).abs() > 0.01 {
+            self.cost[z][i] = cost;
             self.say(sh, how, me, false);
         }
         true
@@ -457,7 +508,8 @@ impl Top {
                 // (it may be one the solver brought in itself)
                 let known = j[z].more.iter().position(|m| *m == l[z][i]).map(|k| j[z].more.remove(k)).is_some();
                 j[z].open.push(ok || known);
-                self.asked[z].push(LEAST);
+                self.asked[z].push(if how.price > 0.0 { LEAST - 1 } else { LEAST });
+                self.cost[z].push(0.0);
             }
         }
         (self.seen, self.lists) = (n, l);
@@ -491,7 +543,7 @@ fn ours_first<T>(l: [T; 2], me: usize) -> [T; 2] {
 
 fn told(node: u32, ticks: u32, j: &[Judged; 2], me: usize) -> Told {
     let of = |f: usize| &j[(f != me) as usize];
-    Told { node, ticks, keep: [0, 1].map(|f| Keep::Open(of(f).open.clone(), of(f).more.clone())), further: Vec::new() }
+    Told { node, ticks, keep: [0, 1].map(|f| Keep::Open(of(f).open.clone(), of(f).more.clone())), further: Vec::new(), cost: Default::default() }
 }
 
 /// The position inside the tree that most lines pass through is solved a step deeper. False when there was nothing to do.
@@ -508,7 +560,7 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
         // (with the answers `find_both` cannot tell of)
         let found = sh.view.as_ref().map_or([None, None], |v| v.find_both_all(&at));
         if let Some(ticks) = found.iter().flatten().map(|f| f.depth).max() {
-            sh.guide.tell(Told { node: a.node, ticks, keep: found.map(stored), further: Vec::new() });
+            sh.guide.tell(Told { node: a.node, ticks, keep: found.map(stored), further: Vec::new(), cost: Default::default() });
             continue;
         }
         held(&sh.waiting).insert(a.node, Waiting { ticks: a.ticks, lines: a.lines, at, lists, done: None });
@@ -528,7 +580,7 @@ fn inside(e: &Engine, me: usize, by: &(&PvNet, PvConfig), sh: &Shared, how: &How
             s.solved[(w.ticks as usize).min(15)] += 1;
             (1..=further.len()).for_each(|k| s.solved[(w.ticks as usize + k).min(15)] += 1);
             drop(s);
-            sh.guide.tell(Told { node, ticks: 1, keep, further });
+            sh.guide.tell(Told { node, ticks: 1, keep, further, cost: Default::default() });
         }
         return true;
     }

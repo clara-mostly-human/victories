@@ -179,6 +179,8 @@ pub struct Guide {
     pub look: Option<Look>,
     /// asked of every new position in the same way: what an earlier search with this network found there
     pub recall: Option<Recall>,
+    /// what an hp counts at an even position, in results from -1 to 1 (`Told::cost`)
+    pub per_hp: f32,
     asks: std::sync::Mutex<Vec<Ask>>,
     told: std::sync::Mutex<Vec<Told>>,
     news: std::sync::atomic::AtomicUsize,
@@ -233,6 +235,9 @@ pub struct Told {
     pub keep: [Keep; 2],
     /// what holds at positions further on, by `same_position`: as soon as a line gets there
     pub further: Vec<(u64, [Keep; 2])>,
+    /// (the root) hp each of a fighter's turns gives up over the ticks solved, in the order they were given: with
+    /// `Guide::per_hp` every line through a turn is worth that much less to the one who plays it
+    pub cost: [Vec<f32>; 2],
 }
 
 /// What a solver leaves of one fighter's turns at a position.
@@ -660,6 +665,8 @@ pub struct Search<'a> {
     pub root_known: Option<Known>,
     /// a solver at work beside this search
     guide: Option<std::sync::Arc<Guide>>,
+    /// what is taken off each line's result at the root for the turn it began with (`Told::cost`), by fighter
+    toll: [Vec<f32>; 2],
     /// with a solver beside it: lines that passed a position that many ticks ahead, all and those
     /// where the position was held to its word (the last slot: that many and more)
     pub passed: [[u64; 2]; 16],
@@ -1137,9 +1144,15 @@ fn grab<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const ON_ITS_WAY: f32 = 1.0;
 
 
+/// What is taken off a line that begins with this pair of turns (`Search::toll`), by fighter.
+#[inline]
+fn tolls(toll: &[Vec<f32>; 2], i0: u16, i1: u16) -> [f32; 2] {
+    [toll[0].get(i0 as usize).copied().unwrap_or(0.0), toll[1].get(i1 as usize).copied().unwrap_or(0.0)]
+}
+
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, passed: [[0; 2]; 16], found: [[0; 2]; 16], recalled: [0; 16], shown: 0, further: Default::default() }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None, guide: None, toll: Default::default(), passed: [[0; 2]; 16], found: [[0; 2]; 16], recalled: [0; 16], shown: 0, further: Default::default() }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1406,7 +1419,7 @@ impl<'a> Search<'a> {
             // (known already from the position before it)
             if let Some(keep) = self.further.remove(&same_position(state)) {
                 nd.asked = u32::MAX / 8;
-                return self.hold_to(Told { node: node as u32, ticks: 1, keep, further: Vec::new() });
+                return self.hold_to(Told { node: node as u32, ticks: 1, keep, further: Vec::new(), cost: Default::default() });
             }
         }
         if nd.n < g.least {
@@ -1506,7 +1519,30 @@ impl<'a> Search<'a> {
             }
         }
         if root {
+            self.charge(&t.cost);
             self.show_root();
+        }
+    }
+
+    /// Every line through a turn of the root counts for the one who plays it as if the hp the turn gives up (`cost`) were
+    /// lost, those that ran before too.
+    fn charge(&mut self, cost: &[Vec<f32>; 2]) {
+        let per_hp = self.guide.as_ref().map_or(0.0, |g| g.per_hp);
+        if per_hp <= 0.0 {
+            return;
+        }
+        let nd = &mut self.nodes[0];
+        let v = (nd.v + nd.acts[0].iter().filter(|a| !a.shut()).map(|a| a.w).sum::<f32>()) / (1 + nd.acts[0].iter().map(|a| a.lines()).sum::<u32>()) as f32;
+        for x in 0..2 {
+            self.toll[x].resize(nd.acts[x].len(), 0.0);
+            for ((a, c), toll) in nd.acts[x].iter_mut().zip(&cost[x]).zip(&mut self.toll[x]) {
+                if !a.shut() {
+                    // (an hp counts for less the clearer the position is)
+                    let new = per_hp * (1.0 - v * v).max(0.0) * c;
+                    a.w -= (new - *toll) * a.n as f32;
+                    *toll = new;
+                }
+            }
         }
     }
 
@@ -2403,9 +2439,10 @@ impl<'a> Search<'a> {
         let (path, marks) = (&mut fl.paths[line as usize], &mut fl.marks[line as usize]);
         self.depth_hist[path.len().min(63)] += 1;
         for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
+            let toll = if n == 0 { tolls(&self.toll, i0, i1) } else { [0.0; 2] };
             let nd = &mut self.nodes[n as usize];
-            nd.acts[0][i0 as usize].w += value - m[0];
-            nd.acts[1][i1 as usize].w += -value - m[1];
+            nd.acts[0][i0 as usize].w += value - toll[0] - m[0];
+            nd.acts[1][i1 as usize].w += -value - toll[1] - m[1];
         }
         path.clear();
         marks.clear();
@@ -2439,7 +2476,7 @@ impl<'a> Search<'a> {
                 self.nodes.push(child);
                 at = Some(id);
                 if let Some((ticks, keep)) = word {
-                    self.hold_to(Told { node: id, ticks, keep, further: Vec::new() });
+                    self.hold_to(Told { node: id, ticks, keep, further: Vec::new(), cost: Default::default() });
                 }
             }
         }
@@ -2588,14 +2625,15 @@ impl<'a> Search<'a> {
         self.depth_hist[self.path.len().min(63)] += 1;
         for k in 0..self.path.len() {
             let (n, i0, i1) = self.path[k];
+            let toll = if n == 0 { tolls(&self.toll, i0, i1) } else { [0.0; 2] };
             let nd = &mut self.nodes[n as usize];
             nd.n += 1;
             let a = &mut nd.acts[0][i0 as usize];
             a.n += 1;
-            a.w += value;
+            a.w += value - toll[0];
             let b = &mut nd.acts[1][i1 as usize];
             b.n += 1;
-            b.w -= value;
+            b.w -= value + toll[1];
         }
     }
 
