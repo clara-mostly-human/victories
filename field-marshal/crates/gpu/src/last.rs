@@ -103,13 +103,13 @@ const SHOTS: usize = 64;
 
 /// The kernels, in the order `commit` numbers them.
 #[rustfmt::skip]
-const KERNELS: [&str; 41] = [
+const KERNELS: [&str; 43] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
     "sides_need", "need_groups", "sides_bodies", "ones_make", "ends_groups", "sides_shots", "sides_put", "ones_turns", "turns_groups",
     "last_alone", "last_pairs", "hard_groups", "ones_put", "mixed_groups", "ones_mixed", "cells_fill",
-    "duo_in", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "part_groups", "duo_best", "duo_go", "duo_end",
+    "duo_in", "duo_round", "duo_lay", "duo_laid", "duo_cells", "duo_help", "duo_count", "duo_ready", "duo_solve", "big_groups", "duo_solve_big", "part_groups", "duo_best", "duo_go", "duo_end",
 ];
 pub(crate) const fn kernel(name: &str) -> u32 {
     let (mut k, a) = (0, name.as_bytes());

@@ -7,7 +7,8 @@
 // and what is not done stays for the next trip. The CPU hears of the games that are done, of
 // those it has to do itself (`hard`), and of last ticks it has to work out (`help`).
 
-constant int DT = 16;       // turns in play, a side
+constant int DT = 32;       // turns in play, a side
+constant int DS = 16;       // as many or fewer: the small games are solved in less room
 constant int DP = 12;       // pages of a line
 constant uint PAGE = 512;   // cells of a page
 constant uint NO_PAGE = 0xFFFFFFFF;
@@ -27,7 +28,7 @@ struct GDuo {
     float2 odds[2][DT];
     uint chunk[2], pad[2];  // where the best answers of each part of the lists go
 };
-static_assert(sizeof(GDuo) == 2128, "GDuo");
+static_assert(sizeof(GDuo) == 4176, "GDuo");
 constant uint PART = 32;    // turns of a part
 struct GPart {              // a part of a list, then the turn in it that does best
     float2 best;
@@ -122,6 +123,7 @@ kernel void duo_round(device GQueue& now [[buffer(24)]],
     atomic_store_explicit(&n.n_slots, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_ready, 0, memory_order_relaxed);
     atomic_store_explicit(&n.n_parts, 0, memory_order_relaxed);
+    atomic_store_explicit(&n.n_big, 0, memory_order_relaxed);
 }
 
 // A line gets pages for its cells and a place in the round, or waits for the next.
@@ -283,26 +285,17 @@ inline dd cell_of(device const GDuo& d, device const dd* cells, uint z, uint l, 
 }
 
 // The game between the turns in play.
-kernel void duo_solve(device const uint* ready [[buffer(7)]],
-                      device GPart* parts [[buffer(14)]],
-                      device const GNode* nodes [[buffer(16)]],
-                      device GDuo* duos [[buffer(21)]],
-                      device const dd* cells [[buffer(22)]],
-                      device Trip& n [[buffer(26)]],
-                      uint gid [[threadgroup_position_in_grid]],
-                      uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup Room<DT, dd> w;
-    if (gid >= atomic_load_explicit(&n.n_ready, memory_order_relaxed)) return;
-    uint node = ready[gid];
+template <int K>
+inline void solve_duo(threadgroup Room<K, dd>& w, uint node, device GPart* parts, device const GNode* nodes, device GDuo* duos, device const dd* cells, device Trip& n, uint lane) {
     device GDuo& d = duos[node];
     device const GNode& q = nodes[node];
     int k[2] = {(int)d.n_on[0], (int)d.n_on[1]};
     bool hard = atomic_load_explicit(&d.hard, memory_order_relaxed) != 0;
-    dd odds[2][DT], v = dd_of(0);
+    dd odds[2][K], v = dd_of(0);
     if (!hard) {
         for (int c = (int)lane; c < k[0] * k[1]; c += 32) w.m[c] = cell_of(d, cells, 0, c / k[1], d.on[1][c % k[1]]);
         all_see();
-        hard = !small_game<DT>(w, k[0], k[1], v, odds[0], odds[1], lane);
+        hard = !small_game<K>(w, k[0], k[1], v, odds[0], odds[1], lane);
     }
     if (lane != 0) return;
     d.n_mix[0] = 0;
@@ -324,6 +317,41 @@ kernel void duo_solve(device const uint* ready [[buffer(7)]],
             parts[at + i].at = i * PART | z << 31;
         }
     }
+}
+
+kernel void duo_solve(device uint* ready [[buffer(7)]],
+                      device GPart* parts [[buffer(14)]],
+                      device const GNode* nodes [[buffer(16)]],
+                      device GDuo* duos [[buffer(21)]],
+                      device const dd* cells [[buffer(22)]],
+                      device Trip& n [[buffer(26)]],
+                      uint gid [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup Room<DS, dd> w;
+    if (gid >= atomic_load_explicit(&n.n_ready, memory_order_relaxed)) return;
+    uint node = ready[gid];
+    if (max(duos[node].n_on[0], duos[node].n_on[1]) > (uint)DS) {
+        if (lane == 0) ready[n.cap_ready + atomic_fetch_add_explicit(&n.n_big, 1, memory_order_relaxed)] = node;
+        return;
+    }
+    solve_duo<DS>(w, node, parts, nodes, duos, cells, n, lane);
+}
+
+kernel void big_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
+    groups(n.g_big, 32 * atomic_load_explicit(&n.n_big, memory_order_relaxed));
+}
+
+kernel void duo_solve_big(device const uint* ready [[buffer(7)]],
+                          device GPart* parts [[buffer(14)]],
+                          device const GNode* nodes [[buffer(16)]],
+                          device GDuo* duos [[buffer(21)]],
+                          device const dd* cells [[buffer(22)]],
+                          device Trip& n [[buffer(26)]],
+                          uint gid [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup Room<DT, dd> w;
+    if (gid >= atomic_load_explicit(&n.n_big, memory_order_relaxed)) return;
+    solve_duo<DT>(w, ready[n.cap_ready + gid], parts, nodes, duos, cells, n, lane);
 }
 
 kernel void part_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
@@ -423,7 +451,8 @@ kernel void duo_go(device GDone* done [[buffer(6)]],
     GDone o;
     o.node = node | (hard ? 0x80000000 : 0);
     o.v = 0;
-    o.pad = 0;
+    // (why the CPU has to: a pair of its own, no answer to the small game, too many turns)
+    o.pad = !hard ? 0 : atomic_load_explicit(&d.hard, memory_order_relaxed) != 0 ? 1 : d.n_mix[0] == 0 ? 2 : 3;
     for (uint z = 0; z < 2; z++) {
         uint top = 0;
         for (uint j = 1; j < d.n_mix[z] && !hard; j++) top = d.odds[z][j].x > d.odds[z][top].x ? j : top;

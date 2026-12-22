@@ -181,6 +181,9 @@ static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 
     NSArray<id<MTLComputePipelineState>>* psos;
     id<MTLBuffer> bufs[NSLOTS][NBUF2];
     char wrapped[NBUF2];
+    // (what `vlast_buf` gives back, without a word to Objective-C)
+    void* at[NSLOTS][NBUF2];
+    size_t len[NSLOTS][NBUF2];
     id<MTLCommandBuffer> pending[NSLOTS];
 }
 @end
@@ -236,10 +239,11 @@ void vlast_close(void* p) {
 }
 
 void* vlast_buf(void* p, int slot, int which, size_t bytes) {
-    VLast* g = (__bridge VLast*)p;
+    __unsafe_unretained VLast* g = (__bridge __unsafe_unretained VLast*)p;
     if (slot < 0 || slot >= NSLOTS || which < 0 || which >= NBUF2) return NULL;
     if (shared_buf2(which)) slot = 0;
     if (bytes < 16) bytes = 16;
+    if (g->len[slot][which] >= bytes) return g->at[slot][which];
     id<MTLBuffer> b = g->bufs[slot][which];
     if (!b || b.length < bytes) {
         size_t cap = b ? b.length : 0;
@@ -250,7 +254,8 @@ void* vlast_buf(void* p, int slot, int which, size_t bytes) {
         g->bufs[slot][which] = nb;
         b = nb;
     }
-    return b.contents;
+    g->len[slot][which] = b.length;
+    return g->at[slot][which] = b.contents;
 }
 
 // Bytes of each buffer, all slots together (the caller's own memory is not among them).
@@ -270,6 +275,7 @@ int vlast_wrap(void* p, int which, void* at, size_t bytes) {
     if (!b) return -2;
     g->bufs[0][which] = b;
     g->wrapped[which] = 1;
+    g->len[0][which] = 0;
     return 0;
 }
 

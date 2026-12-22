@@ -576,11 +576,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// `turns_full`, and every shot also led onto the tiles around the other fighter
+    /// `turns_full`, the step onto the other's tile, which that leaves out (it goes there when the
+    /// other moves off, and can be sure of the repulsor), and every shot also led onto the tiles
+    /// around the other fighter
     pub(crate) fn turns(e: &Engine, s: &State, seat: usize) -> Vec<RawTurn> {
         let mut out = Vec::new();
         turns_full(e, s, seat, &[None; 3], 2, &mut out);
-        let at = s.fighters[1 - seat].pos;
+        let (f, at) = (&s.fighters[seat], s.fighters[1 - seat].pos);
+        let on = (0..8u8).find(|d| [f.pos[0] + victris_engine::geom::DIR_VEC[*d as usize][0], f.pos[1] + victris_engine::geom::DIR_VEC[*d as usize][1]] == at && !e.map.step_blocked(f.pos, *d));
+        if let (Some(d), true) = (on, f.cd_move <= 0 && f.state == victris_engine::state::FState::Idle && f.alive && s.fighters[1 - seat].alive) {
+            out.push(RawTurn::step(d));
+            if let Some(i) = e.rules.attacks.iter().enumerate().position(|(i, a)| f.cd_attack[i] <= 0 && matches!(a.kind, AttackKind::Burst { .. })) {
+                out.push(RawTurn::step(d).with_burst(i as u8));
+            }
+        }
         for i in 0..out.len() {
             if let AttackIn::Named { attack, target: TargetIn::Tile(p) } = out[i].attack {
                 if p == at && matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }) {
@@ -666,7 +675,7 @@ pub(crate) mod tests {
 
     /// Every turn with a shot at every tile within 3 of the other fighter: a long list.
     #[cfg(feature = "gpu")]
-    fn many(e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>) {
+    pub(crate) fn many(e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>) {
         *out = turns(e, s, seat);
         let Some(gun) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
         let (f, at) = (&s.fighters[seat], s.fighters[1 - seat].pos);
@@ -699,6 +708,8 @@ pub(crate) mod tests {
         let short = |e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>| *out = turns(e, s, seat);
         let (mut open, mut back, mut worth) = (0, 0, 0);
         for list in [&short as &dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>), &many] {
+            // (the lists it keeps are of the other kind)
+            gpu.forget_sides();
             for x in 0..2 {
                 let games: Vec<Game> = all.iter().map(|(e, s)| Game { e, s, x }).collect();
                 let mut out = Vec::new();

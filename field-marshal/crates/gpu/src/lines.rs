@@ -136,7 +136,7 @@ pub struct Miss {
     /// its key seen from our seat, and from theirs
     pub k: [u64; 2],
     pub o: [u64; 2],
-    /// `last::side_key` of our turns there, and theirs
+    /// `last::side_key` of our turns there, and theirs (of longer games: see `about`)
     pub side: [u64; 2],
     pub cell: u32,
     /// our hp lead there
@@ -161,6 +161,14 @@ impl Miss {
     }
     pub fn other(&self) -> u128 {
         (self.o[0] as u128) << 64 | self.o[1] as u128
+    }
+    /// What a position of two and more ticks is worth over its next tick, where that is known.
+    pub fn about(&self) -> f64 {
+        match self.side[1] {
+            1 => self.side[0] as i64 as f64,
+            2 => f64::from_bits(self.side[0]),
+            _ => 0.0,
+        }
     }
 }
 
@@ -235,6 +243,11 @@ impl LastGpu {
         let fl = &mut self.buf_of::<GFlight>(0, B_FLIGHTS, (n + 1) * GP)[n * GP..];
         self.buf_of::<GNode>(0, B_NODES, n + 1)[n] = GNode { world_x: w | (x as u32) << 8 | d << 9, pad: 0, codes: l.map(|l| l.at), n: l.map(|l| l.n), nb: l.map(|l| l.bodies) };
         pack(e, s, st, fl)
+    }
+    /// The world, our seat and the lists of the position at `n`.
+    pub fn node_of(&self, n: u32) -> (u32, usize, [List; 2]) {
+        let q = &self.buf_of::<GNode>(0, B_NODES, n as usize + 1)[n as usize];
+        (q.world_x & 127, (q.world_x >> 8 & 1) as usize, [0, 1].map(|z| List { at: q.codes[z], n: q.n[z], bodies: q.nb[z] }))
     }
     /// The position at `n`.
     pub fn node(&self, n: u32) -> State {

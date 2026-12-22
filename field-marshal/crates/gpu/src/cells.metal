@@ -479,7 +479,8 @@ struct GCell {
 struct GMiss {
     ulong k[2];    // the key from our side
     ulong o[2];    // and from theirs
-    ulong side[2]; // what the lists of turns depend on (`last::side_key`): ours, theirs
+    ulong side[2]; // what the lists of turns depend on (`last::side_key`): ours, theirs (two and
+                   // more ticks from the end: about what it is worth, from its next tick)
     uint cell;
     int here;      // our lead there
     uint rep;      // the miss that stands for it (`ones_same`), and what became of that one
@@ -875,4 +876,23 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     o.v = m;
     o.what = C_MISS;
     outs[gid] = o;
+    if (d == 1 || lim[3] != 0) return;
+    // a first guess at its worth, from its next tick alone: `side[1]` 1, a number of hp in
+    // `side[0]`; 2, an f64 there; 0, not known
+    look(c, W, 1, l);
+    int even = 0;
+    ulong about[2] = {0, 0};
+    if (settled(c, W, x, l, even)) {
+        about[0] = (ulong)(long)even;
+        about[1] = 1;
+    } else {
+        Hsh one = win_key(c, W, x, l);
+        ulong4 e1 = last_table[one.a & (ulong)lim[0]];
+        if ((e1.x ^ e1.z) == one.a && (e1.y ^ rotl(e1.w, 17) ^ e1.z) == one.b) {
+            about[0] = e1.z;
+            about[1] = 2;
+        }
+    }
+    misses[m].side[0] = about[0];
+    misses[m].side[1] = c.flags == 0 ? about[1] : 0;
 }

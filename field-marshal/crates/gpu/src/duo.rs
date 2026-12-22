@@ -22,7 +22,7 @@ const D_AGAIN: i32 = 61;
 const D_PARTS: i32 = 62;
 /// parts of lists gone over in a round
 const CAP_PARTS: usize = 1 << 18;
-const TURNS: usize = 16;
+const TURNS: usize = 32;
 const PAGES: usize = 12;
 const PAGE: usize = 512;
 /// the most turns a side can have
@@ -48,7 +48,7 @@ struct GDuo {
     chunk: [u32; 2],
     pad: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<GDuo>() == 2128);
+const _: () = assert!(std::mem::size_of::<GDuo>() == 4176);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -56,7 +56,9 @@ pub struct Done {
     node: u32,
     /// the turns played most, ours and theirs, as codes
     pub top: [u32; 2],
-    pad: u32,
+    /// why there is no worth: 1 a pair of turns was the CPU's, 2 no answer to a small game, 3
+    /// more turns in play than there is room for
+    pub why: u32,
     v: u64,
 }
 impl Done {
@@ -162,7 +164,7 @@ impl LastGpu {
         self.buf_of::<u32>(slot, D_IN, what.len()).copy_from_slice(what);
         self.buf_of::<Done>(slot, D_DONE, nodes);
         self.buf_of::<Help>(slot, D_HELP, CAP_HELP);
-        self.buf_of::<u32>(slot, D_READY, nodes);
+        self.buf_of::<u32>(slot, D_READY, 2 * nodes);
         self.buf_of::<u32>(slot, D_AGAIN, 2 * nodes);
         self.buf_of::<GLine>(slot, B_LINES, cells);
         self.buf_of::<u32>(slot, B_CELL_LINE, cells + 32);
@@ -181,6 +183,7 @@ impl LastGpu {
         count.fill(0);
         count[53] = cells as u32;
         count[73] = CAP_PARTS as u32;
+        count[84] = nodes as u32;
         self.buf_of::<[u32; 4]>(slot, D_PARTS, CAP_PARTS);
         let chain = self.chain(slot, most);
         let told = |word: u32| as_told(4 * word);
@@ -207,7 +210,7 @@ impl LastGpu {
             #[rustfmt::skip]
             runs.extend([
                 kernel("duo_cells"), told(63), kernel("duo_help"), as_told(36), kernel("duo_count"), told(57),
-                kernel("duo_ready"), 1, kernel("duo_solve"), told(77), kernel("part_groups"), 1,
+                kernel("duo_ready"), 1, kernel("duo_solve"), told(77), kernel("big_groups"), 1, kernel("duo_solve_big"), told(81), kernel("part_groups"), 1,
                 kernel("duo_best"), told(74), kernel("duo_go"), told(69),
             ]);
         }

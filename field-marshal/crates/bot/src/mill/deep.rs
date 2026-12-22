@@ -80,49 +80,86 @@ pub(super) enum By {
     Root,
 }
 
-/// A position met under others, solved or not.
-pub(super) struct Kid {
-    keys: [u128; 2],
-    e: &'static Engine,
-    w: u32,
-    x: usize,
-    d: u32,
-    /// its worth to us: at least, at most, and about
+/// Those who asked something of a position: hardly ever more than one.
+#[derive(Default)]
+struct Asks {
+    one: Option<(By, Want)>,
+    more: Vec<(By, Want)>,
+}
+impl Asks {
+    fn push(&mut self, a: (By, Want)) {
+        match self.one {
+            None => self.one = Some(a),
+            Some(_) => self.more.push(a),
+        }
+    }
+    fn at(&self, i: usize) -> Option<&(By, Want)> {
+        if i == 0 { self.one.as_ref() } else { self.more.get(i - 1) }
+    }
+    fn remove(&mut self, i: usize) -> By {
+        if i == 0 { std::mem::replace(&mut self.one, self.more.pop()).unwrap().0 } else { self.more.swap_remove(i - 1).0 }
+    }
+    fn is_empty(&self) -> bool {
+        self.one.is_none()
+    }
+}
+
+/// How to get to a position: a longer game being worked on (it waits for it), and the turns, by
+/// seat, as codes.
+type From = (u32, [u32; 2]);
+
+/// What a position is worth to us: at least, at most, and about.
+#[derive(Clone, Copy)]
+pub(super) struct Worthy {
     lo: f64,
     hi: f64,
     near: f64,
-    st: Option<Box<State>>,
+}
+impl Worthy {
+    fn about(near: f64) -> Worthy {
+        Worthy { lo: f64::NEG_INFINITY, hi: f64::INFINITY, near }
+    }
+    fn is(v: f64) -> Worthy {
+        Worthy { lo: v, hi: v, near: v }
+    }
+    fn exact(&self) -> bool {
+        self.lo == self.hi
+    }
+    /// Is that the answer, `d` ticks from the end?
+    fn told(&self, d: u32, w: Want) -> bool {
+        match w {
+            Want::Exact => self.exact(),
+            Want::Cap(z, t) => {
+                let t = t + eps(d);
+                let (floor, cap) = if z == 0 { (self.lo, self.hi) } else { (-self.hi, -self.lo) };
+                cap <= t || floor > t
+            }
+        }
+    }
+}
+
+/// A position met under others, solved or not (what is known of its worth: `Mill::known`).
+pub(super) struct Kid {
+    keys: [u128; 2],
+    d: u32,
+    from: From,
     node: u32,
     /// it waits to be opened
     queued: bool,
     refs: u32,
-    asks: Vec<(By, Want)>,
+    asks: Asks,
     /// the turns that did best
     top: [u32; 2],
     /// the guess from two ticks: 0 not asked for, 1 on its way, 2 there; and who waits for it
     guess: u8,
     wait: Vec<u32>,
 }
-pub(super) const KID: usize = std::mem::size_of::<Kid>();
+pub(super) const KID: usize = std::mem::size_of::<Kid>() + std::mem::size_of::<Worthy>();
 /// A position with its rules and map, the map's number with the GPU, and our seat.
 type Seen = (&'static Engine, u32, usize, State);
 impl Kid {
-    fn see(&mut self, s: Seen) {
-        (self.e, self.w, self.x) = (s.0, s.1, s.2);
-        self.st = Some(Box::new(s.3));
-    }
-    fn exact(&self) -> bool {
-        self.lo == self.hi
-    }
-    fn told(&self, w: Want) -> bool {
-        match w {
-            Want::Exact => self.exact(),
-            Want::Cap(z, t) => {
-                let t = t + eps(self.d);
-                let (floor, cap) = if z == 0 { (self.lo, self.hi) } else { (-self.hi, -self.lo) };
-                cap <= t || floor > t
-            }
-        }
+    fn new(keys: [u128; 2], d: u32, guess: u8) -> Kid {
+        Kid { keys, d, from: (NONE, [0; 2]), node: NONE, queued: false, refs: 0, asks: Asks::default(), top: [NONE; 2], guess, wait: Vec::new() }
     }
 }
 
@@ -228,15 +265,17 @@ impl<'a> Mill<'a> {
         n
     }
 
-    fn new_kid(&mut self, k: Kid) -> u32 {
+    fn new_kid(&mut self, k: Kid, w: Worthy) -> u32 {
         self.n.kids += 1;
         match self.free_kids.pop() {
             Some(i) => {
                 self.kids[i as usize] = k;
+                self.known[i as usize] = w;
                 i
             }
             None => {
                 self.kids.push(k);
+                self.known.push(w);
                 self.kids.len() as u32 - 1
             }
         }
@@ -244,8 +283,9 @@ impl<'a> Mill<'a> {
 
     /// A solve's own position. False: the GPU cannot hold it.
     pub(super) fn deep_root(&mut self, a: Ask, w: u32, keys: [u128; 2], from: [Vec<u32>; 2]) -> Option<Ask> {
-        let k = self.new_kid(Kid { keys, e: a.e, w, x: a.x, d: a.r, lo: f64::NEG_INFINITY, hi: f64::INFINITY, near: 0.0, st: None, node: NONE, queued: false, refs: 0, asks: vec![(By::Root, Want::Exact)], top: [NONE; 2], guess: 2, wait: Vec::new() });
-        match self.open_deep(k, &a.s, from) {
+        let k = self.new_kid(Kid::new(keys, a.r, 2), Worthy::about(0.0));
+        self.kids[k as usize].asks.push((By::Root, Want::Exact));
+        match self.open_deep(k, &(a.e, w, a.x, a.s), from) {
             Some(n) => {
                 self.deeps[n as usize].as_mut().unwrap().root = Some(a);
                 None
@@ -257,9 +297,9 @@ impl<'a> Mill<'a> {
         }
     }
 
-    fn open_deep(&mut self, k: u32, s: &State, from: [Vec<u32>; 2]) -> Option<u32> {
+    fn open_deep(&mut self, k: u32, (e, w, x, s): &Seen, from: [Vec<u32>; 2]) -> Option<u32> {
         let q = &self.kids[k as usize];
-        let (e, w, x, d, top) = (q.e, q.w, q.x, q.d, q.top);
+        let (e, w, x, d, top) = (*e, *w, *x, q.d, q.top);
         let l = [self.list_of(w, e, s, x, d), self.list_of(w, e, s, 1 - x, d)];
         let n = self.slot();
         if !self.gpu.put_node(n, e, s, w, x, d - 1, l) {
@@ -290,6 +330,12 @@ impl<'a> Mill<'a> {
         Some(n)
     }
 
+    /// The position the turns of `f` lead to.
+    fn see(&self, f: From) -> Seen {
+        let q = self.deeps[f.0 as usize].as_ref().expect("a game that waits");
+        (q.e, q.w, q.x, after(q.e, &q.st, &f.1.map(RawTurn::unpack)))
+    }
+
     /// Opens positions that wait for it, the shortest first, while there is not too much to do.
     pub(super) fn open_more(&mut self) {
         loop {
@@ -300,15 +346,16 @@ impl<'a> Mill<'a> {
             let Some(k) = self.to_open.iter_mut().find_map(|l| l.pop_front()) else { return };
             let q = &mut self.kids[k as usize];
             q.queued = false;
-            let s = q.st.take().expect("its position");
+            let from = q.from;
             if let Some(v) = self.h.near.get(q.keys[0]) {
                 self.kid_is(k, v.v, None);
                 continue;
             }
+            let s = self.see(from);
             if self.open_deep(k, &s, Default::default()).is_none() {
                 self.n.whole += 1;
                 let q = &self.kids[k as usize];
-                let (keys, v) = (q.keys, (self.h.whole)(q.e, &s, q.x, q.d));
+                let (keys, v) = (q.keys, (self.h.whole)(s.0, &s.3, s.2, q.d));
                 self.know(keys, v);
                 self.kid_is(k, v, None);
             }
@@ -321,12 +368,12 @@ impl<'a> Mill<'a> {
             let Some(k) = self.duo_kids.pop_front() else { return };
             let q = &mut self.kids[k as usize];
             q.queued = false;
-            let s = q.st.take().expect("its position");
-            let (e, w, x, keys) = (q.e, q.w, q.x, q.keys);
+            let (from, keys) = (q.from, q.keys);
             if let Some(v) = self.h.near.get(keys[0]) {
                 self.kid_is(k, v.v, None);
                 continue;
             }
+            let (e, w, x, s) = self.see(from);
             let l = [self.list_of(w, e, &s, x, 2), self.list_of(w, e, &s, 1 - x, 2)];
             let n = self.slot();
             if !self.gpu.put_node(n, e, &s, w, x, 1, l) {
@@ -338,17 +385,32 @@ impl<'a> Mill<'a> {
                 continue;
             }
             let small = self.p.rounds > 0 && l[0].n.max(l[1].n) <= MOST_TURNS;
-            self.hold(n, e, w, x, 2, keys, l, small);
-            self.nodes[n as usize].as_mut().unwrap().kid = k;
             self.kids[k as usize].node = n;
+            if self.duo_of.len() <= n as usize {
+                self.duo_of.resize(n as usize + 1, NONE);
+            }
+            self.duo_of[n as usize] = k;
             if small {
+                self.alive += 1;
                 self.gpu.put_duo(n, keys[0], keys[1]);
                 self.to_duos.push(n | NEW);
                 self.to_duos_new += 1;
             } else {
+                self.hold(n, e, w, x, 2, keys, l);
+                self.nodes[n as usize].as_mut().unwrap().kid = k;
                 self.start(n, Default::default());
             }
         }
+    }
+    /// A game of two ticks the GPU gave back: its lines are asked for from here.
+    pub(super) fn duo_by_lines(&mut self, n: u32) {
+        let (w, x, l) = self.gpu.node_of(n);
+        let k = self.duo_of[n as usize];
+        let e = self.worlds.iter().find(|q| q.w == Some(w)).unwrap().e;
+        self.alive -= 1;
+        self.hold(n, e, w, x, 2, self.kids[k as usize].keys, l);
+        self.nodes[n as usize].as_mut().unwrap().kid = k;
+        self.start(n, Default::default());
     }
 
     fn tell(&mut self, by: By, from: u32) {
@@ -361,9 +423,10 @@ impl<'a> Mill<'a> {
                 }
             }
             By::Guess(k) => {
-                let (v, top) = (self.kids[from as usize].near, self.kids[from as usize].top);
+                let (v, top) = (self.known[from as usize].near, self.kids[from as usize].top);
+                let w = &mut self.known[k as usize];
+                w.near = v.clamp(w.lo, w.hi);
                 let q = &mut self.kids[k as usize];
-                q.near = v.clamp(q.lo, q.hi);
                 q.top = top;
                 q.guess = 2;
                 for n in std::mem::take(&mut q.wait) {
@@ -377,10 +440,9 @@ impl<'a> Mill<'a> {
     /// Those who asked for what is known by now are told. Is anything still asked?
     fn tell_all(&mut self, k: u32) -> bool {
         let mut i = 0;
-        while i < self.kids[k as usize].asks.len() {
-            let q = &mut self.kids[k as usize];
-            if q.told(q.asks[i].1) {
-                let by = q.asks.swap_remove(i).0;
+        while let Some(a) = self.kids[k as usize].asks.at(i) {
+            if self.known[k as usize].told(self.kids[k as usize].d, a.1) {
+                let by = self.kids[k as usize].asks.remove(i);
                 self.tell(by, k);
             } else {
                 i += 1;
@@ -392,7 +454,7 @@ impl<'a> Mill<'a> {
     /// The worth of a position is known (and in the table).
     pub(super) fn kid_is(&mut self, k: u32, v: f64, top: Option<[u32; 2]>) {
         let q = &mut self.kids[k as usize];
-        (q.lo, q.hi, q.near) = (v, v, v);
+        self.known[k as usize] = Worthy::is(v);
         q.node = NONE;
         q.top = top.unwrap_or(q.top);
         if let (2, Some(t)) = (q.d, top) {
@@ -414,7 +476,6 @@ impl<'a> Mill<'a> {
             self.by_key.remove(&q.keys[0]);
         }
         let n = q.node;
-        self.kids[k as usize].st = None;
         if n != NONE {
             self.kids[k as usize].node = NONE;
             self.close_deep(n);
@@ -424,12 +485,12 @@ impl<'a> Mill<'a> {
 
     /// What the positions held here take, in bytes, about.
     pub(super) fn held(&self) -> usize {
-        8 * self.cells + self.kids.len() * std::mem::size_of::<Kid>() + self.by_key.capacity() * 36 + (self.to_open.iter().map(|l| l.len()).sum::<usize>() + self.duo_kids.len()) * std::mem::size_of::<State>()
+        8 * self.cells + self.kids.len() * KID + self.by_key.capacity() * 36
     }
     /// When there is no more room, the positions that have slept longest go: what is known of
     /// their worth stays.
     pub(super) fn make_room(&mut self) {
-        while self.held() > self.room {
+        while self.held() > self.room || self.nodes.len() - self.free.len() > NODES / 8 * 5 {
             let Some((n, since)) = self.sleepers.pop_front() else { return };
             if let Some(q) = self.deeps[n as usize].as_ref().filter(|q| q.asleep && q.since == since) {
                 let k = q.kid;
@@ -455,10 +516,10 @@ impl<'a> Mill<'a> {
     }
 
     /// Asks something of a position. False: it is known already.
-    /// (`s`: the position as who asks has it, by its map, its seat: many have one key.)
-    fn ask(&mut self, by: By, k: u32, want: Want, s: impl FnOnce() -> Seen) -> bool {
+    /// (`from`: the position as who asks has it, by its map, its seat: many have one key.)
+    fn ask(&mut self, by: By, k: u32, want: Want, from: From) -> bool {
         let q = &mut self.kids[k as usize];
-        if q.told(want) {
+        if self.known[k as usize].told(q.d, want) {
             return false;
         }
         q.asks.push((by, want));
@@ -474,9 +535,7 @@ impl<'a> Mill<'a> {
             }
         } else if !q.queued {
             q.queued = true;
-            if q.st.is_none() {
-                q.see(s());
-            }
+            q.from = from;
             if q.d == 2 {
                 self.duo_kids.push_back(k);
             } else {
@@ -487,7 +546,7 @@ impl<'a> Mill<'a> {
     }
 
     /// A first guess at a position's worth and turns, from two ticks. False: it is there.
-    fn guess(&mut self, n: u32, k: u32, s: impl FnOnce() -> Seen) -> bool {
+    fn guess(&mut self, n: u32, k: u32, from: From, s: impl FnOnce() -> Seen) -> bool {
         let q = &mut self.kids[k as usize];
         if q.guess == 1 {
             q.wait.push(n);
@@ -496,37 +555,31 @@ impl<'a> Mill<'a> {
         if q.guess == 2 || q.d < 3 {
             return false;
         }
-        if q.st.is_none() {
-            q.see(s());
-        }
-        let (e, w, x) = (q.e, q.w, q.x);
-        let s = q.st.take().unwrap();
+        let (_, w, x, s) = s();
         let win = &self.worlds.iter().find(|q| q.w == Some(w)).unwrap().win;
         let look = win.look(&s, 2);
         let keys = [win.key_of(&s, x, &look).0, win.key_of(&s, 1 - x, &look).0];
         if let Some(v) = self.h.near.get(keys[0]) {
-            q.near = v.v;
+            self.known[k as usize].near = v.v;
             q.top = self.tops.get(&keys[0]).copied().unwrap_or([NONE; 2]);
             q.guess = 2;
-            q.st = Some(s);
             return false;
         }
         let two = match self.by_key.get(&keys[0]) {
             Some(t) => *t,
             None => {
-                let t = self.new_kid(Kid { keys, e, w, x, d: 2, lo: f64::NEG_INFINITY, hi: f64::INFINITY, near: 0.0, st: None, node: NONE, queued: false, refs: 0, asks: Vec::new(), top: [NONE; 2], guess: 2, wait: Vec::new() });
+                let t = self.new_kid(Kid::new(keys, 2, 2), Worthy::about(0.0));
                 self.by_key.insert(keys[0], t);
                 t
             }
         };
-        let st = *s;
-        self.kids[k as usize].st = Some(s);
-        let there = !self.ask(By::Guess(k), two, Want::Exact, || (e, w, x, st));
-        let (v, top) = (self.kids[two as usize].near, self.kids[two as usize].top);
+        let there = !self.ask(By::Guess(k), two, Want::Exact, from);
+        let (v, top) = (self.known[two as usize].near, self.kids[two as usize].top);
         let q = &mut self.kids[k as usize];
         if there {
             // (solved a moment ago, and still there)
-            (q.near, q.top, q.guess) = (v, top, 2);
+            self.known[k as usize].near = v;
+            (q.top, q.guess) = (top, 2);
             return false;
         }
         q.guess = 1;
@@ -536,23 +589,17 @@ impl<'a> Mill<'a> {
 
     /// What a pair of turns leads to is known by its key: the cell gets its worth, or the
     /// position it waits for.
-    pub(super) fn place(&mut self, u: Up, keys: [u128; 2], s: impl FnOnce(&Self) -> State) {
-        let q = self.deeps[u.node as usize].as_ref().unwrap();
-        let (e, w, x, d) = (q.e, q.w, q.x, q.d - 1);
+    /// (`near`: about what that is worth)
+    pub(super) fn place(&mut self, u: Up, keys: [u128; 2], near: impl FnOnce(&Self) -> f64) {
+        let d = self.deeps[u.node as usize].as_ref().unwrap().d - 1;
         let mut c = Cel { v: f64::NAN, kid: NONE, g: u.g, tries: 0 };
         if let Some(k) = self.by_key.get(&keys[0]) {
             c.kid = *k;
         } else if let Some(v) = self.h.near.get(keys[0]) {
             c.v = u.g as f64 + v.v;
         } else {
-            let s = s(self);
-            let win = &self.worlds.iter().find(|q| q.w == Some(w)).unwrap().win;
-            let look = win.look(&s, 1);
-            let near = match win.settled(&s, x, &look) {
-                Some(v) => v as f64,
-                None => self.h.ones.get(win.key_of(&s, x, &look).0).map_or(0.0, |v| v.v),
-            };
-            c.kid = self.new_kid(Kid { keys, e, w, x, d, lo: f64::NEG_INFINITY, hi: f64::INFINITY, near, st: None, node: NONE, queued: false, refs: 0, asks: Vec::new(), top: [NONE; 2], guess: if d > 2 { 0 } else { 2 }, wait: Vec::new() });
+            let near = near(self);
+            c.kid = self.new_kid(Kid::new(keys, d, if d > 2 { 0 } else { 2 }), Worthy::about(near));
             self.by_key.insert(keys[0], c.kid);
         }
         if c.kid != NONE {
@@ -581,7 +628,7 @@ impl<'a> Mill<'a> {
     /// The position of `u`'s node, and the pair of turns of its cell.
     pub(super) fn pair_of(&self, u: &Up) -> (&'static Engine, u32, usize, u32, State, [RawTurn; 2]) {
         let q = self.deeps[u.node as usize].as_ref().unwrap();
-        (q.e, q.w, q.x, q.d - 1, q.st, pair(q, u.side as usize, u.line as usize, u.at as usize))
+        (q.e, q.w, q.x, q.d - 1, q.st, pair(q, u.side as usize, u.line as usize, u.at as usize).map(RawTurn::unpack))
     }
 
     /// Goes on with a position whose cells and answers are all there.
@@ -666,7 +713,7 @@ impl<'a> Mill<'a> {
     #[inline]
     fn view(&self, c: &Cel, z: usize) -> Tally {
         let (lo, hi, near) = if c.kid < ON_WAY {
-            let k = &self.kids[c.kid as usize];
+            let k = &self.known[c.kid as usize];
             let g = c.g as f64;
             (g + k.lo, g + k.hi, g + k.near.clamp(k.lo, k.hi))
         } else {
@@ -701,10 +748,10 @@ impl<'a> Mill<'a> {
         }
         let k = &self.kids[q.kid as usize];
         let mut goal = Want::Exact;
-        if k.asks.iter().all(|a| !matches!(a.1, Want::Exact)) {
-            goal = k.asks[0].1;
+        if !(0..).map_while(|i| k.asks.at(i)).any(|a| matches!(a.1, Want::Exact)) {
+            goal = k.asks.at(0).unwrap().1;
         }
-        let guess = k.near;
+        let guess = self.known[q.kid as usize].near;
         let (a, b) = (q.on[0].len(), q.on[1].len());
         // the first time: the moves of the other side against the turns in play
         let new = |c: Small| c.get().kid == NONE && c.get().v.is_nan();
@@ -871,7 +918,7 @@ impl<'a> Mill<'a> {
             if whole {
                 return Step::Exact(v, gx, gy);
             }
-            let k = &mut self.kids[q.kid as usize];
+            let k = &mut self.known[q.kid as usize];
             if scans[0].z == 0 {
                 k.hi = k.hi.min(caps[0]);
             } else {
@@ -889,10 +936,10 @@ impl<'a> Mill<'a> {
             for (_, z, t, _) in &unsure {
                 for (l, _) in &mix[1 - z] {
                     let c = q.lines[1 - z][*l][*t as usize].get();
-                    if c.kid < ON_WAY && self.kids[c.kid as usize].guess < 2 && !self.kids[c.kid as usize].exact() {
+                    if c.kid < ON_WAY && self.kids[c.kid as usize].guess < 2 && !self.known[c.kid as usize].exact() {
                         let pair = pair(q, 1 - z, *l, *t as usize);
                         let (e, w, x, st) = (q.e, q.w, q.x, &q.st);
-                        q.open += self.guess(n, c.kid, || (e, w, x, after(e, st, &pair))) as u32;
+                        q.open += self.guess(n, c.kid, (n, pair), || (e, w, x, after(e, st, &pair.map(RawTurn::unpack)))) as u32;
                     }
                 }
             }
@@ -942,20 +989,18 @@ impl<'a> Mill<'a> {
             return;
         }
         let two = self.kids[c.kid as usize].d == 2;
-        let pair = pair(q, z, l, t);
-        let (e, w, x, st) = (q.e, q.w, q.x, &q.st);
-        if self.ask(By::Node(n), c.kid, if two { Want::Exact } else { want }, || (e, w, x, after(e, st, &pair))) {
+        if self.ask(By::Node(n), c.kid, if two { Want::Exact } else { want }, (n, pair(q, z, l, t))) {
             q.open += 1;
             q.lines[z][l][t] = Small::of(Cel { tries: c.tries + 1, ..c });
         }
     }
 }
 
-/// The turns of a cell, by seat.
-fn pair(q: &Deep, z: usize, l: usize, t: usize) -> [RawTurn; 2] {
-    let mut p = [RawTurn::IDLE; 2];
-    p[if z == 0 { q.x } else { 1 - q.x }] = RawTurn::unpack(q.info[z].codes[q.on[z][l] as usize]);
-    p[if z == 0 { 1 - q.x } else { q.x }] = RawTurn::unpack(q.info[1 - z].codes[t]);
+/// The turns of a cell, by seat, as codes.
+fn pair(q: &Deep, z: usize, l: usize, t: usize) -> [u32; 2] {
+    let mut p = [0; 2];
+    p[if z == 0 { q.x } else { 1 - q.x }] = q.info[z].codes[q.on[z][l] as usize];
+    p[if z == 0 { 1 - q.x } else { q.x }] = q.info[1 - z].codes[t];
     p
 }
 fn after(e: &Engine, s: &State, pair: &[RawTurn; 2]) -> State {
