@@ -1,7 +1,8 @@
-//! What a move gets at live speed: games of a network against itself, with the tree kept from tick to
-//! tick and lines while waiting, as the bot plays them.
+//! What a move gets at live speed, with the tree kept from tick to tick and lines while waiting, as the
+//! bot plays. The game it goes through is played beforehand (`game`) and is the same for every way, and on
+//! every machine whose processor adds up alike.
 //!   speed NETS_FOLDER [MS A MOVE] [MS WAITING] [ROOM IN THE STORE] [TICKS A MAP] [WAYS]
-//! WAYS, one after the other on the same ticks, with commas between: how many batches are out at once,
+//! WAYS, one after the other on the same positions, with commas between: how many batches are out at once,
 //! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
@@ -10,10 +11,43 @@
 
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::{PvConfig, Rng};
-use victris_engine::{Engine, RawTurn};
+use victris_engine::pvsearch::{PvConfig, Rng, Search};
+use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::Tables;
+
+/// Ticks of a match that are played before the first one that is timed: nobody shoots at once.
+const EARLIER: usize = 20;
+
+/// The positions of `ticks` ticks of the network against itself at 2,000 lines a move, with the turns that were
+/// played there. (One move in eight is drawn from the lines, so that a match is not like the next.)
+fn game(e: &Engine, net: &PvNet, cfg: PvConfig, ticks: usize) -> Vec<(State, [RawTurn; 2])> {
+    let mut rng = Rng::new(9);
+    let mut search = Search::new(e, net, cfg);
+    let (mut s, mut line) = (e.new_match(3), Vec::new());
+    for t in 0..EARLIER + ticks {
+        search.iterate(&s, 2000);
+        let pair = search.root().map(|l| {
+            let at = rng.below(l.iter().map(|a| a.1 as usize).sum::<usize>().max(1));
+            let mut past = 0;
+            let drawn = l.iter().find(|a| { past += a.1 as usize; past > at });
+            let best = l.iter().max_by_key(|a| a.1);
+            if t % 8 == 7 { drawn } else { best }.map_or(RawTurn::IDLE, |a| a.0)
+        });
+        if t >= EARLIER {
+            line.push((s, pair));
+        }
+        let old = s;
+        e.step(&mut s, &pair);
+        if s.result.is_some() {
+            s = e.new_match(t as i64);
+            search.clear();
+        } else if !search.advance_to(&old, &s) {
+            search.clear();
+        }
+    }
+    line
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +81,13 @@ fn main() {
     };
     let mut f = Flow::new(chip, &how);
     println!("open after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+    let t0 = Instant::now();
+    let games: Vec<_> = std::thread::scope(|t| {
+        let all: Vec<_> = (0..3).map(|m| { let (e, net) = (&engines[m], &nets[m]); t.spawn(move || game(e, net, cfg, ticks as usize)) }).collect();
+        all.into_iter().map(|g| g.join().unwrap()).collect()
+    });
+    println!("the games played after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     for (m, e, (name, ahead, set)) in engines.iter().enumerate().flat_map(|(m, e)| ways.iter().map(move |w| (m, e, w))) {
         let ahead = *ahead;
         f.ahead_of(set[0] as u32);
@@ -54,45 +95,28 @@ fn main() {
         f.least = set[2];
         f.chip.look_up(set[3] > 0.0);
         f.chip.spared();
-        let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
-        let mut rng = Rng::new(9);
-        let mut s = e.new_match(3);
-        let mut last = None;
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
         let mut sum = [0f64; 9];
         let (mut late, mut moved) = (0f64, (0, 0f64));
-        for t in 0..ticks {
+        for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
-            let kept = last.is_some_and(|old| f.advance_to(e, &old, &s, &cfg));
+            let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
             let (was, idle) = if kept { ((f.batches, f.worked, f.told().0.walks), f.idle) } else { ((0, 0, 0), 0.0) };
             if kept {
-                f.aim(&s, &cfg);
+                f.aim(s, &cfg);
             } else {
                 moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
-                f.plant(m, &s, &cfg).unwrap();
+                f.plant(m, s, &cfg).unwrap();
             }
             let had = if kept { f.visits() } else { 0 };
-            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: &s })).unwrap();
+            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             late = late.max(over);
             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
             let idle = f.idle - idle;
-            // (one move in eight is drawn from the lines, so that the games are not all one)
-            let pair = f.root().map(|l| {
-                let at = rng.below(l.iter().map(|a| a.1 as usize).sum::<usize>().max(1));
-                let mut past = 0;
-                let drawn = l.iter().find(|a| { past += a.1 as usize; past > at });
-                let best = l.iter().max_by_key(|a| a.1);
-                if t % 8 == 7 { drawn } else { best }.map_or(RawTurn::IDLE, |a| a.0)
-            });
             let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap().unwrap_or(0);
             for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64]) {
                 *s += v / ticks as f64;
-            }
-            last = Some(s);
-            e.step(&mut s, &pair);
-            if s.result.is_some() {
-                (s, last) = (e.new_match(t as i64), None);
             }
         }
         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
