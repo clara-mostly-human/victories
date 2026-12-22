@@ -855,7 +855,7 @@ fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>
         }
     }
     let ready = |f_: fn(&AttackKind) -> bool| e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && f_(&a.kind)).map(|k| k.0);
-    let gun = ready(|k| matches!(k, AttackKind::Projectile { .. }));
+    let gun = ready(|k| matches!(k, AttackKind::Projectile { .. })).filter(|g| matches!(e.rules.attacks[*g].kind, AttackKind::Projectile { speed, .. } if shot_reaches(e, s, seat, r, speed)));
     // (ice that neither goes off nor slows a step in time is its move alone)
     let ice = ready(|k| matches!(k, AttackKind::Area { .. })).filter(|_| r as i32 > e.rules.move_cooldown + 1);
     if gun.is_none() && ice.is_none() {
@@ -909,8 +909,9 @@ struct Listed {
     bare: Vec<u16>,
     /// for each turn its move alone and its weapon: 1 the gun, 2 frost, 0 none that flies
     arm: Vec<(u16, u8)>,
-    /// for each body its shots: the turn and the tile aimed at
+    /// for each body its shots: the turn and the tile aimed at; and for each move alone the ice
     shots: Vec<Vec<(u32, P)>>,
+    ices: Vec<Vec<(u32, P)>>,
     /// where in the list a turn is, plus one: from the place its `code` says on, up to a 0
     place: Vec<u16>,
 }
@@ -982,14 +983,14 @@ impl Listed {
             bare[b] = without as u16;
             of.push((b as u16, aim));
         }
-        let arm = of
+        let arm: Vec<(u16, u8)> = of
             .iter()
             .map(|&(b, aim)| {
                 let ice = matches!(bodies[b as usize].attack, AttackIn::Named { attack, .. } if matches!(e.rules.attacks[attack as usize].kind, AttackKind::Area { .. }));
                 if aim.is_some() { (b, 1) } else if ice { (bare[b as usize], 2) } else { (b, 0) }
             })
             .collect();
-        let mut shots = vec![Vec::new(); bodies.len()];
+        let (mut shots, mut ices) = (vec![Vec::new(); bodies.len()], vec![Vec::new(); bodies.len()]);
         let mut place = vec![0u16; (2 * turns.len() + 1).next_power_of_two()];
         for (i, (t, (b, aim))) in turns.iter().zip(&of).enumerate() {
             let mut at = Listed::code(t) as usize >> 32;
@@ -1001,8 +1002,11 @@ impl Listed {
             if let Some(p) = aim {
                 shots[*b as usize].push((i as u32, *p));
             }
+            if let ((m, 2), AttackIn::Named { target: TargetIn::Tile(p), .. }) = (arm[i], t.attack) {
+                ices[m as usize].push((i as u32, p));
+            }
         }
-        Listed { turns, of, bodies, bare, arm, shots, place }
+        Listed { turns, of, bodies, bare, arm, shots, ices, place }
     }
 }
 
@@ -1111,6 +1115,14 @@ fn listed(e: &Engine, s: &State, seat: usize, r: u32) -> std::rc::Rc<Listed> {
     })
 }
 
+/// Can a shot of that speed fired this tick be where the other is within `r` ticks?
+fn shot_reaches(e: &Engine, s: &State, seat: usize, r: u32, speed: i32) -> bool {
+    let (f, o) = (&s.fighters[seat], &s.fighters[1 - seat]);
+    let own = if f.cd_dash == 0 { e.rules.dash_distance } else { (f.cd_move == 0) as i32 };
+    let apart = (f.pos[0] - o.pos[0]).abs().max((f.pos[1] - o.pos[1]).abs());
+    apart <= own + speed * r as i32 + strays(e, s, 1 - seat, r as i32 - 1) + 1
+}
+
 /// All that `every_turn` (and `last_turns`) looks at: where both are, what the fighter can do this
 /// tick, when the other can step, dash and fire its repulsor, and whether one shot can stand for
 /// another. What cannot matter is left out: all of it for a fighter that cannot act, and the
@@ -1126,11 +1138,10 @@ fn list_key(e: &Engine, s: &State, seat: usize, r: u32) -> u128 {
         return done(k);
     }
     let apart = (f.pos[0] - o.pos[0]).abs().max((f.pos[1] - o.pos[1]).abs());
-    let own = if f.cd_dash == 0 { e.rules.dash_distance } else { (f.cd_move == 0) as i32 };
     let (mut gun, mut ice, mut burst) = (false, false, false);
     for (a, _) in e.rules.attacks.iter().zip(&f.cd_attack).filter(|k| *k.1 == 0) {
         match a.kind {
-            AttackKind::Projectile { speed, .. } => gun |= apart <= own + speed * r as i32 + strays(e, s, 1 - seat, r as i32 - 1) + 1,
+            AttackKind::Projectile { speed, .. } => gun |= shot_reaches(e, s, seat, r, speed),
             AttackKind::Area { .. } => ice |= r as i32 > e.rules.move_cooldown + 1,
             AttackKind::Burst { .. } => burst = true,
         }
@@ -2014,7 +2025,7 @@ fn pure_held(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
             if at_least {
                 hold_check(c, s, r, 1 - seat, -v as f64, "a bound looked up");
             } else if WHY_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
-                let w = pure_search(c, seat, s, r, k, hint, v, v + 1);
+                let w = floor_by_itself(c, s, r, seat, v);
                 let wrong = !c.stop && w > v;
                 if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
                     eprintln!("BOUND HELD WRONG with {r} ticks to go: {} {v} for fighter {}, {w} by itself: {}", if at_least { "at least" } else { "no more than" }, seat + 1, short_state(s));
@@ -2530,10 +2541,6 @@ impl Stand {
         for p in &s.pads {
             h.add(if p.available { 0 } else { (p.respawn_tick - s.tick).clamp(0, d + 1) as i64 + 1 });
         }
-        for a in s.areas().iter().filter(|a| a.explodes_tick - s.tick < d) {
-            h.add(1 << 62 | a.owner as i64 | (a.pos[0] as i64) << 8 | (a.pos[1] as i64) << 16 | ((a.explodes_tick - s.tick) as i64) << 24 | (a.radius as i64) << 32 | (a.slow as i64) << 40);
-            h.add(a.damage as i64);
-        }
         let air = [0, 1].map(|i| Air::of(c.win, s, i, r));
         let all = [0, 1].map(|i| air[i].with(None));
         let meets = [0, 1].map(|i| air[i].with(Some((s.fighters[1 - i].pos, &|k| strays(e, s, 1 - i, k as i32)))));
@@ -2547,12 +2554,55 @@ impl Stand {
     }
 }
 
-/// The shots and the slowing frost one fighter has in the air, for `Why`s to be held against.
+/// The shots and the frost one fighter has in the air, for `Why`s to be held against.
 struct Air {
     /// for each shot its damage, and the ticks and tiles it crosses
     shots: Vec<(i32, Vec<(u8, P)>)>,
-    /// place, radius, how much it slows
-    frost: Vec<(P, i32, i32)>,
+    frost: Vec<Frost>,
+}
+
+/// Frost on the ground: it slows whoever steps off one of its tiles up to the tick it goes off,
+/// and in that tick hits whoever is on one at the end of it and is not dashing: just what a shot
+/// does that crosses them all in that tick.
+struct Frost {
+    at: P,
+    radius: i32,
+    slow: i32,
+    /// it goes off in the `goes`-th tick from the situation on (0: the one about to be played)
+    goes: usize,
+    damage: i32,
+}
+
+impl Frost {
+    /// The tiles of `why` it touches: tick by tick those it slows on, and those it hits on.
+    fn touches(&self, map: &victris_engine::map::MapData, why: &Why, mut see: impl FnMut(bool, usize, P)) {
+        let r = self.radius;
+        let mut look = |hits: bool, k: usize, on: &Tiles| {
+            if on.iter().all(|v| *v == 0) {
+                return;
+            }
+            for y in (self.at[1] - r).max(0)..=(self.at[1] + r).min(map.h - 1) {
+                for x in (self.at[0] - r).max(0)..=(self.at[0] + r).min(map.w - 1) {
+                    if Why::has(on, map.w, [x, y]) && map.in_blast(self.at, r, [x, y]) {
+                        see(hits, k, [x, y]);
+                    }
+                }
+            }
+        };
+        if self.slow > 0 {
+            why.slow.iter().enumerate().take(self.goes + 1).for_each(|(k, on)| look(false, k, on));
+        }
+        if let Some(on) = why.hit.get(self.goes) {
+            look(true, self.goes, on);
+        }
+    }
+
+    /// A number for what it does on the tiles of `why`: 0 for nothing.
+    fn does(&self, map: &victris_engine::map::MapData, why: &Why) -> u64 {
+        let mut h = 0u64;
+        self.touches(map, why, |hits, k, p| h = Air::add(h, k | (hits as usize) << 6, p));
+        h
+    }
 }
 
 impl Air {
@@ -2567,7 +2617,13 @@ impl Air {
                 (p.damage, on)
             })
             .collect();
-        let frost = s.areas().iter().filter(|a| a.owner as usize == whose && a.explodes_tick - s.tick >= r as i32 && a.slow > 0).map(|a| (a.pos, a.radius, a.slow)).collect();
+        let frost = s
+            .areas()
+            .iter()
+            .filter(|a| a.owner as usize == whose)
+            .map(|a| Frost { at: a.pos, radius: a.radius, slow: a.slow, goes: (a.explodes_tick - s.tick).clamp(0, r as i32) as usize, damage: a.damage })
+            .filter(|a| a.slow > 0 || a.goes < r as usize)
+            .collect();
         Air { shots, frost }
     }
 
@@ -2584,23 +2640,11 @@ impl Air {
                 all.push((h ^ *hurts as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ h >> 31);
             }
         }
-        for (at, radius, by) in &self.frost {
-            let mut h = 0u64;
-            for (k, on) in why.slow.iter().enumerate() {
-                for (n, v) in on.iter().enumerate() {
-                    let mut v = *v;
-                    while v != 0 {
-                        let t = (n * 64) as i32 + v.trailing_zeros() as i32;
-                        v &= v - 1;
-                        let q = [t % map.w, t / map.w];
-                        if (q[0] - at[0]).abs().max((q[1] - at[1]).abs()) <= *radius && map.in_blast(*at, *radius, q) {
-                            h = Air::add(h, k, q);
-                        }
-                    }
-                }
-            }
+        for f in &self.frost {
+            let h = f.does(map, why);
             if h != 0 {
-                all.push((h ^ *by as u64).wrapping_mul(0x1656_67B1_9E37_79F9) ^ h >> 29);
+                let goes = if f.goes < why.hit.len() { f.damage as u64 + 1 } else { 0 };
+                all.push((h ^ f.slow as u64 ^ goes << 8).wrapping_mul(0x1656_67B1_9E37_79F9) ^ h >> 29);
             }
         }
         all.sort_unstable();
@@ -2618,7 +2662,12 @@ impl Air {
                 all.push((h ^ *hurts as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ h >> 31);
             }
         }
-        all.extend(self.frost.iter().map(|(at, radius, by)| ((at[0] as u64) | (at[1] as u64) << 8 | (*radius as u64) << 16 | (*by as u64) << 24 | 1 << 40).wrapping_mul(0x1656_67B1_9E37_79F9)));
+        for f in &self.frost {
+            if near.is_none_or(|(you, far)| (f.at[0] - you[0]).abs().max((f.at[1] - you[1]).abs()) <= f.radius + far(f.goes)) {
+                let h = (f.at[0] as u64 | (f.at[1] as u64) << 8 | (f.radius as u64) << 16 | (f.slow as u64) << 24 | (f.goes as u64) << 32 | 1 << 40).wrapping_mul(0x1656_67B1_9E37_79F9);
+                all.push((h ^ f.damage as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h >> 31);
+            }
+        }
         all.sort_unstable();
         all
     }
@@ -3077,12 +3126,15 @@ impl Kids {
     }
 
     /// What side `z` gets at most in the pair `i`, `j` was just shown: so do all shots of the gun
-    /// after the move `m` (its place in `Listed::bodies`) that do nothing on the tiles that rests
-    /// on.
+    /// (or all throws of `ice`) after the move `m` (its place in `Listed::bodies`) that do nothing
+    /// on the tiles that rests on.
     #[allow(clippy::too_many_arguments)]
-    fn spread(&mut self, c: &mut Ctx, s: &State, kind: usize, z: usize, i: usize, j: usize, m: usize, v: f64, on: &Why, why: u32) {
-        let Some(ways) = self.fold.ways else { return };
+    fn spread(&mut self, c: &mut Ctx, s: &State, kind: usize, z: usize, i: usize, j: usize, (m, ice): (usize, bool), v: f64, on: &Why, why: u32) {
         let side = self.fold.side[z].clone();
+        if ice {
+            return self.spread_ice(c, s, kind, z, i, j, &side.ices[m], v, on, why);
+        }
+        let Some(ways) = self.fold.ways else { return };
         let shots = &side.shots[m];
         if shots.len() < 2 {
             return;
@@ -3123,6 +3175,20 @@ impl Kids {
             let wrong = self.does(c, s, z, i, j, on) != Some(0);
             if FOLDED[wrong as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && wrong {
                 eprintln!("SPREAD WRONG with {} ticks to go: {:?} {:?} at {}", self.fold.r, self.fold.side[0].turns[i], self.fold.side[1].turns[j], short_state(s));
+            }
+        }
+    }
+
+    /// `spread` for the throws `l` of a move.
+    #[allow(clippy::too_many_arguments)]
+    fn spread_ice(&mut self, c: &mut Ctx, s: &State, kind: usize, z: usize, i: usize, j: usize, l: &[(u32, P)], v: f64, on: &Why, why: u32) {
+        let o = if z == 0 { j } else { i };
+        for (k, _) in l {
+            let k = *k as usize;
+            let (i, j) = if z == 0 { (k, o) } else { (o, k) };
+            if v < self.most[kind][z].get(k, o).0 && self.does(c, s, z, i, j, on) == Some(0) {
+                self.at_most(kind, z, k, o, v, why);
+                c.n.swept += 1;
             }
         }
     }
@@ -3189,9 +3255,8 @@ impl Kids {
         let t = if z == 0 { i } else { j };
         if self.fold.side[z].arm[t].1 == 2 {
             let AttackIn::Named { attack, target: TargetIn::Tile(at) } = self.fold.side[z].bodies[if z == 0 { a } else { b }].attack else { return None };
-            let AttackKind::Area { fuse, radius, range, .. } = c.e.rules.attacks[attack as usize].kind else { return None };
-            // (going off within the ticks solved it does more than slow)
-            if fuse < self.fold.r as i32 {
+            let AttackKind::Area { fuse, radius, range, slow } = c.e.rules.attacks[attack as usize].kind else { return None };
+            if fuse < 1 {
                 return None;
             }
             // thrown from where the move ended, before any push: where the rules refuse that
@@ -3202,16 +3267,9 @@ impl Kids {
             if far == 0 || far > range.min(c.e.rules.sight_radius) || c.e.map.is_wall(at) || !c.e.map.has_line_of_sight(from, at) {
                 return None;
             }
-            for (k, on) in why.slow.iter().enumerate().filter(|k| k.1.iter().any(|v| *v != 0)) {
-                for y in at[1] - radius..=at[1] + radius {
-                    for x in at[0] - radius..=at[0] + radius {
-                        if x >= 0 && y >= 0 && x < w && y < c.e.map.h && Why::has(on, w, [x, y]) && c.e.map.in_blast(at, radius, [x, y]) {
-                            add(k, [x, y]);
-                        }
-                    }
-                }
-            }
-            return Some(h);
+            // (`why` is of the tick after this one on)
+            let frost = Frost { at, radius, slow, goes: fuse as usize - 1, damage: 0 };
+            return Some(frost.does(&c.e.map, why));
         }
         let aim = if z == 0 { aim } else { bim }?;
         let (ra, rb) = (self.fold.side[0].bare[a] as usize, self.fold.side[1].bare[b] as usize);
@@ -3414,10 +3472,7 @@ impl Kids {
                     let n = self.at(c, s, lists[0], lists[1], i, j);
                     let st = self.list[n].st;
                     let u = if how == Shows::Floor {
-                        let had = (c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true));
-                        let u = pure(c, me, &st, r, v as i32, v as i32 + 1);
-                        (c.kill.why, c.kill.checks) = had;
-                        u as f64
+                        floor_by_itself(c, &st, r, me, v as i32) as f64
                     } else {
                         by_itself(c, &st, r, me)
                     };
@@ -3569,11 +3624,11 @@ impl Kids {
             self.at_most(!at_least as usize, z, q, o, most, k);
             basis = Some(k);
         }
-        for (gun, f) in self.homes(c, s, z, i, j).into_iter().enumerate().filter_map(|(k, f)| Some((if bare { k == 0 } else { w == 1 }, f?))) {
+        for (ice, f) in self.homes(c, s, z, i, j).into_iter().enumerate().filter_map(|(k, f)| Some((if bare { k == 1 } else { w == 2 }, f?))) {
             if let Some(on) = if bare { Some(0) } else { self.does(c, s, z, i, j, &why) } {
                 self.shown.entry(f).or_default().push(Shown { seat, at_least, v, why: why.clone(), on });
-                if let (true, Some(k)) = (gun && (on == 0 || self.calm[z]), basis) {
-                    self.spread(c, s, !at_least as usize, z, i, j, m as usize, most, &why, k);
+                if let (true, Some(k)) = (on == 0 || self.calm[z], basis) {
+                    self.spread(c, s, !at_least as usize, z, i, j, (m as usize, ice), most, &why, k);
                 }
             }
         }
@@ -3829,16 +3884,16 @@ impl Kids {
     fn top_for(&mut self, c: &mut Ctx, s: &State, z: usize, i: usize, j: usize, v: f64, whole: Whole) {
         let (m, w) = self.fold.side[z].arm[if z == 0 { i } else { j }];
         let bare = w == 0;
-        for (gun, f) in self.homes(c, s, z, i, j).into_iter().enumerate().filter_map(|(k, f)| Some((if bare { k == 0 } else { w == 1 }, f?))) {
+        for (ice, f) in self.homes(c, s, z, i, j).into_iter().enumerate().filter_map(|(k, f)| Some((if bare { k == 1 } else { w == 2 }, f?))) {
             if self.tops.get(&f).is_some_and(|l| l.iter().any(|t| std::rc::Rc::ptr_eq(&t.whole, &whole) && t.v <= v)) {
                 continue;
             }
             if let Some(on) = if bare { Some(0) } else { self.does(c, s, z, i, j, &whole[z]) } {
                 let l = self.tops.entry(f).or_default();
                 l.insert(l.partition_point(|t| t.v <= v), Top { v, whole: whole.clone(), on });
-                if gun && (on == 0 || self.calm[z]) && SWEEP.load(std::sync::atomic::Ordering::Relaxed) {
+                if (on == 0 || self.calm[z]) && SWEEP.load(std::sync::atomic::Ordering::Relaxed) {
                     let k = self.basis(Basis::Shown(Reason::Whole(whole.clone(), z)));
-                    self.spread(c, s, 0, z, i, j, m as usize, v, &whole[z], k);
+                    self.spread(c, s, 0, z, i, j, (m as usize, ice), v, &whole[z], k);
                 }
             }
         }
@@ -4081,7 +4136,7 @@ fn slab_of(c: &mut Ctx, s: &State, x: usize) -> std::sync::Arc<Slab> {
     c.n.slabs_new += 1;
     let v = std::sync::Arc::new(rules.slab(s, x, last_turns(c.e, s, x, |l| l.turns.to_vec()), last_turns(c.e, s, 1 - x, |l| l.turns.to_vec())));
     let mut all = shelf.write().unwrap();
-    if all.len() >= 1500 {
+    if all.len() >= 4000 {
         all.clear();
     }
     all.insert(k, v.clone());
@@ -5949,6 +6004,16 @@ fn by_itself(c: &mut Ctx, s: &State, r: u32, a: usize) -> f64 {
     let v = value(c, s, r);
     (c.kill.whole, c.kill.why, c.kill.checks) = had;
     if a == c.x { v } else { -v }
+}
+
+/// Whether fighter `a` can guarantee more than `v` when the other answers knowing its turns, for a
+/// check: more than `v`, or no more. Without the bounds found before: some of those say what it
+/// gets at least when both choose unseen, which can be more than it can guarantee so.
+fn floor_by_itself(c: &mut Ctx, s: &State, r: u32, a: usize, v: i32) -> i32 {
+    let had = (c.kill.why.clone(), std::mem::replace(&mut c.kill.checks, true), std::mem::take(&mut c.pure), c.near.take());
+    let w = pure(c, a, s, r, v, v + 1);
+    (c.kill.why, c.kill.checks, c.pure, c.near) = had;
+    w
 }
 
 /// With --why-check 1: solves it, and says when an answer of `limit` is not so.
