@@ -49,6 +49,12 @@
 //!   a turn on the first list gives up no more than the margin, and one not on the second more.
 //! --lists R: every line also gets the whole situation and all turns of both for R ticks (with
 //!   --max 0 nothing is solved).
+//! --memory MB: a position is given up, with the answers it has so far, when the program has grown
+//!   by so much since it was begun (--entries counts the main tables only). 0 (default): no limit.
+//! --next 1: with the deepest answer also the positions its first turns lead to, for both fighters:
+//!   what a side makes sure of there and with which turn (`next_turns`); and `stands_on`: by tick
+//!   the tiles where a shot would touch the plan of either side. --next-check N: one in N of those
+//!   positions is solved again and held against what is written.
 //! --plain 1: where floor and ceiling of a situation agree, that is its worth; no game is solved.
 //! --vary D [--vary-set small]: the pattern test. Each position is solved D ticks deep, then one
 //!   detail is changed at a time (the map's mirrors and turns, the whole fight shifted, hp, each
@@ -158,8 +164,10 @@ static EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// --best 0: keep also the shots that another shot stands for
 static BEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Aims are offsets up to this from the tile a move should end on.
-const REACH: i32 = 32;
+/// Aims are offsets up to this from the tile a move should end on. (Far ones matter for a move that
+/// can end on two tiles: some pairs of lines from the two only come with a target that far. More
+/// than 123 does not fit where turns are kept.)
+const REACH: i32 = 120;
 
 /// The lines a shot can fly along, told apart by the tiles it crosses in `r` ticks on open
 /// ground: whatever walls it meets, aims along one line here do the same.
@@ -1609,7 +1617,7 @@ fn gpu_pairs(c: &mut Ctx, s: &State, r: u32, ours: &[RawTurn], theirs: &[RawTurn
         }
     }
     // the stop check the CPU's steps would have made
-    if c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries {
+    if spent(c) {
         c.stop = true;
     }
     true
@@ -1661,11 +1669,37 @@ fn step_on(c: &mut Ctx, st: &mut State, ours: RawTurn, theirs: RawTurn) {
     stepped(c);
 }
 
+/// `--memory`: megabytes a position may take. 0: no limit.
+static MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The least memory the program was seen to take since the last position was begun, in megabytes.
+static MEMORY_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The megabytes of memory this program takes now; 0 where the system does not say.
+fn memory_now() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|v| v.split(' ').nth(1)?.parse::<u64>().ok());
+    pages.unwrap_or(0) * 4096 >> 20
+}
+
+/// Is the time of this position used up, or its room? `--entries` counts the answers of the main
+/// tables only. What the others hold (`Why`, `Hold`, limits) can come to more than that, which
+/// `--memory` sees.
+fn spent(c: &Ctx) -> bool {
+    if c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries {
+        return true;
+    }
+    let most = MEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    if most == 0 {
+        return false;
+    }
+    let now = memory_now();
+    now > most + MEMORY_BASE.fetch_min(now, std::sync::atomic::Ordering::Relaxed).min(now)
+}
+
 /// A pair of turns more was played: every so often, is there time and room left?
 #[inline]
 fn stepped(c: &mut Ctx) {
     c.n.steps += 1;
-    if c.n.steps & 0x3FFF == 0 && (c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries) {
+    if c.n.steps & 0x3FFF == 0 && spent(c) {
         c.stop = true;
     }
 }
@@ -1898,7 +1932,7 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
     // the stop check `step` would have made
     let before = c.n.steps;
     c.n.steps += steps;
-    if before >> 14 != c.n.steps >> 14 && (c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries) {
+    if before >> 14 != c.n.steps >> 14 && spent(c) {
         c.stop = true;
     }
     Some(w)
@@ -2091,7 +2125,7 @@ fn one_tick_on(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     keep(w, on);
     let before = c.n.steps;
     c.n.steps += steps;
-    if before >> 14 != c.n.steps >> 14 && (c.t0.elapsed().as_secs_f64() > c.budget || c.memo.len() + c.pure[0].len() + c.pure[1].len() > c.max_entries) {
+    if before >> 14 != c.n.steps >> 14 && spent(c) {
         c.stop = true;
     }
     Some((w, on))
@@ -3202,6 +3236,13 @@ impl Why {
     fn show(&self, w: i32) -> String {
         let l = |on: &[Tiles]| on.iter().map(|t| (0..448).filter(|n| t[n >> 6] >> (n & 63) & 1 != 0).map(|n| format!("{},{}", n as i32 % w, n as i32 / w)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ");
         format!("tiles hit [{}] stepped from [{}]", l(&self.hit), l(&self.slow))
+    }
+
+    /// By tick, the numbers (y times the map's width plus x) of the tiles where a shot would matter,
+    /// and of those from which a step is made that a frost could slow.
+    fn json(&self) -> serde_json::Value {
+        let l = |on: &[Tiles]| on.iter().map(|t| (0..448).filter(|n| t[n >> 6] >> (n & 63) & 1 != 0).collect::<Vec<usize>>()).collect::<Vec<_>>();
+        json!({ "hit": l(&self.hit), "slow": l(&self.slow) })
     }
 
     fn clear(&mut self) {
@@ -7403,6 +7444,105 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     v
 }
 
+/// What fighter `seat` does at `s` with `r` ticks to go, as far as an answer already worked out
+/// needed to know it: its turns with their odds, the worth they are sure of (to it), and
+/// whether that is all the position is worth, so that they are its best way of playing.
+fn known_turn(c: &Ctx, s: &State, r: u32, seat: usize) -> Option<(Vec<(RawTurn, f32)>, f64, bool)> {
+    let k = key(s, r);
+    if let Some(n) = c.memo.get(&k) {
+        let (mix, v) = if seat == c.x { (&n.xs, n.v) } else { (&n.ys, -n.v) };
+        if !mix.is_empty() {
+            return Some((mix.clone(), v, true));
+        }
+    }
+    if let Some(q) = c.kill.limits.get(&k) {
+        let z = (seat != c.x) as usize;
+        if q.most[1 - z].0.is_finite() && !q.held[1 - z].is_empty() {
+            return Some((q.held[1 - z].clone(), -q.most[1 - z].0, false));
+        }
+    }
+    let e = Spot::of(c, seat, s, r).bound(c, seat, s)?;
+    if e.flag == 2 {
+        return None;
+    }
+    Some((vec![(e.best?, 1.0)], e.v as f64, false))
+}
+
+/// --next 1: the positions of the next tick, whatever the other does while a fighter plays its
+/// best way of `s`, where the search has found out what to do there: a row for each fighter
+/// with, a position, its fingerprint for the ticks left, the worth, whether that is all of its
+/// worth (1) or what the turns are sure of (0), then the turns as the store packs them, each
+/// with its odds. `check`: one in so many is solved afresh and compared.
+fn next_turns(c: &mut Ctx, s: &State, r: u32, check: u64) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for seat in [c.x, 1 - c.x] {
+        let Some((mix, _, true)) = known_turn(c, s, r, seat) else { continue };
+        let mut theirs = Vec::with_capacity(1024);
+        turns(c.e, s, 1 - seat, r, &mut theirs);
+        let mut at: HashMap<u128, Option<usize>> = HashMap::new();
+        let mut found: Vec<(u128, f64, bool, Answer)> = Vec::new();
+        for (m, _) in &mix {
+            for t in &theirs {
+                let st = if seat == c.x { step(c, s, *m, *t) } else { step(c, s, *t, *m) };
+                if st.result.is_some() {
+                    continue;
+                }
+                let (k, sym) = c.win.key(&st, seat, r - 1);
+                let had = at.get(&k).copied().flatten();
+                if had.is_some_and(|i| found[i].2) {
+                    continue;
+                }
+                let new = known_turn(c, &st, r - 1, seat).filter(|n| n.2 || had.is_none_or(|i| n.1 > found[i].1));
+                let answer = new.and_then(|(l, v, whole)| Some((k, v, whole, Answer::of(r - 1, v, &l, st.fighters[seat].pos, sym)?)));
+                let Some(answer) = answer else {
+                    at.entry(k).or_insert(None);
+                    continue;
+                };
+                if check > 0 && (k as u64) % check == 0 {
+                    check_next(c, &st, r - 1, seat, &answer.3, answer.2);
+                }
+                match had {
+                    Some(i) => found[i] = answer,
+                    None => {
+                        at.insert(k, Some(found.len()));
+                        found.push(answer);
+                    }
+                }
+            }
+        }
+        let list: Vec<serde_json::Value> = found
+            .iter()
+            .map(|(k, v, whole, a)| {
+                let mut l = vec![json!(format!("{k:032x}")), json!((v * 1000.0).round() / 1000.0), json!(*whole as u8)];
+                for (t, p) in &a.moves {
+                    l.push(json!(t));
+                    l.push(json!((*p as f64 * 1000.0).round() / 1000.0));
+                }
+                json!(l)
+            })
+            .collect();
+        rows.push(json!({ "next": r - 1, "seat": seat, "of": at.len(), "turns": list }));
+    }
+    rows
+}
+
+/// A next position's answer against a search of that position alone: the worth said, and what
+/// each of its turns gives up.
+fn check_next(c: &Ctx, s: &State, r: u32, seat: usize, a: &Answer, whole: bool) {
+    let mut o = Ctx { e: c.e, win: c.win, x: seat, full: false, merge: c.merge, waste: c.waste, bound: c.bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: c.budget, max_entries: c.max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: c.last, kill: Default::default(), near: None, depth: r };
+    let v = value(&mut o, s, r);
+    if o.stop {
+        eprintln!("NEXT not checked: out of time");
+        return;
+    }
+    let sym = c.win.key(s, seat, r).1;
+    let gives: Vec<Option<f64>> = a.moves.iter().map(|m| gives_up(&mut o, s, r, store::unpack(m.0, s.fighters[seat].pos, sym), v)).collect();
+    let said = a.worth as f64;
+    let least = if whole { 0.0 } else { v - said };
+    let bad = said > v + 1e-3 || (whole && said < v - 1e-3) || (a.moves.len() == 1 || whole) && gives.iter().flatten().any(|g| *g > least + 0.05);
+    eprintln!("NEXT {} {} worth {v:.3}, said {said:.3}, turns give up {gives:.3?}", if bad { "WRONG" } else { "right" }, if whole { "whole" } else { "sure" });
+}
+
 /// how often `gives_up` makes the turn be played
 const SHARE: f64 = 1e-3;
 
@@ -8060,6 +8200,9 @@ fn main() {
     let growth = num("--growth", 0.0);
     let max_entries = num("--entries", 6_000_000.0) as usize;
     let threads = num("--threads", 1.0) as usize;
+    // --memory MB: a position is given up when the program has grown by so much since it was begun
+    // (with several threads by so much for each)
+    MEMORY.store(num("--memory", 0.0) as u64 * threads.max(1) as u64, std::sync::atomic::Ordering::Relaxed);
     let maxdist = num("--maxdist", 99.0) as i32;
     let limit = num("--limit", 1e9) as usize;
     let check = num("--check", 0.0) as u32;
@@ -8149,6 +8292,7 @@ fn main() {
     BEST.store(num("--best", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     EVERY.store(num("--every", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     let grade = num("--grade", 0.0) as i32;
+    let (with_next, next_check) = (num("--next", 0.0) > 0.0, num("--next-check", 0.0) as u64);
     let fighters_spec = opt("--fighters");
     let pads_spec = opt("--pads");
     // --gpu 1 (built with --features gpu): the move-pair tables are played on the GPU, one
@@ -8406,6 +8550,7 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
+                    MEMORY_BASE.store(memory_now(), std::sync::atomic::Ordering::Relaxed);
                     let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
                     let ends = last;
@@ -8440,6 +8585,15 @@ fn main() {
                         }));
                         took = now - last.0;
                         last = (now, c.n.clone());
+                        if with_next && d == max && d > 1 && !full {
+                            // for each fighter, by tick, the tiles its best way of playing leads
+                            // over: as long as nothing more of the other's flies there, the worth
+                            // is the same
+                            if let Some(w) = &c.kill.whole {
+                                rows.push(json!({ "stands_on": d, "ours": w[1].json(), "theirs": w[0].json() }));
+                            }
+                            rows.extend(next_turns(&mut c, &start, d, next_check));
+                        }
                         // --ties 1: at the deepest, for both every turn that is as good as the best
                         if with_ties && d == max && d > 2 && !full {
                             let t0 = Instant::now();
