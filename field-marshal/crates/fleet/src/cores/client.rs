@@ -1,0 +1,284 @@
+//! The bot's side of the router (`super`): says what the bot sees, and passes the number of
+//! cores it may use on to its search.
+//!
+//! Nothing here can hold a move up. The deciding thread only writes one line to a socket that
+//! never blocks and goes on; answers are taken in by a thread of their own, which calls `set`.
+//! The bot is on one core from the first moment, whenever there is no router, and again
+//! as soon as the router is gone, an answer's time is up, or the next move begins.
+
+use super::Need;
+use serde_json::{json, Value};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How long after losing the router (or finding none) the bot looks for it again.
+const RETRY: Duration = Duration::from_secs(1);
+
+struct Link {
+    bot: String,
+    path: PathBuf,
+    /// tells the search how many cores it may use, its own among them; called from both threads
+    set: Box<dyn Fn(usize) + Send + Sync>,
+    /// where the deciding thread writes; none while there is no router
+    out: Mutex<Option<UnixStream>>,
+    /// the number of what was asked last: answers to anything older are dropped
+    n: AtomicU64,
+    /// the match, repeated to a router we have only just found
+    game: Mutex<Option<Value>>,
+    meter: Mutex<Meter>,
+    asked: AtomicU32,
+    lost: AtomicU32,
+    stop: AtomicBool,
+    now: AtomicUsize,
+}
+
+/// Core time of the match so far, over the time the bot was on the clock.
+struct Meter {
+    since: Instant,
+    thinking: bool,
+    cores: usize,
+    think_us: u64,
+    core_us: u64,
+    /// time on the clock with 1, 2, 3 and more cores
+    with: [u64; 3],
+}
+
+impl Meter {
+    fn new() -> Meter {
+        Meter { since: Instant::now(), thinking: false, cores: 1, think_us: 0, core_us: 0, with: [0; 3] }
+    }
+    fn count(&mut self) {
+        let us = self.since.elapsed().as_micros() as u64;
+        self.since = Instant::now();
+        if self.thinking {
+            self.think_us += us;
+            self.core_us += us * self.cores as u64;
+            self.with[self.cores.clamp(1, 3) - 1] += us;
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Link {
+    fn give(&self, cores: usize) {
+        self.now.store(cores, SeqCst);
+        (self.set)(cores);
+        // (a count missed because the other thread is counting is not worth waiting for)
+        if let Ok(mut m) = self.meter.try_lock() {
+            m.count();
+            m.cores = cores;
+        }
+    }
+
+    /// One line to the router, or nothing: a socket that cannot take it at once is given up.
+    fn say(&self, v: &Value) -> bool {
+        let Ok(mut out) = self.out.try_lock() else { return false };
+        let Some(s) = out.as_mut() else { return false };
+        let line = format!("{v}\n");
+        match s.write(line.as_bytes()) {
+            Ok(k) if k == line.len() => true,
+            _ => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                *out = None;
+                false
+            }
+        }
+    }
+
+    /// The link's own thread: finds the router, takes its answers in, starts again when it is gone.
+    fn run(&self) {
+        crate::machine::set_thread_class(true);
+        while !self.stop.load(SeqCst) {
+            if let Ok(s) = UnixStream::connect(&self.path) {
+                self.talk(s);
+                *lock(&self.out) = None;
+                self.give(1);
+                self.lost.fetch_add(1, SeqCst);
+            }
+            let until = Instant::now() + RETRY;
+            while Instant::now() < until && !self.stop.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn talk(&self, s: UnixStream) {
+        let Ok(mut ours) = s.try_clone() else { return };
+        // The two handles share one socket, so it is blocking for both or for neither: the
+        // reader waits in poll().
+        if s.set_nonblocking(true).is_err() {
+            return;
+        }
+        let mut hello = format!("{}\n", json!({ "t": "hi", "bot": self.bot, "pid": std::process::id() }));
+        {
+            // (held until the deciding thread can write, so a match that begins now is told once
+            // or twice, never missed)
+            let game = lock(&self.game);
+            if let Some(g) = game.as_ref() {
+                hello.push_str(&format!("{g}\n"));
+            }
+            if ours.write(hello.as_bytes()).ok() != Some(hello.len()) {
+                return;
+            }
+            *lock(&self.out) = Some(s);
+        }
+        let mut text = Vec::new();
+        let mut buf = [0u8; 4096];
+        // when the cores last granted run out
+        let mut ends: Option<Instant> = None;
+        while !self.stop.load(SeqCst) {
+            let now = Instant::now();
+            if ends.is_some_and(|e| now >= e) {
+                self.give(1);
+                ends = None;
+            }
+            let wait = ends.map(|e| e - now).unwrap_or(Duration::from_millis(500)).min(Duration::from_millis(500));
+            if !super::serve::readable(&ours, wait) {
+                continue;
+            }
+            match ours.read(&mut buf) {
+                Ok(0) => return,
+                Ok(k) => text.extend_from_slice(&buf[..k]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+                Err(_) => return,
+            }
+            while let Some(end) = text.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = text.drain(..=end).collect();
+                let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+                let int = |k: &str| v.get(k).and_then(Value::as_u64);
+                let (Some(n), Some(cores), Some(ms)) = (int("n"), int("cores"), int("ms")) else { continue };
+                if n != self.n.load(SeqCst) {
+                    continue;
+                }
+                self.give(cores.clamp(1, 64) as usize);
+                ends = Some(Instant::now() + Duration::from_millis(ms.min(10_000)));
+                // the move this was for ended meanwhile
+                if n != self.n.load(SeqCst) {
+                    self.give(1);
+                    ends = None;
+                }
+            }
+            if text.len() > 65_536 {
+                return;
+            }
+        }
+    }
+}
+
+/// The line to the router. Dropping it leaves the bot on one core.
+pub struct Client {
+    link: Arc<Link>,
+}
+
+impl Client {
+    /// Starts looking for the router at `path`. `set` is called with 1 before this returns, and
+    /// from then on whenever the number of cores the search may use changes.
+    pub fn start(path: PathBuf, bot: &str, set: Box<dyn Fn(usize) + Send + Sync>) -> Client {
+        let link = Arc::new(Link {
+            bot: bot.to_string(),
+            path,
+            set,
+            out: Mutex::new(None),
+            n: AtomicU64::new(0),
+            game: Mutex::new(None),
+            meter: Mutex::new(Meter::new()),
+            asked: AtomicU32::new(0),
+            lost: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            now: AtomicUsize::new(1),
+        });
+        link.give(1);
+        let l = link.clone();
+        // Without the thread nobody ever answers, and the bot stays on its one core.
+        let _ = std::thread::Builder::new().name("cores".into()).spawn(move || l.run());
+        Client { link }
+    }
+
+    fn next(&self, thinking: bool) -> u64 {
+        let n = self.link.n.fetch_add(1, SeqCst) + 1;
+        self.link.give(1);
+        if let Ok(mut m) = self.link.meter.try_lock() {
+            m.thinking = thinking;
+        }
+        n
+    }
+
+    /// A match has begun.
+    pub fn game(&self, id: &str, map: &str, opponent: &str) {
+        self.next(false);
+        let g = json!({ "t": "match", "match": id, "map": map, "opponent": opponent });
+        {
+            let mut game = lock(&self.link.game);
+            self.link.say(&g);
+            *game = Some(g);
+        }
+        *lock(&self.link.meter) = Meter::new();
+        self.link.asked.store(0, SeqCst);
+        self.link.lost.store(0, SeqCst);
+    }
+
+    /// A search begins that can use `most` cores.
+    pub fn think(&self, most: usize, need: &Need) {
+        let n = self.next(true);
+        self.link.asked.fetch_add(1, SeqCst);
+        let mut v = json!({ "t": "think", "n": n, "most": most.max(1) });
+        need.put(&mut v);
+        self.link.say(&v);
+    }
+
+    /// The turn is sent; the bot thinks on until the next one comes, for `ms` at most.
+    pub fn ponder(&self, most: usize, ms: u64) {
+        let n = self.next(false);
+        self.link.say(&json!({ "t": "ponder", "n": n, "most": most.max(1), "ms": ms }));
+    }
+
+    /// The bot has nothing to think about until its next move.
+    pub fn rest(&self) {
+        let n = self.next(false);
+        self.link.say(&json!({ "t": "rest", "n": n }));
+    }
+
+    /// The match is over. What the router gave us in it, for the match line of the log.
+    pub fn over(&self) -> Value {
+        self.next(false);
+        self.link.say(&json!({ "t": "over" }));
+        *lock(&self.link.game) = None;
+        let mut m = lock(&self.link.meter);
+        m.count();
+        let part = |us: u64| (us as f64 / m.think_us.max(1) as f64 * 1000.0).round() / 1000.0;
+        json!({
+            "average": if m.think_us > 0 { json!((m.core_us as f64 / m.think_us as f64 * 100.0).round() / 100.0) } else { Value::Null },
+            "time_on_1_2_3": [part(m.with[0]), part(m.with[1]), part(m.with[2])],
+            "asked": self.link.asked.load(SeqCst),
+            "router_lost": self.link.lost.load(SeqCst),
+            "router": lock(&self.link.out).is_some(),
+        })
+    }
+
+    /// Cores the search may use at this moment.
+    pub fn cores(&self) -> usize {
+        self.link.now.load(SeqCst)
+    }
+
+    /// Is a router on the line?
+    pub fn linked(&self) -> bool {
+        lock(&self.link.out).is_some()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.link.stop.store(true, SeqCst);
+        if let Some(s) = lock(&self.link.out).as_ref() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        self.link.give(1);
+    }
+}
