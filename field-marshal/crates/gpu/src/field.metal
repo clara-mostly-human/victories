@@ -519,7 +519,9 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         // that cross the same tile in the same tick, where the plan can be, only one: the same dodge does for them.
         int first = -1;
         for (int i = WG - 1; i >= 0; i--) first = mixes[place * 2 * WG + z * WG + i] > 0 ? i : first;
-        for (int k = 0; k < (int)h.tell && first >= 0 && r > 2; k++) {
+        // Twice as many each time the mix still stands.
+        const int some = h.tell << min((int)q.firm[z], 5);
+        for (int k = 0; k < some && first >= 0 && r > 2; k++) {
             float m = simd_min(bad < goal ? bad : INFINITY);
             if (m == INFINITY) break;
             const uint l = simd_min(bad < goal && bad == m ? lane : 99u), t = simd_max(lane == l ? worst : 0u);
@@ -539,16 +541,29 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             const int2 me = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py) + wv_come(o.where, z);
             const int2 a = int2((int)((list[t] >> 8) & 255), (int)((list[t] >> 16) & 255)) - 64 - before, b = int2((int)((list[worst] >> 8) & 255), (int)((list[worst] >> 16) & 255)) - 64 - before;
             Fl f = Fl{from.x, from.y, a.x, a.y, 0, c.R->atk_bounces[gun]}, g = Fl{from.x, from.y, b.x, b.y, 0, c.R->atk_bounces[gun]};
-            bool same = false;
-            for (int j = 1; j <= (int)r && !same; j++) {
+            // (if the mix stands for the second time already: only what crosses all the same tiles near by)
+            const bool fussy = q.firm[z] >= 2;
+            bool same = false, equal = true;
+            for (int j = 1; j <= (int)r && !same && equal; j++) {
                 int2 on[7], of[7];
                 int n1 = 0, n2 = 0, e1 = fl_tick(c, W, f, on, n1), e2 = fl_tick(c, W, g, of, n2);
                 for (int y = 0; y < n1; y++) for (int y2 = 0; y2 < n2; y2++) {
                     if (all(on[y] == of[y2])) same = same || (j == 1 ? all(on[y] == me) : wv_chance(o, z, j - 1, (int)r - 1, on[y] - me, fields, h) > 0);
                 }
-                if (e1 != 0 || e2 != 0) break;
+                if (fussy) {
+                    same = false;
+                    int m1 = 0, m2 = 0, both = 0;
+                    for (int y = 0; y < n1; y++) m1 += j > 1 && cheb(on[y].x, on[y].y, me.x, me.y) <= j;
+                    for (int y2 = 0; y2 < n2; y2++) m2 += j > 1 && cheb(of[y2].x, of[y2].y, me.x, me.y) <= j;
+                    for (int y = 0; y < n1; y++) for (int y2 = 0; y2 < n2; y2++) both += j > 1 && all(on[y] == of[y2]) && cheb(on[y].x, on[y].y, me.x, me.y) <= j;
+                    equal = m1 == both && m2 == both;
+                }
+                if (e1 != 0 || e2 != 0) {
+                    equal = equal && e1 == e2;
+                    break;
+                }
             }
-            if (same) bad = INFINITY;
+            if (fussy ? equal : same) bad = INFINITY;
         }
         uint mine = 0;
         for (int b = 0; b < WB; b++) mine += popcount(bite[b]);

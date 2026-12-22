@@ -263,6 +263,8 @@ struct Head {
     jmax: u32,
     turn: u32,
     lazy: u32,
+    stamp: [u32; 17],
+    veils: u32,
 }
 const _: () = assert!(std::mem::size_of::<Layer>() == 112);
 #[repr(C)]
@@ -288,8 +290,13 @@ struct Node {
     hope: [f32; 2],
     now: u32,
     firm: [u8; 4],
+    /// the same position without the shots in the air (u32::MAX: there is none)
+    base: u32,
+    veil: u32,
+    opened: u32,
+    next: u32,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 88 + 22 * GUESS);
+const _: () = assert!(std::mem::size_of::<Node>() == 104 + 22 * GUESS);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -315,6 +322,8 @@ pub struct Born {
     pub turns: [u32; 2],
     pub key: u128,
     pub gain: i16,
+    /// without the shots in the air
+    pub bare: bool,
 }
 
 /// What so many waves came to, in all.
@@ -452,7 +461,7 @@ impl LastGpu {
         }
         for (i, (s, k)) in all.iter().enumerate() {
             self.buf_of::<WvState>(0, V_STATES, n)[i] = *s;
-            self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node::default();
+            self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node { base: u32::MAX, ..Default::default() };
             self.buf_of::<[f32; 2]>(0, V_BOUNDS, n)[i] = [-1000.0, 1000.0];
             self.buf_of::<[f32; 2]>(0, V_ESTS, n)[i] = [-UNTRIED, UNTRIED];
             self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes)[i] = [i32::MAX as u32, i32::MIN as u32, 0, 0];
@@ -478,6 +487,7 @@ impl LastGpu {
             jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
             shots: std::env::var("WAVE_SHOTS").map_or(2, |v| v.parse().unwrap()),
+            veils: std::env::var("WAVE_VEILS").map_or(1, |v| v.parse().unwrap()),
             lazy: std::env::var("WAVE_LAZY").map_or(0, |v| v.parse().unwrap()),
             cols: std::env::var("WAVE_COLS").map_or(8, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
@@ -498,7 +508,7 @@ impl LastGpu {
     pub fn wave_begin(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
         // (a `Layer`'s counts: asked, act, cells, miss, born; the groups are the second word of each)
-        l.extend([kernel("wave_clear%"), 1, kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_part%"), 1]);
+        l.extend([kernel("wave_clear%"), 1, kernel("wave_veil%"), as_told(112 * r + 4), kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_part%"), 1]);
         l
     }
     /// A part of the layer's cells (`wave_left`), and what the next one is.
@@ -507,6 +517,9 @@ impl LastGpu {
         let told = |k: u32| as_told(112 * r + 16 * k + 4);
         let now = as_told(std::mem::offset_of!(Head, now_groups) as u32);
         l.extend([kernel("wave_play%"), now, kernel("wave_same%"), told(3), kernel("wave_born%"), told(4)]);
+        if r > 2 {
+            l.extend([kernel("wave_base%"), told(4)]);
+        }
         l
     }
     /// And puts the new positions where they lead to (after `wave_born`: until then a cell holds its strip).
@@ -535,7 +548,7 @@ impl LastGpu {
         let each = as_told(112 * r + 96);
         let told = |at: usize| as_told(at as u32);
         l.extend([kernel("wave_zero%"), 1, kernel("wave_row%"), each, kernel("wave_shots%"), told(std::mem::offset_of!(Head, jobs)), kernel("wave_tell%"), each, kernel("wave_worth%"), each]);
-        l.extend([kernel("wave_plan%"), told(std::mem::offset_of!(Head, plans))]);
+        l.extend([kernel("wave_plan%"), told(std::mem::offset_of!(Head, plans)), kernel("wave_lift%"), as_told(112 * r + 4)]);
         l
     }
     /// Has the GPU run these, and waits: its time in ms.
@@ -586,14 +599,14 @@ impl LastGpu {
         born.iter()
             .map(|m| {
                 let m = self.buf_of::<[u64; 4]>(0, V_MISSES, *m as usize + 1)[*m as usize];
-                let (cell, node) = (m[2] as usize & 0xFFFF_FFFF, m[3] as u32);
+                let (cell, node) = (m[2] as usize & 0x7FFF_FFFF, m[3] as u32);
                 let c = self.buf_of::<Cell>(0, V_CELLS, cell + 1)[cell];
                 let of = self.buf_of::<[u32; 4]>(0, V_STRIPS, c.child as usize + 1)[c.child as usize];
                 let q = &self.buf_of::<Node>(0, V_NODES, of[0] as usize + 1)[of[0] as usize];
                 let (mine, t) = (of[1] & 0x7FFF_FFFF, c.turn as u32);
                 let two = if of[1] >> 31 == 0 { [mine, t] } else { [t, mine] };
                 let turns = [0, 1].map(|z| self.buf_of::<u32>(0, V_TURNS, (q.list[z] + two[z]) as usize + 1)[(q.list[z] + two[z]) as usize]);
-                Born { node, from: of[0], turns, key: (m[0] as u128) << 64 | m[1] as u128, gain: c.gain }
+                Born { node, from: of[0], turns, key: (m[0] as u128) << 64 | m[1] as u128, gain: c.gain, bare: m[2] >> 31 & 1 == 1 }
             })
             .collect()
     }

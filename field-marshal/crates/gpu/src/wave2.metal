@@ -7,21 +7,26 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
     if (tid >= wv_n(l.born, h.mmax)) return;
     device const WvMiss& m = misses[born[tid]];
     uint n = m.node;
-    WvStrip of = strips[cells[m.cell].child];
-    uint2 two = wv_pair(nodes[of.node], turns, of.turn, cells[m.cell].turn);
+    const uint from = m.cell & ~BARE;
+    const bool bare = (m.cell & BARE) != 0;
+    WvStrip of = strips[cells[from].child];
+    uint2 two = wv_pair(nodes[of.node], turns, of.turn, cells[from].turn);
     device const WvState& s = states[of.node];
     uint world = s.world, x = s.x;
     WV_CTX(c, W, world)
     int gain;
     wv_tick(c, W, s, two.x, two.y, gain);
+    if (bare) c.s.n_proj = 0;
     wv_save(c, states[n], world, x);
-    states[n].pic = (cells[m.cell].where >> 16) & 7;
+    states[n].pic = (cells[from].where >> 16) & 7;
     keys[n] = ulong2(m.k[0], m.k[1]);
     float2 v = float2(-1000, 1000);
     if (r > 2) {
         WLook k;
         look(c, W, (int)r - 1, k);
-        win_key(c, W, x, k);
+        int pic;
+        win_key(c, W, x, k, pic);
+        states[n].pic = pic;
         float loss[2], more[2];
         for (int z = 0; z < 2; z++) {
             int hp = c.s.f[z == 0 ? x : 1 - x].hp;
@@ -31,6 +36,8 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         }
         v = float2(-loss[0] - more[1], loss[1] + more[0]);
         nodes[n].made = 0;
+        nodes[n].base = NONE;
+        nodes[n].veil = nodes[n].opened = nodes[n].next = 0;
         for (int z = 0; z < 2; z++) fl_first(c, k, fields, h, n, z, z == 0 ? x : 1 - x, (int)r - 1, states[n].pic);
     }
     bounds[n] = v;
@@ -40,9 +47,180 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
     table[m.slot] = n + 1;
 }
 
+// ---- shots laid over
+//
+// A position with shots in the air is worth what it is worth without them, but for what they can hit: whatever a side holds without the
+// other's shots it holds with them too, less their hits, as likely as its plan is on a tile when they come by; and its own can do it no harm.
+// So such a position is not worked on as long as that does: the one without shots is, once for all shots there are.
+kernel void wave_base(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device const ulong2* keys [[buffer(9)]],
+                      device const uint* table [[buffer(10)]], device const WvMiss* misses [[buffer(14)]], device const uint* born [[buffer(15)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= wv_n(h.l[r].born, h.mmax) || h.veils == 0) return;
+    const uint n = misses[born[tid]].node;
+    device const WvState& s = states[n];
+    if (s.n_proj == 0) return;
+    WV_CTX(c, W, s.world)
+    wv_load(c, s);
+    ulong a, b;
+    int pic;
+    if (!wv_bare(c, W, s.x, (int)r - 1, a, b, pic)) return;
+    uint base = NONE;
+    for (uint at = wv_slot(a);; at++) {
+        const uint v = table[at & h.mask];
+        if (v == 0) break;
+        if (keys[v - 1].x == a && keys[v - 1].y == b) {
+            base = v - 1;
+            break;
+        }
+    }
+    if (base == n) return;
+    const int hit = W.w->gun_at < 0 ? 0 : powered(c, hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor)), slam = 2 * powered(c, c.R->fighter_collision_damage);
+    uint veil = pic;
+    for (int z = 0; z < 2; z++) {
+        const int i = z == 0 ? s.x : 1 - s.x;
+        int many = 0;
+        for (int j = 0; j < s.n_proj; j++) many += s.p[j].owner != i;
+        if (c.s.f[i].hp <= many * hit + slam + c.loss[z]) veil |= 8u << z;
+    }
+    nodes[n].veil = veil;
+    nodes[n].base = base;
+}
+// A tile as one of the two positions that are the same without shots shows it, in the picture of the other's plan (`p`; the one without
+// shots, or another that has its own).
+inline int veil_tile(int2 v, uint veil, uint p, device const WvState* states, device const WvNode* nodes) {
+    v = turned((int)(veil & 7), v.x, v.y);
+    if (nodes[p].base != NONE) {
+        v = turned_back((int)(nodes[p].veil & 7), v.x, v.y);
+        v = turned(states[p].pic, v.x, v.y);
+    }
+    return fl_tile(v);
+}
+// What the shots of the other side can take from side `z` at most, if it does what is behind the floor of `plan`, with `d` ticks to go.
+inline float veil_cost(thread const Ctx& c, thread const Win& W, device const WvState& s, device const WvNode& q, uint plan, int z, int d, device const WvState* states,
+                       device const WvNode* nodes, device Chance* fields, device const WvHead& h) {
+    const int i = z == 0 ? s.x : 1 - s.x;
+    const int2 me = int2(s.f[i].px, s.f[i].py);
+    device const Chance* on = fl_side(fields, h, plan, z);
+    float is = 0;
+    for (int j = 0; j < s.n_proj; j++) {
+        device const WvP& p = s.p[j];
+        if (p.owner == i) continue;
+        Fl f = Fl{p.ox, p.oy, p.dx, p.dy, p.k, p.bounces};
+        int hurt = 0;
+        for (int k = 1; k <= d && hurt < TWICE; k++) {
+            int2 at[7];
+            int n = 0;
+            const int end = fl_tick(c, W, f, at, n);
+            if (end == 2) hurt = TWICE;
+            for (int y = 0; y < n; y++) {
+                const int2 v = at[y] - me;
+                const int t = veil_tile(v, q.veil, plan, states, nodes);
+                hurt += t >= 0 ? (int)on[(k - 1) * FT + t] : max(abs(v.x), abs(v.y)) <= on[(k - 1) * FT + FFAR] ? TWICE : 0;
+            }
+            if (end != 0) break;
+        }
+        is += min(hurt, TWICE) * (1.0f / ONCE);
+    }
+    if (is == 0) return 0;
+    return hit_damage(c.R->atk_damage[W.w->gun_at], c.R->armor) * is + ((q.veil >> (3 + z)) & 1 ? c.R->kill * min(is, 1.0f) : 0.0f) + 1e-4f;
+}
+// What is known without the shots, put to use with them.
+inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, device const WvState* states, device const WvNode* nodes, device float2* bounds, device float2* ests,
+                      device Chance* fields, device const WvHead& h) {
+    device const WvNode& q = nodes[id];
+    device const WvState& s = states[id];
+    const float2 b = bounds[q.base], e = ests[q.base];
+    float2 v = bounds[id], is = ests[id];
+    for (int z = 0; z < 2; z++) {
+        const float cost = veil_cost(c, W, s, q, q.base, z, d, states, nodes, fields, h);
+        const float had = z == 0 ? v.x : -v.y;
+        float to = (z == 0 ? b.x : -b.y) - cost;
+        uint plan = q.base;
+        // Or by the plan of another that has a shot in the air: against it that plan has been made. (Not if its side's own shots
+        // are part of it.)
+        uint p = h.veils > 1 ? nodes[q.base].next : 0;
+        for (int tried = 0; p != 0 && tried < 24; p = nodes[p - 1].next) {
+            const float is = z == 0 ? bounds[p - 1].x : -bounds[p - 1].y;
+            if (p - 1 == id || is <= max(to, had) + 0.05f * wv_eps(h, d)) continue;
+            device const WvState& o = states[p - 1];
+            bool own = false;
+            for (int j = 0; j < o.n_proj; j++) own = own || o.p[j].owner == (z == 0 ? o.x : 1 - o.x);
+            if (own) continue;
+            tried++;
+            const float by = is - veil_cost(c, W, s, q, p - 1, z, d, states, nodes, fields, h);
+            if (by > to) {
+                to = by;
+                plan = p - 1;
+            }
+        }
+        if (to > had + 0.05f * wv_eps(h, d)) {
+            if (z == 0) v.x = to; else v.y = -to;
+            // (and the plan, as this one's picture has it)
+            device const Chance* from = fl_side(fields, h, plan, z);
+            device Chance* on = fl_side(fields, h, id, z);
+            for (int k = 0; k < d; k++) {
+                for (int t = 0; t < FW * FW; t++) {
+                    const int2 at = turned_back(s.pic, t % FW - FW / 2, t / FW - FW / 2);
+                    on[k * FT + t] = from[k * FT + veil_tile(at, q.veil, plan, states, nodes)];
+                }
+                on[k * FT + FFAR] = from[k * FT + FFAR];
+            }
+        }
+        const float hope = z == 0 ? e.x - cost : e.y + cost;
+        if (z == 0 && !untried(e.x)) is.x = untried(is.x) ? hope : max(is.x, hope);
+        if (z == 1 && !untried(e.y)) is.y = untried(is.y) ? hope : min(is.y, hope);
+    }
+    if (v.x > v.y) v = 0.5f * (v.x + v.y);
+    if (!untried(is.x)) is.x = clamp(is.x, v.x, v.y);
+    if (!untried(is.y)) is.y = clamp(is.y, v.x, v.y);
+    if (!untried(is.x) && !untried(is.y) && is.x > is.y) is = 0.5f * (is.x + is.y);
+    bounds[id] = v;
+    ests[id] = is;
+}
+// Of those asked for: what is known without the shots; if that does not do yet it is asked for, and if it can not this one is worked on itself.
+kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]],
+                      device uint* asked [[buffer(16)]], device float2* ests [[buffer(18)]], device Chance* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
+    const uint id = asked[r * h.lmax + tid];
+    device WvNode& q = nodes[id];
+    if (q.base == NONE) return;
+    WV_CTX(c, W, states[id].world)
+    veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
+    if (q.opened != 0) return;
+    const int ia = atomic_load_explicit(&asks[id].a, memory_order_relaxed), ib = atomic_load_explicit(&asks[id].b, memory_order_relaxed);
+    const float a = ia == INT_MAX ? q.a : ia / 65536.0f, b = ia == INT_MAX ? q.b : ib / 65536.0f, eps = wv_eps(h, r);
+    const float2 v = bounds[id], o = bounds[q.base];
+    if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
+    if (o.y - o.x <= eps || o.x >= b - eps || o.y <= a + eps) {
+        // (one at a time: its plan may do for the others)
+        if (h.veils > 1 && atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].opened, h.turn, memory_order_relaxed) == h.turn) return;
+        q.opened = 1;
+        q.next = atomic_exchange_explicit((device atomic_uint*)&nodes[q.base].next, id + 1, memory_order_relaxed);
+        return;
+    }
+    device WvAsk& to = asks[q.base];
+    atomic_fetch_min_explicit(&to.a, (int)floor(a * 65536), memory_order_relaxed);
+    atomic_fetch_max_explicit(&to.b, (int)ceil(b * 65536), memory_order_relaxed);
+    if (atomic_exchange_explicit(&to.wave, h.stamp[r], memory_order_relaxed) == h.stamp[r]) return;
+    const uint i = wv_add(h.l[r].asked, 1);
+    if (i < h.lmax) {
+        asked[r * h.lmax + i] = q.base;
+    } else {
+        atomic_fetch_or_explicit(&h.full, 16, memory_order_relaxed);
+    }
+}
+kernel void wave_lift(WV_WORLD, device const WvState* states [[buffer(4)]], device const WvNode* nodes [[buffer(6)]], device float2* bounds [[buffer(7)]],
+                      device const uint* asked [[buffer(16)]], device float2* ests [[buffer(18)]], device Chance* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
+    const uint id = asked[r * h.lmax + tid];
+    if (nodes[id].base == NONE) return;
+    WV_CTX(c, W, states[id].world)
+    veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
+}
+
 kernel void wave_link(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvCell* cells [[buffer(12)]],
                       device const WvMiss* misses [[buffer(14)]], uint tid [[thread_position_in_grid]]) {
     if (tid >= wv_n(h.l[r].miss, h.mmax)) return;
+    if (misses[tid].cell & BARE) return;
     cells[misses[tid].cell].child = misses[misses[tid].rep].node;
 }
 
@@ -105,7 +283,7 @@ inline float wv_side(device const WvCell* cells, device const float2* bounds, de
     const float2 v = wv_likely(cells, bounds, ests, goal, at);
     return sign > 0 ? v.y : -v.x;
 }
-inline void wv_best(thread WvMix& out, thread const uint* strip, int n, uint many, float sign, float tol, device const WvCell* cells, device const float2* bounds,
+inline void wv_best(thread WvMix& out, thread const uint* strip, int n, uint many, float sign, float tol, float enough, device const WvCell* cells, device const float2* bounds,
                     device const float2* ests, float2 goal, threadgroup float* shared, uint lane, thread int& steps) {
     // the least of every row alone, and where it is
     float least[WG], low = INFINITY, top = -INFINITY;
@@ -136,6 +314,9 @@ inline void wv_best(thread WvMix& out, thread const uint* strip, int n, uint man
     out.weight[0] = 1;
     steps = 0;
     if (n == 1 || top - low < 1e-6f) return;
+    // One turn alone is better than any mix, if it does for what is asked: where it leads less has to be known, and the plan made
+    // of it is in one place at a time, so that it does against more shots.
+    if (out.holds >= enough) return;
     // (every number of the table 1 to 2)
     const float scale = 1.0f / (top - low);
     // each lane a column: whose (below SLACK a turn of the other side, else a row's own), and its numbers, the goal's last
@@ -359,7 +540,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             was = simd_min(was);
         }
         mix[z].duals = 0;
-        if (sum == 0 || was < cap - 0.125f * eps) wv_best(mix[z], strip, n, many, sign, 0.1f * h.eps, cells, bounds, ests, aims2, shared, lane, steps);
+        if (sum == 0 || was < cap - 0.125f * eps) wv_best(mix[z], strip, n, many, sign, 0.1f * h.eps, cap - 0.125f * eps, cells, bounds, ests, aims2, shared, lane, steps);
         if (sum > 0 && (was >= cap - 0.125f * eps || was >= mix[z].holds - 0.25f * eps)) {
             for (int i = 0; i < WG; i++) mix[z].p[i] = q.mix[z][i];
             mix[z].holds = was;

@@ -172,6 +172,9 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                     g.e.step(&mut st, &t);
                     used_gun(g.e, &mut st, g.x, b.turns[0]);
                     used_gun(g.e, &mut st, 1 - g.x, b.turns[1]);
+                    if b.bare {
+                        st.n_projectiles = 0;
+                    }
                     if by.check {
                         let mine = gpu.wave_state(b.node);
                         let gain = lead(&st, g.x) - lead(from, g.x);
