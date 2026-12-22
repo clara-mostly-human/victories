@@ -7298,12 +7298,17 @@ fn main() {
     });
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
     let mut order: Vec<(String, i32)> = Vec::new();
+    // (a line of --ticks may end in seat0 or seat1: whose worth is asked for, whatever --vs says)
+    let mut seats: HashMap<(String, i32), usize> = HashMap::new();
     let ticks_text = if all_ticks > 0 { String::new() } else { std::fs::read_to_string(&ticks_path).expect("cannot read --ticks (or give --all-ticks STEP)") };
     for l in ticks_text.lines() {
         let mut it = l.split_whitespace();
         if let (Some(g), Some(t)) = (it.next(), it.next().and_then(|t| t.parse().ok())) {
             wanted.entry(g.to_string()).or_default().push(t);
             order.push((g.to_string(), t));
+            if let Some(x) = it.next().and_then(|x| ["seat0", "seat1"].iter().position(|n| *n == x)) {
+                seats.insert((g.to_string(), t), x);
+            }
         }
     }
     let files: Vec<String> = std::fs::read_to_string(&list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -7336,8 +7341,9 @@ fn main() {
                 if r.bots.len() < 2 {
                     continue;
                 }
-                let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
                 let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let seat = seats.get(&(stem.clone(), *tick)).copied();
+                let Some(x) = seat.or_else(|| (0..2).find(|&x| named(&vs, &r.bots[1 - x]))) else { continue };
                 let e = kept_engine(&r.engine);
                 #[cfg(feature = "gpu")]
                 let link = pool.as_ref().and_then(|p| match p.world(e) {
