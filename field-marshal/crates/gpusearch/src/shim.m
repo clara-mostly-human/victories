@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 
 #define PLACES 8
 
@@ -27,6 +28,7 @@
     size_t stride[30];                            // the bytes from one place's part of it to the next's
     NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
     int places[PLACES];                           // theirs
+    _Atomic int failed[PLACES];                   // the Neural Engine did not do its part of the one out there (`ane.m`)
     NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
@@ -206,8 +208,10 @@ double gm_beat(void* p, int kernel) {
 // the oldest is out no longer; 1, or -1 when it broke
 static int back(Search* g) {
     id<MTLCommandBuffer> cb = g->out[0];
+    int place = g->places[0];
     [g->out removeObjectAtIndex:0];
     for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
+    if (atomic_exchange(&g->failed[place], 0)) return -1;
     if (cb.status == MTLCommandBufferStatusError) {
         fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
         return -1;
@@ -275,3 +279,5 @@ double gm_worked(void* p) {
     }
     return sum;
 }
+
+#include "ane.m"
