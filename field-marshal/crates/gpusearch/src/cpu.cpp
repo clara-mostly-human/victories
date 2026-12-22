@@ -90,7 +90,7 @@ void gs_flow_plant(Flow* f) {
     for (uint p = 0; p < PARTS; p++) f->tops[p] = flow_part(*f, p);
     f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
     f->walk.clear();
-    f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
+    f->room.clear(); f->ghosts.clear(); f->back.clear(); f->backs = 0; f->asks.clear(); f->kids.clear();
     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
     f->told = FlowTold{};
     flow_new(*f, NONE, 0);

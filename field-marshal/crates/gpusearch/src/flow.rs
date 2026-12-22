@@ -29,6 +29,8 @@ pub struct FlowHow {
     pub kids: u32,
     /// lines on their way down at once, so that one goes on while another waits for memory
     pub walkers: u32,
+    /// how often a line that was stopped goes on from there when answers have come, before it is given up
+    pub again: u32,
     /// positions and turns the store has room for
     pub max_nodes: u32,
     pub max_acts: u32,
@@ -41,7 +43,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, again: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
     }
 }
 
@@ -59,6 +61,9 @@ pub struct Told {
     pub ahead: u32,
     pub deep: u32,
     pub bad: u32,
+    /// times a stopped line went on, and turns picked by all the lines together
+    pub again: u32,
+    pub levels: u32,
 }
 
 /// A position to work out: its number, the position before it and the turns between them.
