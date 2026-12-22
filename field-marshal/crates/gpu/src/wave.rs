@@ -369,6 +369,16 @@ impl LastGpu {
         for r in 0..16 {
             self.buf_of::<u32>(0, V_LAYER + r, 4)[0] = r as u32;
         }
+        if std::env::var("WAVE_TOUCH").is_ok() {
+            let t0 = std::time::Instant::now();
+            for (b, n) in [(V_FIELDS, 4 * TILES * (room.nodes * (depth as usize - 1) + room.lasts)), (V_STATES, n * std::mem::size_of::<WvState>()), (V_NODES, room.nodes * std::mem::size_of::<Node>()), (V_CELLS, 16 * room.cells), (V_KEYS, 16 * n), (V_BOUNDS, 8 * n), (V_ESTS, 4 * n), (V_ASKS, 16 * room.nodes), (V_STRIPS, 16 * room.strips)] {
+                let to = self.buf_of::<u8>(0, b, n);
+                for at in (0..n).step_by(16384) {
+                    unsafe { std::ptr::write_volatile(&mut to[at], std::ptr::read_volatile(&to[at])) };
+                }
+            }
+            eprintln!("touched in {:.3} s", t0.elapsed().as_secs_f64());
+        }
         for (i, (s, k)) in all.iter().enumerate() {
             self.buf_of::<WvState>(0, V_STATES, n)[i] = *s;
             self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node::default();
@@ -439,7 +449,7 @@ impl LastGpu {
     }
     pub fn wave_ask(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
-        l.extend([kernel("wave_ask%"), as_told(112 * r + 96)]);
+        l.extend([kernel("wave_hits%"), as_told(112 * r + 96), kernel("wave_ask%"), as_told(112 * r + 96)]);
         l
     }
     pub fn wave_up(&self, r: u32) -> Vec<u32> {

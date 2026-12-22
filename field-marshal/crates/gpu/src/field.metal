@@ -149,6 +149,7 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                       device const WvStrip* strips [[buffer(11)]], device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
                       device const uint* act [[buffer(17)]], device const float* mixes [[buffer(19)]], device const float* ests [[buffer(18)]], device WvAims* aims [[buffer(27)]],
                       device Chance* fields [[buffer(28)]], device atomic_uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup short next[WX], head[32];   // (the shots with cells of their own, by body)
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid;
     device WvNode& q = nodes[act[place]];
@@ -178,10 +179,26 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             device const uint* list = turns + q.list[1 - z];
             const int plain = hit_damage(c.R->atk_damage[gun], c.R->armor), bounces = c.R->atk_bounces[gun];
             const int2 here = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py), there_at = int2(you.px, you.py);
+            // (this lane's shots that have cells of their own)
+            short own[128];
+            for (int k = 0; k < 128; k++) own[k] = -1;
+            for (int k = 0; k < nx; k++) {
+                const uint t = (atomic_load_explicit(ex + k, memory_order_relaxed) & XSHOT) - few;
+                if ((t & 31) == lane && t / 32 < 128) own[t / 32] = k;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                for (int k = 0; k < 32; k++) head[k] = -1;
+                for (int k = nx - 1; k >= 0; k--) {
+                    const uint body = list[atomic_load_explicit(ex + k, memory_order_relaxed) & XSHOT] & 31;
+                    next[k] = head[body];
+                    head[body] = k;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint t = few + lane; t < nt; t += 32) {
                 // (`self`: it has cells of its own, against some of the guessed turns)
-                int self = -1;
-                for (int k = 0; k < nx && self < 0; k++) self = (atomic_load_explicit(ex + k, memory_order_relaxed) & XSHOT) == t ? k : -1;
+                const int self = (t - few) / 32 < 128 ? own[(t - few) / 32] : -1;
                 const uint u = list[t], body = u & 31;
                 uint col = few;
                 while (col > 0 && list[col - 1] != (body | 4 << 5)) col--;
@@ -213,13 +230,13 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                     float enough = INFINITY;
                     // The shot is seen before the next tick: so any plan there is may answer it, the one for no shot (k = -1) or one made
                     // for another shot of that body. Where that other one is too, it has been paid for.
-                    for (int k = -1; k < nx && tried < (r > 2 ? 32 : 8); k++) {
+                    for (int k = -1, seen = 0; seen == 0 || k >= 0; k = seen++ == 0 ? head[body] : next[k]) {
+                        if (tried >= (r > 2 ? 32 : 8) || seen > 64) break;
                         WvCell a = o;
                         int2 other = 0;
                         if (k == self && k >= 0) continue;
                         if (k >= 0) {
                             const uint w = list[atomic_load_explicit(ex + k, memory_order_relaxed) & XSHOT];
-                            if ((w & 31) != body) continue;
                             a = cells[strip[i] + few + k];
                             if (a.gain != o.gain || (a.child != NONE && a.child >= LATER)) continue;
                             other = int2((int)((w >> 8) & 255), (int)((w >> 16) & 255)) - 64 - before;
@@ -379,6 +396,53 @@ kernel void wave_aims(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             a.close = near;
         }
         simdgroup_barrier(mem_flags::mem_device);
+    }
+}
+
+// ---- shots that hit in the tick they are fired
+//
+// Such a shot is gone: the position is that of the body with the gun used, the worth less by what the hit takes. So a cell that waits
+// for its turn is worked out without a play.
+kernel void wave_hits(WV_WORLD, device const WvState* states [[buffer(4)]], device const WvNode* nodes [[buffer(6)]],
+                      device const WvStrip* strips [[buffer(11)]], device WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
+                      device const uint* act [[buffer(17)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (tid >= h.l[r].each[0]) return;
+    const uint id = act[h.l[r].act_from + tid];
+    device const WvNode& q = nodes[id];
+    device const WvState& s = states[id];
+    WV_CTX(c, W, s.world)
+    const int gun = W.w->gun_at, x = s.x;
+    if (gun < 0) return;
+    const int plain = hit_damage(c.R->atk_damage[gun], c.R->armor);
+    for (int z = 0; z < 2; z++) {
+        if (!((q.made >> (1 + z)) & 1)) continue;
+        const uint few = q.few[1 - z], nx = q.xdone[1 - z];
+        device const uint* list = turns + q.list[1 - z];
+        const int2 here = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py), there = int2(s.f[z == 0 ? 1 - x : x].px, s.f[z == 0 ? 1 - x : x].py);
+        for (int i = 0; i < q.n[z]; i++) {
+            const uint first = strips[q.strip[z][i]].at + few;
+            for (uint k = lane; k < nx; k += 32) {
+                const WvCell a = cells[first + k];
+                if (a.child != LATER || a.moved != 0) continue;
+                cells[first + k].moved = 1;
+                WvCell o = cells[first + k - a.where];
+                if ((o.child != NONE && o.child >= LATER) || ((o.where >> (20 + z)) & 1) || ((o.where >> (26 + z)) & 1)) continue;
+                const uint u = list[a.turn];
+                const int2 from = there + wv_come(o.where, 1 - z), me = here + wv_come(o.where, z), before = there + wv_come(o.moved, 1 - z);
+                const int2 aim = int2((int)((u >> 8) & 255), (int)((u >> 16) & 255)) - 64 - before;
+                Fl f = Fl{from.x, from.y, aim.x, aim.y, 0, c.R->atk_bounces[gun]};
+                int2 on[7];
+                int n = 0, end = fl_tick(c, W, f, on, n);
+                if (end == 2) continue;
+                bool hit = false;
+                for (int y = 0; y < n; y++) hit = hit || all(on[y] == me);
+                if (!hit) continue;
+                const int lost = (o.where >> (23 - z)) & 1 ? powered(c, plain) : plain;
+                o.gain += z == 0 ? -lost : lost;
+                o.turn = a.turn;
+                cells[first + k] = o;
+            }
+        }
     }
 }
 
