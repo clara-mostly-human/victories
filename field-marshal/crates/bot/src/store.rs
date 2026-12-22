@@ -365,6 +365,10 @@ pub struct Store {
     /// records added since the last flush
     new: HashMap<u128, [u8; RECORD]>,
     log: Option<File>,
+    /// records for the log not written to it yet (see `gather`)
+    held: Vec<u8>,
+    /// `add` leaves the log to `log_out`, so that many records go into it in one write
+    pub gather: bool,
     /// `put` flushes once this many new records wait (0: only when `flush` or `merge` is called)
     pub merge_at: usize,
     /// `put` adds nothing once the store holds this many records (0: no limit)
@@ -406,7 +410,7 @@ impl Store {
             let key = u128::from_be_bytes(rec[..16].try_into().unwrap());
             new.entry(key).or_insert_with(|| rec.try_into().unwrap());
         }
-        Ok(Store { path: path.to_path_buf(), runs, seq: later.last().map(|n| n + 1).unwrap_or(1), new, log: None, merge_at: 0, cap: 0 })
+        Ok(Store { path: path.to_path_buf(), runs, seq: later.last().map(|n| n + 1).unwrap_or(1), new, log: None, held: Vec::new(), gather: false, merge_at: 0, cap: 0 })
     }
 
     /// Records held (an answer of more than `MOVES` turns is several).
@@ -491,8 +495,11 @@ impl Store {
             self.log = Some(f);
         }
         for (k, rec) in a.records(key) {
-            self.log.as_mut().unwrap().write_all(&rec)?;
+            self.held.extend_from_slice(&rec);
             self.new.insert(k, rec);
+        }
+        if !self.gather {
+            self.log_out()?;
         }
         if self.merge_at > 0 && self.new.len() >= self.merge_at {
             self.flush()?;
@@ -500,7 +507,17 @@ impl Store {
         Ok(true)
     }
 
+    /// Writes the records `add` has gathered to the log.
+    pub fn log_out(&mut self) -> io::Result<()> {
+        if let (false, Some(f)) = (self.held.is_empty(), self.log.as_mut()) {
+            f.write_all(&self.held)?;
+        }
+        self.held.clear();
+        Ok(())
+    }
+
     fn forget_new(&mut self) -> io::Result<()> {
+        self.held.clear();
         self.log = None;
         let lp = Store::log_path(&self.path);
         if lp.exists() {
