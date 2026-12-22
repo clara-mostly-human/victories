@@ -114,7 +114,7 @@ mod tests {
         for k in 0..400_000u32 {
             z = z.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31) ^ k as u64;
             // (few different ends, so that many meet)
-            let key = ((z >> 20) as u128) << 64 | (z % 50_021) as u128;
+            let key = ((z >> 20) as u128) << 64 | (z % 50_021 * 97) as u128;
             match b.get(&key).copied() {
                 None => {
                     assert_eq!(a.get(key, |i| b.get(&key) == Some(&i)), None);

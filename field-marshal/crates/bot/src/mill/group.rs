@@ -33,68 +33,88 @@ pub(super) fn shots(code: u32) -> (usize, usize) {
     ((code >> 8 & 0xFFFF) as usize, (code >> 24 & 31) as usize + 1)
 }
 
-fn play(e: &Engine, s: &State, pair: [u32; 2]) -> State {
-    let mut s = *s;
-    e.step(&mut s, &pair.map(RawTurn::unpack));
-    s
-}
-
 /// The position after a pair of turns, by seat, of which one can be a group; `lists`: the seats'
 /// turns. `d` ticks are left then. False: the group says nothing of its shots there, since one of
 /// them is none, or there are more than there is room for. The GPU does the same in `volley`
 /// (cells.metal).
 pub(super) fn after(e: &Engine, win: &Window, s: &State, pair: [u32; 2], lists: [&[u32]; 2], d: u32) -> (State, bool) {
-    let Some(i) = (0..2).find(|i| pair[*i] & GROUP != 0) else { return (play(e, s, pair), true) };
+    // (a position is large: it is written where it is to be, and copied as seldom as can be)
+    let play = |to: &mut State, pair: [u32; 2]| {
+        *to = *s;
+        e.step(to, &pair.map(RawTurn::unpack));
+    };
+    let mut bare = *s;
+    let Some(i) = (0..2).find(|i| pair[*i] & GROUP != 0) else {
+        e.step(&mut bare, &pair.map(RawTurn::unpack));
+        return (bare, true);
+    };
     let with = |c: u32| {
         let mut p = pair;
         p[i] = c;
-        play(e, s, p)
+        p
     };
-    let bare = with(pair[i] & 255);
+    e.step(&mut bare, &with(pair[i] & 255).map(RawTurn::unpack));
     let (first, n) = shots(pair[i]);
     let new = |p: &victris_engine::state::Projectile| p.owner as usize == i && p.id >= s.next_projectile_id;
     let gun = |s: &State| s.fighters[i].cd_attack;
-    let ones: Vec<State> = lists[i][first..first + n].iter().map(|c| with(*c)).collect();
-    let none = ones.iter().filter(|s| gun(s) == gun(&bare)).count();
+    let hits = |one: &State| one.fighters[1 - i].hp != bare.fighters[1 - i].hp || one.result.is_some();
+    // the first of them, what each has put in the air, and the first that hits at once
+    let (mut one, mut to, mut hit, mut none) = (bare, None, None, 0);
+    let mut flown = [None; MOST];
+    for (k, c) in lists[i][first..first + n].iter().enumerate() {
+        play(&mut one, with(*c));
+        none += usize::from(gun(&one) == gun(&bare));
+        if none > 0 || hit.is_some() {
+            continue;
+        }
+        if hits(&one) {
+            hit = Some(one);
+            continue;
+        }
+        flown[k] = one.projectiles().iter().find(|p| new(p)).copied();
+        if k == 0 {
+            to = Some(one);
+        }
+    }
     if none > 0 {
         return (bare, none == n);
     }
-    if let Some(one) = ones.iter().find(|s| s.fighters[1 - i].hp != bare.fighters[1 - i].hp || s.result.is_some()) {
+    if let Some(one) = hit {
         // it hits at once, and no other can do more
-        return (*one, true);
+        return (one, true);
     }
-    let (mut to, mut ways): (Option<State>, Vec<(u64, u64)>) = (None, Vec::new());
-    for one in ones {
-        let shot = one.projectiles().iter().find(|p| new(p)).copied();
-        let to = to.get_or_insert_with(|| {
-            let mut s = one;
-            if let Some(k) = s.projectiles().iter().position(new) {
-                let last = s.n_projectiles as usize - 1;
-                s.projectiles[k] = s.projectiles[last];
-                s.projectiles[last] = bare.projectiles[15];
-                s.n_projectiles -= 1;
-            }
-            // (none in the air is kept that can hit nobody any more: there is little room)
-            let look = win.look(&s, d);
-            let (all, mut n) = (s, 0);
-            for p in all.projectiles().iter().filter(|p| win.way(&all, &look, p).is_some()) {
-                s.projectiles[n] = *p;
-                n += 1;
-            }
-            s.projectiles[n..].fill(bare.projectiles[15]);
-            s.n_projectiles = n as _;
-            s
-        });
+    let mut to = to.expect("a group has a shot");
+    if let Some(k) = to.projectiles().iter().position(new) {
+        let last = to.n_projectiles as usize - 1;
+        to.projectiles[k] = to.projectiles[last];
+        to.projectiles[last] = bare.projectiles[15];
+        to.n_projectiles -= 1;
+    }
+    // (none in the air is kept that can hit nobody any more: there is little room; how far the
+    // two can go does not depend on what is in the air)
+    let look = win.look(&to, d);
+    let mut kept = 0;
+    for k in 0..to.n_projectiles as usize {
+        let p = to.projectiles[k];
+        if win.way(&to, &look, &p).is_some() {
+            to.projectiles[kept] = p;
+            kept += 1;
+        }
+    }
+    to.projectiles[kept..].fill(bare.projectiles[15]);
+    to.n_projectiles = kept as _;
+    let mut ways: Vec<(u64, u64)> = Vec::with_capacity(n);
+    for shot in &flown[..n] {
         let Some(p) = shot else { continue };
-        let Some(way) = win.way(to, &win.look(to, d), &p) else { continue };
+        let Some(way) = win.way(&to, &look, p) else { continue };
         if !ways.contains(&way) {
             ways.push(way);
             if to.n_projectiles as usize > ROOM {
-                return (*to, false);
+                return (to, false);
             }
-            to.projectiles[to.n_projectiles as usize] = p;
+            to.projectiles[to.n_projectiles as usize] = *p;
             to.n_projectiles += 1;
         }
     }
-    (to.unwrap_or(bare), true)
+    (to, true)
 }

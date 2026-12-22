@@ -466,8 +466,11 @@ inline Hsh win_key(thread Ctx& c, thread const Win& W, int x, thread const WLook
         are |= (uint)(v.x >= v.y && v.y >= 0) << t;
     }
     if (rx == 0 && ry == 0) are = 1;
-    Hsh best = Hsh{~0UL, ~0UL};
-    for (; are != 0; are &= are - 1) {
+    // (one, or two on a line or a diagonal. As a loop over them, some plays got a key with its last
+    // words 0, others each time: only with this loop, on an M5, and only the second key of a play)
+    Hsh best = print(c, W, x, l, (int)ctz(are));
+    are &= are - 1;
+    if (are != 0) {
         Hsh k = print(c, W, x, l, (int)ctz(are));
         if (k.a < best.a || (k.a == best.a && k.b < best.b)) best = k;
     }
