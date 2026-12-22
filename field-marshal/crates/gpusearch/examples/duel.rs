@@ -8,8 +8,10 @@
 //!                             walks each; 60 is the time a batch takes on the M4), a store of POSITIONS
 //!          wLINES,WIDTH,POSITIONS[,OTHER,SHARE,ANEW,FIRST,CAP,GROW,PAIR_N,SEQ]   the search in waves of at most WIDTH lines (`WaveHow`), a store of POSITIONS;
 //!                             ANEW 1: every move from an empty tree
+//!          tMS,WIDTH,POSITIONS,..   the same, but a move is over after MS as if time passed: COST=0.31,0.0262 in the environment is what
+//!                             a wave costs, and each of its lines
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
-//! swapped, A's points, how much more hp A had left), the score at the end.
+//! swapped, A's points, how much more hp A had left, and for searches in waves the new lines, waves and dropped lines a move), the score at the end.
 //! BOTH=1 in the environment: two waves at once (`WaveHow::both`).
 //! LEADS=1: both sides have the shots ahead and round corners that the bot has.
 //! More settings after B do not play, but keep a tree of the same game; with JUDGE, a line for every search, position and fighter:
@@ -104,8 +106,9 @@ fn main() {
     let until = std::env::var("UNTIL").map_or(i32::MAX, |v| v.parse().expect("a tick"));
     let next = AtomicUsize::new(0);
     let got = std::sync::Mutex::new(vec![0f64; pairs]);
+    let cost: Vec<f64> = std::env::var("COST").unwrap_or("0.31,0.0262".into()).split(',').map(|v| v.parse().expect("a number")).collect();
     let make = |s: &str| -> One {
-        let v: Vec<f32> = s.trim_start_matches(['b', 'p', 'f', 'w']).split(',').map(|v| v.parse().expect("a setting")).collect();
+        let v: Vec<f32> = s.trim_start_matches(['b', 'p', 'f', 'w', 't']).split(',').map(|v| v.parse().expect("a setting")).collect();
         match &s[..1] {
             "b" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, ..Batching::default() }),
             "p" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, by_pair: true, again: true, cap: 1.0, ..Batching::default() }),
@@ -115,9 +118,11 @@ fn main() {
                 f.least = v.get(5).copied().unwrap_or(0.0);
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)
             }
-            "w" => {
+            "w" | "t" => {
                 let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, fill: std::env::var("FILL").map_or(0, |v| v.parse().unwrap()), both: std::env::var("BOTH").is_ok_and(|v| v != "0"), ..WaveHow::with_room(v[2] as u32) };
-                One::Waves(Box::new(Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how), &how)), v[0] as u32, false, v.get(5) == Some(&1.0))
+                let mut w = Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how), &how);
+                if s.starts_with('t') { w.toll = Some([cost[0], cost[1], v[0] as f64, 0.0]); }
+                One::Waves(Box::new(w), if s.starts_with('t') { u32::MAX } else { v[0] as u32 }, false, v.get(5) == Some(&1.0))
             }
             _ => One::Alone(Search::new(&e, &net, cfg), v[0] as u32),
         }
@@ -144,6 +149,7 @@ fn main() {
                             One::Flow(_, _, _, on) | One::Waves(_, _, on, _) => *on = false,
                         }
                     }
+                    let mut did = [[0u64; 4]; 2];
                     while s.result.is_none() && s.tick < until {
                         let mut pair = [RawTurn::IDLE; 2];
                         if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
@@ -173,8 +179,12 @@ fn main() {
                                             w.plant(0, &s, &cfg).unwrap();
                                         }
                                         w.aim(&s, &cfg);
+                                        if let Some(t) = &mut w.toll { t[3] = 0.0; }
+                                        let was = w.told();
                                         let new = w.run(*lines, None, 1, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
-                                        if new < *lines * 9 / 10 { println!("FEW {} {} {new} on top of {}, {:?}", 2 * first + g, s.tick, w.visits() - new, w.told()); }
+                                        let is = w.told();
+                                        for (t, x) in did[p.min(1)].iter_mut().zip([1, new, is.waves - was.waves, is.capped - was.capped]) { *t += x as u64; }
+                                        if *lines < u32::MAX && new < *lines / 10 * 9 { println!("FEW {} {} {new} on top of {}, {:?}", 2 * first + g, s.tick, w.visits() - new, w.told()); }
                                         *on = true;
                                         let _ = anew;
                                         w.root()
@@ -270,7 +280,8 @@ fn main() {
                     }
                     let z = victris_engine::pvsearch::outcome(&s).unwrap_or(0.0) as f64;
                     let points = (1.0 + if swap == 0 { z } else { -z }) / 2.0;
-                    println!("GAME {} {points} {}", 2 * first + g, (s.fighters[swap].hp - s.fighters[1 - swap].hp).clamp(-100, 100));
+                    let each: String = did.iter().filter(|d| d[0] > 0).map(|d| format!(" {} lines {} waves {} dropped", d[1] / d[0], d[2] / d[0], d[3] / d[0])).collect();
+                    println!("GAME {} {points} {} ticks {}{each}", 2 * first + g, (s.fighters[swap].hp - s.fighters[1 - swap].hp).clamp(-100, 100), s.tick);
                     got.lock().unwrap()[k] += points / 2.0;
                 }
             });

@@ -317,6 +317,8 @@ pub struct Waves<C: Sea> {
     /// how long that took the last time; before the first: longer than it should
     takes: f64,
     pub waves: u64,
+    /// For measuring, as if time passed: what a wave costs, and each of its lines, what a `run` has, and what it used so far.
+    pub toll: Option<[f64; 4]>,
     /// seconds the core stood waiting
     pub idle: f64,
     to: Vec<u32>,
@@ -350,7 +352,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, to: Vec::new(), kept: 0 }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -539,7 +541,7 @@ impl<C: Sea> Waves<C> {
             // (and with two at once the last one's second half comes after that)
             let ahead_of_it = self.began.iter().map(|b| b.1).sum::<u32>() as f64 + if ask.both != 0 { 1.0 } else { 0.5 };
             // (lines count as they go down: some may be dropped, so `visits` is only sure once nothing is out)
-            let over = left.is_some_and(|l| l <= self.pace * ahead_of_it) || self.visits() >= to;
+            let over = left.is_some_and(|l| l <= self.pace * ahead_of_it) || self.visits() >= to || self.toll.is_some_and(|t| t[3] >= t[2]);
             if over { self.close(); }
             let (part, may) = self.may();
             if self.out > 0 && (over || self.out >= if part.out >= 2 { ahead } else { 1 }) {
@@ -584,6 +586,10 @@ impl<C: Sea> Waves<C> {
             // (no more of them than the time is enough for, and one by one beside others, who want the GPU in between)
             let fit = left.map_or(f64::MAX, |l| l / self.pace.max(1e-6) - ahead_of_it + 1.0);
             ask.waves = if part.out >= 2 { self.how.several.min(self.sea.several()).min(fit as u32).max(1) } else { 1 };
+            if self.toll.is_some() {
+                let wide = self.wide() as f64;
+                if let Some(t) = &mut self.toll { t[3] += ask.waves as f64 * (t[0] + t[1] * wide); }
+            }
             self.send(&ask, false);
             self.waves += ask.waves as u64;
         }
@@ -769,9 +775,10 @@ impl<C: Sea> Waves<C> {
 
     /// Whether two more waves have room beside `m` positions with lists.
     fn enough(&mut self, m: usize) -> bool {
-        let wide = ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width).min(WMAX as u32);
-        m + 2 * (wide as usize) < self.how.grown as usize
+        m + 2 * (self.wide() as usize) < self.how.grown as usize
     }
+    /// The lines of a wave that goes now (`wave_open`).
+    fn wide(&mut self) -> u32 { ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width).min(WMAX as u32) }
 
     /// `make_room` where the store lies, if that can do it.
     #[cfg(gpusearch)]
