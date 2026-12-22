@@ -1709,6 +1709,22 @@ fn named(want: &Option<String>, name: &str) -> bool {
     }
 }
 
+/// Puts the calling thread in one of macOS's classes of work (9 background: the slow cores
+/// only; 17 utility; 21 default). 0, or another system: left as it is.
+fn slow_core(class: u32) {
+    #[cfg(target_os = "macos")]
+    if class > 0 {
+        extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+        }
+        // SAFETY: it only changes how the calling thread is scheduled
+        if unsafe { pthread_set_qos_class_self_np(class, 0) } != 0 {
+            eprintln!("cannot put a thread in class {class}");
+        }
+    }
+    let _ = class;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--selftest") {
@@ -1792,6 +1808,9 @@ fn main() {
     // fighters are within --maxdist is solved, the game's last tick first (so a solve finds the
     // ticks after it already in the store).
     let all_ticks = num("--all-ticks", 0.0) as i32;
+    // --parts P with --all-ticks: each game's ticks are cut in P pieces that threads take one by
+    // one, so that no thread is left alone with the end of a long game when the list is short.
+    let parts_of = num("--parts", 1.0).max(1.0) as i32;
     // --store-merge N: the store writes its new records to disk each time N have gathered
     // (0: all at the end, into one file). --store-cap N: the run ends once it holds N records.
     let store_merge = num("--store-merge", 0.0) as usize;
@@ -1819,12 +1838,19 @@ fn main() {
     };
     #[cfg(not(feature = "gpu"))]
     let pool: Option<()> = if num("--gpu", 0.0) > 0.0 { panic!("--gpu needs grow3 built with --features gpu") } else { None };
+    // --feeders N with --gpu 1: N threads more, the only ones that use the GPU, on the slow
+    // cores (--feeder-qos 9, macOS's background class; 0 leaves them alone), so the fast cores
+    // never wait for it: the other --threads solve on the CPU only. One list of games, one
+    // store and one table of last ticks for all of them. 0 (default): every thread uses it.
+    let feeders = if pool.is_some() { num("--feeders", 0.0) as usize } else { 0 };
+    let feeder_qos = num("--feeder-qos", 9.0) as u32;
     let halt = std::sync::atomic::AtomicBool::new(false);
     let held_other = std::sync::atomic::AtomicU64::new(0);
     let shelf = opt("--store").map(|p| {
         let mut st = Store::open(std::path::Path::new(&p)).expect("cannot open --store");
         st.merge_at = store_merge;
         st.cap = store_cap;
+        st.gather = true;
         std::sync::RwLock::new(st)
     });
     let mut wanted: HashMap<String, Vec<i32>> = HashMap::new();
@@ -1842,7 +1868,7 @@ fn main() {
     for f in &files {
         let stem = std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         if all_ticks > 0 {
-            jobs.push((f.clone(), -1));
+            jobs.extend((0..parts_of).map(|k| (f.clone(), -1 - k)));
         } else if let Some(ts) = wanted.get(&stem) {
             for t in ts {
                 jobs.push((f.clone(), *t));
@@ -1857,9 +1883,9 @@ fn main() {
     jobs.truncate(limit);
     let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&out_path).expect("cannot write --out"));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
+    {
+        let work = |use_gpu: bool| {
+            loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((path, tick)) = jobs.get(j) else { break };
                 let Ok(text) = std::fs::read_to_string(path) else { continue };
@@ -1871,7 +1897,7 @@ fn main() {
                 let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let e = &r.engine;
                 #[cfg(feature = "gpu")]
-                let link = pool.as_ref().and_then(|p| match p.world(e) {
+                let link = pool.as_ref().filter(|_| use_gpu).and_then(|p| match p.world(e) {
                     Ok(world) => Some(GpuLink { pool: p, world, min: gpu_min }),
                     Err(why) => {
                         eprintln!("gpu: {stem} stays on the CPU: {why}");
@@ -1880,7 +1906,7 @@ fn main() {
                 });
                 #[cfg(not(feature = "gpu"))]
                 let link: Option<GpuLink> = {
-                    let _ = (&pool, gpu_min);
+                    let _ = (&pool, gpu_min, use_gpu);
                     None
                 };
                 let rules = OneTick::new(e);
@@ -1906,6 +1932,10 @@ fn main() {
                     e.step(&mut s, &t.turns);
                 }
                 found.reverse();
+                if all_ticks > 0 && parts_of > 1 {
+                    let (k, n, p) = ((-1 - *tick) as usize, found.len(), parts_of as usize);
+                    found = found[n * k / p..n * (k + 1) / p].to_vec();
+                }
                 // --fighters "x,y,hp,cd_move,cd_dash,a0,a1,a2,a3,power;x,y,..." [| more]: for
                 // looking into one situation: the position is solved once per spec with both
                 // fighters set so (idle, nothing in the air; power = ticks left or -1)
@@ -2169,6 +2199,7 @@ fn main() {
                                 _ => {}
                             }
                         }
+                        st.log_out().expect("cannot write the store");
                         tally.0 += same;
                         tally.1 += other;
                         tally.4 += held_same;
@@ -2183,13 +2214,27 @@ fn main() {
                 let rows = run(full, max);
                 let checked = if check > 0 && !full { Some(run(true, check)) } else { None };
                 let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked });
-                let mut f = out.lock().unwrap();
-                let _ = writeln!(f, "{line}");
-                let _ = f.flush();
+                // the text is made before the lock is taken, and written in one go: written piece
+                // by piece under it, this line held up every other thread
+                let mut text = line.to_string();
+                text.push('\n');
+                let _ = out.lock().unwrap().write_all(text.as_bytes());
                 }
-            });
-        }
-    });
+            }
+        };
+        let work = &work;
+        std::thread::scope(|scope| {
+            for at in 0..threads + feeders {
+                let feeds = at < feeders;
+                scope.spawn(move || {
+                    if feeds {
+                        slow_core(feeder_qos);
+                    }
+                    work(feeds || feeders == 0)
+                });
+            }
+        });
+    }
     let _ = order;
     #[cfg(feature = "gpu")]
     if let Some(p) = &pool {
