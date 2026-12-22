@@ -1,7 +1,7 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25;
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `b1`: two at once (`WaveHow::both`);
 //!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one; `@250000l`: so many
 //!          new lines a move, however long they take.
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
@@ -43,7 +43,7 @@ fn main() {
     let most: Vec<u32> = a[5..].iter().map(|w| w.split_once('@').and_then(|(_, v)| v.strip_suffix('l')).map_or(u32::MAX, |v| v.parse().expect("lines"))).collect();
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.strip_prefix('w') {
         Some(_) => {
-            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 0), share: set(w, 's', 5) as f32 / 100.0, ..WaveHow::with_room(rooms[0]) };
+            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 0), both: set(w, 'b', 0) != 0, share: set(w, 's', 5) as f32 / 100.0, ..WaveHow::with_room(rooms[0]) };
             Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
         }
         None => {
