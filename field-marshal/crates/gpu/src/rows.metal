@@ -402,6 +402,40 @@ struct Asked {                      // what a last tick is waiting for
     int shift;                      // what to add to the worth there
     uint slot;                      // its stand
 };
+// The plan that a floor (side 0) or a ceiling (side 1) of a game rests on: bodies and how often, in 255ths, rounded up.
+// n: how many; 255: more than there is room for.
+#define PLAN 7
+struct GPlan {
+    uchar n[2], body[2][PLAN], odds[2][PLAN];
+};
+#ifdef PLANS
+#define PLAN_ARG , device GPlan* plans [[buffer(23)]]
+#define PLAN_TO , device GPlan& plan
+#define PLAN_GIVE(x) , plans[x]
+#define PLAN_ON , plan
+// (from: 0 to add up to 1)
+inline void plan_put(device GPlan& to, int z, int k, thread const uchar* body, thread const float* odds, float all) {
+    uchar b[PLAN]; float o[PLAN]; int n = 0;
+    for (int r = 0; r < k; r++) {
+        if (!(odds[r] > 0)) continue;
+        int at = 0;
+        while (at < n && b[at] != body[r]) at++;
+        if (at == PLAN) { to.n[z] = 255; return; }
+        if (at == n) { b[n] = body[r]; o[n++] = 0; }
+        o[at] += odds[r];
+    }
+    to.n[z] = (uchar)n;
+    for (int r = 0; r < n; r++) { to.body[z][r] = b[r]; to.odds[z][r] = (uchar)min(255.0f, ceil(o[r] / all * 255.0f + 0.001f)); }
+}
+inline void plan_one(device GPlan& to, int z, uchar body) {
+    to.n[z] = 1; to.body[z][0] = body; to.odds[z][0] = 255;
+}
+#else
+#define PLAN_ARG
+#define PLAN_TO
+#define PLAN_GIVE(x)
+#define PLAN_ON
+#endif
 #ifndef SMALL
 #define SMALL 40                    // turns a side of a mix that is laid out whole
 #endif
@@ -768,7 +802,7 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
                       device Known* known [[buffer(14)]],
                       device Wave& n [[buffer(15)]],
                       device const uint* plain [[buffer(17)]],
-                      uint id [[thread_position_in_grid]]) {
+                      uint id [[thread_position_in_grid]] PLAN_ARG) {
     if (id >= min(atomic_load_explicit(&n.n_new, memory_order_relaxed), n.cap_new)) return;
     GReady o = fresh[id].g;
     thread const GReady* g = &o;
@@ -784,6 +818,7 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
     const ulong rows = P.odd_ours(), cols = P.odd_theirs(), ok0 = P.bodies(0, o.can[0]), ok1 = P.bodies(1, o.can[1]);
     const bool gun0 = (o.can[0] & CAN_SHOOT) != 0, gun1 = (o.can[1] & CAN_SHOOT) != 0;
     int i = 0, was = -1;
+    uchar best0 = 0, best1 = 0;
     for (int go = 0; go < GOES; go++) {
         GTurn t = ours[i];
         const uint a = t.body, hits = t.shot < 0 ? 0 : mask_of(t);
@@ -805,7 +840,7 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
                 if (c < v) { v = c; j = k; }
             }
         }
-        lo = max(lo, v);
+        if (v > lo) { lo = v; best0 = (uchar)a; }
         if (lo == hi) break;
         was = i;
         GTurn u = theirs[j];
@@ -828,10 +863,14 @@ kernel void wave_sure(device const GTurn* turns [[buffer(9)]],
                 if (c > v) { v = c; i = k; }
             }
         }
-        hi = min(hi, v);
+        if (v < hi) { hi = v; best1 = (uchar)b; }
         if (lo == hi || i == was) break;
     }
     device Known& t = known[fresh[id].game];
+#ifdef PLANS
+    plan_one(plans[fresh[id].game], 0, best0);
+    plan_one(plans[fresh[id].game], 1, best1);
+#endif
     // (odd: the CPU's)
     if (!odd) {
         t.lo = lo - fresh[id].shift;
@@ -853,8 +892,10 @@ inline float mix_up(float s, float w, int k, float low) {
 // The simplex of `games.metal` that keeps only the turns in use (`by_few`): I, J and the inverse of the cells between
 // them; a step reads the rows and columns in use. 32 lanes: each looks at every 32nd turn.
 // 0 done, 1 more turns in use than there is room for
+// (what they rest on: turns and how much of each)
+template <int K> struct Mixes { int k = 0; ushort I[K], J[K]; float x[K], y[K], sx, sy; };
 template <int K, typename C>
-inline int few(thread const C& a, int m, int n, float low, float top, float nudge, float from, uint lane, thread float2& out) {
+inline int few(thread const C& a, int m, int n, float low, float top, float nudge, float from, uint lane, thread float2& out, thread Mixes<K>& mix) {
     const float scale = top > low ? 1.0f / (top - low) : 1.0f;
     #define FCELL(i, j) fma(a.at(i, j) - low, scale, 1.0f)
     #define LIMIT(i) (1.0f + nudge * fract((i) * 0.6180340f + from))
@@ -968,6 +1009,10 @@ inline int few(thread const C& a, int m, int n, float low, float top, float nudg
     lo = simd_min(lo);
     hi = simd_max(hi);
     out = float2(mix_down(lo, sx, kx, low), mix_up(hi, sy, ky, low));
+#ifdef PLANS
+    mix.k = k; mix.sx = sx; mix.sy = sy;
+    for (int r = 0; r < k; r++) { mix.I[r] = I[r]; mix.J[r] = J[r]; mix.x[r] = pay[r]; mix.y[r] = have[r]; }
+#endif
     return full ? 1 : 0;
 }
 
@@ -998,7 +1043,7 @@ constant int TINY = 8;
 #define WGOES 99
 #endif
 template <int K, typename C>
-inline int few_alone(thread const C& a, int m, int n, float low, float top, float nudge, float from, thread float2& out) {
+inline int few_alone(thread const C& a, int m, int n, float low, float top, float nudge, float from, thread float2& out, thread Mixes<K>& mix) {
     const float scale = top > low ? 1.0f / (top - low) : 1.0f;
     float inv[K * K];
     ushort I[K], J[K];
@@ -1094,9 +1139,18 @@ inline int few_alone(thread const C& a, int m, int n, float low, float top, floa
     for (int j = 0; j < n; j++) { float v = 0; for (int r = 0; r < k; r++) v = fma(pay[r], a.at(I[r], j) - low, v); lo = min(lo, v); }
     for (int i = 0; i < m; i++) { float v = 0; for (int r = 0; r < k; r++) v = fma(have[r], a.at(i, J[r]) - low, v); hi = max(hi, v); }
     out = float2(mix_down(lo, sx, kx, low), mix_up(hi, sy, ky, low));
+#ifdef PLANS
+    mix.k = k; mix.sx = sx; mix.sy = sy;
+    for (int r = 0; r < k; r++) { mix.I[r] = I[r]; mix.J[r] = J[r]; mix.x[r] = pay[r]; mix.y[r] = have[r]; }
+#endif
     return full ? 1 : 0;
 }
 
+struct Flat {
+    threadgroup const short* c;
+    int n;
+    inline int at(int i, int j) const thread { return c[i * n + j]; }
+};
 template <int S> struct Whole {
     threadgroup const short* c;
     inline int at(int i, int j) const thread { return c[i * S + j]; }
@@ -1162,22 +1216,24 @@ template <typename A> inline void needless(thread const A& a, threadgroup uchar*
     }
 }
 // what one turn is sure of, and the least and the most there is
-template <typename A> inline void sure_of(thread const A& a, int m, int n, uint lane, thread float& lo, thread float& hi, thread float& least, thread float& top) {
+template <typename A> inline void sure_of(thread const A& a, int m, int n, uint lane, thread float& lo, thread float& hi, thread float& least, thread float& top, thread int2& at) {
     for (int i = (int)lane; i < m; i += 32) {
         float v = INFINITY;
         for (int j = 0; j < n; j++) v = min(v, (float)a.at(i, j));
-        lo = max(lo, v);
+        if (v > lo) { lo = v; at.x = i; }
         least = min(least, v);
     }
     for (int j = (int)lane; j < n; j += 32) {
         float v = -INFINITY;
         for (int i = 0; i < m; i++) v = max(v, (float)a.at(i, j));
-        hi = min(hi, v);
+        if (v < hi) { hi = v; at.y = j; }
         top = max(top, v);
     }
-    lo = simd_max(lo);
+    const float l = simd_max(lo), h = simd_min(hi);
+    at = int2(simd_min(lo == l ? at.x : 1000), simd_min(hi == h ? at.y : 1000));
+    lo = l;
     least = simd_min(least);
-    hi = simd_min(hi);
+    hi = h;
     top = simd_max(top);
 }
 // (a tiny difference between the turns' limits keeps the steps from going round; with another one what went wrong mostly
@@ -1191,14 +1247,29 @@ inline void mix_put(float2 v, int shift, device Known& to) {
     to.lo = max(to.lo, v.x);
     to.hi = min(to.hi, v.y);
 }
-template <typename A> inline void mix_of(thread const A& a, int m, int n, int shift, device Known& to, uint lane) {
+template <typename A> inline void mix_of(thread const Rest<A>& a, int m, int n, int shift, device Known& to, uint lane, threadgroup const uchar* on0, threadgroup const uchar* on1 PLAN_TO) {
     float lo = -INFINITY, hi = INFINITY, least = INFINITY, top = -INFINITY;
-    sure_of(a, m, n, lane, lo, hi, least, top);
+    int2 at = 1000;
+    sure_of(a, m, n, lane, lo, hi, least, top, at);
+#ifdef PLANS
+    if (lane == 0) {
+        plan_one(plan, 0, on0[a.rows[at.x]]);
+        plan_one(plan, 1, on1[a.cols[at.y]]);
+    }
+#endif
     const float nudges[4] = {NUDGES};
     float2 v = float2(lo, hi);
     for (int go = 0; go < 4 && !(v.y - v.x <= 1e-3f); go++) {
         float2 u;
-        few<16>(a, m, n, least, top, nudges[go], 0.1f + 0.37f * go, lane, u);
+        Mixes<16> mix;
+        few<16>(a, m, n, least, top, nudges[go], 0.1f + 0.37f * go, lane, u, mix);
+#ifdef PLANS
+        if (lane == 0) {
+            uchar body[16];
+            if (u.x > v.x) { for (int r = 0; r < mix.k; r++) body[r] = on0[a.rows[mix.I[r]]]; plan_put(plan, 0, mix.k, body, mix.x, mix.sx); }
+            if (u.y < v.y) { for (int r = 0; r < mix.k; r++) body[r] = on1[a.cols[mix.J[r]]]; plan_put(plan, 1, mix.k, body, mix.y, mix.sy); }
+        }
+#endif
         // (each bound holds on its own)
         v = float2(max(v.x, u.x), min(v.y, u.y));
     }
@@ -1211,14 +1282,21 @@ struct GTiny {
     int shift;
     ushort m, n;
     short c[TINY * TINY];
+    uchar on[2][TINY];              // the bodies
 };
-template <typename A> inline void rest_of(thread const Rest<A>& a, int m, int n, int shift, uint game, device Known* known, device GTiny* tiny, device atomic_uint* n_tiny, uint lane) {
+template <typename A> inline void rest_of(thread const Rest<A>& a, int m, int n, int shift, uint game, device Known* known, device GTiny* tiny, device atomic_uint* n_tiny, uint lane, threadgroup const uchar* on0, threadgroup const uchar* on1 PLAN_TO) {
     if (m > TINY || n > TINY) {
-        mix_of(a, m, n, shift, known[game], lane);
+        mix_of(a, m, n, shift, known[game], lane, on0, on1 PLAN_ON);
         return;
     }
     if (m * n == 1) {
-        if (lane == 0) mix_put(float2(a.at(0, 0)), shift, known[game]);
+        if (lane == 0) {
+            mix_put(float2(a.at(0, 0)), shift, known[game]);
+#ifdef PLANS
+            plan_one(plan, 0, on0[a.rows[0]]);
+            plan_one(plan, 1, on1[a.cols[0]]);
+#endif
+        }
         return;
     }
     uint q = 0;
@@ -1227,6 +1305,8 @@ template <typename A> inline void rest_of(thread const Rest<A>& a, int m, int n,
     device GTiny& to = tiny[q];
     for (int c = (int)lane; c < m * n; c += 32) to.c[c] = (short)a.at(c / n, c % n);
     if (lane == 0) {
+        for (int i = 0; i < m; i++) to.on[0][i] = on0[a.rows[i]];
+        for (int i = 0; i < n; i++) to.on[1][i] = on1[a.cols[i]];
         to.game = game;
         to.shift = shift;
         to.m = (ushort)m;
@@ -1241,12 +1321,12 @@ struct Tiny {
 kernel void wave_tiny(device Known* known [[buffer(14)]],
                       device const Wave& n [[buffer(15)]],
                       device const GTiny* tiny [[buffer(20)]],
-                      uint id [[thread_position_in_grid]]) {
+                      uint id [[thread_position_in_grid]] PLAN_ARG) {
     if (id >= atomic_load_explicit(&n.n_tiny, memory_order_relaxed)) return;
     device const GTiny& t = tiny[id];
     short c[TINY * TINY];
     const int m = t.m, nn = t.n;
-    int least = 1000, top = -1000, lo = -1000, hi = 1000;
+    int least = 1000, top = -1000, lo = -1000, hi = 1000, at0 = 0, at1 = 0;
     for (int i = 0; i < m; i++) {
         int v = 1000;
         for (int j = 0; j < nn; j++) {
@@ -1255,20 +1335,30 @@ kernel void wave_tiny(device Known* known [[buffer(14)]],
             v = min(v, x);
             top = max(top, x);
         }
-        lo = max(lo, v);
+        if (v > lo) { lo = v; at0 = i; }
         least = min(least, v);
     }
     for (int j = 0; j < nn; j++) {
         int v = -1000;
         for (int i = 0; i < m; i++) v = max(v, (int)c[i * nn + j]);
-        hi = min(hi, v);
+        if (v < hi) { hi = v; at1 = j; }
     }
     const Tiny a{c, nn};
+#ifdef PLANS
+    plan_one(plans[t.game], 0, t.on[0][at0]);
+    plan_one(plans[t.game], 1, t.on[1][at1]);
+#endif
     const float nudges[4] = {NUDGES};
     float2 v = float2(lo, hi);
     for (int go = 0; go < 4 && !(v.y - v.x <= 1e-3f); go++) {
         float2 u;
-        few_alone<TINY>(a, m, nn, least, top, nudges[go], 0.1f + 0.37f * go, u);
+        Mixes<TINY> mix;
+        few_alone<TINY>(a, m, nn, least, top, nudges[go], 0.1f + 0.37f * go, u, mix);
+#ifdef PLANS
+        uchar body[TINY];
+        if (u.x > v.x) { for (int r = 0; r < mix.k; r++) body[r] = t.on[0][mix.I[r]]; plan_put(plans[t.game], 0, mix.k, body, mix.x, mix.sx); }
+        if (u.y < v.y) { for (int r = 0; r < mix.k; r++) body[r] = t.on[1][mix.J[r]]; plan_put(plans[t.game], 1, mix.k, body, mix.y, mix.sy); }
+#endif
         v = float2(max(v.x, u.x), min(v.y, u.y));
     }
     mix_put(v, t.shift, known[t.game]);
@@ -1284,7 +1374,7 @@ kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
                      device const uint* plain [[buffer(17)]],
                      device GTiny* tiny [[buffer(20)]],
                      uint id [[threadgroup_position_in_grid]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+                     uint lane [[thread_index_in_simdgroup]] PLAN_ARG) {
     threadgroup short C[SMALL * SMALL];
     threadgroup short2 u[2][BODS];
     threadgroup uint hit[2][SMALL];
@@ -1337,7 +1427,7 @@ kernel void wave_mix(device const GTurn* turns [[buffer(9)]],
     if (simd_any(bad)) return;
     const Whole<SMALL> A{C};
     needless(A, of[0], of[1], sum, k, lane);
-    rest_of(Rest<Whole<SMALL>>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane);
+    rest_of(Rest<Whole<SMALL>>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane, on[0], on[1] PLAN_GIVE(w.game));
 }
 
 kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
@@ -1348,8 +1438,14 @@ kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
                      device const uint* plain [[buffer(17)]],
                      device GTiny* tiny [[buffer(20)]],
                      uint id [[threadgroup_position_in_grid]],
-                     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup Table T;
+                     uint lane [[thread_index_in_simdgroup]] PLAN_ARG) {
+    // (the table itself when it fits, else what each cell comes from)
+    threadgroup ulong room[(sizeof(Table) + 7) / 8];
+    threadgroup Table& T = *(threadgroup Table*)room;
+    threadgroup short* C = (threadgroup short*)room;
+    threadgroup short2 u[2][BODS];
+    threadgroup uint hit[2][TURNS];
+    threadgroup uchar on[2][TURNS];
     threadgroup uchar of[2][TURNS];
     threadgroup int4 sum[TURNS];
     device const GOpen& w = open[id];
@@ -1360,7 +1456,7 @@ kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
     int nt[2];
     bool bad = false;
     for (int z = 0; z < 2; z++) {
-        for (int k = (int)lane; k < (z == 0 ? o.nb0 : o.nb1); k += 32) T.u[z][k] = plain_worth(g, P.one(z, k), z, bad);
+        for (int k = (int)lane; k < (z == 0 ? o.nb0 : o.nb1); k += 32) u[z][k] = plain_worth(g, P.one(z, k), z, bad);
         device const GTurn* l = turns + o.turns[z];
         const ulong ok = z == 0 ? ok0 : ok1;
         const int all = (o.can[z] & CAN_SHOOT) != 0 ? o.nt[z] : z == 0 ? o.nb0 : o.nb1;
@@ -1370,8 +1466,9 @@ kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
             if (((ok >> body) & 1) == 0) continue;
             if (c < TURNS && (c & 31) == (int)lane) {
                 GTurn t = l[i];
-                T.hit[z][c] = t.shot < 0 ? 0 : mask_of(t);
-                T.on[z][c] = (uchar)body;
+                hit[z][c] = t.shot < 0 ? 0 : mask_of(t);
+                on[z][c] = (uchar)body;
+                of[z][c] = (uchar)c;
             }
             c++;
         }
@@ -1379,6 +1476,45 @@ kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
     }
     const int m = nt[0], n = nt[1];
     if (m > TURNS || n > TURNS) return;
+    int k[2] = {m, n};
+#if defined(HALT) && HALT == 15
+    return;
+#endif
+    if (m * n * 2 <= (int)sizeof(Table)) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        device const uint2* e = ends + o.ends;
+        int was = -1;
+        ulong odd = 0;
+        for (int c = (int)lane; c < m * n; c += 32) {
+            const int i = c / n, j = c - i * n, a = on[0][i], b = on[1][j];
+            const uint h0 = a < 32 ? (hit[1][j] >> a) & 1 : 0, h1 = b < 32 ? (hit[0][i] >> b) & 1 : 0;
+            if (a != was) { odd = P.odd(a); was = a; }
+            int v;
+            if (((odd >> b) & 1) == 0) v = u[0][a][h0] - u[1][b][h1];
+            else {
+                const uint2 q = e[a * o.nb1 + b];
+                const int us = left_of(g, q.x, q.y, 0, bad), them = left_of(g, q.y, q.x, 1, bad);
+                v = worth_of(us - (h0 != 0 ? g->hurt[(q.y & E_POWER) != 0 ? 1 : 0] : 0), g->win) - worth_of(them - (h1 != 0 ? g->hurt[(q.x & E_POWER) != 0 ? 1 : 0] : 0), g->win);
+            }
+            C[c] = (short)v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_any(bad)) return;
+#if defined(HALT) && HALT == 13
+        return;
+#endif
+        const Flat A{C, n};
+        needless(A, of[0], of[1], sum, k, lane, WGOES);
+#if defined(HALT) && HALT == 14
+        return;
+#endif
+        rest_of(Rest<Flat>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane, on[0], on[1] PLAN_GIVE(w.game));
+        return;
+    }
+    for (int z = 0; z < 2; z++) {
+        for (int k = (int)lane; k < BODS; k += 32) T.u[z][k] = u[z][k];
+        for (int k = (int)lane; k < TURNS; k += 32) { T.hit[z][k] = hit[z][k]; T.on[z][k] = on[z][k]; }
+    }
     uchar2 mine[ODDS / 32];
     int c = 0, has = 0;
     ulong rows = P.odd_ours();
@@ -1409,9 +1545,6 @@ kernel void wave_wide(device const GTurn* turns [[buffer(9)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_any(bad)) return;
     const Laid A{&T};
-    for (int i = (int)lane; i < max(m, n); i += 32) of[0][i] = of[1][i] = (uchar)i;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    int k[2] = {m, n};
     needless(A, of[0], of[1], sum, k, lane, WGOES);
-    rest_of(Rest<Laid>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane);
+    rest_of(Rest<Laid>{A, of[0], of[1]}, k[0], k[1], w.shift, w.game, known, tiny, &count.n_tiny, lane, T.on[0], T.on[1] PLAN_GIVE(w.game));
 }
