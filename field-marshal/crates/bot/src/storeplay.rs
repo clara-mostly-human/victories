@@ -31,7 +31,7 @@ use victris_engine::{Engine, State};
 
 /// The solver of `src/bin/grow3.rs`, as it is there (see `build.rs`).
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
-mod solver {
+pub mod solver {
     include!(concat!(env!("OUT_DIR"), "/grow3_solver.rs"));
 
     /// What the solves of one process share: per map its rules, for all maps the tables.
@@ -219,6 +219,16 @@ mod solver {
                 }
             }
             Some(true)
+        }
+
+        /// What `t` gives up over `d` ticks against best play (after `solve` to `d`, its worth `v`).
+        pub fn gives_up(&mut self, d: u32, t: RawTurn, v: f64) -> Option<f64> {
+            self.c.depth = d;
+            gives_up(&mut self.c, &self.s, d, t, v)
+        }
+
+        pub fn stopped(&self) -> bool {
+            self.c.stop
         }
 
         /// The answers found on the way, for a store: fingerprint and answer.
