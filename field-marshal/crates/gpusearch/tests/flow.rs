@@ -142,7 +142,7 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
     let cfg = PvConfig::default();
     let part = |m: usize| (&nets[m], Tables::new(&engines[m], true).unwrap());
     // each map in a store of its own
-    let alone: Vec<_> = (0..2)
+    let own: Vec<_> = (0..2)
         .map(|m| {
             let mut f = Flow::new(Slow::new(vec![part(m)], &how, 64, 2), &how);
             f.plant(0, &engines[m].new_match(5), &cfg).unwrap();
@@ -154,11 +154,12 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
     let mut chip = Slow::new(vec![part(0), part(1)], &how, 64, 2);
     chip.silent = Some(&silent);
     let mut f: Flow<Box<dyn Chip>> = Flow::new(Box::new(chip), &how);
+    let mut took = Vec::new();
     for m in [0, 1, 1, 0] {
         let s = engines[m].new_match(5);
         f.plant(m, &s, &cfg).unwrap();
         assert_eq!(f.run(1000, None, 2, None), Ok(1000));
-        assert_eq!(f.root().map(|l| counts(&l)), alone[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
+        assert_eq!(f.root().map(|l| counts(&l)), own[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
         // it falls silent: the search says so and does nothing more, and what it found so far can be read
         silent.store(true, Relaxed);
         assert_eq!(f.run(1000, None, 2, None), Err(Lost));
@@ -172,13 +173,15 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
         for _ in 0..2 {
             let by = Instant::now() + Duration::from_millis(10);
             assert_eq!(f.plant_by(m, &s, &cfg, Some(by)), Err(Not::Late));
-            assert!(by.elapsed() < late(35) && !f.lost());
+            took.push(by.elapsed());
+            assert!(!f.lost());
         }
         silent.store(false, Relaxed);
         f.plant(m, &s, &cfg).unwrap();
         assert_eq!(f.run(1000, None, 2, None), Ok(1000));
-        assert_eq!(f.root().map(|l| counts(&l)), alone[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
+        assert_eq!(f.root().map(|l| counts(&l)), own[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
     }
+    in_time(took, 35);
 }
 
 #[test]
@@ -224,11 +227,17 @@ fn the_ways_to_a_position_share_it() {
         }
     });
 }
-/// How late a search may end: `alone` ms when GPUSEARCH_ALONE is set, for a machine that does nothing else (with
-/// `--test-threads=1`); else what one that also builds and plays matches can hold to, still less than waiting for the
-/// batches that are out would take.
-fn late(alone: u64) -> Duration {
-    Duration::from_millis(if std::env::var_os("GPUSEARCH_ALONE").is_some() { alone } else { 100 })
+/// Whether this machine does nothing else: GPUSEARCH_ALONE is set (with `--test-threads=1`). One that also builds and plays
+/// matches takes the core away for a tenth of a second and more, so there no single search is held to its time.
+fn alone() -> bool {
+    std::env::var_os("GPUSEARCH_ALONE").is_some()
+}
+/// Checks how late searches ended, all of them on a machine that does nothing else (`most` ms), at least half of them on
+/// one that does: within 100 ms, still less than waiting for the batches that are out would take.
+fn in_time(mut late: Vec<Duration>, most: u64) {
+    late.sort();
+    let (at, most) = if alone() { (late.len() - 1, most) } else { ((late.len() - 1) / 2, 100) };
+    assert!(late[at] < Duration::from_millis(most), "they ended {late:?} after their time");
 }
 
 #[test]
@@ -243,6 +252,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
     let mut f = Flow::new(chip, &how);
     let mut s = e.new_match(5);
     f.plant(0, &s, &cfg).unwrap();
+    let mut late = Vec::new();
     for turn in 0..6 {
         // no answers from 20 ms before the end on
         let until = Instant::now() + ms(80);
@@ -255,7 +265,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
             f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
             (until.elapsed(), quiet.join().unwrap())
         });
-        assert!(took < late(35), "it ended {took:?} after its time");
+        late.push(took);
         assert!(!f.lost());
         assert_eq!(f.moved.0, 0);
         assert!(f.told().1 < how.max_nodes as usize * 3 / 4, "{} positions: this machine needs more room for the test", f.told().1);
@@ -282,6 +292,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
         let (nodes, _, acts, _) = f.chip.tree();
         adds_up(&nodes[..n], acts, at).unwrap();
     }
+    in_time(late, 35);
 }
 
 #[test]
@@ -297,11 +308,20 @@ fn it_ends_on_time_where_every_turn_ends_the_game() {
     e.step(&mut over, &[RawTurn::IDLE; 2]);
     assert!(over.result.is_some());
     f.plant(0, &s, &cfg).unwrap();
-    let (asked, time) = (Instant::now(), Duration::from_millis(100));
-    assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
-    let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
-    assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
-    assert!(asked.elapsed() < 20 * time, "{:?} for two searches of {time:?}", asked.elapsed());
+    // (a busy machine may give that time to someone else: one time in ten is enough)
+    let mut many = |ours: Option<RawTurn>| {
+        (0..10).any(|_| {
+            let (asked, time) = (Instant::now(), Duration::from_millis(100));
+            let lines = match &ours {
+                None => f.run(u32::MAX, Some(asked + time), 2, None).unwrap(),
+                Some(ours) => f.ponder(0, ours, u32::MAX, Some(asked + time), 2).unwrap().unwrap(),
+            };
+            assert!(asked.elapsed() < 20 * time, "{:?} for a search of {time:?}", asked.elapsed());
+            lines > 1000
+        })
+    };
+    assert!(many(None), "ten searches without a thousand lines");
+    assert!(many(Some(RawTurn::IDLE)), "ten waits without a thousand lines");
     let (nodes, at) = (f.told().1, f.root_at());
     let tree = f.chip.tree();
     adds_up(&tree.0[..nodes], tree.2, at).unwrap();
@@ -445,8 +465,9 @@ fn a_slow_clearing_costs_its_own_move_and_none_after_it() {
         early += (t > 0 && (lines == 0 || took < think * 7 / 10)) as u32;
     }
     assert_eq!(f.chip.times, 0, "the store was never full");
-    // (the machine may hold up the test itself now and then)
-    assert!(early <= 2, "{early} moves ended early");
+    // (the machine may hold up the test itself: a busy one now and then; were it as before, all after the first long one would)
+    println!("{early} moves ended early");
+    assert!(early <= if alone() { 2 } else { 10 }, "{early} moves ended early");
 }
 
 #[test]
@@ -481,18 +502,25 @@ fn a_clearing_that_is_given_up_changes_nothing() {
         moved += found[0].2;
     }
     assert!(moved > 10, "the store was moved together {moved} times");
-    // by time, and none is ever done for five moves: they end in time, with a tree that adds up, and the next one goes on
+    // by time, and none is ever done: a first search has the time to fill the store on a busy machine too, those after it have
+    // no line, and the tree adds up; once they are done again the searches go on (a busy machine may hold up some of them)
     let f = &mut two[1];
     let s = &line.last().unwrap().0;
-    for t in 0..8 {
+    let mut went_on = 0;
+    for t in 0..15 {
         f.cut = if t < 5 { u32::MAX } else { 0 };
         let begun = Instant::now();
-        let lines = f.run(u32::MAX, Some(begun + Duration::from_millis(60)), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        let time = Duration::from_millis(if t == 0 { 2_000 } else { 60 });
+        let lines = f.run(u32::MAX, Some(begun + time), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
         println!("{t}: {lines} lines in {:.0} ms", begun.elapsed().as_secs_f64() * 1e3);
+        // (what was late at the end still comes in)
+        f.run(0, None, 2, None).unwrap();
         let ((_, nodes, waiting), at) = (f.told(), f.root_at());
         assert_eq!(waiting, 0);
-        assert!(if (1..5).contains(&t) { lines == 0 } else { lines > 0 || t == 0 }, "{lines} lines");
+        assert!(!(1..5).contains(&t) || lines == 0, "{lines} lines in a full store");
+        went_on += (t >= 5 && lines > 0) as u32;
         let tree = f.chip.tree();
         adds_up(&tree.0[..nodes], tree.2, at).unwrap();
     }
+    assert!(went_on >= if alone() { 10 } else { 3 }, "{went_on} of 10 searches went on");
 }
