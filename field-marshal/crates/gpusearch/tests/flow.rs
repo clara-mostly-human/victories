@@ -10,8 +10,8 @@ use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::State;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, Lead, Lost, Not, Slow};
-use victris_gpusearch::tree::adds_up;
-use victris_gpusearch::Tables;
+use victris_gpusearch::tree::{adds_up, adds_up_joined};
+use victris_gpusearch::{GPos, Tables};
 
 fn net(map: &str) -> PvNet {
     PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened()
@@ -181,6 +181,78 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
         assert_eq!(f.run(1000, None, 2, None), Ok(1000));
         assert_eq!(f.root().map(|l| counts(&l)), alone[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
     }
+}
+
+#[test]
+fn the_ways_to_a_position_share_it() {
+    // whole games' worth of searches in a store so small that it is moved together again and again
+    std::thread::scope(|t| {
+        for (map, join) in [("arena-21", 1), ("columns-21", 1), ("pillars-21", 1), ("columns-21", 2)] {
+            t.spawn(move || {
+                let (e, net) = (Engine::shipped(map), net(map));
+                let how = FlowHow { most: 64, join, ..FlowHow::with_room(9_000) };
+                let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
+                let cfg = PvConfig::default();
+                let (mut s, mut joined, mut moved, mut kept) = (e.new_match(7), 0, 0, 0);
+                f.plant(0, &s, &cfg).unwrap();
+                for turn in 0..60 {
+                    assert_eq!(f.run(1500, None, 1 + turn % 3, None), Ok(1500), "{map} turn {turn}");
+                    let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
+                    if turn % 2 == 0 {
+                        assert!(f.ponder(turn / 2 % 2, &best[turn / 2 % 2], 700, None, 2).unwrap().unwrap() > 0);
+                    }
+                    let (told, n, waiting) = f.told();
+                    assert!(told.bad == 0 && waiting == 0);
+                    (joined, moved) = (joined.max(told.joined), moved.max(f.moved.0));
+                    let at = f.root_at();
+                    let (nodes, pos, acts, _) = f.chip.tree();
+                    adds_up_joined(&nodes[..n], acts, at).unwrap_or_else(|why| panic!("{map} turn {turn}: {why}"));
+                    // each place that only points leads to a position that goes on alike, and no position is there twice
+                    let mut names = std::collections::HashMap::new();
+                    for i in (0..n).filter(|&i| i != at && nodes[i].q != 0 && nodes[i].result == 0) {
+                        if nodes[i].q == 3 {
+                            let same = nodes[i].same as usize;
+                            assert_eq!(alike(&pos[i]), alike(&pos[same]), "{map} turn {turn}: {i} is not {same}");
+                        } else {
+                            let other = names.insert(alike(&pos[i]), i);
+                            assert!(other.is_none(), "{map} turn {turn}: {i} is there as {other:?} already");
+                        }
+                    }
+                    let old = s;
+                    e.step(&mut s, &best);
+                    if s.result.is_some() {
+                        s = e.new_match(turn as i64);
+                        f.plant(0, &s, &cfg).unwrap();
+                    } else if f.advance_to(&e, &old, &s, &cfg) {
+                        f.aim(&s, &cfg);
+                        kept += 1;
+                    } else {
+                        f.plant(0, &s, &cfg).unwrap();
+                    }
+                }
+                println!("{map}: up to {joined} positions there before in a tree, its store moved together up to {moved} times, {kept} of 60 trees went on");
+                assert!(joined > 500 && moved > 3 && kept > 40, "{map}: {joined} {moved} {kept}");
+            });
+        }
+    });
+}
+/// Everything of a position that counts for what comes after it.
+fn alike(p: &GPos) -> String {
+    let mut p = *p;
+    p.s[p.n_shot as usize..].fill(Default::default());
+    p.a[p.n_area as usize..].fill(Default::default());
+    for i in 0..p.respawn.len() {
+        if p.avail >> i & 1 != 0 {
+            p.respawn[i] = 0;
+        }
+    }
+    for f in &mut p.f {
+        if f.st == 0 {
+            f.st_end = 0;
+        }
+        f.pad = 0;
+    }
+    format!("{p:?}")
 }
 
 /// How late a search may end: `alone` ms when GPUSEARCH_ALONE is set, for a machine that does nothing else (with

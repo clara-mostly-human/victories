@@ -31,7 +31,7 @@ pub struct GNode {
     pub place: u32,
     pub weave: u32,
     pub result: u32,
-    pub salt: u32,
+    pub same: u32,
     pub spare: u32,
 }
 
@@ -57,22 +57,52 @@ pub fn list<'a>(d: &GNode, acts: &'a [GAct], x: usize) -> &'a [GAct] {
 /// Whether every count of the tree under position `at` fits the others: a position's lines are its
 /// turns' lines, and the lines under it are no more than those. Err: the first that does not fit.
 pub fn adds_up(nodes: &[GNode], acts: &[GAct], at: usize) -> Result<(), String> {
+    whole(nodes, acts, at, false)
+}
+/// The same where the ways to a position share it (`FlowHow::join`): it may have more lines than the one before it, which
+/// came by ways that are gone.
+pub fn adds_up_joined(nodes: &[GNode], acts: &[GAct], at: usize) -> Result<(), String> {
+    whole(nodes, acts, at, true)
+}
+fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), String> {
     const SEEN: u32 = 2;
+    const SAME: u32 = 3;
     let mut under = vec![0u32; nodes.len()];
+    // what lies under the root: a position comes after the one it was made from, but for those that other ways lead to as
+    // well (`FlowHow::join`), so once through is not always enough
     let mut lives = vec![false; nodes.len()];
-    for (i, d) in nodes.iter().enumerate().skip(at) {
-        lives[i] = i == at || d.parent != NONE && d.parent as usize >= at && lives[d.parent as usize];
-        if !lives[i] {
+    lives[at] = true;
+    loop {
+        let mut more = false;
+        for (i, d) in nodes.iter().enumerate() {
+            if i == at || lives[i] || d.parent == NONE || !lives[d.parent as usize] {
+                continue;
+            }
+            (lives[i], more) = (true, true);
+            if d.q == SAME {
+                let t = d.same as usize;
+                if nodes[t].q == SAME || nodes[t].q == 0 {
+                    return Err(format!("position {i}: the same as {t}, which is none"));
+                }
+                lives[t] = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    for (i, d) in nodes.iter().enumerate() {
+        if !lives[i] || d.q == SAME {
             continue;
         }
-        if d.q != SEEN && i > at {
+        if d.q != SEEN && i != at {
             // (worked out ahead: no line has been to it yet)
             if d.n > 0 {
                 return Err(format!("position {i}: {} lines, state {}", d.n, d.q));
             }
             continue;
         }
-        if i > at {
+        if i != at && !joined {
             under[d.parent as usize] += 1 + d.n;
         }
         if d.result != 0 {

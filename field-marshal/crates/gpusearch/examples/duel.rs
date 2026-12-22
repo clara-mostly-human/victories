@@ -4,7 +4,7 @@
 //! SETTING: LINES              one line at a time (`pvsearch::Search::iterate`)
 //!          bLINES,UNDER_WAY   in batches as the bot does without `tree_pv_flow`, a line under way counting turn by turn
 //!          pLINES,UNDER_WAY   the same with `tree_pv_flight_pairs`
-//!          fLINES,WAITING,OUT,ASKED,POSITIONS[,LEAST,C,GROW]   `tree_pv_flow`: a batch is back once it was asked after ASKED times (8
+//!          fLINES,WAITING,OUT,ASKED,POSITIONS[,LEAST,C,GROW,JOIN]   `tree_pv_flow`: a batch is back once it was asked after ASKED times (8
 //!                             walks each; 60 is the time a batch takes on the M4), a store of POSITIONS
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
 //! swapped, A's points, how much more hp A had left), the score at the end.
@@ -85,7 +85,7 @@ fn main() {
             "b" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, ..Batching::default() }),
             "p" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, by_pair: true, again: true, cap: 1.0, ..Batching::default() }),
             "f" => {
-                let how = FlowHow { most: v[1] as u32, c: v.get(6).copied().unwrap_or(cfg.c), grow: v.get(7).copied().unwrap_or(0.0), ..FlowHow::with_room(v[4] as u32) };
+                let how = FlowHow { most: v[1] as u32, c: v.get(6).copied().unwrap_or(cfg.c), grow: v.get(7).copied().unwrap_or(0.0), join: v.get(8).copied().unwrap_or(0.0) as u32, ..FlowHow::with_room(v[4] as u32) };
                 let mut f = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 1024, v[3] as usize), &how);
                 f.least = v.get(5).copied().unwrap_or(0.0);
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)

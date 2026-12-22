@@ -36,7 +36,10 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let hidden = PV_GUESS_STATS[0].load(Relaxed);
     for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
         let before = counts();
-        let g = play(&Engine::shipped(map), seed, [&with, &with]);
+        // (on one map with all ways to a position sharing it)
+        let joined = Playbook { tree_pv_flow_join: 1, ..with.clone() };
+        let with = if map == "pillars-21" { &joined } else { &with };
+        let g = play(&Engine::shipped(map), seed, [with, with]);
         let after = counts();
         let [searches, kept, lines, waiting, lost] = [0, 1, 2, 3, 4].map(|i| after[i] - before[i]);
         println!("{map}: {} ticks, winner {:?}; {searches} searches, {kept} went on from a kept tree, {lines} lines and {waiting} while waiting", g.ticks, g.winner);

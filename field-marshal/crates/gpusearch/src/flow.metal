@@ -8,12 +8,14 @@ kernel void f_step(TABLES, ASKS, device GPos* pos [[buffer(14)]], device GGot* g
     GAsk a = asks[at];
     if (a.from == NONE) {
         got[at].result = pos[a.id].result;
+        got[at].name = GName{0u, 0u};
         return;
     }
     GPos s = pos[a.from];
     step(c, s, a.code[0], a.code[1]);
     pos[a.id] = s;
     got[at].result = (uint)s.result | (s.flags != 0 ? 256u : 0u);
+    got[at].name = name_of(s);
 }
 kernel void f_read(TABLES, ASKS, NETIN, device const GPos* pos [[buffer(14)]], uint v [[thread_position_in_grid]]) {
     if (v / 2 >= value >> 16) {
