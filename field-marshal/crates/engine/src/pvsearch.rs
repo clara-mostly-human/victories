@@ -128,6 +128,14 @@ impl Act {
     pub fn turn(&self) -> RawTurn {
         RawTurn::unpack(self.code)
     }
+
+    /// The turn as it is packed, and an entry from its parts (for trees kept elsewhere: `victris_gpusearch`).
+    pub fn code(&self) -> u32 {
+        self.code
+    }
+    pub fn of(code: u32, prior: f32, n: u32, w: f32) -> Act {
+        Act { code, prior, n, w }
+    }
 }
 
 struct Node {
@@ -583,6 +591,12 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
     Aims { tiles, corner: cfg.corner }
 }
 
+/// `aims` as its parts: each fighter's tiles, and whether it has the shots past a corner.
+pub fn aims_of(cfg: &PvConfig, root: &State) -> ([Aim; 2], [u8; 2]) {
+    let a = aims(cfg, root);
+    (a.tiles, a.corner)
+}
+
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
 /// each fighter's turns with the network's shares (`even` of them spread evenly).
 fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Aims, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
@@ -634,8 +648,133 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
     acts
 }
 
+/// The copies of `Search::lead`, added to a root's lists.
+pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>; 2]) {
+    let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
+    // where fighter `x` stands after the movement of `turn`, the other standing still
+    let after = |x: usize, turn: &RawTurn| -> [i32; 2] {
+        let mut pair = [RawTurn::IDLE; 2];
+        pair[x] = RawTurn { attack: AttackIn::None, ..*turn };
+        let mut s = *root;
+        e.step(&mut s, &pair);
+        s.fighters[x].pos
+    };
+    let moves = |t: &RawTurn| t.mv != RawTurn::IDLE.mv || t.dash != RawTurn::IDLE.dash;
+    for x in 0..2 {
+        let o = 1 - x;
+        let at = root.fighters[o].pos;
+        // the shots at the other fighter's tile, most searched first
+        let mut shots: Vec<usize> = (0..acts[x].len())
+            .filter(|&i| {
+                let a = &acts[x][i];
+                a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
+            })
+            .collect();
+        if shots.is_empty() {
+            continue;
+        }
+        shots.sort_by_key(|&i| std::cmp::Reverse(acts[x][i].n));
+        shots.truncate(cfg.lead_turns);
+        // the tiles the other fighter can be on after its move, each with the share of its lines that went there
+        let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
+        let theirs = &acts[o];
+        let lines: u32 = theirs.iter().map(|a| a.n).sum();
+        let mut done: Vec<(RawTurn, [i32; 2])> = Vec::new();
+        for a in theirs.iter() {
+            let to = if moves(&a.turn()) {
+                let mv = RawTurn { attack: AttackIn::None, ..a.turn() };
+                match done.iter().find(|d| d.0 == mv) {
+                    Some(d) => d.1,
+                    None => {
+                        let to = after(o, &mv);
+                        done.push((mv, to));
+                        to
+                    }
+                }
+            } else {
+                at
+            };
+            let share = a.n as f32 / lines.max(1) as f32;
+            match aims.iter_mut().find(|t| t.0 == to) {
+                Some(t) => t.1 += share,
+                None => aims.push((to, share)),
+            }
+        }
+        let f = &root.fighters[o];
+        if aims.len() == 1 && f.alive && f.state == FState::Idle {
+            // it cannot move this tick but can before a shot from farther off arrives
+            for dir in 0..8u8 {
+                if !e.map.step_blocked(at, dir) {
+                    aims.push((crate::geom::add(at, crate::geom::DIR_VEC[dir as usize]), 0.0));
+                }
+            }
+            aims[0].1 = 0.0;
+            let even = 1.0 / aims.len() as f32;
+            for t in aims.iter_mut() {
+                t.1 = even;
+            }
+        } else {
+            let (wide, flat) = (cfg.even_root, 1.0 / aims.len() as f32);
+            for t in aims.iter_mut() {
+                t.1 = (1.0 - wide) * t.1 + wide * flat;
+            }
+        }
+        if aims.len() == 1 {
+            continue;
+        }
+        let mut added = false;
+        for i in shots {
+            let a = acts[x][i];
+            let from = if moves(&a.turn()) { after(x, &a.turn()) } else { root.fighters[x].pos };
+            for &(to, share) in &aims[1..] {
+                if to == from {
+                    continue;
+                }
+                let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
+                if acts[x].iter().any(|b| b.turn() == turn) {
+                    continue;
+                }
+                let Some(act) = Act::new(&turn, a.prior * share) else { continue };
+                acts[x].push(act);
+                added = true;
+            }
+        }
+        if added {
+            let total: f32 = acts[x].iter().map(|a| a.prior).sum();
+            for a in acts[x].iter_mut() {
+                a.prior /= total.max(1e-9);
+            }
+        }
+    }
+}
+
+/// `Search::root_earned` for one fighter's turns `acts` at a root that `n` lines ran through.
+pub fn earned(cfg: &PvConfig, n: u32, acts: &[Act]) -> Vec<(RawTurn, f32)> {
+    let (even, wide) = (cfg.even, cfg.even_root);
+    let flat = 1.0 / acts.len().max(1) as f32;
+    // the share this turn would have anywhere but at the root
+    let share = |a: &Act| (1.0 - even) * ((a.prior - wide * flat) / (1.0 - wide).max(1e-6)).max(0.0) + even * flat;
+    let root_n = (n.max(1) as f32).sqrt();
+    let top = (0..acts.len()).max_by_key(|i| acts[*i].n).unwrap_or(0);
+    if acts.is_empty() || acts[top].n == 0 {
+        return acts.iter().map(|a| (a.turn(), 0.0)).collect();
+    }
+    let bound = acts[top].w / acts[top].n as f32 + cfg.c * share(&acts[top]) * root_n / (1.0 + acts[top].n as f32);
+    acts.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if i == top || a.n == 0 {
+                return (a.turn(), a.n as f32);
+            }
+            let gap = bound - a.w / a.n as f32;
+            let earned = if gap > 1e-6 { (cfg.c * share(a) * root_n / gap - 1.0).clamp(0.0, a.n as f32) } else { a.n as f32 };
+            (a.turn(), earned)
+        })
+        .collect()
+}
+
 /// A root's lists made as wide as a root's are: from `even` of the shares spread evenly to `wide`.
-fn widen(acts: &mut [Vec<Act>; 2], even: f32, wide: f32) {
+pub fn widen(acts: &mut [Vec<Act>; 2], even: f32, wide: f32) {
     if (wide - even).abs() > 1e-6 {
         for list in acts.iter_mut() {
             let flat = 1.0 / list.len() as f32;
@@ -947,103 +1086,7 @@ impl<'a> Search<'a> {
             return;
         }
         self.led = self.nodes[0].n.max(1);
-        let e = self.e;
-        let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
-        // where fighter `x` stands after the movement of `turn`, the other standing still
-        let after = |x: usize, turn: &RawTurn| -> [i32; 2] {
-            let mut pair = [RawTurn::IDLE; 2];
-            pair[x] = RawTurn { attack: AttackIn::None, ..*turn };
-            let mut s = *root;
-            e.step(&mut s, &pair);
-            s.fighters[x].pos
-        };
-        let moves = |t: &RawTurn| t.mv != RawTurn::IDLE.mv || t.dash != RawTurn::IDLE.dash;
-        for x in 0..2 {
-            let o = 1 - x;
-            let at = root.fighters[o].pos;
-            // the shots at the other fighter's tile, most searched first
-            let mut shots: Vec<usize> = (0..self.nodes[0].acts[x].len())
-                .filter(|&i| {
-                    let a = &self.nodes[0].acts[x][i];
-                    a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
-                })
-                .collect();
-            if shots.is_empty() {
-                continue;
-            }
-            shots.sort_by_key(|&i| std::cmp::Reverse(self.nodes[0].acts[x][i].n));
-            shots.truncate(self.cfg.lead_turns);
-            // the tiles the other fighter can be on after its move, each with the share of its lines that went there
-            let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
-            let theirs = &self.nodes[0].acts[o];
-            let lines: u32 = theirs.iter().map(|a| a.n).sum();
-            let mut done: Vec<(RawTurn, [i32; 2])> = Vec::new();
-            for a in theirs.iter() {
-                let to = if moves(&a.turn()) {
-                    let mv = RawTurn { attack: AttackIn::None, ..a.turn() };
-                    match done.iter().find(|d| d.0 == mv) {
-                        Some(d) => d.1,
-                        None => {
-                            let to = after(o, &mv);
-                            done.push((mv, to));
-                            to
-                        }
-                    }
-                } else {
-                    at
-                };
-                let share = a.n as f32 / lines.max(1) as f32;
-                match aims.iter_mut().find(|t| t.0 == to) {
-                    Some(t) => t.1 += share,
-                    None => aims.push((to, share)),
-                }
-            }
-            let f = &root.fighters[o];
-            if aims.len() == 1 && f.alive && f.state == FState::Idle {
-                // it cannot move this tick but can before a shot from farther off arrives
-                for dir in 0..8u8 {
-                    if !e.map.step_blocked(at, dir) {
-                        aims.push((crate::geom::add(at, crate::geom::DIR_VEC[dir as usize]), 0.0));
-                    }
-                }
-                aims[0].1 = 0.0;
-                let even = 1.0 / aims.len() as f32;
-                for t in aims.iter_mut() {
-                    t.1 = even;
-                }
-            } else {
-                let (wide, flat) = (self.cfg.even_root, 1.0 / aims.len() as f32);
-                for t in aims.iter_mut() {
-                    t.1 = (1.0 - wide) * t.1 + wide * flat;
-                }
-            }
-            if aims.len() == 1 {
-                continue;
-            }
-            let mut added = false;
-            for i in shots {
-                let a = self.nodes[0].acts[x][i];
-                let from = if moves(&a.turn()) { after(x, &a.turn()) } else { root.fighters[x].pos };
-                for &(to, share) in &aims[1..] {
-                    if to == from {
-                        continue;
-                    }
-                    let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
-                    if self.nodes[0].acts[x].iter().any(|b| b.turn() == turn) {
-                        continue;
-                    }
-                    let Some(act) = Act::new(&turn, a.prior * share) else { continue };
-                    self.nodes[0].acts[x].push(act);
-                    added = true;
-                }
-            }
-            if added {
-                let total: f32 = self.nodes[0].acts[x].iter().map(|a| a.prior).sum();
-                for a in self.nodes[0].acts[x].iter_mut() {
-                    a.prior /= total.max(1e-9);
-                }
-            }
-        }
+        lead_turns(self.e, &self.cfg, root, &mut self.nodes[0].acts);
     }
 
     /// Runs `count` lines from `root`.
@@ -2045,34 +2088,7 @@ impl<'a> Search<'a> {
     /// what it was told to try: a network taught the plain visits learns the extra width as if
     /// it were a finding, and its shares stay blurred however many generations it trains.
     pub fn root_earned(&self) -> [Vec<(RawTurn, f32)>; 2] {
-        let list = |x: usize| -> Vec<(RawTurn, f32)> {
-            let Some(nd) = self.nodes.first() else {
-                return vec![(RawTurn::IDLE, 0.0)];
-            };
-            let acts = &nd.acts[x];
-            let (even, wide) = (self.cfg.even, self.cfg.even_root);
-            let flat = 1.0 / acts.len().max(1) as f32;
-            // the share this turn would have anywhere but at the root
-            let share = |a: &Act| (1.0 - even) * ((a.prior - wide * flat) / (1.0 - wide).max(1e-6)).max(0.0) + even * flat;
-            let root_n = (nd.n.max(1) as f32).sqrt();
-            let top = (0..acts.len()).max_by_key(|i| acts[*i].n).unwrap_or(0);
-            if acts.is_empty() || acts[top].n == 0 {
-                return acts.iter().map(|a| (a.turn(), 0.0)).collect();
-            }
-            let bound = acts[top].w / acts[top].n as f32 + self.cfg.c * share(&acts[top]) * root_n / (1.0 + acts[top].n as f32);
-            acts.iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    if i == top || a.n == 0 {
-                        return (a.turn(), a.n as f32);
-                    }
-                    let gap = bound - a.w / a.n as f32;
-                    let earned = if gap > 1e-6 { (self.cfg.c * share(a) * root_n / gap - 1.0).clamp(0.0, a.n as f32) } else { a.n as f32 };
-                    (a.turn(), earned)
-                })
-                .collect()
-        };
-        [list(0), list(1)]
+        [0, 1].map(|x| self.nodes.first().map_or(vec![(RawTurn::IDLE, 0.0)], |nd| earned(&self.cfg, nd.n, &nd.acts[x])))
     }
 
     /// The search's value of the root for fighter 0: the mean result of every line.
