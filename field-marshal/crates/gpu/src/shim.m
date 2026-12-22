@@ -347,22 +347,28 @@ static void dump(id<MTLBuffer> __strong* at, uint32_t which, uint32_t n, id<MTLB
 }
 // VLAST_TAKE=LEAST:SKIP:FOLDER,..., with VLAST_PROF: all that the last ticks of a trip work on, as it is before
 // the first of their kernels (`miss_groups`) in a trip with so many misses, for `accel/src/replay.m`.
+// (VLAST_TAKE_OF=FIRST:LAST:PLACE:WORD: another stretch of kernels, and the place and word that says how much there is.)
 static void take(VLast* g, int slot, id<MTLBuffer> __strong* at, const uint32_t* what, int runs, NSUInteger miss, NSUInteger fill) {
+    static unsigned of[4];
     static int asked = -1, done[8];
     static unsigned least[8], skip[8];
     static char all[8][512];
     if (asked < 0) {
         asked = 0;
-        const char* e = getenv("VLAST_TAKE");
+        of[0] = (unsigned)miss, of[1] = (unsigned)fill, of[2] = 26, of[3] = 0;
+        const char* e = getenv("VLAST_TAKE_OF");
+        if (e) sscanf(e, "%u:%u:%u:%u", &of[0], &of[1], &of[2], &of[3]);
+        e = getenv("VLAST_TAKE");
         while (e && asked < 8 && sscanf(e, "%u:%u:%500[^,]", &least[asked], &skip[asked], all[asked]) == 3) {
             asked++;
             e = strchr(e, ',');
             if (e) e++;
         }
     }
-    if (what[0] != miss) return;
+    if (what[0] != of[0]) return;
     int i = 0;
-    uint32_t has = *(const uint32_t*)at[26].contents;
+    uint32_t has = ((const uint32_t*)at[of[2]].contents)[of[3]];
+    if (getenv("VLAST_TAKE_SAY")) fprintf(stderr, "HAS %u\n", has);
     while (i < asked && done[i]) i++;
     if (i == asked || has < least[i] || skip[i]-- > 0) return;
     done[i] = 1;
@@ -383,7 +389,7 @@ static void take(VLast* g, int slot, id<MTLBuffer> __strong* at, const uint32_t*
     for (int k = 0; k < runs; k++) {
         fprintf(f, "%u %u\n", what[2 * k], what[2 * k + 1]);
         if (what[2 * k] >> 31) need[what[2 * k + 1]] = 1;
-        if (what[2 * k] == fill) break;
+        if (what[2 * k] == of[1]) break;
     }
     fclose(f);
     for (int b = 0; b < NBUF2; b++) {
@@ -400,7 +406,7 @@ static void take(VLast* g, int slot, id<MTLBuffer> __strong* at, const uint32_t*
         fwrite(v, 8, n, f);
         fclose(f);
     }
-    fprintf(stderr, "took a trip with %u misses\n", has);
+    fprintf(stderr, "took a trip with %u\n", has);
 }
 static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
