@@ -18,6 +18,8 @@ pub mod game;
 pub mod gpu;
 #[cfg(gpusearch)]
 pub mod ocean;
+#[cfg(gpusearch)]
+pub mod gather;
 pub mod tree;
 pub mod share;
 pub mod turns;

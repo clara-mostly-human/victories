@@ -237,9 +237,9 @@ inline float whole(float v) { return floor(v * 4096.0f + 0.5f) * (1.0f / 4096.0f
 // ---------------------------------------------------------------- down the tree
 
 inline void args_to(device uint* a, uint x, uint y) {
-    a[0] = x;
-    a[1] = y;
-    a[2] = 1;
+    astore(a, x);
+    astore(a + 1, y);
+    astore(a + 2, 1);
 }
 // An item: written by one SIMD group, read by another of the same step.
 inline void put_item(thread const Wave& t, uint k, thread const WItem& c, uint parts) {
@@ -280,9 +280,11 @@ inline void wave_open(thread const Wave& t) {
     if (N.full != 0) wide = 0;
     N.wide = wide;
     N.waves += wide > 0 ? 1 : 0;
-    N.lines_now = 0;
-    N.leaves = 0;
-    N.growing = 0;
+    // (what the other SIMD groups of this step add to is never written plainly: a plain write may arrive after their additions, and
+    // undo them, whatever fence is between)
+    astore(&N.lines_now, 0);
+    astore(&N.leaves, 0);
+    astore(&N.growing, 0);
     args_to(N.args[A_WALK], 0, 1);
     args_to(N.args[A_LISTS], 0, 1);
     args_to(N.args[A_LEAF], 0, 1);

@@ -134,6 +134,10 @@ pub trait Sea {
     fn back(&mut self) -> bool;
     /// Whether boards are still with the Neural Engine. The next hand-overs with a width of 0 take all of them in.
     fn away(&self) -> bool { false }
+    /// Moves the tree together at the front of the store (`Waves::make_room`), but for the root's own lists; the table of children
+    /// is empty. How many positions stayed, and where the turns after theirs begin. None: the core has to.
+    #[cfg(gpusearch)]
+    fn gather(&mut self, _: crate::gather::Gathering) -> Option<Result<(u32, u32), Lost>> { None }
     /// Of every 8 batches that the Neural Engine takes, so many may be this search's from now on (`share::Part::ane`).
     fn engine(&mut self, _of_8: u8) {}
     /// Twice a second while nothing is asked: the memory stays at hand.
@@ -193,6 +197,8 @@ impl<C: Sea> Waves<C> {
         Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
     }
     pub fn lost(&self) -> bool { self.lost }
+    /// Most lines of a wave from now on.
+    pub fn set_width(&mut self, width: u32) { self.how.width = width.clamp(1, WMAX as u32); }
     /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
     pub fn recover(&mut self) -> bool {
         if self.lost && self.sea.back() {
@@ -480,6 +486,11 @@ impl<C: Sea> Waves<C> {
     fn make_room(&mut self, first: Option<(usize, usize)>) -> bool {
         let t0 = Instant::now();
         let root = self.root as usize;
+        #[cfg(gpusearch)]
+        if let Some(room) = self.make_room_there(first) {
+            self.moved = (self.moved.0 + 1, self.moved.1 + t0.elapsed().as_secs_f64());
+            return room;
+        }
         let mut to = std::mem::take(&mut self.to);
         let most = (self.how.grown as usize / 4).max(1);
         let k = self.sea.store();
@@ -567,6 +578,34 @@ impl<C: Sea> Waves<C> {
         m + 2 * WMAX < self.how.grown as usize
     }
 
+    /// `make_room` where the store lies, if that can do it.
+    #[cfg(gpusearch)]
+    fn make_room_there(&mut self, first: Option<(usize, usize)>) -> Option<bool> {
+        let root = self.root as usize;
+        let k = self.sea.store();
+        let d = k.nodes[root];
+        let own: [Vec<GAct>; 2] = [0, 1].map(|x| k.acts[d.at[x] as usize * ACT_STEP..][..(d.len >> (16 * x) & 0xffff) as usize].to_vec());
+        let (turn, mask) = first.map_or((0, 0), |(x, turn)| ((turn as u32) << (16 * (1 - x)), 0xffff << (16 * (1 - x))));
+        let ask = crate::gather::Gathering { n: k.count.nodes, root: root as u32, turn, mask, ..Default::default() };
+        self.forget();
+        let (m, mut acts) = match self.sea.gather(ask)? {
+            Ok(r) => r,
+            Err(Lost) => {
+                self.lost = true;
+                return Some(false);
+            }
+        };
+        let k = self.sea.store();
+        for x in 0..2 {
+            k.acts[acts as usize * ACT_STEP..][..own[x].len()].copy_from_slice(&own[x]);
+            k.nodes[0].at[x] = acts;
+            acts += (ROOT_ROOM / ACT_STEP) as u32;
+        }
+        (k.count.nodes, k.count.grown, k.count.acts, k.count.full) = (m, m, acts, 0);
+        self.root = 0;
+        Some(m as usize + 2 * WMAX < self.how.grown as usize)
+    }
+
     /// Lines that went through the root.
     pub fn visits(&mut self) -> u32 {
         let root = self.root as usize;
@@ -588,6 +627,10 @@ impl<C: Sea> Waves<C> {
     }
     pub fn told(&mut self) -> WCount { *self.sea.store().count }
 
+    /// For tests and for measuring, with nothing out: the root's place, and the store moved together now.
+    pub fn at_root(&self) -> u32 { self.root }
+    pub fn set_root(&mut self, root: u32) { self.root = root; }
+    pub fn gather_now(&mut self) -> bool { self.make_room(None) }
     /// For tests: nothing is out or with the Neural Engine any more.
     pub fn quiet(&mut self) -> bool { matches!(self.settle(None), Ok(true)) }
     /// For tests, with nothing out: whether the tree holds together. A position's lines are its turns' lines, and those of the

@@ -18,6 +18,7 @@ extern "C" {
     pub(crate) fn gm_ready(g: *mut c_void);
     fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
+    fn gm_there() -> i32;
     pub(crate) fn gm_wave(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, place: i32);
     pub(crate) fn gm_wave_time(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, t: *mut f64) -> i32;
     fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
@@ -215,6 +216,9 @@ pub(crate) fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
     let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
     (halves, bias)
 }
+
+/// Whether this machine has a GPU: a test that cannot open a search is no pass then.
+pub fn there() -> bool { unsafe { gm_there() != 0 } }
 
 /// f32 to the nearest half float.
 fn half(v: f32) -> u16 {

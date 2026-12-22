@@ -77,6 +77,8 @@ typedef struct {
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
+// whether there is a GPU at all
+int gm_there(void) { @autoreleasepool { return MTLCreateSystemDefaultDevice() != nil; } }
 // `side`: see above
 void* gm_open(const char* src, const char** names, int n, int side) {
     @autoreleasepool {

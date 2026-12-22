@@ -2,6 +2,7 @@
 //! steps, each over as many items as the steps before it found, so nobody but the GPU has to know how many there are.
 
 use crate::flow::Lost;
+use crate::gather::{Gather, Gathering};
 use crate::gpu::*;
 use crate::tree::GAct;
 use crate::wave::*;
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
+/// What `gather.metal` builds on: all but the steps of a wave.
+const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
 const NAMES: [&str; 14] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend"];
 const PLANT: i32 = 8;
 const READ: i32 = 9;
@@ -24,12 +27,12 @@ const SPLITS: u32 = 96;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Step {
-    kernel: i32,
+    pub(crate) kernel: i32,
     /// where in `WCount` its number of thread groups is, below 0: `groups` has it
-    args: i32,
-    level: u32,
-    groups: [u32; 3],
-    threads: [u32; 3],
+    pub(crate) args: i32,
+    pub(crate) level: u32,
+    pub(crate) groups: [u32; 3],
+    pub(crate) threads: [u32; 3],
 }
 /// Kernel `kernel` over as many thread groups as `WCount::args[at]` says (`A_WALK` and so on in `wave.h`).
 fn step(kernel: i32, at: usize) -> Step {
@@ -157,6 +160,10 @@ pub struct Ocean {
     begun: u32,
     broke: bool,
     last: Instant,
+    /// moves the store together; none: the core does
+    gather: Option<Gather>,
+    /// for tests and for measuring: the core moves the store together
+    pub by_core: bool,
     /// seconds the GPU worked, as far as `spent` was told, since `worked` was last asked
     spent: f64,
 }
@@ -199,13 +206,16 @@ impl Ocean {
             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
             boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None,
-            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, broke: false, last: Instant::now(), spent: 0.0, maps,
+            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
         };
         for m in &o.maps[1..] {
             for (slot, id) in [(10, o.cfg.id), (11, o.count.id), (12, o.fresh.id), (13, o.seen.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id), (19, o.rows.id), (20, o.boards.id), (21, o.filled.id)] {
                 unsafe { gm_lend(o.maps[0].g.0, id, m.g.0, slot) };
             }
         }
+        let lent = [(10, o.cfg.id), (11, o.count.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id)];
+        let defs = [("H1", 128), ("H2", 64), ("OUT", OUT), ("NV", views), ("ROWS", 1), ("KNOWN", 1), ("SALT", 0), ("NAMES", 0), ("SIDE", 0), ("WAVE_BITS", WAVE_BITS)];
+        let mut gather = Gather::open(&o.maps[0].g, &defs, STORE, &lent, how)?;
         // No search is to wait for memory or for a kernel's first run: waves of no lines until they come back at once on every map.
         o.cfg[0] = how.cfg();
         let (from, mut good) = (Instant::now(), 0);
@@ -221,6 +231,10 @@ impl Ocean {
                 }
                 worst = worst.max(t.elapsed().as_secs_f64());
             }
+            gather.stay_ready();
+            let t = Instant::now();
+            gather.go(Gathering { n: 1, ..Gathering::default() }, FIRST).map_err(|_| "the GPU does not move the store")?;
+            worst = worst.max(t.elapsed().as_secs_f64());
             good = if worst < READY.0 { good + 1 } else { 0 };
             if from.elapsed().as_secs_f64() > 2.0 * FIRST { return Err("the GPU's memory does not stay ready".into()); }
         }
@@ -234,7 +248,7 @@ impl Ocean {
             o.engine(&models.split(',').map(str::to_string).collect::<Vec<_>>(), &how)?;
         }
         eprintln!("gpu waves: ready after {:.0} ms", from.elapsed().as_secs_f64() * 1e3);
-        (o.now, o.last) = (0, Instant::now());
+        (o.now, o.last, o.gather) = (0, Instant::now(), Some(gather));
         // (from here on every hand-over's time is kept until `spent` asks)
         o.worked();
         Ok(o)
@@ -272,6 +286,8 @@ impl Ocean {
         self.broke |= !ok;
         ok
     }
+    /// For measuring, with nothing out: the store moved together with each step in a hand-over of its own.
+    pub fn time_gather(&mut self, ask: Gathering) -> Result<Vec<(String, f64)>, Lost> { self.gather.as_mut().ok_or(Lost)?.time(ask) }
     /// For measuring, with nothing out: a wave with each step in a hand-over of its own. The seconds the GPU worked on each.
     pub fn time(&mut self, ask: &WAsk) -> Result<Vec<(String, f64)>, Lost> {
         let ask = &self.numbered(ask);
@@ -382,9 +398,16 @@ impl Sea for Ocean {
         }
         all
     }
+    fn gather(&mut self, ask: Gathering) -> Option<Result<(u32, u32), Lost>> {
+        if self.by_core { return None; }
+        let r = self.gather.as_mut()?.go(ask, COLD);
+        self.last = Instant::now();
+        Some(r)
+    }
     fn away(&self) -> bool { self.nine.as_ref().is_some_and(|n| (0..PLACES).any(|p| n.state(p) != 0)) }
     fn engine(&mut self, of_8: u8) { if let Some(n) = &mut self.nine { n.of_8 = of_8; } }
     fn stay_ready(&mut self) {
+        if let Some(g) = &self.gather { g.stay_ready(); }
         for m in &self.maps {
             let late = unsafe {
                 gm_ready(m.g.0);
