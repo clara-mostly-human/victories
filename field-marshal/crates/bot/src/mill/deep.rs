@@ -1291,6 +1291,8 @@ impl<'a> Mill<'a> {
         let mut shots: Vec<(usize, u32, u32)> = Vec::new();
         let mut grouped = [0u64; 3];
         let (mut need, mut settled, mut later, mut by_path) = (Vec::new(), 0, 0, 0);
+        // the most that shots still to be looked at come to against each line, for all that is known of others
+        let mut most_of: HashMap<(usize, u32), Vec<f64>> = HashMap::new();
         for s in &scans {
             let z = s.z;
             let info = q.info[z].clone();
@@ -1329,7 +1331,7 @@ impl<'a> Mill<'a> {
                     let open = y.cap > s.good && !(on.contains(&b) && y.cap - y.floor < 1e-12);
                     let mut waits = 0;
                     if self.p.tiles > 0 {
-                        let (most, n, [wait, same]) = self.needed(q, z, &mix[1 - z], b, s.good, open, &mut need);
+                        let (most, n, [wait, same]) = self.needed(q, z, &mix[1 - z], b, s.good, open, &mut need, &mut most_of);
                         if self.p.roots && q.d > 4 && n > 0 {
                             let r: Vec<_> = mix[1 - z].iter().map(|(l, w)| self.rest(q, z, *l, b).map(|r| (*w, r.most, r.on[..q.d as usize].iter().map(|m| m.count_ones()).collect::<Vec<_>>()))).collect();
                             eprintln!("NEED side {z} body {b}: {n} of {many}, cap {:.3} near {:.3} good {:.3} limit {:.3} open {open} {r:?}", y.cap, y.near, s.good, s.limit);
@@ -1489,6 +1491,37 @@ impl<'a> Mill<'a> {
         unsure.sort_by(|a, b| b.0.total_cmp(&a.0));
         q.ask = if q.ask == 0 { self.p.first_asks } else { q.ask * 4 };
         for (_, z, t, limit) in unsure.into_iter().take(q.ask) {
+            // as few lines as it takes: what is known of the others may do
+            if let Some(most) = most_of.get(&(z, t)) {
+                let mut by: Vec<_> = mix[1 - z].iter().zip(most).map(|((l, w), most)| {
+                    let y = self.view(&q.lines[1 - z][*l][t as usize].get(), z);
+                    (w * (most - y.near).max(0.0), *l, *w, y)
+                }).collect();
+                by.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut sum: f64 = mix[1 - z].iter().zip(most).map(|((_, w), most)| w * most).sum();
+                let (mut n_lines, mut open) = (0, 0.0);
+                while n_lines < by.len() && sum > limit - 1e-9 && by[n_lines].0 > 0.0 {
+                    sum -= by[n_lines].0;
+                    open += by[n_lines].2;
+                    n_lines += 1;
+                }
+                if sum <= limit && n_lines > 0 && n_lines < by.len() {
+                    let was = q.open;
+                    for (_, l, _, y) in &by[..n_lines] {
+                        let c = q.lines[1 - z][*l][t as usize].get();
+                        if y.cap - y.floor > 0.0 {
+                            let g = if z == 0 { c.g as f64 } else { -c.g as f64 };
+                            let want = if c.tries < 2 { Want::Cap(z as u8, y.near + (limit - sum) / open - g) } else { Want::Exact };
+                            self.want(n, q, 1 - z, *l, t as usize, want);
+                        }
+                    }
+                    if q.open > was {
+                        self.n.few_lines[0] += n_lines as u64;
+                        self.n.few_lines[1] += by.len() as u64;
+                        continue;
+                    }
+                }
+            }
             // what is left up to the limit is shared out over what is not known yet
             let (mut open, mut sum) = (0.0, 0.0);
             for (l, w) in &mix[1 - z] {
@@ -1526,7 +1559,7 @@ impl<'a> Mill<'a> {
     /// touch none of the tiles its answers rest on, nor those that touch the same tiles in the same ticks as another
     /// shot of the move that is settled, of all its own answer rests on. The most the others come to, how many are
     /// left, and how many wait for such a one. (`open`: the move itself is not settled yet; until then all wait for it.)
-    fn needed(&self, q: &Deep, z: usize, mix: &[(usize, f64)], b: u32, good: f64, open: bool, need: &mut Vec<bool>) -> (f64, usize, [usize; 2]) {
+    fn needed(&self, q: &Deep, z: usize, mix: &[(usize, f64)], b: u32, good: f64, open: bool, need: &mut Vec<bool>, most_of: &mut HashMap<(usize, u32), Vec<f64>>) -> (f64, usize, [usize; 2]) {
         let info = &q.info[z];
         let (first, many) = info.shots[b as usize];
         need.clear();
@@ -1604,7 +1637,10 @@ impl<'a> Mill<'a> {
             // (those whose cells are there come first, for the others may wait for them, then those that stand for most)
             let mut left: Vec<_> = left.into_iter().map(|(i, k, y)| ((y.is_none(), usize::MAX - kinds[&k].0), i, k, y)).collect();
             left.sort_by_key(|l| l.0);
+            let mut free = (2 * done.len()).max(self.p.first_paths);
             // what the settled ones rest on, by line: the most, the tiles and those of them that the shot touches
+            // (of one that is not settled yet too: against one line it can be known)
+            done.extend(left.iter().filter(|l| !l.0.0).map(|l| l.1));
             done.retain(|a| rests.iter().all(|r| r.as_ref().unwrap().0[*a].known()));
             let proofs: Vec<Vec<(usize, Rest, On)>> = mix.iter().zip(&rests).map(|((l, _), r)| {
                 let ways = &r.as_ref().unwrap().0;
@@ -1616,9 +1652,8 @@ impl<'a> Mill<'a> {
                 done.iter().filter_map(of).collect()
             }).collect();
             // (a few at first, then as many again and again: what one rests on settles many)
-            let mut free = (2 * done.len()).max(self.p.first_paths);
             for (_, i, k, known) in left {
-                let mut sum = 0.0;
+                let (mut sum, mut each) = (0.0, Vec::with_capacity(mix.len()));
                 for (j, (_, w)) in mix.iter().enumerate() {
                     let mut val = vals[i * mix.len() + j];
                     let ways = &rests[j].as_ref().unwrap().0;
@@ -1635,6 +1670,7 @@ impl<'a> Mill<'a> {
                         }
                     }
                     sum += w * val;
+                    each.push(val);
                 }
                 let kind = kinds.get_mut(&k).unwrap();
                 if sum <= good {
@@ -1649,6 +1685,7 @@ impl<'a> Mill<'a> {
                 } else if known.is_some() || !kind.1 && free > 0 {
                     free = free.saturating_sub(1);
                     kind.1 = true;
+                    most_of.insert((z, first + i as u32), each);
                     continue;
                 } else {
                     if self.p.prove {
