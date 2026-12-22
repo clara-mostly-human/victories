@@ -85,3 +85,34 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
     }
     assert!(refused > 20 && stood > 20 && only_one > 0, "{refused} refused, {stood} standing, {only_one} refused that cost next to nothing on one tile");
 }
+
+#[test]
+fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
+    std::env::set_var("VICTRIS_STORE_BITS", "18");
+    // tick 32 of a game lost on pillars: standing still walks into a dash with a slam, 40 hp, but is the answer to one of their turns
+    let e = lasting(&Engine::shipped("pillars-21"));
+    let v: serde_json::Value = serde_json::from_str(include_str!("tick32.json")).unwrap();
+    let (s, me) = (marshal::situation::from_json(e, &v["state"]).unwrap(), v["x"].as_u64().unwrap() as usize);
+    let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/pillars-21.json")).unwrap().widened();
+    let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+    let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
+    let from = Instant::now();
+    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+    let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
+    let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
+    for (b, name) in [(one, "in sight"), (round, "hidden")] {
+        b.guide.show(lists.clone());
+        let word = loop {
+            assert!(from.elapsed() < Duration::from_secs(19), "{name}: the solver says nothing");
+            if let Some(w) = b.guide.heard().pop() {
+                break w;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let Keep::Open(open, _) = &word.keep[me] else { panic!("{name}: nothing said of our turns") };
+        assert!(open[idle], "{name}: the search has to know of it");
+        assert!(b.said().only.contains(&RawTurn::IDLE), "{name}: {:?}", b.said().only);
+        assert!(lists[me].iter().zip(open).any(|(t, o)| *o && !b.said().only.contains(t)), "{name}: something is left to play");
+    }
+}

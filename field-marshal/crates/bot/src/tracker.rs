@@ -234,6 +234,7 @@ impl Tracker {
             return Err(format!("hello: bot_id {id} is not 1 or 2"));
         }
         let n = (engine.map.w * engine.map.h) as usize;
+        let known_hp = engine.rules.max_hp;
         Ok(Tracker {
             engine,
             me: (id - 1) as usize,
@@ -247,7 +248,7 @@ impl Tracker {
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
             unseen_deeds: false,
-            known_hp: 0,
+            known_hp,
             maybe_stepped: false,
             stats: TrackStats::default(),
             last_mismatch: None,
@@ -264,6 +265,7 @@ impl Tracker {
     /// A tracker for a match run in-process (the arena), where the engine is already built.
     pub fn for_engine(engine: Engine, me: usize, seed: i64) -> Tracker {
         let n = (engine.map.w * engine.map.h) as usize;
+        let known_hp = engine.rules.max_hp;
         Tracker {
             engine,
             me,
@@ -277,7 +279,7 @@ impl Tracker {
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
             unseen_deeds: false,
-            known_hp: 0,
+            known_hp,
             maybe_stepped: false,
             stats: TrackStats::default(),
             last_mismatch: None,

@@ -53,6 +53,9 @@ pub struct Said {
     pub inside: [u32; 2],
     /// the position on the board as it was solved, tick by tick
     pub settled: Vec<crate::gather::Settled>,
+    /// our turns that stand only as the answer to a turn of the other, by the last word: the search has to know of them, or that turn
+    /// looks better than it is, but they give up more than the margin themselves and are not to be played
+    pub only: Vec<RawTurn>,
 }
 
 /// A position waiting to be solved.
@@ -229,7 +232,8 @@ impl Place {
         let (d, v) = (self.depth, self.worths[self.depth as usize - 1]);
         // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
         let j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, how.ahead, self.judged.as_ref())?;
-        let out: Vec<usize> = (0..ours.len()).filter(|i| !j[0].open[*i]).collect();
+        // (one that stands only as an answer to a turn of theirs costs more than the margin too)
+        let out: Vec<usize> = (0..ours.len()).filter(|i| !j[0].open[*i] || j[0].answers.contains(&ours[*i])).collect();
         let low = self.live.at_least(d, v, &out.iter().map(|i| ours[*i]).collect::<Vec<_>>(), &STEPS.map(|s| s * how.margin), how.ahead)?;
         let best = self.live.best(d)?;
         self.cost = ours.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
@@ -251,10 +255,13 @@ fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc
     let ok = |t: &RawTurn| ours.iter().position(|q| q == t).is_none_or(|i| stands[i]);
     for (p, sh) in places.iter().zip(sh) {
         let Some(j) = p.judged.as_ref().filter(|_| p.seen > 0) else { continue };
-        let us = Keep::Open(p.lists[0].iter().map(ok).collect(), j[0].more.iter().filter(|t| ok(t)).copied().collect());
+        // (the search on this position has to know of the answers to turns of theirs, played or not)
+        let look = |t: &RawTurn| ok(t) || j[0].answers.contains(t);
+        let us = Keep::Open(p.lists[0].iter().map(look).collect(), j[0].more.iter().filter(|t| look(t)).copied().collect());
         let them = Keep::Open((0..p.lists[1].len()).map(|i| j[1].open.get(i).copied().unwrap_or(true)).collect(), j[1].more.clone());
         let left = [p.lists[0].iter().filter(|t| ok(t)).count(), j[1].open.iter().filter(|o| **o).count() + j[1].more.len()];
         sh.guide.tell(Told { node: 0, ticks: p.depth, keep: if me == 0 { [us, them] } else { [them, us] }, further: Vec::new() });
+        held(&sh.said).only = j[0].answers.iter().filter(|t| !ok(t)).copied().collect();
         held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worths[p.depth as usize - 1], at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
     }
 }
@@ -381,6 +388,7 @@ impl Top {
         sh.guide.tell(word);
         let left = [0, 1].map(|z| j[z].open.iter().filter(|o| **o).count() + j[z].more.len());
         let mut s = held(&sh.said);
+        s.only = j[0].answers.clone();
         if let (false, Some(r)) = (new, s.root.last_mut()) {
             r.left = left;
             return;
@@ -439,6 +447,9 @@ impl Top {
                 let Some(j) = &mut self.before else { return false };
                 // (it may be one the solver brought in itself)
                 let known = j[z].more.iter().position(|m| *m == l[z][i]).map(|k| j[z].more.remove(k)).is_some();
+                if ok {
+                    j[z].answers.retain(|a| *a != l[z][i]);
+                }
                 j[z].open.push(ok || known);
                 self.asked[z].push(LEAST);
             }

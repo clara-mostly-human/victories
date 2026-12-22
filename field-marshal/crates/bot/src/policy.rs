@@ -2368,6 +2368,8 @@ impl Guided {
 pub struct SolverSaid {
     pub last: Option<(u32, f64, f64, [usize; 4])>,
     pub changed: bool,
+    /// the turn most lines took of those left was there only as an answer (`guide::Said::only`), and another was played
+    pub answer: bool,
 }
 
 thread_local! {
@@ -2689,10 +2691,11 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     if let Some(k) = kept {
                         std::thread::spawn(move || drop(k));
                     }
-                    let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref())) else { return idle };
+                    let only = beside.as_ref().map(|b| b.said().only).unwrap_or_default();
+                    let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref(), &only)) else { return idle };
                     if let Some(b) = &beside {
                         let last = b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]));
-                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me] })));
+                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me], answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)) })));
                         LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: Some(b.said()), lengths: vec![f.lines as u64], reused: f.reused, held: [0; 2], passed: Default::default(), found: Default::default(), recalled: Default::default() }));
                     }
                     if let Some(stamp) = f.stamp {
@@ -2781,7 +2784,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let root = search.root();
             // (a turn that joined the list after the solver's last word is not one it has settled)
             let settled = search.settled(me);
-            let Some((mut turn, mut q)) = pv_turn(t, pb, &s, &standing(&root, me, settled.as_deref())) else { return idle };
+            let only = beside.as_ref().map(|b| b.said().only).unwrap_or_default();
+            let Some((mut turn, mut q)) = pv_turn(t, pb, &s, &standing(&root, me, settled.as_deref(), &only)) else { return idle };
             let lengths: Vec<u64> = search.depth_hist.iter().zip(&was).map(|(a, b)| a - b).collect();
             if !(pb.store_found.is_empty() && pb.store_busy.is_empty() && shelf.is_none()) {
                 let settled = beside.as_ref().map(|b| b.said().settled).unwrap_or_default();
@@ -3898,7 +3902,8 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
 }
 
 /// The root's turns with those of fighter `me` alone that a solver has left standing, where it said anything of them.
-fn standing(root: &[Vec<(RawTurn, u32, f32)>; 2], me: usize, settled: Option<&[bool]>) -> [Vec<(RawTurn, u32, f32)>; 2] {
+/// `only`: those of them that stand for the search alone, as answers to the other's turns (`guide::Said::only`).
+fn standing(root: &[Vec<(RawTurn, u32, f32)>; 2], me: usize, settled: Option<&[bool]>, only: &[RawTurn]) -> [Vec<(RawTurn, u32, f32)>; 2] {
     let mut out = root.clone();
     if let Some(l) = settled {
         let mut i = 0;
@@ -3906,6 +3911,9 @@ fn standing(root: &[Vec<(RawTurn, u32, f32)>; 2], me: usize, settled: Option<&[b
             i += 1;
             l[i - 1]
         });
+        if out[me].iter().any(|a| a.1 > 0 && !only.contains(&a.0)) {
+            out[me].retain(|a| !only.contains(&a.0));
+        }
     }
     out
 }
@@ -4268,6 +4276,10 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     if !beside.is_empty() {
         for (b, (_, list, settled)) in beside.iter().zip(&mut stood) {
             heard_since(&b.guide, me, list, settled);
+            let only = b.said().only;
+            if let Some(l) = settled {
+                list.iter().zip(l.iter_mut()).for_each(|(a, ok)| *ok &= !only.contains(&a.0));
+            }
         }
         let most = |l: &[(RawTurn, f32, f32)]| l.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0);
         let was = most(&pooled);
@@ -4277,7 +4289,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // (the solver got as far as this on all of them)
         let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
         let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
-        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was })));
+        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, answer: false })));
         note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
     }
     let took = started.elapsed().as_millis() as u64;
