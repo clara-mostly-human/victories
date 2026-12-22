@@ -77,6 +77,14 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let g = play(&Engine::shipped("columns-21"), 14, [&with, &with]);
     assert!(g.mismatches == 0 && counts()[0] > after[0] + 20 && counts()[4] == after[4], "it was not used again after the silence");
+
+    // a network that decides every tick out of sight: from the first one on, with all the shots, and while we can't act too
+    let before = counts();
+    let own = Playbook { tree_pv_open: true, tree_pv_carry: true, tree_pv_unseen_lead: true, tree_pv_fog_ticks: 1000, tree_pv_corner_shots: true, tree_pv_wall_shots: true, track_unseen: true, tree_pv_flow_out: 1, ..with.clone() };
+    let g = play(&Engine::shipped("columns-21"), 15, [&own, &own]);
+    let searches = counts()[0] - before[0];
+    println!("every tick: {} ticks, {searches} searches", g.ticks);
+    assert!(g.mismatches == 0 && counts()[4] == before[4] && searches as i32 > 2 * g.ticks, "not every tick was decided by this search");
     pv_forget();
     assert_eq!(pv_kept(), (0, 0));
 }

@@ -47,6 +47,9 @@ use victris_engine::Engine;
 #[derive(Clone, Debug)]
 pub struct Playbook {
     pub name: String,
+    /// `"maps": {"<map>": {...}}`: settings of one map, laid over the others when a match is played there
+    /// (`Playbook::on_map`); here the whole settings of that map, as JSON.
+    pub maps: std::collections::HashMap<String, Value>,
     /// what a ranged shot must be worth before it is fired (it costs the cooldown)
     pub fire_cost: f64,
     pub repulsor_cost: f64,
@@ -263,6 +266,9 @@ pub struct Playbook {
     pub tree_pv_fog_ticks: u32,
     /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
     pub track_shot_origin: bool,
+    /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
+    /// worked out from what is shown afterwards.
+    pub track_unseen: bool,
     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
@@ -400,6 +406,13 @@ pub struct Playbook {
     /// whoever has the shots past a corner. On columns-21 and pillars-21 that covers most of the
     /// tiles within sight radius that no straight ray reaches.
     pub tree_pv_wall_shots: bool,
+    /// The searches over guesses at a hidden opponent have the shots ahead of a moving target too
+    /// (`tree_pv_lead`), as the search at an opponent in sight has.
+    pub tree_pv_unseen_lead: bool,
+    /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an
+    /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
+    /// forget them: the next guess starts again from where the opponent was last seen.
+    pub tree_pv_carry: bool,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -618,6 +631,7 @@ impl Default for Playbook {
     fn default() -> Self {
         Playbook {
             name: "matrix-5".into(),
+            maps: Default::default(),
             fire_cost: 3.0,
             repulsor_cost: 1.0,
             frost_cost: 0.5,
@@ -709,6 +723,7 @@ impl Default for Playbook {
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
+            track_unseen: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
             tree_pv_open: false,
@@ -733,6 +748,8 @@ impl Default for Playbook {
             tree_pv_corner_shots: false,
             tree_pv_corner_theirs: None,
             tree_pv_wall_shots: false,
+            tree_pv_unseen_lead: false,
+            tree_pv_carry: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -816,9 +833,21 @@ impl Playbook {
         b
     }
 
+    /// The settings for a match on `map`: these, or with the map's own laid over them.
+    pub fn on_map(&self, map: &str) -> Playbook {
+        self.maps.get(map).map_or_else(|| self.clone(), |v| Playbook::from_json(&self.name, v))
+    }
+
     /// The default playbook with any fields in `v` replaced.
     pub fn from_json(name: &str, v: &Value) -> Playbook {
         let mut p = Playbook { name: name.to_string(), ..Playbook::default() };
+        for (map, over) in v.get("maps").and_then(Value::as_object).into_iter().flatten() {
+            let (Some(all), Some(over)) = (v.as_object(), over.as_object()) else { continue };
+            let mut all = all.clone();
+            all.remove("maps");
+            all.extend(over.clone());
+            p.maps.insert(map.clone(), Value::Object(all));
+        }
         // "book": {"<map>/<seat>": {"book": [{"tick", "pos", "turn"}, ...]} or [...] }
         if let Some(books) = v.get("book").and_then(Value::as_object) {
             for (key, b) in books {
@@ -972,6 +1001,9 @@ impl Playbook {
         if let Some(a) = v.get("tree_pv_fog_maps").and_then(Value::as_array) {
             p.tree_pv_fog_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
         }
+        if let Some(x) = v.get("track_unseen").and_then(Value::as_bool) {
+            p.track_unseen = x;
+        }
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
         }
@@ -1047,6 +1079,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_wall_shots").and_then(Value::as_bool) {
             p.tree_pv_wall_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
+            p.tree_pv_unseen_lead = x;
+        }
+        if let Some(x) = v.get("tree_pv_carry").and_then(Value::as_bool) {
+            p.tree_pv_carry = x;
         }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -2184,6 +2222,14 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     // standing in the opponent's frostburst before it goes off
     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
     if my.state != FState::Idle {
+        let near = t.enemy_last_seen.map_or(pb.tree_pv_open && t.from_spawn, |(tick, _)| s.tick - tick <= pb.tree_pv_fog_ticks as i32);
+        let map = pb.tree_pv_fog_maps.is_empty() || pb.tree_pv_fog_maps.iter().any(|m| *m == e.map.name);
+        if pb.tree_pv_carry && pb.search && view.enemy.is_none() && near && map && !pb.tree_pv_dir.is_empty() {
+            if let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) {
+                let short = Playbook { tree_iters: (pb.tree_iters / 8).max((pb.tree_iters > 0) as u32), ..pb.clone() };
+                let _ = pv_guess_decide(t, &short, net, &s, started, t.think_cap_ms(pb.tree_ms) / 8);
+            }
+        }
         return idle;
     }
     // The opening book, while we are on its line and the opponent is out of sight (it only
@@ -3731,7 +3777,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
-        let config = PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
+        let config = PvConfig { lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
