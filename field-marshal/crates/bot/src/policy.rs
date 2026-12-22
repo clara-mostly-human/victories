@@ -3568,6 +3568,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // on the GPU: a guess with a small part of the time has fewer lines under way, about the
         // same part of its lines as a whole move's; one with next to none left gets 3 ms
         let mut on_gpu = false;
+        // (batches of the last guess that are not back after a wait are a silence too)
+        let mut lost = true;
         if let Some(b) = seat.as_ref().filter(|b| b.rested()) {
             let left = until.saturating_sub(started.elapsed().as_millis() as u64).max(3);
             let most = pb.tree_pv_flight as usize;
@@ -3580,19 +3582,24 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             if r.gave_up {
                 b.stalled();
             }
+            lost = r.gave_up;
             on_gpu = !r.gave_up && lines > 0;
         }
         if seat.is_some() && !on_gpu {
-            // the GPU went quiet: this guess and the rest of them as without it
-            seat = None;
-            note = "pv-guess-lost";
+            // the GPU went quiet: this guess and the rest of them as without it. When it is well
+            // and there was only no time left for a batch, this guess alone is
+            if lost {
+                seat = None;
+                note = "pv-guess-lost";
+            }
             if lines < 1000 {
                 search = search_with(net);
                 lines = 0;
             }
         }
         while !on_gpu {
-            let chunk = if share > 0 { share.saturating_sub(lines).min(500) } else { 500 };
+            // (with no time left a few lines are enough)
+            let chunk = if share > 0 { share.saturating_sub(lines).min(500) } else if seat.is_some() { 50 } else { 500 };
             search.iterate(&root, chunk);
             lines += chunk;
             if (share > 0 && lines >= share) || (share == 0 && started.elapsed().as_millis() as u64 >= until) {
