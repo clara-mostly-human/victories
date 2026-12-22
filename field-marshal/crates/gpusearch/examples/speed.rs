@@ -89,6 +89,10 @@ fn main() {
         f.few = set[4] as u32;
         f.go_down(set[5] as u32, set[6] as u32);
         f.joining(set[7] as u32);
+        // (this also forgets the boards kept so far: the way before went through the same positions)
+        while !f.chip.back() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         f.chip.look_up(set[8] > 0.0);
         f.chip.spared();
         f.spent = std::env::var_os("GPUSEARCH_SPENT").map(|_| Spent::default());
