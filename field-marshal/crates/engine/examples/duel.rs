@@ -1,6 +1,6 @@
 //! Two ways of choosing lines against each other in whole games, trees kept from tick to tick, the same network:
 //!   duel MAP NET.json PAIRS THREADS FIRST_PAIR SETTING_A SETTING_B
-//! SETTING: LINES,FLIGHT[,LOSS[,HOPE[,SHAKE[,APART[,BY_PAIR[,AGAIN]]]]]]; FLIGHT 0 is the search that runs one line at a time. Every start is
+//! SETTING: LINES,FLIGHT[,LOSS[,HOPE[,SHAKE[,APART[,BY_PAIR[,AGAIN[,CAP]]]]]]]; FLIGHT 0 is the search that runs one line at a time. Every start is
 //! played twice, seats swapped. A line a pair as it ends (PAIR first-pair-number A's points of 2), the score at the end.
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
@@ -44,7 +44,7 @@ fn main() {
     let (e, net) = (Engine::shipped(&a[0]), PvNet::load(std::path::Path::new(&a[1])).unwrap());
     let n = |i: usize| a[i].parse::<usize>().unwrap();
     let (pairs, threads, first) = (n(2), n(3), n(4));
-    let sets: Vec<[f32; 8]> = a[5..7].iter().map(|s| { let mut o = [0.0; 8]; for (i, v) in s.split(',').enumerate() { o[i] = v.parse().unwrap(); } o }).collect();
+    let sets: Vec<[f32; 9]> = a[5..7].iter().map(|s| { let mut o = [0.0; 9]; for (i, v) in s.split(',').enumerate() { o[i] = v.parse().unwrap(); } o }).collect();
     let next = AtomicUsize::new(0);
     let got = std::sync::Mutex::new(Vec::<f64>::new());
     std::thread::scope(|sc| {
@@ -70,7 +70,7 @@ fn main() {
                                 let (seat, set) = (p ^ swap, &sets[p]);
                                 let (lines, flight) = (set[0] as u32, set[1] as usize);
                                 if flight == 0 { q.iterate(&s, lines); }
-                                else { q.iterate_batched(&s, lines, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: set[2], hope: set[3], shake: set[4], apart: set[5], by_pair: set[6] > 0.0, again: set[7] > 0.0, above: (set[7] as usize).saturating_sub(1), ..Batching::default() }); }
+                                else { q.iterate_batched(&s, lines, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: set[2], hope: set[3], shake: set[4], apart: set[5], by_pair: set[6] > 0.0, again: set[7] > 0.0, above: (set[7] as usize).saturating_sub(1), cap: set[8], ..Batching::default() }); }
                                 pair[seat] = pick(&q.root()[seat].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), w, &mut rng);
                             }
                             e.step(&mut s, &pair);
