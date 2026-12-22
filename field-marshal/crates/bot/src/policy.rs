@@ -2416,7 +2416,16 @@ impl Guided {
     }
 }
 
+/// The same in short, for the log of a match: the last word (ticks, ms since the move began, worth in hp for us, and our and their turns
+/// asked about and left), and whether it ruled out the turn of ours that had the most lines by then.
+#[derive(Clone, Copy, Debug)]
+pub struct SolverSaid {
+    pub last: Option<(u32, f64, f64, [usize; 4])>,
+    pub changed: bool,
+}
+
 thread_local! {
+    pub static SOLVER_SAID: std::cell::Cell<Option<SolverSaid>> = const { std::cell::Cell::new(None) };
     pub static LAST_GUIDED: std::cell::RefCell<Option<Guided>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -2746,6 +2755,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     }
                     let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref())) else { return idle };
                     if let Some(b) = &beside {
+                        let last = b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]));
+                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me] })));
                         LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: Some(b.said()), lengths: vec![f.lines as u64], reused: f.reused, held: [0; 2], passed: Default::default(), found: Default::default(), recalled: Default::default() }));
                     }
                     if let Some(stamp) = f.stamp {
@@ -3955,8 +3966,6 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
     Some(Decision { turn, sims: tried, score: score as f64, note: "pv-plan" })
 }
 
-/// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
-/// took, or the one a lesson game's settings put in its place.
 /// The root's turns with those of fighter `me` alone that a solver has left standing, where it said anything of them.
 fn standing(root: &[Vec<(RawTurn, u32, f32)>; 2], me: usize, settled: Option<&[bool]>) -> [Vec<(RawTurn, u32, f32)>; 2] {
     let mut out = root.clone();
@@ -3975,6 +3984,8 @@ fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, s
     crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, shelf, started, end }
 }
 
+/// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
+/// took, or the one a lesson game's settings put in its place.
 fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32)>; 2]) -> Option<(RawTurn, f32)> {
     let me = t.me;
     let (mut turn, _, mut q) = root[me].iter().max_by_key(|a| a.1).copied()?;

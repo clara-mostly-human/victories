@@ -679,6 +679,13 @@ impl Session {
             m.fresh_sum += fresh as u64;
             m.reused_sum += reused as u64;
         }
+        // `store_guide`: what the exact solver beside the search came to
+        if let Some(b) = crate::policy::SOLVER_SAID.with(|l| l.take()) {
+            line["solver"] = match b.last {
+                Some((ticks, ms, worth, [ours, theirs, left, left_theirs])) => json!({ "ticks": ticks, "ms": ms.round(), "worth": (worth * 100.0).round() / 100.0, "turns": [ours, theirs], "left": [left, left_theirs], "changed": b.changed }),
+                None => json!({ "ticks": 0 }),
+            };
+        }
         self.last_lines = root_seen.map(|r| r.0 as u64);
         if let Some(gpu) = root_seen.and_then(|_| crate::chip::last_move()) {
             line["gpu"] = json!(gpu);

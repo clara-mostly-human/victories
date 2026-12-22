@@ -145,6 +145,12 @@ impl Tree {
             Tree::Waves(_) => [None, None],
         }
     }
+    fn turned(&self) -> [bool; 2] {
+        match self {
+            Tree::Flow(f) => [f.turned(0), f.turned(1)],
+            Tree::Waves(_) => [false; 2],
+        }
+    }
     /// batches or waves so far, and those handed over while it held back
     fn did(&self) -> (u64, u64) {
         match self {
@@ -321,6 +327,8 @@ pub struct Found {
     pub earned: [Vec<(RawTurn, f32)>; 2],
     /// the turns a solver beside the search has left standing, in the same order (`Flow::settled`)
     pub settled: [Option<Vec<bool>>; 2],
+    /// whether it ruled out the turn of each that had the most lines by then (`Flow::turned`)
+    pub turned: [bool; 2],
     /// for fighter 0
     pub value: f32,
     /// lines run, and lines the kept tree had already
@@ -455,7 +463,7 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: tree.root(), settled: tree.settled(), earned: tree.earned(cfg), value: tree.value(), lines, reused, stamp: whole.then_some(stamp) })
+        Ok(Found { root: tree.root(), settled: tree.settled(), turned: tree.turned(), earned: tree.earned(cfg), value: tree.value(), lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how
