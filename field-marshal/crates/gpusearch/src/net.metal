@@ -133,6 +133,7 @@ kernel void first(device const ushort* idx [[buffer(22)]], device const float* v
 }
 // the same with nothing shared; a thread does as many units as 32 threads leave it (16 of 512)
 #define FOURS (H1 / 128)
+#define UNROLLED _Pragma("clang loop unroll(full)")
 kernel void first_alone(device const ushort* idx [[buffer(22)]], device const float* val [[buffer(23)]], device const ushort* cnt [[buffer(24)]],
                   device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], FRESH, constant uint& value [[buffer(30)]], uint2 p [[thread_position_in_grid]]) {
     if (p.y >= NEW_ROWS(fresh[PLACE])) return;
@@ -146,21 +147,28 @@ kernel void first_alone(device const ushort* idx [[buffer(22)]], device const fl
     // AT_ONCE rows of weights at a time, and the next ones' numbers with them: a thread waits once for all of them
     ushort is[AT_ONCE];
     float xs[AT_ONCE];
+    UNROLLED
     for (int j = 0; j < AT_ONCE; j++) { is[j] = idx[j]; xs[j] = val[j]; }
     for (int k = 0; k < n; k += AT_ONCE) {
         half4 row[AT_ONCE][FOURS];
+        UNROLLED
         for (int j = 0; j < AT_ONCE; j++) {
             device const packed_half4* from = (device const packed_half4*)(w + (k + j < n ? (uint)is[j] : 0u) * H1 + at);
+            UNROLLED
             for (int i = 0; i < FOURS; i++) row[j][i] = half4(from[i]);
         }
         ushort is2[AT_ONCE];
         float xs2[AT_ONCE];
         int next = min(k + AT_ONCE, CAPIN - AT_ONCE);
+        UNROLLED
         for (int j = 0; j < AT_ONCE; j++) { is2[j] = idx[next + j]; xs2[j] = val[next + j]; }
+        UNROLLED
         for (int j = 0; j < AT_ONCE; j++) {
             float x = k + j < n ? xs[j] : 0.0f;
+            UNROLLED
             for (int i = 0; i < FOURS; i++) z[i] += x * float4(row[j][i]);
         }
+        UNROLLED
         for (int j = 0; j < AT_ONCE; j++) { is[j] = is2[j]; xs[j] = xs2[j]; }
     }
 #else
