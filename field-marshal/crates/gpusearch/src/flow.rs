@@ -246,6 +246,8 @@ pub struct Lost;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Not {
     Lost,
+    /// no answer within `GRACE` after the time given; it may still come, and the next one planted waits for it
+    Late,
     /// the position is not one the kernels cover: what is wrong with it
     Covered(String),
 }
@@ -446,12 +448,18 @@ impl<C: Chip> Flow<C> {
     /// Forgets the tree and starts one at `s`, a position of map `map` (as the chip counts them).
     /// Attacks at a fighter out of sight are aimed as `cfg` says.
     pub fn plant(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> {
+        self.plant_by(map, s, cfg, None)
+    }
+    /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
+    pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
         if self.lost {
             return Err(Not::Lost);
         }
         // (a search that ended in a panic may have left some out)
         while !self.out.is_empty() {
-            self.done(PATIENT)?;
+            if !self.done_by(until)? {
+                return Err(Not::Late);
+            }
             self.out.pop_front();
         }
         self.open = false;
@@ -463,7 +471,9 @@ impl<C: Chip> Flow<C> {
         unsafe { gs_flow_plant(self.f) };
         (self.batches, self.worked, self.idle, self.moved, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0);
         self.hand_over();
-        self.done(PATIENT)?;
+        if !self.done_by(until)? {
+            return Err(Not::Late);
+        }
         self.settle();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())

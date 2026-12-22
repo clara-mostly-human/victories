@@ -164,6 +164,8 @@ pub struct Seat {
     map: usize,
     kept: bool,
     out: usize,
+    /// when the move ends that the search is only a part of: a new tree is not waited for much longer
+    pub by: Option<Instant>,
 }
 
 /// What a search found at its root.
@@ -187,6 +189,8 @@ pub struct Found {
 pub enum Nothing {
     /// the GPU fell silent
     Silent,
+    /// the move's time (`Seat::by`) was up before there was a tree
+    Late,
     /// the kernels do not cover this position
     NotCovered,
 }
@@ -220,7 +224,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
                 Err(TryLockError::WouldBlock) => continue,
             };
             if kept == Some(store.stamp) {
-                return ready(Seat { folder, store, map, kept: true, out: 0 }, ways);
+                return ready(Seat { folder, store, map, kept: true, out: 0, by: None }, ways);
             }
             // (of two free ones the tree that was left alone the longest goes)
             if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
@@ -234,7 +238,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
             std::thread::sleep(Duration::from_micros(50));
         }
     }
-    ready(Seat { folder, store: free?, map, kept: false, out: 0 }, ways)
+    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None }, ways)
 }
 
 /// After a silence the store is of use again once the GPU has ended all it was given, and empty then.
@@ -270,8 +274,9 @@ impl Seat {
             flow.aim(s, cfg);
             reused = flow.visits();
         } else {
-            match flow.plant(map, s, cfg) {
+            match flow.plant_by(map, s, cfg, self.by) {
                 Ok(()) => {}
+                Err(Not::Late) => return Err(Nothing::Late),
                 Err(Not::Lost) => {
                     self.folder.stalled(&e.map.name);
                     return Err(Nothing::Silent);
