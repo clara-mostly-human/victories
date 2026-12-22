@@ -483,7 +483,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
 kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device float2* bounds [[buffer(7)]], device const WvCell* cells [[buffer(12)]], device const uint* act [[buffer(17)]],
                        device float* ests [[buffer(18)]], device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]],
-                       device const WvAims* aims [[buffer(27)]], device WvJob* jobs [[buffer(8)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                       device WvAims* aims [[buffer(27)]], device WvJob* jobs [[buffer(8)]], device Chance* fields [[buffer(28)]], device const uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];
@@ -521,12 +521,37 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         sure = min(simd_min(sure), all_else.least);
         likely = min(simd_min(likely), all_else.likely);
         // Better than what is known: then the chances are those of this mix.
+        if (sure < (z == 0 ? out.x : -out.y) + 0.05f * wv_eps(h, r)) sure = -INFINITY;     // (not worth it)
         if (r < h.depth && sure > (z == 0 ? out.x : -out.y)) {
-            const uint n = r * (FW * FW / 32 + 1);
-            const uint at = lane == 0 ? atomic_fetch_add_explicit((device atomic_uint*)&h.plans[0], n, memory_order_relaxed) : 0;
+            // How far off it can be tick by tick, and the groups for the tiles in between.
+            device const uint* ex = extras + q.xat[1 - z];
+            int far[8], box[8];
+            uint n = 0;
+            for (int k = 1; k <= (int)r; k++) {
+                int f = 0;
+                for (uint j = lane; j < few + all_else.n; j += 32) {
+                    if (j >= few && (ex[j - few] & XREST) == 0) continue;
+                    for (int i = 0; i < WG; i++) {
+                        if (p[i] == 0) continue;
+                        const WvCell o = cells[strip[i] + j];
+                        if (j >= few && o.child != NONE && o.child >= LATER) continue;
+                        const int2 come = abs(wv_come(o.where, z));
+                        f = max(f, max(come.x, come.y) + (k == 1 ? 0 : wv_far(o, z, k - 1, r - 1, fields, h)));
+                    }
+                }
+                far[k] = simd_max(f);
+                box[k] = min(max(far[k], (int)fl_side(fields, h, id, z)[(k - 1) * FT + FFAR]), FW / 2);
+                n += ((2 * box[k] + 1) * (2 * box[k] + 1) + 31) / 32;
+            }
             if (lane == 0) {
-                if (at + n > h.jmax) atomic_fetch_or_explicit(&h.full, 512, memory_order_relaxed);
-                for (uint k = 0; k < n && at + n <= h.jmax; k++) jobs[at + k] = WvJob{place * 2 + z, (1 + k / (FW * FW / 32 + 1)) << 8 | k % (FW * FW / 32 + 1), 0, 0, 0, 0, 0, 0};
+                uint at = atomic_fetch_add_explicit((device atomic_uint*)&h.plans[0], n, memory_order_relaxed);
+                if (at + n > h.jmax) {
+                    atomic_fetch_or_explicit(&h.full, 512, memory_order_relaxed);
+                } else {
+                    for (int k = 1; k <= (int)r; k++) for (int t = 0; t < (2 * box[k] + 1) * (2 * box[k] + 1); t += 32) {
+                        jobs[at++] = WvJob{place * 2 + z, (uint)k << 8 | t / 32, 0, 0, (uint)box[k], (uint)far[k], 0, 0};
+                    }
+                }
             }
         }
         if (z == 0) {

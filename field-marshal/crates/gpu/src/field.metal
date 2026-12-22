@@ -3,7 +3,7 @@
 // least this side has for sure against any of them (from its own side), and likely.
 // WvHead.tell: shots that get cells of their own in a wave, at most, where they lead to positions with more than one tick to go
 struct WvJob {
-    uint place, first;        // the place in `act` times 2, and the side; which 32 shots (in `wave_plan`: the tick, and which 32 tiles)
+    uint place, first;        // the place in `act` times 2, and the side; which 32 shots (in `wave_plan`: the tick, and which 32 tiles; `bites`: how far off tiles are looked at, `near`: how far off it can be)
     float least, likely;
     uint bites, near, bodies, none;
 };
@@ -65,7 +65,7 @@ inline int wv_far(WvCell o, int z, int k, int d, device Chance* fields, device c
 // of the other's repulsor (it is not ready a second time).
 inline void fl_first(thread const Ctx& c, thread const WLook& l, device Chance* fields, device const WvHead& h, uint n, int z, int i, int d, int pic) {
     device Chance* to = fl_side(fields, h, n, z);
-    for (uint k = 0; k < h.fs / 2; k++) ((device uint*)to)[k] = 0;
+    for (int k = 0; k < d * FT / 2; k++) ((device uint*)to)[k] = 0;
     thread const WSide& me = l.s[z];
     thread const WSide& it = l.s[1 - z];
     const int px = c.s.f[i].px, py = c.s.f[i].py, ready = it.can_burst ? it.burst : 99;
@@ -89,7 +89,7 @@ inline void fl_first(thread const Ctx& c, thread const WLook& l, device Chance* 
     }
 }
 // A side's floor has got better (`wave_worth`): the chances of the plan behind it, from the mix over its guessed turns. A group for each
-// tick and 32 tiles, a thread a tile; the last one of a tick, with a single tile, works out how far off the plan can be too.
+// tick and 32 tiles, a thread a tile.
 kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device const WvNode* nodes [[buffer(6)]], device const WvJob* jobs [[buffer(8)]],
                       device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]], device const uint* act [[buffer(17)]],
                       device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]], device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]],
@@ -131,23 +131,13 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     device Chance* to = fl_side(fields, h, id, z) + (k - 1) * FT;
-    if (part == FW * FW / 32) {
-        int far = 0;
-        for (uint j = lane; j < few + many; j += 32) {
-            for (int i = 0; i < WG; i++) {
-                if (p[i] == 0) continue;
-                const WvCell o = cells[strip[i] + (j < few ? j : few + rest[j - few])];
-                if (j >= few && o.child != NONE && o.child >= LATER) continue;
-                const int2 come = abs(wv_come(o.where, z));
-                far = max(far, max(come.x, come.y) + (k == 1 ? 0 : wv_far(o, z, k - 1, r - 1, fields, h)));
-            }
-        }
-        far = simd_max(far);
-        if (lane == 0) to[FFAR] = far;
-    }
+    // (only tiles where it can be, or could before)
+    const int box = jobs[tid].bites, wide = 2 * box + 1;
+    if (lane == 0 && part == 0) to[FFAR] = jobs[tid].near;
     const uint t = part * 32 + lane;
-    if (t >= FW * FW) return;
-    int2 v = int2((int)(t % FW) - FW / 2, (int)(t / FW) - FW / 2);
+    if (t >= (uint)(wide * wide)) return;
+    int2 v = int2((int)t % wide - box, (int)t / wide - box);
+    device Chance& out = to[fl_tile(v)];
     v = turned_back(pic, v.x, v.y);
     float most = 0;
     for (uint j = 0; j < few; j++) {
@@ -172,7 +162,7 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
         }
         most = max(most, w);
     }
-    to[t] = (Chance)min(ceil(most / whole + 0.3f), (float)TWICE);
+    out = (Chance)min(ceil(most / whole + 0.3f), (float)TWICE);
 }
 
 // What a cell is worth to side `z`: for sure, and likely.
