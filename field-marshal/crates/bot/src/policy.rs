@@ -266,6 +266,9 @@ pub struct Playbook {
     /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
     /// worked out from what is shown afterwards.
     pub track_unseen: bool,
+    /// Every guess gets what is known of the hidden opponent's guns and power-up (the tracker's, from its shots and blasts in view
+    /// and with `track_unseen`), in place of those of a fighter that has not attacked since it went out of sight.
+    pub tree_pv_fog_timers: bool,
     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
@@ -639,6 +642,7 @@ impl Default for Playbook {
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
             track_unseen: false,
+            tree_pv_fog_timers: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
             tree_pv_open: false,
@@ -880,6 +884,7 @@ impl Playbook {
         if let Some(a) = v.get("tree_pv_fog_maps").and_then(Value::as_array) {
             p.tree_pv_fog_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
         }
+        p.tree_pv_fog_timers = v.get("tree_pv_fog_timers").and_then(Value::as_bool).unwrap_or(p.tree_pv_fog_timers);
         if let Some(x) = v.get("track_unseen").and_then(Value::as_bool) {
             p.track_unseen = x;
         }
@@ -3452,6 +3457,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
         let known = root.fighters[1 - me];
         root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
+        if pb.tree_pv_fog_timers {
+            let o = &mut root.fighters[1 - me];
+            o.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
+            o.power_until = o.power_until.max(known.power_until);
+        }
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };

@@ -1,6 +1,6 @@
 {
   "default": {
-    "name": "learned/wide+unseen",
+    "name": "learned/wide+unseen+timers",
     "tree_ms": 450,
     "tree_value": 1.0,
     "tree_gen": 13,
@@ -25,8 +25,9 @@
       "columns-21",
       "pillars-21"
     ],
-    "track_unseen": true
+    "track_unseen": true,
+    "tree_pv_fog_timers": true
   },
   "opponents": {},
-  "_note": "quarter-master, Dec 22 2026: foot-soldier's settings and the wide nets as they were, plus track_unseen: the opponent's hp, timers and the pads it took while out of sight are worked out from what is shown afterwards. Way back: take track_unseen out."
+  "_note": "quarter-master, Dec 22 2026: as in r72-da53bdf (track_unseen), plus tree_pv_fog_timers: where the opponent is out of sight, every guess at it gets what is known of its guns and power-up from its shots and blasts in view, in place of guns that are ready. Way back: take tree_pv_fog_timers out."
 }
