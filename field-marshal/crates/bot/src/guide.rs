@@ -116,6 +116,9 @@ pub struct How {
     /// past four ticks only the root's turns that lines go through are asked about, those with most lines first,
     /// so that the solver gets deeper
     pub busy: bool,
+    /// a turn is refused only when it costs more than the margin over the last two numbers of ticks solved, each asked anew. (What a
+    /// turn costs over 3 or 4 ticks is often gone a tick later: a pad is reached or a shot lands only then.)
+    pub twice: bool,
     /// the turns the store leaves us at the root, all equally good
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
@@ -176,6 +179,12 @@ struct Place {
     judged: Option<[Judged; 2]>,
     /// what each of our turns gives up at least and at most
     cost: Vec<[f64; 2]>,
+    /// `How::twice`: the ticks that was found for, the same over a tick less, theirs that cost more than the margin over both, and
+    /// the answers found the first time
+    of: u32,
+    less: Vec<[f64; 2]>,
+    out: [Vec<bool>; 2],
+    kept: [Vec<RawTurn>; 2],
 }
 
 /// The steps by which it is found out how much a refused turn gives up, in margins.
@@ -183,7 +192,7 @@ const STEPS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 
 fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>]) {
     let all: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
-    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new() };
+    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
     let mut places: Vec<Place> = at.iter().map(new).collect();
     // our turns in all the searches, in the order they came up
     let mut ours: Vec<RawTurn> = Vec::new();
@@ -231,11 +240,25 @@ impl Place {
         self.live.go_on(left(how));
         let (d, v) = (self.depth, self.worths[self.depth as usize - 1]);
         // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
-        let j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, how.ahead, self.judged.as_ref())?;
+        let anew = (how.twice && self.judged.is_some()).then(|| again(&self.kept));
+        let mut j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, how.ahead, anew.as_ref().or(self.judged.as_ref()))?;
         // (one that stands only as an answer to a turn of theirs costs more than the margin too)
         let out: Vec<usize> = (0..ours.len()).filter(|i| !j[0].open[*i] || j[0].answers.contains(&ours[*i])).collect();
         let low = self.live.at_least(d, v, &out.iter().map(|i| ours[*i]).collect::<Vec<_>>(), &STEPS.map(|s| s * how.margin), how.ahead)?;
         let best = self.live.best(d)?;
+        if how.twice {
+            if self.judged.is_none() {
+                self.kept = [j[0].answers.clone(), j[1].answers.clone()];
+            }
+            if self.of != d {
+                let next = self.of + 1 == d;
+                self.less = if next { std::mem::take(&mut self.cost) } else { Vec::new() };
+                self.out[1] = if next { std::mem::take(&mut self.out[0]) } else { Vec::new() };
+                self.of = d;
+            }
+            self.out[0] = costly(&j[1], &self.lists[1]);
+            spare(&mut j[1], &self.lists[1], &self.out[1]);
+        }
         self.cost = ours.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
         for (i, low) in out.into_iter().zip(low) {
             let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
@@ -244,12 +267,19 @@ impl Place {
         self.judged = Some(j);
         Some(())
     }
+
+    /// What turn `i` gives up here, at least (`k` 0) or at most. (One that came up since the last question is not known.)
+    fn gives(&self, i: usize, k: usize, twice: bool) -> f64 {
+        let none = [0.0, 100.0];
+        let now = self.cost.get(i).unwrap_or(&none)[k];
+        // (over two numbers of ticks the lesser counts, and nothing where only one was asked about)
+        if twice { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
+    }
 }
 
 /// Tells each search which turns stand.
 fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc<Shared>]) {
-    // (a turn that came up since the last question of a position is not known there)
-    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.cost.get(i).map_or([0.0, 100.0][k], |c| c[k])).sum::<f64>();
+    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.gives(i, k, how.twice)).sum::<f64>();
     let best = (0..ours.len()).map(|i| sum(i, 1)).fold(f64::MAX, f64::min);
     let stands: Vec<bool> = (0..ours.len()).map(|i| sum(i, 0) < best + how.margin - 1e-6).collect();
     let ok = |t: &RawTurn| ours.iter().position(|q| q == t).is_none_or(|i| stands[i]);
@@ -309,6 +339,10 @@ struct Top {
     /// `How::busy`: the ticks each of its turns was last asked about for
     asked: [Vec<u32>; 2],
     before: Option<[Judged; 2]>,
+    /// `How::twice`: the ticks last asked about, which turns cost more than the margin over them, and which over a tick less
+    out: (u32, [Vec<bool>; 2], [Vec<bool>; 2]),
+    /// and the turns found as answers the first time
+    kept: [Vec<RawTurn>; 2],
     /// solved as deep as it goes
     over: bool,
 }
@@ -320,7 +354,7 @@ const SHARE: f32 = 0.04;
 
 impl Top {
     fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, over: false }
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), before: None, out: Default::default(), kept: Default::default(), over: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -371,7 +405,21 @@ impl Top {
     fn tell(&mut self, sh: &Shared, how: &How, me: usize, n: u32, l: [Vec<RawTurn>; 2]) -> bool {
         self.live.go_on(left(how));
         let v = self.worths[self.depth as usize - 1];
-        let Some(j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, self.before.as_ref()) else { return false };
+        let anew = (how.twice && self.before.is_some()).then(|| again(&self.kept));
+        let Some(mut j) = self.live.judge(self.depth, v, [&l[0], &l[1]], how.margin, how.ahead, anew.as_ref().or(self.before.as_ref())) else { return false };
+        if how.twice {
+            if self.before.is_none() {
+                self.kept = [j[0].answers.clone(), j[1].answers.clone()];
+            }
+            let out = [0, 1].map(|z| costly(&j[z], &l[z]));
+            if self.out.0 != self.depth {
+                self.out = (self.depth, Default::default(), if self.out.0 + 1 == self.depth { std::mem::take(&mut self.out.1) } else { Default::default() });
+            }
+            self.out.1 = out;
+            for z in 0..2 {
+                spare(&mut j[z], &l[z], &self.out.2[z]);
+            }
+        }
         self.asked = [0, 1].map(|z| vec![self.depth; l[z].len()]);
         (self.seen, self.lists, self.before) = (n, l, Some(j));
         self.say(sh, how, me, true);
@@ -473,6 +521,24 @@ impl Top {
             }
         }
         self.say(sh, how, me, true);
+    }
+}
+
+/// What is known before turns are asked about anew: the answers alone.
+fn again(kept: &[Vec<RawTurn>; 2]) -> [Judged; 2] {
+    [0, 1].map(|z| Judged { answers: kept[z].clone(), ..Default::default() })
+}
+
+/// Which turns of the list cost more than the margin. (One that stands only as an answer to a turn of the other does too.)
+fn costly(j: &Judged, list: &[RawTurn]) -> Vec<bool> {
+    list.iter().zip(&j.open).map(|(t, open)| !open || j.answers.contains(t)).collect()
+}
+
+/// Lets those stand again that did not cost more than the margin over a tick less, or were not asked about then.
+fn spare(j: &mut Judged, list: &[RawTurn], less: &[bool]) {
+    for (i, t) in list.iter().enumerate().filter(|(i, _)| less.get(*i) != Some(&true)) {
+        j.open[i] = true;
+        j.answers.retain(|a| a != t);
     }
 }
 

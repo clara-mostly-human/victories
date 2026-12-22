@@ -65,6 +65,10 @@ fn main() {
                     let l = &lists[i];
                     let j = live.judge(d, v, [&l[me], &l[1 - me]], margin, false, None).unwrap();
                     let low = live.at_least(d, v, &l[me], &[0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0], false).unwrap();
+                    // against the worst of the best answers there are, with the time each takes
+                    let from = Instant::now();
+                    let worst: Vec<f64> = l[me].iter().map(|t| live.gives_up(d, *t, v).unwrap_or(f64::NAN)).collect();
+                    println!("     worst, {:.0?} for {}: {}", from.elapsed(), worst.len(), l[me].iter().zip(&worst).map(|(t, c)| format!("{} {c:.1}", shown(t))).collect::<Vec<_>>().join(" "));
                     let rows: Vec<String> = l[me].iter().zip(&low).zip(&j[0].open).map(|((t, c), o)| format!("{}{} {c}", if *o { "" } else { "x" }, shown(t))).collect();
                     println!("   guess {i} at {:?} ({w:.2}), {d} ticks: worth {v:.2}; {}", s.fighters[1 - me].pos, rows.join(" "));
                 }
@@ -72,7 +76,7 @@ fn main() {
             for _ in 0..times {
                 let from = Instant::now();
                 let end = from + Duration::from_secs_f64(ms / 1e3);
-                let how = How { threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, among: None, shelf: None, started: from, end };
+                let how = How { threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, among: None, shelf: None, started: from, end };
                 let round = start_round(e, &at, me, how);
                 round.iter().zip(&lists).for_each(|(b, l)| b.guide.show(l.clone()));
                 let mut last = None;

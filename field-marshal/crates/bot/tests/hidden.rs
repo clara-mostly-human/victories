@@ -25,7 +25,7 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
             })
             .collect();
         let (from, d, margin) = (Instant::now(), 3, 2.0);
-        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+        let how = How { threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
         let round = start_round(e, &at, me, how);
         let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
         // (the second search begins when the first has been told something)
@@ -97,7 +97,7 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
     let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
     let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
     let from = Instant::now();
-    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+    let how = |end: u64| How { threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
     let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
     let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
     for (b, name) in [(one, "in sight"), (round, "hidden")] {
@@ -114,5 +114,69 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
         assert!(open[idle], "{name}: the search has to know of it");
         assert!(b.said().only.contains(&RawTurn::IDLE), "{name}: {:?}", b.said().only);
         assert!(lists[me].iter().zip(open).any(|(t, o)| *o && !b.said().only.contains(t)), "{name}: something is left to play");
+    }
+}
+
+/// Tick 40 of a ladder game (`pad40.jsonl`): over 3 ticks a step south costs 24 hp, over 4 and more nothing.
+#[test]
+fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+    std::env::set_var("VICTRIS_STORE_BITS", "18");
+    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
+    let e = lasting(&r.engine);
+    let mut s = e.new_match(r.seed);
+    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
+    assert_eq!((s.tick, s.fighters[1].pos), (40, [13, 15]));
+    let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+    let me = 1;
+    let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+    let south = list[me].iter().position(|t| *t == RawTurn::step(4)).expect("a step south");
+    // what it costs by the solver itself
+    let mut live = Live::new(e, &s, me, 60.0, None, false);
+    let by: Vec<f64> = (3..=5).map(|d| { let v = live.worth(d).unwrap(); live.at_least(d, v, &list[me][south..=south], &[1.0, 8.0], false).unwrap()[0] }).collect();
+    assert_eq!(by, [8.0, 0.0, 0.0]);
+    let net: &'static PvNet = Box::leak(Box::new(net));
+    for (twice, round) in [(false, false), (true, false), (false, true), (true, true)] {
+        let from = Instant::now();
+        let how = How { threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+        b.guide.show(list.clone());
+        // what was said over 3, 4 and 5 ticks
+        let mut says: Vec<(u32, bool, usize)> = Vec::new();
+        while says.last().is_none_or(|l| l.0 < 5) {
+            for t in b.guide.heard() {
+                let Keep::Open(open, _) = &t.keep[me] else { panic!("nothing said of our turns") };
+                says.push((t.ticks, open[south] && !b.said().only.contains(&list[me][south]), open.iter().filter(|o| **o).count()));
+            }
+            assert!(from.elapsed() < Duration::from_secs(59), "not solved in time: {says:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stands: Vec<bool> = says.iter().map(|l| l.1).collect();
+        if twice {
+            assert_eq!(stands, [true; 3], "round {round}: {says:?}");
+        } else {
+            // (without it the word over 3 ticks stands, but for turns the solver plays itself a tick later)
+            assert!(!stands[0], "round {round}: {says:?}");
+            assert!(round || stands == [false; 3], "{says:?}");
+        }
+        // (after 3 ticks nothing is refused with it, and later still something is)
+        assert!(!twice || says[0].2 == list[me].len() && says[2].2 < list[me].len(), "{says:?}");
+    }
+}
+
+/// A shot that joined the search's list after the solver's last question can be played, a refused turn cannot.
+#[test]
+fn a_turn_nobody_asked_about_stands() {
+    use victris_engine::pvsearch::{Act, Ruled, Told};
+    let act = |d: u8| Act::of(RawTurn::step(d).pack().unwrap(), 0.25, 0, 0.0);
+    for among in [false, true] {
+        let mut acts = [vec![act(0), act(1), act(2)], vec![act(0)]];
+        let mut ruled = Ruled::default();
+        assert_eq!(ruled.settled(0, 3), None);
+        let keep = if among { Keep::Among(vec![RawTurn::step(0), RawTurn::step(2)]) } else { Keep::Open(vec![true, false, true], Vec::new()) };
+        assert!(ruled.hold(&mut acts, &Told { node: 0, ticks: 4, keep: [keep, Keep::All], further: Vec::new() }));
+        acts[0].push(act(3));
+        // (turns the store left are all there are to be)
+        assert_eq!(ruled.settled(0, 4), Some(vec![true, false, true, !among]));
+        assert_eq!((ruled.asked(0), ruled.settled(1, 1)), (3, None));
     }
 }

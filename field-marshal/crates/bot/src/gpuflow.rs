@@ -210,6 +210,8 @@ pub struct Found {
     pub earned: [Vec<(RawTurn, f32)>; 2],
     /// the turns a solver beside the search has left standing, in the same order (`Flow::settled`)
     pub settled: [Option<Vec<bool>>; 2],
+    /// how many of them, from the list's start, it was asked about
+    pub asked: [usize; 2],
     /// whether it ruled out the turn of each that had the most lines by then (`Flow::turned`)
     pub turned: [bool; 2],
     /// for fighter 0
@@ -352,7 +354,7 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: flow.root(), settled: [flow.settled(0), flow.settled(1)], turned: [flow.turned(0), flow.turned(1)], earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
+        Ok(Found { root: flow.root(), settled: [flow.settled(0), flow.settled(1)], asked: [flow.asked(0), flow.asked(1)], turned: [flow.turned(0), flow.turned(1)], earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how

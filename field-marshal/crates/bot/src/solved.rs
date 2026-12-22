@@ -3,10 +3,12 @@
 //! Needs `store.rs`, `window.rs` and `flight.rs` beside it and nothing else, so that any program
 //! can use the store the bot plays from:
 //!
-//!     let book = Book::open("solved.store", 5, 7)?;             // once, shared by all threads
-//!     if let Some(f) = book.find(&engine, &believed, seat) {    // opponent in sight
-//!         let turn = f.draw(u);                                 // u in 0..1
-//!     }
+//! ```text
+//! let book = Book::open("solved.store", 5, 7)?;             // once, shared by all threads
+//! if let Some(f) = book.find(&engine, &believed, seat) {    // opponent in sight
+//!     let turn = f.draw(u);                                 // u in 0..1
+//! }
+//! ```
 //!
 //! THE KEY: `Window::key(state, seat, ticks)`. Has to match: everything that can still matter in
 //! those ticks (where the two can get to and what stands there, timers that run out in time,

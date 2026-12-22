@@ -1,0 +1,149 @@
+//! hiddenworth: what playbooks play while the opponent is out of sight, weighed on the true position with the opponent's true turn.
+//!
+//!   hiddenworth A.json,B.json,... OUT.jsonl REPLAY.jsonl... [--every 7] [--judge 100000] [--ticks 6] [--ms 3000] [--against songbird] [--unseen 1]
+//!
+//! A ladder game is gone through with the bot's tracker on the seat whose opponent's name has `--against` in it: it sees what that
+//! seat saw and is told of the turns that were sent. At every so many ticks out of sight each playbook decides. Where they differ,
+//! each turn is weighed two ways: the position after it and the turn the opponent really sent, searched on by v11's search with
+//! `--judge` lines (a value from -1 to 1 for us), and the hp it gives up on the true position over 3, 4, ... ticks by the exact solver
+//! (that also where they agree with `--all 1`). `real`: the hp lead won with the turn the opponent sent, and with best play of both
+//! over 1, 2, ... ticks after it: no network in it. `--seen N`: every Nth turn with the opponent in sight too.
+use marshal::policy::{decide, Playbook};
+use marshal::session::turn_json;
+use marshal::storeplay::solver::{lasting, Live};
+use marshal::tracker::Tracker;
+use serde_json::{json, Value};
+use std::io::Write;
+use victris_engine::events::visible_events;
+use victris_engine::observe::View;
+use victris_engine::pvsearch::PvConfig;
+use victris_engine::state::FState;
+use victris_engine::{Engine, RawTurn, State};
+
+const STEPS: [f64; 13] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0, 40.0, 60.0];
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut take = |name: &str, or: &str| -> String {
+        let Some(i) = args.iter().position(|a| a == name) else { return or.to_string() };
+        args.remove(i);
+        args.remove(i)
+    };
+    let num = |s: String| -> u32 { s.parse().expect("a number") };
+    let (every, judge, ticks, ms) = (num(take("--every", "7")), num(take("--judge", "100000")), num(take("--ticks", "6")), num(take("--ms", "3000")));
+    let seen = num(take("--seen", "0"));
+    let all = num(take("--all", "0")) > 0;
+    let (against, unseen) = (take("--against", "songbird"), num(take("--unseen", "1")) > 0);
+    let books: Vec<Playbook> = args[0]
+        .split(',')
+        .map(|f| Playbook::from_json(f, &serde_json::from_str(&std::fs::read_to_string(f).expect("a playbook")).expect("a playbook")))
+        .collect();
+    let (pb, ways) = (&books[0], books[0].flow_ways());
+    marshal::gpuflow::wait(&pb.tree_pv_gpu_dir, ways);
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&args[1]).expect("cannot write");
+    let worth = |e: &Engine, s: &State, me: usize| -> f64 {
+        let cfg = PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_flow_nodes as usize, corner: pb.corner_for(me, &e.map.name), even_root: pb.wide_root(), ..Default::default() };
+        let v = match s.result {
+            Some(r) => r.winner.map_or(0.0, |w| if w == 1 { 1.0 } else { -1.0 }),
+            None => loop {
+                if let Some(mut seat) = marshal::gpuflow::seat(&pb.tree_pv_gpu_dir, ways, e, None) {
+                    if let Ok(f) = seat.search(e, s, &cfg, None, judge, None) {
+                        break f.value as f64;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            },
+        };
+        if me == 0 { v } else { -v }
+    };
+    for path in &args[2..] {
+        let text = std::fs::read_to_string(path).expect("a replay");
+        let head: Value = serde_json::from_str(text.lines().next().expect("a header")).expect("a header");
+        let name = path.rsplit('/').next().unwrap().trim_end_matches(".jsonl");
+        let Some(them) = (0..2).find(|i| head["bots"][*i]["name"].as_str().is_some_and(|n| n.contains(&against))) else { continue };
+        let x = 1 - them;
+        let r = victris_engine::replay::parse_replay(&text).expect("a replay");
+        // (the engine of the game: the solver's own has no end of the time)
+        let e = &r.engine;
+        let long = lasting(e);
+        let mut s = e.new_match(r.seed);
+        let mut t = Tracker::for_engine(e.clone(), x, r.seed as i64);
+        t.unseen_deeds = unseen;
+        let (mut prev, mut events, mut hidden, mut shown_n, mut last) = (None, Vec::new(), 0u32, 0u32, -1i32);
+        for q in &r.ticks {
+            if s.result.is_some() {
+                break;
+            }
+            let view = View::from_state(e, &s, x);
+            let told: Vec<Value> = visible_events(e, &s, x, &events).iter().map(|v| v.to_json(e)).collect();
+            t.observe(&view, &told, prev);
+            let near = view.enemy.is_some();
+            if near {
+                last = s.tick;
+            }
+            if !(near && seen == 0) && s.fighters.iter().all(|f| f.alive) && s.fighters[x].state == FState::Idle {
+                let n = if near { shown_n += 1; shown_n % seen } else { hidden += 1; hidden % every };
+                if n == 0 {
+                    let mut told: Vec<Value> = Vec::new();
+                    let said: Vec<_> = books
+                        .iter()
+                        .map(|b| {
+                            marshal::policy::SOLVER_SAID.with(|l| l.take());
+                            let d = decide(&t, &view, b);
+                            told.push(marshal::policy::SOLVER_SAID.with(|l| l.take()).map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
+                            d
+                        })
+                        .collect();
+                    let mut turns: Vec<RawTurn> = Vec::new();
+                    said.iter().for_each(|d| if !turns.contains(&d.turn) { turns.push(d.turn) });
+                    let (mut worths, mut costs, mut real): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = Default::default();
+                    if turns.len() > 1 {
+                        for u in &turns {
+                            let (mut next, mut pair) = (s, q.turns);
+                            pair[x] = *u;
+                            e.step(&mut next, &pair);
+                            worths.push(worth(e, &next, x));
+                            // the hp lead won by the turn sent back, and by best play of both over the ticks after it
+                            let lead = |s: &State| (s.fighters[x].hp.max(0) - s.fighters[1 - x].hp.max(0)) as f64;
+                            let now = lead(&next) - lead(&s);
+                            let mut l = vec![now];
+                            if next.result.is_none() && next.fighters.iter().all(|f| f.alive) {
+                                let mut live = Live::new(long, &next, x, ms as f64 / 1e3, None, false);
+                                for d in 1..ticks {
+                                    let Some(v) = live.worth(d) else { break };
+                                    l.push(now + v);
+                                }
+                            }
+                            real.push(l);
+                        }
+                    }
+                    if turns.len() > 1 || all {
+                        let mut live = Live::new(long, &s, x, ms as f64 / 1e3, None, false);
+                        for d in 3..=ticks {
+                            let Some(v) = live.worth(d) else { break };
+                            let Some(c) = live.at_least(d, v, &turns, &STEPS, false) else { break };
+                            costs.push(c);
+                        }
+                    }
+                    let shown = |u: &RawTurn| { let mut v = turn_json(s.tick, u, e); v.as_object_mut().map(|o| o.remove("tick")); v };
+                    let rows: Vec<Value> = said
+                        .iter()
+                        .zip(told)
+                        .map(|(d, told)| {
+                            let i = turns.iter().position(|u| *u == d.turn).unwrap();
+                            json!({ "turn": shown(&d.turn), "note": d.note, "solver": told, "lines": d.sims, "worth": worths.get(i), "real": real.get(i), "gives": costs.iter().map(|c| c[i]).collect::<Vec<_>>() })
+                        })
+                        .collect();
+                    let v = json!({ "game": name, "map": e.map.name, "tick": s.tick, "seat": x, "since": if near { 0 } else { s.tick - last }, "hp": [s.fighters[x].hp, s.fighters[1 - x].hp], "at": [s.fighters[x].pos, s.fighters[1 - x].pos], "sent": shown(&q.turns[x]), "books": rows });
+                    writeln!(out, "{v}").unwrap();
+                }
+            }
+            prev = Some(q.turns[x]);
+            e.step_events(&mut s, &q.turns, &mut events);
+            if q.hash.as_ref().is_some_and(|h| e.state_hash(&s) != *h) {
+                eprintln!("{name} at tick {}: not this engine's game any more", s.tick);
+                break;
+            }
+        }
+    }
+}

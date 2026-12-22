@@ -594,6 +594,9 @@ pub struct Playbook {
     /// to be on, and a turn is refused when what it gives up on each, by the tiles' weights, comes to `store_guide_hp` more than for
     /// the best turn (`guide::start_round`).
     pub store_guide_hidden: bool,
+    /// a turn is refused only when it costs `store_guide_hp` or more over both of the last two numbers of ticks solved, each asked
+    /// anew (`guide::How::twice`). Without it what was refused over 3 ticks stays refused, though a tick more often shows it free.
+    pub store_guide_twice: bool,
     /// where the solver's answers of a move and the positions the search spent most lines on are
     /// written, a line each ("": nowhere; `gather`)
     pub store_found: String,
@@ -876,6 +879,7 @@ impl Default for Playbook {
             store_guide_ahead: false,
             store_guide_busy: false,
             store_guide_hidden: false,
+            store_guide_twice: false,
             store_found: String::new(),
             store_busy: String::new(),
             store_searched: String::new(),
@@ -1108,7 +1112,7 @@ impl Playbook {
         if let Some(x) = v.get("store_guide_line").and_then(|x| x.as_u64().or(x.as_bool().map(u64::from))) {
             p.store_guide_line = x as u32;
         }
-        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden)] {
+        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice)] {
             if let Some(x) = v.get(name).and_then(Value::as_bool) {
                 *to = x;
             }
@@ -2370,6 +2374,8 @@ pub struct SolverSaid {
     pub changed: bool,
     /// the turn most lines took of those left was there only as an answer (`guide::Said::only`), and another was played
     pub answer: bool,
+    /// the turn played joined the search's list after the solver's last question
+    pub unasked: bool,
 }
 
 thread_local! {
@@ -2695,7 +2701,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref(), &only)) else { return idle };
                     if let Some(b) = &beside {
                         let last = b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]));
-                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me], answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)) })));
+                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me], answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]) })));
                         LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: Some(b.said()), lengths: vec![f.lines as u64], reused: f.reused, held: [0; 2], passed: Default::default(), found: Default::default(), recalled: Default::default() }));
                     }
                     if let Some(stamp) = f.stamp {
@@ -3922,7 +3928,7 @@ fn standing(root: &[Vec<(RawTurn, u32, f32)>; 2], me: usize, settled: Option<&[b
 fn heard_since(g: &victris_engine::pvsearch::Guide, me: usize, list: &[(RawTurn, u32, f32)], settled: &mut Option<Vec<bool>>) {
     for w in g.heard() {
         if let victris_engine::pvsearch::Keep::Open(open, more) = &w.keep[me] {
-            let l: Vec<bool> = list.iter().enumerate().map(|(i, a)| open.get(i).copied().unwrap_or(false) || more.contains(&a.0)).collect();
+            let l: Vec<bool> = list.iter().enumerate().map(|(i, a)| open.get(i).copied().unwrap_or(true) || more.contains(&a.0)).collect();
             if open.len() <= list.len() && l.contains(&true) {
                 *settled = Some(l);
             }
@@ -3933,10 +3939,11 @@ fn heard_since(g: &victris_engine::pvsearch::Guide, me: usize, list: &[(RawTurn,
 /// Our turns over all guesses at a hidden opponent, with the lines each took by the guesses' weights and their mean result, without
 /// those the solver refused (it says the same of a turn on every guess it was asked on). None where it left nothing that lines went to.
 fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)]) -> Option<Vec<(RawTurn, f32, f32)>> {
-    let said = |t: &RawTurn, what: bool| guesses.iter().any(|g| g.2.as_ref().is_some_and(|l| g.1.iter().position(|a| a.0 == *t).is_some_and(|i| l[i] == what)));
+    // (a turn that came up after the last question of a guess stands there; where it was asked about says more)
+    let refused = |t: &RawTurn| guesses.iter().any(|g| g.2.as_ref().is_some_and(|l| g.1.iter().position(|a| a.0 == *t).is_some_and(|i| !l[i])));
     let mut out: Vec<(RawTurn, f32, f32)> = Vec::new();
     for (weight, list, _) in guesses {
-        let list: Vec<_> = list.iter().filter(|a| a.1 > 0 && (said(&a.0, true) || !said(&a.0, false))).collect();
+        let list: Vec<_> = list.iter().filter(|a| a.1 > 0 && !refused(&a.0)).collect();
         let lines = list.iter().map(|a| a.1 as f32).sum::<f32>().max(1.0);
         for a in list {
             let part = weight * a.1 as f32 / lines;
@@ -3954,7 +3961,7 @@ fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool
 
 /// How the playbook wants the solver beside a search (`store_guide`).
 fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, started: Instant, end: Instant) -> crate::guide::How {
-    crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, shelf, started, end }
+    crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, shelf, started, end }
 }
 
 /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
@@ -4289,7 +4296,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // (the solver got as far as this on all of them)
         let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
         let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
-        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, answer: false })));
+        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, answer: false, unasked: false })));
         note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
     }
     let took = started.elapsed().as_millis() as u64;

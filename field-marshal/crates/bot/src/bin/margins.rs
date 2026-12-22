@@ -26,6 +26,7 @@ fn main() {
         args.remove(i).parse().expect(name)
     };
     let (every, lines, judge, kid, ticks, first) = (take("--every", 5), take("--lines", 200_000), take("--judge", 600_000), take("--kid", 50_000), take("--ticks", 5), take("--first", 0));
+    let secs = take("--ms", 3000) as f64 / 1e3;
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[0]).expect("the playbook")).expect("the playbook");
     let pb = Playbook::from_json("margins", &v);
     let ways = pb.flow_ways();
@@ -41,6 +42,15 @@ fn main() {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    };
+    // a turn in a word: m or d with the way it goes, the attack's first letter with its tile
+    let shown = |t: &RawTurn| -> String {
+        let v = marshal::session::turn_json(0, t, &Engine::shipped("arena-21"));
+        let mut w = String::new();
+        if let Some(d) = v["move"].as_str() { w += &format!("m{d}"); }
+        if let Some(d) = v["dash"].as_str() { w += &format!("d{d}"); }
+        if let Some(a) = v["attack"]["name"].as_str() { w += &format!("{}{},{}", &a[..2], v["attack"]["target"][0], v["attack"]["target"][1]); }
+        if w.is_empty() { "stay".into() } else { w.replace("null,null", "") }
     };
     for path in &args[2..] {
         let text = std::fs::read_to_string(path).expect("a replay");
@@ -63,18 +73,27 @@ fn main() {
                     let most = |ok: &dyn Fn(usize) -> bool| (0..list.len()).filter(|i| ok(*i)).max_by_key(|i| root[*i].1);
                     if let (Some(a), true) = (most(&|_| true), list.len() > 1) {
                         let from = Instant::now();
-                        let mut live = Live::new(e, &s, x, 6.0, None, false);
+                        let mut live = Live::new(e, &s, x, secs, None, false);
                         let mut costs: Vec<Vec<f64>> = Vec::new();
+                        let (mut hard, mut hard_ms): (Vec<Vec<f64>>, Vec<u128>) = Default::default();
                         let mut ms = Vec::new();
                         for d in 3..=ticks {
                             let Some(v) = live.worth(d) else { break };
                             ms.push(from.elapsed().as_millis());
                             let Some(c) = live.at_least(d, v, &list, &STEPS, false) else { break };
                             costs.push(c);
+                            // against the worst of the best answers: the turns the search gave a hundredth of its lines
+                            let all: u32 = root.iter().map(|q| q.1).sum();
+                            let t0 = Instant::now();
+                            let w: Option<Vec<f64>> = (0..list.len()).map(|i| if root[i].1 * 100 >= all { live.gives_up(d, list[i], v) } else { Some(99.0) }).collect();
+                            let Some(w) = w else { break };
+                            hard.push(w);
+                            hard_ms.push(t0.elapsed().as_millis());
                         }
+                        let of_hard: Vec<f64> = hard.iter().map(|c| (c[a] * 100.0).round() / 100.0).collect();
                         let of_a: Vec<f64> = costs.iter().map(|c| c[a]).collect();
-                        let mut line = format!("AT {name} {} {x} {} | {of_a:?} | {ms:?} |", s.tick, e.map.name);
-                        if of_a.iter().any(|c| *c >= 1.0) {
+                        let mut line = format!("AT {name} {} {x} {} {} {} | {of_a:?} {of_hard:?} | {ms:?} {hard_ms:?} |", s.tick, e.map.name, s.fighters[x].hp, s.fighters[1 - x].hp);
+                        if of_a.iter().chain(&of_hard).any(|c| *c >= 1.0) {
                             // the turns to weigh: for each depth and margin the one with most lines of those that cost less
                             let mut picks: Vec<(u32, f64, usize)> = Vec::new();
                             for (k, c) in costs.iter().enumerate() {
@@ -82,6 +101,15 @@ fn main() {
                                     if c[a] >= m {
                                         if let Some(b) = most(&|i| c[i] < m) {
                                             picks.push((k as u32 + 3, m, b));
+                                        }
+                                    }
+                                }
+                            }
+                            for (k, c) in hard.iter().enumerate() {
+                                for m in [1.0, 2.0, 4.0, 8.0, 16.0] {
+                                    if c[a] >= m {
+                                        if let Some(b) = most(&|i| c[i] < m) {
+                                            picks.push((k as u32 + 13, m, b));
                                         }
                                     }
                                 }
@@ -112,9 +140,9 @@ fn main() {
                                 known.push((i, v));
                                 v
                             };
-                            line += &format!(" SEARCH {:?} {:.4} {:.3} |", list[a].pack().unwrap_or(0), worth(a), root[a].1 as f64 / root.iter().map(|q| q.1 as f64).sum::<f64>());
+                            line += &format!(" SEARCH {} {:.4} {:.3} |", shown(&list[a]), worth(a), root[a].1 as f64 / root.iter().map(|q| q.1 as f64).sum::<f64>());
                             for (d, m, b) in picks {
-                                line += &format!(" {d}:{m}:{:?}:{:.4}", list[b].pack().unwrap_or(0), worth(b));
+                                line += &format!(" {d}:{m}:{}:{:.4}", shown(&list[b]), worth(b));
                             }
                         }
                         writeln!(out, "{line}").unwrap();

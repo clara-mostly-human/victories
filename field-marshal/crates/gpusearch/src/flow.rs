@@ -626,6 +626,10 @@ impl<C: Chip> Flow<C> {
         let len = self.lists()[x].len();
         self.ruled.settled(x, len)
     }
+    /// How many of the root's turns of fighter `x` the solver was asked about (`Ruled::asked`).
+    pub fn asked(&self, x: usize) -> usize {
+        self.ruled.asked(x)
+    }
     /// What the search did since the tree was planted, positions in the store, lines waiting.
     pub fn told(&self) -> (Told, usize, usize) {
         let (mut t, mut n, mut w) = (Told::default(), 0, 0);

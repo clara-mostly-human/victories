@@ -1068,6 +1068,8 @@ pub struct Ruled {
     free: [Vec<f32>; 2],
     /// what was said of each turn; None: nothing yet
     says: [Vec<Option<bool>>; 2],
+    /// whether the last word names the only turns there are to be (`Keep::Among`, `Keep::Only`), or refuses some of those asked about
+    strict: [bool; 2],
 }
 
 /// The share of a turn that is ruled out: so low that it is never picked, whatever it brought.
@@ -1083,9 +1085,18 @@ impl Ruled {
         self.says[x].get(i) == Some(&Some(false))
     }
     /// The turns of fighter `x` left standing, in the order of the list (`Search::settled`): None where nothing was said of them.
+    /// A turn that joined the list after the solver's last question (a shot ahead, `lead_turns`) stands: nobody refused it.
     pub fn settled(&self, x: usize, len: usize) -> Option<Vec<bool>> {
-        let l: Vec<bool> = (0..len).map(|i| self.says[x].get(i) == Some(&Some(true))).collect();
+        if self.says[x].is_empty() {
+            return None;
+        }
+        let l: Vec<bool> = (0..len).map(|i| if self.strict[x] { self.says[x].get(i) == Some(&Some(true)) } else { !self.out(x, i) }).collect();
         l.contains(&true).then_some(l)
+    }
+
+    /// How many turns of fighter `x`, from the list's start, the last word says something of.
+    pub fn asked(&self, x: usize) -> usize {
+        self.says[x].iter().rposition(|s| s.is_some()).map_or(0, |i| i + 1)
     }
 
     /// The lists as they would be without it.
@@ -1144,6 +1155,7 @@ impl Ruled {
                 }
             }
             self.says[x] = says;
+            self.strict[x] = matches!(keep, Keep::Among(_) | Keep::Only(_));
         }
         self.put(acts);
         true
