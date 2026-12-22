@@ -760,6 +760,15 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
                 fetch_line(flow_home(f, asks[i + 8].id));
             }
         }
+        if (f.H.join != 0) {
+            // (where the position's name is or will be, then the position that is there already)
+            size_t most = f.places.size() - 1;
+            if (i + 7 < n) fetch(f.places.data() + (got[i + 7].name.a & most));
+            if (i + 3 < n) {
+                const FlowName& t = f.places[got[i + 3].name.a & most];
+                if (t.round == f.names_round && t.name.b == got[i + 3].name.b) fetch(f.nodes + t.id);
+            }
+        }
         if (i + 5 < n && f.nodes[asks[i + 5].id].place != 0) {
             const FlowLine& t = f.lines[f.nodes[asks[i + 5].id].place - 1];
             for (uint k = 1; k < t.len; k++) fetch(f.nodes + t.step[k].at);
