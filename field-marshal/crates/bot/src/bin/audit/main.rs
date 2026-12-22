@@ -34,6 +34,10 @@
 //!       frost where the lists leave it out: random play with and without it comes to the same
 //!   audit say --list FILES.txt --r 4 --budget 20
 //!       the solver's worth from both seats, a line each: run two builds on one seed, then compare
+//!   audit next --list FILES.txt --r 3
+//!       what comes with an answer (`grow3 --next 1`): what each side is sure of in the positions the
+//!       first turns lead to, and by which turns; and a shot more that crosses none of the tiles an
+//!       answer stands on leaves the worth as it is
 //!   audit turns --list FILES.txt --r 5
 //!       a line for each list of turns the solver tries, to compare two builds on one seed
 //!   audit kept --list FILES.txt --r 8
@@ -1065,6 +1069,92 @@ fn main() {
                             let t = std::time::Instant::now();
                             let v = solver::audit_value_in(&desk, &shelves, &q.s, x, r, budget).map(|v| format!("{:.4}", v.0));
                             println!("SAY r{r} job {j} {} {} seat {} | {} | {:.2}", q.at, e.map.name, x + 1, v.unwrap_or("late".into()), t.elapsed().as_secs_f64());
+                        }
+                    }
+                    "next" => {
+                        // what comes with an answer (`grow3 --next 1`), looked up as a bot would and held
+                        // against `plain.rs`
+                        let Some((v, on, mut said)) = solver::audit_next(&desk, &shelves, &q.s, r, budget) else {
+                            count("too big", 1);
+                            continue;
+                        };
+                        count("positions", 1);
+                        // the next positions: no side is sure of more than they are worth, and the turns
+                        // named see to what it is said to be sure of, whatever the other does (their odds
+                        // are kept to three places: with a kill at stake that is worth up to 0.15 hp)
+                        for _ in 0..12.min(said.len()) {
+                            let (seat, st, sure, whole, mix) = said.swap_remove(g.below(said.len()));
+                            let to = |v: f64| if seat == 0 { v } else { -v };
+                            let w = to(p.worth(&st, r - 1));
+                            let all: f64 = mix.iter().map(|m| m.1 as f64).sum();
+                            let mut least = (f64::INFINITY, RawTurn::IDLE);
+                            for t in p.turns(&st, 1 - seat, r - 1) {
+                                let mut sum = 0.0;
+                                for (m, odds) in &mix {
+                                    let [a, b] = if seat == 0 { [*m, t] } else { [t, *m] };
+                                    let end = p.step(&st, a, b);
+                                    sum += *odds as f64 / all * to((lead(&end) - lead(&st)) as f64 + p.worth(&end, r - 2));
+                                }
+                                if sum < least.0 {
+                                    least = (sum, t);
+                                }
+                            }
+                            if p.over {
+                                count("too big", 1);
+                                break;
+                            }
+                            count("next positions", 1);
+                            count(if whole { "  said to be all of its worth" } else { "  said to be sure of" }, 1);
+                            count("  (sure of all it is worth)", (!whole && (sure - w).abs() <= 2e-3) as u64);
+                            if sure > w + 2e-3 || whole && sure < w - 2e-3 || least.0 < sure - 0.2 {
+                                count("NEXT WRONG", 1);
+                                println!("DIFF next r{r} {} {} seat {} said {sure} whole {whole}, worth {w:.4}, its turns get {:.4} against {}: {}", q.at, e.map.name, seat + 1, least.0, show(e, &least.1), describe(e, &st));
+                            }
+                        }
+                        // one shot more in the air, that crosses none of the tiles the plan of the one it
+                        // could hit stands on: the worth is the same
+                        let Some(on) = on else { count("without tiles to stand on", 1); continue };
+                        let gun = p.arms.gun;
+                        for _ in 0..10 {
+                            let o = g.below(2);
+                            let you = q.s.fighters[1 - o].pos;
+                            let near = |g: &mut Rng, p: [i32; 2], n: i32| [0, 1].map(|k| p[k] + g.below(2 * n as usize + 1) as i32 - n);
+                            let (from, aim) = (near(&mut g, you, 6), near(&mut g, you, 3));
+                            if e.map.is_wall(from) || from == aim || q.s.n_projectiles >= 8 {
+                                continue;
+                            }
+                            let mut shot = victris_engine::step::fired(&e.rules, gun, from, [aim[0] - from[0], aim[1] - from[1]]).unwrap();
+                            let mut st = q.s;
+                            (shot.id, shot.owner, shot.attack, shot.damage) = (st.next_projectile_id, o as u8, gun as u8, e.rules.attacks[gun].damage);
+                            let (mut f, mut out, mut meets) = (shot, Vec::new(), [false; 2]);
+                            for k in 0..r as usize {
+                                let flies = victris_engine::step::fly_on(&e.map, &mut f, &mut out);
+                                for (z, m) in meets.iter_mut().enumerate() {
+                                    *m |= out.iter().any(|t| on[z][k].contains(&((t[1] * e.map.w + t[0]) as usize)));
+                                }
+                                if !flies {
+                                    break;
+                                }
+                            }
+                            st.projectiles[st.n_projectiles as usize] = shot;
+                            st.n_projectiles += 1;
+                            st.next_projectile_id += 1;
+                            let w = p.worth(&st, r);
+                            if p.over {
+                                count("too big", 1);
+                                break;
+                            }
+                            let moved = (w - v).abs() > 1e-3;
+                            if meets[1 - o] {
+                                count("shots more that cross those tiles", 1);
+                                count("  and move the worth", moved as u64);
+                                continue;
+                            }
+                            count("shots more that cross none", 1);
+                            if moved {
+                                count("STANDS ON WRONG", 1);
+                                println!("DIFF stands r{r} {} {} worth {v:.4}, with a shot of {} from {from:?} to {aim:?} that crosses none of the tiles {w:.4}: {}", q.at, e.map.name, o + 1, describe(e, &q.s));
+                            }
                         }
                     }
                     "turns" => {
