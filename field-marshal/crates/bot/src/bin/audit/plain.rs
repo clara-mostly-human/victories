@@ -60,6 +60,8 @@ pub struct Plain<'a> {
     pub nodes: u64,
     pub steps: u64,
     pub unproved: u64,
+    /// the widest gap among those
+    pub worst: f64,
     /// give up once this many games have been solved for one position
     pub cap: u64,
     pub over: bool,
@@ -82,7 +84,7 @@ impl<'a> Plain<'a> {
             _ => 0,
         };
         let arms = Arms { gun: find(&|k| matches!(k, AttackKind::Projectile { .. })), burst, frost: find(&|k| matches!(k, AttackKind::Area { .. })), push };
-        Plain { e, arms, wide, near_only: true, flown: HashMap::new(), lists: HashMap::new(), memo: HashMap::new(), nodes: 0, steps: 0, unproved: 0, cap: u64::MAX, over: false }
+        Plain { e, arms, wide, near_only: true, flown: HashMap::new(), lists: HashMap::new(), memo: HashMap::new(), nodes: 0, steps: 0, unproved: 0, worst: 0.0, cap: u64::MAX, over: false }
     }
 
     /// Forget the positions solved (the tables of flights and lists stay).
@@ -90,6 +92,8 @@ impl<'a> Plain<'a> {
         self.memo.clear();
         self.nodes = 0;
         self.steps = 0;
+        self.unproved = 0;
+        self.worst = 0.0;
         self.over = false;
         if self.lists.len() > 200_000 {
             self.lists.clear();
@@ -369,16 +373,15 @@ impl<'a> Plain<'a> {
             v
         };
         let (mut a, mut b) = (vec![0usize], vec![0usize]);
-        let mut last = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut how = 0;
         loop {
             let sub: Vec<f64> = a.iter().flat_map(|i| b.iter().map(move |j| (*i, *j))).map(|(i, j)| cell(self, i, j)).collect();
-            let (x, y) = game(&sub, a.len(), b.len());
+            let (x, y) = game(&sub, a.len(), b.len(), how);
             // what our mix holds against each of their turns, and theirs against each of ours
             let col: Vec<f64> = (0..nc).map(|j| a.iter().zip(&x).filter(|q| *q.1 > 0.0).map(|(i, p)| p * cell(self, *i, j)).sum()).collect();
             let row: Vec<f64> = (0..nr).map(|i| b.iter().zip(&y).filter(|q| *q.1 > 0.0).map(|(j, p)| p * cell(self, i, *j)).sum()).collect();
             let lo = col.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            last = (last.0.max(lo), last.1.min(hi));
             if hi - lo < 1e-7 || self.over {
                 return Answer { v: (lo + hi) / 2.0, x: spread(nr, &a, &x), y: spread(nc, &b, &y), rows, cols };
             }
@@ -395,9 +398,15 @@ impl<'a> Plain<'a> {
                     }
                 }
             }
+            if !grew && how < 4 {
+                // nothing left to add and still a gap: the small game was not solved well, so
+                // solve it another way
+                how += 1;
+                continue;
+            }
             if !grew {
-                // nothing left to add and still a gap: the small game was not solved well
                 self.unproved += 1;
+                self.worst = self.worst.max(hi - lo);
                 return Answer { v: (lo + hi) / 2.0, x: spread(nr, &a, &x), y: spread(nc, &b, &y), rows, cols };
             }
         }
@@ -414,7 +423,7 @@ fn spread(n: usize, at: &[usize], x: &[f64]) -> Vec<f64> {
 
 /// The two mixes of a small game (`m` by rows, what the row side wins). A plain simplex on
 /// "most of sum y with M y <= 1", its answer checked by the caller on the whole lists.
-pub fn game(m: &[f64], nr: usize, nc: usize) -> (Vec<f64>, Vec<f64>) {
+pub fn game(m: &[f64], nr: usize, nc: usize, how: usize) -> (Vec<f64>, Vec<f64>) {
     // a plain answer first: a cell that is the least of its row and the most of its column
     for i in 0..nr {
         let least = (0..nc).map(|j| m[i * nc + j]).fold(f64::INFINITY, f64::min);
@@ -437,14 +446,14 @@ pub fn game(m: &[f64], nr: usize, nc: usize) -> (Vec<f64>, Vec<f64>) {
         }
         t[i * w + nc + i] = 1.0;
         // a hair apart, so that ties cannot go round for ever
-        t[i * w + w - 1] = 1.0 + 1e-10 * (i as f64 + 1.0);
+        t[i * w + w - 1] = 1.0 + [1e-10, 0.0, 1e-9, 0.0, 1e-8][how] * (i as f64 + 1.0);
     }
     for j in 0..nc {
         t[nr * w + j] = -1.0;
     }
     let mut on: Vec<usize> = (nc..nc + nr).collect();
     for turn in 0..20_000 {
-        let c = if turn < 2_000 {
+        let c = if turn < [2_000, 2_000, 0, 0, 0][how] {
             (0..w - 1).min_by(|a, b| t[nr * w + a].total_cmp(&t[nr * w + b])).filter(|c| t[nr * w + c] < -1e-11)
         } else {
             (0..w - 1).find(|c| t[nr * w + c] < -1e-11)

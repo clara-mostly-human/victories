@@ -15,6 +15,10 @@
 //!       the turns really played put on both lists: does the worth move
 //!   --ready P: this share of positions has some timers set to 0 at random (richer lists)
 //!   --at STEM:TICK: only that position
+//!   --pick pads|power|zone|frost|kill|touch|wall: only positions where that is close at hand
+//!   --wild P: this share of positions is made up from the real one: both fighters on random
+//!       tiles near each other, timers, hp, power and stocked pads at random, its shots and
+//!       frost kept
 
 mod plain;
 #[allow(dead_code, unused_imports, clippy::all)]
@@ -40,6 +44,84 @@ impl Rng {
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
+}
+
+/// What is close at hand in a position.
+fn kinds(e: &Engine, s: &State) -> Vec<&'static str> {
+    let f = &s.fighters;
+    let near = |p: [i32; 2], d: i32| f.iter().any(|f| cheb(f.pos, p) <= d);
+    let mut v = Vec::new();
+    if e.map.pads.iter().zip(&s.pads).any(|(p, q)| near(p.pos, 4) && (q.available || q.respawn_tick - s.tick <= 3)) {
+        v.push("pads");
+    }
+    if f.iter().any(|f| f.power_until > 0) {
+        v.push("power");
+    }
+    if f.iter().any(|f| cheb(f.pos, e.map.center) + 3 > s.zone_radius) {
+        v.push("zone");
+    }
+    if s.n_areas > 0 {
+        v.push("frost");
+    }
+    if f.iter().any(|f| f.hp <= 18) {
+        v.push("kill");
+    }
+    if cheb(f[0].pos, f[1].pos) <= 2 {
+        v.push("touch");
+    }
+    if s.n_projectiles > 0 {
+        v.push("shots in the air");
+    }
+    if f.iter().any(|f| f.state != FState::Idle) {
+        v.push("busy");
+    }
+    if f.iter().any(|f| (0..8).any(|d| e.map.step_blocked(f.pos, d))) {
+        v.push("wall");
+    }
+    v
+}
+
+/// `s` with both fighters somewhere else, and all that can differ about them at random.
+fn wild(e: &Engine, s: &State, g: &mut Rng) -> State {
+    let mut s = *s;
+    let open = |p: [i32; 2]| p[0] >= 0 && p[1] >= 0 && p[0] < e.map.w && p[1] < e.map.h && !e.map.is_wall(p);
+    let a = loop {
+        let c = s.fighters[g.below(2)].pos;
+        let p = [c[0] + g.below(9) as i32 - 4, c[1] + g.below(9) as i32 - 4];
+        if open(p) {
+            break p;
+        }
+    };
+    let b = loop {
+        let p = [a[0] + g.below(9) as i32 - 4, a[1] + g.below(9) as i32 - 4];
+        if open(p) && p != a {
+            break p;
+        }
+    };
+    let hps = [1, 4, 5, 6, 10, 12, 13, 14, 15, 18, 19, 24, 30, 60, 100, 118, 130];
+    for (f, p) in s.fighters.iter_mut().zip([a, b]) {
+        f.pos = p;
+        f.hp = hps[g.below(hps.len())];
+        f.state = FState::Idle;
+        f.state_end = 0;
+        for c in [&mut f.cd_move, &mut f.cd_dash].into_iter().chain(&mut f.cd_attack[..e.rules.attacks.len()]) {
+            *c = [0, 0, 0, 1, 2, 5][g.below(6)];
+        }
+        f.cd_move = f.cd_move.min(3);
+        f.power_until = if g.below(3) == 0 { s.tick + g.below(4) as i32 } else { victris_engine::state::NO_BUFF };
+        f.ticks_outside = if cheb(p, e.map.center) > s.zone_radius { g.below(45) as i32 } else { 0 };
+        if g.below(8) == 0 {
+            f.state = if g.below(2) == 0 { FState::Stunned } else { FState::Recovering };
+            f.state_end = s.tick + if f.state == FState::Stunned { g.below(3) as i32 } else { 0 };
+        }
+    }
+    for q in &mut s.pads[..e.map.pads.len()] {
+        q.available = g.below(2) == 0;
+        if !q.available {
+            q.respawn_tick = s.tick + 1 + g.below(4) as i32;
+        }
+    }
+    s
 }
 
 struct Spot {
@@ -70,6 +152,8 @@ fn main() {
     let wide = num("--wide", 30.0) as i32;
     let ready = num("--ready", 0.0);
     let cap = num("--cap", 1e18) as u64;
+    let wilds = num("--wild", 0.0);
+    let pick = opt("--pick");
     let quiet = num("--quiet", 0.0) > 0.0;
     solver::audit_best(num("--best", 1.0) > 0.0);
     let files: Vec<String> = std::fs::read_to_string(opt("--list").expect("--list FILES.txt")).unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
@@ -82,7 +166,10 @@ fn main() {
     let t0 = std::time::Instant::now();
     std::thread::scope(|sc| {
         for _ in 0..threads {
-            sc.spawn(|| loop {
+            sc.spawn(|| {
+                // one a map, with its tables of flights
+                let mut kept: HashMap<usize, Plain<'static>> = HashMap::new();
+                loop {
                 let j = next.fetch_add(1, Relaxed);
                 if j >= n || (only.is_some() && j > 0) {
                     break;
@@ -108,7 +195,7 @@ fn main() {
                         break;
                     }
                     let near = cheb(s.fighters[0].pos, s.fighters[1].pos) <= maxdist;
-                    if only.as_ref().map_or(near, |o| o.1 == s.tick) {
+                    if only.as_ref().map_or(near && pick.as_ref().is_none_or(|p| kinds(e, &s).contains(&p.as_str())), |o| o.1 == s.tick) {
                         spots.push(Spot { at: format!("{stem}:{}", s.tick), s, real: t.turns });
                     }
                     e.step(&mut s, &t.turns);
@@ -130,7 +217,12 @@ fn main() {
                     }
                     q.at += " (timers changed)";
                 }
-                let mut p = Plain::new(e, wide);
+                if (g.below(1000) as f64) < wilds * 1000.0 {
+                    q.s = wild(e, &q.s, &mut g);
+                    q.at += &format!(" (made up, seed {seed} job {j})");
+                }
+                let p = kept.entry(e as *const Engine as usize).or_insert_with(|| Plain::new(e, wide));
+                p.clear();
                 p.cap = cap;
                 match mode.as_str() {
                     "worth" | "real" => {
@@ -145,6 +237,13 @@ fn main() {
                         let (v, xs, ys) = solver::audit_value(&desk, &shelves, &q.s, 0, r);
                         count("positions", 1);
                         count("unproved", p.unproved);
+                        count("unproved by more than 1/1000 hp", (p.worst > 1e-3) as u64);
+                        for k in kinds(e, &q.s) {
+                            count(&format!("  with {k}"), 1);
+                            if (v - a.v).abs() > 1e-3 {
+                                count(&format!("  DIFFERENT with {k}"), 1);
+                            }
+                        }
                         count("plain ms", (mine * 1e3) as u64);
                         if (v - a.v).abs() <= 1e-3 {
                             count("same", 1);
@@ -191,8 +290,8 @@ fn main() {
                                         let l: Vec<f64> = same.iter().map(|o| play(*o).0).collect();
                                         out += &format!("      v {} ({:.3}): {g:.3}, ending on {at:?}; the solver's own turns with this move: {:.3} to {:.3}\n", show(e, o), pr, l.iter().copied().fold(f64::INFINITY, f64::min), l.iter().copied().fold(f64::NEG_INFINITY, f64::max));
                                     }
-                                    let mean = |t: &RawTurn, p: &mut Plain| against.iter().map(|(o, pr)| { let st = if who == 0 { p.step(&q.s, *t, *o) } else { p.step(&q.s, *o, *t) }; *pr as f64 / sum * ((lead(&st) - here) as f64 + p.worth(&st, r - 1)) }).sum::<f64>();
-                                    let l: Vec<(f64, RawTurn)> = same.iter().map(|t| (mean(t, &mut p), *t)).collect();
+                                    let mean = |t: &RawTurn, p: &mut Plain<'static>| against.iter().map(|(o, pr)| { let st = if who == 0 { p.step(&q.s, *t, *o) } else { p.step(&q.s, *o, *t) }; *pr as f64 / sum * ((lead(&st) - here) as f64 + p.worth(&st, r - 1)) }).sum::<f64>();
+                                    let l: Vec<(f64, RawTurn)> = same.iter().map(|t| (mean(t, p), *t)).collect();
                                     if let Some(b) = l.iter().copied().reduce(|a, b| if (b.0 > a.0) == (who == 0) { b } else { a }) {
                                         out += &format!("      the best of those {}: {} gives {:.4}\n", l.len(), show(e, &b.1), b.0);
                                     }
@@ -339,6 +438,7 @@ fn main() {
                         }
                     }
                     _ => panic!("worth, lists, keys, frost or real"),
+                }
                 }
             });
         }
