@@ -42,7 +42,8 @@
 //!       enough for 4 to 6 ticks
 //!   --ready P: this share of positions has some timers set to 0 at random (richer lists)
 //!   --at STEM:TICK: only that position
-//!   --pick pads|power|zone|frost|kill|touch|wall: only positions where that is close at hand
+//!   --pick pads|power|zone|frost|blast|blast+shots|kill|touch|wall: only positions where that is close at hand
+//!       (blast: frost going off within 3 ticks with its victim close by)
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
 //!       tiles near each other, timers, hp, power and stocked pads at random, its shots and
 //!       frost kept
@@ -90,6 +91,14 @@ fn kinds(e: &Engine, s: &State) -> Vec<&'static str> {
     }
     if s.n_areas > 0 {
         v.push("frost");
+    }
+    // frost that goes off within 3 ticks with its victim close enough to be in it
+    let hot = s.areas().iter().any(|a| a.explodes_tick <= s.tick + 3 && cheb(a.pos, f[1 - a.owner as usize].pos) <= 3);
+    if hot {
+        v.push("blast");
+        if s.n_projectiles > 0 {
+            v.push("blast+shots");
+        }
     }
     let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Area { .. }));
     if ice.is_some_and(|n| f.iter().any(|f| f.state == FState::Idle && f.cd_attack[n] == 0)) {

@@ -6,7 +6,7 @@
 # GAMES    a folder with columns-games.tar, pillars-games.tar, arena-games.tar (solver-race/fill)
 # SLICE    a number, another one on each machine: cloud 1, Air 2, mini 3. No two slices share a draw.
 # Works in ./solver-check-SOLVER-SLICE. Every fault is a line starting DIFF, KEY, FOLD WRONG or SLAB WRONG in its
-# *.txt; summary.txt (rewritten after every round, about 7 minutes) has the counts by map and depth.
+# *.txt; summary.txt (rewritten after every round, about 8 minutes) has the counts by map and depth.
 set -e
 REPO=$(cd "$1" && pwd); SOLVER=$2; GAMES=$(cd "$3" && pwd); SLICE=$4; MIN=${5:-10}
 THREADS=${6:-$(getconf _NPROCESSORS_ONLN)}
@@ -60,6 +60,10 @@ while [ "$(date +%s)" -lt "$end" ]; do
     run proof 4 --secs 90 --budget 6
     r5=5; [ $((k % 2)) = 0 ] && r5=4
     run proof $r5 --secs 40 --budget 6 --frosty 1 --maxdist 4 --seed $((seed + 50000))
+    # frost about to go off with its victim close by, half of the rounds with shots in the air too
+    hot=blast; [ $((k % 2)) = 0 ] && hot=blast+shots
+    run worth 2 --secs 20 --pick $hot --seed $((seed + 60000))
+    run proof 4 --secs 30 --budget 6 --pick $hot --seed $((seed + 60000))
     run raw 1 --secs 20
     run raw 2 --secs 40
     run keys 2 --secs 40 --wild 0.3
