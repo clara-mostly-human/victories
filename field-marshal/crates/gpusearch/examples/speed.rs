@@ -7,6 +7,7 @@
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
 //! ways). As in 2,3k3,3x1w2048,3n512. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::Engine;
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow};
-use victris_gpusearch::game::game;
+use victris_gpusearch::game::{game, padded};
 use victris_gpusearch::Tables;
 
 fn main() {
@@ -35,12 +36,17 @@ fn main() {
     }).collect();
     let maps = ["arena-21", "columns-21", "pillars-21"];
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
+    // (the game is played with the networks as they are)
+    let large = std::env::var("GPUSEARCH_SIZE").ok().map(|v| {
+        let (h1, h2) = v.split_once('x').expect("as 1024x512");
+        nets.each_ref().map(|n| padded(n, h1.parse().unwrap(), h2.parse().unwrap()))
+    });
     let engines = maps.map(Engine::shipped);
     let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), known: ways.iter().fold(0, |m, w| m.max(w.2[3] as u32 * 1024)), ..FlowHow::with_room(room) };
     // (as many lines as wait come to the GPU in two batches or more)
     let size = if how.most > 2048 { 2048 } else { 1024 };
     let t0 = Instant::now();
-    let parts: Vec<_> = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
+    let parts: Vec<_> = (0..3).map(|m| (&large.as_ref().unwrap_or(&nets)[m], Tables::new(&engines[m], true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, size, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER) {
         Ok(c) => c,
