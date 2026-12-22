@@ -30,8 +30,9 @@ Planned next: `crates/search` (simultaneous-move search, shared by every bot).
 
 ## The engine port
 
-`victris-engine` reproduces official engine 0.23.0 (`packages/engine/src/*.ts`, shipped in the
-simulator's source map; a copy lives in `../engine-src/`, which is not in git).
+`victris-engine` reproduces official engine 0.24.0 (`packages/engine/src/*.ts`, shipped in the
+simulator's source map; `tools/fetch-engine-src.sh` puts a copy in `../engine-src/`, which is not
+in git).
 
 - `Engine` holds the immutable part of a match: the rules table and the map, with lookup
   tables for blocked steps and a fill-on-first-use line-of-sight cache. Build it from the
@@ -61,11 +62,15 @@ message instead of silently dropping anything.
 
 Every check compares the full state after every tick, through the official state hash.
 
-| Check | Games | Ticks | Mismatches |
+| Check, engine 0.24.0 | Games | Ticks | Mismatches |
 | --- | --- | --- | --- |
-| Ladder replays in `../replays/corpus` (hashes written by the ladder server) | 1,287 | 222,521 | 0 |
-| Fuzz against the official engine (`tools/fuzz-oracle.mjs`, seeds 11 to 14) | 200,000 | 39,012,244 | 0 |
-| Observations and their event lists against the official engine (`--observations`) | 6,600 | 2,562,205 observations | 0 |
+| Ladder replays from the `corpus` branch (hashes written by the ladder server) | 16,535 | 5,333,748 | 0 |
+| Fuzz against the official engine (`tools/fuzz-oracle.mjs`, seed 21) | 20,000 | 3,876,028 | 0 |
+| Observations and their event lists against the official engine (`--observations`, seed 31) | 2,000 | 773,645 observations | 0 |
+
+The simulator in `../sim` replays the same 16,535 games, also with 0 mismatches. Before the pickup
+rules of 0.24.0 the port was checked against engine 0.23.0 in the same way: 1,287 ladder replays,
+200,000 fuzz games and 6,600 games of observations, 0 mismatches.
 
 The fuzz oracle plays games through the official engine with rough turns: legal play in
 several styles plus every kind of malformed turn the validator has a rule for. 30% of games
@@ -80,7 +85,7 @@ repulsor ordering and others). Eleven were caught. The twelfth changes a conditi
 never be true during a tick, so it is not a behaviour change.
 
 ```sh
-cargo test --release                      # 60 official-engine games + the replay corpus if present
+cargo test --release                      # 120 official-engine games + the replay corpus if present
 cargo build --release
 target/release/conformance verify ../replays/corpus
 node tools/fuzz-oracle.mjs --games 20000 --seed 1 | target/release/conformance verify -
