@@ -3090,6 +3090,22 @@ struct Kid {
     /// what its worth rests on, when that is known, and its key
     whole: Option<Whole>,
     key: Option<(u128, u8)>,
+    /// its keys for fewer ticks, by ticks (0: not made yet)
+    keys: Vec<u128>,
+}
+
+impl Kid {
+    /// Its key for `d` ticks seen from `x`, made once.
+    fn key_for(&mut self, win: &Window, x: usize, d: u32) -> u128 {
+        let d = d as usize;
+        if self.keys.len() <= d {
+            self.keys.resize(d + 1, 0);
+        }
+        if self.keys[d] == 0 {
+            self.keys[d] = win.key(&self.st, x, d as u32).0;
+        }
+        self.keys[d]
+    }
 }
 
 impl Kids {
@@ -3689,7 +3705,7 @@ impl Kids {
         let g = lead(&st, c.x) - lead(s, c.x);
         let over = st.result.is_some();
         let (least, most) = if over { ([0; 2], [0; 2]) } else { ([-INF; 2], [INF; 2]) };
-        self.list.push(Kid { st, moves: (self.fold.side[0].arm[i].0, self.fold.side[1].arm[j].0), g, worth: if over { 0.0 } else { f64::NAN }, near: if over { 0.0 } else { f64::NAN }, asked: over, least, most, why: Default::default(), whole: None, key: None });
+        self.list.push(Kid { st, moves: (self.fold.side[0].arm[i].0, self.fold.side[1].arm[j].0), g, worth: if over { 0.0 } else { f64::NAN }, near: if over { 0.0 } else { f64::NAN }, asked: over, least, most, why: Default::default(), whole: None, key: None, keys: Vec::new() });
         self.got.insert(h, self.list.len() as u32 - 1);
         self.list.len() - 1
     }
@@ -3732,13 +3748,13 @@ impl Kids {
     /// as is known, else with the few that are quickly solved (`--seems`).
     fn seems(&mut self, c: &mut Ctx, n: usize) -> f64 {
         let r = self.fold.r;
-        let k = &self.list[n];
+        let k = &mut self.list[n];
         if k.st.result.is_some() {
             return 0.0;
         }
         let quick = r.saturating_sub(SEEMS.load(std::sync::atomic::Ordering::Relaxed)).max(1);
         for d in (quick + 1..r.saturating_sub(1)).rev() {
-            if let Some(w) = c.near.and_then(|t| t.worths.get(c.win.key(&k.st, c.x, d).0)) {
+            if let Some(w) = c.near.and_then(|t| t.worths.get(k.key_for(c.win, c.x, d))) {
                 return w.v;
             }
         }
