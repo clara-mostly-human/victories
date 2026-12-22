@@ -116,7 +116,7 @@ struct GSum {
 // The first tick of a new shot's flight from (0, 0) in one direction (per world and shot
 // attack, worked out by the host with the engine's own ray code): the tiles it sweeps, in
 // order, each with where the shot enters it (rounded up), and where it ends if nothing stops it.
-#define SWD 32
+#define SWD 72
 #define SWS (2 * SWD + 1)
 #define SWT 8
 struct GSweep {

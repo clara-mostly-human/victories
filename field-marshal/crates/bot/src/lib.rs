@@ -8,6 +8,8 @@ pub mod fleet_hook;
 #[cfg(feature = "gpu")]
 pub mod feed;
 pub mod flight;
+#[cfg(feature = "gpu")]
+pub mod mill;
 pub mod onetick;
 pub mod policy;
 pub mod session;

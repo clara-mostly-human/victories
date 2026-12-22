@@ -556,6 +556,38 @@ fn every_turn(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>
     *out = l;
 }
 
+/// All that `every_turn` looks at, in one number (but for the map and the rules): one number,
+/// one list.
+fn turns_key(e: &Engine, s: &State, seat: usize, r: u32) -> u64 {
+    let (f, o) = (&s.fighters[seat], &s.fighters[1 - seat]);
+    let mut k = 0u64;
+    let mut put = |v: i32, bits: u32| {
+        debug_assert!(v >= 0 && v < 1 << bits);
+        k = k << bits | v as u64;
+    };
+    for v in [f.pos[0], f.pos[1], o.pos[0], o.pos[1]] {
+        put(v, 5);
+    }
+    let idle = f.state == FState::Idle && f.alive && o.alive;
+    put(idle as i32, 1);
+    put(r.min(16) as i32, 5);
+    if !idle {
+        return k;
+    }
+    for v in [f.cd_move, f.cd_dash, f.cd_attack[0], f.cd_attack[1], f.cd_attack[2], f.cd_attack[3]] {
+        put((v == 0) as i32, 1);
+    }
+    put(sooner_is_better(e, s, seat, r) as i32, 1);
+    let wait = |v: i32| v.clamp(0, r as i32).min(16);
+    let held = if o.state == FState::Idle { 0 } else { (o.state_end - s.tick + 1).max(1) };
+    let n = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. }));
+    put(wait(o.cd_move.max(held)), 5);
+    put(wait(o.cd_dash.max(held)), 5);
+    put(n.map_or(16, |n| wait(f.cd_attack[n])), 5);
+    put(n.map_or(16, |n| wait(o.cd_attack[n].max(held))), 5);
+    k
+}
+
 /// A fighter's turns: the engine's full list, and its shots led onto every tile the other can
 /// step to this tick.
 fn turns(e: &Engine, s: &State, seat: usize, r: u32, out: &mut Vec<RawTurn>) {
@@ -909,10 +941,39 @@ struct GpuLink<'a> {
 #[derive(Clone, Copy)]
 struct GpuLink<'a>(std::marker::PhantomData<&'a ()>);
 
+/// Who a solve steps aside for.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+enum Wait<'a> {
+    /// --feeders N: a feeder has the GPU work one of its last ticks out
+    Feed(&'a marshal::feed::Pause<'a>),
+    /// --mills N: the GPU's own solver works the whole position out
+    Mill(&'a marshal::mill::Pause<'a>),
+}
+
+/// A position solved by the GPU's own solver, while others go on on this thread.
+#[cfg(feature = "gpu")]
+fn from_mill(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
+    let Aside { pause: Wait::Mill(pause), e } = c.aside? else { return None };
+    if r < 2 || c.full {
+        return None;
+    }
+    // the turns that were right one tick shallower
+    let turns = |l: &[(RawTurn, f32)]| l.iter().map(|k| k.0).collect();
+    let from = c.memo.get(&key(s, r - 1)).map(|n| [turns(&n.xs), turns(&n.ys)]).unwrap_or_default();
+    let a = pause.solve(e, s, c.x, r, from);
+    c.n.nodes += 1;
+    Some(Node { v: a.v, xs: a.xs, ys: a.ys })
+}
+#[cfg(not(feature = "gpu"))]
+fn from_mill(_: &mut Ctx, _: &State, _: u32) -> Option<Node> {
+    None
+}
+
 #[cfg(feature = "gpu")]
 #[derive(Clone, Copy)]
 struct Aside<'a> {
-    pause: &'a marshal::feed::Pause<'a>,
+    pause: Wait<'a>,
     /// the solve's engine: the GPU's tables go by it, so it is kept for the whole run
     e: &'static Engine,
 }
@@ -924,15 +985,15 @@ struct Aside<'a>(std::marker::PhantomData<&'a ()>);
 /// this thread. None: not asked, or not for the GPU.
 #[cfg(feature = "gpu")]
 fn from_gpu(c: &mut Ctx, s: &State) -> Option<(i32, i32)> {
-    let a = c.aside?;
-    let (got, stood) = a.pause.ask(a.e, s, c.x);
+    let Aside { pause: Wait::Feed(pause), e } = c.aside? else { return None };
+    let (got, stood) = pause.ask(e, s, c.x);
     // the time a solve stands still is not its own
     c.t0 += stood;
     c.n.fed += got.is_some() as u64;
     if BENCH.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         let mut l = BENCHED.lock().unwrap();
         if l.len() < BENCH.load(std::sync::atomic::Ordering::Relaxed) {
-            l.push((a.e, *s, c.x));
+            l.push((e, *s, c.x));
         }
     }
     got
@@ -2136,6 +2197,12 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         c.memo.insert(k, n);
         return v;
     }
+    if let Some(n) = from_mill(c, s, r) {
+        let v = n.v;
+        keep(c, s, r, v, &n.xs, &n.ys);
+        c.memo.insert(k, n);
+        return v;
+    }
     if c.plain && !c.full {
         // floor and ceiling: where they agree that is the worth, and each side has one right turn
         let lo = pure(c, c.x, s, r, -INF, INF);
@@ -3045,7 +3112,7 @@ fn main() {
     let next = std::sync::atomic::AtomicUsize::new(0);
     {
         #[cfg(feature = "gpu")]
-        type Side<'a> = &'a marshal::feed::Pause<'a>;
+        type Side<'a> = Wait<'a>;
         #[cfg(not(feature = "gpu"))]
         type Side<'a> = &'a ();
         let work = |side: Option<Side>| {
@@ -3412,11 +3479,66 @@ fn main() {
         let feeds = plan.feeders > 0;
         #[cfg(not(feature = "gpu"))]
         let feeds = false;
-        if feeds {
+        // --mills N: N threads with the GPU's own solver, and --beside M that solve on the CPU
+        // next to them, all on the same tables and the same store
+        let mills = num("--mills", 0.0) as usize;
+        if mills > 0 {
+            #[cfg(not(feature = "gpu"))]
+            panic!("--mills needs grow3 built with --features gpu");
+            #[cfg(feature = "gpu")]
+            {
+                let p = marshal::mill::Plan {
+                    threads: mills,
+                    qos: num("--mill-qos", 9.0) as u32,
+                    solves: num("--mill-solves", 8.0) as usize,
+                    nodes: num("--mill-nodes", 6000.0) as usize,
+                    trips: num("--mill-trips", 3.0) as usize,
+                    most: num("--mill-most", 262144.0) as usize,
+                    least: num("--mill-least", 65536.0) as usize,
+                    misses: num("--mill-misses", 32768.0) as usize,
+                    stack: plan.stack,
+                };
+                let one = |e: &'static Engine, s: &State, x: usize| {
+                    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+                    turns(e, s, x, 1, &mut ours);
+                    turns(e, s, 1 - x, 1, &mut theirs);
+                    let t = OneTick::new(e).play(s, x, &mut ours, &mut theirs);
+                    let (floor, ceiling) = t.bounds();
+                    let v = if floor == ceiling {
+                        floor as f64
+                    } else {
+                        let (m, rows, cols) = distinct(&t.gains(), ours.len(), theirs.len());
+                        lp_game(&m, rows.len(), cols.len()).0
+                    };
+                    Worth { v, floor: [floor, -ceiling] }
+                };
+                let whole = |e: &'static Engine, s: &State, x: usize, r: u32| {
+                    let (win, rules) = (Window::new(e), OneTick::new(e));
+                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules: &rules, games: &games }), kill: Default::default(), near, depth: r };
+                    value(&mut c, s, r)
+                };
+                let hooks = marshal::mill::Hooks { turns: &turns, turns_key: &turns_key, last: &one, whole: &whole, lp: lp_game, ones: &games, near: &worths, check: num("--mill-check", 0.0) > 0.0 };
+                assert!(one_on && near_bits > 0, "--mills needs --one-bits and --near-bits");
+                let t0 = Instant::now();
+                let r = std::thread::scope(|scope| {
+                    for _ in 0..num("--beside", 0.0) as usize {
+                        scope.spawn(|| {
+                            marshal::feed::class_of_work(num("--beside-qos", 0.0) as u32);
+                            work(None)
+                        });
+                    }
+                    marshal::mill::run(&p, &hooks, &|pause| work(Some(Wait::Mill(pause)))).expect("the GPU's solver stopped")
+                });
+                let wall = t0.elapsed().as_secs_f64();
+                eprintln!("{}", json!({ "mill": { "wall": wall, "gpu_busy": (r.lines_ms + r.ones_ms) / 1e3 / wall, "lines_ms": r.lines_ms, "ones_ms": r.ones_ms, "threads_busy": r.busy_ms / 1e3 / wall, "wait_ms": r.wait_ms,
+                    "trips": r.trips, "lines": r.lines, "cells": r.cells, "cells_per_trip": r.cells / r.trips.max(1), "found": r.kinds[0], "no_game": r.kinds[1], "missing": r.kinds[2], "by_hand": r.kinds[3], "why": r.why, "no_room": r.kinds[4],
+                    "positions": r.nodes, "games": r.games, "ones": r.ones, "ones_cpu": r.ones_cpu, "whole": r.whole, "lists": r.lists } }));
+            }
+        } else if feeds {
             #[cfg(feature = "gpu")]
             {
                 let t0 = Instant::now();
-                let r = marshal::feed::run(&plan, &|e, s, seat, l| turns(e, s, seat, 1, l), &|pause| work(Some(pause))).expect("cannot open the GPU");
+                let r = marshal::feed::run(&plan, &|e, s, seat, l| turns(e, s, seat, 1, l), &|pause| work(Some(Wait::Feed(pause)))).expect("cannot open the GPU");
                 let (t, wall) = (&r.trips, t0.elapsed().as_secs_f64());
                 eprintln!("{}", json!({
                     "feed": { "wall": wall, "trips": t.trips, "games": t.games, "per_trip": t.games as f64 / t.trips.max(1) as f64, "pairs": t.pairs, "turns": t.turns, "sent_back": t.back,

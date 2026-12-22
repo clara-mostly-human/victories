@@ -165,9 +165,10 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // The last-tick games (`last.metal`): each batch runs its kernels one after another over the
 // same buffers. The kernels are compiled once for all the queues that use them.
 
-#define NKERNELS 3
-#define NBUF2 16
-static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9; }
+#define NBUF2 31
+// kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
+// looked-up tables
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9 || w == 16 || w == 17 || (w >= 21 && w <= 25) || w >= 28; }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;
@@ -249,8 +250,18 @@ void* vlast_buf(void* p, int slot, int which, size_t bytes) {
     return b.contents;
 }
 
-// Runs kernel k over `n[k]` threads, in order; returns at once.
-int vlast_commit(void* p, int slot, const uint32_t* n) {
+// Memory of the caller's as a shared buffer (whole pages; it must outlive the queue).
+int vlast_wrap(void* p, int which, void* at, size_t bytes) {
+    VLast* g = (__bridge VLast*)p;
+    if (which < 0 || which >= NBUF2 || !shared_buf2(which)) return -1;
+    id<MTLBuffer> b = [g.dev newBufferWithBytesNoCopy:at length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) return -2;
+    g->bufs[0][which] = b;
+    return 0;
+}
+
+// Runs `runs` kernels one after another, each given as its number and its threads; returns at once.
+int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
     VLast* g = (__bridge VLast*)p;
     if (slot < 0 || slot >= NSLOTS || g->pending[slot]) return -1;
     @autoreleasepool {
@@ -261,18 +272,25 @@ int vlast_commit(void* p, int slot, const uint32_t* n) {
             if (!g->bufs[s][w]) vlast_buf(p, slot, w, 16);
             [enc setBuffer:g->bufs[s][w] offset:0 atIndex:w];
         }
-        for (NSUInteger k = 0; k < g->psos.count; k++) {
-            if (n[k] == 0) continue;
-            id<MTLComputePipelineState> pso = g->psos[k];
+        for (int k = 0; k < runs; k++) {
+            uint32_t which = what[2 * k], n = what[2 * k + 1];
+            if (n == 0) continue;
+            id<MTLComputePipelineState> pso = g->psos[which];
             [enc setComputePipelineState:pso];
             NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
-            [enc dispatchThreads:MTLSizeMake(n[k], 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         }
         [enc endEncoding];
         [cb commit];
         g->pending[slot] = cb;
     }
     return 0;
+}
+
+int vlast_ready(void* p, int slot) {
+    VLast* g = (__bridge VLast*)p;
+    id<MTLCommandBuffer> cb = g->pending[slot];
+    return !cb || cb.status == MTLCommandBufferStatusCompleted || cb.status == MTLCommandBufferStatusError;
 }
 
 int vlast_wait(void* p, int slot, double* gpu_ms) {

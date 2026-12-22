@@ -375,15 +375,58 @@ const OFF: P = [-1000, -1000];
 /// without a lock. A slot holds one game; a new game takes the slot of the old one. The key is
 /// stored mixed with the answer, so a slot half written by two threads matches no key.
 pub struct Cache {
-    slots: Vec<[AtomicU64; 4]>,
+    slots: Pages,
     mask: usize,
 }
+
+/// Slots in whole pages of memory, so that the GPU can read them where they are.
+struct Pages {
+    at: *mut [AtomicU64; 4],
+    n: usize,
+}
+
+/// bytes of a page
+const PAGE: usize = 16384;
+
+impl Pages {
+    fn of(n: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align((n * 32).next_multiple_of(PAGE), PAGE).unwrap()
+    }
+    fn new(n: usize) -> Pages {
+        // SAFETY: the size is not 0, and all zeros is a slot
+        let at = unsafe { std::alloc::alloc_zeroed(Pages::of(n)) } as *mut [AtomicU64; 4];
+        assert!(!at.is_null(), "no room for a table of {n}");
+        Pages { at, n }
+    }
+}
+impl std::ops::Deref for Pages {
+    type Target = [[AtomicU64; 4]];
+    #[inline]
+    fn deref(&self) -> &[[AtomicU64; 4]] {
+        // SAFETY: `n` slots were made there
+        unsafe { std::slice::from_raw_parts(self.at, self.n) }
+    }
+}
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: made with this layout
+        unsafe { std::alloc::dealloc(self.at as *mut u8, Pages::of(self.n)) }
+    }
+}
+// SAFETY: atomics, and the memory is this value's alone
+unsafe impl Send for Pages {}
+unsafe impl Sync for Pages {}
 
 impl Cache {
     /// `1 << bits` slots of 32 bytes.
     pub fn new(bits: u32) -> Cache {
         let n = 1usize << bits;
-        Cache { slots: (0..n).map(|_| [const { AtomicU64::new(0) }; 4]).collect(), mask: n - 1 }
+        Cache { slots: Pages::new(n), mask: n - 1 }
+    }
+
+    /// Where the slots are, the bytes there (whole pages), and the last slot's number.
+    pub fn memory(&self) -> (*const u8, usize, u32) {
+        (self.slots.at as *const u8, Pages::of(self.slots.n).size(), self.mask as u32)
     }
 
     pub fn get(&self, k: u128) -> Option<Worth> {
@@ -407,7 +450,7 @@ impl Cache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use victris_engine::pvnet::turns_full;
@@ -422,7 +465,7 @@ mod tests {
     }
 
     /// `turns_full`, and every shot also led onto the tiles around the other fighter
-    fn turns(e: &Engine, s: &State, seat: usize) -> Vec<RawTurn> {
+    pub(crate) fn turns(e: &Engine, s: &State, seat: usize) -> Vec<RawTurn> {
         let mut out = Vec::new();
         turns_full(e, s, seat, &[None; 3], 2, &mut out);
         let at = s.fighters[1 - seat].pos;
@@ -442,7 +485,7 @@ mod tests {
     }
 
     /// Positions from games of random turns that start close together and often hurt.
-    fn positions(mut see: impl FnMut(&Engine, &State)) {
+    pub(crate) fn positions(mut see: impl FnMut(&Engine, &State)) {
         let mut dice = Dice(7);
         for map in victris_engine::shipped::MAP_NAMES {
             let e = Engine::shipped(map);

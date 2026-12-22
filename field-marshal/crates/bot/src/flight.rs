@@ -28,15 +28,17 @@ struct Leg {
 /// Every line of the shots of one speed.
 pub struct Rays {
     speed: i32,
+    /// lines go up to this many tiles across and down
+    span: i32,
     legs: Vec<Leg>,
 }
 
 impl Rays {
-    fn new(speed: i32) -> Rays {
-        let mut legs = Vec::with_capacity(((2 * SPAN + 1) * (2 * SPAN + 1) * LEGS) as usize);
+    pub fn new(speed: i32, span: i32) -> Rays {
+        let mut legs = Vec::with_capacity(((2 * span + 1) * (2 * span + 1) * LEGS) as usize);
         let mut buf = ShotBuf::new();
-        for y in -SPAN..=SPAN {
-            for x in -SPAN..=SPAN {
+        for y in -span..=span {
+            for x in -span..=span {
                 for k in 0..LEGS {
                     let mut leg = Leg { n: 255, from: [0; 2], to: [[0; 2]; TILES] };
                     if [x, y] != [0, 0] {
@@ -57,21 +59,28 @@ impl Rays {
                 }
             }
         }
-        Rays { speed, legs }
+        Rays { speed, span, legs }
     }
 
     /// The lines of shots of this speed (worked out once a process, for the first speed asked).
     pub fn of(speed: i32) -> Option<&'static Rays> {
         static ALL: OnceLock<Rays> = OnceLock::new();
-        Some(ALL.get_or_init(|| Rays::new(speed))).filter(|r| r.speed == speed)
+        Some(ALL.get_or_init(|| Rays::new(speed, SPAN))).filter(|r| r.speed == speed)
+    }
+
+    /// The table as bytes: for every line (rows of `dir[1]`, then `dir[0]`) and tick, how many
+    /// tiles (255: not on it), the one it starts on, and 7 of them.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.legs.iter().flat_map(|l| [l.n, l.from[0] as u8, l.from[1] as u8].into_iter().chain(l.to.iter().flat_map(|t| [t[0] as u8, t[1] as u8]))).collect()
     }
 
     #[inline]
     fn leg(&self, dir: P, k: i32) -> Option<&Leg> {
-        if dir[0].abs() > SPAN || dir[1].abs() > SPAN || !(0..LEGS).contains(&k) {
+        let span = self.span;
+        if dir[0].abs() > span || dir[1].abs() > span || !(0..LEGS).contains(&k) {
             return None;
         }
-        let i = ((dir[1] + SPAN) * (2 * SPAN + 1) + dir[0] + SPAN) * LEGS + k;
+        let i = ((dir[1] + span) * (2 * span + 1) + dir[0] + span) * LEGS + k;
         Some(&self.legs[i as usize]).filter(|l| l.n != 255)
     }
 }
