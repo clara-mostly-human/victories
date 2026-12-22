@@ -303,11 +303,13 @@ fn stands(e: &Engine, a: &Aim) -> Vec<Vec<P>> {
 /// the same such tiles one is kept, and with `a.best` none that crosses only tiles another
 /// crosses in the same ticks: that other shot hits whenever it does and no later (see
 /// `sooner_is_better`).
-fn aims(e: &Engine, gun: usize, a: Aim) -> std::rc::Rc<[[i8; 2]]> {
-    use std::rc::Rc;
-    thread_local!(static ALL: std::cell::RefCell<HashMap<Aim, Rc<[[i8; 2]]>>> = Default::default());
-    if let Some(v) = ALL.with(|all| all.borrow().get(&a).cloned()) {
-        return v;
+fn aims(e: &Engine, gun: usize, a: Aim) -> std::sync::Arc<[[i8; 2]]> {
+    // (worked out once for all threads)
+    type Shelf = std::sync::RwLock<HashMap<Aim, std::sync::Arc<[[i8; 2]]>>>;
+    static ALL: [std::sync::OnceLock<Shelf>; 64] = [const { std::sync::OnceLock::new() }; 64];
+    let shelf = ALL[((a.from[0] * 7 + a.from[1] * 13 + a.you[0] * 3 + a.you[1] * 29) & 63) as usize].get_or_init(Default::default);
+    if let Some(v) = shelf.read().unwrap().get(&a) {
+        return v.clone();
     }
     let map = &e.map;
     let tiles = (map.w * map.h) as usize;
@@ -362,65 +364,90 @@ fn aims(e: &Engine, gun: usize, a: Aim) -> std::rc::Rc<[[i8; 2]]> {
             }
         }
     }
+    // an aim is a tile, so from another tile it is another line: aims are told apart by their
+    // lines from all the tiles the move can end on
+    let ways = Ways::over(e, gun, a.r as u32);
+    let some = apart(ways.lines, &ends.iter().map(|p| [a.from[0] - p[0], a.from[1] - p[1]]).collect::<Vec<P>>());
     let words = (n as usize).div_ceil(64);
-    let mut kept: Vec<(P, Vec<u64>, u32)> = Vec::new();
-    let mut crossed = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    // an aim is a tile, so from another tile it is another line: with more than one tile the move
-    // can end on, aims are told apart by their lines from all of them
-    let lines = Lines::over(e, gun, a.r as u32);
-    let mut told = std::collections::HashSet::new();
-    let some: Vec<P> = if ends.len() == 1 {
-        Vec::new()
-    } else {
-        lines.all.iter().filter(|d| told.insert(ends.iter().map(|p| lines.of[lines.at([a.from[0] + d[0] - p[0], a.from[1] + d[1] - p[1]])]).collect::<Vec<u16>>())).copied().collect()
-    };
-    for d in if ends.len() == 1 { &lines.first } else { &some } {
-        let mut hits = vec![0u64; words * origins.len()];
-        for (z, (end, o)) in origins.iter().enumerate() {
-            // (the aim is a tile: from where the move ends it is another line)
-            let d = [a.from[0] + d[0] - end[0], a.from[1] + d[1] - end[1]];
-            if d == [0, 0] {
+    let wide = words * origins.len();
+    let fans: Vec<(usize, &Fan)> = origins.iter().map(|(end, o)| (ends.iter().position(|p| p == end).unwrap(), ways.from(*o))).collect();
+    // for every aim kept: which one, how many tiles it crosses, and them as bits in `bits`
+    let mut kept: Vec<(u32, u32)> = Vec::new();
+    let mut bits: Vec<u64> = Vec::new();
+    let mut hits = vec![0u64; wide];
+    let mut seen: std::collections::HashSet<(u64, u64)> = Default::default();
+    for i in 0..some.aims.len() {
+        hits.fill(0);
+        for (z, (end, fan)) in fans.iter().enumerate() {
+            let line = some.lines[i * ends.len() + end];
+            if line == NONE {
                 continue;
             }
-            let mut p = victris_engine::step::fired(&e.rules, gun, *o, d).unwrap();
-            for k in 0..a.r as usize {
-                let flies = victris_engine::step::fly_on(map, &mut p, &mut crossed);
-                for t in &crossed {
-                    let b = bit[k * tiles + at(*t)];
-                    if b != u16::MAX {
-                        hits[z * words + (b >> 6) as usize] |= 1 << (b & 63);
-                    }
-                }
-                if !flies {
-                    break;
+            for t in fan.way(line) {
+                let b = bit[t[0] as usize * tiles + at([t[1] as i32, t[2] as i32])];
+                if b != u16::MAX {
+                    hits[z * words + (b >> 6) as usize] |= 1 << (b & 63);
                 }
             }
         }
         let many = hits.iter().map(|w| w.count_ones()).sum::<u32>();
-        if many > 0 && seen.insert(hits.clone()) {
-            kept.push((*d, hits, many));
+        if many == 0 {
+            continue;
+        }
+        let h = hits.iter().fold((1u64, 2u64), |h, w| ((h.0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29), (h.1.rotate_left(31) ^ w).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)));
+        if seen.insert(h) {
+            kept.push((i as u32, many));
+            bits.extend_from_slice(&hits);
         }
     }
+    let mut order: Vec<usize> = (0..kept.len()).collect();
     if a.best {
-        kept.sort_by_key(|k| std::cmp::Reverse(k.2));
-        let mut top: Vec<(P, Vec<u64>, u32)> = Vec::new();
-        for k in kept {
-            if !top.iter().any(|t| t.1.iter().zip(&k.1).all(|(t, k)| k & !t == 0)) {
+        order.sort_by_key(|k| std::cmp::Reverse(kept[*k].1));
+        let row = |k: usize| &bits[k * wide..(k + 1) * wide];
+        let mut top: Vec<usize> = Vec::new();
+        for k in order {
+            if !top.iter().any(|t| row(*t).iter().zip(row(k)).all(|(t, k)| k & !t == 0)) {
                 top.push(k);
             }
         }
-        kept = top;
+        order = top;
     }
-    let v: Rc<[[i8; 2]]> = kept.into_iter().map(|k| [k.0[0] as i8, k.0[1] as i8]).collect();
-    ALL.with(|all| {
-        let mut all = all.borrow_mut();
-        if all.len() > 200_000 {
-            all.clear();
-        }
-        all.insert(a, v.clone());
-    });
+    let v: std::sync::Arc<[[i8; 2]]> = order.into_iter().map(|k| some.aims[kept[k].0 as usize]).collect();
+    let mut all = shelf.write().unwrap();
+    if all.len() > 40_000 {
+        all.clear();
+    }
+    all.insert(a, v.clone());
     v
+}
+
+/// The aims to tell apart when a move can end on several tiles.
+struct Apart {
+    aims: Vec<[i8; 2]>,
+    /// for every aim, its line from each of the tiles
+    lines: Vec<u16>,
+}
+
+/// `off`: what to add to an offset from the tile the move should end on for each tile it can end
+/// on (the first is that tile itself: nothing).
+fn apart(l: &'static Lines, off: &[P]) -> &'static Apart {
+    type Kept = std::sync::RwLock<HashMap<(usize, Vec<P>), &'static Apart>>;
+    static ALL: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(Default::default);
+    let k = (l as *const Lines as usize, off.to_vec());
+    if let Some(v) = all.read().unwrap().get(&k) {
+        return v;
+    }
+    let mut v = Apart { aims: Vec::new(), lines: Vec::new() };
+    let mut told = std::collections::HashSet::new();
+    for d in if off.len() == 1 { &l.first } else { &l.all } {
+        let from: Vec<u16> = off.iter().map(|o| l.of[l.at([d[0] + o[0], d[1] + o[1]])]).collect();
+        if told.insert(from.clone()) {
+            v.aims.push([d[0] as i8, d[1] as i8]);
+            v.lines.extend(from);
+        }
+    }
+    all.write().unwrap().entry(k).or_insert_with(|| Box::leak(Box::new(v)))
 }
 
 /// How many pads of a kind fighter `i` can get to within `r` ticks that are stocked by then.
@@ -1367,7 +1394,7 @@ impl Fold {
             }
         }
         let n = bodies[0].len() * bodies[1].len();
-        Fold { of, bodies, bare, ways: (gun != usize::MAX).then(|| Ways::all(c.e, gun)), base: vec![None; n], got: HashMap::with_capacity_and_hasher(512, Default::default()) }
+        Fold { of, bodies, bare, ways: (gun != usize::MAX).then(|| Ways::over(c.e, gun, 2)), base: vec![None; n], got: HashMap::with_capacity_and_hasher(512, Default::default()) }
     }
 
     /// Where the bodies `a` of the fighter `c.x` and `b` of the other end.
@@ -1402,7 +1429,7 @@ impl Fold {
         };
         let you = q.at[1 - z];
         let mut h = 0u64;
-        for t in ways.from(q.at[z])[line as usize].iter().take_while(|t| t[0] != 255) {
+        for t in ways.from(q.at[z]).way(line) {
             let (k, t) = (t[0], [t[1] as i32, t[2] as i32]);
             let d = (t[0] - you[0]).abs().max((t[1] - you[1]).abs());
             if k == 0 {
@@ -1453,22 +1480,34 @@ static FOLD_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 static FOLDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 
-/// The tiles (at most 14) a shot crosses in this tick and the next with nobody in its way: which of the
-/// two ticks, and the tile; 255 where there are no more.
-type Way = [[u8; 3]; 14];
-
-/// For every tile of a map, the ways of the shots fired from it, one for each line of `Lines`. A tile's are worked out once a process.
+/// For every tile of a map, the ways of the shots fired from it, one for each line of `Lines`:
+/// the tiles a shot crosses in the next `ticks` ticks with nobody in its way, each as (tick,
+/// x, y). A tile's are worked out once a process.
 struct Ways {
     e: &'static Engine,
     attack: usize,
+    ticks: u32,
     lines: &'static Lines,
-    of: Vec<std::sync::OnceLock<Box<[Way]>>>,
+    of: Vec<std::sync::OnceLock<Fan>>,
+}
+
+/// The ways from one tile: way `i` is `tiles[ends[i]..ends[i + 1]]`.
+struct Fan {
+    ends: Vec<u32>,
+    tiles: Vec<[u8; 3]>,
+}
+
+impl Fan {
+    #[inline]
+    fn way(&self, i: u16) -> &[[u8; 3]] {
+        &self.tiles[self.ends[i as usize] as usize..self.ends[i as usize + 1] as usize]
+    }
 }
 
 impl Ways {
-    fn all(e: &Engine, attack: usize) -> &'static Ways {
-        static ALL: std::sync::RwLock<Vec<(usize, &'static Ways)>> = std::sync::RwLock::new(Vec::new());
-        let at = e as *const Engine as usize;
+    fn over(e: &Engine, attack: usize, ticks: u32) -> &'static Ways {
+        static ALL: std::sync::RwLock<Vec<((usize, u32), &'static Ways)>> = std::sync::RwLock::new(Vec::new());
+        let at = (e as *const Engine as usize, ticks);
         if let Some(w) = ALL.read().unwrap().iter().find(|w| w.0 == at) {
             return w.1;
         }
@@ -1476,32 +1515,28 @@ impl Ways {
         if let Some(w) = all.iter().find(|w| w.0 == at) {
             return w.1;
         }
-        let w: &'static Ways = Box::leak(Box::new(Ways { e: kept_engine(e), attack, lines: Lines::over(e, attack, 2), of: (0..e.map.w * e.map.h).map(|_| Default::default()).collect() }));
+        let w: &'static Ways = Box::leak(Box::new(Ways { e: kept_engine(e), attack, ticks, lines: Lines::over(e, attack, ticks), of: (0..e.map.w * e.map.h).map(|_| Default::default()).collect() }));
         all.push((at, w));
         w
     }
 
-    fn from(&self, p: P) -> &[Way] {
+    fn from(&self, p: P) -> &Fan {
         let e = self.e;
         self.of[(p[1] * e.map.w + p[0]) as usize].get_or_init(|| {
-            let lines = &self.lines.first;
-            let mut v: Vec<Way> = vec![[[255; 3]; 14]; lines.len()];
+            let mut f = Fan { ends: vec![0], tiles: Vec::new() };
             let mut now = Vec::new();
-            for (d, w) in lines.iter().zip(&mut v) {
+            for d in &self.lines.first {
                 let mut p = victris_engine::step::fired(&e.rules, self.attack, p, *d).unwrap();
-                let mut n = 0;
-                for k in 0..2 {
+                for k in 0..self.ticks {
                     let flies = victris_engine::step::fly_on(&e.map, &mut p, &mut now);
-                    for t in &now {
-                        w[n] = [k, t[0] as u8, t[1] as u8];
-                        n += 1;
-                    }
+                    f.tiles.extend(now.iter().map(|t| [k as u8, t[0] as u8, t[1] as u8]));
                     if !flies {
                         break;
                     }
                 }
+                f.ends.push(f.tiles.len() as u32);
             }
-            v.into_boxed_slice()
+            f
         })
     }
 }
