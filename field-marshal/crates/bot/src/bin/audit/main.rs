@@ -53,6 +53,10 @@
 //!   --fire N: both fire for N ticks first, so that several shots of each are in the air
 //!   --low N: both fighters have 1 to N hp, so that either or both can die in any tick
 //!   --end N: the match ends on the clock within 1 to N ticks
+//!   --ice N: N frosts more lie on the ground close to who they can hurt, and go off within the
+//!       ticks solved
+//!   --fuse N: frost thrown goes off after N ticks in place of the rules' 6, so that it does within
+//!       a 4-tick solve (from 4 ticks on: with fewer to go neither solver throws any)
 //!   --volleys R: the solver rules shots out in groups from R ticks to go on (its default is 6),
 //!     and always tries to
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
@@ -174,6 +178,26 @@ fn wild(e: &Engine, s: &State, g: &mut Rng) -> State {
         }
     }
     s
+}
+
+/// `s` with `n` frosts more, each close to who it can hurt and going off within `r` ticks.
+fn ice_some(e: &Engine, s: &mut State, n: usize, r: u32, g: &mut Rng) {
+    let (attack, kind) = e.rules.attacks.iter().enumerate().find(|(_, a)| matches!(a.kind, AttackKind::Area { .. })).unwrap();
+    let AttackKind::Area { radius, slow, .. } = kind.kind else { unreachable!() };
+    for _ in 0..n.min(victris_engine::state::MAX_AREAS - 2 - (s.n_areas as usize).min(victris_engine::state::MAX_AREAS - 2)) {
+        let owner = g.below(2);
+        let you = s.fighters[1 - owner].pos;
+        let pos = [you[0] + g.below(5) as i32 - 2, you[1] + g.below(5) as i32 - 2];
+        if pos[0] < 0 || pos[1] < 0 || pos[0] >= e.map.w || pos[1] >= e.map.h || e.map.is_wall(pos) {
+            continue;
+        }
+        let k = s.n_areas as usize;
+        let explodes_tick = s.tick + g.below(r as usize) as i32;
+        s.areas[k] = victris_engine::state::Area { id: s.next_projectile_id, owner: owner as u8, attack: attack as u8, pos, origin: s.fighters[owner].pos, launched_tick: explodes_tick - 6, explodes_tick, radius, damage: kind.damage, slow };
+        s.areas[k].launched_tick = s.areas[k].launched_tick.min(s.tick - 1);
+        s.n_areas += 1;
+        s.next_projectile_id += 1;
+    }
 }
 
 /// `s` moved in time, with all that is timed in it, to where the match has `left` ticks to go.
@@ -406,6 +430,8 @@ fn main() {
     let fire = num("--fire", 0.0) as usize;
     let low = num("--low", 0.0) as usize;
     let end = num("--end", 0.0) as usize;
+    let ice = num("--ice", 0.0) as usize;
+    let fuse = num("--fuse", 0.0) as i32;
     let pick = opt("--pick");
     let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
@@ -450,8 +476,17 @@ fn main() {
                     Ok(b) => String::from_utf8(b).unwrap(),
                     Err(_) => continue,
                 };
-                let Ok(game) = parse_replay(&text) else { continue };
+                let Ok(mut game) = parse_replay(&text) else { continue };
                 let stem = std::path::Path::new(&path).file_stem().unwrap().to_string_lossy().to_string();
+                let played = game.engine.clone();
+                if fuse > 0 {
+                    for a in &mut game.engine.rules.attacks {
+                        if let AttackKind::Area { fuse: f, .. } = &mut a.kind {
+                            *f = fuse;
+                        }
+                    }
+                    game.engine.rules.hash += &format!(" fuse {fuse}");
+                }
                 let desk = solver::audit_desk(&game.engine);
                 let e = desk.e;
                 let mut s = e.new_match(game.seed);
@@ -464,7 +499,7 @@ fn main() {
                     if only.as_ref().map_or(near && pick.as_ref().is_none_or(|p| kinds(e, &s).contains(&p.as_str())), |o| o.1 == s.tick) {
                         spots.push(Spot { at: format!("{stem}:{}", s.tick), s, real: t.turns });
                     }
-                    e.step(&mut s, &t.turns);
+                    played.step(&mut s, &t.turns);
                 }
                 if spots.is_empty() {
                     continue;
@@ -506,6 +541,10 @@ fn main() {
                         f.hp = 1 + g.below(low) as i32;
                     }
                     q.at += &format!(" (made up: low, seed {seed} job {j})");
+                }
+                if ice > 0 {
+                    ice_some(e, &mut q.s, ice, r, &mut g);
+                    q.at += &format!(" (made up: frost, seed {seed} job {j})");
                 }
                 if end > 0 {
                     late(e, &mut q.s, 1 + g.below(end) as i32);
