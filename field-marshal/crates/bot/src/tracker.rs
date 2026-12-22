@@ -99,6 +99,8 @@ pub struct Tracker {
     pub enemy_visible: bool,
     /// when and where the opponent was last seen
     pub enemy_last_seen: Option<(i32, P)>,
+    /// (`shot_origin`) when and where it last stood by a shot of its own that came into view while it was out of sight
+    pub enemy_placed: Option<(i32, P)>,
     /// the belief was started at tick 0 from the map's spawns: until the opponent is first seen,
     /// where it can be follows from a tile we know
     pub from_spawn: bool,
@@ -242,6 +244,7 @@ impl Tracker {
             belief: None,
             enemy_visible: false,
             enemy_last_seen: None,
+            enemy_placed: None,
             from_spawn: false,
             possible: vec![false; n],
             shots_seen: Vec::new(),
@@ -272,6 +275,7 @@ impl Tracker {
             belief: None,
             enemy_visible: false,
             enemy_last_seen: None,
+            enemy_placed: None,
             from_spawn: false,
             possible: vec![false; n],
             shots_seen: Vec::new(),
@@ -1033,6 +1037,7 @@ impl Tracker {
             }).collect();
             if keep.iter().any(|b| *b) {
                 self.possible = keep;
+                self.enemy_placed = Some((view.tick - age, origin));
                 // the ghost goes to the firing tile, or the nearest tile to it still possible
                 let mut best: Option<(i32, P)> = None;
                 for i in 0..n {

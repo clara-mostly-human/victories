@@ -268,6 +268,11 @@ pub struct Playbook {
     /// For a match only: past `tree_pv_fog_ticks` the learned search is asked all the same, and when the turn it would send fires the gun
     /// that turn is sent; else the hand-written policy's.
     pub tree_pv_fog_fire: bool,
+    /// A guess at the hidden opponent that comes from a turn with a shot or a blast we would have seen, and did not, counts a twentieth.
+    pub tree_pv_fog_shots: bool,
+    /// The `tree_pv_fog_ticks` count anew from a shot of the hidden opponent's that says where it stood (`Tracker::enemy_placed`; with
+    /// `track_shot_origin`).
+    pub tree_pv_fog_placed: bool,
     /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
     pub track_shot_origin: bool,
     /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
@@ -740,6 +745,8 @@ impl Default for Playbook {
             tree_pv_unseen_frost: false,
             tree_pv_unseen_lead: false,
             tree_pv_fog_fire: false,
+            tree_pv_fog_placed: false,
+            tree_pv_fog_shots: false,
             track_shot_origin: false,
             track_unseen: false,
             tree_pv_fog_maps: Vec::new(),
@@ -1080,6 +1087,8 @@ impl Playbook {
         if let Some(x) = v.get("track_unseen").and_then(Value::as_bool) {
             p.track_unseen = x;
         }
+        p.tree_pv_fog_shots = v.get("tree_pv_fog_shots").and_then(Value::as_bool).unwrap_or(p.tree_pv_fog_shots);
+        p.tree_pv_fog_placed = v.get("tree_pv_fog_placed").and_then(Value::as_bool).unwrap_or(p.tree_pv_fog_placed);
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
         }
@@ -2358,7 +2367,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
         && pb.tree_pv_fog_ticks > 0
         && (pb.tree_pv_fog_maps.is_empty() || pb.tree_pv_fog_maps.iter().any(|m| *m == e.map.name))
         && !pb.tree_pv_dir.is_empty()
-        && t.enemy_last_seen.map(|(tick, _)| s.tick - tick <= pb.tree_pv_fog_ticks as i32).unwrap_or(false)
+        && [t.enemy_last_seen, t.enemy_placed.filter(|_| pb.tree_pv_fog_placed)].iter().flatten().any(|(tick, _)| s.tick - tick <= pb.tree_pv_fog_ticks as i32)
         && pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)).is_some();
     // `tree_pv_open`: the same before the opponent has been seen at all; the guesses then
     // start from its spawn.
@@ -3806,7 +3815,19 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             if !t.possible.get((o.pos[1] * e.map.w + o.pos[0]) as usize).copied().unwrap_or(false) {
                 continue;
             }
-            let w = weight * *n as f32 / total;
+            let mut w = weight * *n as f32 / total;
+            if pb.tree_pv_fog_shots && turn.attack != victris_engine::turn::AttackIn::None {
+                turns[1 - me] = *turn;
+                let mut fired = *from;
+                e.step(&mut fired, &turns);
+                let see = |p: [i32; 2]| can_see(&e.rules, &e.map, mine.pos, p);
+                let shots = fired.projectiles().iter().filter(|p| p.owner as usize == 1 - me && p.id >= from.next_projectile_id && see(p.pos));
+                let blasts = fired.areas().iter().filter(|b| b.owner as usize == 1 - me && b.id >= from.next_projectile_id && see(b.pos));
+                let shown = shots.map(|p| s.projectiles().iter().any(|q| q.owner == p.owner && q.origin == p.origin)).chain(blasts.map(|b| s.areas().iter().any(|q| q.owner == b.owner && q.pos == b.pos)));
+                if shown.into_iter().any(|shown| !shown) {
+                    w *= 0.05;
+                }
+            }
             match places.iter_mut().find(|p| p.0 == o) {
                 Some(p) => p.1 += w,
                 None => places.push((o, w)),
