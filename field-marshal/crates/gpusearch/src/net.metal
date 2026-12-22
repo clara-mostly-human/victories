@@ -7,12 +7,35 @@
 #define TABLES constant GRules& rules [[buffer(0)]], device const uchar* walls [[buffer(1)]], device const uchar* blocked [[buffer(2)]], device const uchar* los [[buffer(3)]], device const ulong* near7 [[buffer(4)]], device const GSweep* sweeps [[buffer(5)]], device const GDir* dirs [[buffer(6)]], device const schar* reach [[buffer(7)]], device const schar* bounce [[buffer(8)]]
 #define WORLD World c; c.R = &rules; c.walls = walls; c.blocked = blocked; c.los = los; c.near7 = near7; c.sweeps = sweeps; c.dirs = dirs; c.reach = reach; c.bounce = bounce; c.sums = true
 
+// What the network said before. A search asks it about a third to half of its boards more than once: positions that differ in what
+// the network is not told. So `KNOWN` boards keep a place by the name of their inputs, with the network's numbers; a board that
+// has one skips the network, and one that has none takes the place of whichever was there. Only the ones that are new have a row
+// in the layers between; the numbers of all of them end up in `out`, the known ones' in its last rows.
+struct GFresh {     // of a batch
+    uint now;       // its number, 0: nothing is looked up or kept, every view has the row of its own number
+    uint n, had;    // views that are new, views that are known
+    uint spare;
+};
+struct GSeen {      // of a view
+    uint a, b;      // the name of its inputs
+    uint row;       // where in `out` its numbers are
+    uint view;      // (of a row) the view that has it
+};
+struct GKnown {     // a board: its name, the batch that wrote it last, the network's score; its other numbers are in `kept`
+    uint a, b, now;
+    float v;
+};
+#define FRESH device GFresh* fresh [[buffer(12)]], device GSeen* seen [[buffer(13)]]
+#define NEW_ROWS(f) ((f).now != 0 ? (f).n : 2 * (value >> 16))
+#define PLACE ((value & 0xffff) / (NV / 2))
+
 // first layer: only the inputs that are not zero; its result for all views in half floats. A thread does as many units as 32
 // threads leave it (16 of 512) and reads each input's number and value once for all of them.
 #define FOURS (H1 / 128)
 kernel void first(device const ushort* idx [[buffer(22)]], device const float* val [[buffer(23)]], device const ushort* cnt [[buffer(24)]],
-                  device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], uint2 p [[thread_position_in_grid]]) {
-    int v = p.y, at = p.x * 4 * FOURS;
+                  device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], FRESH, constant uint& value [[buffer(30)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.y >= NEW_ROWS(fresh[PLACE])) return;
+    int v = seen[p.y].view, at = p.x * 4 * FOURS;
     float4 z[FOURS];
     for (int i = 0; i < FOURS; i++) z[i] = float4(((device const packed_float4*)(b + at))[i]);
     int n = cnt[v];
@@ -23,12 +46,13 @@ kernel void first(device const ushort* idx [[buffer(22)]], device const float* v
         float x = val[k];
         for (int i = 0; i < FOURS; i++) z[i] += x * float4(row[i]);
     }
-    for (int i = 0; i < FOURS; i++) ((device packed_half4*)(a1 + v * H1 + at))[i] = packed_half4(half4(ACT(z[i])));
+    for (int i = 0; i < FOURS; i++) ((device packed_half4*)(a1 + p.y * H1 + at))[i] = packed_half4(half4(ACT(z[i])));
 }
 // a tile of `TILE` views by 32 units: a1 x w2, bias and curve in place. (Tiles of 32 views take twice as long, and a small
 // batch does not fill the GPU's cores with them; a side must be a multiple of 16)
 #define TILE 16
-kernel void second(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], uint2 g [[threadgroup_position_in_grid]]) {
+kernel void second(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], FRESH, constant uint& value [[buffer(30)]], uint2 g [[threadgroup_position_in_grid]]) {
+    if (g.y * TILE >= NEW_ROWS(fresh[PLACE])) return;
     using namespace mpp; using namespace mpp::tensor_ops;
     constexpr auto d = matmul2d_descriptor(TILE, 32, static_cast<int>(dynamic_extent), false, false, false);
     matmul2d<d, execution_simdgroup> op;
@@ -40,7 +64,8 @@ kernel void second(device half* w [[buffer(25)]], device const float* b [[buffer
     c.store(mO);
 }
 // a tile of the last layer, 24 numbers wide: a2 x w3 and the bias
-kernel void third(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], uint2 g [[threadgroup_position_in_grid]]) {
+kernel void third(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], FRESH, constant uint& value [[buffer(30)]], uint2 g [[threadgroup_position_in_grid]]) {
+    if (g.y * TILE >= NEW_ROWS(fresh[PLACE])) return;
     using namespace mpp; using namespace mpp::tensor_ops;
     constexpr auto d = matmul2d_descriptor(TILE, 24, static_cast<int>(dynamic_extent), false, false, false);
     matmul2d<d, execution_simdgroup> op;

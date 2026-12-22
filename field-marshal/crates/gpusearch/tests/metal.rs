@@ -27,7 +27,8 @@ fn check(side: bool) {
     let dir = std::env::var("GPUSEARCH_NETS").unwrap_or(format!("{}/../../models/pv", env!("CARGO_MANIFEST_DIR")));
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{dir}/{m}.json"))).unwrap().widened());
     let engines = maps.map(Engine::shipped);
-    let how = FlowHow::with_room(40_000);
+    // (few boards kept, so that they take each other's places all the time)
+    let how = FlowHow { join: 1, known: 16_384, ..FlowHow::with_room(40_000) };
     let parts = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
     let mut f = match open(parts, &how, 512, side, &SILENT) {
         Ok(chip) => Flow::new(chip, &how),
@@ -42,6 +43,7 @@ fn check(side: bool) {
         let (mut looked, mut ends, mut worst) = (0, 0, [0f32; 2]);
         for turn in 0..6 {
             let cfg = PvConfig { corner: [2, 1], blind: [true, false], ..PvConfig::default() };
+            f.joining(0);
             f.plant(m, &s, &cfg).unwrap();
             f.least = [0.0, 1.0][turn / 2 % 2];
             f.run(12_000, None, 2 + turn % 3, None).unwrap();
@@ -101,6 +103,9 @@ fn check(side: bool) {
                 s = e.new_match(looked as i64);
             }
         }
+        let spared = f.chip.spared();
+        println!("{}: {:.0}% of the boards were known to the network", maps[m], 100.0 * spared);
+        assert!(side || spared > 0.02, "{}: next to no board skipped the network", maps[m]);
         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);
         assert!(worst[0] < 0.01 && worst[1] < 0.01, "{}: values off by up to {}, shares by {}", maps[m], worst[0], worst[1]);
         // all ways to a position share it, by the names that the GPU gives them

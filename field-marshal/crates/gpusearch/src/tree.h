@@ -2,6 +2,7 @@
 
 #ifdef __METAL_VERSION__
 inline uint aadd(device uint* p, uint v) { return atomic_fetch_add_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
+inline uint aswap(device uint* p, uint v) { return atomic_exchange_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
 #else
 inline uint aadd(uint* p, uint v) { uint o = *p; *p += v; return o; }
 #endif

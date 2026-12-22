@@ -496,6 +496,10 @@ pub struct Playbook {
     /// With `tree_pv_flow`: a position that several ways lead to is in the tree once, and the lines that
     /// came by any of them count for all (`FlowHow::join`, 1 or 2). 0: each way has its own copy.
     pub tree_pv_flow_join: u32,
+    /// With `tree_pv_flow`: boards whose numbers from the network the GPU keeps, so that a position that looks to the network
+    /// like an earlier one skips it (`FlowHow::known`): 0 none, else a power of two, 160 bytes of the GPU's memory each. At
+    /// half a million a third to half of all boards are spared. Not with `tree_pv_flow_side`.
+    pub tree_pv_flow_known: u32,
     /// With `tree_pv_flow`: batches out at once (1 to 4), and whether the GPU may work on two of them
     /// side by side. Which is fastest depends on the machine, and a wrong one costs more than half
     /// of the lines: `cargo run --release -p victris-gpusearch --example speed` tells them apart.
@@ -745,6 +749,7 @@ impl Default for Playbook {
             tree_pv_flow_nodes: 1_000_000,
             tree_pv_flow_waiting: 1024,
             tree_pv_flow_join: 0,
+            tree_pv_flow_known: 0,
             tree_pv_flow_out: 2,
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
@@ -788,7 +793,7 @@ impl Playbook {
 
     /// The settings of `tree_pv_flow`.
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, join: self.tree_pv_flow_join }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1094,6 +1099,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_join").and_then(Value::as_u64) {
             p.tree_pv_flow_join = x.min(2) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_known").and_then(Value::as_u64) {
+            p.tree_pv_flow_known = if x == 0 { 0 } else { (x.min(1 << 21) as u32).next_power_of_two() };
         }
         if let Some(x) = v.get("tree_pv_flow_waiting").and_then(Value::as_u64) {
             p.tree_pv_flow_waiting = x.clamp(16, crate::gpuflow::MOST as u64) as u32;

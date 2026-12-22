@@ -61,6 +61,7 @@ struct FlowHow {
     uint join;            // 1: all ways to a position share it; 2: and hear of the lines that came by the others
     uint max_nodes, max_acts;
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
+    uint known;           // boards whose numbers from the network the chip keeps, a power of two; 0: none (`net.metal`)
 };
 struct FlowStep {
     uint at, pair;

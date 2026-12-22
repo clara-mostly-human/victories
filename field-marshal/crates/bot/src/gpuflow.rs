@@ -45,7 +45,8 @@ const SHORT: Duration = Duration::from_millis(100);
 const BUSY: Duration = Duration::from_millis(10);
 
 /// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
-/// folder says how its stores are opened: `nodes` and `side` count from then on for all of them.
+/// folder says how its stores are opened: `nodes`, `side` and `known` count from then on for all of them, and
+/// where it did not `join` none does.
 #[derive(Clone, Copy, Debug)]
 pub struct Ways {
     pub nodes: u32,
@@ -54,6 +55,7 @@ pub struct Ways {
     pub out: u32,
     pub least: f32,
     pub join: u32,
+    pub known: u32,
 }
 
 struct Store {
@@ -128,7 +130,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             _ => eprintln!("gpu search: {} is not a network of a map this release knows", path.display()),
         }
     }
-    let how = FlowHow { most: MOST, ..FlowHow::with_room(ways.nodes) };
+    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, ..FlowHow::with_room(ways.nodes) };
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
