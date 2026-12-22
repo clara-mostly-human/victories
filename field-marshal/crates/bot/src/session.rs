@@ -446,7 +446,7 @@ impl Session {
                     None
                 }
             };
-            if let (true, Some(t)) = (playbook.store_guide > 0, &tracker) {
+            if let (true, Some(t)) = (playbook.store_guide > 0 || playbook.store_guide_hidden > 0.0, &tracker) {
                 let e = t.engine.clone();
                 std::thread::spawn(move || crate::guide::warm(&e));
             }

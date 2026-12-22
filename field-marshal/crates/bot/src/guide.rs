@@ -248,6 +248,76 @@ struct Following {
     busy: bool,
 }
 
+/// A tick with the opponent out of sight: at each guess at where it stands, which of our ways to move the solver refuses
+/// (`store_guide_hidden`). It works on threads of its own until the time is up; nobody waits for them.
+pub struct Refused {
+    ways: Vec<RawTurn>,
+    said: Arc<Mutex<Vec<Word>>>,
+}
+
+/// The solver's word at one guess: over how many ticks (0: none yet), and for each way to move whether it stands.
+#[derive(Clone, Default, Debug)]
+pub struct Word {
+    pub ticks: u32,
+    pub open: Vec<bool>,
+    /// ms after the start: when the worth over that many ticks was there, and when the word was
+    pub at: [f32; 2],
+}
+
+/// Our ways to move, a step and a dash each way if they are ready and standing still, that give up more than `margin` hp over
+/// `ticks` ticks against best play at each of `guesses` (whole positions, the likeliest first): all of them a tick less deep first.
+pub fn refuse(e: &Engine, guesses: Vec<State>, me: usize, (ticks, margin, ahead): (u32, f64, bool), threads: usize, end: Instant) -> Refused {
+    let e = solver::lasting(e);
+    let mut ways = vec![RawTurn::IDLE];
+    if let Some(f) = guesses.first().map(|s| s.fighters[me]) {
+        ways.extend((0..8).filter(|_| f.cd_move <= 0).map(RawTurn::step));
+        ways.extend((0..8).filter(|_| f.cd_dash <= 0).map(RawTurn::dash));
+    }
+    let said = Arc::new(Mutex::new(vec![Word::default(); guesses.len()]));
+    let from = Instant::now();
+    let (rank, threads) = (Rank::mine(), threads.max(1));
+    for n in 0..threads.min(guesses.len()) {
+        let (said, ways) = (said.clone(), ways.clone());
+        let mine: Vec<(usize, State)> = guesses.iter().copied().enumerate().skip(n).step_by(threads).collect();
+        std::thread::spawn(move || {
+            rank.take();
+            let left = || end.saturating_duration_since(Instant::now()).as_secs_f64();
+            let mut lives: Vec<(usize, Live, Vec<f64>)> = mine.iter().map(|(i, s)| (*i, Live::new(e, s, me, left(), None, false), Vec::new())).collect();
+            let none: [Judged; 2] = Default::default();
+            for d in ticks.saturating_sub(1).max(LEAST)..=ticks {
+                for (i, live, worths) in &mut lives {
+                    live.go_on(left());
+                    while worths.len() < d as usize {
+                        let Some(w) = live.worth(worths.len() as u32 + 1) else { return };
+                        worths.push(w);
+                    }
+                    let solved = from.elapsed().as_secs_f32() * 1e3;
+                    let Some([ours, _]) = live.judge(d, worths[d as usize - 1], [&ways, &[]], margin, ahead, Some(&none)) else { return };
+                    held(&said)[*i] = Word { ticks: d, open: ours.open, at: [solved, from.elapsed().as_secs_f32() * 1e3] };
+                }
+            }
+        });
+    }
+    Refused { ways, said }
+}
+
+impl Refused {
+    /// The solver's word at every guess so far.
+    pub fn words(&self) -> Vec<Word> {
+        held(&self.said).clone()
+    }
+
+    pub fn ways(&self) -> &[RawTurn] {
+        &self.ways
+    }
+
+    /// How much of the guesses' weight (`weights`, as the guesses) refuses the way `t` moves.
+    pub fn weight(&self, words: &[Word], weights: &[f32], t: &RawTurn) -> f32 {
+        let Some(k) = self.ways.iter().position(|w| w.mv == t.mv && w.dash == t.dash) else { return 0.0 };
+        words.iter().zip(weights).filter(|(w, _)| w.open.get(k) == Some(&false)).map(|(_, w)| *w).sum()
+    }
+}
+
 /// Starts the solver on `s`, seen by fighter `me`, on threads of its own. They end by themselves
 /// when the time is up; nobody waits for them.
 pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net: &'static PvNet, cfg: PvConfig, how: How) -> Beside {

@@ -521,6 +521,10 @@ pub struct Playbook {
     pub store_guide_busy: bool,
     /// `guide::How::price`
     pub store_guide_price: f64,
+    /// With the opponent out of sight and the search over guesses at where it stands (`tree_pv_fog_ticks`): one thread more solves
+    /// `store_guide_ticks` ticks from every guess, and a turn whose move gives up more than this many hp at one of them is not
+    /// played; the search chooses among the rest. 0 (the default): off.
+    pub store_guide_hidden: f64,
     /// threads of `tree_pv_threads` the solver takes while the search ponders (`guide::between`)
     pub store_guide_between: u32,
     /// where the solver's answers of a move and the positions the search spent most lines on are
@@ -786,6 +790,7 @@ impl Default for Playbook {
             store_guide_ahead: false,
             store_guide_busy: false,
             store_guide_price: 0.0,
+            store_guide_hidden: 0.0,
             store_guide_between: 0,
             store_found: String::new(),
             store_busy: String::new(),
@@ -1016,6 +1021,9 @@ impl Playbook {
             if let Some(x) = v.get(name).and_then(Value::as_bool) {
                 *to = x;
             }
+        }
+        if let Some(x) = v.get("store_guide_hidden").and_then(Value::as_f64) {
+            p.store_guide_hidden = x.max(0.0);
         }
         if let Some(x) = v.get("store_guide_price").and_then(Value::as_f64) {
             p.store_guide_price = x.max(0.0);
@@ -2189,6 +2197,8 @@ thread_local! {
 }
 
 thread_local! {
+    /// `store_guide_hidden`: what the solver said at each guess of the last decision out of sight
+    pub static LAST_REFUSED: std::cell::RefCell<Vec<crate::guide::Word>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
     /// last decision over guesses at a hidden opponent stood against where it really was.
@@ -3803,17 +3813,28 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             blind_tiles[me][i] = Some(p.0.pos);
         }
     }
-    for (o, w) in places.iter() {
-        let weight = w / sum;
-        let mut root = *s;
-        // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
-        let known = root.fighters[1 - me];
-        root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
-        if pb.tree_pv_fog_timers {
-            let o = &mut root.fighters[1 - me];
-            o.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
-            o.power_until = o.power_until.max(known.power_until);
-        }
+    // each guess as a whole position, with its share of the weight
+    let roots: Vec<(State, f32)> = places
+        .iter()
+        .map(|(o, w)| {
+            let mut root = *s;
+            // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
+            let known = root.fighters[1 - me];
+            root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
+            if pb.tree_pv_fog_timers {
+                let o = &mut root.fighters[1 - me];
+                o.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
+                o.power_until = o.power_until.max(known.power_until);
+            }
+            (root, w / sum)
+        })
+        .collect();
+    // the exact solver at every guess, beside the searches
+    let refused = (pb.store_guide_hidden > 0.0).then(|| {
+        let end = started + std::time::Duration::from_millis(deadline);
+        crate::guide::refuse(e, roots.iter().map(|r| r.0).collect(), me, (pb.store_guide_ticks, pb.store_guide_hidden, pb.store_guide_ahead), 1, end)
+    });
+    for (root, weight) in roots.iter().copied() {
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
@@ -3904,6 +3925,19 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             .filter(|b| same_move(&best_move, &b.0))
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
         (turn, q) = (pick.0, pick.2);
+    }
+    if let Some(r) = &refused {
+        // the most lines among the turns no guess refuses; when every turn is refused somewhere, where that is least likely
+        let (words, weights) = (r.words(), roots.iter().map(|r| r.1).collect::<Vec<_>>());
+        let by = |t: &RawTurn| r.weight(&words, &weights, t);
+        if by(&turn) > 0.0 {
+            let better = |a: &&(RawTurn, f32, f32), b: &&(RawTurn, f32, f32)| by(&b.0).total_cmp(&by(&a.0)).then(a.1.total_cmp(&b.1));
+            if let Some(pick) = pooled.iter().max_by(better).filter(|p| by(&p.0) < by(&turn)) {
+                (turn, q) = (pick.0, pick.2);
+                note = "pv-guess-solved";
+            }
+        }
+        LAST_REFUSED.with(|l| *l.borrow_mut() = words);
     }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
         (turn, q) = (pooled[i].0, pooled[i].2);

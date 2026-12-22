@@ -2,6 +2,7 @@
 //!
 //!   guided PLAYBOOK.json LIST.jsonl OUT.jsonl [--ways 0,1,2] [--part I/N]
 //!   guided PLAYBOOK.json LIST.jsonl OUT.jsonl --judge 1
+//!   guided PLAYBOOK.json LIST.jsonl OUT.jsonl --hidden MS
 //!
 //! The first plays every position once for each of --ways: with so many of the playbook's
 //! `tree_pv_threads` given to the solver (0: the search alone), in the same time on the clock; 11 and
@@ -18,6 +19,8 @@
 //! played, which is what OUT tells of. Every way needs a run of its own: solvers share what they found.
 //! --judge 1: only the solver's part: for 3, 4 and 5 ticks how many of the search's own turns
 //! stand for each side, and what it takes.
+//! --hidden MS: the opponent is out of sight and stands on one of the tiles in `our_guesses` ([[tile, weight], ..]): what
+//! `guide::refuse` says of our ways to move after MS on `--on` threads, `--margin` hp allowed.
 
 use marshal::policy::{decide, Playbook, LAST_GUIDED};
 use marshal::session::turn_json;
@@ -29,7 +32,7 @@ use std::io::Write;
 use std::time::Instant;
 use victris_engine::pvsearch::{same_position, PvConfig, Search};
 use victris_engine::observe::View;
-use victris_engine::Engine;
+use victris_engine::{Engine, State};
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,6 +43,7 @@ fn main() {
     };
     let judge = take("--judge").is_some();
     let between: Option<u64> = take("--between").map(|v| v.parse().expect("--between"));
+    let hidden: Option<u64> = take("--hidden").map(|v| v.parse().expect("--hidden"));
     let on: usize = take("--on").map_or(1, |v| v.parse().expect("--on"));
     let margin: f64 = take("--margin").map_or(2.0, |v| v.parse().expect("--margin"));
     let ways: Vec<u32> = take("--ways").unwrap_or("0,1,2".into()).split(',').map(|v| v.parse().expect("--ways")).collect();
@@ -58,11 +62,26 @@ fn main() {
             let l = &mut e.rules.limits;
             (l.tick_ms, l.match_budget_ms) = (l.tick_ms.max(pb.tree_ms as _), l.match_budget_ms.max(pb.tree_ms as i32 * 1000));
             l.tick_ms += 400;
+            marshal::guide::warm(&e);
             e
         });
         let mut s = marshal::situation::from_json(e, &v["state"]).expect("a situation of its map");
         let x = v["x"].as_u64().expect("a seat") as usize;
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
+        if let Some(ms) = hidden {
+            let Some(l) = v["our_guesses"].as_array().filter(|l| !l.is_empty()) else { continue };
+            let at: Vec<State> = l.iter().map(|g| {
+                let mut s = s;
+                s.fighters[1 - x].pos = [0, 1].map(|k| g[0][k].as_i64().expect("a tile") as i32);
+                s
+            }).collect();
+            let r = marshal::guide::refuse(e, at, x, (pb.store_guide_ticks, margin, pb.store_guide_ahead), on, Instant::now() + std::time::Duration::from_millis(ms));
+            std::thread::sleep(std::time::Duration::from_millis(ms + 20));
+            let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at])).collect();
+            let ways: Vec<_> = r.ways().iter().map(|t| turn_json(s.tick, t, e)).collect();
+            writeln!(file, "{}", json!({ "game": v["game"], "tick": v["tick"], "ways": ways, "words": words })).expect("cannot write");
+            continue;
+        }
         if judge {
             let mut search = Search::new(e, net, PvConfig { lead_at: 256, corner: pb.corner_for(x, map), even_root: pb.wide_root(), ..Default::default() });
             search.iterate(&s, 2000);
