@@ -47,6 +47,9 @@ use victris_engine::Engine;
 #[derive(Clone, Debug)]
 pub struct Playbook {
     pub name: String,
+    /// `"maps": {"<map>": {...}}`: settings of one map, laid over the others when a match is played there
+    /// (`Playbook::on_map`); here the whole settings of that map, as JSON.
+    pub maps: std::collections::HashMap<String, Value>,
     /// what a ranged shot must be worth before it is fired (it costs the cooldown)
     pub fire_cost: f64,
     pub repulsor_cost: f64,
@@ -671,6 +674,7 @@ impl Default for Playbook {
     fn default() -> Self {
         Playbook {
             name: "matrix-5".into(),
+            maps: Default::default(),
             fire_cost: 3.0,
             repulsor_cost: 1.0,
             frost_cost: 0.5,
@@ -890,9 +894,21 @@ impl Playbook {
         b
     }
 
+    /// The settings for a match on `map`: these, or with the map's own laid over them.
+    pub fn on_map(&self, map: &str) -> Playbook {
+        self.maps.get(map).map_or_else(|| self.clone(), |v| Playbook::from_json(&self.name, v))
+    }
+
     /// The default playbook with any fields in `v` replaced.
     pub fn from_json(name: &str, v: &Value) -> Playbook {
         let mut p = Playbook { name: name.to_string(), ..Playbook::default() };
+        for (map, over) in v.get("maps").and_then(Value::as_object).into_iter().flatten() {
+            let (Some(all), Some(over)) = (v.as_object(), over.as_object()) else { continue };
+            let mut all = all.clone();
+            all.remove("maps");
+            all.extend(over.clone());
+            p.maps.insert(map.clone(), Value::Object(all));
+        }
         // "book": {"<map>/<seat>": {"book": [{"tick", "pos", "turn"}, ...]} or [...] }
         if let Some(books) = v.get("book").and_then(Value::as_object) {
             for (key, b) in books {

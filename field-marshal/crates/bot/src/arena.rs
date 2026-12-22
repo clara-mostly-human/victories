@@ -85,6 +85,8 @@ fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::
 /// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
 /// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
 pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+    let books = books.map(|b| b.map(|b| b.on_map(&engine.map.name)));
+    let books = [books[0].as_ref(), books[1].as_ref()];
     let pool = if from.is_none() { starts(engine) } else { None };
     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
