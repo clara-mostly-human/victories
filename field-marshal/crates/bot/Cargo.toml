@@ -15,6 +15,13 @@ victris-gpu = { path = "../gpu", optional = true }
 [features]
 # grow3 --gpu 1: the solver's move pairs played on the GPU (Metal, macOS)
 gpu = ["dep:victris-gpu"]
+# bin/audit, which needs the copy of the solver that tools/audit/build.sh makes
+audit = []
+
+[[bin]]
+name = "audit"
+path = "src/bin/audit/main.rs"
+required-features = ["audit"]
 
 [dev-dependencies]
 flate2 = "1"
