@@ -169,6 +169,8 @@ fn main() {
     // (PLAY_FROM=250: from that tick on; PLAY_TILL: and up to that one)
     let ticks_of = |name: &str, or: i32| std::env::var(name).ok().map_or(or, |v| v.parse::<i32>().unwrap());
     let (judge_from, judge_till) = (ticks_of("PLAY_FROM", 12), ticks_of("PLAY_TILL", i32::MAX));
+    // (PLAY_APART=0.02: only where A and B are that far apart on what the position is worth; `@150` behind a judge: its own time)
+    let apart = std::env::var("PLAY_APART").ok().map_or(0.0, |v| v.parse::<f32>().unwrap());
     let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f32) { match by { Side::Waves(w) => (w.root(), w.value()), Side::Flow(f, _) => (f.root(), f.value()) } };
     let say = std::env::var("PLAY_SAY").ok().map(|v| v.parse::<f64>().unwrap());
     let anew = std::env::var_os("PLAY_NEW").is_some();
@@ -211,13 +213,13 @@ fn main() {
                     }
                     // (memory that nothing asked for a second is not at hand any more)
                     for q in by.iter_mut().skip(2) { match q { Side::Waves(w) => w.sea.stay_ready(), Side::Flow(f, _) => f.chip.stay_ready() } }
-                    if let Some((_, long)) = judged.filter(|j| s.tick >= judge_from.max(12) && s.tick <= judge_till && moves % j.0 == 0) {
+                    if let Some((_, long)) = judged.filter(|j| s.tick >= judge_from.max(12) && s.tick <= judge_till && moves % j.0 == 0 && (apart == 0.0 || (worth(&mut by[0]).1 - worth(&mut by[1]).1).abs() >= apart)) {
                         let sign = [1.0, -1.0][swap] as f64;
                         let own = [0, 1].map(|p| worth(&mut by[p]).1 as f64 * sign);
                         let mut odd = String::new();
                         let mut line = format!("JUDGE {} tick {} hp {} {}, A thinks {:.3}, B {:.3};", 2 * k + swap, s.tick, s.fighters[swap].hp, s.fighters[1 - swap].hp, own[0], own[1]);
                         for j in 2..by.len() {
-                            ask(&mut by[j], None, &s, long, u32::MAX);
+                            let l = ask(&mut by[j], None, &s, if a[5 + j].contains('@') { times[j] } else { long }, most[j]).1;
                             let (root, v) = worth(&mut by[j]);
                             let v = v as f64 * sign;
                             let gave = [0, 1].map(|p| {
@@ -234,7 +236,7 @@ fn main() {
                                 }
                                 gave
                             });
-                            line += &format!(" {}: {v:.3}, A gives up {:.4} (has {:.2}), B {:.4} ({:.2});", a[5 + j], gave[0].0, gave[0].1, gave[1].0, gave[1].1);
+                            line += &format!(" {} ({l}): {v:.3}, A gives up {:.4} (has {:.2}), B {:.4} ({:.2});", a[5 + j], gave[0].0, gave[0].1, gave[1].0, gave[1].1);
                             for (t, x) in sums[j].iter_mut().zip([1.0, gave[0].0, gave[1].0, own[0] - v, own[1] - v, (own[0] - v).abs() - (own[1] - v).abs()]) { *t += x; }
                         }
                         println!("{line}{odd}");
