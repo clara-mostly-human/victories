@@ -1,21 +1,20 @@
 // The graphics chip's part of the steady flow (`flow.h`): a batch of positions, `value` = where it starts in the lists of
 // asks and answers | how many << 16.
 #define ASKS device const GAsk* asks [[buffer(18)]], constant uint& value [[buffer(30)]]
-// The position that an ask is for, in registers: worked out from the one it comes from, or the root as it stands in the store.
-// `writes`: this thread puts it in the store and tells the core how it is.
-inline void position(thread const World& c, device const GAsk& ask, device GPos* pos, device GGot& got, bool writes, thread GNow& s) {
-    GAsk a = ask;
-    bool root = a.from == NONE;
-    read_down(pos[root ? a.id : a.from], s);
-    if (!root) {
-        step(c, s, a.code[0], a.code[1]);
-        if (writes) write_down(s, pos[a.id]);
+kernel void f_step(TABLES, ASKS, device GPos* pos [[buffer(14)]], device GGot* got [[buffer(19)]], uint i [[thread_position_in_grid]]) {
+    if (i >= value >> 16) return;
+    WORLD;
+    uint at = (value & 0xffff) + i;
+    GAsk a = asks[at];
+    if (a.from == NONE) {
+        got[at].result = pos[a.id].result;
+        got[at].name = GName{0u, 0u};
+        return;
     }
-    if (!writes) return;
-    got.result = outcome(s);
+    got[at].result = step(c, pos[a.from], pos[a.id], a.code[0], a.code[1]);
 #if NAMES
-    GPos p = pos[a.id];
-    got.name = name_of(p);
+    GPos s = pos[a.id];
+    got[at].name = name_of(s);
 #endif
 }
 // Two batches side by side may write to one board's place at once, or one while the other reads it. So the last two of a board's
@@ -25,20 +24,14 @@ inline uint kept_word(uint i, uint w) {
     return (w ^ w >> 15) * 0xc2b2ae35u;
 }
 inline uint kept_sum(uint sum, uint a, uint b, float v) { return kept_word(a, sum) ^ kept_word(b, as_type<uint>(v)); }
-// The positions of a batch and the network's inputs of both views. Each view has a thread, which works the position out for itself:
-// it is a short piece of work, and waiting for another thread to do it and reading it back takes longer.
-kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buffer(16)]], device const half* kept [[buffer(17)]], device float* out [[buffer(29)]], device GPos* pos [[buffer(14)]], device GGot* got [[buffer(19)]],
-                   uint v [[thread_position_in_grid]]) {
+kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buffer(16)]], device const half* kept [[buffer(17)]], device float* out [[buffer(29)]], device const GPos* pos [[buffer(14)]], uint v [[thread_position_in_grid]]) {
     if (v / 2 >= value >> 16) return;
     WORLD;
-    uint ask = (value & 0xffff) + v / 2;
-    GNow s;
-    position(c, asks[ask], pos, got[ask], (v & 1) == 0, s);
     device GFresh& f = fresh[PLACE];
     bool named = f.now != 0;
     Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, named);
     o.name.a += SALT;
-    cnt[v] = (ushort)encode(c, s, (int)(v & 1), o);
+    cnt[v] = (ushort)encode(c, pos[asks[(value & 0xffff) + v / 2].id], (int)(v & 1), o);
     uint row = v;
     if (named) {
         GName k = o.name;
