@@ -5,6 +5,7 @@
 
 use victris_engine::map::PadKind;
 use victris_engine::state::{Fighter, NO_BUFF};
+use victris_engine::step::zone_radius_at;
 use victris_engine::{Engine, State};
 
 /// The parts one by one, so that each can be left out or weighed.
@@ -18,11 +19,13 @@ pub struct EndWorth {
     pub power: f64,
     /// what has to be waited for: dash, frost, gun, push
     pub waits: f64,
+    /// what standing outside the closing zone still costs
+    pub zone: f64,
 }
 
 impl EndWorth {
     pub fn sum(&self) -> f64 {
-        self.health + self.power_pads + self.power + self.waits
+        self.health + self.power_pads + self.power + self.waits + self.zone
     }
 }
 
@@ -35,6 +38,18 @@ pub fn arrival(f: &Fighter, at: [i32; 2]) -> i32 {
     let walk = f.cd_move.max(0) + 1 + 2 * (d - 1);
     let dash = f.cd_dash.max(0) + 1 + if d <= 3 { 0 } else { 2 * (d - 3) };
     walk.min(dash)
+}
+
+/// Ticks `f` still stands outside the closing zone after `more` ticks from `tick`, going straight back in. Walls are not looked at.
+fn outside(e: &Engine, tick: i32, f: &Fighter, more: i32) -> i32 {
+    let c = e.map.center;
+    let far = (f.pos[0] - c[0]).abs().max((f.pos[1] - c[1]).abs()) - zone_radius_at(&e.rules, &e.map, tick + more + 1);
+    if far <= 0 {
+        return 0;
+    }
+    let walk = f.cd_move.max(0) + 1 + 2 * (far - 1);
+    let dash = f.cd_dash.max(0) + 1 + if far <= 3 { 0 } else { 2 * (far - 3) };
+    (walk.min(dash) - more).max(0)
 }
 
 /// The worth at the end of the solved ticks when `more` of them are still to come after `s`, and both go on with what
@@ -51,6 +66,11 @@ pub fn end_worth(e: &Engine, s: &State, x: usize, more: i32) -> EndWorth {
         let [a, b] = [x, 1 - x].map(|z| arrival(&s.fighters[z], pad.pos).max(back) - more);
         let (near, ahead) = (a.min(b), (a - b).abs());
         if near > 25 || ahead == 0 || more > 0 && near <= 0 {
+            continue;
+        }
+        // (from tick 320 on the health pads lie outside the zone: who waits there loses more than the pad gives)
+        let c = e.map.center;
+        if (pad.pos[0] - c[0]).abs().max((pad.pos[1] - c[1]).abs()) > zone_radius_at(&e.rules, &e.map, s.tick + more + near) {
             continue;
         }
         let first = if a < b { x } else { 1 - x };
@@ -83,6 +103,8 @@ pub fn end_worth(e: &Engine, s: &State, x: usize, more: i32) -> EndWorth {
     let (us, them) = (of(&s.fighters[x]), of(&s.fighters[1 - x]));
     w.power = us.0 - them.0;
     w.waits = us.1 - them.1;
+    let [ours, theirs] = [x, 1 - x].map(|z| outside(e, s.tick, &s.fighters[z], more));
+    w.zone = e.rules.zone.damage_base as f64 * (theirs - ours) as f64;
     w
 }
 
@@ -90,6 +112,7 @@ pub fn end_worth(e: &Engine, s: &State, x: usize, more: i32) -> EndWorth {
 mod tests {
     use super::end_worth;
     use victris_engine::map::PadKind;
+    use victris_engine::step::zone_radius_at;
     use victris_engine::turn::{DirIn, RawTurn};
     use victris_engine::{Engine, State};
 
@@ -140,6 +163,26 @@ mod tests {
             let then = end_worth(&e, &t, 0, 0);
             assert!((ahead.sum() - then.sum()).abs() < 1e-9, "{more} ticks ahead {ahead:?}, then {then:?}");
         }
+    }
+
+    /// Once the zone has closed over a pad nobody has anything from it, and who stands outside loses by it.
+    #[test]
+    fn the_closed_zone_takes_the_pads_away() {
+        let e = Engine::shipped("arena-21");
+        let (mut s, at) = beside_a_pad(&e, [5, 8]);
+        let c = e.map.center;
+        let far = (at[0] - c[0]).abs().max((at[1] - c[1]).abs());
+        s.tick = (0..600).find(|t| zone_radius_at(&e.rules, &e.map, *t) < far).expect("the zone closes over it");
+        for f in &mut s.fighters {
+            f.pos = c;
+        }
+        s.fighters[0].pos = at;
+        for more in [0, 2] {
+            assert_eq!(end_worth(&e, &s, 0, more).health, 0.0);
+        }
+        // one tile outside: a tick to get back in, and that is all when more ticks than that are to come
+        assert_eq!(end_worth(&e, &s, 0, 0).zone, -(e.rules.zone.damage_base as f64));
+        assert_eq!(end_worth(&e, &s, 0, 2).zone, 0.0);
     }
 
     /// A pad one of them can have before the end is in the answer's hp, not in this.
