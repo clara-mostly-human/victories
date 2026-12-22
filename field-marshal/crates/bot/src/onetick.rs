@@ -5,44 +5,27 @@
 //! ready, what can hit right now), so the same small game comes back again and again under
 //! situations that differ in things a tick cannot reach: a timer, a shot far off, the clock.
 //!
-//! - `OneTick::key`: everything that can change what one tick is worth, and nothing else. Two
-//!   situations with one key have the same gains for the same turns.
 //! - `OneTick::table`: the gains of every pair of turns from far fewer engine ticks: only the
 //!   pairs of moves where a repulsor hits or a pad is taken are played by the engine.
 //! - `Cache`: the games already worked out, shared by every thread, of a fixed size.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use victris_engine::geom::P;
-use victris_engine::map::PadKind;
-use victris_engine::observe::can_see;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
-use victris_engine::step::{first_tiles, swept, walked, Go};
+use crate::flight::{flown, Rays};
+use victris_engine::step::{fired, walked, Go};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
-use victris_engine::{Engine, FState, State};
+use victris_engine::{Engine, State};
 
 /// What one tick is worth.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Worth {
     /// to the fighter the key was made for, neither seeing the other's turn
     pub v: f64,
-    /// what each fighter can guarantee itself when the other answers knowing its turn
+    /// what that fighter, and the other, can guarantee itself when the one against it answers
+    /// knowing its turn
     pub floor: [i32; 2],
-}
-
-struct Mix(u64, u64);
-impl Mix {
-    #[inline]
-    fn add(&mut self, x: i64) {
-        let x = x as u64;
-        self.0 = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
-        self.1 = (self.1.rotate_left(31) ^ x.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x1656_67B1_9E37_79F9);
-    }
-    fn text(&mut self, t: &str) {
-        for b in t.bytes() {
-            self.add(b as i64);
-        }
-    }
 }
 
 #[inline]
@@ -53,18 +36,9 @@ fn cheb(a: P, b: P) -> i32 {
 /// The one-tick rules of one map and rule set.
 pub struct OneTick<'a> {
     e: &'a Engine,
-    /// the rules, and the rules with the map
-    rules: u64,
-    map: u64,
-    /// the most a powered hit takes: a shot, and a repulsor with all a push can add
-    shot: i32,
-    burst: i32,
-    /// tiles a shot covers in a tick, and the repulsor's push
+    /// tiles a shot covers in a tick
     fly: i32,
-    push: i32,
-    /// the walls within 0 to `wide` tiles of every tile
-    wide: i32,
-    walls: Vec<Sum>,
+    rays: Option<&'static Rays>,
 }
 
 /// `v` hp of a weapon's damage from a powered fighter.
@@ -79,237 +53,10 @@ fn dealt(e: &Engine, damage: i32) -> i32 {
     (damage - e.rules.armor).max(1)
 }
 
-/// Can fighter `i`'s exact hp change what the next `d` ticks are worth? Only when it can lose
-/// all of it in them (a kill counts the hp that was left), or when a heal in them can be cut
-/// short at full hp. `reach`: how far each fighter can be moved in that time.
-pub fn hp_matters(e: &Engine, s: &State, i: usize, d: i32, reach: [i32; 2]) -> bool {
-    let (f, o) = (&s.fighters[i], &s.fighters[1 - i]);
-    let apart = cheb(f.pos, o.pos);
-    let mut most = 0;
-    for p in s.projectiles() {
-        if p.owner as usize != i && cheb(p.pos, f.pos) <= p.speed.max(1) * d + reach[i] + 1 {
-            most += powered(e, dealt(e, p.damage));
-        }
-    }
-    for a in s.areas() {
-        if a.owner as usize != i && a.explodes_tick - s.tick < d && cheb(a.pos, f.pos) <= a.radius + reach[i] {
-            most += powered(e, dealt(e, a.damage));
-        }
-    }
-    for (k, a) in e.rules.attacks.iter().enumerate() {
-        // how often it can go off (or land) in the time
-        let first = o.cd_attack[k].max(0);
-        let left = match a.kind {
-            AttackKind::Area { fuse, .. } => d - first - fuse,
-            _ => d - first,
-        };
-        if left <= 0 {
-            continue;
-        }
-        let times = 1 + (left - 1) / a.cooldown.max(1);
-        let one = match a.kind {
-            AttackKind::Projectile { speed, .. } if apart <= reach[0] + reach[1] + speed.max(1) * d + 1 => powered(e, dealt(e, a.damage)),
-            AttackKind::Area { range, radius, .. } if apart <= reach[0] + reach[1] + range + radius => powered(e, dealt(e, a.damage)),
-            AttackKind::Burst { .. } if apart <= reach[0] + reach[1] + 1 => powered(e, dealt(e, a.damage)) + powered(e, e.rules.wall_slam_damage) + powered(e, e.rules.fighter_collision_damage),
-            _ => 0,
-        };
-        most += times * one;
-    }
-    let radius = victris_engine::step::zone_radius_at(&e.rules, &e.map, s.tick + d).min(s.zone_radius);
-    if cheb(f.pos, e.map.center) + reach[i] > radius {
-        let z = &e.rules.zone;
-        most += (0..d).map(|k| z.damage_base + z.damage_step * (f.ticks_outside + k).div_euclid(z.damage_step_ticks)).sum::<i32>();
-    }
-    if f.hp <= most {
-        return true;
-    }
-    let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|h| h.amount).unwrap_or(0);
-    let pads = e.map.pads.iter().enumerate().filter(|(k, p)| matches!(p.kind, PadKind::Health) && cheb(p.pos, f.pos) <= reach[i] && (s.pads[*k].available || s.pads[*k].respawn_tick - s.tick <= d)).count() as i32;
-    f.hp + heal * pads > e.rules.max_hp
-}
-
 impl<'a> OneTick<'a> {
     pub fn new(e: &'a Engine) -> OneTick<'a> {
-        let mut h = Mix(0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C);
-        h.text(&e.rules.hash);
-        h.add(e.rules.legacy_pickups as i64);
-        let rules = h.0 ^ h.1;
-        h.text(&e.map.name);
-        let (mut shot, mut burst, mut fly, mut push) = (0, 0, 0, 0);
-        for a in &e.rules.attacks {
-            match a.kind {
-                AttackKind::Projectile { speed, .. } => {
-                    shot = shot.max(powered(e, dealt(e, a.damage)));
-                    fly = fly.max(speed.max(1));
-                }
-                AttackKind::Burst { push: p } => {
-                    burst = burst.max(powered(e, dealt(e, a.damage)) + powered(e, e.rules.wall_slam_damage) + powered(e, e.rules.fighter_collision_damage));
-                    push = push.max(p);
-                }
-                AttackKind::Area { .. } => {}
-            }
-        }
-        let wide = e.rules.dash_distance.max(1) + push + fly;
-        let map = &e.map;
-        let mut walls = Vec::with_capacity((map.w * map.h * (wide + 1)) as usize);
-        for y in 0..map.h {
-            for x in 0..map.w {
-                for r in 0..=wide {
-                    let mut sum = Sum::default();
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if map.is_wall([x + dx, y + dy]) {
-                                sum.add(WALL, [dx, dy], 0);
-                            }
-                        }
-                    }
-                    walls.push(sum);
-                }
-            }
-        }
-        OneTick { e, rules, map: h.0 ^ h.1, shot, burst, fly, push, wide, walls }
-    }
-
-    /// Everything that can change what the next tick alone is worth, seen from fighter `x`.
-    pub fn key(&self, s: &State, x: usize) -> u128 {
-        let (e, map) = (self.e, &self.e.map);
-        let mut has = [[false; 2]; 2];
-        for i in 0..2 {
-            let f = &s.fighters[i];
-            if f.state == FState::Idle {
-                for (j, a) in e.rules.attacks.iter().enumerate() {
-                    if f.cd_attack[j] <= 0 {
-                        match a.kind {
-                            AttackKind::Projectile { .. } => has[i][0] = true,
-                            AttackKind::Burst { .. } => has[i][1] = true,
-                            AttackKind::Area { .. } => {}
-                        }
-                    }
-                }
-            }
-        }
-        // how far each can go by itself; whether they can come to touch; how far a push adds
-        let own = |i: usize| {
-            let f = &s.fighters[i];
-            if f.state != FState::Idle {
-                0
-            } else if f.cd_dash <= 0 {
-                e.rules.dash_distance.max(1)
-            } else {
-                (f.cd_move <= 0) as i32
-            }
-        };
-        let own = [own(0), own(1)];
-        let apart = cheb(s.fighters[0].pos, s.fighters[1].pos);
-        let meet = apart <= own[0] + own[1] + 1;
-        let burst = [has[0][1] && meet, has[1][1] && meet];
-        let far = [own[0] + if burst[1] { self.push } else { 0 }, own[1] + if burst[0] { self.push } else { 0 }];
-        // a shot fired now covers `fly` tiles this tick
-        let near = apart <= far[0] + far[1] + self.fly + 1;
-        let gun = [has[0][0] && near, has[1][0] && near];
-        let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.rules, 0x27D4_EB2F_1656_67C5);
-        if meet || gun[0] || gun[1] {
-            let (a, b) = (s.fighters[x].pos, s.fighters[1 - x].pos);
-            h.add((x as i64) << 40 | ((b[0] - a[0] + 512) as i64) << 20 | (b[1] - a[1] + 512) as i64);
-            // out of sight the shots on offer depend on the walls between: this very place only
-            if (gun[0] || gun[1]) && !can_see(&e.rules, map, s.fighters[0].pos, s.fighters[1].pos) {
-                h.add(self.map as i64);
-                h.add((a[0] as i64) << 20 | a[1] as i64);
-            }
-        } else {
-            h.add((x as i64) << 40 | 1 << 41);
-        }
-        let mut tiles: Vec<P> = Vec::new();
-        let heal = e.rules.pickups.as_ref().and_then(|p| p.health).map(|k| k.amount).unwrap_or(0);
-        for i in [x, 1 - x] {
-            let (f, o) = (&s.fighters[i], 1 - i);
-            let idle = f.state == FState::Idle;
-            let r = far[i];
-            // what can hurt it where: shots in the air (the tiles they cross this tick) and
-            // frost going off now, tile by tile that it can stand on
-            let mut sum = Sum::default();
-            let (mut most, mut hurt) = (0, false);
-            let harm = |sum: &mut Sum, p: P, damage: i32| {
-                let to = [p[0] - f.pos[0], p[1] - f.pos[1]];
-                if to[0].abs().max(to[1].abs()) > r {
-                    return false;
-                }
-                sum.add(HARM, to, damage);
-                true
-            };
-            for p in s.projectiles().iter().filter(|p| p.owner as usize == o) {
-                // too far to come near this tick
-                if cheb(p.pos, f.pos) > r + p.speed.max(1) + 1 {
-                    continue;
-                }
-                swept(map, p, &mut tiles);
-                let mut on = false;
-                for t in &tiles {
-                    on |= harm(&mut sum, *t, p.damage);
-                }
-                if on {
-                    hurt = true;
-                    most += powered(e, dealt(e, p.damage));
-                }
-            }
-            for a in s.areas().iter().filter(|a| a.owner as usize == o && a.explodes_tick == s.tick && cheb(a.pos, f.pos) <= r + a.radius) {
-                for dy in -a.radius..=a.radius {
-                    for dx in -a.radius..=a.radius {
-                        let p = [a.pos[0] + dx, a.pos[1] + dy];
-                        if cheb(p, f.pos) <= r && map.in_blast(a.pos, a.radius, p) {
-                            harm(&mut sum, p, a.damage);
-                        }
-                    }
-                }
-                hurt = true;
-                most += powered(e, dealt(e, a.damage));
-            }
-            // the walls around it (for its gun, a little farther off)
-            let wide = r + if gun[i] { self.fly } else { 0 };
-            debug_assert!(wide <= self.wide && map.in_bounds(f.pos));
-            sum.join(&self.walls[((f.pos[1] * map.w + f.pos[0]) * (self.wide + 1) + wide) as usize]);
-            let mut pads = 0;
-            for (k, pad) in map.pads.iter().enumerate() {
-                if s.pads[k].available && cheb(pad.pos, f.pos) <= r {
-                    let health = matches!(pad.kind, PadKind::Health);
-                    pads += health as i32;
-                    sum.add(PAD, [pad.pos[0] - f.pos[0], pad.pos[1] - f.pos[1]], health as i32);
-                }
-            }
-            // how far off the zone's four edges are, where it can get past one
-            let edge = [f.pos[0] - map.center[0] + s.zone_radius, map.center[0] + s.zone_radius - f.pos[0], f.pos[1] - map.center[1] + s.zone_radius, map.center[1] + s.zone_radius - f.pos[1]];
-            let mut zone = 0;
-            if edge.iter().any(|v| *v < r) {
-                zone = e.rules.zone.damage_base + e.rules.zone.damage_step * f.ticks_outside.div_euclid(e.rules.zone.damage_step_ticks);
-                h.add(edge.iter().fold(zone as i64, |a, v| a << 8 | ((*v).clamp(-r - 1, r) + 64) as i64));
-                most += zone;
-            }
-            if gun[o] {
-                most += self.shot;
-            }
-            if burst[o] {
-                most += self.burst;
-            }
-            // whether the other's hits are powered, when it can hit at all; its hp, when it can
-            // die or be healed to the full
-            let hit = hurt || gun[o] || burst[o];
-            let hp = if f.hp <= most || (pads > 0 && f.hp + heal * pads > e.rules.max_hp) { f.hp as i64 + 1 } else { 0 };
-            h.add(
-                (idle && f.cd_move <= 0) as i64
-                    | ((idle && f.cd_dash <= 0) as i64) << 1
-                    | (burst[i] as i64) << 2
-                    | (gun[i] as i64) << 3
-                    | (f.invulnerable as i64) << 4
-                    | ((hit && s.fighters[o].power_until != NO_BUFF) as i64) << 5
-                    | ((zone != 0) as i64) << 6
-                    | (r as i64) << 8
-                    | (wide as i64) << 16
-                    | hp << 24,
-            );
-            h.add(sum.0 as i64);
-            h.add(sum.1 as i64);
-        }
-        ((h.0 as u128) << 64) | h.1 as u128
+        let fly = e.rules.attacks.iter().filter_map(|a| match a.kind { AttackKind::Projectile { speed, .. } => Some(speed.max(1)), _ => None }).max().unwrap_or(0);
+        OneTick { e, fly, rays: if fly > 0 { Rays::of(fly) } else { None } }
     }
 
     /// The change in fighter `x`'s hp lead over one tick for every pair of turns, row by row
@@ -383,8 +130,9 @@ impl<'a> OneTick<'a> {
         let mut harm: [Vec<(Vec<P>, i32)>; 2] = [Vec::new(), Vec::new()];
         for z in 0..2 {
             for p in s.projectiles().iter().filter(|p| p.owner as usize == who[1 - z] && cheb(p.pos, start[z]) <= reach + p.speed.max(1) + 1) {
-                swept(map, p, &mut tiles);
-                harm[z].push((tiles.clone(), p.damage));
+                let mut on = Vec::with_capacity(8);
+                flown(self.rays, map, p, 1, |_, t| on.push(t));
+                harm[z].push((on, p.damage));
             }
         }
         let mut cost = [[i32::MIN; ((2 * NEAR + 1) * (2 * NEAR + 1)) as usize]; 2];
@@ -404,26 +152,55 @@ impl<'a> OneTick<'a> {
         };
         let dashes = |b: &Body| matches!(b.go, Go::Dash(_));
         let hp = [s.fighters[us].hp, s.fighters[them].hp];
+        // where each body ends with nobody in its way, the tiles it is on in the tick (`bit`),
+        // what standing there costs, and whether it takes a pad on the way
+        struct Alone {
+            at: P,
+            path: u64,
+            cost: i32,
+            pad: bool,
+        }
+        let mut alone = |z: usize, l: &[Body]| -> Vec<Alone> {
+            l.iter()
+                .map(|b| {
+                    // (the other one is put off the map, where nothing meets it)
+                    let (mut pad, mut path, mut at) = (false, bit(start[z]), start[z]);
+                    if plain && b.go != Go::Stay {
+                        at = walked(&e.rules, map, [start[z], OFF], &[b.go, Go::Stay], |_, p| {
+                            pad |= pads.contains(&p);
+                            path |= bit(p);
+                        })[0];
+                        path |= bit(at);
+                    }
+                    let cost = if plain { standing(z, at, dashes(b)) } else { 0 };
+                    Alone { at, path, cost, pad: pad || pads.contains(&at) }
+                })
+                .collect()
+        };
+        let (la, lb) = (alone(0, &ba), alone(1, &bb));
         let mut steps = 0;
         let mut ends: Vec<End> = Vec::with_capacity(ba.len() * bb.len());
-        // where a pair of moves alone brings both, and whether a pad is taken on the way
-        let mut feet: Vec<([P; 2], bool)> = Vec::with_capacity(ba.len() * bb.len());
-        for (i, a) in ba.iter().enumerate() {
-            for (j, b) in bb.iter().enumerate() {
-                let (at, pad) = if plain && (a.bare != i || b.bare != j) {
-                    feet[a.bare * bb.len() + b.bare]
-                } else if plain {
+        for (a, qa) in ba.iter().zip(&la) {
+            for (b, qb) in bb.iter().zip(&lb) {
+                let (mut at, mut pad, mut cost) = ([qa.at, qb.at], qa.pad || qb.pad || !plain, [qa.cost, qb.cost]);
+                // they can only be in each other's way on a tile both are on in the tick
+                if plain && qa.path & qb.path != 0 {
                     let mut go = [Go::Stay; 2];
                     let mut from = [start[0]; 2];
                     (go[us], go[them], from[us], from[them]) = (a.go, b.go, start[0], start[1]);
-                    let mut pad = false;
-                    let at = walked(&e.rules, map, from, &go, |_, p| pad |= pads.contains(&p));
-                    ([at[us], at[them]], pad || pads.contains(&at[0]) || pads.contains(&at[1]))
-                } else {
-                    (start, true)
-                };
-                feet.push((at, pad));
-                let touch = cheb(at[0], at[1]) == 1 && ((a.burst && !dashes(b)) || (b.burst && !dashes(a)));
+                    pad = false;
+                    let to = walked(&e.rules, map, from, &go, |_, p| pad |= pads.contains(&p));
+                    let to = [to[us], to[them]];
+                    pad |= pads.contains(&to[0]) || pads.contains(&to[1]);
+                    if to[0] != at[0] {
+                        cost[0] = standing(0, to[0], dashes(a));
+                    }
+                    if to[1] != at[1] {
+                        cost[1] = standing(1, to[1], dashes(b));
+                    }
+                    at = to;
+                }
+                let touch = (a.burst || b.burst) && cheb(at[0], at[1]) == 1 && ((a.burst && !dashes(b)) || (b.burst && !dashes(a)));
                 if pad || touch {
                     let mut st = *s;
                     let mut pair = [RawTurn::IDLE; 2];
@@ -435,7 +212,7 @@ impl<'a> OneTick<'a> {
                     let power = |i: usize| s.fighters[i].power_until != NO_BUFF || st.fighters[i].power_until != NO_BUFF;
                     ends.push(End { hp: [st.fighters[us].hp, st.fighters[them].hp], at: [st.fighters[us].pos, st.fighters[them].pos], powered: [power(us), power(them)] });
                 } else {
-                    ends.push(End { hp: [hp[0] - standing(0, at[0], dashes(a)), hp[1] - standing(1, at[1], dashes(b))], at, powered: runs });
+                    ends.push(End { hp: [hp[0] - cost[0], hp[1] - cost[1]], at, powered: runs });
                 }
             }
         }
@@ -466,7 +243,10 @@ impl<'a> OneTick<'a> {
                         }
                         let dir = [aim[0] - moved[0], aim[1] - moved[1]];
                         if last != Some((me, dir)) {
-                            first_tiles(&e.rules, map, k, me, dir, &mut tiles);
+                            tiles.clear();
+                            if let Some(p) = fired(&e.rules, k, me, dir) {
+                                flown(self.rays, map, &p, 1, |_, t| tiles.push(t));
+                            }
                             last = Some((me, dir));
                         }
                         if tiles.contains(&you) {
@@ -502,33 +282,15 @@ impl<'a> OneTick<'a> {
     }
 }
 
-/// what an item in a `Sum` is
-const WALL: u64 = 1;
-const HARM: u64 = 2;
-const PAD: u64 = 3;
 /// the farthest a fighter can go by itself in a tick that `table` has room for
 const NEAR: i32 = 6;
-
-/// Things at tiles, in 128 bits: the same things in any order give the same sum.
-#[derive(Clone, Copy, Default)]
-struct Sum(u64, u64);
-impl Sum {
-    #[inline]
-    fn add(&mut self, what: u64, at: P, v: i32) {
-        let x = what << 56 | ((at[0] + 512) as u64) << 44 | ((at[1] + 512) as u64) << 32 | v as u32 as u64;
-        let a = (x ^ 0x2545_F491_4F6C_DD1D).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let a = (a ^ a >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-        let b = (x ^ 0xA076_1D64_78BD_642F).wrapping_mul(0xE703_7ED1_A0B4_28DB);
-        let b = (b ^ b >> 29).wrapping_mul(0x8EBC_6AF0_9C88_C6E3);
-        self.0 = self.0.wrapping_add(a ^ a >> 32);
-        self.1 = self.1.wrapping_add(b ^ b >> 32);
-    }
-    #[inline]
-    fn join(&mut self, o: &Sum) {
-        self.0 = self.0.wrapping_add(o.0);
-        self.1 = self.1.wrapping_add(o.1);
-    }
+/// A tile as one bit of 64. Tiles eight apart share a bit, which only costs a second look.
+fn bit(p: P) -> u64 {
+    1 << ((p[1] & 7) * 8 + (p[0] & 7))
 }
+
+/// a tile off every map
+const OFF: P = [-1000, -1000];
 
 /// One-tick games already worked out: a table of fixed size every thread reads and writes
 /// without a lock. A slot holds one game; a new game takes the slot of the old one. The key is
@@ -695,7 +457,7 @@ mod tests {
                 }
             }
             for s in [s, &far] {
-                let k = OneTick::new(e).key(s, 0);
+                let k = crate::window::Window::new(e).key(s, 0, 1).0;
                 let (ours, theirs) = (turns(e, s, 0), turns(e, s, 1));
                 let (g, w) = (played(e, s, 0, &ours, &theirs), theirs.len());
                 let lo = (0..ours.len()).map(|i| *g[i * w..(i + 1) * w].iter().min().unwrap()).max().unwrap();
@@ -713,18 +475,76 @@ mod tests {
     #[test]
     fn a_near_death_fighter_counts_its_hp() {
         let e = Engine::shipped("arena-21");
+        let win = crate::window::Window::new(&e);
         let mut s = e.new_match(1);
         s.fighters[0].pos = [12, 9];
         s.fighters[1].pos = [10, 9];
-        let reach = [6, 6];
-        s.fighters[0].hp = 6;
-        assert!(hp_matters(&e, &s, 0, 2, reach));
-        s.fighters[0].hp = 100;
         for p in s.pads.iter_mut() {
             p.available = false;
             p.respawn_tick = s.tick + 100;
         }
-        assert!(!hp_matters(&e, &s, 0, 2, reach));
+        let mut key = |hp: i32| {
+            s.fighters[0].hp = hp;
+            win.key(&s, 0, 2).0
+        };
+        assert_ne!(key(6), key(9));
+        assert_eq!(key(100), key(90));
+    }
+
+    /// `s` with everything on it turned about the middle of the map.
+    fn turned(e: &Engine, s: &State, by: crate::store::Sym) -> State {
+        let c = e.map.center;
+        let sub = victris_engine::geom::SUB as i32;
+        let v = |p: P| {
+            let q = by.v([p[0] - c[0], p[1] - c[1]]);
+            [q[0] + c[0], q[1] + c[1]]
+        };
+        let mut t = *s;
+        for f in t.fighters.iter_mut() {
+            f.pos = v(f.pos);
+        }
+        let n = t.n_projectiles as usize;
+        for p in t.projectiles[..n].iter_mut() {
+            (p.origin, p.target, p.pos) = (v(p.origin), v(p.target), v(p.pos));
+            let q = by.v([p.exact_pos[0] - c[0] * sub, p.exact_pos[1] - c[1] * sub]);
+            p.exact_pos = [q[0] + c[0] * sub, q[1] + c[1] * sub];
+        }
+        let n = t.n_areas as usize;
+        for a in t.areas[..n].iter_mut() {
+            (a.pos, a.origin) = (v(a.pos), v(a.origin));
+        }
+        t
+    }
+
+    /// A position turned or mirrored has the same key, and a turn kept in the picture of the
+    /// one is, taken out in the picture of the other, the same turn there.
+    #[test]
+    fn a_turned_position_is_the_same_one() {
+        use crate::store::{pack, unpack, SYMS};
+        let mut dice = Dice(11);
+        let mut n = 0;
+        positions(|e, s| {
+            if e.map.name != "arena-21" {
+                return;
+            }
+            let mut s = *s;
+            for p in s.pads.iter_mut() {
+                p.available = false;
+                p.respawn_tick = s.tick + 1000;
+            }
+            let win = crate::window::Window::new(e);
+            let t = turned(e, &s, SYMS[dice.next(8)]);
+            let x = dice.next(2);
+            for d in 1..=4 {
+                assert_eq!(win.key(&s, x, d).0, win.key(&t, x, d).0, "tick {} {:?}", s.tick, s.fighters);
+            }
+            let (from, to) = (win.key(&s, x, 1).1, win.key(&t, x, 1).1);
+            let (ours, theirs) = (turns(e, &s, x), turns(e, &s, 1 - x));
+            let over = |l: &[RawTurn], i: usize| -> Vec<RawTurn> { l.iter().map(|q| unpack(pack(q, s.fighters[i].pos, from).unwrap(), t.fighters[i].pos, to)).collect() };
+            assert_eq!(played(e, &s, x, &ours, &theirs), played(e, &t, x, &over(&ours, x), &over(&theirs, 1 - x)), "tick {} {:?}", s.tick, s.fighters);
+            n += 1;
+        });
+        assert!(n > 200, "{n}");
     }
 
     #[test]

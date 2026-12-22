@@ -1,20 +1,9 @@
 //! The store of solved positions: a fingerprint of a position pointing to its answer.
 //!
-//! The fingerprint (`pattern`) keeps what an answer for the solved ticks can depend on, seen
-//! from the fighter that is to move:
-//!   - where the other fighter stands relative to it,
-//!   - each fighter's state and timers (a timer that cannot come ready within the solved ticks
-//!     is one value), and its hp only when it can matter in them (`onetick::hp_matters`: it can
-//!     die, and a kill counts the hp that was left, or be healed to the full),
-//!   - walls, map edge and zone edge around each fighter as far as it can be moved in the
-//!     solved ticks (`reach`: its steps, a dash and a push when their timers allow), and a
-//!     tick's worth farther when a shot can be in the air,
-//!   - pads a fighter can get onto in that time, shots that can meet a fighter in that time
-//!     (with the walls near them), frost a fighter can be in.
-//! Where the fight is on the map, hp that cannot matter, and whatever is out of reach are left out. The four
-//! mirror images of a position (as it is, mirrored in x, in y, in both) share one fingerprint;
-//! `pattern` also returns the mirror that was used, and the answer's turns are kept in that
-//! mirrored frame (`pack` / `unpack`).
+//! The fingerprint is `Window::key`: what can still change the next `d` ticks, seen from the
+//! fighter that is to move. It comes with the picture it was made in (`Sym`: the map mirrored
+//! or turned about the fighter), and the answer's turns are kept in that picture (`pack` /
+//! `unpack`), so one record serves the position wherever and whichever way round it comes.
 //!
 //! On disk: records sorted by fingerprint in a few files (`PATH`, `PATH.r1`, ...), read a
 //! block at a time, never loaded whole; `PATH.log` holds new records in arrival order until
@@ -24,39 +13,39 @@
 //! every answer is one turn; an answer of more than `MOVES` turns goes on in further records
 //! under the fingerprint plus 1, plus 2, ... (up to `PARTS` records).
 
-use crate::onetick::hp_matters;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use victris_engine::geom::{DIR_VEC, P, SUB};
-use victris_engine::map::PadKind;
-use victris_engine::rules::AttackKind;
-use victris_engine::state::NO_BUFF;
-use victris_engine::step::zone_radius_at;
+use victris_engine::geom::{DIR_VEC, P};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, ShoutIn, TargetIn};
-use victris_engine::{Engine, State};
 
-/// hp one shot takes: with a fixed `near` (counting only) hp is kept as hits left.
-pub const HIT: i32 = 12;
 /// Turns in one record, and the most records one answer takes.
 pub const MOVES: usize = 2;
 pub const PARTS: usize = 8;
 pub const RECORD: usize = 36;
 const MAGIC: &[u8; 8] = b"VSTORE01";
-/// Changes whenever `pattern` does, so an old file is never read with a new fingerprint.
-pub const VERSION: u32 = 6;
+/// Changes whenever `Window::key` does, so an old file is never read with a new fingerprint.
+pub const VERSION: u32 = 7;
 
-/// A mirror of the map about a fighter: the signs of x and y.
+/// A mirror or turn of the map about a fighter: the picture's x is `0 * x + 1 * y`, its y is
+/// `2 * x + 3 * y`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Sym(pub i32, pub i32);
-pub const SYMS: [Sym; 4] = [Sym(1, 1), Sym(-1, 1), Sym(1, -1), Sym(-1, -1)];
+pub struct Sym(pub [i32; 4]);
+/// As it is, mirrored, turned.
+pub const SYMS: [Sym; 8] = [Sym([1, 0, 0, 1]), Sym([-1, 0, 0, 1]), Sym([1, 0, 0, -1]), Sym([-1, 0, 0, -1]), Sym([0, 1, 1, 0]), Sym([0, -1, 1, 0]), Sym([0, 1, -1, 0]), Sym([0, -1, -1, 0])];
 
 impl Sym {
     #[inline]
     pub fn v(&self, p: P) -> P {
-        [self.0 * p[0], self.1 * p[1]]
+        let m = &self.0;
+        [m[0] * p[0] + m[1] * p[1], m[2] * p[0] + m[3] * p[1]]
+    }
+    /// From the picture back to the map.
+    pub fn back(&self) -> Sym {
+        let m = &self.0;
+        Sym([m[0], m[2], m[1], m[3]])
     }
     pub fn dir(&self, d: u8) -> u8 {
         let w = self.v(DIR_VEC[d as usize]);
@@ -64,279 +53,7 @@ impl Sym {
     }
 }
 
-struct Hsh(u64, u64);
-impl Hsh {
-    #[inline]
-    fn add(&mut self, x: i64) {
-        let x = x as u64;
-        self.0 = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
-        self.1 = (self.1.rotate_left(31) ^ x.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x1656_67B1_9E37_79F9);
-    }
-    fn out(&self) -> u128 {
-        ((self.0 as u128) << 64) | self.1 as u128
-    }
-}
-
-fn cheb(a: P, b: P) -> i32 {
-    (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
-}
-
-fn sub(a: P, b: P) -> P {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-/// How many times something on a timer can be used in `d` ticks: `cd` ticks until it is ready,
-/// then once every `every`.
-fn uses(cd: i32, every: i32, d: i32) -> i32 {
-    if cd > d - 1 {
-        0
-    } else {
-        1 + (d - 1 - cd) / every.max(1)
-    }
-}
-
-/// The most tiles fighter `i` can be moved in `d` ticks: its steps, its dash when one comes
-/// ready, and a push when the other's repulsor comes ready. Nothing farther from it than this
-/// can be stood on, run into or picked up within the solved ticks.
-pub fn reach(e: &Engine, s: &State, i: usize, d: i32) -> i32 {
-    let (f, o) = (&s.fighters[i], &s.fighters[1 - i]);
-    if !f.alive {
-        return 0;
-    }
-    let mut r = uses(f.cd_move, e.rules.move_cooldown, d) + uses(f.cd_dash, e.rules.dash_cooldown, d) * e.rules.dash_distance;
-    if o.alive {
-        for (k, a) in e.rules.attacks.iter().enumerate() {
-            if let AttackKind::Burst { push } = a.kind {
-                r += uses(o.cd_attack[k], a.cooldown, d) * push;
-            }
-        }
-    }
-    r
-}
-
-/// Parts of the fingerprint that `pattern_without` can leave out, to count how many positions
-/// each one keeps apart. Nothing that is stored is ever keyed with a part left out.
-pub mod part {
-    /// the tiles around each fighter (walls, map edge, zone edge)
-    pub const TILES: u32 = 1;
-    /// only the extra tiles looked at because a shot can be in the air
-    pub const WIDE: u32 = 2;
-    /// the zone: its edge among the tiles and the ticks until it moves
-    pub const ZONE: u32 = 4;
-    pub const PADS: u32 = 8;
-    pub const SHOTS: u32 = 16;
-    pub const FROST: u32 = 32;
-    /// every cooldown
-    pub const TIMERS: u32 = 64;
-    /// hp, where it can matter
-    pub const HITS: u32 = 128;
-    pub const POWER: u32 = 256;
-    /// the game's last tick
-    pub const CLOCK: u32 = 512;
-    /// stunned / dashing and until when, ticks outside the zone, invulnerable
-    pub const STATE: u32 = 1024;
-    pub const NAMES: [(&str, u32); 11] = [("tiles", TILES), ("wide", WIDE), ("zone", ZONE), ("pads", PADS), ("shots", SHOTS), ("frost", FROST), ("timers", TIMERS), ("hits", HITS), ("power", POWER), ("clock", CLOCK), ("state", STATE)];
-}
-
-/// The fingerprint of `s` for the fighter in seat `x` with `d` ticks solved, under one mirror.
-/// `leave` (bits of `part`) and `near` (0 or more: look this many tiles around each fighter
-/// instead of as far as it can be moved) are for counting only; the store uses 0 and -1.
-fn print(e: &Engine, s: &State, x: usize, d: u32, t: Sym, leave: u32, near: i32) -> u128 {
-    let has = |p: u32| leave & p == 0;
-    let mut h = Hsh(0x452821E638D01377, 0xBE5466CF34E90C6C);
-    let di = d as i32;
-    let o = s.fighters[x].pos;
-    let c = e.map.center;
-    h.add(VERSION as i64);
-    h.add(d as i64);
-    // the game's last tick, when it falls inside the solved ticks
-    if has(part::CLOCK) {
-        h.add((e.rules.max_ticks - s.tick).clamp(0, di + 1) as i64);
-    }
-    let later = zone_radius_at(&e.rules, &e.map, s.tick + di);
-    let mut edge = false;
-    // how far each fighter can be moved in the solved ticks
-    let far_as = if near >= 0 { [near, near] } else { [reach(e, s, 0, di), reach(e, s, 1, di)] };
-    // a shot can be in the air during them: one flies now, or a gun comes ready. A wall can
-    // then matter from `di` tiles farther off (a shot covers twice that, there and back).
-    let guns = s.n_projectiles > 0
-        || (0..2).any(|i| s.fighters[i].alive && e.rules.attacks.iter().enumerate().any(|(k, a)| matches!(a.kind, AttackKind::Projectile { .. }) && s.fighters[i].cd_attack[k] < di));
-    for i in [x, 1 - x] {
-        let f = &s.fighters[i];
-        let rel = t.v(sub(f.pos, o));
-        let until = |v: i32| (v - s.tick).clamp(-1, di + 1);
-        let power = if f.power_until == NO_BUFF { -2 } else { until(f.power_until) };
-        // exact hp only where it can matter: a kill counts the hp that was left
-        let hits = if near >= 0 { (f.hp.max(0) + HIT - 1) / HIT } else if hp_matters(e, s, i, di, far_as) { f.hp } else { -1 };
-        if leave == 0 {
-            for v in [rel[0], rel[1], hits, f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32, f.alive as i32, power] {
-                h.add(v as i64);
-            }
-        } else {
-            for v in [rel[0], rel[1], f.alive as i32] {
-                h.add(v as i64);
-            }
-            if has(part::HITS) {
-                h.add(hits as i64);
-            }
-            if has(part::STATE) {
-                for v in [f.state as i32, until(f.state_end), f.ticks_outside, f.invulnerable as i32] {
-                    h.add(v as i64);
-                }
-            }
-            if has(part::POWER) {
-                h.add(power as i64);
-            }
-        }
-        let cd = |v: i32| v.clamp(0, di) as i64;
-        if has(part::TIMERS) {
-            h.add(cd(f.cd_move));
-            h.add(cd(f.cd_dash));
-            h.add(cd(f.cd_shout));
-            for v in f.cd_attack.iter() {
-                h.add(cd(*v));
-            }
-        }
-        if !has(part::TILES) {
-            continue;
-        }
-        // the tiles around it, as far as it can be moved (and a shot matter): wall or off the
-        // map, outside the zone now, outside it by the end of the solved ticks, or free
-        let around = (far_as[i] + if guns && near < 0 && has(part::WIDE) { di } else { 0 }).min(e.map.w.max(e.map.h));
-        h.add(around as i64);
-        for dy in -around..=around {
-            for dx in -around..=around {
-                let q = t.v([dx, dy]);
-                let p = [f.pos[0] + q[0], f.pos[1] + q[1]];
-                let far = cheb(p, c);
-                let code = if e.map.is_wall(p) {
-                    1
-                } else if !has(part::ZONE) {
-                    0
-                } else if far > s.zone_radius {
-                    edge = true;
-                    2
-                } else if far > later {
-                    edge = true;
-                    3
-                } else {
-                    0
-                };
-                h.add(code);
-            }
-        }
-    }
-    // when the zone's edge is near: ticks until it next moves (0: at the end of this very
-    // tick, so whoever is outside the new edge is hurt from the next tick on)
-    let moves_in = if edge { (0..=di).find(|k| zone_radius_at(&e.rules, &e.map, s.tick + k) != s.zone_radius).unwrap_or(di + 1) } else { -1 };
-    h.add(moves_in as i64);
-    // pads a fighter can get onto in the solved ticks, if they are stocked by then
-    let mut pads: Vec<[i32; 5]> = Vec::new();
-    for (i, p) in e.map.pads.iter().enumerate() {
-        let st = s.pads[i];
-        if !has(part::PADS) {
-            break;
-        }
-        if (0..2).all(|k| cheb(p.pos, s.fighters[k].pos) > far_as[k]) || (!st.available && st.respawn_tick - s.tick > di) {
-            continue;
-        }
-        let rel = t.v(sub(p.pos, o));
-        let wait = if st.available { 0 } else { (st.respawn_tick - s.tick).clamp(-1, di + 2) };
-        pads.push([rel[0], rel[1], matches!(p.kind, PadKind::Power) as i32, st.available as i32, wait]);
-    }
-    pads.sort_unstable();
-    h.add(pads.len() as i64);
-    for p in &pads {
-        for v in p {
-            h.add(*v as i64);
-        }
-    }
-    // shots that can meet a fighter in the solved ticks: no farther from it than the shot
-    // flies and the fighter can be moved in that time, whichever way the shot points (a dash or
-    // a push can carry the fighter into it)
-    let mut shots: Vec<[i32; 13]> = Vec::new();
-    let mut walls_by_shot: Vec<(P, Vec<i64>)> = Vec::new();
-    for p in s.projectiles() {
-        if !has(part::SHOTS) {
-            break;
-        }
-        let v = 1 - p.owner as usize;
-        let victim = s.fighters[v].pos;
-        if cheb(p.pos, victim) > p.speed.max(1) * di + far_as[v] + 1 {
-            continue;
-        }
-        // the walls it can meet on the first half of its way (those on the second half are
-        // within `di` of the fighter it reaches, and in the tiles around that fighter)
-        let mut near_walls = Vec::new();
-        for dy in -di..=di {
-            for dx in -di..=di {
-                let q = t.v([dx, dy]);
-                near_walls.push(e.map.is_wall([p.pos[0] + q[0], p.pos[1] + q[1]]) as i64);
-            }
-        }
-        walls_by_shot.push((t.v(sub(p.pos, o)), near_walls));
-        let (a, b) = (t.v(sub(p.origin, o)), t.v(sub(p.target, o)));
-        let k = SUB as i32;
-        let ex = t.v([p.exact_pos[0] - o[0] * k, p.exact_pos[1] - o[1] * k]);
-        shots.push([(p.owner as usize == x) as i32, p.attack as i32, a[0], a[1], b[0], b[1], ex[0], ex[1], p.traveled, p.max_travel, p.speed, p.damage, p.bounces_left]);
-    }
-    shots.sort_unstable();
-    h.add(shots.len() as i64);
-    for p in &shots {
-        for v in p {
-            h.add(*v as i64);
-        }
-    }
-    walls_by_shot.sort_unstable();
-    for (at, walls) in &walls_by_shot {
-        h.add(at[0] as i64);
-        h.add(at[1] as i64);
-        for w in walls {
-            h.add(*w);
-        }
-    }
-    // frost a fighter can be in when it lands or while it slows
-    let mut areas: Vec<[i32; 8]> = Vec::new();
-    for a in s.areas() {
-        if !has(part::FROST) {
-            break;
-        }
-        if (0..2).all(|k| cheb(a.pos, s.fighters[k].pos) > a.radius + far_as[k]) {
-            continue;
-        }
-        let rel = t.v(sub(a.pos, o));
-        areas.push([(a.owner as usize == x) as i32, a.attack as i32, rel[0], rel[1], (a.explodes_tick - s.tick).clamp(-1, di + 1), a.radius, a.damage, a.slow]);
-    }
-    areas.sort_unstable();
-    h.add(areas.len() as i64);
-    for a in &areas {
-        for v in a {
-            h.add(*v as i64);
-        }
-    }
-    h.out()
-}
-
-/// The fingerprint of `s` for the fighter in seat `x` with `d` ticks solved: the least of its
-/// four mirror images, and the mirror that gives it.
-pub fn pattern(e: &Engine, s: &State, x: usize, d: u32) -> (u128, Sym) {
-    pattern_without(e, s, x, d, 0, -1)
-}
-
-/// `pattern` with parts of the fingerprint left out (bits of `part`), and, with `near` 0 or
-/// more, looking that many tiles around each fighter. For counting, never for the store.
-pub fn pattern_without(e: &Engine, s: &State, x: usize, d: u32, leave: u32, near: i32) -> (u128, Sym) {
-    let mut best = (u128::MAX, SYMS[0]);
-    for t in SYMS {
-        let k = print(e, s, x, d, t, leave, near);
-        if k < best.0 {
-            best = (k, t);
-        }
-    }
-    best
-}
-
-/// A turn of the fighter standing at `o`, in the mirrored frame, in 28 bits. `None` for a
+/// A turn of the fighter standing at `o`, in the picture, in 28 bits. `None` for a
 /// turn a search never builds (malformed, or with a shout).
 pub fn pack(t: &RawTurn, o: P, sym: Sym) -> Option<u32> {
     let dir = |d: DirIn| match d {
@@ -351,7 +68,7 @@ pub fn pack(t: &RawTurn, o: P, sym: Sym) -> Option<u32> {
         AttackIn::None => (0u32, 0u32, 0i32, 0i32),
         AttackIn::Named { attack, target: TargetIn::Missing } => (attack as u32 + 1, 0, 0, 0),
         AttackIn::Named { attack, target: TargetIn::Tile(p) } => {
-            let r = sym.v(sub(p, o));
+            let r = sym.v([p[0] - o[0], p[1] - o[1]]);
             (attack as u32 + 1, 1, r[0], r[1])
         }
         _ => return None,
@@ -364,6 +81,7 @@ pub fn pack(t: &RawTurn, o: P, sym: Sym) -> Option<u32> {
 
 /// The turn `pack` made, for the fighter standing at `o` under the mirror `sym`.
 pub fn unpack(w: u32, o: P, sym: Sym) -> RawTurn {
+    let sym = sym.back();
     let dir = |v: u32| if v >= 8 { DirIn::None } else { DirIn::Dir(sym.dir(v as u8)) };
     let a = (w >> 8) & 7;
     let attack = if a == 0 {
@@ -857,8 +575,8 @@ mod tests {
     #[test]
     fn a_mirrored_turn_is_the_mirror_of_the_turn() {
         // packed under one mirror and unpacked under none, a step east is a step west
-        let w = pack(&RawTurn::step(2).with_attack(0, [13, 7]), [10, 7], Sym(-1, 1)).unwrap();
-        assert_eq!(unpack(w, [10, 7], Sym(1, 1)), RawTurn::step(6).with_attack(0, [7, 7]));
+        let w = pack(&RawTurn::step(2).with_attack(0, [13, 7]), [10, 7], Sym([-1, 0, 0, 1])).unwrap();
+        assert_eq!(unpack(w, [10, 7], Sym([1, 0, 0, 1])), RawTurn::step(6).with_attack(0, [7, 7]));
     }
 
     #[test]

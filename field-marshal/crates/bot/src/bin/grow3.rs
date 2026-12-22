@@ -15,7 +15,9 @@
 //!   3. a situation is first solved with the turns each side used one tick shallower; then every
 //!      turn left out is tested against the answer, the best one that does better is put back
 //!      and it is solved again, until none does better. The answer is then that of every pair.
-//! A situation reached twice is looked up, not solved again.
+//! A situation reached twice is looked up, not solved again: the same one in a solve's own
+//! table, and one that `marshal::window` says must be worth the same in tables all threads share.
+//! A pair of turns is played only when its cell of the game is asked for (`lean`).
 //! --check D: also solves with --mode full down to D ticks and reports the difference.
 //! --bound 1: a left-out turn is thrown out without solving it when, against the turns the other
 //!   side answers with, its ceilings (we know their turns from there on) do not come to more than
@@ -40,7 +42,8 @@ use victris_engine::geom::{DIR_VEC, SUB};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, FState, State};
 use marshal::onetick::{Cache, OneTick, Worth};
-use marshal::store::{self, Answer, Store};
+use marshal::store::{self, Answer, Store, Sym};
+use marshal::window::Window;
 
 struct Hsh(u64, u64);
 impl Hsh {
@@ -367,6 +370,8 @@ struct Count {
     /// situations where floor and ceiling agree (no game to solve)
     plain: u64,
     pure_nodes: u64,
+    /// situations another thread or position had solved
+    shared: u64,
     /// pairs played on the GPU, those it sent back to be played here, tables it could not take
     gpu: u64,
     gpu_flagged: u64,
@@ -386,6 +391,7 @@ struct PEntry {
 
 struct Ctx<'a> {
     e: &'a Engine,
+    win: &'a Window<'a>,
     x: usize,
     full: bool,
     merge: bool,
@@ -422,6 +428,19 @@ struct Ctx<'a> {
     /// per fighter: the turns that did best, and the answers that hurt it most, in the bound
     /// searches two ticks from the end just before (they usually do so again)
     kill: [[Vec<RawTurn>; 2]; 2],
+    /// what every thread has found so far, by what can matter (`Window::key`)
+    near: Option<Near<'a>>,
+    /// the ticks the position itself is being solved for: its own answer is always worked out
+    /// (it is asked for with its mixes), whatever another thread found
+    depth: u32,
+}
+
+/// Worths and bounds of situations two or more ticks from the end, shared by every thread and
+/// every position: one entry for all the situations where the same can happen.
+#[derive(Clone, Copy)]
+struct Near<'a> {
+    worths: &'a Cache,
+    bounds: &'a Cache,
 }
 
 /// The one-tick games already worked out, by every thread, and this map's rules for them.
@@ -530,8 +549,8 @@ fn stored(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
     if r < c.keep_min || (c.shelf.is_none() && !c.fold) {
         return None;
     }
-    let (k, sym) = store::pattern(c.e, s, c.x, r);
-    let (k2, sym2) = store::pattern(c.e, s, 1 - c.x, r);
+    let (k, sym) = c.win.key(s, c.x, r);
+    let (k2, sym2) = c.win.key(s, 1 - c.x, r);
     let ok = |a: &Answer| a.depth as u32 == r && !a.cut;
     if c.fold {
         if let Some(a) = c.fresh.get(&k).filter(|a| ok(a)) {
@@ -594,7 +613,7 @@ fn keep(c: &mut Ctx, s: &State, r: u32, v: f64, xs: &[(RawTurn, f32)], ys: &[(Ra
     }
     for (seat, worth, mix) in [(c.x, v, xs), (1 - c.x, -v, ys)] {
         MIX_SIZES[mix.len().min(16)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (k, sym) = store::pattern(c.e, s, seat, r);
+        let (k, sym) = c.win.key(s, seat, r);
         if let Some(a) = Answer::of(r, worth, mix, s.fighters[seat].pos, sym) {
             if c.fold {
                 c.fresh.entry(k).or_insert_with(|| a.clone());
@@ -627,6 +646,26 @@ fn ordered(c: &mut Ctx, s: &State, seat: usize, whose: usize, r: u32) -> Vec<Raw
     scored.into_iter().map(|k| k.1).collect()
 }
 
+/// One engine for all the games on one map under one set of rules: what an engine finds out
+/// about its map as it goes (who sees whom) then serves them all.
+fn kept_engine(e: &Engine) -> &'static Engine {
+    static ALL: std::sync::Mutex<Vec<&'static Engine>> = std::sync::Mutex::new(Vec::new());
+    let mut all = ALL.lock().unwrap();
+    let same = |k: &Engine| {
+        k.rules.hash == e.rules.hash
+            && k.rules.legacy_pickups == e.rules.legacy_pickups
+            && k.map.name == e.map.name
+            && [k.map.w, k.map.h] == [e.map.w, e.map.h]
+            && (0..e.map.w * e.map.h).all(|i| k.map.is_wall([i % e.map.w, i / e.map.w]) == e.map.is_wall([i % e.map.w, i / e.map.w]))
+            && k.map.pads.iter().map(|p| (p.pos, p.kind)).eq(e.map.pads.iter().map(|p| (p.pos, p.kind)))
+    };
+    if let Some(k) = all.iter().find(|k| same(k)) {
+        return k;
+    }
+    all.push(Box::leak(Box::new(e.clone())));
+    all[all.len() - 1]
+}
+
 /// The game of one tick from `s`, looked up, or worked out once. None when this solve does not
 /// look its last tick up.
 fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
@@ -635,7 +674,7 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
         return Some(Worth { v: 0.0, floor: [0, 0] });
     }
     c.n.ones += 1;
-    let k = l.rules.key(s, c.x);
+    let k = c.win.key(s, c.x, 1).0;
     if let Some(w) = l.games.get(k) {
         return Some(w);
     }
@@ -667,9 +706,10 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
         let m: Vec<f64> = rows.iter().flat_map(|&i| cols.iter().map(move |j| (i, *j))).map(|(i, j)| g[i * nc + j] as f64).collect();
         lp_game(&m, rows.len(), cols.len()).0
     };
-    let mut w = Worth { v, floor: [floor; 2] };
-    w.floor[1 - c.x] = -ceiling;
+    let w = Worth { v, floor: [floor, -ceiling] };
     l.games.put(k, w);
+    // the same game seen from the other side
+    l.games.put(c.win.key(s, 1 - c.x, 1).0, Worth { v: -v, floor: [-ceiling, floor] });
     // the stop check `step` would have made
     let before = c.n.steps;
     c.n.steps += steps;
@@ -683,6 +723,49 @@ fn one_tick(c: &mut Ctx, s: &State) -> Option<Worth> {
 static ONE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ONE_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where the bound search keeps what it finds for a situation: by the situation itself in this
+/// solve's own table, or by what can matter in it in the one all threads share.
+#[derive(Clone, Copy)]
+enum Spot {
+    Own(u128),
+    Shared(u128, Sym),
+}
+
+impl Spot {
+    fn of(c: &Ctx, seat: usize, s: &State, r: u32) -> Spot {
+        match c.near {
+            Some(_) => {
+                let (k, sym) = c.win.key(s, seat, r);
+                Spot::Shared(k, sym)
+            }
+            None => Spot::Own(key(s, r)),
+        }
+    }
+    fn bound(&self, c: &Ctx, seat: usize, s: &State) -> Option<PEntry> {
+        match self {
+            Spot::Own(k) => c.pure[seat].get(k).copied(),
+            Spot::Shared(k, sym) => {
+                let w = c.near?.bounds.get(*k)?;
+                let turn = w.floor[1] as u32 >> 2;
+                Some(PEntry { v: w.floor[0], flag: (w.floor[1] & 3) as u8, best: if turn == 0 { None } else { Some(store::unpack(turn, s.fighters[seat].pos, *sym)) } })
+            }
+        }
+    }
+    fn keep(&self, c: &mut Ctx, seat: usize, s: &State, e: PEntry) {
+        match self {
+            Spot::Own(k) => {
+                c.pure[seat].insert(*k, e);
+            }
+            Spot::Shared(k, sym) => {
+                let turn = e.best.and_then(|t| store::pack(&t, s.fighters[seat].pos, *sym)).unwrap_or(0);
+                if let Some(n) = c.near {
+                    n.bounds.put(*k, Worth { v: 0.0, floor: [e.v, (turn << 2 | e.flag as u32) as i32] });
+                }
+            }
+        }
+    }
+}
+
 /// The change in its hp lead `seat` can guarantee from `s` over `r` ticks when the other
 /// answers each tick knowing its turn. Every turn of both is tried; an answer is skipped only
 /// when it cannot change the result. Exact inside (alpha, beta); at or under alpha it says
@@ -694,12 +777,12 @@ fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i
     }
     if r == 1 {
         if let Some(w) = one_tick(c, s) {
-            return w.floor[seat];
+            return w.floor[(seat != c.x) as usize];
         }
     }
-    let k = key(s, r);
+    let k = Spot::of(c, seat, s, r);
     let mut hint = None;
-    if let Some(e) = c.pure[seat].get(&k) {
+    if let Some(e) = k.bound(c, seat, s) {
         if e.flag == 0 || (e.flag == 1 && e.v >= beta) || (e.flag == 2 && e.v <= alpha) {
             return e.v;
         }
@@ -768,14 +851,14 @@ fn pure(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32) -> i
         }
     }
     let flag = if best >= beta { 1 } else if best <= alpha { 2 } else { 0 };
-    c.pure[seat].insert(k, PEntry { v: best, flag, best: best_turn });
+    k.keep(c, seat, s, PEntry { v: best, flag, best: best_turn });
     best
 }
 
 /// `pure` two ticks from the end, where what a pair of turns leads to is one lookup: the
 /// answers are tried one by one, the ones that hurt most lately first, and none is played
 /// before it is needed.
-fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: u128, hint: Option<RawTurn>, alpha: i32, beta: i32) -> i32 {
+fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: Spot, hint: Option<RawTurn>, alpha: i32, beta: i32) -> i32 {
     let (mut mine, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, seat, 2, &mut mine);
     turns(c.e, s, 1 - seat, 2, &mut theirs);
@@ -813,7 +896,7 @@ fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: u128, hint: Option<RawTurn>,
         for i in 0..theirs.len() {
             let t = theirs[i];
             let st = if seat == c.x { step(c, s, m, t) } else { step(c, s, t, m) };
-            let val = lead(&st, seat) - here + one_tick(c, &st).map(|w| w.floor[seat]).unwrap_or(0);
+            let val = lead(&st, seat) - here + one_tick(c, &st).map(|w| w.floor[(seat != c.x) as usize]).unwrap_or(0);
             v = v.min(val);
             if c.stop {
                 break;
@@ -844,7 +927,7 @@ fn pure_two(c: &mut Ctx, seat: usize, s: &State, k: u128, hint: Option<RawTurn>,
     }
     c.kill[seat] = lately;
     let flag = if best >= beta { 1 } else if best <= alpha { 2 } else { 0 };
-    c.pure[seat].insert(k, PEntry { v: best, flag, best: best_turn });
+    k.keep(c, seat, s, PEntry { v: best, flag, best: best_turn });
     best
 }
 
@@ -987,15 +1070,25 @@ fn reduce(lines: usize, across: &[usize], pairs: &[Pair], nc: usize, by_rows: bo
     (kept, stands)
 }
 
-/// One cell a left-out turn is tested on: the odds the other side plays it with, the tick's
-/// gain to us, the pair of turns and where the cell is in the table.
+/// One cell a left-out turn is tested on: the odds the other side plays it with, the pair of
+/// turns and where the cell is in the table.
 struct Meet {
     odds: f64,
-    g: i32,
     ours: RawTurn,
     theirs: RawTurn,
-    key: u128,
     at: usize,
+}
+
+/// The worth of `s` over `r` ticks when it is already known.
+fn known(c: &mut Ctx, s: &State, r: u32) -> Option<f64> {
+    if let Some(n) = c.near {
+        let w = n.worths.get(c.win.key(s, c.x, r).0);
+        c.n.shared += w.is_some() as u64;
+        return w.map(|w| w.v);
+    }
+    let v = c.memo.get(&key(s, r)).map(|n| n.v);
+    c.n.hits += v.is_some() as u64;
+    v
 }
 
 /// Is a left-out turn of fighter `p` worth more than `need` to `p` against the other side's
@@ -1006,53 +1099,61 @@ struct Meet {
 /// by its one-tick worth; one whose ceiling is over its share is solved.
 fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64], need: f64) -> Option<f64> {
     let sign = if p == c.x { 1.0 } else { -1.0 };
+    let here = lead(s, c.x);
     let mut sum = 0.0;
-    // (cell, its state, one-tick worth to p)
-    let mut open: Vec<(usize, State, f64)> = Vec::new();
+    // a cell not known yet: which, the situation there, the tick's gain, its one-tick worth to p
+    struct Open {
+        n: usize,
+        st: State,
+        g: i32,
+        near: f64,
+    }
+    let mut open: Vec<Open> = Vec::new();
     for (n, m) in on.iter().enumerate() {
         if cell[m.at].is_nan() {
-            if let Some(k) = c.memo.get(&m.key) {
-                c.n.hits += 1;
-                cell[m.at] = m.g as f64 + k.v;
+            let st = step(c, s, m.ours, m.theirs);
+            let g = lead(&st, c.x) - here;
+            if st.result.is_some() {
+                cell[m.at] = g as f64;
+            } else if let Some(v) = known(c, &st, r - 1) {
+                cell[m.at] = g as f64 + v;
+            } else {
+                let near = one_tick(c, &st).map(|w| sign * w.v).unwrap_or(0.0);
+                open.push(Open { n, st, g, near });
+                continue;
             }
         }
-        if !cell[m.at].is_nan() {
-            sum += m.odds * sign * cell[m.at];
-            continue;
-        }
-        let st = step(c, s, m.ours, m.theirs);
-        let near = one_tick(c, &st).map(|w| sign * w.v).unwrap_or(0.0);
-        open.push((n, st, near));
+        sum += m.odds * sign * cell[m.at];
     }
-    open.sort_by(|a, b| on[b.0].odds.total_cmp(&on[a.0].odds));
-    let mut capped: Vec<(usize, State)> = Vec::new();
+    open.sort_by(|a, b| on[b.n].odds.total_cmp(&on[a.n].odds));
+    let mut capped: Vec<usize> = Vec::new();
     for i in 0..open.len() {
         // what is left for the open cells, shared out evenly over their one-tick worths
         let (mut odds, mut guess) = (0.0, 0.0);
-        for (n, _, near) in &open[i..] {
-            odds += on[*n].odds;
-            guess += on[*n].odds * (sign * on[*n].g as f64 + near);
+        for o in &open[i..] {
+            odds += on[o.n].odds;
+            guess += on[o.n].odds * (sign * o.g as f64 + o.near);
         }
         let more = (need - sum - guess) / odds;
-        let (n, st, near) = &open[i];
-        let m = &on[*n];
-        let t = (near + more).floor() as i32;
+        let o = &open[i];
+        let m = &on[o.n];
+        let t = (o.near + more).floor() as i32;
         // ceiling <= t  <=>  what the other can guarantee >= -t
-        let low = pure(c, 1 - p, st, r - 1, -t - 1, -t);
+        let low = pure(c, 1 - p, &o.st, r - 1, -t - 1, -t);
         if c.stop {
             return None;
         }
         if low >= -t {
-            sum += m.odds * (sign * m.g as f64 - low as f64);
-            capped.push((*n, *st));
+            sum += m.odds * (sign * o.g as f64 - low as f64);
+            capped.push(i);
             continue;
         }
         c.n.kids += 1;
-        let v = value(c, st, r - 1);
+        let v = value(c, &o.st, r - 1);
         if c.stop {
             return None;
         }
-        cell[m.at] = m.g as f64 + v;
+        cell[m.at] = o.g as f64 + v;
         sum += m.odds * sign * cell[m.at];
     }
     if sum <= need {
@@ -1060,15 +1161,115 @@ fn beats(c: &mut Ctx, s: &State, r: u32, p: usize, on: &[Meet], cell: &mut [f64]
         return None;
     }
     c.n.tested += 1;
-    for (n, st) in capped {
+    for i in capped {
+        let o = &open[i];
         c.n.kids += 1;
-        let v = value(c, &st, r - 1);
+        let v = value(c, &o.st, r - 1);
         if c.stop {
             return None;
         }
-        cell[on[n].at] = on[n].g as f64 + v;
+        cell[on[o.n].at] = o.g as f64 + v;
     }
     Some(on.iter().map(|m| m.odds * sign * cell[m.at]).sum())
+}
+
+/// `value` two or more ticks from the end, when the last tick is looked up: a pair of turns is
+/// played only when its cell is asked for. It starts from one good turn a side (or those that
+/// were right one tick shallower) and puts back what does better, so most pairs never are.
+fn lean(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    turns(c.e, s, c.x, r, &mut ours);
+    turns(c.e, s, 1 - c.x, r, &mut theirs);
+    let (nr, nc) = (ours.len(), theirs.len());
+    let here = lead(s, c.x);
+    c.n.nodes += 1;
+    c.n.rows += nr as u64;
+    c.n.cols += nc as u64;
+    let mut cell = vec![f64::NAN; nr * nc];
+    macro_rules! at {
+        ($i:expr, $j:expr) => {{
+            let (i, j) = ($i, $j);
+            if cell[i * nc + j].is_nan() {
+                let st = step(c, s, ours[i], theirs[j]);
+                c.n.kids += 1;
+                let below = match if r == 2 { one_tick(c, &st) } else { None } {
+                    Some(w) => w.v,
+                    None => value(c, &st, r - 1),
+                };
+                cell[i * nc + j] = (lead(&st, c.x) - here) as f64 + below;
+            }
+            cell[i * nc + j]
+        }};
+    }
+    let (mut rr, mut cc): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    if let Some(n) = c.memo.get(&key(s, r - 1)) {
+        rr.extend(n.xs.iter().filter_map(|t| ours.iter().position(|q| *q == t.0)));
+        cc.extend(n.ys.iter().filter_map(|t| theirs.iter().position(|q| *q == t.0)));
+    }
+    // else the turn the bound search found best here, or lately
+    for (seat, l, on) in [(c.x, &ours, &mut rr), (1 - c.x, &theirs, &mut cc)] {
+        if on.is_empty() {
+            let best = Spot::of(c, seat, s, r).bound(c, seat, s).and_then(|e| e.best);
+            let i = best.iter().chain(c.kill[seat][0].iter()).find_map(|t| l.iter().position(|q| q == t));
+            on.push(i.unwrap_or(0));
+        }
+    }
+    loop {
+        let mut m = vec![0.0; rr.len() * cc.len()];
+        for (a, i) in rr.iter().enumerate() {
+            for (b, j) in cc.iter().enumerate() {
+                m[a * cc.len() + b] = at!(*i, *j);
+                if c.stop {
+                    return None;
+                }
+            }
+        }
+        c.n.lps += 1;
+        let (gv, gx, gy) = lp_game(&m, rr.len(), cc.len());
+        // every turn left out, against the other side's mix: put back the best that does better
+        let mut best = [(None, gv + 1e-7), (None, -(gv - 1e-7))];
+        for (z, n) in [(0, nr), (1, nc)] {
+            let (own, other, odds) = if z == 0 { (&rr, &cc, &gy) } else { (&cc, &rr, &gx) };
+            let sign = if z == 0 { 1.0 } else { -1.0 };
+            for q in 0..n {
+                if own.contains(&q) {
+                    continue;
+                }
+                let met = other.iter().zip(odds).filter(|k| *k.1 > 1e-12);
+                let u = if r == 2 {
+                    let mut u = 0.0;
+                    for (o, w) in met {
+                        u += w * if z == 0 { at!(q, *o) } else { at!(*o, q) };
+                    }
+                    Some(sign * u)
+                } else {
+                    let on: Vec<Meet> = met
+                        .map(|(o, w)| {
+                            let (i, j) = if z == 0 { (q, *o) } else { (*o, q) };
+                            Meet { odds: *w, ours: ours[i], theirs: theirs[j], at: i * nc + j }
+                        })
+                        .collect();
+                    beats(c, s, r, if z == 0 { c.x } else { 1 - c.x }, &on, &mut cell, best[z].1)
+                };
+                if c.stop {
+                    return None;
+                }
+                if let Some(u) = u.filter(|u| *u > best[z].1) {
+                    best[z] = (Some(q), u);
+                }
+            }
+        }
+        if best[0].0.is_none() && best[1].0.is_none() {
+            c.n.rows_used += rr.len() as u64;
+            c.n.cols_used += cc.len() as u64;
+            let xs = rr.iter().zip(&gx).filter(|k| *k.1 > 1e-9).map(|k| (ours[*k.0], *k.1 as f32)).collect();
+            let ys = cc.iter().zip(&gy).filter(|k| *k.1 > 1e-9).map(|k| (theirs[*k.0], *k.1 as f32)).collect();
+            return Some(Node { v: gv, xs, ys });
+        }
+        rr.extend(best[0].0);
+        cc.extend(best[1].0);
+        c.n.put_back += best.iter().filter(|b| b.0.is_some()).count() as u64;
+    }
 }
 
 /// What `s` is worth to us over `r` ticks when each tick both choose without seeing the other's turn.
@@ -1080,6 +1281,14 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     if let Some(n) = c.memo.get(&k) {
         c.n.hits += 1;
         return n.v;
+    }
+    let shared = c.near.filter(|_| r < c.depth).map(|n| (n, c.win.key(s, c.x, r).0));
+    if let Some((n, wk)) = shared {
+        if let Some(w) = n.worths.get(wk) {
+            c.n.shared += 1;
+            c.memo.insert(k, Node { v: w.v, xs: Vec::new(), ys: Vec::new() });
+            return w.v;
+        }
     }
     if let Some(n) = stored(c, s, r) {
         let v = n.v;
@@ -1101,6 +1310,17 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
             c.memo.insert(k, Node { v: lo as f64, xs, ys });
             return lo as f64;
         }
+    }
+    if r > 1 && c.last.is_some() && c.gpu.is_none() {
+        let Some(n) = lean(c, s, r) else { return 0.0 };
+        let v = n.v;
+        keep(c, s, r, v, &n.xs, &n.ys);
+        if let Some((near, wk)) = shared {
+            near.worths.put(wk, Worth { v, floor: [0; 2] });
+            near.worths.put(c.win.key(s, 1 - c.x, r).0, Worth { v: -v, floor: [0; 2] });
+        }
+        c.memo.insert(k, n);
+        return v;
     }
     let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, r, &mut ours);
@@ -1245,8 +1465,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                 }
                 if bound {
                     let on: Vec<Meet> = cc.iter().zip(&gy).filter(|k| *k.1 > 1e-12).map(|(j, w)| {
-                        let q = &pairs[rows[i] * nc + cols[*j]];
-                        Meet { odds: *w, g: q.g, ours: ours[rows[i]], theirs: theirs[cols[*j]], key: whole(q.k, &q.c), at: i * mc + j }
+                        Meet { odds: *w, ours: ours[rows[i]], theirs: theirs[cols[*j]], at: i * mc + j }
                     }).collect();
                     let got = beats(c, s, r, c.x, &on, &mut cell, gain_r);
                     if c.stop {
@@ -1279,8 +1498,7 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                 }
                 if bound {
                     let on: Vec<Meet> = rr.iter().zip(&gx).filter(|k| *k.1 > 1e-12).map(|(i, w)| {
-                        let q = &pairs[rows[*i] * nc + cols[j]];
-                        Meet { odds: *w, g: q.g, ours: ours[rows[*i]], theirs: theirs[cols[j]], key: whole(q.k, &q.c), at: i * mc + j }
+                        Meet { odds: *w, ours: ours[rows[*i]], theirs: theirs[cols[j]], at: i * mc + j }
                     }).collect();
                     let got = beats(c, s, r, 1 - c.x, &on, &mut cell, -gain_c);
                     if c.stop {
@@ -1328,6 +1546,10 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
     let xs: Vec<(RawTurn, f32)> = used_r.iter().zip(&x).filter(|k| *k.1 > 1e-9).map(|k| (ours[rows[*k.0]], *k.1 as f32)).collect();
     let ys: Vec<(RawTurn, f32)> = used_c.iter().zip(&y).filter(|k| *k.1 > 1e-9).map(|k| (theirs[cols[*k.0]], *k.1 as f32)).collect();
     keep(c, s, r, v, &xs, &ys);
+    if let Some((n, wk)) = shared {
+        n.worths.put(wk, Worth { v, floor: [0; 2] });
+        n.worths.put(c.win.key(s, 1 - c.x, r).0, Worth { v: -v, floor: [0; 2] });
+    }
     c.memo.insert(k, Node { v, xs, ys });
     v
 }
@@ -1470,7 +1692,8 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// and solved again. For each change: the new worth, and what the first position's answer
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
-    let mut c = Ctx { e, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default() };
+    let win = Window::new(e);
+    let mut c = Ctx { e, win: &win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -1577,25 +1800,25 @@ fn replay_text(path: &str) -> Option<String> {
 /// and for all: positions, different fingerprints, how many positions stand alone, the
 /// different fingerprints after the first 10 / 25 / 50 / 75 / 100% of the games (list order),
 /// and of the positions in the last tenth of the games how many were already in the games
-/// before. `specs` repeats the count with parts of the fingerprint left out (name, bits of
-/// `store::part`, tiles looked at around a fighter or -1): which part keeps positions apart.
-fn count_prints(list: &str, d: u32, threads: usize, close: i32, specs: &[(String, u32, i32)]) {
+/// before.
+fn count_prints(list: &str, d: u32, threads: usize, close: i32) {
     let files: Vec<String> = std::fs::read_to_string(list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
     assert!(files.len() < 1 << 20, "at most a million games");
     let next = std::sync::atomic::AtomicUsize::new(0);
-    // per spec, close and apart: fingerprint (top 44 bits) and game (20 bits) in one word
-    let all: std::sync::Mutex<Vec<[Vec<u64>; 2]>> = std::sync::Mutex::new(specs.iter().map(|_| [Vec::new(), Vec::new()]).collect());
+    // close and apart: fingerprint (top 44 bits) and game (20 bits) in one word
+    let all: std::sync::Mutex<[Vec<u64>; 2]> = Default::default();
     let read = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
-                let mut mine: Vec<[Vec<u64>; 2]> = specs.iter().map(|_| [Vec::new(), Vec::new()]).collect();
+                let mut mine: [Vec<u64>; 2] = Default::default();
                 loop {
                     let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(path) = files.get(j) else { break };
                     let Some(text) = replay_text(path) else { continue };
                     let Ok(r) = parse_replay(&text) else { continue };
-                    let e = &r.engine;
+                    let e = kept_engine(&r.engine);
+                    let win = Window::new(e);
                     let mut s = e.new_match(r.seed);
                     for t in r.ticks.iter() {
                         if s.result.is_some() {
@@ -1604,10 +1827,8 @@ fn count_prints(list: &str, d: u32, threads: usize, close: i32, specs: &[(String
                         if s.fighters[0].alive && s.fighters[1].alive {
                             let (pa, pb) = (s.fighters[0].pos, s.fighters[1].pos);
                             let far = (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs()) > close;
-                            for (n, (_, leave, near)) in specs.iter().enumerate() {
-                                let k = store::pattern_without(e, &s, 0, d, *leave, *near).0.min(store::pattern_without(e, &s, 1, d, *leave, *near).0);
-                                mine[n][far as usize].push(((k >> 84) as u64) << 20 | j as u64);
-                            }
+                            let k = win.key(&s, 0, d).0.min(win.key(&s, 1, d).0);
+                            mine[far as usize].push(((k >> 84) as u64) << 20 | j as u64);
                         }
                         e.step(&mut s, &t.turns);
                     }
@@ -1617,10 +1838,8 @@ fn count_prints(list: &str, d: u32, threads: usize, close: i32, specs: &[(String
                     }
                 }
                 let mut a = all.lock().unwrap();
-                for (n, m) in mine.iter_mut().enumerate() {
-                    for c in 0..2 {
-                        a[n][c].append(&mut m[c]);
-                    }
+                for c in 0..2 {
+                    a[c].append(&mut mine[c]);
                 }
             });
         }
@@ -1628,75 +1847,55 @@ fn count_prints(list: &str, d: u32, threads: usize, close: i32, specs: &[(String
     let mut every = all.into_inner().unwrap();
     let games = files.len() as u64;
     let cuts = [10u64, 25, 50, 75, 100];
-    for (n, (leave, _, _)) in specs.iter().enumerate() {
-        let a = &mut every[n];
-        let mut sum = (0u64, 0u64, 0u64, [0u64; 5], 0u64, 0u64);
-        for (c, name) in [(0usize, "close"), (1, "apart")] {
-            let v = &mut a[c];
-            v.sort_unstable();
-            let positions = v.len() as u64;
-            let (mut different, mut alone) = (0u64, 0u64);
-            let mut by_cut = [0u64; 5];
-            // of the positions in the last tenth of the games: all, and those whose fingerprint
-            // an earlier game (before that tenth) already had
-            let last = games - games / 10;
-            let (mut late, mut late_known) = (0u64, 0u64);
-            let mut i = 0;
-            while i < v.len() {
-                let mut k = i;
-                while k < v.len() && v[k] >> 20 == v[i] >> 20 {
-                    k += 1;
+    let mut sum = (0u64, 0u64, 0u64, [0u64; 5], 0u64, 0u64);
+    for (c, name) in [(0usize, "close"), (1, "apart")] {
+        let v = &mut every[c];
+        v.sort_unstable();
+        let positions = v.len() as u64;
+        let (mut different, mut alone) = (0u64, 0u64);
+        let mut by_cut = [0u64; 5];
+        // of the positions in the last tenth of the games: all, and those whose fingerprint
+        // an earlier game (before that tenth) already had
+        let last = games - games / 10;
+        let (mut late, mut late_known) = (0u64, 0u64);
+        let mut i = 0;
+        while i < v.len() {
+            let mut k = i;
+            while k < v.len() && v[k] >> 20 == v[i] >> 20 {
+                k += 1;
+            }
+            different += 1;
+            if k - i == 1 {
+                alone += 1;
+            }
+            let first = v[i] & 0xFFFFF;
+            for (n, cut) in cuts.iter().enumerate() {
+                if first < games * *cut / 100 {
+                    by_cut[n] += 1;
                 }
-                different += 1;
-                if k - i == 1 {
-                    alone += 1;
-                }
-                let first = v[i] & 0xFFFFF;
-                for (n, cut) in cuts.iter().enumerate() {
-                    if first < games * *cut / 100 {
-                        by_cut[n] += 1;
+            }
+            for x in &v[i..k] {
+                if x & 0xFFFFF >= last {
+                    late += 1;
+                    if first < last {
+                        late_known += 1;
                     }
                 }
-                for x in &v[i..k] {
-                    if x & 0xFFFFF >= last {
-                        late += 1;
-                        if first < last {
-                            late_known += 1;
-                        }
-                    }
-                }
-                i = k;
             }
-            println!("{}", json!({ "leave": leave, "what": name, "within": close, "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": positions, "different": different, "standing_alone": alone, "different_after_10_25_50_75_100_pct_of_games": by_cut, "last_tenth_positions": late, "last_tenth_seen_before": late_known }));
-            sum.0 += positions;
-            sum.1 += different;
-            sum.2 += alone;
-            for n in 0..5 {
-                sum.3[n] += by_cut[n];
-            }
-            sum.4 += late;
-            sum.5 += late_known;
-            *v = Vec::new();
+            i = k;
         }
-        println!("{}", json!({ "leave": leave, "what": "all", "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": sum.0, "different": sum.1, "standing_alone": sum.2, "different_after_10_25_50_75_100_pct_of_games": sum.3, "last_tenth_positions": sum.4, "last_tenth_seen_before": sum.5 }));
+        println!("{}", json!({ "what": name, "within": close, "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": positions, "different": different, "standing_alone": alone, "different_after_10_25_50_75_100_pct_of_games": by_cut, "last_tenth_positions": late, "last_tenth_seen_before": late_known }));
+        sum.0 += positions;
+        sum.1 += different;
+        sum.2 += alone;
+        for n in 0..5 {
+            sum.3[n] += by_cut[n];
+        }
+        sum.4 += late;
+        sum.5 += late_known;
+        *v = Vec::new();
     }
-}
-
-/// "none;tiles;shots+pads;near=3;near=3+shots": what each count leaves out of the fingerprint.
-fn leave_specs(text: &str) -> Vec<(String, u32, i32)> {
-    text.split(';').map(str::trim).filter(|t| !t.is_empty()).map(|t| {
-        let (mut bits, mut near) = (0u32, -1i32);
-        for w in t.split('+') {
-            if let Some(n) = w.strip_prefix("near=") {
-                near = n.parse().expect("near=N");
-            } else if w == "all" {
-                bits |= store::part::NAMES.iter().fold(0, |a, p| a | p.1);
-            } else if w != "none" {
-                bits |= store::part::NAMES.iter().find(|p| p.0 == w).unwrap_or_else(|| panic!("no part {w}")).1;
-            }
-        }
-        (t.to_string(), bits, near)
-    }).collect()
+    println!("{}", json!({ "what": "all", "depth": d, "games": read.load(std::sync::atomic::Ordering::Relaxed), "positions": sum.0, "different": sum.1, "standing_alone": sum.2, "different_after_10_25_50_75_100_pct_of_games": sum.3, "last_tenth_positions": sum.4, "last_tenth_seen_before": sum.5 }));
 }
 
 fn named(want: &Option<String>, name: &str) -> bool {
@@ -1709,6 +1908,7 @@ fn named(want: &Option<String>, name: &str) -> bool {
     }
 }
 
+#[allow(unused)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--selftest") {
@@ -1746,9 +1946,7 @@ fn main() {
     // every game is given the store's fingerprint D ticks deep, and the different ones are
     // counted (see `count_prints`).
     if let Some(d) = opt("--count-prints").and_then(|v| v.parse::<u32>().ok()) {
-        // --leave "none;tiles;shots+pads;near=3": the count again with parts left out
-        let specs = leave_specs(&opt("--leave").unwrap_or("none".to_string()));
-        count_prints(&opt("--list").expect("--list FILES.txt"), d, num("--threads", 1.0) as usize, num("--maxdist", 6.0) as i32, &specs);
+        count_prints(&opt("--list").expect("--list FILES.txt"), d, num("--threads", 1.0) as usize, num("--maxdist", 6.0) as i32);
         return;
     }
     let list = opt("--list").expect("--list FILES.txt");
@@ -1785,6 +1983,11 @@ fn main() {
     // --one-check 1: every one-tick game worked out is also played pair by pair.
     let one_on = num("--one-tick", 1.0) > 0.0 && !full && !plain && (opt("--store").is_none() || store_min > 1);
     let games = Cache::new(if one_on { num("--one-bits", 22.0) as u32 } else { 0 });
+    // --near-bits N: 1 << N worths and as many bounds of situations two or more ticks from the
+    // end, shared by all threads, 32 bytes each (0: every solve keeps its own)
+    let near_bits = if one_on { num("--near-bits", 21.0) as u32 } else { 0 };
+    let (worths, bounds) = (Cache::new(near_bits), Cache::new(near_bits));
+    let near = (near_bits > 0).then_some(Near { worths: &worths, bounds: &bounds });
     ONE_CHECK.store(num("--one-check", 0.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     // --fold 1: inside one solve too, situations with one fingerprint are solved once.
     let fold = num("--fold", 0.0) > 0.0;
@@ -1869,7 +2072,7 @@ fn main() {
                 }
                 let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
                 let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let e = &r.engine;
+                let e = kept_engine(&r.engine);
                 #[cfg(feature = "gpu")]
                 let link = pool.as_ref().and_then(|p| match p.world(e) {
                     Ok(world) => Some(GpuLink { pool: p, world, min: gpu_min }),
@@ -1884,6 +2087,7 @@ fn main() {
                     None
                 };
                 let rules = OneTick::new(e);
+                let win = Window::new(e);
                 let last = one_on.then_some(Last { rules: &rules, games: &games });
                 let mut s = e.new_match(r.seed);
                 let apart = |s: &State| {
@@ -1952,13 +2156,13 @@ fn main() {
                 }
                 if let (Some(shelf), true) = (&shelf, lookup > 0) {
                     let hit = (1..=lookup).rev().find_map(|d| {
-                        let (k, sym) = store::pattern(e, &start, x, d);
+                        let (k, sym) = win.key(&start, x, d);
                         shelf.read().unwrap().get(k).map(|a| (a, sym))
                     });
                     let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
                     if let Some((a, sym)) = hit {
                         let d = a.depth as u32;
-                        let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default() };
+                        let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
                         let v = value(&mut c, &start, d);
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
@@ -1989,10 +2193,11 @@ fn main() {
                     continue;
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
-                    let mut c = Ctx { e, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default() };
+                    let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
                     let mut last = (0.0, Count::default());
                     for d in 1..=max {
+                        c.depth = d;
                         let v = value(&mut c, &start, d);
                         let now = c.t0.elapsed().as_secs_f64();
                         if c.stop {
@@ -2011,7 +2216,7 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new,
+                            "put_back": n.put_back - p.put_back, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new,
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
@@ -2103,7 +2308,7 @@ fn main() {
                                             // fingerprint's mirror): where the tick's result differs
                                             let seat = dg[57] as usize;
                                             let (oa, ob) = (a0.fighters[seat].pos, b0.fighters[seat].pos);
-                                            let (sa, sb) = (store::pattern(e, a0, seat, a.depth as u32).1, store::pattern(e, b0, seat, a.depth as u32).1);
+                                            let (sa, sb) = (win.key(a0, seat, a.depth as u32).1, win.key(b0, seat, a.depth as u32).1);
                                             let over = |t: &RawTurn| store::pack(t, oa, sa).map(|w| store::unpack(w, ob, sb));
                                             let (mut l0, mut l1) = (Vec::new(), Vec::new());
                                             turns(e, a0, 0, 15, &mut l0);
