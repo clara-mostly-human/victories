@@ -4,8 +4,8 @@
 #define ACT(z) ((z) / (1.0f + abs(z)))
 #define W2 (ROWS * H1)
 #define W3 (W2 + H1 * H2)
-#define TABLES constant GRules& rules [[buffer(0)]], device const uchar* walls [[buffer(1)]], device const uchar* blocked [[buffer(2)]], device const uchar* los [[buffer(3)]], device const ulong* near7 [[buffer(4)]], device const GSweep* sweeps [[buffer(5)]], device const GDir* dirs [[buffer(6)]], device const schar* reach [[buffer(7)]], device const schar* bounce [[buffer(8)]]
-#define WORLD World c; c.R = &rules; c.walls = walls; c.blocked = blocked; c.los = los; c.near7 = near7; c.sweeps = sweeps; c.dirs = dirs; c.reach = reach; c.bounce = bounce; c.sums = true
+#define TABLES constant GRules& rules [[buffer(0)]], device const uchar* walls [[buffer(1)]], device const uint* free [[buffer(2)]], device const uchar* los [[buffer(3)]], device const ulong* near7 [[buffer(4)]], device const GSweep* sweeps [[buffer(5)]], device const GDir* dirs [[buffer(6)]], device const schar* reach [[buffer(7)]], device const schar* bounce [[buffer(8)]]
+#define WORLD World c; c.R = &rules; c.walls = walls; c.free = free; c.los = los; c.near7 = near7; c.sweeps = sweeps; c.dirs = dirs; c.reach = reach; c.bounce = bounce; c.sums = true
 
 // What the network said before. A search asks it about a third to half of its boards more than once: positions that differ in what
 // the network is not told. So `KNOWN` boards keep a place by the name of their inputs, with the network's numbers; a board that

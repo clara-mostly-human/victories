@@ -11,30 +11,23 @@ kernel void f_step(TABLES, ASKS, device GPos* pos [[buffer(14)]], device GGot* g
         got[at].name = GName{0u, 0u};
         return;
     }
-    GPos s = pos[a.from];
-    step(c, s, a.code[0], a.code[1]);
-    pos[a.id] = s;
-    got[at].result = (uint)s.result | (s.flags != 0 ? 256u : 0u);
+    got[at].result = step(c, pos[a.from], pos[a.id], a.code[0], a.code[1]);
 #if NAMES
+    GPos s = pos[a.id];
     got[at].name = name_of(s);
 #endif
 }
 kernel void f_read(TABLES, ASKS, NETIN, FRESH, device const GKnown* known [[buffer(16)]], device const half* kept [[buffer(17)]], device float* out [[buffer(29)]], device const GPos* pos [[buffer(14)]], uint v [[thread_position_in_grid]]) {
     if (v / 2 >= value >> 16) return;
     WORLD;
-    GPos s = pos[asks[(value & 0xffff) + v / 2].id];
-    device ushort* i0 = idx + v * CAPIN;
-    device float* v0 = val + v * CAPIN;
-    int n = encode(c, s, (int)(v & 1), i0, v0);
-    cnt[v] = (ushort)n;
     device GFresh& f = fresh[PLACE];
+    bool named = f.now != 0;
+    Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, named);
+    o.name.a += SALT;
+    cnt[v] = (ushort)encode(c, pos[asks[(value & 0xffff) + v / 2].id], (int)(v & 1), o);
     uint row = v;
-    if (f.now != 0) {
-        GName k = {0x243f6a88u + SALT, 0x13198a2eu};
-        for (int i = 0; i < n; i++) {
-            name_more(k, (uint)i0[i]);
-            name_more(k, as_type<uint>(v0[i]));
-        }
+    if (named) {
+        GName k = o.name;
         seen[v].a = k.a;
         seen[v].b = k.b;
         uint at = k.a & (KNOWN - 1);

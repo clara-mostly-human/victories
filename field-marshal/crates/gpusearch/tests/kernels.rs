@@ -52,7 +52,14 @@ fn as_the_engine(map: &str) {
             for f in 0..2 {
                 encode(&e, &s, f, &mut x);
                 let (all, few) = (f * CAPIN..f * CAPIN + cnt[f] as usize, f * CAPIN..f * CAPIN + scnt[f] as usize);
-                assert!(idx[all.clone()] == x.idx[..x.n] && val[all.clone()] == x.val[..x.n], "{map} game {g} tick {} view {f}: other inputs", s.tick);
+                // (the kernels list them in an order of their own)
+                let sorted = |idx: &[u16], val: &[f32]| {
+                    let mut l: Vec<(u16, u32)> = idx.iter().zip(val).map(|(i, v)| (*i, v.to_bits())).collect();
+                    l.sort();
+                    l
+                };
+                let (have, want) = (sorted(&idx[all.clone()], &val[all.clone()]), sorted(&x.idx[..x.n], &x.val[..x.n]));
+                assert!(have == want, "{map} game {g} tick {} view {f}: other inputs\n  only here {:?}\n  only there {:?}", s.tick, have.iter().filter(|i| !want.contains(i)).collect::<Vec<_>>(), want.iter().filter(|i| !have.contains(i)).collect::<Vec<_>>());
                 let layer = |idx: &[u16], val: &[f32]| {
                     let mut z = vec![0f32; net.h1];
                     for (&i, x) in idx.iter().zip(val) {

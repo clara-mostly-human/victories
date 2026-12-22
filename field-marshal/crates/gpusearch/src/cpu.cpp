@@ -7,6 +7,7 @@ typedef unsigned long ulong;  // (macOS has uint and ushort but not this one)
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -22,7 +23,7 @@ extern "C" {
 struct Tables {
     const GRules* R;
     const uchar* walls;
-    const uchar* blocked;
+    const uint* free;
     const uchar* los;
     const ulong* near7;
     const GSweep* sweeps;
@@ -31,24 +32,21 @@ struct Tables {
     const schar* bounce;
     int sums;
 };
-static World world(const Tables* t) { return World{t->R, t->walls, t->blocked, t->los, t->near7, t->sweeps, t->dirs, t->reach, t->bounce, t->sums != 0}; }
+static_assert(offsetof(GPos, s) == 4 * W_SHOTS && offsetof(GPos, a) == 4 * W_AREAS && sizeof(GPos) % 4 == 0, "a position's words");
+static World world(const Tables* t) { return World{t->R, t->walls, t->free, t->los, t->near7, t->sweeps, t->dirs, t->reach, t->bounce, t->sums != 0}; }
 unsigned gs_sizes(int k) {
     const unsigned z[10] = {sizeof(GPos), sizeof(GF), sizeof(GShot), sizeof(GArea), sizeof(GRules), sizeof(GAims), sizeof(GAct), sizeof(GNode), sizeof(FlowKid), sizeof(FlowHow)};
     return z[k];
 }
 void gs_step(const Tables* t, const GPos* in, const uint* codes, GPos* out, int n) {
     World c = world(t);
-    for (int i = 0; i < n; i++) {
-        GPos s = in[i];
-        step(c, s, codes[2 * i], codes[2 * i + 1]);
-        out[i] = s;
-    }
+    for (int i = 0; i < n; i++) step(c, in[i], out[i], codes[2 * i], codes[2 * i + 1]);
 }
 void gs_encode(const Tables* t, const GPos* in, ushort* idx, float* val, ushort* cnt, int n) {
     World c = world(t);
     for (int v = 0; v < 2 * n; v++) {
-        GPos s = in[v / 2];
-        cnt[v] = (ushort)encode(c, s, v & 1, idx + (size_t)v * CAPIN, val + (size_t)v * CAPIN);
+        Out o = inputs_at(idx + (size_t)v * CAPIN, val + (size_t)v * CAPIN, false);
+        cnt[v] = (ushort)encode(c, in[v / 2], v & 1, o);
     }
 }
 // `out`: 72 numbers a view, the score first; lists of `TURNS_MAX` a view
@@ -162,15 +160,14 @@ void gs_flow_told(const Flow* f, FlowTold* out, unsigned* nodes, unsigned* waiti
 void gs_flow_step(const Tables* w, GPos* pos, const GAsk* asks, GGot* got, unsigned n, ushort* idx, float* val, ushort* cnt) {
     World c = world(w);
     for (uint i = 0; i < n; i++) {
-        if (asks[i].from != NONE) {
-            GPos s = pos[asks[i].from];
-            step(c, s, asks[i].code[0], asks[i].code[1]);
-            pos[asks[i].id] = s;
-        }
-        const GPos s = pos[asks[i].id];
+        if (asks[i].from != NONE) step(c, pos[asks[i].from], pos[asks[i].id], asks[i].code[0], asks[i].code[1]);
+        const GPos& s = pos[asks[i].id];
         got[i].name = name_of(s);
         got[i].result = (uint)s.result | (s.flags != 0 ? 256u : 0u);
-        for (uint f = 0; f < 2; f++) cnt[2 * i + f] = (ushort)encode(c, s, (int)f, idx + (2 * i + f) * CAPIN, val + (2 * i + f) * CAPIN);
+        for (uint f = 0; f < 2; f++) {
+            Out o = inputs_at(idx + (2 * i + f) * CAPIN, val + (2 * i + f) * CAPIN, false);
+            cnt[2 * i + f] = (ushort)encode(c, s, (int)f, o);
+        }
     }
 }
 void gs_flow_learn(const Tables* w, const GPos* pos, const GAims* aim, const GAsk* asks, GGot* got, unsigned n, const float* out, float even, GAct* acts, unsigned* n_acts) {

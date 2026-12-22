@@ -160,9 +160,10 @@ impl Map {
         }
         let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize)], side)?;
         g.hold(0, &[t.rules])?;
-        for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
+        for (slot, bytes) in [(1, &t.walls), (3, &t.los)] {
             g.hold(slot, bytes)?;
         }
+        g.hold(2, &t.free)?;
         g.hold(4, &t.near)?;
         let (sweeps, dirs) = (g.hold(5, &t.sweeps)?, g.hold(6, &t.dirs)?);
         g.hold(7, &t.reach)?;

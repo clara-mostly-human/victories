@@ -6,7 +6,7 @@
 //! `gs.h`, as Metal (`gpu`, macOS 26) and as C++ (`cpu`, any machine), which the tests hold against
 //! the engine.
 
-use victris_engine::geom::{ray_point, ray_tiles, sub_to_tile, Ray, ShotBuf, P, SUB};
+use victris_engine::geom::{octant, ray_point, ray_tiles, sub_to_tile, Ray, ShotBuf, DIR_VEC, P, SUB};
 use victris_engine::map::PadKind;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::{FState, State, NO_BUFF};
@@ -46,10 +46,10 @@ pub struct GArea { pub owner: u8, pub attack: u8, pub px: u8, pub py: u8, pub la
 pub struct GPos { pub tick: i16, pub zone: u8, pub n_shot: u8, pub n_area: u8, pub avail: u8, pub result: u8, pub flags: u8, pub respawn: [i16; PADS], pub f: [GF; 2], pub s: [GShot; SHOTS], pub a: [GArea; AREAS] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GSweep { pub n: i8, pub t: [i8; 2 * SWT], pub ex: i8, pub ey: i8, pub pad: i8 }
+pub struct GSweep { pub a: u32, pub b: u32, pub fx: u16, pub fy: u16 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GDir { pub dx: i16, pub dy: i16 }
+pub struct GDir { pub near: i32, pub far: [i32; 3], pub dx: i16, pub dy: i16, pub octant: i32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GRules {
@@ -82,7 +82,7 @@ impl GAims {
 
 /// Everything the kernels read that does not change during a match.
 #[derive(Clone)]
-pub struct Tables { pub rules: GRules, pub walls: Vec<u8>, pub blocked: Vec<u8>, pub los: Vec<u8>, pub near: Vec<u64>, pub sweeps: Vec<GSweep>, pub dirs: Vec<GDir>, pub reach: Vec<i8>, pub bounce: Vec<i8>, speed: i32,
+pub struct Tables { pub rules: GRules, pub walls: Vec<u8>, pub free: Vec<u32>, pub los: Vec<u8>, pub near: Vec<u64>, pub sweeps: Vec<GSweep>, pub dirs: Vec<GDir>, pub reach: Vec<i8>, pub bounce: Vec<i8>, speed: i32,
     /// whether `encode` lists three groups (`rows`) for the inputs that hang on tiles alone; the graphics chip always does
     pub sums: bool }
 
@@ -132,7 +132,12 @@ impl Tables {
         g.kmax = if speed > 0 { m.w.max(m.h) / speed + 3 } else { 1 };
         let at = |i: usize| [(i % w) as i32, (i / w) as i32];
         let walls = (0..w * h).map(|i| m.is_wall(at(i)) as u8).collect();
-        let blocked = (0..w * h).map(|i| (0..8).fold(0u8, |b, d| b | (m.step_blocked(at(i), d) as u8) << d)).collect();
+        // the steps that can be taken from a tile before one is blocked, for each way of going
+        let free = (0..w * h).map(|i| (0..8).fold(0u32, |b, d| {
+            let (mut p, mut n) = (at(i), 0);
+            while n < 15 && !m.step_blocked(p, d) { (p, n) = ([p[0] + DIR_VEC[d as usize][0], p[1] + DIR_VEC[d as usize][1]], n + 1); }
+            b | n << (4 * d)
+        })).collect();
         let mut los = vec![0u8; w * h * 17 * 17];
         for i in 0..w * h {
             for k in 0..17 * 17 {
@@ -141,7 +146,7 @@ impl Tables {
             }
         }
         let near = (0..w * h).map(|i| m.walls_near(at(i))).collect();
-        let mut t = Tables { rules: g, walls, blocked, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, sums: false };
+        let mut t = Tables { rules: g, walls, free, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, sums: false };
         t.sweeps = vec![GSweep::default(); t.dirs.len() * g.kmax as usize];
         for id in 0..DIR_EXTRA { t.direction(id, (id % DIRW) as i32 - REACH, (id / DIRW) as i32 - REACH)?; }
         if corners {
@@ -170,18 +175,35 @@ impl Tables {
 
     /// Fills direction `id`: the tiles a shot along (dx, dy) sweeps, tick by tick.
     fn direction(&mut self, id: usize, dx: i32, dy: i32) -> Result<(), String> {
-        self.dirs[id] = GDir { dx: dx as i16, dy: dy as i16 };
+        let (long, thousand) = (dx as i64 * dx as i64 + dy as i64 * dy as i64, self.speed as i64 * 1000);
+        self.dirs[id] = GDir { near: (250_000 * long - 1).max(0).isqrt() as i32, far: [1, 2, 3].map(|t| (thousand * thousand * t * t * long).isqrt() as i32), dx: dx as i16, dy: dy as i16, octant: octant([0, 0], [dx, dy]).map_or(-1, |o| o as i32) };
         let kmax = self.rules.kmax as usize;
         if dx == 0 && dy == 0 { return Ok(()); }
+        // (a tile up to 2 from the one before, as 6 bits)
+        let way = |t: P, from: P| -> Result<u32, String> {
+            let (x, y) = (t[0] - from[0] + 3, t[1] - from[1] + 3);
+            if (1..6).contains(&x) && (1..6).contains(&y) { Ok((y * 8 + x) as u32) } else { Err("a shot flies more than two tiles in one tick".to_string()) }
+        };
+        let major = dx.abs().max(dy.abs()) as i64;
+        let mut on = [0, 0];
         let (ray, per, mut buf) = (Ray::new([0, 0], [dx, dy]), self.speed as i64 * SUB, ShotBuf::new());
         for k in 0..kmax {
             let g = &mut self.sweeps[id * kmax + k];
             ray_tiles(&ray, k as i64 * per, (k as i64 + 1) * per, &mut buf);
             if buf.len > SWT { return Err(format!("a shot sweeps {} tiles in one tick", buf.len)); }
-            g.n = buf.len as i8;
-            for (i, t) in buf.as_slice().iter().enumerate() { (g.t[2 * i], g.t[2 * i + 1]) = (t.tile[0] as i8, t.tile[1] as i8); }
-            let end = sub_to_tile(ray_point(&ray, (k as i64 + 1) * per));
-            (g.ex, g.ey) = (end[0] as i8, end[1] as i8);
+            (g.a, g.b) = (0, (buf.len as u32) << 6);
+            let mut before = on;
+            for (i, t) in buf.as_slice().iter().enumerate() {
+                let (t, tile) = (t.tile, way(t.tile, on)?);
+                if i < 5 { g.a |= tile << (6 * i); } else { g.b |= tile; }
+                g.b |= match (t[0] != before[0], t[1] != before[1]) { _ if (t[0] - before[0]).abs() + (t[1] - before[1]).abs() != 1 => 0, (true, _) => 1, _ => 2 } << (15 + 2 * i);
+                before = t;
+            }
+            let end = sub_to_tile(ray_point(&ray, (k as i64 + 1) * per)).map(|v| v as i32);
+            g.b |= way(end, on)? << 9;
+            on = end;
+            let flown = |l: i32| u16::try_from((2 * l.abs() as i64 * k as i64 * thousand + major) / (2 * major)).map_err(|_| "a shot flies too far".to_string());
+            (g.fx, g.fy) = (flown(dx)?, flown(dy)?);
         }
         Ok(())
     }
@@ -253,7 +275,7 @@ impl Tables {
         Ok(())
     }
 
-    pub fn raw(&self) -> RawTables { RawTables { rules: &self.rules, walls: self.walls.as_ptr(), blocked: self.blocked.as_ptr(), los: self.los.as_ptr(), near: self.near.as_ptr(), sweeps: self.sweeps.as_ptr(), dirs: self.dirs.as_ptr(), reach: self.reach.as_ptr(), bounce: self.bounce.as_ptr(), sums: self.sums as i32 } }
+    pub fn raw(&self) -> RawTables { RawTables { rules: &self.rules, walls: self.walls.as_ptr(), free: self.free.as_ptr(), los: self.los.as_ptr(), near: self.near.as_ptr(), sweeps: self.sweeps.as_ptr(), dirs: self.dirs.as_ptr(), reach: self.reach.as_ptr(), bounce: self.bounce.as_ptr(), sums: self.sums as i32 } }
 
     /// Rows of the first layer with the groups of `rows`.
     pub fn n_rows(&self) -> usize { let (w, h) = (self.rules.w as usize, self.rules.h as usize); victris_engine::pvnet::IN + 2 * w * h + (2 * w - 1) * (2 * h - 1) }
@@ -314,7 +336,7 @@ fn input_group(i: usize) -> usize {
 }
 
 #[repr(C)]
-pub struct RawTables { rules: *const GRules, walls: *const u8, blocked: *const u8, los: *const u8, near: *const u64, sweeps: *const GSweep, dirs: *const GDir, reach: *const i8, bounce: *const i8, sums: i32 }
+pub struct RawTables { rules: *const GRules, walls: *const u8, free: *const u32, los: *const u8, near: *const u64, sweeps: *const GSweep, dirs: *const GDir, reach: *const i8, bounce: *const i8, sums: i32 }
 
 /// The kernels' functions as C++, one item after another.
 pub mod cpu {
