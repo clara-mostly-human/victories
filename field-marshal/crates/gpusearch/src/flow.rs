@@ -29,6 +29,11 @@ pub struct FlowHow {
     pub kids: u32,
     /// lines on their way down at once, so that one goes on while another waits for memory
     pub walkers: u32,
+    /// lines that start at once and go down level by level: those at one position read its lists once and
+    /// pick there one after another. At most 32; 0: `walkers` lines by turns, each by itself
+    pub together: u32,
+    /// how often a line that was stopped goes on from there when answers have come, before it is given up
+    pub again: u32,
     /// positions and turns the store has room for
     pub max_nodes: u32,
     pub max_acts: u32,
@@ -41,7 +46,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, together: 0, again: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
     }
 }
 
@@ -59,6 +64,9 @@ pub struct Told {
     pub ahead: u32,
     pub deep: u32,
     pub bad: u32,
+    /// times a stopped line went on, and turns picked by all the lines together
+    pub again: u32,
+    pub levels: u32,
 }
 
 /// A position to work out: its number, the position before it and the turns between them.
@@ -100,6 +108,7 @@ extern "C" {
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_walkers(f: *mut c_void, lines: u32);
+    fn gs_flow_down(f: *mut c_void, together: u32, again: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
@@ -285,6 +294,9 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// A batch is handed over with at least so many positions while the core has other lines to walk:
+    /// a hand-over costs it as much time as 20 lines do, however few it holds. 1: at once.
+    pub few: u32,
 }
 
 /// Seconds of the core: lines going down, answers taken in, batches picked, batches handed to the chip.
@@ -320,12 +332,17 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), least: 0.0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), least: 0.0, few: 1 }
     }
 
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {
         unsafe { gs_flow_kids(self.f, kids) };
+    }
+    /// How many lines go down together, and how often one that was stopped goes on (`FlowHow`), from now on.
+    pub fn go_down(&mut self, together: u32, again: u32) {
+        (self.how.together, self.how.again) = (together, again);
+        unsafe { gs_flow_down(self.f, together, again) };
     }
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {
@@ -577,7 +594,7 @@ impl<C: Chip> Flow<C> {
                 }
                 continue;
             }
-            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 {
+            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } >= self.few.max(1) {
                 if self.least > 0.0 {
                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
