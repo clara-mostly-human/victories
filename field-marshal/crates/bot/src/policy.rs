@@ -452,6 +452,11 @@ pub struct Playbook {
     /// With `tree_pv_gpu_dir`: what a line under way counts as for the turns it took, from 1 (a
     /// lost game, the default) to 0 (their result so far) (`Batching::loss`).
     pub tree_pv_flight_loss: f64,
+    /// With `tree_pv_gpu_dir`: a line under way counts as the average result of the pair of turns
+    /// it took, and one that waited for another's position starts again from the root
+    /// (`Batching::by_pair` and `Batching::again`). Off (the default): as `tree_pv_flight_loss`
+    /// says, turn by turn. Meant for a `tree_pv_flight_loss` of 0.
+    pub tree_pv_flight_pairs: bool,
     /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
     /// about as many new ones a tick as it runs lines, 100,000 and more.
     pub tree_pv_gpu_nodes: u32,
@@ -694,6 +699,7 @@ impl Default for Playbook {
             tree_pv_gpu_dir: String::new(),
             tree_pv_flight: 512,
             tree_pv_flight_loss: 1.0,
+            tree_pv_flight_pairs: false,
             tree_pv_gpu_nodes: 300_000,
             tree_pv_gpu_threads: 1,
             tree_pv_gpu_guess: true,
@@ -1012,6 +1018,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flight_loss").and_then(Value::as_f64) {
             p.tree_pv_flight_loss = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_flight_pairs").and_then(Value::as_bool) {
+            p.tree_pv_flight_pairs = x;
         }
         if let Some(x) = v.get("tree_pv_flight").and_then(Value::as_u64) {
             p.tree_pv_flight = (x as u32).clamp(16, 1024);
@@ -1897,7 +1906,7 @@ fn gpu_cores(pb: &Playbook) -> usize {
 /// How the playbook's searches on the GPU run.
 fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching<'static> {
     let flight = pb.tree_pv_flight as usize;
-    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, cores: Some(&crate::gpu::CORES), ..Default::default() }
+    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cores: Some(&crate::gpu::CORES), ..Default::default() }
 }
 
 /// The learned search's tree kept between ticks, per match (seed) and seat.
