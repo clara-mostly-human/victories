@@ -19,6 +19,9 @@
 //! (`View::find_both`). --gists FILE adds those of the positions in FILE (as --positions writes
 //! them) that the store has an answer for: once, for answers taken before.
 //!
+//! --not FILE takes the answers whose fingerprints are in the store FILE out, once (STORE.took keeps its name), and takes none of
+//! them from any file again but those with "-again" in their name: what a fault in the solver touched, until it is solved again.
+//!
 //! A file taken once is not read again (STORE.took keeps their names and sizes), so the same
 //! command with all the files of a fill adds what is new since the last time. Each position held
 //! twice is compared: another worth is a fault in one of the two, is printed, and ends in exit
@@ -268,8 +271,14 @@ fn main() {
     while let Some(f) = take("--gists") {
         known.push(PathBuf::from(f));
     }
+    let mut doubted: HashSet<u128> = HashSet::new();
+    let mut doubts: Vec<PathBuf> = Vec::new();
+    while let Some(f) = take("--not") {
+        doubted.extend(records(Path::new(&f), &all_of(Path::new(&f))).into_iter().map(|a| a.0));
+        doubts.push(PathBuf::from(f));
+    }
     if args.is_empty() {
-        eprintln!("storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] [--gists FILE]... FILE...");
+        eprintln!("storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] [--gists FILE]... [--not FILE]... FILE...");
         std::process::exit(2);
     }
     let path = PathBuf::from(args.remove(0));
@@ -290,12 +299,22 @@ fn main() {
         all.extend(records(&path, &all_of(&path)));
     }
     let start = all.len();
+    let mut taken: Vec<String> = Vec::new();
+    for f in doubts.iter().filter(|f| !had.contains(&name(f))) {
+        for (k, _) in records(f, &all_of(f)) {
+            all.remove(&k);
+        }
+        taken.push(name(f));
+    }
+    if all.len() < start {
+        println!("{} answers taken out", start - all.len());
+    }
     let gists_at = gists_path(&path);
     let mut all_gists: HashSet<u64> = gists(&gists_at).expect("cannot read the file of gists").unwrap_or_default().into_iter().collect();
     let maps = Maps { all: MAPS.iter().enumerate().map(|(i, m)| (Engine::shipped(m), i)).collect() };
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<(usize, Read1)>> = Mutex::new(Vec::new());
-    let (mut faults, mut taken) = (0usize, Vec::new());
+    let mut faults = 0usize;
     // some files at a time, so that what they hold need not be in memory all at once
     for group in files.chunks(threads * 2) {
         next.store(0, Relaxed);
@@ -327,7 +346,13 @@ fn main() {
                 n
             });
             all_gists.extend(r.gists);
+            let again_file = group[i].file_name().is_some_and(|n| n.to_string_lossy().contains("-again"));
+            let mut held_back = 0;
             for (k, a) in r.found {
+                if !again_file && doubted.contains(&k) {
+                    held_back += 1;
+                    continue;
+                }
                 match all.get_mut(&k) {
                     None => {
                         all.insert(k, a);
@@ -356,6 +381,9 @@ fn main() {
                 }
             }
             faults += other;
+            if held_back > 0 {
+                println!("{}: {held_back} answers held back (--not)", group[i].display());
+            }
             let by: Vec<String> = (0..17).filter(|d| deep[*d] > 0).map(|d| format!("{d}: {}", deep[d])).collect();
             println!("{}: {} lines, answers by ticks {{{}}}, new {new}, held already {same} (now with their equals {told}), solved again with the kill rule {again}, other worth {other}, not used {:?}", group[i].display(), r.lines, by.join(", "), r.bad);
             // (a file with lines of no use is read again the next time: its games may be there then)

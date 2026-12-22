@@ -2088,8 +2088,9 @@ fn one_tick_by_slab(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
     Some((Worth { v, floor: [floor, -ceiling] }, on))
 }
 
-/// --one-by-slab 0: every one-tick game is worked out from the lists of turns
-static ONE_BY_SLAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// --one-by-slab 0: every one-tick game is worked out from the lists of turns. (Off here, Dec 22: slightly wrong where someone is
+/// nearly dead; to be on again with the mend.)
+static ONE_BY_SLAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `one_tick`, and for `c.x` and the other the tiles (`Slab::spot`) they are on when the other
 /// can get no more, and when `c.x` can get no more: a shot of the other's in the air that
