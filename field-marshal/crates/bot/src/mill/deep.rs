@@ -50,15 +50,18 @@ impl Info {
         let mut codes: Vec<u32> = l.iter().map(|t| t.pack().expect("a turn with a code")).collect();
         let mut shots = vec![(0, 0); bodies as usize];
         let mut body: Vec<u32> = (0..bodies).collect();
+        let mut last = 0;
         for i in bodies as usize..codes.len() {
-            let b = codes[..bodies as usize].iter().position(|c| *c == codes[i] & 255).expect("a shot's move alone");
-            let s: &mut (u32, u32) = &mut shots[b];
+            if codes[last] != codes[i] & 255 {
+                last = codes[..bodies as usize].iter().position(|c| *c == codes[i] & 255).expect("a shot's move alone");
+            }
+            let s: &mut (u32, u32) = &mut shots[last];
             if s.1 == 0 {
                 s.0 = i as u32;
             }
             assert_eq!(s.0 + s.1, i as u32, "a move's shots come one after another");
             s.1 += 1;
-            body.push(b as u32);
+            body.push(last as u32);
         }
         let mut groups = vec![(0, 0); bodies as usize];
         let mut alone: Vec<(u32, u32)> = shots.iter().map(|s| (s.0, s.0 + s.1)).collect();
@@ -66,6 +69,7 @@ impl Info {
             return Info { codes, bodies, shots, groups, alone, body };
         }
         let singles = codes.len();
+        let mut by_angle: Vec<(bool, i64, u32, RawTurn)> = Vec::new();
         for b in 0..bodies as usize {
             let (from, many) = (shots[b].0 as usize, shots[b].1 as usize);
             if many < 2 {
@@ -73,18 +77,18 @@ impl Info {
             }
             // (those aimed at a tile it may stand on by then come last, and are in no group)
             let way = on_way(e, s.fighters[seat].pos, &l[b]);
-            let own = |t: &RawTurn| matches!(t.attack, victris_engine::turn::AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(at), .. } if way.contains(&[at[0] as i32, at[1] as i32]));
             let start = leaves(e, s.fighters[seat].pos, &l[b]);
-            let angle = |t: &RawTurn| match t.attack {
-                victris_engine::turn::AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(target), .. } => ((target[1] - start[1]) as f64).atan2((target[0] - start[0]) as f64),
-                _ => 0.0,
-            };
-            l[from..from + many].sort_by(|a, b| own(a).cmp(&own(b)).then(angle(a).total_cmp(&angle(b))).then(a.pack().cmp(&b.pack())));
-            for (c, t) in codes[from..from + many].iter_mut().zip(&l[from..]) {
-                *c = t.pack().unwrap();
+            by_angle.clear();
+            by_angle.extend(l[from..from + many].iter().zip(&codes[from..]).map(|(t, c)| match t.attack {
+                victris_engine::turn::AttackIn::Named { target: victris_engine::turn::TargetIn::Tile(at), .. } => (way.contains(&at), order_of(angle([at[0] - start[0], at[1] - start[1]])), *c, *t),
+                _ => (false, order_of(0.0), *c, *t),
+            }));
+            by_angle.sort_by_key(|k| (k.0, k.1, k.2));
+            for (i, k) in by_angle.iter().enumerate() {
+                (l[from + i], codes[from + i]) = (k.3, k.2);
             }
             groups[b].0 = codes.len() as u32;
-            let mut in_one = from + many - l[from..from + many].iter().filter(|t| own(t)).count();
+            let mut in_one = from + many - by_angle.iter().filter(|k| k.0).count();
             for g in (from..in_one).step_by(most) {
                 if in_one - g == 1 {
                     in_one -= 1;
@@ -115,6 +119,22 @@ impl Info {
         let at = |c: u32| self.codes.iter().position(|q| *q == c).map(|i| i as u32);
         at(code).or_else(|| at(code & 255))
     }
+}
+
+/// Numbers in the order of `total_cmp`.
+fn order_of(v: f64) -> i64 {
+    let b = v.to_bits() as i64;
+    b ^ (((b >> 63) as u64) >> 1) as i64
+}
+/// The angle of an offset (from a table: `atan2` takes longer than all else done for a shot).
+fn angle(d: [i32; 2]) -> f64 {
+    const FAR: i32 = 48;
+    static ALL: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    if d[0].abs() > FAR || d[1].abs() > FAR {
+        return (d[1] as f64).atan2(d[0] as f64);
+    }
+    let all = ALL.get_or_init(|| (-FAR..=FAR).flat_map(|y| (-FAR..=FAR).map(move |x| (y as f64).atan2(x as f64))).collect());
+    all[((d[1] + FAR) * (2 * FAR + 1) + d[0] + FAR) as usize]
 }
 
 /// Where a move's shot is fired from, with nobody in the way.
@@ -419,6 +439,7 @@ impl<'a> Mill<'a> {
     /// Opens positions that wait for it, the shortest first, while there is not too much to do.
     pub(super) fn open_more(&mut self) {
         self.lists_in();
+        self.more_roots();
         // (those whose lists were asked for, when some have come)
         for _ in 0..if std::mem::take(&mut self.came[1]) { self.ahead[1].len() } else { 0 } {
             let (k, s) = self.ahead[1].pop_front().unwrap();
@@ -429,7 +450,7 @@ impl<'a> Mill<'a> {
             }
         }
         loop {
-            let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty() && self.free_trios.len() == self.trios.len() && self.ahead.iter().all(|l| l.is_empty());
+            let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty() && self.free_trios.len() == self.trios.len() && self.ahead.iter().all(|l| l.is_empty()) && self.roots.is_empty();
             if !idle && (self.duo_kids.len() > self.p.duos || self.alive + self.ahead[1].len() > self.p.nodes || self.held() > self.room) {
                 break;
             }
@@ -500,7 +521,7 @@ impl<'a> Mill<'a> {
         let Some(d) = self.desk else { return };
         for m in d.take() {
             self.asked.remove(&m.key);
-            self.came = [true; 2];
+            self.came = [true; 3];
             if !self.lists.contains_key(&m.key) {
                 self.keep_list(m.key, m.e, &m.turns, m.info);
             }

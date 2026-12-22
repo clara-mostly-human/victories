@@ -103,9 +103,13 @@ impl Mill<'_> {
         // (MILL_TRIPS=N: what every N-th trip did)
         static EACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let each = *EACH.get_or_init(|| std::env::var("MILL_TRIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-        if each > 0 && self.n.duo_trips % each == 0 {
-            eprintln!("trip {}: {} games there, {o:?}, {} parked, {} for pages", self.n.duo_trips, self.trios.len() - self.free_trios.len(), self.parked.len(), self.parked_pages.len());
+        let head = self.gpu.duos_back(s).head;
+        self.idle_trips = if head.rounds > 0 && head.games == 0 && o.rounds == 0 { self.idle_trips + 1 } else { 0 };
+        if each > 0 && (self.n.duo_trips % each == 0 || self.idle_trips == 40) {
+            eprintln!("ones of trip {}: {}; forgot {}", self.n.duo_trips, self.gpu.last_ones(s), self.n.forgot);
+            eprintln!("trip {}: {head:?}; {} games there, {o:?}, {} parked, {} for pages", self.n.duo_trips, self.trios.len() - self.free_trios.len(), self.parked.len(), self.parked_pages.len());
         }
+        assert!(self.idle_trips < 200, "trips that finish nothing");
         self.n.born += o.births as u64;
         self.n.trio_asks += o.asks as u64;
         self.n.trio_told[0] += o.told as u64;

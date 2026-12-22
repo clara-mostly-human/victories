@@ -14,7 +14,7 @@ pub(crate) const T_WANT: i32 = 86;
 /// of a trip
 const T_MADE: i32 = 87;
 
-/// tiles of a shot's way, their number first
+/// a shot's way: the squares it crosses, how many tiles, and those
 pub const WAY: usize = 16;
 const JOBS: usize = 1024;
 const BODIES: usize = 17;
@@ -23,7 +23,7 @@ const SHOTS: usize = 384;
 const MADE: usize = 16 * JOBS;
 /// ushorts for the numbers of all worlds, and of one
 const HEADS: usize = 128 * HEAD;
-const HEAD: usize = 64;
+const HEAD: usize = 128;
 
 /// The tables of a map.
 pub struct Twos {
@@ -31,11 +31,11 @@ pub struct Twos {
     pub wide: i32,
     pub of: Vec<u16>,
     /// the aims to look at, as offsets: for a move that ends on one tile, for any, and one it can
-    /// be stopped on, by its direction
+    /// be stopped on, by its direction: a dash, then a step
     pub lists: Vec<Vec<[i8; 2]>>,
     pub lines: usize,
-    /// for every tile and line `WAY` numbers: how many tiles a shot from there crosses in two
-    /// ticks, and each as tick, row and column in 5 bits
+    /// for every tile and line `WAY` numbers: which squares of 4 by 4 tiles a shot from there
+    /// crosses in two ticks (four), how many tiles, and each as tick, row and column in 5 bits
     pub fans: Vec<u16>,
 }
 
@@ -69,9 +69,9 @@ impl LastGpu {
     /// The tables of world `w`.
     pub fn put_twos(&mut self, w: u32, t: &Twos) {
         let mut at = self.twos.max(HEADS);
-        // (a head is 32 words)
+        // (a head is 64 words)
         let mut head = [0u32; HEAD / 2];
-        let all = at + t.of.len() + t.lists.iter().map(|l| l.len()).sum::<usize>() + t.fans.len();
+        let all = at + t.of.len() + t.lists.iter().map(|l| l.len()).sum::<usize>() + WAY + t.fans.len();
         let to = self.buf_of::<u16>(0, T_TWOS, all);
         let mut put = |l: &mut dyn Iterator<Item = u16>| {
             let from = at;
@@ -88,7 +88,11 @@ impl LastGpu {
             head[4 + 2 * k] = put(&mut l.iter().map(|a| u16::from_le_bytes(a.map(|v| v as u8))));
             head[5 + 2 * k] = l.len() as u32;
         }
-        head[3] = put(&mut t.fans.iter().copied());
+        // (each way is read in two pieces of 16 bytes)
+        at = at.next_multiple_of(WAY);
+        head[3] = at as u32;
+        to[at..at + t.fans.len()].copy_from_slice(&t.fans);
+        at += t.fans.len();
         self.twos = at;
         self.buf_of::<[u32; HEAD / 2]>(0, T_TWOS, 128)[w as usize] = head;
     }

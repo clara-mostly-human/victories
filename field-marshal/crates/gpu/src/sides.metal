@@ -41,6 +41,9 @@ kernel void sides_need(device GNeed* needs [[buffer(8)]],
                        uint gid [[thread_position_in_grid]]) {
     if (gid >= atomic_load_explicit(&n.n_ones, memory_order_relaxed)) return;
     uint4 l;
+    // (a game's two lists get numbers side by side: only so many are made in a round, a list is
+    // made with a game that has both, and with first numbers for all the one sides no game had)
+    uint won = 0;
     for (uint z = 0; z < 2; z++) {
         ulong key = side_of(nodes, lines, cell_line, misses[game_miss[gid]], z);
         if (side_find(sides, n.side_mask, key, l)) continue;
@@ -51,9 +54,7 @@ kernel void sides_need(device GNeed* needs [[buffer(8)]],
             uint was = atomic_load_explicit(&s, memory_order_relaxed);
             if (was == 0) {
                 if (atomic_compare_exchange_weak_explicit(&s, &was, me, memory_order_relaxed, memory_order_relaxed)) {
-                    uint i = atomic_fetch_add_explicit(&n.n_need, 1, memory_order_relaxed);
-                    need_of[me - 1] = i;
-                    if (i < n.cap_need) needs[i].game = gid | z << 31;
+                    won |= 1 << z;
                     break;
                 }
                 if (was == 0) continue;
@@ -61,6 +62,14 @@ kernel void sides_need(device GNeed* needs [[buffer(8)]],
             if (side_of(nodes, lines, cell_line, misses[game_miss[(was - 1) >> 1]], (was - 1) & 1) == key) break;
             at++;
         }
+    }
+    if (won == 0) return;
+    uint i = atomic_fetch_add_explicit(&n.n_need, (uint)popcount(won), memory_order_relaxed);
+    for (uint z = 0; z < 2; z++) {
+        if (((won >> z) & 1) == 0) continue;
+        need_of[gid << 1 | z] = i;
+        if (i < n.cap_need) needs[i].game = gid | z << 31;
+        i++;
     }
 }
 

@@ -596,6 +596,44 @@ impl LastGpu {
         let h = self.buf::<u32>(L_HEADS, 5);
         (h[2], h[0] as usize > CAP_BODIES / 4 * 3 || h[1] as usize > CAP_TURNS / 4 * 3 || h[2] > 1 << (SIDE_BITS - 1))
     }
+    /// What became of the last ticks of a trip's last round, to look into one that gets nowhere.
+    pub fn last_ones(&self, slot: usize) -> String {
+        let n = self.buf_of::<u32>(slot, 26, 96);
+        let mut why: std::collections::BTreeMap<u32, usize> = Default::default();
+        for b in &self.buf_of::<GBounds>(slot, C_BOUNDS, n[5] as usize)[..n[5] as usize] {
+            *why.entry(b.flags).or_default() += 1;
+        }
+        let mut say = format!("misses {}, ones {}, ends {}, any {}, first {}, lists needed {}, hard {}; heads {:?}, flags {why:x?}, caps {:?}", n[0], n[5], n[6], n[7], n[8], n[31], n[40], self.buf::<u32>(L_HEADS, 5), &n[21..27]);
+        // (the first of those without an answer, and whether their lists are there)
+        let sides = self.buf::<[u64; 4]>(L_SIDES, 1 << SIDE_BITS);
+        let find = |key: u64| {
+            let mut at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize;
+            for k in 0..64 {
+                let [w, a, b, _] = sides[at & ((1 << SIDE_BITS) - 1)];
+                if a | b | w == 0 {
+                    return format!("none after {k}");
+                }
+                if w ^ a ^ b.rotate_left(29) == key {
+                    return format!("bodies {}+{} turns {}+{}", a as u32, a >> 32, b as u32, b >> 32);
+                }
+                at += 1;
+            }
+            "none in 64".into()
+        };
+        let most = n[21] as usize;
+        let (misses, of) = (self.buf_of::<crate::lines::Miss>(slot, crate::lines::B_MISSES, most), self.buf_of::<u32>(slot, C_GAME_MISS, 2 * most));
+        let (cell_line, lines) = (self.buf_of::<u32>(slot, 19, 1), self.buf_of::<[u32; 8]>(slot, 18, 1));
+        for (g, b) in self.buf_of::<GBounds>(slot, C_BOUNDS, n[5] as usize)[..n[5] as usize].iter().enumerate().filter(|k| k.1.flags != 0).take(6) {
+            let m = &misses[of[g] as usize];
+            // SAFETY: (only to look: the GPU has written them)
+            let l = unsafe { *lines.as_ptr().add(*cell_line.as_ptr().add(m.cell as usize) as usize) };
+            say += &format!("\n  game {g}, flags {:x}, miss {} {m:x?}, line {l:?}", b.flags, of[g]);
+            for z in 0..2 {
+                say += &format!("; {}", find((self.node_of(l[0]).0 as u64) << 48 | m.side[z]));
+            }
+        }
+        say
+    }
     /// Forgets them (nothing may be on its way).
     pub fn forget_lists(&mut self) {
         self.buf::<u32>(L_HEADS, 5).fill(0);

@@ -303,6 +303,14 @@ struct Ask {
     which: u32,
 }
 
+/// A solve's own position that waits: what it goes by, and the turns to start from.
+struct Root {
+    a: Ask,
+    w: u32,
+    keys: [u128; 2],
+    from: [Vec<u32>; 2],
+}
+
 /// A solve's way to step aside.
 pub struct Pause<'a> {
     y: &'a Yielder<(), ()>,
@@ -455,7 +463,9 @@ struct Mill<'a> {
     asked: std::collections::HashSet<desk::Key, BuildHasherDefault<Stir>>,
     ahead: [VecDeque<(u32, Box<deep::Seen>)>; 2],
     /// lists have come that they were not looked through for
-    came: [bool; 2],
+    came: [bool; 3],
+    /// solves' own positions that wait for theirs
+    roots: Vec<Root>,
     /// for the next trip of the games of two ticks: new ones, and lines that waited for the CPU;
     /// how many games are with the GPU, and trips
     to_duos: Vec<u32>,
@@ -464,6 +474,8 @@ struct Mill<'a> {
     duo_trips: usize,
     /// the pages they are likely to need, and whether all of them wait for one
     duo_pages: usize,
+    /// trips in a row that finished nothing
+    idle_trips: u32,
     stuck: bool,
     /// those that gave their pages back and start again
     later: Vec<u32>,
@@ -498,7 +510,7 @@ impl<'a> Mill<'a> {
         }
         let nodes = born.iter().map(|_| None).collect();
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 2], cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), came: [false; 3], roots: Vec::new(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes, trios: (0..trios).map(|_| None).collect(), free_trios: (0..trios as u32).rev().collect(), to_trios: Vec::new(), parked: Default::default(), parked_pages: Default::default(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: vec![(0, [NONE; 2]); TOPS], lists: Default::default(), shelves: shelves::Shelves::new(p.codes / p.threads.max(1)), best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, idle_trips: 0, stuck: false, later: Vec::new(), bounds: vec![(0, 0.0, 0.0); BOUNDS], n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -627,6 +639,27 @@ impl<'a> Mill<'a> {
         let keys = [q.win.key_of(&a.s, a.x, &look).0, q.win.key_of(&a.s, 1 - a.x, &look).0];
         let w = q.w;
         let from = a.from.each_ref().map(|l| l.iter().filter_map(|t| t.pack()).collect());
+        if let (Some(w), true) = (w, a.r > 2) {
+            if !self.ask_lists(&(a.e, w, a.x, a.s), a.r) {
+                return self.roots.push(Root { a, w, keys, from });
+            }
+        }
+        self.root_now(a, w, keys, from);
+    }
+    /// Those that waited for their lists of turns.
+    fn more_roots(&mut self) {
+        if !std::mem::take(&mut self.came[2]) {
+            return;
+        }
+        for q in std::mem::take(&mut self.roots) {
+            if self.ask_lists(&(q.a.e, q.w, q.a.x, q.a.s), q.a.r) {
+                self.root_now(q.a, Some(q.w), q.keys, q.from);
+            } else {
+                self.roots.push(q);
+            }
+        }
+    }
+    fn root_now(&mut self, mut a: Ask, w: Option<u32>, keys: [u128; 2], from: [Vec<u32>; 2]) {
         let mut n = None;
         if let (Some(w), true) = (w, a.r > 2) {
             match self.deep_root(a, w, keys, from.clone()) {
@@ -1221,7 +1254,7 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
         m.n.held = m.n.held.max(m.held() as u64);
         m.make_room();
         m.open_more();
-        if !m.ready.is_empty() {
+        if !m.ready.is_empty() || !m.woken.is_empty() {
             continue;
         }
         m.send()?;
@@ -1243,6 +1276,9 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
             return Err(format!("{going} solves wait for nothing"));
         }
         m.take()?;
+    }
+    if m.h.check && !m.trios.is_empty() {
+        assert_eq!(m.gpu.trio_free(), m.gpu.trio_all(), "the games the GPU led gave back all they had");
     }
     m.n.ones_lists += m.gpu.lists_made().0 as u64;
     m.n.busy_ms = t0.elapsed().as_secs_f64() * 1e3 - m.n.wait_ms;

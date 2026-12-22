@@ -11,16 +11,20 @@ constant int TB = 17;                // bodies that can have a shot: no move, 8 
 constant uint TWO_JOBS = 1024;       // lists made in a round
 constant uint TWO_SHOTS = 384;       // shots of a body
 constant uint TWO_ASKED = 8192;      // places to look a key up in, in a round
-constant int WAY = 16;               // tiles of a shot's way, their number first
+constant int WAY = 16;               // a shot's way: the squares of 4 by 4 tiles it crosses, 64 bits
+                                     // (0..4), how many tiles (4), and those
+constant int TILES = 5;
 constant int ROW = 40;               // words of a shot's row of hits
 constant int ROWS = 5120;            // words of all rows kept for a body
+constant int LINES = 384;            // lines of fire a map can have
 constant int KEPT = 512;             // rows kept
 
 struct GTwo {                        // of a world: where its tables are (counted in ushorts)
     uint wide, of, lines, fans;      // (wide = 0: there are none)
-    uint list[10][2];                // aims to look at, where and how many: for a move that ends
-                                     // on one tile, for any, and one it can be stopped on by direction
-    uint pad[8];
+    uint list[18][2];                // aims to look at, where and how many: for a move that ends
+                                     // on one tile, for any, and one it can be stopped on by
+                                     // direction: a dash, a step
+    uint pad[24];
 };
 struct GJob {
     ulong key;
@@ -129,6 +133,8 @@ kernel void twos_shots(constant GRules* worlds [[buffer(0)]],
     threadgroup uint cur[32 * ROW];
     threadgroup uint kept[ROWS];
     threadgroup uint2 meta[KEPT];
+    threadgroup ushort queue[64];
+    threadgroup uint may_hit[(TB + 1) * (LINES / 32)];
     const int lane = (int)lane_, own = (int)(gid % (uint)TB);
     const uint job = gid / (uint)TB;
     if (job >= min(atomic_load_explicit(&th.n_jobs, memory_order_relaxed), TWO_JOBS)) return;
@@ -169,11 +175,12 @@ kernel void twos_shots(constant GRules* worlds [[buffer(0)]],
     }
     // Where the move ends, and where the shot then leaves from (that tile, or where the other's
     // repulsor puts the shooter): it is played against every move of the other.
-    bool bad = false;
+    bool bad = false, pushes = false;
     {
         const bool idle = c.s.f[1 - seat].state == IDLE;
-        const bool pushes = burst >= 0 && idle && c.s.f[1 - seat].cd_attack[burst] <= 0;
-        for (int l = lane; l < 2 * TB; l += 32) {
+        // (it reaches nobody from farther away)
+        pushes = burst >= 0 && idle && c.s.f[1 - seat].cd_attack[burst] <= 0 && cheb(start.x, start.y, you.x, you.y) <= 3 + 2 * far;
+        for (int l = lane; l < (pushes ? 2 * TB : TB); l += 32) {
             int o = l % TB;
             load(c, states[q.node], true);
             c.n_ways = 0;
@@ -204,7 +211,7 @@ kernel void twos_shots(constant GRules* worlds [[buffer(0)]],
                 int bx = from.x - p.x, by = from.y - p.y, off = imax_(iabs_(bx), iabs_(by));
                 on_way = on_way && dir >= 0 && off <= far && bx == off * DXS[dir] && by == off * DYS[dir];
             }
-            for (int b = 0; b < (burst >= 0 ? 2 : 1); b++) {
+            for (int b = 0; b < (pushes ? 2 : 1); b++) {
                 uchar4 v = uchar4(end_at[o + b * TB], (uchar)e, 0);
                 int k = 0;
                 while (k < n_from && any(from_at[k] != v)) k++;
@@ -305,13 +312,62 @@ kernel void twos_shots(constant GRules* worlds [[buffer(0)]],
     simdgroup_barrier(mem_flags::mem_threadgroup);
     device const GTwo& T = twos[world];
     device const ushort* data = (device const ushort*)twos;
-    const uint which = n_ends == 1 ? 0 : on_way ? 2 + (uint)dir : 1;
+    const uint which = n_ends == 1 ? 0 : on_way ? (own > 8 ? 2 : 10) + (uint)dir : 1;
     device const char2* aims = (device const char2*)(data + T.list[which][0]);
     const int many = (int)T.list[which][1], wide = (int)T.wide;
     threadgroup uint* row = cur + lane * ROW;
-    int n_kept = 0;
-    for (int first = 0; first < many; first += 32) {
-        const int a = first + lane;
+    // (most aims are nowhere near: the squares the other can be in tell which)
+    uint2 near = 0;
+    {
+        const uint on = atomic_load_explicit(&A[lane], memory_order_relaxed) | atomic_load_explicit(&B[lane], memory_order_relaxed);
+        uint squares = 0;
+        for (int k = 0; k < 8; k++) squares |= ((on >> 4 * k) & 15) != 0 ? 1u << k : 0;
+        near[lane >> 4] = squares << 8 * ((lane >> 2) & 3);
+        near = simd_or(near);
+    }
+    const int lines = (int)T.lines, some_lines = (lines + 31) / 32;
+    if (lines > LINES) {
+        if (lane == 0) found = 0xFFFFFFFF;
+        return;
+    }
+    for (int w = lane; w < n_ends * some_lines; w += 32) may_hit[w] = 0;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int z = 0; z < n_from; z++) {
+        const uchar4 o = from_at[z];
+        device const ushort* fan = data + T.fans + (uint)(o.y * c.R->w + o.x) * T.lines * (uint)WAY;
+        for (int k = 0; k < some_lines; k++) {
+            const int line = k * 32 + lane;
+            const bool may = line < lines && any((*(device const uint2*)(fan + line * WAY) & near) != 0);
+            const uint word = simd_or(may ? 1u << lane : 0);
+            if (lane == 0) may_hit[(int)o.z * some_lines + k] |= word;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    int n_kept = 0, first = 0, wait = 0;
+    while (true) {
+        for (; wait < 32 && first < many; first += 32) {
+            const int a = first + lane;
+            bool may = false;
+            if (a < many) {
+                const int2 aim = int2(aims[a]);
+                for (int z = 0; z < n_ends; z++) {
+                    const int2 off = aim + from - int2(ends[z]);
+                    const uint line = data[T.of + (uint)((off.y + wide) * (2 * wide + 1) + off.x + wide)];
+                    may = may || (line != 0xFFFF && ((may_hit[z * some_lines + (int)(line >> 5)] >> (line & 31)) & 1) != 0);
+                }
+            }
+            const int slot = wait + (int)simd_prefix_exclusive_sum((uint)may);
+            if (may) queue[slot] = (ushort)a;
+            wait += (int)simd_sum((uint)may);
+        }
+        if (wait == 0) break;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const int a = lane < wait ? (int)queue[lane] : many;
+        const ushort later_ = queue[lane + 32];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        queue[lane] = later_;
+        wait = imax_(wait - 32, 0);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         for (int w = 0; w < words; w++) row[w] = 0;
         bool in = a < many;
         if (in) {
@@ -325,13 +381,16 @@ kernel void twos_shots(constant GRules* worlds [[buffer(0)]],
                     continue;
                 }
                 device const ushort* way = data + T.fans + ((uint)(o.y * c.R->w + o.x) * T.lines + line) * (uint)WAY;
-                const int tiles = way[0];
-                if (tiles >= WAY) {
+                const uint4 w0 = *(device const uint4*)way, w1 = *(device const uint4*)(way + 8);
+                if (all((w0.xy & near) == 0)) continue;
+                const int tiles = (int)(w0.z & 0xFFFF);
+                if (tiles > WAY - TILES) {
                     bad = true;
                     break;
                 }
-                for (int t = 1; t <= tiles; t++) {
-                    const uint v = way[t], y = (v >> 5) & 31, bit = 1u << (v & 31);
+                for (int t = 0; t < tiles; t++) {
+                    const int j = TILES + t;
+                    const uint v = ((j < 8 ? w0[j >> 1] : w1[(j >> 1) & 3]) >> 16 * (j & 1)) & 0xFFFF, y = (v >> 5) & 31, bit = 1u << (v & 31);
                     const bool later = (v >> 10) != 0;
                     const uint on = atomic_load_explicit(later ? &B[y] : &A[y], memory_order_relaxed);
                     if ((on & bit) == 0) continue;

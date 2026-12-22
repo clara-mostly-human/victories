@@ -156,7 +156,10 @@ impl Mill<'_> {
             }
         }
         // (some of them may have been made for positions that are about to begin)
-        self.came = [true; 2];
+        self.came = [true; 3];
         self.n.cleared += 1;
+        if std::env::var("MILL_LOG").is_ok() {
+            eprintln!("trip {}: shelves cleared, {} of {} left, {} held", self.n.duo_trips, self.shelves.out(), self.shelves.all.len(), self.shelves.held.len());
+        }
     }
 }
