@@ -61,7 +61,7 @@ fn main() {
         for s in &starts {
             let mut q = Search::new(&e, &net, PvConfig::default());
             if o[1] == 0.0 { q.iterate(s, o[0] as u32); }
-            else { let f = o[1] as usize; waits += q.iterate_batched(s, o[0] as u32, 1, None, &r, Batching { flight: f, least: (f / 4).max(1), loss: o[2], hope: o[3], shake: o[4], apart: o[5], by_pair: o[6] > 0.0, again: o[7] > 0.0, ..Batching::default() }).waits as f64 / o[0] as f64; }
+            else { let f = o[1] as usize; waits += q.iterate_batched(s, o[0] as u32, 1, None, &r, Batching { flight: f, least: (f / 4).max(1), loss: o[2], hope: o[3], shake: o[4], apart: o[5], by_pair: o[6] > 0.0, again: o[7] > 0.0, above: (o[7] as usize).saturating_sub(1), ..Batching::default() }).waits as f64 / o[0] as f64; }
             root += q.in_step(o[0] as u32 * 9 / 10);
             deep += q.in_step(100);
             new += q.nodes() as f64 / o[0] as f64;

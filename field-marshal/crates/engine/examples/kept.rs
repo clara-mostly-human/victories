@@ -79,7 +79,7 @@ fn main() {
                             q.depth_hist = [0; 64];
                             let (lines, flight) = (set[0] as u32, set[1] as usize);
                             if flight == 0 { q.iterate(&s, lines); }
-                            else { q.iterate_batched(&s, lines, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: set[2], hope: set[3], shake: set[4], apart: set[5], by_pair: set[6] > 0.0, again: set[7] > 0.0, ..Batching::default() }); }
+                            else { q.iterate_batched(&s, lines, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: set[2], hope: set[3], shake: set[4], apart: set[5], by_pair: set[6] > 0.0, again: set[7] > 0.0, above: (set[7] as usize).saturating_sub(1), ..Batching::default() }); }
                         }
                         truth.iterate(&s, deep);
                         let real = truth.root();

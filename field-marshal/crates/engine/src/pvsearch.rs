@@ -431,6 +431,8 @@ pub struct Batching<'a> {
     /// once that position is there. Otherwise it goes on down from the new position, and the
     /// lines that waited there spread over its turns by the network's odds alone.
     pub again: bool,
+    /// with `again`: it starts from this many positions above the new one instead; 0: the root
+    pub above: usize,
     /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
     /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
     /// and there are never more than the search was started with. None: all of those.
@@ -439,7 +441,7 @@ pub struct Batching<'a> {
 
 impl Default for Batching<'_> {
     fn default() -> Self {
-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, hope: 0.0, shake: 0.0, apart: 0.0, by_pair: false, again: false, cores: None }
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, hope: 0.0, shake: 0.0, apart: 0.0, by_pair: false, again: false, above: 0, cores: None }
     }
 }
 
@@ -762,6 +764,7 @@ struct Flight {
     stock: HashMap<u32, Vec<(u16, f32)>>,
     by_pair: bool,
     again: bool,
+    above: usize,
     /// the turns at the root are given (`Batching::again` keeps them)
     fixed: bool,
     /// how often a line had to wait for a position another line was having read
@@ -1455,7 +1458,7 @@ impl<'a> Search<'a> {
             // with up to 17 others' results still out lost no more a decision than one
             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
             let limit = 8 * (threads - 1) + 1;
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, hope: 0.0, shake: 0.0, ahead: 0.0, stock: HashMap::default(), by_pair: false, again: false, fixed: false, waits: 0, dice: Rng::new(1), free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, hope: 0.0, shake: 0.0, ahead: 0.0, stock: HashMap::default(), by_pair: false, again: false, above: 0, fixed: false, waits: 0, dice: Rng::new(1), free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             loop {
@@ -1551,7 +1554,7 @@ impl<'a> Search<'a> {
         use std::sync::Mutex;
         assert!(!self.cfg.known && self.model.is_none());
         let mut first = first;
-        let Batching { flight, least, deep, patience, grace, loss, hope, shake, apart, by_pair, again, cores } = how;
+        let Batching { flight, least, deep, patience, grace, loss, hope, shake, apart, by_pair, again, above, cores } = how;
         // whether thread `i` (the owner is 0) may work now
         let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
         self.room(self.cfg.max_nodes / 4 * 3);
@@ -1592,7 +1595,7 @@ impl<'a> Search<'a> {
                     }
                 }).thread().clone()
             }).collect();
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, hope, shake, ahead: apart * flight as f32, stock: HashMap::default(), by_pair, again, fixed: first.is_some(), waits: 0, dice: Rng::new(self.nodes.len() as u64 + 1), free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, hope, shake, ahead: apart * flight as f32, stock: HashMap::default(), by_pair, again, above, fixed: first.is_some(), waits: 0, dice: Rng::new(self.nodes.len() as u64 + 1), free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             let mut idle = 0u32;
@@ -1884,11 +1887,15 @@ impl<'a> Search<'a> {
         for other in fl.waiting.remove(&key).unwrap_or_default() {
             match at {
                 Some(_) if fl.again => {
-                    let first = fl.fixed.then(|| { let t = fl.paths[other as usize][0]; (t.1 as usize, t.2 as usize) });
-                    self.take_back(&fl.paths[other as usize], &fl.marks[other as usize]);
-                    fl.paths[other as usize].clear();
-                    fl.marks[other as usize].clear();
-                    ended += self.descend(root, other, 0, first, fl);
+                    let o = other as usize;
+                    let long = fl.paths[o].len();
+                    let to = if fl.above == 0 { 0 } else { long.saturating_sub(fl.above) };
+                    let first = (fl.fixed && to == 0).then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
+                    let from = fl.paths[o][to].0 as usize;
+                    self.take_back(&fl.paths[o][to..], &fl.marks[o][to..]);
+                    fl.paths[o].truncate(to);
+                    fl.marks[o].truncate(to);
+                    ended += self.descend(root, other, from, first, fl);
                 }
                 Some(id) if (fl.paths[other as usize].len() as u32) < self.cfg.depth => ended += self.descend(root, other, id as usize, None, fl),
                 Some(id) => {
