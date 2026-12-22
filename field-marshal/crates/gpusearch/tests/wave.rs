@@ -24,11 +24,18 @@ fn start(e: &Engine, net: &PvNet, seed: u64) -> State {
 fn net(map: &str) -> PvNet { PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened() }
 
 #[test]
-fn the_tree_holds_together_through_a_game() {
+fn the_tree_holds_together_through_a_game() { game(None) }
+/// The same with most boards on a Neural Engine whose answers come three waves later.
+#[test]
+fn it_holds_together_with_a_neural_engine() { game(Some((1, 3))) }
+fn game(engine: Option<(usize, u32)>) {
     for map in ["arena-21", "columns-21", "pillars-21"] {
         let (e, n) = (Engine::shipped(map), net(map));
         let how = WaveHow { width: 512, nodes: 120_000, grown: 60_000, acts: 700_000, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(1) };
-        let mut w = Waves::new(Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how), &how);
+        let mut slow = Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how);
+        slow.engine = engine;
+        slow.mixed = 5;
+        let mut w = Waves::new(slow, &how);
         let mut rng = Rng::new(5);
         let cfg = PvConfig::default();
         let mut s = start(&e, &n, 11);
@@ -36,12 +43,14 @@ fn the_tree_holds_together_through_a_game() {
         for t in 0..12 {
             let l = w.run(9_000, None, 2, None).unwrap();
             assert!(l == 9_000, "{map} {t}: {l} lines");
+            assert!(w.quiet());
             w.adds_up().unwrap();
             let r = w.root();
             let pair = [0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 1.0, &mut rng));
             let was = w.visits();
             let after = w.ponder(0, &pair[0], 4_000, None, 2).unwrap();
             assert_eq!(after, Some(4_000));
+            assert!(w.quiet());
             w.adds_up().unwrap();
             assert_eq!(w.visits(), was + 4_000);
             let old = s;
@@ -51,7 +60,7 @@ fn the_tree_holds_together_through_a_game() {
             w.adds_up().unwrap();
         }
         let t = w.told();
-        println!("{map}: moved {} times, {} waves, {} positions, {} with lists, deepest {}", w.moved.0, t.waves, t.nodes, t.grown, t.deep);
+        println!("{map}: moved {} times, {} waves, {} positions, {} with lists, deepest {}, {} lines ended where a board was away, {} found no room; {} of {} boards with the Neural Engine", w.moved.0, t.waves, t.nodes, t.grown, t.deep, t.stopped, t.capped, t.gone, t.rows);
         assert!(w.moved.0 > 0 && t.bad == 0);
     }
 }
