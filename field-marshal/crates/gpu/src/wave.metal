@@ -784,7 +784,17 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
             strip[z][n[z]++] = q.strip[z][i];
         }
     }
-    float m[WG * WG], mix[2][WG];
+    // (besides the best for the floors and the best for the ceilings the mixes `wave_ask` goes by: of mixes as good as each
+    // other against the guess only one may hold against all the rest, and it is the one that was asked about)
+    float m[WG * WG], mix[2][WG], mid[2][WG];
+    int steps;
+    for (int i = 0; i < n[0]; i++) {
+        for (int j = 0; j < n[1]; j++) {
+            float2 v = wv_cell(cells, bounds, strip[0][i], on[1][j]);
+            m[i * WG + j] = (v.x + v.y) * 0.5f;
+        }
+    }
+    wv_solve(m, n[0], n[1], mid[0], mid[1], steps);
     float2 out = bounds[id];
     for (int z = 0; z < 2; z++) {
         for (int i = 0; i < n[0]; i++) {
@@ -793,31 +803,32 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
                 m[i * WG + j] = z == 0 ? v.x : v.y;
             }
         }
-        int steps;
         wv_solve(m, n[0], n[1], mix[0], mix[1], steps);
-        float worst = INFINITY;
+        float worst[2] = {INFINITY, INFINITY};
         for (int w = 0; w < 3; w++) {
             for (uint l = q.legal[1 - z][w]; l != 0; l &= l - 1) {
                 uint k = (uint)(32 * w) + ctz(l);
-                float s = 0, size = 0, all = 0;
-                int many = 6;
+                float s[2] = {0, 0}, size[2] = {0, 0}, all[2] = {0, 0};
                 for (int i = 0; i < n[z]; i++) {
-                    if (mix[z][i] == 0) continue;
+                    if (mix[z][i] == 0 && mid[z][i] == 0) continue;
                     float2 v = wv_cell(cells, bounds, strip[z][i], k);
                     float a = z == 0 ? v.x : -v.y;
-                    s += mix[z][i] * a;
-                    size += mix[z][i] * abs(a);
-                    all += mix[z][i];
-                    many++;
+                    for (int c = 0; c < 2; c++) {
+                        float p = c == 0 ? mix[z][i] : mid[z][i];
+                        s[c] += p * a;
+                        size[c] += p * abs(a);
+                        all[c] += p;
+                    }
                 }
                 // (all that was rounded, taken against it)
-                worst = min(worst, (s - many * 1.2e-7f * size) / all);
+                for (int c = 0; c < 2; c++) worst[c] = min(worst[c], (s[c] - (WG + 6) * 1.2e-7f * size[c]) / all[c]);
             }
         }
+        float best = max(worst[0], worst[1]);
         if (z == 0) {
-            out.x = max(out.x, worst);
+            out.x = max(out.x, best);
         } else {
-            out.y = min(out.y, -worst);
+            out.y = min(out.y, -best);
         }
     }
     bounds[id] = out;
