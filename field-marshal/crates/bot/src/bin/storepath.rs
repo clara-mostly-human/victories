@@ -85,7 +85,7 @@ fn main() {
                                 let before = book.left_out.load(Relaxed);
                                 (f(), book.left_out.load(Relaxed) > before)
                             };
-                            let (seen, held) = (book.find(&e, &b, i), left(&|| book.find(&e, &s, i).is_some()));
+                            let (seen, held) = (book.find(&e, &b, i).or_else(|| book.find(&e, &trackers[i].other_case()?, i)), left(&|| book.find(&e, &s, i).is_some()));
                             let mut c = all.lock().unwrap();
                             let mut add = |k: &'static str| *c.n.entry(k).or_default() += 1;
                             if !listed {

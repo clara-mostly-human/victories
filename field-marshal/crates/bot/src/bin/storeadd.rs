@@ -1,6 +1,6 @@
 //! storeadd: puts solved positions into the one store the bot plays from (`marshal::store`).
 //!
-//!   storeadd STORE [--least 5] [--games DIR]... [--threads T] FILE...
+//!   storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] FILE...
 //!
 //! FILE can be
 //!   - a store of a fill (`X.store`, `X.store.r3`, `X.store.log`, or a first part of one);
@@ -9,6 +9,10 @@
 //!     in the games of the --games folders.
 //! A line with `"kill": true` was solved with a kill counted as winning: its answers take the
 //! place of those for hp alone. Answers of fewer than --least ticks are left out. Both fighters' sides of a position go in.
+//!
+//! --positions OUT.jsonl also writes the whole position behind each line used: map, state, seat x,
+//! game and tick when the line has them, and the worth for x by ticks solved. (A fill's own store
+//! holds no positions, only their fingerprints.)
 //!
 //! A file taken once is not read again (STORE.took keeps their names and sizes), so the same
 //! command with all the files of a fill adds what is new since the last time. Each position held
@@ -20,7 +24,7 @@ use marshal::store::{Answer, Store, Sure, RECORD, VERSION};
 use marshal::window::Window;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -108,9 +112,11 @@ struct Read1 {
     /// lines that could not be used, by reason
     bad: HashMap<&'static str, usize>,
     found: Vec<(u128, Answer)>,
+    /// the positions themselves, as lines (--positions)
+    whole: Vec<String>,
 }
 
-fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathBuf>, least: u32) -> Read1 {
+fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathBuf>, least: u32, whole: bool) -> Read1 {
     let mut out = Read1::default();
     let of_file = MAPS.iter().copied().filter(|m| file.contains(m.trim_end_matches("-21"))).collect::<Vec<_>>();
     let of_file = if of_file.len() == 1 { Some(of_file[0]) } else { None };
@@ -118,6 +124,7 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
     let mut met: HashMap<String, Option<(usize, Vec<State>)>> = HashMap::new();
     for l in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         out.lines += 1;
+        let mut position = None;
         let one = (|| -> Result<Vec<(u128, Answer)>, &'static str> {
             let v: Value = serde_json::from_slice(l).map_err(|_| "cut off")?;
             let joined = v.get("answers").is_some();
@@ -151,7 +158,9 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
             let win = &wins[maps.all.iter().position(|(o, _)| std::ptr::eq(o, e)).unwrap()];
             let x = v.get(if joined { "us" } else { "x" }).and_then(Value::as_u64).ok_or("no seat")? as usize;
             let mut put = Vec::new();
+            let mut worths = serde_json::Map::new();
             let mut add = |d: u32, worth: f64, mixes: [Vec<(RawTurn, f32)>; 2], sure: [Option<Option<Vec<RawTurn>>>; 2]| -> Result<(), &'static str> {
+                worths.insert(d.to_string(), worth.into());
                 for (i, (mix, sure)) in mixes.into_iter().zip(sure).enumerate() {
                     let seat = if i == 0 { x } else { 1 - x };
                     let (k, sym) = win.key(&s, seat, d);
@@ -205,10 +214,16 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
                     add(d as u32, worth, [mix("ours").ok_or("no turns")?, mix("theirs").ok_or("no turns")?], [sure(d, "ours", &lists[0]), sure(d, "theirs", &lists[1])])?;
                 }
             }
+            if whole && !worths.is_empty() {
+                position = Some(serde_json::json!({ "map": e.map.name, "g": v.get("g"), "t": s.tick, "x": x, "worth": worths, "kill": kill, "state": marshal::situation::to_json(e, &s) }).to_string());
+            }
             Ok(put)
         })();
         match one {
-            Ok(l) => out.found.extend(l),
+            Ok(l) => {
+                out.found.extend(l);
+                out.whole.extend(position);
+            }
             Err(why) => *out.bad.entry(why).or_default() += 1,
         }
     }
@@ -224,6 +239,7 @@ fn main() {
     };
     let least: u32 = take("--least").map_or(5, |v| v.parse().expect("--least"));
     let threads: usize = take("--threads").map_or(4, |v| v.parse().expect("--threads"));
+    let mut positions = take("--positions").map(|p| std::io::BufWriter::new(std::fs::File::create(&p).unwrap_or_else(|e| panic!("{p}: {e}"))));
     let mut games: HashMap<String, PathBuf> = HashMap::new();
     while let Some(dir) = take("--games") {
         for f in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{dir}: {e}")).flatten() {
@@ -233,7 +249,7 @@ fn main() {
         }
     }
     if args.is_empty() {
-        eprintln!("storeadd STORE [--least 5] [--games DIR]... [--threads T] FILE...");
+        eprintln!("storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] FILE...");
         std::process::exit(2);
     }
     let path = PathBuf::from(args.remove(0));
@@ -271,7 +287,7 @@ fn main() {
                         let found = records(f, &bytes);
                         Read1 { lines: found.len(), found: found.into_iter().filter(|a| a.1.depth as u32 >= least).collect(), ..Default::default() }
                     } else {
-                        lines_of(&maps, &bytes, &f.file_name().unwrap_or_default().to_string_lossy(), &games, least)
+                        lines_of(&maps, &bytes, &f.file_name().unwrap_or_default().to_string_lossy(), &games, least, positions.is_some())
                     };
                     done.lock().unwrap().push((i, r));
                 });
@@ -280,6 +296,9 @@ fn main() {
         let mut got = std::mem::take(&mut *done.lock().unwrap());
         got.sort_by_key(|g| g.0);
         for (i, r) in got {
+            if let Some(out) = &mut positions {
+                r.whole.iter().for_each(|l| writeln!(out, "{l}").expect("cannot write the positions"));
+            }
             let (mut new, mut same, mut other, mut told, mut again) = (0, 0, 0, 0, 0);
             let deep = r.found.iter().fold([0usize; 17], |mut n, a| {
                 n[(a.1.depth as usize).min(16)] += 1;

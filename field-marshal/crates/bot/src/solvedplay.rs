@@ -157,7 +157,7 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
     let net = crate::policy::pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name));
     let store = book(pb);
     let look = Instant::now();
-    let found: Option<Found> = store.and_then(|b| b.find(e, s, me));
+    let found: Option<Found> = store.and_then(|b| b.find(e, s, me).or_else(|| b.find(e, &t.other_case()?, me)));
     let took = look.elapsed().as_secs_f32() * 1e3;
     count(|c| {
         c.looks.push(took);
