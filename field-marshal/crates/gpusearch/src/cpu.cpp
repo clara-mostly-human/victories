@@ -40,20 +40,13 @@ unsigned gs_sizes(int k) {
 }
 void gs_step(const Tables* t, const GPos* in, const uint* codes, GPos* out, int n) {
     World c = world(t);
-    for (int i = 0; i < n; i++) {
-        GNow s;
-        read_down(in[i], s);
-        step(c, s, codes[2 * i], codes[2 * i + 1]);
-        write_down(s, out[i]);
-    }
+    for (int i = 0; i < n; i++) step(c, in[i], out[i], codes[2 * i], codes[2 * i + 1]);
 }
 void gs_encode(const Tables* t, const GPos* in, ushort* idx, float* val, ushort* cnt, int n) {
     World c = world(t);
     for (int v = 0; v < 2 * n; v++) {
-        GNow s;
-        read_down(in[v / 2], s);
         Out o = inputs_at(idx + (size_t)v * CAPIN, val + (size_t)v * CAPIN, false);
-        cnt[v] = (ushort)encode(c, s, v & 1, o);
+        cnt[v] = (ushort)encode(c, in[v / 2], v & 1, o);
     }
 }
 // `out`: 72 numbers a view, the score first; lists of `TURNS_MAX` a view
@@ -167,14 +160,10 @@ void gs_flow_told(const Flow* f, FlowTold* out, unsigned* nodes, unsigned* waiti
 void gs_flow_step(const Tables* w, GPos* pos, const GAsk* asks, GGot* got, unsigned n, ushort* idx, float* val, ushort* cnt) {
     World c = world(w);
     for (uint i = 0; i < n; i++) {
-        GNow s;
-        read_down(pos[asks[i].from != NONE ? asks[i].from : asks[i].id], s);
-        if (asks[i].from != NONE) {
-            step(c, s, asks[i].code[0], asks[i].code[1]);
-            write_down(s, pos[asks[i].id]);
-        }
-        got[i].name = name_of(pos[asks[i].id]);
-        got[i].result = outcome(s);
+        if (asks[i].from != NONE) step(c, pos[asks[i].from], pos[asks[i].id], asks[i].code[0], asks[i].code[1]);
+        const GPos& s = pos[asks[i].id];
+        got[i].name = name_of(s);
+        got[i].result = (uint)s.result | (s.flags != 0 ? 256u : 0u);
         for (uint f = 0; f < 2; f++) {
             Out o = inputs_at(idx + (2 * i + f) * CAPIN, val + (2 * i + f) * CAPIN, false);
             cnt[2 * i + f] = (ushort)encode(c, s, (int)f, o);

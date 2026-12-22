@@ -38,8 +38,8 @@ struct Cmd {
 const HEAD: &str = include_str!("head.metal");
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
 /// The kernels in the order a batch goes through them, and the one of `gm_beat`.
-const KERNEL: [&str; STEPS + 1] = ["f_read", "first", "second", "third", "f_learn", "f_beat"];
-const STEPS: usize = 5;
+const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
+const STEPS: usize = 6;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
 
@@ -304,14 +304,15 @@ impl Metal {
         let m = &self.maps[self.now];
         let value = (slot * self.size) as u32 | (n as u32) << 16;
         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
-        let (views, simd) = (2 * n.max(1) as u32, [32, 1, 1]);
+        let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
         let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
         [
-            step(0, [views.div_ceil(32), 1, 1], simd),
-            step(1, [1, views.div_ceil(4), 1], [32, 4, 1]),
-            step(2, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
-            step(3, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
-            step(4, [views, 1, 1], simd),
+            step(0, [n.div_ceil(32), 1, 1], simd),
+            step(1, [views.div_ceil(32), 1, 1], simd),
+            step(2, [1, views.div_ceil(4), 1], [32, 4, 1]),
+            step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
+            step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
+            step(5, [views, 1, 1], simd),
         ]
     }
     /// A batch of `n` positions goes to the GPU.
