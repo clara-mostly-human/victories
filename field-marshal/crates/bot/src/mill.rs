@@ -536,14 +536,15 @@ impl<'a> Mill<'a> {
     }
 
     /// A solve's own position: always worked out, for its turns and their odds.
-    fn root(&mut self, a: Ask) {
+    fn root(&mut self, mut a: Ask) {
         let i = self.world(a.e);
+        near_aims(a.e, &mut a.s, a.r);
         let q = &self.worlds[i];
         let look = q.win.look(&a.s, a.r);
         let keys = [q.win.key_of(&a.s, a.x, &look).0, q.win.key_of(&a.s, 1 - a.x, &look).0];
         let w = q.w;
         let from = a.from.each_ref().map(|l| l.iter().filter_map(|t| t.pack()).collect());
-        let (mut a, mut n) = (a, None);
+        let mut n = None;
         if let (Some(w), true) = (w, a.r > 2) {
             match self.deep_root(a, w, keys, from.clone()) {
                 Some(back) => a = back,
@@ -1152,6 +1153,49 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
 /// long solve is told apart by an aim that far off).
 const SPAN: i32 = 72;
 
+/// Shots in the air that were aimed too far off for that table (some bots aim a thousand tiles
+/// away) get a nearer aim that crosses the same tiles in each of the next `r` ticks, off walls
+/// too: until then it is the same shot. One for which there is none stays as it is, for the CPU.
+fn near_aims(e: &Engine, s: &mut State, r: u32) {
+    use victris_engine::geom::{ray_point, Ray, SUB};
+    use victris_engine::step::fly_on;
+    let n = s.n_projectiles as usize;
+    for p in &mut s.projectiles[..n] {
+        let (x, y) = (p.target[0] - p.origin[0], p.target[1] - p.origin[1]);
+        let far = x.abs().max(y.abs());
+        if far <= SPAN || p.speed <= 0 || p.max_travel < 100_000_000 || p.traveled % (p.speed * SUB as i32) != 0 {
+            continue;
+        }
+        let (mut flight, mut q, mut on) = (Vec::new(), *p, Vec::new());
+        for _ in 0..r {
+            let goes = fly_on(&e.map, &mut q, &mut on);
+            flight.push((goes, q.pos, q.bounces_left, std::mem::take(&mut on)));
+            if !goes {
+                break;
+            }
+        }
+        let aimed = |d: [i32; 2]| {
+            let mut q = *p;
+            q.target = [p.origin[0] + d[0], p.origin[1] + d[1]];
+            let at = ray_point(&Ray::new(q.origin, q.target), p.traveled as i64);
+            q.exact_pos = [at[0] as i32, at[1] as i32];
+            q
+        };
+        let mut same = |d: &[i32; 2]| {
+            let mut q = aimed(*d);
+            d[0].abs().max(d[1].abs()) <= SPAN && flight.iter().all(|(goes, pos, left, tiles)| fly_on(&e.map, &mut q, &mut on) == *goes && on == *tiles && (!goes || q.pos == *pos && q.bounces_left == *left))
+        };
+        let near = (1..=SPAN).rev().flat_map(|k| {
+            let at = |v: i32, by: i32| if v.abs() == far { k * v.signum() } else { (v as f64 * k as f64 / far as f64).round() as i32 + by };
+            [0, 1, -1].map(|by| [at(x, by), at(y, by)])
+        });
+        let found = near.into_iter().find(|d| same(d));
+        if let Some(d) = found {
+            *p = aimed(d);
+        }
+    }
+}
+
 /// The number of this engine's world with the GPU, its window put there. None: the GPU cannot
 /// hold it.
 pub fn world(gpu: &mut LastGpu, all: &mut Windows, e: &'static Engine, win: &Window) -> Option<u32> {
@@ -1177,6 +1221,70 @@ mod tests {
     use super::*;
     use crate::onetick::{tests::{positions, turns}, Cache, Worth};
     use victris_gpu::lines::{Line, CPU, DONE, EVEN, HIT, MISS, SURE};
+
+    /// Shots aimed a thousand tiles away, and the nearer aims the GPU's table has for them.
+    #[test]
+    fn a_nearer_aim_is_the_same_shot() {
+        use victris_engine::step::{fired, fly_on};
+        let mut dice = 12345u64;
+        let mut next = |n: u64| {
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((dice >> 33) % n) as i32
+        };
+        let (mut near, mut far, mut ticks) = (0, 0, 0);
+        for name in victris_engine::shipped::MAP_NAMES {
+            let e = Engine::shipped(name);
+            let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+            for i in 0..60 {
+                let aim = match i {
+                    0 => [1001, -751],
+                    1 => [-751, -1001],
+                    2 => [-1001, -876],
+                    3 => [-1003, -251],
+                    _ => [next(2007) - 1003, next(2007) - 1003],
+                };
+                if aim[0].abs().max(aim[1].abs()) <= SPAN {
+                    continue;
+                }
+                for _ in 0..40 {
+                    let from = [next(e.map.w as u64), next(e.map.h as u64)];
+                    if e.map.is_wall(from) {
+                        continue;
+                    }
+                    let mut s = e.new_match(1);
+                    let mut p = fired(&e.rules, gun, from, aim).unwrap();
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    // (some have flown a while already)
+                    let ahead = next(4);
+                    if (0..ahead).any(|_| !fly_on(&e.map, &mut p, &mut a)) {
+                        continue;
+                    }
+                    s.projectiles[0] = p;
+                    s.n_projectiles = 1;
+                    let r = 3 + next(6);
+                    near_aims(&e, &mut s, r as u32);
+                    let mut q = s.projectiles[0];
+                    let far_off = |p: &victris_engine::state::Projectile| (p.target[0] - p.origin[0]).abs().max((p.target[1] - p.origin[1]).abs()) > SPAN;
+                    if far_off(&q) {
+                        far += 1;
+                        continue;
+                    }
+                    near += 1;
+                    for _ in 0..r {
+                        let on = [fly_on(&e.map, &mut p, &mut a), fly_on(&e.map, &mut q, &mut b)];
+                        assert_eq!((on[0], &a), (on[1], &b), "{name} {from:?} {aim:?}");
+                        if !on[0] {
+                            break;
+                        }
+                        assert_eq!((p.pos, p.bounces_left), (q.pos, q.bounces_left));
+                        ticks += 1;
+                    }
+                }
+            }
+        }
+        println!("{near} shots with a nearer aim, {far} with none; {ticks} ticks of flight the same");
+        assert!(near > 25 * far, "{near} {far}");
+    }
 
     /// A last tick with every shot there is: each body with every tile near where it can end as
     /// a target, one kept for each set of the other's bodies it takes something from.

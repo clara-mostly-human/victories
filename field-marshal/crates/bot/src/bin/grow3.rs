@@ -1383,6 +1383,53 @@ fn ordered(c: &mut Ctx, s: &State, seat: usize, whose: usize, r: u32) -> Vec<Raw
 
 /// One engine for all the games on one map under one set of rules: what an engine finds out
 /// about its map as it goes (who sees whom) then serves them all.
+/// A position from what `Engine::state_json` writes. Panics when it does not come out the same.
+fn state_of(e: &Engine, j: &serde_json::Value) -> State {
+    let int = |v: &serde_json::Value, k: &str| v[k].as_i64().unwrap_or_else(|| panic!("no {k} in {v}"));
+    let n = |v: &serde_json::Value, k: &str| int(v, k) as i32;
+    let at = |v: &serde_json::Value, k: &str| [0, 1].map(|i| v[k][i].as_i64().unwrap() as i32);
+    let attack = |v: &serde_json::Value| e.rules.attack_index(v["attack"].as_str().unwrap()).unwrap();
+    let list = |k: &str| j[k].as_array().unwrap();
+    let mut s = e.new_match(int(j, "seed"));
+    (s.tick, s.next_projectile_id, s.zone_radius, s.rng) = (n(j, "tick"), int(j, "next_projectile_id") as u32, n(&j["zone"], "radius"), j["rng"]["s"].as_str().unwrap().parse().unwrap());
+    for (f, v) in s.fighters.iter_mut().zip(list("fighters")) {
+        use victris_engine::state::FState;
+        (f.pos, f.hp, f.alive, f.invulnerable) = (at(v, "pos"), n(v, "hp"), v["alive"] == true, v["invulnerable"] == true);
+        f.state = [FState::Idle, FState::Dashing, FState::Recovering, FState::Stunned, FState::Dead].into_iter().find(|k| v["state"] == k.name()).unwrap();
+        (f.state_end, f.ticks_outside, f.damage_dealt) = (n(v, "state_end"), n(v, "ticks_outside"), n(v, "damage_dealt"));
+        f.power_until = v["buffs"]["power"].as_i64().map_or(victris_engine::state::NO_BUFF, |t| t as i32);
+        for (name, slot) in &e.rules.cooldown_keys {
+            use victris_engine::rules::CdSlot;
+            let c = n(&v["cooldowns"], name);
+            match slot {
+                CdSlot::Move => f.cd_move = c,
+                CdSlot::Dash => f.cd_dash = c,
+                CdSlot::Shout => f.cd_shout = c,
+                CdSlot::Attack(a) => f.cd_attack[*a as usize] = c,
+            }
+        }
+    }
+    s.n_projectiles = list("projectiles").len() as u8;
+    for (p, v) in s.projectiles.iter_mut().zip(list("projectiles")) {
+        (p.id, p.owner, p.attack) = (int(v, "id") as u32, n(v, "owner") as u8 - 1, attack(v));
+        (p.origin, p.target, p.pos, p.exact_pos) = (at(v, "origin"), at(v, "target"), at(v, "pos"), at(v, "exact_pos"));
+        (p.traveled, p.max_travel, p.speed, p.damage, p.bounces_left) = (n(v, "traveled"), n(v, "max_travel"), n(v, "speed"), n(v, "damage"), n(v, "bounces_left"));
+    }
+    s.n_areas = list("areas").len() as u8;
+    for (a, v) in s.areas.iter_mut().zip(list("areas")) {
+        (a.id, a.owner, a.attack) = (int(v, "id") as u32, n(v, "owner") as u8 - 1, attack(v));
+        (a.pos, a.origin) = (at(v, "pos"), at(v, "origin"));
+        (a.launched_tick, a.explodes_tick, a.radius, a.damage, a.slow) = (n(v, "launched_tick"), n(v, "explodes_tick"), n(v, "radius"), n(v, "damage"), n(v, "slow"));
+    }
+    for (p, v) in s.pads.iter_mut().zip(list("pickups")) {
+        (p.available, p.respawn_tick) = (v["available"] == true, n(v, "respawn_tick"));
+    }
+    let mut text = String::new();
+    e.state_json(&s, &mut text);
+    assert_eq!(&serde_json::from_str::<serde_json::Value>(&text).unwrap(), j, "the position does not come out the same");
+    s
+}
+
 fn kept_engine(e: &Engine) -> &'static Engine {
     static ALL: std::sync::Mutex<Vec<&'static Engine>> = std::sync::Mutex::new(Vec::new());
     let mut all = ALL.lock().unwrap();
@@ -4129,26 +4176,79 @@ fn main() {
         let path_of: HashMap<String, String> = files.iter().map(|f| (std::path::Path::new(f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), f.clone())).collect();
         jobs = order.iter().filter_map(|(g, t)| path_of.get(g).map(|p| (p.clone(), *t))).collect();
     }
+    // --positions MAP=FILE,...: positions written out one a line instead ("state" as the engine
+    // writes it, "us" the seat, "game"), every one of them, or those after --skip S, one in --each N
+    let mut given: Vec<(&'static Engine, serde_json::Value)> = Vec::new();
+    for one in opt("--positions").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        let (map, file) = one.split_once('=').expect("--positions MAP=FILE");
+        let e = kept_engine(&Engine::shipped(map));
+        let text = std::fs::read_to_string(file).expect("cannot read --positions");
+        given.extend(text.lines().skip(num("--skip", 0.0) as usize).step_by(num("--each", 1.0) as usize).map(|l| (e, serde_json::from_str(l).expect("a position"))));
+    }
+    if !given.is_empty() {
+        jobs = (0..given.len()).map(|k| (String::new(), k as i32)).collect();
+    }
     jobs.truncate(limit);
     let out = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&out_path).expect("cannot write --out"));
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Who takes which position: everyone from the front of the list, but for the solvers of
+    // `--beside`, which take from its back (the easy end, where the list is sorted so) and stop
+    // after `--beside-budget` seconds; the GPU's solver goes on with what they stopped at.
+    struct Queue {
+        front: usize,
+        back: usize,
+        given: Vec<usize>,
+        /// workers of the GPU's solver that have not seen the list empty yet
+        gpu: usize,
+    }
+    let queue = std::sync::Mutex::new(Queue { front: 0, back: jobs.len(), given: Vec::new(), gpu: 0 });
+    let beside_budget = num("--beside-budget", 1e9);
+    let with_mills = num("--mills", 0.0) > 0.0;
+    let begun = Instant::now();
     {
         #[cfg(feature = "gpu")]
         type Side<'a> = Wait<'a>;
         #[cfg(not(feature = "gpu"))]
         type Side<'a> = &'a ();
         let work = |side: Option<Side>| {
+            let (of_gpu, beside) = (with_mills && side.is_some(), with_mills && side.is_none());
+            if of_gpu {
+                queue.lock().unwrap().gpu += 1;
+            }
             loop {
-                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((path, tick)) = jobs.get(j) else { break };
-                let Ok(text) = std::fs::read_to_string(path) else { continue };
-                let Ok(r) = parse_replay(&text) else { continue };
-                if r.bots.len() < 2 {
-                    continue;
-                }
-                let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
-                let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let e = kept_engine(&r.engine);
+                let j = {
+                    let mut q = queue.lock().unwrap();
+                    let j = match if of_gpu { q.given.pop() } else { None } {
+                        Some(j) => Some(j),
+                        None if q.front == q.back => None,
+                        None if beside => {
+                            q.back -= 1;
+                            Some(q.back)
+                        }
+                        None => {
+                            q.front += 1;
+                            Some(q.front - 1)
+                        }
+                    };
+                    if j.is_none() && of_gpu {
+                        q.gpu -= 1;
+                    }
+                    j
+                };
+                let Some((path, tick)) = j.map(|j| &jobs[j]) else { break };
+                let mut found: Vec<(State, [RawTurn; 2])> = Vec::new();
+                let (e, x, stem, r) = if let Some((e, j)) = given.get(*tick as usize).filter(|_| path.is_empty()) {
+                    found.push((state_of(e, &j["state"]), [RawTurn::IDLE; 2]));
+                    (*e, j["us"].as_u64().unwrap() as usize, j["game"].as_str().unwrap_or("").to_string(), None)
+                } else {
+                    let Ok(text) = std::fs::read_to_string(path) else { continue };
+                    let Ok(r) = parse_replay(&text) else { continue };
+                    if r.bots.len() < 2 {
+                        continue;
+                    }
+                    let Some(x) = (0..2).find(|&x| named(&vs, &r.bots[1 - x])) else { continue };
+                    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    (kept_engine(&r.engine), x, stem, Some(r))
+                };
                 #[cfg(feature = "gpu")]
                 let link = pool.as_ref().and_then(|p| match p.world(e) {
                     Ok(world) => Some(GpuLink { pool: p, world, min: gpu_min }),
@@ -4169,13 +4269,12 @@ fn main() {
                 let rules = OneTick::new(e);
                 let win = Window::new(e);
                 let last = one_on.then_some(Last { rules: &rules, games: &games });
-                let mut s = e.new_match(r.seed);
+                let mut s = e.new_match(r.as_ref().map_or(0, |r| r.seed));
                 let apart = |s: &State| {
                     let (pa, pb) = (s.fighters[x].pos, s.fighters[1 - x].pos);
                     (pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs())
                 };
-                let mut found: Vec<(State, [RawTurn; 2])> = Vec::new();
-                for t in r.ticks.iter() {
+                for t in r.iter().flat_map(|r| r.ticks.iter()) {
                     if s.result.is_some() {
                         break;
                     }
@@ -4307,7 +4406,9 @@ fn main() {
                     }
                     continue;
                 }
+                let limit = std::cell::Cell::new(if beside { budget.min(beside_budget) } else { budget });
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
+                    let budget = limit.get();
                     let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, aside, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
                     let ends = last;
@@ -4516,9 +4617,19 @@ fn main() {
                     }
                     rows
                 };
-                let rows = run(full, max);
+                let mut rows = run(full, max);
+                if beside && beside_budget < budget && rows.iter().any(|r| r["stopped"] == true) {
+                    let mut q = queue.lock().unwrap();
+                    if q.gpu > 0 {
+                        q.given.push(j.unwrap_or(0));
+                        continue;
+                    }
+                    drop(q);
+                    limit.set(budget);
+                    rows = run(full, max);
+                }
                 let checked = if check > 0 && !full { Some(run(true, check)) } else { None };
-                let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked });
+                let line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "real_turn": marshal::session::turn_json(start.tick, &real, e), "rows": rows, "full": checked, "cpu": beside, "at": (begun.elapsed().as_secs_f64() * 10.0).round() / 10.0 });
                 // the text is made before the lock is taken and written in one go: formatted
                 // straight into the file, a line held up every other thread
                 let mut text = line.to_string();

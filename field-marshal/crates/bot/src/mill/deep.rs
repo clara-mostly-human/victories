@@ -928,6 +928,8 @@ impl<'a> Mill<'a> {
             }
             Step::Rest => {
                 self.n.rests += 1;
+                let w = &self.known[k as usize];
+                self.write_down(k, w.lo, w.hi);
                 // (a game of three ticks is quick to take up again: all under it is in the table)
                 let stays = q.d > 3;
                 self.kids[k as usize].top = [0, 1].map(|z| q.info[z].codes[*q.on[z].last().unwrap() as usize]);
