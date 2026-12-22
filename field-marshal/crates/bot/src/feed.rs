@@ -7,7 +7,9 @@
 //! feeders: threads that do nothing but pack it for the GPU, send it, and give the answers out.
 //! They can be put on the slow cores, so the fast ones only solve.
 //!
-//! The batches make themselves: while a feeder is away with one, the next one gathers.
+//! The batches make themselves: while a feeder is away with one, the next one gathers. And no
+//! solving thread waits while there is something to do: with nothing to go on with, it takes back
+//! what it handed in last and no feeder has fetched yet, and works that out itself.
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
@@ -95,10 +97,12 @@ pub struct Report {
     /// time the solving threads had nothing to go on with, and the feeders nothing to take
     pub idle_ms: f64,
     pub feeders_idle_ms: f64,
+    /// last ticks a solving thread took back
+    pub taken: u64,
 }
 
 /// Puts the calling thread in one of macOS's classes of work.
-fn class_of_work(class: u32) {
+pub fn class_of_work(class: u32) {
     #[cfg(target_os = "macos")]
     if class > 0 {
         extern "C" {
@@ -118,7 +122,7 @@ pub fn run(p: &Plan, turns: &(dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>) 
     let asked: Tray<VecDeque<Ask>> = Tray::new();
     let back: Vec<Tray<Vec<u32>>> = (0..p.solvers).map(|_| Tray::new()).collect();
     let gpus: Vec<LastGpu> = (0..p.feeders.max(1)).map(|_| LastGpu::open()).collect::<Result<_, _>>()?;
-    let (solves, idle, feeders_idle) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (solves, idle, feeders_idle, taken) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let trips = std::thread::scope(|scope| {
         let feeders: Vec<_> = gpus
             .into_iter()
@@ -179,7 +183,7 @@ pub fn run(p: &Plan, turns: &(dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>) 
             .collect();
         let solvers: Vec<_> = (0..p.solvers)
             .map(|who| {
-                let (asked, back, solves, idle) = (&asked, &back[who], &solves, &idle);
+                let (asked, back, solves, idle, taken) = (&asked, &back[who], &solves, &idle, &taken);
                 scope.spawn(move || {
                     class_of_work(p.solver_qos);
                     let out: RefCell<Vec<Ask>> = RefCell::new(Vec::new());
@@ -201,6 +205,19 @@ pub fn run(p: &Plan, turns: &(dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>) 
                                 if going == 0 {
                                     break;
                                 }
+                                drop(q);
+                                let mine = {
+                                    let mut a = asked.m.lock().unwrap();
+                                    let at = a.0.iter().rposition(|a| a.who == who as u32);
+                                    at.and_then(|i| a.0.remove(i))
+                                };
+                                if let Some(a) = mine {
+                                    // (its answer stays None: the solve works it out)
+                                    taken.fetch_add(1, Relaxed);
+                                    ready.push_back(a.which);
+                                    continue;
+                                }
+                                q = back.m.lock().unwrap();
                                 let t0 = Instant::now();
                                 while q.0.is_empty() {
                                     q = back.more.wait(q).unwrap();
@@ -252,9 +269,11 @@ pub fn run(p: &Plan, turns: &(dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>) 
             sum.back += t.back;
             sum.gpu_ms += t.gpu_ms;
             sum.pack_ms += t.pack_ms;
+            sum.sides += t.sides;
+            sum.sides_ms += t.sides_ms;
             sum.wait_ms += t.wait_ms;
         }
         sum
     });
-    Ok(Report { trips, solves: solves.into_inner(), idle_ms: idle.into_inner() as f64 / 1e6, feeders_idle_ms: feeders_idle.into_inner() as f64 / 1e6 })
+    Ok(Report { trips, solves: solves.into_inner(), idle_ms: idle.into_inner() as f64 / 1e6, feeders_idle_ms: feeders_idle.into_inner() as f64 / 1e6, taken: taken.into_inner() })
 }

@@ -166,8 +166,8 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // same buffers. The kernels are compiled once for all the queues that use them.
 
 #define NKERNELS 3
-#define NBUF2 15
-static inline int shared_buf2(int w) { return w < 4 || w == 5; }
+#define NBUF2 16
+static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 9; }
 
 @interface VLast : NSObject
 @property(strong) id<MTLDevice> dev;

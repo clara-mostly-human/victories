@@ -976,8 +976,70 @@ fn from_gpu(c: &mut Ctx, s: &State) -> Option<(i32, i32)> {
     // the time a solve stands still is not its own
     c.t0 += stood;
     c.n.fed += got.is_some() as u64;
+    if BENCH.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        let mut l = BENCHED.lock().unwrap();
+        if l.len() < BENCH.load(std::sync::atomic::Ordering::Relaxed) {
+            l.push((a.e, *s, c.x));
+        }
+    }
     got
 }
+/// --feed-bench N: the first N last ticks asked for are kept, and timed on their own at the end
+#[cfg(feature = "gpu")]
+static BENCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "gpu")]
+static BENCHED: std::sync::Mutex<Vec<(&'static Engine, State, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// What a last tick costs one CPU thread, and what it costs a feeder and the GPU, by the size of
+/// a trip, on the fast cores and on the slow ones.
+#[cfg(feature = "gpu")]
+fn feed_bench() {
+    use victris_gpu::last::{Game, LastGpu};
+    let all = std::mem::take(&mut *BENCHED.lock().unwrap());
+    let list = |e: &Engine, s: &State, seat: usize, l: &mut Vec<RawTurn>| turns(e, s, seat, 1, l);
+    for class in [21, 9] {
+        let all = &all;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                marshal::feed::class_of_work(class);
+                let n = all.len() as f64;
+                let mut want = Vec::with_capacity(all.len());
+                for pass in 0..2 {
+                    want.clear();
+                    let (mut lists, mut open, t0) = (0.0, 0, Instant::now());
+                    for (e, s, x) in all {
+                        let t1 = Instant::now();
+                        let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+                        list(e, s, *x, &mut ours);
+                        list(e, s, 1 - *x, &mut theirs);
+                        lists += t1.elapsed().as_secs_f64();
+                        let b = OneTick::new(e).play(s, *x, &mut ours, &mut theirs).bounds();
+                        open += (b.0 != b.1) as usize;
+                        want.push(b);
+                    }
+                    if pass == 1 {
+                        println!("class {class}: CPU {:.2} us a last tick, {:.2} of it the lists; {open} of {n} open", t0.elapsed().as_secs_f64() * 1e6 / n, lists * 1e6 / n);
+                    }
+                }
+                let mut gpu = LastGpu::open().expect("cannot open the GPU");
+                let games: Vec<Game> = all.iter().map(|(e, s, x)| Game { e, s, x: *x }).collect();
+                let mut out = Vec::new();
+                for size in [4096, 64, 256, 1024, 4096] {
+                    let was = gpu.trips;
+                    let (mut wrong, t0) = (0, Instant::now());
+                    for (part, w) in games.chunks(size).zip(want.chunks(size)) {
+                        gpu.play(part, &list, &mut out).unwrap();
+                        wrong += out.iter().zip(w).filter(|k| k.0.is_some_and(|o| o != *k.1)).count();
+                    }
+                    let (t, us) = (gpu.trips, |ms: f64| ms * 1e3 / n);
+                    println!("class {class}: trips of {size}: {:.2} us a last tick, feeder at work {:.2} ({:.2} on {} new sides), GPU at work {:.2}, waiting {:.2}; {wrong} wrong, {} sent back, {:.0} pairs and {:.0} turns each",
+                        t0.elapsed().as_secs_f64() * 1e6 / n, us(t.pack_ms - was.pack_ms), us(t.sides_ms - was.sides_ms), t.sides - was.sides, us(t.gpu_ms - was.gpu_ms), us(t.wait_ms - was.wait_ms), t.back - was.back, (t.pairs - was.pairs) as f64 / n, (t.turns - was.turns) as f64 / n);
+                }
+            });
+        });
+    }
+}
+
 #[cfg(not(feature = "gpu"))]
 fn from_gpu(c: &mut Ctx, _s: &State) -> Option<(i32, i32)> {
     c.aside.and(None)
@@ -3111,6 +3173,8 @@ fn main() {
         wait: std::time::Duration::from_micros(num("--feed-wait", 200.0) as u64),
         stack: num("--stack-kb", 2048.0) as usize * 1024,
     };
+    #[cfg(feature = "gpu")]
+    BENCH.store(num("--feed-bench", 0.0) as usize, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(feature = "gpu"))]
     if num("--feeders", 0.0) > 0.0 {
         panic!("--feeders needs grow3 built with --features gpu");
@@ -3365,7 +3429,7 @@ fn main() {
                         // --grade N: what the turns both really played give up, at the deepest
                         if grade > 0 && start.tick % grade == 0 && d == max && d > 1 && !full {
                             let us = gives_up(&mut c, &start, d, both[x], v);
-                            let mut o = Ctx { e, win: &win, x: 1 - x, full, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: link, last: ends, kill: Default::default(), near, depth: d };
+                            let mut o = Ctx { e, win: &win, x: 1 - x, full, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: link, aside, last: ends, kill: Default::default(), near, depth: d };
                             let w = value(&mut o, &start, d);
                             let them = if o.stop { None } else { gives_up(&mut o, &start, d, both[1 - x], w) };
                             // a real turn that does better than the best one is a turn the lists lack
@@ -3565,7 +3629,7 @@ fn main() {
                 let (t, wall) = (&r.trips, t0.elapsed().as_secs_f64());
                 eprintln!("{}", json!({
                     "feed": { "wall": wall, "trips": t.trips, "games": t.games, "per_trip": t.games as f64 / t.trips.max(1) as f64, "pairs": t.pairs, "turns": t.turns, "sent_back": t.back,
-                        "gpu_ms": t.gpu_ms, "gpu_busy": t.gpu_ms / 1e3 / wall, "pack_ms": t.pack_ms, "wait_ms": t.wait_ms, "feeders_idle_ms": r.feeders_idle_ms, "solvers_idle_ms": r.idle_ms, "solves": r.solves }
+                        "gpu_ms": t.gpu_ms, "gpu_busy": t.gpu_ms / 1e3 / wall, "pack_ms": t.pack_ms, "sides": t.sides, "sides_ms": t.sides_ms, "wait_ms": t.wait_ms, "feeders_idle_ms": r.feeders_idle_ms, "solvers_idle_ms": r.idle_ms, "taken_back": r.taken, "solves": r.solves }
                 }));
             }
         } else {
@@ -3575,6 +3639,10 @@ fn main() {
                 }
             });
         }
+    }
+    #[cfg(feature = "gpu")]
+    if BENCH.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        feed_bench();
     }
     let _ = order;
     #[cfg(feature = "gpu")]

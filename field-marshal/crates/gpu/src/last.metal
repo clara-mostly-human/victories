@@ -10,10 +10,13 @@
 // There is no limit on the shots a body may have. Up to 64 bodies a side (a bit each).
 
 struct GGame {
-    uint world_x;  // which map and rules, and our seat in bit 8
-    uint ends;     // where this game's pairs of bodies start (ours by row)
-    uint bodies;   // where its bodies start: ours, then theirs
-    uint nb[2];    // bodies: ours, theirs
+    uint world_x;   // which map and rules, and our seat in bit 8
+    uint ends;      // where this game's pairs of bodies start (ours by row)
+    uint any;       // where its bodies' masks start: ours, then theirs
+    uint nb[2];     // bodies: ours, theirs
+    uint bodies[2]; // where each side's bodies and turns are: a list many games share
+    uint turns[2];
+    uint first[2];  // the threads of its turns start here
 };
 struct GBody {
     uint code;     // the turn (`RawTurn::pack`)
@@ -21,7 +24,6 @@ struct GBody {
     ushort dash;
 };
 struct GTurn {
-    uint game;     // side in bit 31: 0 ours, 1 theirs
     ushort body;
     short shot;    // which attack, -1 none
     short ax, ay;  // the tile it is aimed at
@@ -36,9 +38,9 @@ struct GBounds {
     atomic_uint flags;
     uint pad;
 };
-static_assert(sizeof(GGame) == 20, "GGame");
+static_assert(sizeof(GGame) == 44, "GGame");
 static_assert(sizeof(GBody) == 8, "GBody");
-static_assert(sizeof(GTurn) == 12, "GTurn");
+static_assert(sizeof(GTurn) == 8, "GTurn");
 static_assert(sizeof(GEnd) == 12, "GEnd");
 static_assert(sizeof(GBounds) == 16, "GBounds");
 
@@ -61,8 +63,8 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
     uint at = gid - q.ends;
     uint a = at / q.nb[1], b = at % q.nb[1];
     uint t[2];
-    t[x] = bodies[q.bodies + a].code;
-    t[1 - x] = bodies[q.bodies + q.nb[0] + b].code;
+    t[x] = bodies[q.bodies[0] + a].code;
+    t[1 - x] = bodies[q.bodies[1] + b].code;
     Ctx c;
     c.R = &worlds[q.world_x & 127];
     c.walls = walls;
@@ -136,17 +138,19 @@ kernel void last_shots(constant GRules* worlds [[buffer(0)]],
                        device uint2* hits [[buffer(12)]],
                        device atomic_uint* any [[buffer(13)]],
                        device GBounds* bounds [[buffer(14)]],
+                       device const uint* turn_game [[buffer(15)]],
                        uint gid [[thread_position_in_grid]]) {
-    device const GTurn& t = turns[gid];
+    // (whose turn it is in bit 31: 0 ours, 1 theirs)
+    uint g = turn_game[gid] & 0x7FFFFFFF, z = turn_game[gid] >> 31;
+    device const GGame& q = games[g];
+    device const GTurn& t = turns[q.turns[z] + gid - q.first[z]];
     if (t.shot < 0) {
         hits[gid] = uint2(0);
         return;
     }
-    uint g = t.game & 0x7FFFFFFF, z = t.game >> 31;
-    device const GGame& q = games[g];
     constant GRules& R = worlds[q.world_x & 127];
-    device const GBody* mine = bodies + q.bodies + (z == 0 ? 0 : q.nb[0]);
-    device const GBody* other = bodies + q.bodies + (z == 0 ? q.nb[0] : 0);
+    device const GBody* mine = bodies + q.bodies[z];
+    device const GBody* other = bodies + q.bodies[1 - z];
     uint own = t.body, bare = mine[own].bare, n = q.nb[1 - z];
     int off = R.sweep_off[t.shot], reach = imax_(R.atk_speed[t.shot], 1) + 1;
     uint2 mask = uint2(0);
@@ -178,7 +182,7 @@ kernel void last_shots(constant GRules* worlds [[buffer(0)]],
         }
     }
     hits[gid] = mask;
-    uint at = 2 * (q.bodies + (z == 0 ? 0 : q.nb[0]) + own);
+    uint at = 2 * (q.any + (z == 0 ? 0 : q.nb[0]) + own);
     if (mask.x) atomic_fetch_or_explicit(&any[at], mask.x, memory_order_relaxed);
     if (mask.y) atomic_fetch_or_explicit(&any[at + 1], mask.y, memory_order_relaxed);
 }
@@ -190,13 +194,14 @@ kernel void last_bounds(constant GRules* worlds [[buffer(0)]],
                         device const uint2* hits [[buffer(12)]],
                         device const uint2* any [[buffer(13)]],
                         device GBounds* bounds [[buffer(14)]],
+                        device const uint* turn_game [[buffer(15)]],
                         uint gid [[thread_position_in_grid]]) {
-    device const GTurn& t = turns[gid];
+    uint g = turn_game[gid] & 0x7FFFFFFF, z = turn_game[gid] >> 31;
+    device const GGame& q = games[g];
+    device const GTurn& t = turns[q.turns[z] + gid - q.first[z]];
     uint2 mask = hits[gid];
     // (a shot that hits nobody is the turn without it)
     if (t.shot >= 0 && mask.x == 0 && mask.y == 0) return;
-    uint g = t.game & 0x7FFFFFFF, z = t.game >> 31;
-    device const GGame& q = games[g];
     constant GRules& R = worlds[q.world_x & 127];
     int gun = R.gun;
     int hurt[2] = {0, 0};
@@ -205,7 +210,7 @@ kernel void last_bounds(constant GRules* worlds [[buffer(0)]],
         hurt[1] = shot_damage(R, gun, true);
     }
     uint own = t.body, n = q.nb[1 - z];
-    device const uint2* back = any + q.bodies + (z == 0 ? q.nb[0] : 0);
+    device const uint2* back = any + q.any + (z == 0 ? q.nb[0] : 0);
     int worst = 0x7FFFFFFF;
     for (uint o = 0; o < n; o++) {
         device const GEnd& end = ends[pair_at(q, z, own, o)];
