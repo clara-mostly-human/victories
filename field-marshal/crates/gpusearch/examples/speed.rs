@@ -119,7 +119,8 @@ fn main() {
         f.least = set[2];
         f.together(set[4] as u32, set[5] as u32);
         // (this also forgets the boards kept so far: the way before went through the same positions)
-        while !f.chip.back() {
+        f.forget();
+        while !f.recover() {
             std::thread::sleep(Duration::from_millis(1));
         }
         f.chip.look_up(set[3] > 0.0);

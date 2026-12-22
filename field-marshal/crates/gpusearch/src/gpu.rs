@@ -1,6 +1,6 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
-use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
+use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, HOLLOW, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
@@ -22,6 +22,8 @@ extern "C" {
     fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
     fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
+    fn gm_why(g: *mut c_void, did: u32, of: u32);
+    fn gm_anew(g: *mut c_void) -> i32;
     fn gm_out(g: *mut c_void) -> i32;
     fn gm_worked(g: *mut c_void) -> f64;
     fn gm_close(g: *mut c_void);
@@ -46,14 +48,16 @@ const STEPS: usize = 6;
 const TILE: u32 = 16;
 
 /// How many views of a batch are new to the network and how many it knows, with the batch's number
-/// (0: every view goes through the network and nothing is kept). `GFresh` in `net.metal`.
+/// (0: every view goes through the network and nothing is kept), and how many are done. `GFresh` in
+/// `net.metal`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct GFresh {
     now: u32,
     new: u32,
     had: u32,
-    spare: u32,
+    /// views whose list of turns the GPU has written, its last step
+    lists: u32,
 }
 /// A board the network was asked about. `GKnown` in `net.metal`.
 #[repr(C)]
@@ -235,6 +239,10 @@ pub struct Metal {
     names: bool,
     /// batches handed over
     handed: u32,
+    /// positions of the batch that each place had last
+    asked: [u32; SLOTS],
+    /// a batch broke, or came back undone: new queues are made before the next search
+    broke: bool,
     /// views the network was spared, and all of them, since `spared` was last asked
     spared: (u64, u64),
     /// when the last batch came back
@@ -265,7 +273,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, spared: (0, 0), maps, last: Instant::now(), silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), maps, last: Instant::now(), silent: None };
         // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
         let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
         for map in 0..m.maps.len() {
@@ -285,6 +293,9 @@ impl Metal {
                 m.hand_over(0, 1);
                 if unsafe { gm_poll(m.maps[map].g.0, FIRST, FIRST) } != 1 {
                     return Err(format!("the GPU gave no first answer in {FIRST} s"));
+                }
+                if !m.whole(0) {
+                    return Err("the GPU did not do its first batch".into());
                 }
                 worst = worst.max(t.elapsed().as_secs_f64());
             }
@@ -328,8 +339,20 @@ impl Metal {
     fn hand_over(&mut self, slot: usize, n: usize) {
         self.handed = self.handed.wrapping_add(1).max(1);
         self.maps[self.now].fresh[slot] = GFresh { now: if self.known.is_some() && self.look_up { self.handed } else { 0 }, ..GFresh::default() };
-        let c = self.steps(slot, n);
+        self.asked[slot] = n as u32;
+        let c = self.steps(slot, if HOLLOW.load(Relaxed) { 0 } else { n });
         unsafe { gm_go(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, slot as i32) }
+    }
+    /// Whether the GPU has done the batch of place `slot`, which is back. Metal's word that it is done
+    /// is not all there is to it: an answer that was never written looks like one, the place's last.
+    fn whole(&mut self, slot: usize) -> bool {
+        let m = &self.maps[self.now];
+        let (did, of) = (m.fresh[slot].lists, 2 * self.asked[slot]);
+        if did != of {
+            self.broke = true;
+            unsafe { gm_why(m.g.0, did, of) };
+        }
+        did == of
     }
     /// For measuring: the steps `which` for the `n` positions in place 0, `times` times over in one
     /// hand-over, with nothing else out. The seconds the GPU worked. (Lists pile up: `clear` first.)
@@ -404,8 +427,12 @@ impl Chip for Metal {
             }
         };
         match r {
-            r if r < 0 => Err(Lost),
+            r if r < 0 => {
+                self.broke |= r == -1;
+                Err(Lost)
+            }
             0 => Ok(false),
+            _ if !self.whole(slot) => Err(Lost),
             _ => {
                 self.last = Instant::now();
                 let f = self.maps[self.now].fresh[slot];
@@ -421,6 +448,9 @@ impl Chip for Metal {
                 gm_ready(m.g.0);
                 gm_beat(m.g.0, STEPS as i32)
             };
+            if late < 0.0 {
+                unsafe { gm_anew(m.g.0) };
+            }
             if late > 0.02 {
                 eprintln!("gpu search: the GPU's memory was not at hand and took {:.0} ms while nothing was searched", late * 1e3);
             }
@@ -445,6 +475,10 @@ impl Chip for Metal {
     }
     fn back(&mut self) -> bool {
         let all = !self.is_silent() && unsafe { gm_out(self.maps[self.now].g.0) == 0 };
+        if all && std::mem::take(&mut self.broke) {
+            let new = self.maps.iter().filter(|m| unsafe { gm_anew(m.g.0) == 1 }).count();
+            eprintln!("gpu search: a batch broke; {new} of {} maps have new queues", self.maps.len());
+        }
         if let Some(k) = self.known.as_mut().filter(|_| all) {
             // (a batch that broke may have left a board half written)
             k.fill(GKnown::default());

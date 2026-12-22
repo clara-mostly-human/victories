@@ -45,6 +45,7 @@ typedef struct {
     size_t stride[30];                            // the bytes from one place's part of it to the next's
     NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
     int places[PLACES];                           // theirs
+    id<MTLCommandBuffer> seen;                    // the last one that came back
     NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked, nil until it is (a search never does)
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
@@ -341,11 +342,16 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
 }
 // To be called now and then while nothing else is asked of the GPU: next to no work, but it needs all the buffers at hand, as
 // the batches do. It is not waited for. Returns how long the last one took to come to the GPU, in seconds, 0 when it still is
-// not there.
+// not there, -1 when it broke.
 double gm_beat(void* p, int kernel) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
         if (g->beat && g->beat.status < MTLCommandBufferStatusCompleted) return 0;
+        if (g->beat.status == MTLCommandBufferStatusError) {
+            fprintf(stderr, "gpu search: %s\n", g->beat.error.description.UTF8String);
+            g->beat = nil;
+            return -1;
+        }
         double took = g->beat ? g->beat.GPUStartTime - g->beaten : 0;
         g->beaten = now();
         g->beat = [g->beside commandBufferWithUnretainedReferences];
@@ -378,8 +384,48 @@ static int back(Search* g) {
         fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
         return -1;
     }
+    g->seen = cb;
     [g->past addObject:cb];
     return 1;
+}
+// The last one that came back has `did` of its `of` lists: what Metal says of it, on stderr. (Its event may be seen before its
+// state says how it ended.)
+void gm_why(void* p, unsigned did, unsigned of) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = g->seen;
+        for (double from = now(); cb.status < MTLCommandBufferStatusCompleted && now() < from + 5e-3;) __asm__ volatile("yield");
+        fprintf(stderr, "gpu search: a batch came back with %u of its %u lists: state %ld, %.0f us of work, %s\n", did, of, (long)cb.status,
+                (cb.GPUEndTime - cb.GPUStartTime) * 1e6, cb.error ? cb.error.description.UTF8String : "no error");
+    }
+}
+// New queues after one that broke, in case Metal takes no more work from the old ones (its error for that: "ignored for causing
+// prior errors"). 0: something is still out, or there are none.
+int gm_anew(void* p) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        if (out(g)) return 0;
+        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue];
+        if (!queue || !beside) return 0;
+        [queue addResidencySet:g->set];
+        [beside addResidencySet:g->set];
+        [g->set requestResidency];
+        if (g->ahead) {  // (none is left waiting in the old one, and none is written down meanwhile)
+            os_unfair_lock_lock(&g->voice);
+            os_unfair_lock_lock(&g->pen);
+            let_go(g);
+            id<MTLCommandBuffer> last = g->ring[atomic_load(&g->made) % RING];
+            for (double from = now(); last.status < MTLCommandBufferStatusCompleted && last && now() < from + 0.02;) __asm__ volatile("yield");
+            g->queue = queue;
+            os_unfair_lock_unlock(&g->pen);
+            os_unfair_lock_unlock(&g->voice);
+        } else {
+            g->queue = queue;
+        }
+        g->beside = beside;
+        g->beat = nil;
+        return 1;
+    }
 }
 // 1 when the oldest hand-over still out is done (it is out no longer then), 0 when not yet or when none is out, -1 when it
 // broke, -2 when it was not done within `wait` seconds, or within `cold` while it is not with the GPU yet. It spins for that
@@ -389,6 +435,7 @@ int gm_poll(void* p, double wait, double cold) {
     if (!out(g)) return 0;
     if (g->ahead && !g->past) {  // (the usual case, and the cheapest look)
         if (g->done[g->mine[0] % 4].signaledValue >= g->mine[0]) {
+            g->seen = g->ring[g->mine[0] % RING];
             taken(g);
             return 1;
         }

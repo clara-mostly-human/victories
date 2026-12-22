@@ -251,6 +251,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
 }
 
+/// For tests: while it is set the GPU gets batches with nothing to do, and says at once that they are done.
+pub static HOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The GPU, for the maps of `maps`, with batches of up to `size` positions, side by side or one after
 /// another. Err: this machine or this build cannot, in words. `silent`, for tests: while it is set no
 /// batch comes back in time.
@@ -420,6 +423,12 @@ impl<C: Chip> Flow<C> {
         }
         !self.lost
     }
+    /// The search ends as after a loss, whatever is out, and the boards that were kept are forgotten:
+    /// `recover` until it can be used, then `plant`. (`Chip::back` by itself would take batches from
+    /// the GPU's list that this one goes on waiting for.)
+    pub fn forget(&mut self) {
+        self.lost = true;
+    }
 
     fn hand_over(&mut self) -> bool {
         let slot = self.next;
@@ -487,6 +496,7 @@ impl<C: Chip> Flow<C> {
     }
     /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
     pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
+        (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
         if self.lost {
             return Err(Not::Lost);
         }
@@ -504,7 +514,6 @@ impl<C: Chip> Flow<C> {
         self.chip.tree().1[0] = p;
         self.chip.clear();
         unsafe { gs_flow_plant(self.f) };
-        (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
         self.hand_over();
         if !self.done_by(until)? {
             return Err(Not::Late);
