@@ -164,7 +164,8 @@ pub trait Chip {
     /// than a batch ever should, and was waited for as long as that.
     fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost>;
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]);
-    /// After a loss: whether nothing is out any more, so that the store may be used again.
+    /// After a loss: whether nothing is out any more, so that the store may be used again. The boards kept from before
+    /// (`FlowHow::known`) are forgotten then.
     fn back(&mut self) -> bool;
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}

@@ -69,6 +69,10 @@ fn main() {
         f.ahead_of(set[0] as u32);
         f.under_way(set[1] as u32);
         f.least = set[2];
+        // (this also forgets the boards kept so far: the way before went through the same positions)
+        while !f.chip.back() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         f.chip.look_up(set[3] > 0.0);
         f.chip.spared();
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
