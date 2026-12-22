@@ -410,7 +410,10 @@ impl<'a> OneTick<'a> {
     }
 
     /// Everything the game of one tick depends on when nothing is in the air, but for the hp.
-    pub fn slab_key(&self, s: &State, x: usize) -> u128 {
+    /// `lists`: of each fighter a digest of its turns, which say all that its timers and its
+    /// state can (two that differ only in a weapon that reaches nobody have one list), and how
+    /// far it can be from where it is by the end of the tick, pushed or not.
+    pub fn slab_key(&self, s: &State, x: usize, lists: [(u64, i32); 2]) -> u128 {
         let e = self.e;
         let mut h = (0x9E37_79B9_7F4A_7C15u64, e as *const Engine as u64);
         let mut add = |v: i64| {
@@ -419,26 +422,26 @@ impl<'a> OneTick<'a> {
         };
         for i in [x, 1 - x] {
             let f = &s.fighters[i];
-            add(f.pos[0] as i64 | (f.pos[1] as i64) << 16 | (f.state as i64) << 32 | ((f.state_end - s.tick).clamp(-2, 3) as i64 & 15) << 40 | (f.invulnerable as i64) << 48 | (f.alive as i64) << 49);
-            let ready = |v: i32| (v <= 0) as i64;
-            let mut r = ready(f.cd_move) | ready(f.cd_dash) << 1;
-            for (n, v) in f.cd_attack[..e.rules.attacks.len()].iter().enumerate() {
-                r |= ready(*v) << (2 + n);
-            }
+            add(f.pos[0] as i64 | (f.pos[1] as i64) << 16 | (f.invulnerable as i64) << 48 | (f.alive as i64) << 49);
             let power = if f.power_until == NO_BUFF { 7 } else { (f.power_until - s.tick).clamp(-2, 2) as i64 & 7 };
             // (the zone where it can get out of it, and what being outside costs by now)
-            let out = cheb(f.pos, e.map.center) + 2 * NEAR > s.zone_radius;
+            let out = cheb(f.pos, e.map.center) + lists[i].1 > s.zone_radius;
+            add(lists[i].0 as i64);
             add(self.slab_hp(s, i) as i64);
-            add(r | power << 16 | (if out { s.zone_radius as i64 + 1 } else { 0 }) << 24 | (if out { f.ticks_outside as i64 + 1 } else { 0 }) << 40);
+            add(power << 16 | (if out { s.zone_radius as i64 + 1 } else { 0 }) << 24 | (if out { f.ticks_outside as i64 + 1 } else { 0 }) << 40);
         }
         if e.rules.pickups.is_some() {
             for (n, (p, q)) in e.map.pads.iter().zip(&s.pads).enumerate() {
-                if q.available && s.fighters.iter().any(|f| cheb(f.pos, p.pos) <= 2 * NEAR) {
+                if q.available && s.fighters.iter().zip(&lists).any(|(f, l)| cheb(f.pos, p.pos) <= l.1) {
                     add(1000 + n as i64);
                 }
             }
         }
         for a in s.areas().iter().filter(|a| a.explodes_tick == s.tick) {
+            let them = 1 - a.owner as usize;
+            if cheb(a.pos, s.fighters[them].pos) > a.radius + lists[them].1 {
+                continue;
+            }
             let v = a.pos[0] as i64 | (a.pos[1] as i64) << 8 | (a.radius as i64) << 16 | (a.damage as i64) << 24 | ((a.owner as usize == x) as i64) << 40 | 1 << 41;
             add(v);
         }
@@ -485,19 +488,35 @@ impl<'a> OneTick<'a> {
         for (l, end) in loses.iter_mut().zip(&t.ends) {
             *l += (hp[0] - end.hp[0]) as i16;
         }
-        let mut rows: Vec<(u16, Vec<i16>)> = Vec::new();
+        let (mut rows, mut lost): (Vec<u16>, Vec<i16>) = (Vec::with_capacity(na), Vec::with_capacity(na * nb));
+        let mut row = vec![0i16; nb];
         for (i, a) in t.of[0].iter().enumerate() {
-            let row: Vec<i16> = (0..nb).map(|b| (hp[1] - t.ends[a * nb + b].hp[1] + t.takes[0][i * nb + b]) as i16).collect();
-            let under = |p: &(u16, Vec<i16>), q: &[i16]| p.0 == *a as u16 && p.1.iter().zip(q).all(|(p, q)| p <= q);
-            if rows.iter().any(|r| r.0 == *a as u16 && r.1.iter().zip(&row).all(|(r, q)| r >= q)) {
+            for (b, v) in row.iter_mut().enumerate() {
+                *v = (hp[1] - t.ends[a * nb + b].hp[1] + t.takes[0][i * nb + b]) as i16;
+            }
+            let a = *a as u16;
+            if rows.iter().zip(lost.chunks_exact(nb)).any(|(r, l)| *r == a && l.iter().zip(&row).all(|(r, q)| r >= q)) {
                 continue;
             }
-            rows.retain(|r| !under(r, &row));
-            rows.push((*a as u16, row));
+            // (those no better than it anywhere go)
+            let mut kept = 0;
+            for k in 0..rows.len() {
+                if rows[k] == a && lost[k * nb..(k + 1) * nb].iter().zip(&row).all(|(p, q)| p <= q) {
+                    continue;
+                }
+                if kept < k {
+                    rows[kept] = rows[k];
+                    lost.copy_within(k * nb..(k + 1) * nb, kept * nb);
+                }
+                kept += 1;
+            }
+            rows.truncate(kept);
+            lost.truncate(kept * nb);
+            rows.push(a);
+            lost.extend_from_slice(&row);
         }
         let all = [0, 1].map(|z| at[z].iter().filter(|v| **v != NO).fold(0u128, |a, v| a | 1 << v));
-        let lost = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
-        Slab { at, powered: power, bodies: [na, nb], all, loses, rows: rows.iter().map(|r| r.0).collect(), lost, bad }
+        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, lost, bad }
     }
 }
 
