@@ -166,6 +166,17 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
         assert_eq!(f.ponder(0, &RawTurn::IDLE, 10, None, 2), Err(Lost));
         silent.store(false, Relaxed);
         assert!(f.recover());
+        // with little time left it gives up on a new tree's first answer, and what still comes of it does no harm
+        silent.store(true, Relaxed);
+        for _ in 0..2 {
+            let by = Instant::now() + Duration::from_millis(10);
+            assert_eq!(f.plant_by(m, &s, &cfg, Some(by)), Err(Not::Late));
+            assert!(by.elapsed() < late(35) && !f.lost());
+        }
+        silent.store(false, Relaxed);
+        f.plant(m, &s, &cfg).unwrap();
+        assert_eq!(f.run(1000, None, 2, None), Ok(1000));
+        assert_eq!(f.root().map(|l| counts(&l)), alone[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
     }
 }
 

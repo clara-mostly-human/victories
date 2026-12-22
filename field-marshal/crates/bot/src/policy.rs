@@ -3675,6 +3675,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     let (mut done, mut spent) = (0u32, 0.0f32);
     // everything but the tree on the GPU
     let mut flow = if flow_on(pb) && pb.tree_pv_gpu_guess { crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, None) } else { None };
+    if let Some(f) = flow.as_mut().filter(|_| pb.tree_iters == 0) {
+        f.by = Some(started + std::time::Duration::from_millis(deadline));
+    }
     // the big network on the GPU, when this map has one and the GPU is well
     let mut seat = if flow.is_some() || pb.tree_pv_known || !pb.tree_pv_model_dir.is_empty() || !pb.tree_pv_gpu_guess { None } else { crate::gpu::seat(&pb.tree_pv_gpu_dir, &e.map.name) };
     let mut note = if flow.is_some() { "pv-gpu-flow-guess" } else if seat.is_some() { "pv-gpu-guess" } else { "pv-guess" };
@@ -3688,7 +3691,15 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             blind_tiles[me][i] = Some(p.0.pos);
         }
     }
+    // for each search on the GPU: ms since the turn came at its start, its end, and when it ended
+    let mut times: Vec<[u64; 3]> = Vec::new();
     for (o, w) in places.iter() {
+        // A search on the GPU may end some ms after its time, waiting for the last answers. When that has used up
+        // the move's time, the guesses left, which have the smallest weights, are not searched: each would take its
+        // first batch, 3 ms and such a wait on top.
+        if flow.is_some() && done > 0 && pb.tree_iters == 0 && started.elapsed().as_millis() as u64 + 5 > deadline {
+            break;
+        }
         let weight = w / sum;
         let mut root = *s;
         // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
@@ -3701,10 +3712,13 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
-            let left = until.saturating_sub(started.elapsed().as_millis() as u64).max(3);
+            let from = started.elapsed().as_millis() as u64;
+            let left = until.saturating_sub(from).max(3);
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
+            times.push([from, from + left, 0]);
             match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end) {
                 Ok(f) if f.stamp.is_some() => found = Some(f),
+                Err(crate::gpuflow::Nothing::Late) if done > 0 => break,
                 other => {
                     // the rest of the guesses, and this one if it found nothing, as without the setting: on
                     // the processor when the GPU went quiet
@@ -3718,6 +3732,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             }
         }
         let (r, gained, value, lines) = if let Some(f) = found {
+            if let Some(t) = times.last_mut() {
+                t[2] = started.elapsed().as_millis() as u64;
+            }
             (f.root, f.earned, f.value, f.lines)
         } else {
             let search_with = |net: &'static victris_engine::pvnet::PvNet| {
@@ -3797,6 +3814,14 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             first = Some((root, [wide(0), wide(1)], value as f64));
         }
         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
+    }
+    let took = started.elapsed().as_millis() as u64;
+    if !times.is_empty() && pb.tree_iters == 0 && took > deadline + 15 {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 100 {
+            eprintln!("gpu search: tick {} over {} guesses took {took} ms of {deadline}; the guesses from {begun} on, each search's start, time and end: {times:?}", s.tick, places.len());
+        }
     }
     let (mut turn, _, mut q) = pooled.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).copied()?;
     if pb.tree_pv_blind_shots {
