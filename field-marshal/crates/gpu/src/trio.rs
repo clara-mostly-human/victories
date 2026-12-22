@@ -29,6 +29,9 @@ const T_DONE: i32 = 79;
 const T_NEEDS: i32 = 80;
 const T_OF: i32 = 81;
 const T_WHYS: i32 = 91;
+/// the tiles shots cross in three ticks, by where they are fired from and at (`misses3`)
+const T_PATHS: i32 = 92;
+const PATH_BITS: usize = 19;
 
 const TURNS: usize = 32;
 const PAGES: usize = 12;
@@ -212,6 +215,7 @@ impl LastGpu {
         self.buf_of::<u32>(0, T_FLIGHT, 1 << FLIGHT_BITS).fill(0);
         self.buf_of::<[u64; 4]>(0, T_BOUNDS, 1 << BOUND_BITS).fill([1; 4]);
         self.buf_of::<[u64; 4]>(0, T_LISTS, 1 << LIST_BITS).fill([0; 4]);
+        self.buf_of::<[u64; 4]>(0, T_PATHS, 1 << PATH_BITS).fill([0; 4]);
         self.twos_room();
     }
 
@@ -301,7 +305,7 @@ impl LastGpu {
         runs.extend([kernel("trio_count"), told(57)]);
         runs.extend(places(&[(9, T_OUT)]));
         runs.extend([kernel("trio_ready"), 1]);
-        runs.extend(places(&[(6, T_DONE), (10, T_ASKS), (13, D_WHYS), (14, T_WHYS), (18, T_TRIOS), (19, T_KIDS), (23, T_POOL), (24, B_LEGS)]));
+        runs.extend(places(&[(6, T_DONE), (10, T_ASKS), (12, T_PATHS), (13, D_WHYS), (14, T_WHYS), (18, T_TRIOS), (19, T_KIDS), (23, T_POOL), (24, B_LEGS)]));
         runs.extend([kernel("trio_pass"), told(77), kernel("trio_wanted"), 1]);
         runs.extend(places(&[(24, T_SPARE)]));
         runs.extend([kernel("trio_free"), told(69)]);

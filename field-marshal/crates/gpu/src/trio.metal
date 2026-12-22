@@ -9,7 +9,7 @@
 // of turns the GPU does not have.
 
 constant int TK = DS;          // turns in play, a side
-constant uint UNS = 1024;      // turns left out that may do better, kept in a look
+constant uint UNS = 768;      // turns left out that may do better, kept in a look
 constant uint JOBS = 512;      // parts of lines asked for in a look
 constant uint HELD = 64;       // bodies of a side
 
@@ -302,6 +302,8 @@ constant uint WB = 18, WJ = 8;   // moves with shots, and turns of the other's m
 struct TRoom {
     ulong on[WB][WJ][2];    // by move and turn of the other: the tiles its answer rests on
     float2 bound[WB][WJ];   // and what it comes to at most
+    float2 one_more[WB][WJ];    // and with a hit more
+    uint who[WB][WJ];   // `who3`
     atomic_uint want[32 * 6], want_g[32];   // shots and groups to ask for, a bit each
     uint need[1024];    // the shots of a group that touch such tiles
     uchar open[HELD];   // a body not settled yet
@@ -316,6 +318,7 @@ struct TRoom {
     float2 mo[2][TK];
 };
 // What it looks at.
+constant uint PATH_BITS = 19;   // the table of the tiles that shots cross (`trio_room`)
 struct TSee {
     device GTrio& t;
     device const GNode& q;
@@ -329,6 +332,7 @@ struct TSee {
     uint id;
     device const GWhy* whys;
     device const uchar* legs;
+    device ulong4* paths;
     thread Ctx& c;
 };
 
@@ -403,33 +407,49 @@ inline void tiles3(thread const TSee& w, uint z, uint l, uint b, bool shots, thr
     dd g = dd_of((float)k.g);
     most = z == 0 ? dd_add(g, dd2(y.hi)) : dd_neg(dd_add(g, dd2(y.lo)));
 }
-// Does shot `code` of side z touch none of them, nor the other fighter in this tick? (Then it comes to
-// no more than its move alone.)
-inline bool misses3(thread const TSee& w, uint z, uint l, uint b, uint code, ulong on0, ulong on1) {
-    if ((on0 & on1) == ~0UL) return false;
-    uint o = 1 - z;
-    device const GKid& k = w.kids[cell3(w.t, w.cells, o, l, b).y];
-    uint me = z == 0 ? k.at : k.at >> 16, it = z == 0 ? k.at >> 16 : k.at, a = code >> 8;
-    int mx = (int)(me & 255), my = (int)((me >> 8) & 255), ux = (int)(it & 255), uy = (int)((it >> 8) & 255);
-    bool runs = ((w.codes[w.q.codes[o] + w.t.on[o][l]] >> 4) & 15) >= 2;
-    uint gun = (a >> 3) & 7;
-    Fl f = Fl{mx, my, (int)((a >> 6) & 255) - 64 - mx, (int)((a >> 14) & 255) - 64 - my, 0, w.c.R->atk_bounces[gun]};
-    if (f.dx == 0 && f.dy == 0) return true;
-    if (w.c.R->atk_range[gun] >= 0) return false;
+// The tiles a shot of side z crosses in each tick, by 8, when it is fired from `me` (x and y, a byte each). Not known:
+// all of them. (Kept by where it is fired from and at, for all the games.)
+inline ulong3 path3(thread const TSee& w, uint me, uint code) {
+    uint a = code >> 8, gun = (a >> 3) & 7;
+    int mx = (int)(me & 255), my = (int)((me >> 8) & 255);
+    int dx = (int)((a >> 6) & 255) - 64 - mx, dy = (int)((a >> 14) & 255) - 64 - my;
+    if (dx == 0 && dy == 0) return ulong3(0);
+    if (w.c.R->atk_range[gun] >= 0) return ulong3(~0UL);
+    ulong key = (ulong)a | (ulong)me << 24 | (ulong)(w.q.world_x & 127) << 40 | 1UL << 47;
+    device ulong4& kept = w.paths[(key * 0x9E3779B97F4A7C15UL) >> (64 - PATH_BITS)];
+    ulong4 e = kept;
+    ulong3 on = e.xyz;
+    if ((e.w ^ on.x ^ rotl(on.y, 21) ^ rotl(on.z, 42)) == key) return on;
+    Fl f = Fl{mx, my, dx, dy, 0, w.c.R->atk_bounces[gun]};
     Win W;
     W.legs = w.legs;
+    on = ulong3(0);
     for (int t = 0; t < 3; t++) {
         int2 way[7];
         int m = 0;
         int end = fl_tick(w.c, W, f, way, m);
-        if (end == 2) return false;
-        ulong here = t == 1 ? on0 : on1;
-        for (int e = 0; e < m; e++) {
-            if (t == 0 ? !runs && way[e].x == ux && way[e].y == uy : (here >> tile8(way[e].x, way[e].y) & 1) != 0) return false;
+        if (end == 2) {
+            on = ulong3(~0UL);
+            break;
         }
+        for (int e = 0; e < m; e++) on[t] |= 1UL << tile8(way[e].x, way[e].y);
         if (end == 1) break;
     }
-    return true;
+    kept = ulong4(on, key ^ on.x ^ rotl(on.y, 21) ^ rotl(on.z, 42));
+    return on;
+}
+constant uint NOWHERE = 0xFFFF;
+// Where move `b` of side z leaves it against line `l` of the other, and where the other is then if a shot can hit it
+// (above, else NOWHERE).
+inline uint who3(thread const TSee& w, uint z, uint l, uint b) {
+    uint o = 1 - z;
+    uint2 c = cell3(w.t, w.cells, o, l, b);
+    if (c.x != TAG || c.y >= TON_WAY) return NOWHERE | NOWHERE << 16;
+    uint at = w.kids[c.y].at, me = (z == 0 ? at : at >> 16) & 0xFFFF, it = (z == 0 ? at >> 16 : at) & 0xFFFF;
+    bool runs = ((w.codes[w.q.codes[o] + w.t.on[o][l]] >> 4) & 15) >= 2;
+    // (in its first tick a shot gets no farther than 3 tiles)
+    bool far = cheb((int)(me & 255), (int)(me >> 8), (int)(it & 255), (int)(it >> 8)) > 4;
+    return me | (runs || far ? NOWHERE : it) << 16;
 }
 
 // Is turn `i` of side z in play?
@@ -746,6 +766,8 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
                 r.on[row[b]][j][0] = on[0];
                 r.on[row[b]][j][1] = on[1];
                 r.bound[row[b]][j] = f2(most);
+                r.who[row[b]][j] = who3(w, z, r.mi[1 - z][j], b);
+                r.one_more[row[b]][j] = f2(dd_add(seen(w, cell3(t, w.cells, 1 - z, r.mi[1 - z][j], b), z).hi, dd_of(adds)));
             }
             all_see();
         }
@@ -755,16 +777,25 @@ inline uint look3(thread TSee& w, threadgroup TRoom& r, threadgroup Room<TK, dd>
             to = 1; \
             if (tiles && row[b] != 255 && !is_group(list[i])) { \
                 dd sum = dd_of(0); \
+                uint rb = row[b], had = NOWHERE; \
+                ulong3 way = ulong3(~0UL); \
                 for (uint j = 0; j < nm[1 - z]; j++) { \
-                    uint l = r.mi[1 - z][j]; \
+                    ulong on0 = r.on[rb][j][0], on1 = r.on[rb][j][1]; \
+                    uint who = r.who[rb][j], me = who & 0xFFFF, it = who >> 16; \
+                    if (me != had) { \
+                        way = path3(w, me, list[i]); \
+                        had = me; \
+                    } \
+                    /* (none of its tiles, nor the other fighter in this tick: no more than its move alone) */ \
+                    bool miss = (on0 & on1) != ~0UL && way.x != ~0UL && (way.y & on0) == 0 && (way.z & on1) == 0 && (it == NOWHERE || (way.x >> tile8((int)(it & 255), (int)(it >> 8)) & 1) == 0); \
                     dd at; \
-                    if (misses3(w, z, l, b, list[i], r.on[row[b]][j][0], r.on[row[b]][j][1])) { \
-                        at = dd2(r.bound[row[b]][j]); \
+                    if (miss) { \
+                        at = dd2(r.bound[rb][j]); \
                     } else { \
-                        uint2 c = cell3(t, w.cells, 1 - z, l, i); \
+                        uint2 c = cell3(t, w.cells, 1 - z, r.mi[1 - z][j], i); \
                         at = there(c) ? seen(w, c, z).hi : dd_of(FAR); \
                         /* (nor to more than its move and one hit) */ \
-                        dd one_more = dd_add(seen(w, cell3(t, w.cells, 1 - z, l, b), z).hi, dd_of(adds)); \
+                        dd one_more = dd2(r.one_more[rb][j]); \
                         if (dd_lt(one_more, at)) at = one_more; \
                     } \
                     sum = dd_add(sum, dd_mul(dd2(r.mo[1 - z][j]), at)); \
@@ -1062,6 +1093,7 @@ kernel void trio_pass(device GOut3& out [[buffer(9)]],
                       device const uchar* walls [[buffer(1)]],
                       device const GWhy* whys [[buffer(13)]],
                       device const uchar* legs [[buffer(24)]],
+                      device ulong4* paths [[buffer(12)]],
                       device GWhy3* whys3 [[buffer(14)]],
                       uint gid [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_threadgroup]]) {
@@ -1073,7 +1105,7 @@ kernel void trio_pass(device GOut3& out [[buffer(9)]],
     CTX(ctx)
     ctx.R = &worlds[nodes[t.node].world_x & 127];
     ctx.walls = walls;
-    TSee w = {t, nodes[t.node], codes, cells, kids, next, th, asks, out, id, whys, legs, ctx};
+    TSee w = {t, nodes[t.node], codes, cells, kids, next, th, asks, out, id, whys, legs, paths, ctx};
     uint how = T_AGAIN, waits = 0;
     uint2 best = uint2(0, 0);
     dd v = dd_of(0);

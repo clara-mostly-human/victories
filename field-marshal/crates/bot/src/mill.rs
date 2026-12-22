@@ -191,6 +191,8 @@ pub struct Report {
     /// shots settled by another of the same path, times that one waited for such a one, and that they then went on
     /// each for itself
     pub paths: [u64; 3],
+    /// lines asked for of shots of which not all were, and how many they have
+    pub few_lines: [u64; 2],
     /// under them: games of two ticks it began, questions, those answered from the tables or by
     /// a game on its way, looks, pairs of turns, positions, games that waited for lists; and
     /// what had to wait for a number or for pages, and pairs that came out differently
@@ -276,6 +278,7 @@ impl Report {
         self.trios_there += o.trios_there;
         self.settled += o.settled;
         self.whys.iter_mut().zip(o.whys).for_each(|(a, b)| *a += b);
+        self.few_lines.iter_mut().zip(o.few_lines).for_each(|(a, b)| *a += b);
         self.paths.iter_mut().zip(o.paths).for_each(|(a, b)| *a += b);
         self.born += o.born;
         self.trio_asks += o.trio_asks;
@@ -1239,6 +1242,8 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
             let ms = then.elapsed().as_secs_f64() * 1e3;
             let n = m.n;
             eprintln!("{:5.0} s: gpu {:.0}%, thread {:.0}% ({:.0}% on a core), {:.0} trips/s, {:.0} k games of 2 ticks, {:.0} at a time, {} wait; {} longer done, {} bounds, {} of 3 ticks there, {} games wait for lists, {} lists made, {} of them short, {} by the GPU; now {:?} by ticks, {} queued, {} positions held; {} MB here, {} dropped, {} MB with the GPU", t0.elapsed().as_secs_f64(), (n.lines_ms - was.lines_ms) / ms * 100.0, 100.0 - (n.wait_ms - was.wait_ms) / ms * 100.0, (worked_ms() - worked) / ms * 100.0, (n.trips + n.duo_trips - was.trips - was.duo_trips) as f64 / ms * 1e3, (n.duos - was.duos) as f64 / 1e3, (n.duos_there - was.duos_there) as f64 / (n.duo_trips - was.duo_trips).max(1) as f64, m.duo_kids.len(), (n.nodes + n.born).wrapping_sub(n.duos).wrapping_sub(was.nodes + was.born).wrapping_add(was.duos), n.rests - was.rests, m.trios.len() - m.free_trios.len(), m.parked.len(), n.lists - was.lists, n.lists_short - was.lists_short, n.lists_there - was.lists_there, m.by_ticks(), m.to_open.iter().map(|l| l.len()).sum::<usize>(), m.by_key.len(), m.held() >> 20, n.dropped - was.dropped, m.gpu.bytes().iter().sum::<u64>() >> 20);
+            let (looks, done) = (n.trio_looks - was.trio_looks, (n.trios[0] + n.trios[1] - was.trios[0] - was.trios[1]).max(1));
+            eprintln!("        {} rounds, {:.1} games of 3 ticks done in each, {:.1} looked at, {:.1} of them without room; {:.1} looks, {:.1} questions and {:.1} of 2 ticks a game; {:.0} last ticks a round, {:?} free (pages, kids, numbers)", n.rounds - was.rounds, done as f64 / (n.rounds - was.rounds).max(1) as f64, looks as f64 / (n.rounds - was.rounds).max(1) as f64, (n.trio_waits[1] - was.trio_waits[1]) as f64 / (n.rounds - was.rounds).max(1) as f64, looks as f64 / done as f64, (n.trio_asks - was.trio_asks) as f64 / done as f64, (n.born - was.born) as f64 / done as f64, (n.ones - was.ones) as f64 / (n.rounds - was.rounds).max(1) as f64, m.gpu.trio_free());
             if was.trips + was.duo_trips == 0 {
                 let mut b: Vec<(u64, usize)> = m.gpu.bytes().into_iter().zip(0..).filter(|b| b.0 >> 22 > 0).collect();
                 b.sort_by(|a, b| b.cmp(a));
