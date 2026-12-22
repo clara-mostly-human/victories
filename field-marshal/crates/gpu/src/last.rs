@@ -10,14 +10,16 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
     fn vlast_open(src: *const c_char, entries: *const c_char, err: *mut c_char, errlen: usize) -> *mut c_void;
     fn vlast_close(g: *mut c_void);
     fn vlast_buf(g: *mut c_void, slot: i32, which: i32, bytes: usize) -> *mut c_void;
-    fn vlast_commit(g: *mut c_void, slot: i32, n: *const u32) -> i32;
+    fn vlast_wrap(g: *mut c_void, which: i32, at: *const c_void, bytes: usize) -> i32;
+    fn vlast_commit(g: *mut c_void, slot: i32, what: *const u32, runs: i32) -> i32;
+    fn vlast_ready(g: *mut c_void, slot: i32) -> i32;
     fn vlast_wait(g: *mut c_void, slot: i32, gpu_ms: *mut f64) -> i32;
 }
 #[cfg(not(target_os = "macos"))]
@@ -30,8 +32,14 @@ mod none {
     pub unsafe fn vlast_buf(_g: *mut c_void, _slot: i32, _which: i32, _bytes: usize) -> *mut c_void {
         std::ptr::null_mut()
     }
-    pub unsafe fn vlast_commit(_g: *mut c_void, _slot: i32, _n: *const u32) -> i32 {
+    pub unsafe fn vlast_wrap(_g: *mut c_void, _which: i32, _at: *const c_void, _bytes: usize) -> i32 {
         -1
+    }
+    pub unsafe fn vlast_commit(_g: *mut c_void, _slot: i32, _what: *const u32, _runs: i32) -> i32 {
+        -1
+    }
+    pub unsafe fn vlast_ready(_g: *mut c_void, _slot: i32) -> i32 {
+        1
     }
     pub unsafe fn vlast_wait(_g: *mut c_void, _slot: i32, _gpu_ms: *mut f64) -> i32 {
         -1
@@ -63,6 +71,7 @@ struct GGame {
     bodies: [u32; 2],
     turns: [u32; 2],
     first: [u32; 2],
+    state: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -190,7 +199,7 @@ impl Drop for LastGpu {
 impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
         let src = CString::new(SHADER2).unwrap();
-        let entries = CString::new("last_bodies,last_shots,last_bounds").unwrap();
+        let entries = CString::new("last_bodies,last_shots,last_bounds,play_lines").unwrap();
         let mut err = vec![0u8; 8192];
         let h = unsafe { vlast_open(src.as_ptr(), entries.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
         if h.is_null() {
@@ -201,18 +210,22 @@ impl LastGpu {
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {
+        self.buf_of(0, which, n)
+    }
+    /// A buffer of one of the slots (the shared ones are the same in all of them).
+    pub(crate) fn buf_of<T>(&self, slot: usize, which: i32, n: usize) -> &mut [T] {
         unsafe {
-            let p = vlast_buf(self.h, 0, which, n.max(1) * std::mem::size_of::<T>()) as *mut T;
+            let p = vlast_buf(self.h, slot as i32, which, n.max(1) * std::mem::size_of::<T>()) as *mut T;
             assert!(!p.is_null(), "GPU buffer");
             std::slice::from_raw_parts_mut(p, n)
         }
     }
-    fn send<T: Copy>(&self, which: i32, v: &[T]) {
+    pub(crate) fn send<T: Copy>(&self, which: i32, v: &[T]) {
         self.buf::<T>(which, v.len()).copy_from_slice(v);
     }
 
     /// The number of this engine's map and rules; None when the port does not hold them.
-    fn world(&mut self, e: &Engine) -> Option<u32> {
+    pub fn world(&mut self, e: &Engine) -> Option<u32> {
         let at = e as *const Engine as usize;
         if let Some(k) = self.worlds.iter().find(|k| k.0 == at) {
             return k.1;
@@ -266,7 +279,7 @@ impl LastGpu {
         let (states, flights) = unsafe { (&mut *states, &mut *flights) };
         let (mut ends, mut any, mut first) = (0u32, 0u32, 0u32);
         for (g, q) in all.iter().enumerate() {
-            let mut game = GGame { ends, any, first: [first; 2], ..Default::default() };
+            let mut game = GGame { ends, any, first: [first; 2], state: g as u32, ..Default::default() };
             let (mut fits, from) = (false, first);
             if let Some(w) = self.world(q.e) {
                 game.world_x = w | (q.x as u32) << 8;
@@ -293,32 +306,9 @@ impl LastGpu {
             self.held.push(fits);
             self.games.push(game);
         }
-        self.send(L_GAMES, &self.games);
-        let of = self.buf::<u32>(L_PAIRS, ends as usize);
-        for (g, q) in self.games.iter().enumerate() {
-            of[q.ends as usize..(q.ends + q.nb[0] * q.nb[1]) as usize].fill(g as u32);
-        }
-        let of = self.buf::<u32>(L_TURN_GAME, first as usize);
-        for (g, q) in self.games.iter().enumerate() {
-            let end = self.games.get(g + 1).map_or(first, |n| n.first[0]);
-            of[q.first[0] as usize..q.first[1] as usize].fill(g as u32);
-            of[q.first[1] as usize..end as usize].fill(g as u32 | 1 << 31);
-        }
-        self.buf::<u8>(L_ENDS, ends as usize * END);
-        self.buf::<[u32; 2]>(L_HITS, first as usize);
-        self.buf::<[u32; 2]>(L_ANY, any as usize).fill([0; 2]);
-        self.buf::<GBounds>(L_BOUNDS, all.len()).fill(GBounds { floor: i32::MIN, ceiling: i32::MAX, flags: 0, pad: 0 });
-        let n = [ends, first, first];
-        let rc = unsafe { vlast_commit(self.h, 0, n.as_ptr()) };
-        if rc != 0 {
-            return Err(format!("commit failed ({rc})"));
-        }
+        self.commit_games(0, ends, any, first)?;
         let t1 = std::time::Instant::now();
-        let mut ms = 0.0;
-        let rc = unsafe { vlast_wait(self.h, 0, &mut ms) };
-        if rc != 0 {
-            return Err(format!("GPU batch failed ({rc})"));
-        }
+        let ms = self.wait(0)?;
         let t2 = std::time::Instant::now();
         let got = self.buf::<GBounds>(L_BOUNDS, all.len());
         for ((q, b), held) in all.iter().zip(got.iter()).zip(&self.held) {
@@ -335,6 +325,102 @@ impl LastGpu {
         t.wait_ms += (t2 - t1).as_secs_f64() * 1e3;
         t.pack_ms += ((t1 - t0) + t2.elapsed()).as_secs_f64() * 1e3;
         Ok(())
+    }
+
+    /// Sends the games gathered in `self.games`, with so many pairs, masks and turns in all.
+    fn commit_games(&mut self, slot: usize, ends: u32, any: u32, first: u32) -> Result<(), String> {
+        self.buf_of::<GGame>(slot, L_GAMES, self.games.len()).copy_from_slice(&self.games);
+        let of = self.buf_of::<u32>(slot, L_PAIRS, ends as usize);
+        for (g, q) in self.games.iter().enumerate() {
+            of[q.ends as usize..(q.ends + q.nb[0] * q.nb[1]) as usize].fill(g as u32);
+        }
+        let of = self.buf_of::<u32>(slot, L_TURN_GAME, first as usize);
+        for (g, q) in self.games.iter().enumerate() {
+            let end = self.games.get(g + 1).map_or(first, |n| n.first[0]);
+            of[q.first[0] as usize..q.first[1] as usize].fill(g as u32);
+            of[q.first[1] as usize..end as usize].fill(g as u32 | 1 << 31);
+        }
+        self.buf_of::<u8>(slot, L_ENDS, ends as usize * END);
+        self.buf_of::<[u32; 2]>(slot, L_HITS, first as usize);
+        self.buf_of::<[u32; 2]>(slot, L_ANY, any as usize).fill([0; 2]);
+        self.buf_of::<GBounds>(slot, L_BOUNDS, self.games.len()).fill(GBounds { floor: i32::MIN, ceiling: i32::MAX, flags: 0, pad: 0 });
+        self.commit(slot, &[0, ends, 1, first, 2, first])
+    }
+
+    /// Runs kernels (a number and its threads each) one after another; returns at once.
+    pub(crate) fn commit(&mut self, slot: usize, what: &[u32]) -> Result<(), String> {
+        let rc = unsafe { vlast_commit(self.h, slot as i32, what.as_ptr(), (what.len() / 2) as i32) };
+        if rc != 0 { Err(format!("commit failed ({rc})")) } else { Ok(()) }
+    }
+
+    /// Waits for a slot's kernels; the time they took on the GPU.
+    pub fn wait(&mut self, slot: usize) -> Result<f64, String> {
+        let mut ms = 0.0;
+        let rc = unsafe { vlast_wait(self.h, slot as i32, &mut ms) };
+        if rc != 0 { Err(format!("GPU batch failed ({rc})")) } else { Ok(ms) }
+    }
+
+    /// Has the GPU done all it was given in this slot?
+    pub fn ready(&self, slot: usize) -> bool {
+        unsafe { vlast_ready(self.h, slot as i32) != 0 }
+    }
+
+    /// The caller's memory (whole pages, kept for as long as this) as a shared buffer.
+    pub(crate) fn wrap(&mut self, which: i32, at: *const u8, bytes: usize) {
+        let rc = unsafe { vlast_wrap(self.h, which, at as *const c_void, bytes) };
+        assert_eq!(rc, 0, "the GPU cannot read this memory");
+    }
+
+    /// Sends last ticks from states a slot already holds (`at`: which of them, the world and our
+    /// seat, and the `side_key` of our turns and theirs). `held` says which could be sent; the slot's `games_back` gives the rest.
+    pub fn send_games(&mut self, slot: usize, all: &[(u32, u32, usize, [u64; 2])], e: &dyn Fn(u32) -> &'static Engine, turns: &dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>), held: &mut Vec<bool>) -> Result<(), String> {
+        self.games.clear();
+        held.clear();
+        let (mut ends, mut any, mut first) = (0u32, 0u32, 0u32);
+        for &(at, w, x, keys) in all {
+            let mut game = GGame { world_x: w | (x as u32) << 8, ends, any, first: [first; 2], state: at, ..Default::default() };
+            let mut l = [None; 2];
+            for z in 0..2 {
+                l[z] = match self.sides.get(&((w as u64) << 48 | keys[z])) {
+                    Some(l) => *l,
+                    None => self.side_of(w, e(w), &self.miss_state(slot, at as usize), if z == 0 { x } else { 1 - x }, turns),
+                };
+            }
+            if let [Some(a), Some(b)] = l {
+                for (z, l) in [a, b].iter().enumerate() {
+                    (game.nb[z], game.bodies[z], game.turns[z], game.first[z]) = (l.nb, l.bodies, l.turns, first);
+                    first += l.nt;
+                }
+                ends += game.nb[0] * game.nb[1];
+                any += game.nb[0] + game.nb[1];
+                held.push(true);
+            } else {
+                held.push(false);
+            }
+            self.games.push(game);
+        }
+        let t = &mut self.trips;
+        t.trips += 1;
+        t.games += all.len() as u64;
+        t.pairs += ends as u64;
+        t.turns += first as u64;
+        self.commit_games(slot, ends, any, first)
+    }
+
+    /// Our hp lead after each of the `n` last ticks sent from this slot, at least and at most;
+    /// None: the CPU must work it out.
+    pub fn games_back(&mut self, slot: usize, n: usize) -> impl Iterator<Item = Option<(i32, i32)>> + '_ {
+        self.buf_of::<GBounds>(slot, L_BOUNDS, n).iter().map(|b| (b.flags == 0).then_some((b.floor, b.ceiling)))
+    }
+
+    /// How much of the room for lists of turns is taken.
+    pub fn sides_held(&self) -> usize {
+        self.n_turns
+    }
+    /// Forgets them (nothing may be on its way).
+    pub fn forget_sides(&mut self) {
+        self.sides.clear();
+        (self.n_bodies, self.n_turns) = (0, 0);
     }
 
     /// Seat `seat`'s turns, from those kept with the GPU or put there now. None: they do not fit.

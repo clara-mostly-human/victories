@@ -17,6 +17,7 @@ struct GGame {
     uint bodies[2]; // where each side's bodies and turns are: a list many games share
     uint turns[2];
     uint first[2];  // the threads of its turns start here
+    uint state;     // which of the states and flights
 };
 struct GBody {
     uint code;     // the turn (`RawTurn::pack`)
@@ -38,7 +39,7 @@ struct GBounds {
     atomic_uint flags;
     uint pad;
 };
-static_assert(sizeof(GGame) == 44, "GGame");
+static_assert(sizeof(GGame) == 48, "GGame");
 static_assert(sizeof(GBody) == 8, "GBody");
 static_assert(sizeof(GTurn) == 8, "GTurn");
 static_assert(sizeof(GEnd) == 12, "GEnd");
@@ -71,8 +72,8 @@ kernel void last_bodies(constant GRules* worlds [[buffer(0)]],
     c.blocked = blocked;
     c.los = los;
     c.sweeps = sweeps;
-    c.flights = flights + (ulong)g * GP;
-    device const GState& in = states[g];
+    c.flights = flights + (ulong)q.state * GP;
+    device const GState& in = states[q.state];
     c.s.seed = in.seed;
     c.s.rng = in.rng;
     c.s.tick = in.tick;

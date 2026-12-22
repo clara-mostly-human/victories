@@ -185,7 +185,29 @@ fn around(map: &MapData) -> Arc<Vec<u64>> {
     out
 }
 
+/// What a window works with, laid out for the GPU's copy of it (`crates/gpu/src/cells.metal`).
+pub struct Laid {
+    pub seed: u64,
+    /// gun, repulsor, frost: index in the rules (-1: none), cooldown, damage, tiles
+    pub arms: [[i32; 4]; 3],
+    pub fuse: i32,
+    pub late: i32,
+    pub slam: i32,
+    pub lo: P,
+    pub hi: P,
+    /// `Window::around` (empty: no walls but the edge)
+    pub around: Arc<Vec<u64>>,
+    /// `Window::far`, then `Window::still`
+    pub reach: Vec<u8>,
+}
+
 impl<'a> Window<'a> {
+    pub fn laid(&self) -> Laid {
+        let arm = |a: &Arm| [a.at, a.every, a.damage, a.far];
+        let reach = self.far.iter().chain(&self.still).map(|v| u8::try_from(*v).expect("a reach of 256 tiles")).collect();
+        Laid { seed: self.seed, arms: [arm(&self.gun), arm(&self.burst), arm(&self.frost)], fuse: self.fuse, late: self.late, slam: self.slam, lo: self.lo, hi: self.hi, around: self.around.clone(), reach }
+    }
+
     pub fn new(e: &'a Engine) -> Window<'a> {
         let mut h = Mix(0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C);
         for b in e.rules.hash.bytes() {

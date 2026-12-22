@@ -22,6 +22,7 @@ use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State, TickSummary};
 
 pub mod last;
+pub mod lines;
 pub mod pool;
 
 pub const SHADER: &str = include_str!("step.metal");
@@ -178,7 +179,7 @@ pub struct GRules {
 }
 
 /// How far a new shot's aim may be from the shooter, a side, for its sweep table.
-pub const SWD: i32 = 32;
+pub const SWD: i32 = 72;
 const SWS: i32 = 2 * SWD + 1;
 /// Most tiles a sweep in the tables holds.
 pub const SWT: usize = 8;
