@@ -104,6 +104,7 @@ struct Flow {
     std::vector<GName> names;                   // and its name
     uint names_round;
     std::vector<uint> to, heads, nexts, ways;   // (for `flow_keep`: `to` is where each position goes)
+    std::vector<uint> aims, counts;             // (and with `join`: where each place leads, and the lines there)
     std::vector<uint> stay;                     // (and those that stay)
     std::vector<std::array<uint, PARTS>> pasts; // (and there: before where in each part no list of each batch lies)
     std::vector<std::array<uint, PARTS>> helds; // (and how much each batch's lists take in each part)
@@ -772,16 +773,18 @@ static uint flow_least(const std::vector<uint>& with, uint most) {
 // is stays when both that one and the position before it do. A position whose own way is gone takes over another way's.
 static void flow_reach(Flow& f, int x, uint turn, uint most) {
     uint n = f.n_nodes, root = f.root;
-    std::vector<uint>&to = f.to, &heads = f.heads, &nexts = f.nexts, &ways = f.ways;
-    if (heads.size() < n) {
-        heads.resize(f.H.max_nodes);
-        nexts.resize(f.H.max_nodes);
-        ways.resize(f.H.max_nodes);
-    }
+    std::vector<uint>&to = f.to, &heads = f.heads, &nexts = f.nexts, &ways = f.ways, &aims = f.aims, &counts = f.counts;
+    if (heads.size() < n)
+        for (auto* v : {&heads, &nexts, &ways, &aims, &counts}) v->resize(f.H.max_nodes);
+    // (the way through the tree goes to and fro in the store: what it needs of a position lies close together here)
     std::fill(heads.begin(), heads.begin() + n, NONE);
     for (uint i = n; i-- > 0;) {
-        uint p = f.nodes[i].parent;
+        const GNode& d = f.nodes[i];
+        uint p = d.parent;
+        aims[i] = d.q == N_SAME ? d.same : i;
+        counts[i] = d.n;
         if (p == NONE || i == root) continue;
+        if (p == root && x >= 0 && (x == 0 ? d.pair >> 16 : d.pair & 0xffff) != turn) continue;
         nexts[i] = heads[p];
         heads[p] = i;
     }
@@ -795,10 +798,8 @@ static void flow_reach(Flow& f, int x, uint turn, uint most) {
             uint p = next.back();
             next.pop_back();
             for (uint i = heads[p]; i != NONE; i = nexts[i]) {
-                const GNode& d = f.nodes[i];
-                if (p == root && x >= 0 && (x == 0 ? d.pair >> 16 : d.pair & 0xffff) != turn) continue;
-                uint t = d.q == N_SAME ? d.same : i;
-                if (f.nodes[t].n < least) continue;
+                uint t = aims[i];
+                if (counts[t] < least) continue;
                 bool first = to[t] == NONE;
                 to[i] = 0;
                 if (first || t == i) ways[t] = i;
@@ -811,15 +812,15 @@ static void flow_reach(Flow& f, int x, uint turn, uint most) {
     };
     go(0);
     for (uint i = 0; i < n; i++)
-        if (to[i] != NONE && f.nodes[i].q != N_SAME) with[std::min(f.nodes[i].n, many)]++;
+        if (to[i] != NONE && aims[i] == i) with[std::min(counts[i], many)]++;
     uint least = flow_least(with, most);
     if (least > 0) go(least);
     size_t stay = 0, same = 0;
     for (uint i = 0; i < n; i++) {
-        GNode& d = f.nodes[i];
-        if (to[i] == NONE || i == root || d.q == N_SAME) continue;
+        if (to[i] == NONE || i == root || aims[i] != i) continue;
         stay++;
         if (ways[i] != i) {
+            GNode& d = f.nodes[i];
             d.parent = f.nodes[ways[i]].parent;
             d.pair = f.nodes[ways[i]].pair;
             to[ways[i]] = NONE;
@@ -827,17 +828,15 @@ static void flow_reach(Flow& f, int x, uint turn, uint most) {
     }
     std::fill(with.begin(), with.end(), 0);
     for (uint i = 0; i < n; i++) {
-        if (to[i] == NONE || f.nodes[i].q != N_SAME) continue;
-        with[std::min(f.nodes[f.nodes[i].parent].n, many)]++;
+        if (to[i] == NONE || aims[i] == i) continue;
+        with[std::min(counts[f.nodes[i].parent], many)]++;
         same++;
     }
     // (no more of the places that only point than leave half of the store free: the ones where most lines come by stay)
     size_t room = f.H.max_nodes / 2 > stay ? f.H.max_nodes / 2 - stay : 0;
     uint by = same > room ? flow_least(with, (uint)room) : 0;
-    for (uint i = 0; i < n; i++) {
-        const GNode& d = f.nodes[i];
-        if (to[i] != NONE && d.q == N_SAME && std::min(f.nodes[d.parent].n, many) < by) to[i] = NONE;
-    }
+    for (uint i = 0; by > 0 && i < n; i++)
+        if (to[i] != NONE && aims[i] != i && std::min(counts[f.nodes[i].parent], many) < by) to[i] = NONE;
 }
 // The tree cut down to what lies under the root (with x >= 0: under turn `turn` of fighter `x` there), or of that the `most`
 // positions that the most lines went on from, and moved together at the front of the store. The turns that lead to a position
