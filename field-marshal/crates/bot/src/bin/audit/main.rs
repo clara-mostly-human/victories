@@ -607,6 +607,11 @@ fn main() {
                             solver::audit_value(&desk, &shelves, &q.s, 0, r)
                         };
                         let (bad, played) = every(e, &desk, p, &q.s, r, (v, &xs, &ys), far);
+                        // (past --cap the worths under it are not worths)
+                        if p.over {
+                            count("too big", 1);
+                            continue;
+                        }
                         count("turns played by the engine", played);
                         for k in kinds(e, &q.s) {
                             count(&format!("  with {k}"), 1);
