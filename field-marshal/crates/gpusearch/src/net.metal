@@ -35,7 +35,6 @@ struct GKnown {     // a board: its name, the batch that wrote it last, the netw
 // core picks them now and then, `Metal::pick`) go through one matrix product, in which TILE views share each weight that is
 // read, and only the others are added view by view. `hot`: the weights of those inputs one after the other, and then for each
 // input its place among them, HOT or more for the others.
-#define SIMDS 8       // of a group, which does TILE views, 32 units at a time
 #define COLD 48       // so many inputs of a view that are not hot have room in the group's memory
 kernel void first(device const ushort* idx [[buffer(22)]], device const float* val [[buffer(23)]], device const ushort* cnt [[buffer(24)]], device const half* hot [[buffer(20)]],
                   device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], FRESH, constant uint& value [[buffer(30)]],
@@ -47,28 +46,32 @@ kernel void first(device const ushort* idx [[buffer(22)]], device const float* v
     threadgroup half x[TILE * HOT];
     threadgroup ushort cold[TILE * COLD], colds[TILE];
     threadgroup half much[TILE * COLD];
-    threadgroup float4 sums[SIMDS * TILE * 8];
-    threadgroup float* rest = (threadgroup float*)sums;
+    threadgroup vec<SUM, 4> sums[SIMDS * TILE * 8];
+    threadgroup SUM* rest = (threadgroup SUM*)sums;
     // a SIMD group a view: its hot inputs to their places, the others one after the other
     for (uint q = s; q < TILE; q += SIMDS) {
         for (uint i = m; i < HOT; i += 32) x[q * HOT + i] = 0.0h;
         simdgroup_barrier(mem_flags::mem_threadgroup);
         uint v = row + q < rows ? seen[row + q].view : 0, n = row + q < rows ? (uint)cnt[v] : 0, c = 0;
-        for (uint k0 = 0; k0 < n; k0 += 32) {
-            uint k = k0 + m, i = 0, at = HOT;
-            half y = 0.0h;
-            if (k < n) {
-                i = idx[v * CAPIN + k];
-                y = (half)val[v * CAPIN + k];
-                at = place[i];
-                if (at < HOT) x[q * HOT + at] = y;
+        for (uint k0 = 0; k0 < n; k0 += 96) {
+            // (all that has to be read is asked for before any of it is needed)
+            ushort i[3], at[3];
+            half y[3];
+            for (uint j = 0; j < 3; j++) {
+                uint k = min(k0 + 32 * j + m, (uint)CAPIN - 1);
+                i[j] = idx[v * CAPIN + k];
+                y[j] = (half)val[v * CAPIN + k];
             }
-            uint is = k < n && at >= HOT ? 1 : 0, to = c + simd_prefix_exclusive_sum(is);
-            if (is != 0 && to < COLD) {
-                cold[q * COLD + to] = (ushort)i;
-                much[q * COLD + to] = y;
+            for (uint j = 0; j < 3; j++) at[j] = k0 + 32 * j + m < n ? place[i[j]] : (ushort)HOT;
+            for (uint j = 0; j < 3; j++) {
+                if (at[j] < HOT) x[q * HOT + at[j]] = y[j];
+                uint is = k0 + 32 * j + m < n && at[j] >= HOT ? 1 : 0, to = c + simd_prefix_exclusive_sum(is);
+                if (is != 0 && to < COLD) {
+                    cold[q * COLD + to] = i[j];
+                    much[q * COLD + to] = y[j];
+                }
+                c += simd_sum(is);
             }
-            c += simd_sum(is);
         }
         if (m == 0) colds[q] = (ushort)c;
     }
@@ -77,7 +80,7 @@ kernel void first(device const ushort* idx [[buffer(22)]], device const float* v
     matmul2d<d, execution_simdgroup> op;
     tensor<threadgroup half, extents<int32_t, HOT, TILE>, tensor_inline> A(x, extents<int32_t, HOT, TILE>());
     tensor<device half, dextents<int32_t, 2>, tensor_inline> W((device half*)hot, dextents<int32_t, 2>(H1, HOT)), O(a1, dextents<int32_t, 2>(H1, NV));
-    tensor<threadgroup float, extents<int32_t, 32, TILE>, tensor_inline> R(rest + s * TILE * 32, extents<int32_t, 32, TILE>());
+    tensor<threadgroup SUM, extents<int32_t, 32, TILE>, tensor_inline> R(rest + s * TILE * 32, extents<int32_t, 32, TILE>());
     uint q = m % 16, v = row + q < rows ? seen[row + q].view : 0, n = colds[q];
     for (uint u = s * 32; u < H1; u += SIMDS * 32) {
         // the others, 16 units of one view a thread
@@ -99,12 +102,18 @@ kernel void first(device const ushort* idx [[buffer(22)]], device const float* v
                 for (int i = 0; i < 4; i++) z[i] += y * float4(p[i]);
             }
         }
-        for (int i = 0; i < 4; i++) sums[(s * TILE + q) * 8 + m / 16 * 4 + i] = z[i];
+        for (int i = 0; i < 4; i++) sums[(s * TILE + q) * 8 + m / 16 * 4 + i] = vec<SUM, 4>(z[i]);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto mW = W.template slice<32, HOT>(u, 0); auto mO = O.template slice<32, TILE>(u, row);
         auto c = op.template get_destination_cooperative_tensor<decltype(A), decltype(mW), float>();
         auto a = op.template get_destination_cooperative_tensor<decltype(A), decltype(mW), half>();
+#if SUM_IS_HALF
+        a.load(R);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < c.get_capacity(); i++) c[i] = float(a[i]);
+#else
         c.load(R);
+#endif
         op.run(A, mW, c);
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) a[i] = half(ACT(c[i]));
@@ -130,31 +139,43 @@ kernel void first_alone(device const ushort* idx [[buffer(22)]], device const fl
     }
     for (int i = 0; i < FOURS; i++) ((device packed_half4*)(a1 + p.y * H1 + at))[i] = packed_half4(half4(ACT(z[i])));
 }
-// a tile of `TILE` views by 32 units: a1 x w2, bias and curve in place. (Tiles of 32 views take twice as long, and a small
-// batch does not fill the GPU's cores with them; a side must be a multiple of 16)
-kernel void second(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], FRESH, constant uint& value [[buffer(30)]], uint2 g [[threadgroup_position_in_grid]]) {
+// A tile of `TILE` views by 32 units: a1 x w2, bias and curve in place. (Tiles of 32 views take twice as long, and a small
+// batch does not fill the GPU's cores with them; a side must be a multiple of 16.) A group does TWO_R x TWO_C tiles, one a SIMD
+// group: those next to each other read the same weights or the same views at about the same time.
+#if FIXED
+#define INNER(n) n
+#define PIECE(t, a, b, x, y) t.template slice<a, b>(x, y)
+#else
+#define INNER(n) static_cast<int>(dynamic_extent)
+#define PIECE(t, a, b, x, y) t.slice(x, y)
+#endif
+kernel void second(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], FRESH, constant uint& value [[buffer(30)]], uint2 p [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]]) {
+    uint2 g = {p.x * TWO_C + s % TWO_C, p.y * TWO_R + s / TWO_C};
     if (g.y * TILE >= NEW_ROWS(fresh[PLACE])) return;
     using namespace mpp; using namespace mpp::tensor_ops;
-    constexpr auto d = matmul2d_descriptor(TILE, 32, static_cast<int>(dynamic_extent), false, false, false);
+    constexpr auto d = matmul2d_descriptor(TILE, 32, INNER(H1), false, false, false);
     matmul2d<d, execution_simdgroup> op;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> A(a1, dextents<int32_t, 2>(H1, NV)), W(w + W2, dextents<int32_t, 2>(H2, H1)), O(a2, dextents<int32_t, 2>(H2, NV));
-    auto mA = A.slice(0, g.y * TILE); auto mW = W.slice(g.x * 32, 0); auto mO = O.slice(g.x * 32, g.y * TILE);
+    auto mA = PIECE(A, H1, TILE, 0, g.y * TILE); auto mW = PIECE(W, 32, H1, g.x * 32, 0); auto mO = PIECE(O, 32, TILE, g.x * 32, g.y * TILE);
     auto c = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mW), half>();
     op.run(mA, mW, c);
+    #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) { auto at = c.get_multidimensional_index(i); float z = float(c[i]) + b[H1 + g.x * 32 + at[0]]; c[i] = half(ACT(z)); }
     c.store(mO);
 }
-// a tile of the last layer, 24 numbers wide: a2 x w3 and the bias
-kernel void third(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], FRESH, constant uint& value [[buffer(30)]], uint2 g [[threadgroup_position_in_grid]]) {
+// tiles of the last layer, 24 numbers wide: a2 x w3 and the bias; THREE_R x 3 a group, one a SIMD group
+kernel void third(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], FRESH, constant uint& value [[buffer(30)]], uint p [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]]) {
+    uint2 g = {s % 3, p * THREE_R + s / 3};
     if (g.y * TILE >= NEW_ROWS(fresh[PLACE])) return;
     using namespace mpp; using namespace mpp::tensor_ops;
-    constexpr auto d = matmul2d_descriptor(TILE, 24, static_cast<int>(dynamic_extent), false, false, false);
+    constexpr auto d = matmul2d_descriptor(TILE, 24, INNER(H2), false, false, false);
     matmul2d<d, execution_simdgroup> op;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> A(a2, dextents<int32_t, 2>(H2, NV)), W(w + W3, dextents<int32_t, 2>(OUT, H2));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> O(out, dextents<int32_t, 2>(OUT, NV));
-    auto mA = A.slice(0, g.y * TILE); auto mW = W.slice(g.x * 24, 0); auto mO = O.slice(g.x * 24, g.y * TILE);
+    auto mA = PIECE(A, H2, TILE, 0, g.y * TILE); auto mW = PIECE(W, 24, H2, g.x * 24, 0); auto mO = PIECE(O, 24, TILE, g.x * 24, g.y * TILE);
     auto c = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mW), float>();
     op.run(mA, mW, c);
+    #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) { auto at = c.get_multidimensional_index(i); c[i] += b[H1 + H2 + g.x * 24 + at[0]]; }
     c.store(mO);
 }

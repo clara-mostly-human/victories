@@ -39,7 +39,7 @@ struct Cmd {
 }
 
 const HEAD: &str = include_str!("head.metal");
-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
+const KERNELS: &str = concat!("#if SUM_IS_HALF\n#define SUM half\n#else\n#define SUM float\n#endif\n", include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
 /// The kernels in the order a batch goes through them, the one of `gm_beat`, and the two more that a
 /// batch with the Neural Engine goes through (`ane.rs`).
 const KERNEL: [&str; HANDED + 3] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "f_dense", "widen", "first_alone"];
@@ -47,9 +47,20 @@ const STEPS: usize = 6;
 const HANDED: usize = STEPS + 1;
 /// Views a tile of the second and third layer (`net.metal`).
 const TILE: u32 = 16;
-/// Inputs of the first layer that go through one matrix product for all views, and SIMD groups a group there (`first`).
-const HOT: usize = 64;
-const SIMDS: u32 = 8;
+/// How the network's work is cut up, for measuring: as in GPUSEARCH_CUT=HOT=64,SIMDS=8 (see `net.metal`).
+#[derive(Clone, Copy)]
+struct Cut([usize; 7]);
+impl Cut {
+    const NAMES: [&str; 7] = ["HOT", "SIMDS", "TWO_R", "TWO_C", "THREE_R", "FIXED", "SUM_IS_HALF"];
+    fn new() -> Cut {
+        let mut c = [64, 8, 1, 1, 1, 0, 0];
+        for part in std::env::var("GPUSEARCH_CUT").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {
+            let (name, v) = part.split_once('=').expect("NAME=NUMBER");
+            c[Cut::NAMES.iter().position(|n| *n == name).expect("a name in `Cut::NAMES`")] = v.parse().expect("a number");
+        }
+        Cut(c)
+    }
+}
 
 /// How many views of a batch are new to the network and how many it knows, with the batch's number
 /// (0: every view goes through the network and nothing is kept). `GFresh` in `net.metal`.
@@ -157,6 +168,7 @@ struct Map {
     dirs: Buf<GDir>,
     sweeps: Buf<GSweep>,
     fresh: Buf<GFresh>,
+    cut: Cut,
     /// the network's weights as the GPU has them
     w: Buf<u16>,
     /// for each batch out: the weights of the inputs that most views have, and every input's place among them
@@ -178,7 +190,8 @@ impl Map {
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("HOT", HOT)], side)?;
+        let (cut, hot_n) = (Cut::new(), Cut::new().0[0]);
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("HOT", cut.0[0]), ("SIMDS", cut.0[1]), ("TWO_R", cut.0[2]), ("TWO_C", cut.0[3]), ("THREE_R", cut.0[4]), ("FIXED", cut.0[5]), ("SUM_IS_HALF", cut.0[6])], side)?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (2, &t.blocked), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -215,15 +228,15 @@ impl Map {
         bias.resize(h1 + h2 + OUT, 0.0);
         let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
         let w = g.hold(25, &halves)?;
-        let each = (HOT * h1 + t.n_rows()).next_multiple_of(128);
+        let each = (hot_n * h1 + t.n_rows()).next_multiple_of(128);
         let mut hot = g.shared(20, each * SLOTS)?;
         unsafe { gm_stride(g.0, 20, each * 2) };
-        hot.fill(HOT as u16);
+        hot.fill(hot_n as u16);
         for of in hot.chunks_exact_mut(each) {
-            of[..HOT * h1].fill(0);
+            of[..hot_n * h1].fill(0);
         }
         g.hold(26, &bias)?;
-        Ok(Map { w, hot, picked: Vec::new(), pick: 0, has: [0; SLOTS], since: u32::MAX, engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
+        Ok(Map { cut, w, hot, picked: Vec::new(), pick: 0, has: [0; SLOTS], since: u32::MAX, engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
     }
 }
 
@@ -336,13 +349,14 @@ impl Metal {
         let value = (slot * self.size) as u32 | (n as u32) << 16;
         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
         let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
+        let [_, simds, two_r, two_c, three_r, ..] = m.cut.0.map(|v| v as u32);
         let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
         [
             step(0, [n.div_ceil(32), 1, 1], simd),
             step(1, [views.div_ceil(32), 1, 1], simd),
-            if self.shared { step(2, [views.div_ceil(TILE), 1, 1], [32 * SIMDS, 1, 1]) } else { step(HANDED as i32 + 2, [1, views.div_ceil(4), 1], [32, 4, 1]) },
-            step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
-            step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
+            if self.shared { step(2, [views.div_ceil(TILE), 1, 1], [32 * simds, 1, 1]) } else { step(HANDED as i32 + 2, [1, views.div_ceil(4), 1], [32, 4, 1]) },
+            step(3, [m.h[1] / 32 / two_c, views.div_ceil(TILE * two_r), 1], [32 * two_r * two_c, 1, 1]),
+            step(4, [views.div_ceil(TILE * three_r), 1, 1], [32 * three_r * 3, 1, 1]),
             step(5, [views, 1, 1], simd),
         ]
     }
@@ -359,9 +373,10 @@ impl Metal {
             }
         }
         let mut there: Vec<u16> = (0..times.len() as u16).filter(|i| times[*i as usize] > 0).collect();
-        if there.len() > HOT {
-            there.select_nth_unstable_by_key(HOT, |i| (std::cmp::Reverse(times[*i as usize]), *i));
-            there.truncate(HOT);
+        let hot = m.cut.0[0];
+        if there.len() > hot {
+            there.select_nth_unstable_by_key(hot, |i| (std::cmp::Reverse(times[*i as usize]), *i));
+            there.truncate(hot);
         }
         there.sort_unstable();
         m.since = 0;
@@ -375,9 +390,9 @@ impl Metal {
         if m.has[slot] == m.pick {
             return;
         }
-        let (h1, each) = (m.h[0] as usize, m.hot.len / SLOTS);
-        let (rows, places) = m.hot[slot * each..][..each].split_at_mut(HOT * h1);
-        places.fill(HOT as u16);
+        let (h1, each, hot) = (m.h[0] as usize, m.hot.len / SLOTS, m.cut.0[0]);
+        let (rows, places) = m.hot[slot * each..][..each].split_at_mut(hot * h1);
+        places.fill(hot as u16);
         for (k, i) in m.picked.iter().enumerate() {
             rows[k * h1..][..h1].copy_from_slice(&m.w[*i as usize * h1..][..h1]);
             places[*i as usize] = k as u16;
