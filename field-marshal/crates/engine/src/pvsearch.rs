@@ -578,10 +578,17 @@ pub struct Batching<'a> {
     /// once that position is there. Otherwise it goes on down from the new position, and the
     /// lines that waited there spread over its turns by the network's odds alone.
     pub again: bool,
+    /// with `again` and `cap`: such a line takes back its last turns only and chooses again there,
+    /// not from the root
+    pub near: bool,
     /// the entry limit: no more than 1 + `cap` x its lines so far are under way through a position
     /// (the root apart). A line that comes to a full one waits, and starts again from the root
     /// when the next batch is back. 0: no limit.
     pub cap: f32,
+    /// so many waves at once, 0: none. A wave is `flight / waves` lines sent down with no result in between. One that comes
+    /// to a full position (`cap`) or to a pair of turns another line is having read ends there: it counts at the turns it
+    /// took until the wave's results are in, and then as if it had never started. Nothing waits and nothing starts again.
+    pub waves: usize,
     /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
     /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
     /// and there are never more than the search was started with. None: all of those.
@@ -590,7 +597,7 @@ pub struct Batching<'a> {
 
 impl Default for Batching<'_> {
     fn default() -> Self {
-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, cores: None }
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, near: false, cap: 0.0, waves: 0, cores: None }
     }
 }
 
@@ -919,6 +926,7 @@ struct Flight {
     loss: f32,
     by_pair: bool,
     again: bool,
+    near: bool,
     cap: f32,
     /// lines that wait because of `cap`
     held: Vec<u32>,
@@ -929,7 +937,21 @@ struct Flight {
     free: Vec<u32>,
     waiting: HashMap<u64, Vec<u32>, BuildHasherDefault<KeyHasher>>,
     active: usize,
+    /// with `Batching::waves`: each wave's lines being read and its lines that ended early; the wave a line belongs to; the one
+    /// that is sent down now
+    waves: Vec<(u32, Vec<u32>)>,
+    of: Vec<u16>,
+    now: usize,
     out: Vec<Job>,
+}
+
+impl Flight {
+    /// A line of the wave that is sent down now ends early.
+    fn stop(&mut self, line: u32) {
+        let w = &mut self.waves[self.now];
+        w.0 -= 1;
+        w.1.push(line);
+    }
 }
 
 /// What a thread that does not own the tree does with a `Job`.
@@ -1640,7 +1662,7 @@ impl<'a> Search<'a> {
             // with up to 17 others' results still out lost no more a decision than one
             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
             let limit = 8 * (threads - 1) + 1;
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, held: Vec::new(), fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, near: false, cap: 0.0, held: Vec::new(), fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, waves: Vec::new(), of: Vec::new(), now: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             loop {
@@ -1736,7 +1758,7 @@ impl<'a> Search<'a> {
         use std::sync::Mutex;
         assert!(!self.cfg.known && self.model.is_none());
         let mut first = first;
-        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cap, cores } = how;
+        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, near, cap, waves, cores } = how;
         // whether thread `i` (the owner is 0) may work now
         let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
         self.room(self.cfg.max_nodes / 4 * 3);
@@ -1777,11 +1799,12 @@ impl<'a> Search<'a> {
                     }
                 }).thread().clone()
             }).collect();
-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, cap, held: Vec::new(), fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, near, cap, held: Vec::new(), fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, waves: Vec::new(), of: Vec::new(), now: 0, out: Vec::new() };
+            fl.waves = vec![(0, Vec::new()); waves];
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
-            // answers since the held lines were last let go
-            let mut landed = 0;
+            // answers since the held lines were last let go; whether the last wave had no line to read, with nothing back since
+            let (mut landed, mut barren) = (0, false);
             let mut idle = 0u32;
             // the tree is full: no new line until those out are back, then room is made
             let mut full = false;
@@ -1799,6 +1822,7 @@ impl<'a> Search<'a> {
                     // (the other threads take the answers up too: this is how the owner hears of those)
                     if threads > 1 { heard = std::time::Instant::now(); strikes = 0; }
                     landed += taken.len();
+                    barren = false;
                     for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
                 }
                 // (once a batch, or when the held ones are all there is: each try costs a walk down)
@@ -1808,7 +1832,32 @@ impl<'a> Search<'a> {
                     self.room(self.cfg.max_nodes);
                     full = false;
                 }
-                while !closing && !full && fl.active < flight && some < 16 {
+                if waves > 0 && !closing && !full && !barren {
+                    if let Some(w) = fl.waves.iter().position(|w| w.0 == 0 && w.1.is_empty()) {
+                        let out: u32 = fl.waves.iter().map(|w| w.0).sum();
+                        if self.nodes.len() >= self.cfg.max_nodes { full = true; }
+                        else if done + out >= count { closing = done >= count; }
+                        else if until.is_some_and(|u| std::time::Instant::now() >= u) { (closing, cut) = (true, grace.is_zero()); }
+                        else {
+                            if first.is_none() { self.lead_when_due(root); }
+                            fl.now = w;
+                            for _ in 0..((flight / waves) as u32).min(count - done - out) {
+                                let pair = first.as_mut().map(|f| f.next());
+                                started += 1;
+                                some += 1;
+                                let line = fl.free.pop().unwrap_or_else(|| { fl.paths.push(Vec::new()); fl.marks.push(Vec::new()); fl.of.push(0); fl.paths.len() as u32 - 1 });
+                                fl.of[line as usize] = w as u16;
+                                fl.active += 1;
+                                fl.waves[w].0 += 1;
+                                done += self.descend(root, line, 0, pair, &mut fl);
+                            }
+                            fl.now = usize::MAX;
+                            barren = fl.waves[w].0 == 0 && fl.waves.iter().any(|w| w.0 > 0);
+                            self.wave_over(w, &mut fl);
+                        }
+                    }
+                }
+                while waves == 0 && !closing && !full && fl.active < flight && some < 16 {
                     if self.nodes.len() >= self.cfg.max_nodes { full = true; break; }
                     if started >= count { closing = true; break; }
                     if late(started) { (closing, cut) = (true, grace.is_zero()); break; }
@@ -1890,20 +1939,41 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// A line that waited chooses again, from the root or (`Batching::near`) from its last position.
+    /// Returns 1 when it ended.
+    fn start_again(&mut self, root: &State, line: u32, fl: &mut Flight) -> u32 {
+        let o = line as usize;
+        let first = fl.fixed.then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
+        let from = if fl.near { fl.paths[o].len() - 1 } else { 0 };
+        let node = fl.paths[o][from].0 as usize;
+        self.take_back(&fl.paths[o][from..], &fl.marks[o][from..]);
+        fl.paths[o].truncate(from);
+        fl.marks[o].truncate(from);
+        self.descend(root, line, node, first, fl)
+    }
+
+    /// Whether as many lines are under way through position `i` as `Batching::cap` lets in.
+    fn full(&self, i: usize, cap: f32) -> bool {
+        let nd = &self.nodes[i];
+        nd.fly as f32 >= 1.0 + cap * (nd.n - nd.fly) as f32
+    }
+
     /// The lines the entry limit stopped start again from the root. Returns the lines that ended.
     fn let_go(&mut self, root: &State, fl: &mut Flight) -> u32 {
-        let held = std::mem::take(&mut fl.held);
-        // (all of them out of the counts first: they would stop each other)
-        let firsts: Vec<_> = held.iter().map(|&line| {
-            let o = line as usize;
-            let first = fl.fixed.then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
-            self.take_back(&fl.paths[o], &fl.marks[o]);
-            fl.paths[o].clear();
-            fl.marks[o].clear();
-            first
-        }).collect();
         let mut ended = 0;
-        for (line, first) in held.into_iter().zip(firsts) { ended += self.descend(root, line, 0, first, fl); }
+        for line in std::mem::take(&mut fl.held) {
+            let o = line as usize;
+            // One whose position is full, still or again since the last one went, stays where it is.
+            // (The lines through that position are further down, the last of them being read: so not
+            // all can stay with nothing under way.)
+            let &(n, i0, i1) = fl.paths[o].last().unwrap();
+            let at = self.index.get((n as u64) << 32 | (i0 as u64) << 16 | i1 as u64, &self.nodes);
+            if at.is_some_and(|at| self.full(at as usize, fl.cap)) {
+                fl.held.push(line);
+                continue;
+            }
+            ended += self.start_again(root, line, fl);
+        }
         ended
     }
 
@@ -1970,16 +2040,15 @@ impl<'a> Search<'a> {
                     if path.len() as u32 >= self.cfg.depth {
                         break Some(self.nodes[node].v);
                     }
-                    let nd = &self.nodes[node];
-                    if fl.cap > 0.0 && nd.fly as f32 >= 1.0 + fl.cap * (nd.n - nd.fly) as f32 {
-                        fl.held.push(line);
+                    if fl.cap > 0.0 && self.full(node, fl.cap) {
+                        if fl.waves.is_empty() { fl.held.push(line) } else { fl.stop(line) }
                         fl.waits += 1;
                         break None;
                     }
                 }
                 None => {
                     if let Some(others) = fl.waiting.get_mut(&key) {
-                        others.push(line);
+                        if fl.waves.is_empty() { others.push(line) } else { fl.stop(line) }
                         fl.waits += 1;
                     } else {
                         fl.waiting.insert(key, Vec::new());
@@ -2034,6 +2103,24 @@ impl<'a> Search<'a> {
         marks.clear();
         fl.free.push(line);
         fl.active -= 1;
+        if !fl.waves.is_empty() {
+            let w = fl.of[line as usize] as usize;
+            fl.waves[w].0 -= 1;
+            // (the one that is sent down now is looked at when all its lines are down)
+            if w != fl.now { self.wave_over(w, fl); }
+        }
+    }
+
+    /// When all of wave `w` is back, its lines that ended early never started.
+    fn wave_over(&mut self, w: usize, fl: &mut Flight) {
+        if fl.waves[w].0 > 0 { return; }
+        for line in std::mem::take(&mut fl.waves[w].1) {
+            self.take_back(&fl.paths[line as usize], &fl.marks[line as usize]);
+            fl.paths[line as usize].clear();
+            fl.marks[line as usize].clear();
+            fl.free.push(line);
+            fl.active -= 1;
+        }
     }
 
     /// A pair of turns has been played out by another thread: its position joins the tree,
@@ -2058,11 +2145,7 @@ impl<'a> Search<'a> {
         for other in fl.waiting.remove(&key).unwrap_or_default() {
             match at {
                 Some(_) if fl.again => {
-                    let first = fl.fixed.then(|| { let t = fl.paths[other as usize][0]; (t.1 as usize, t.2 as usize) });
-                    self.take_back(&fl.paths[other as usize], &fl.marks[other as usize]);
-                    fl.paths[other as usize].clear();
-                    fl.marks[other as usize].clear();
-                    ended += self.descend(root, other, 0, first, fl);
+                    ended += self.start_again(root, other, fl);
                 }
                 Some(id) if (fl.paths[other as usize].len() as u32) < self.cfg.depth => ended += self.descend(root, other, id as usize, None, fl),
                 Some(id) => {
