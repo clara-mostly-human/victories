@@ -204,10 +204,10 @@ fn the_ways_to_a_position_share_it() {
                     let (told, n, waiting) = f.told();
                     assert!(told.bad == 0 && waiting == 0);
                     (joined, moved) = (joined.max(told.joined), moved.max(f.moved.0));
-                    let at = f.root_at();
+                    let (at, stayed) = (f.root_at(), f.stayed);
                     let (nodes, pos, acts, _) = f.chip.tree();
                     adds_up_joined(&nodes[..n], acts, at).unwrap_or_else(|why| panic!("{map} turn {turn}: {why}"));
-                    once(&nodes[..n], &pos[..n], at).unwrap_or_else(|why| panic!("{map} turn {turn}: {why}"));
+                    once(&nodes[..n], &pos[..n], at, stayed).unwrap_or_else(|why| panic!("{map} turn {turn}: {why}"));
                     let old = s;
                     e.step(&mut s, &best);
                     if s.result.is_some() {

@@ -81,6 +81,10 @@ struct FlowName {
     GName name;
     uint id, round;
 };
+// (for `flow_reach`) the position before, the place this one leads to, its lines
+struct FlowWay {
+    uint from, at, lines;
+};
 struct Flow {
     FlowHow H;
     GNode* nodes;
@@ -103,7 +107,9 @@ struct Flow {
     std::vector<FlowName> places;               // with `join`: every position's place
     std::vector<GName> names;                   // and its name
     uint names_round;
-    std::vector<uint> to, heads, nexts, ways;   // (for `flow_keep`)
+    std::vector<unsigned short> levels;         // and how many turns it is from the first position planted
+    std::vector<uint> to, ways, order;          // (for `flow_keep`)
+    std::vector<FlowWay> way;
     std::vector<std::array<uint, PARTS>> pasts; // (and there: before where in each part no list of each batch lies)
     std::vector<GAct> hold;
     std::vector<FlowLine> lines;
@@ -227,6 +233,12 @@ static void flow_forget(Flow& f) {
             while (n < 2 * (size_t)f.H.max_nodes) n *= 2;
             f.places.assign(n, FlowName{{0, 0}, 0, 0});
             f.names.resize(f.H.max_nodes);
+            f.levels.resize(f.H.max_nodes);
+            // (not at the first move, which would wait for the memory)
+            f.to.resize(f.H.max_nodes);
+            f.way.resize(f.H.max_nodes);
+            f.order.resize(f.H.max_nodes);
+            f.ways.resize(f.H.max_nodes);
             f.names_round = 0;
         }
         if (++f.names_round == 0) {
@@ -254,6 +266,7 @@ static uint flow_new(Flow& f, uint from, uint pair, FlowKid* k) {
     memset((void*)&d, 0, sizeof d);
     d.parent = from;
     d.pair = pair;
+    if (f.H.join != 0) f.levels[id] = from != NONE ? f.levels[from] + 1 : 0;
     if (from != NONE) {
         *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24, (pair & 0xffff) << 24}};
         d.spare = (uint)(k - f.table);
@@ -769,72 +782,60 @@ static uint flow_least(const std::vector<uint>& with, uint most) {
 // is stays when both that one and the position before it do. A position whose own way is gone takes over another way's.
 static void flow_reach(Flow& f, int x, uint turn, uint most) {
     uint n = f.n_nodes, root = f.root;
-    std::vector<uint>&to = f.to, &heads = f.heads, &nexts = f.nexts, &ways = f.ways;
-    if (heads.size() < n) {
-        heads.resize(f.H.max_nodes);
-        nexts.resize(f.H.max_nodes);
-        ways.resize(f.H.max_nodes);
-    }
-    std::fill(heads.begin(), heads.begin() + n, NONE);
-    for (uint i = n; i-- > 0;) {
-        uint p = f.nodes[i].parent;
-        if (p == NONE || i == root) continue;
-        nexts[i] = heads[p];
-        heads[p] = i;
-    }
-    std::vector<uint> with(1 << 12), next;
+    std::vector<uint>&to = f.to, &ways = f.ways, &order = f.order;
+    std::vector<FlowWay>& w = f.way;
+    // Turn by turn from the root on: a position is as many turns from the start as any way to it says. (What is read again and
+    // again stands close together.)
+    std::vector<uint> with(1 << 12), start(2, 0);
     uint many = (uint)with.size() - 1;
-    auto go = [&](uint least) {
+    for (uint i = 0; i < n; i++) {
+        const GNode& d = f.nodes[i];
+        bool leads = i != root && d.parent != NONE && (d.parent != root || x < 0 || (x == 0 ? d.pair >> 16 : d.pair & 0xffff) == turn);
+        w[i] = {leads ? d.parent : NONE, d.q == N_SAME ? d.same : i, std::min(d.n, many)};
+        size_t level = f.levels[i];
+        if (level + 2 > start.size()) start.resize(level + 2, 0);
+        start[level + 1]++;
+    }
+    for (size_t k = 1; k < start.size(); k++) start[k] += start[k - 1];
+    for (uint i = 0; i < n; i++) order[start[f.levels[i]]++] = i;
+    uint least = 0;
+    for (int again = 0; again < 2; again++) {
         std::fill(to.begin(), to.begin() + n, NONE);
         to[root] = 0;
-        next.assign(1, root);
-        while (!next.empty()) {
-            uint p = next.back();
-            next.pop_back();
-            for (uint i = heads[p]; i != NONE; i = nexts[i]) {
-                const GNode& d = f.nodes[i];
-                if (p == root && x >= 0 && (x == 0 ? d.pair >> 16 : d.pair & 0xffff) != turn) continue;
-                uint t = d.q == N_SAME ? d.same : i;
-                if (f.nodes[t].n < least) continue;
-                bool first = to[t] == NONE;
-                to[i] = 0;
-                if (first || t == i) ways[t] = i;
-                if (first) {
-                    to[t] = 0;
-                    next.push_back(t);
-                }
-            }
+        with[w[root].lines]++;
+        for (uint k = 0; k < n; k++) {
+            uint i = order[k], t = w[i].at;
+            if (w[i].from == NONE || to[w[i].from] == NONE || w[t].lines < least) continue;
+            bool first = to[t] == NONE;
+            to[i] = to[t] = 0;
+            if (first || t == i) ways[t] = i;
+            if (first) with[w[t].lines]++;
         }
-    };
-    go(0);
-    for (uint i = 0; i < n; i++)
-        if (to[i] != NONE && f.nodes[i].q != N_SAME) with[std::min(f.nodes[i].n, many)]++;
-    uint least = flow_least(with, most);
-    if (least > 0) go(least);
+        if (again == 0 && (least = flow_least(with, most)) == 0) break;
+    }
     size_t stay = 0, same = 0;
+    std::fill(with.begin(), with.end(), 0);
     for (uint i = 0; i < n; i++) {
-        GNode& d = f.nodes[i];
-        if (to[i] == NONE || i == root || d.q == N_SAME) continue;
+        if (to[i] == NONE || i == root || w[i].at != i) continue;
         stay++;
         if (ways[i] != i) {
+            GNode& d = f.nodes[i];
             d.parent = f.nodes[ways[i]].parent;
             d.pair = f.nodes[ways[i]].pair;
             to[ways[i]] = NONE;
         }
     }
-    std::fill(with.begin(), with.end(), 0);
     for (uint i = 0; i < n; i++) {
-        if (to[i] == NONE || f.nodes[i].q != N_SAME) continue;
-        with[std::min(f.nodes[f.nodes[i].parent].n, many)]++;
+        if (to[i] == NONE || w[i].at == i) continue;
+        with[w[w[i].from].lines]++;
         same++;
     }
-    // (no more of the places that only point than leave half of the store free: the ones where most lines come by stay)
-    size_t room = f.H.max_nodes / 2 > stay ? f.H.max_nodes / 2 - stay : 0;
+    // (no more of the places that only point than half as many as positions may stay: the ones where most lines come by)
+    size_t room = std::max(most / 2, 16u);
     uint by = same > room ? flow_least(with, (uint)room) : 0;
-    for (uint i = 0; i < n; i++) {
-        const GNode& d = f.nodes[i];
-        if (to[i] != NONE && d.q == N_SAME && std::min(f.nodes[d.parent].n, many) < by) to[i] = NONE;
-    }
+    if (by > 0)
+        for (uint i = 0; i < n; i++)
+            if (to[i] != NONE && w[i].at != i && w[w[i].from].lines < by) to[i] = NONE;
 }
 // The tree cut down to what lies under the root (with x >= 0: under turn `turn` of fighter `x` there), or of that the `most`
 // positions that the most lines went on from, and moved together at the front of the store. The turns that lead to a position
@@ -932,8 +933,11 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
                 d.parent = NONE;
             }
             f.nodes[to[i]] = d;
-            f.pos[to[i]] = f.pos[i];
-            if (joined) f.names[to[i]] = f.names[i];
+            if (joined) {
+                f.names[to[i]] = f.names[i];
+                f.levels[to[i]] = f.levels[i];
+            }
+            if (d.q != N_SAME) f.pos[to[i]] = f.pos[i];
         }
         for (uint p = 0; p < PARTS; p++)
             if (held[p] > 0 && out[p] != f.acts + start[p]) memcpy((void*)(f.acts + start[p]), (const void*)out[p], held[p] * sizeof(GAct));

@@ -48,7 +48,7 @@ fn main() {
                     let (t, made, _) = q.told();
                     let root = q.root();
                     let depth = { let d = q.chip.tree().0; d[..made as usize].iter().map(|d| d.n as f64).sum::<f64>() / t.lines as f64 };
-                    let mut out = format!("TOLD {} {p} lines {} walks {} batches {} positions {} moved {} joined {}\n", f[0], t.lines, t.walks, q.batches, q.worked, q.moved.0, t.joined);
+                    let mut out = format!("TOLD {} {p} lines {} walks {} batches {} positions {} moved {} joined {} ms a move {:.1}\n", f[0], t.lines, t.walks, q.batches, q.worked, q.moved.0, t.joined, 1e3 * q.moved.1 / q.moved.0.max(1) as f64);
                     use std::fmt::Write;
                     for x in 0..2 {
                         let total: f64 = root[x].iter().map(|t| t.1 as f64).sum();
