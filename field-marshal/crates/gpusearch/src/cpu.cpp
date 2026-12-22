@@ -108,6 +108,8 @@ void gs_flow_finish(Flow* f) {
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
+// how fast the weight of the shares grows with the lines
+void gs_flow_grow(Flow* f, float grow) { f->H.grow = grow; }
 // lines on their way down at once, no more than the flow was made for
 void gs_flow_walkers(Flow* f, unsigned lines) { f->H.walkers = lines; }
 // pairs of turns worked out ahead, a position that a line waited for

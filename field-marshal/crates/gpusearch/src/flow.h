@@ -53,6 +53,7 @@ struct FlowHow {
     uint kids;            // pairs of turns worked out ahead, a position that a line waited for
     uint walkers;         // lines on their way down at once
     uint max_nodes, max_acts;
+    float grow;           // at a position with n lines the shares weigh c + grow * ln(1 + n / 500)
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
 };
 struct FlowStep {
@@ -266,7 +267,7 @@ static inline int flow_on(Flow& f, uint slot, float& v) {
     uint n = d.n;
     if (node != f.root && d.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(n - d.weave))) return L_FULL;
     GAct *a = f.acts + l.acts[0], *b = f.acts + l.acts[1];
-    float c_root = f.H.c * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;
+    float c_root = (f.H.grow > 0.0f ? f.H.c + f.H.grow * logf(1.0f + (float)n / 500.0f) : f.H.c) * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;
     uint i, j;
     if (f.first >= 0 && node == f.root) {
         i = f.first == 0 ? f.first_turn : flow_reply(f);

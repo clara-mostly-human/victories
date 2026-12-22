@@ -32,6 +32,8 @@ pub struct FlowHow {
     /// positions and turns the store has room for
     pub max_nodes: u32,
     pub max_acts: u32,
+    /// at a position with n lines the shares weigh `c` + `grow` x ln(1 + n / 500)
+    pub grow: f32,
     /// the part of a list's shares that all its turns get alike (`PvConfig::even`)
     pub even: f32,
 }
@@ -41,7 +43,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, grow: 0.0, even: d.even }
     }
 }
 
@@ -99,6 +101,7 @@ extern "C" {
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_grow(f: *mut c_void, grow: f32);
     fn gs_flow_walkers(f: *mut c_void, lines: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
@@ -330,6 +333,10 @@ impl<C: Chip> Flow<C> {
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {
         unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
+    }
+    /// How fast the weight of the shares grows with the lines from now on (`FlowHow::grow`).
+    pub fn growing(&mut self, grow: f32) {
+        unsafe { gs_flow_grow(self.f, grow) };
     }
     /// How many lines are on their way down at once from now on, up to `FlowHow::walkers`.
     pub fn going_down(&mut self, walkers: u32) {
