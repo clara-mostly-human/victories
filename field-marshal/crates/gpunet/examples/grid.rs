@@ -1,5 +1,6 @@
 //! What sets the speed with few lines under way:
-//!   grid MAP NET.json ROUNDS MS SETTING...      SETTING: FLIGHT:LEAST:DEEP:CORES (`Batching`)
+//!   grid MAP NET.json ROUNDS MS SETTING...      SETTING: FLIGHT:LEAST:DEEP:CORES[:PAIRS]
+//! (`Batching`; PAIRS 1: `by_pair`, `again` and `cap` 1; 2: without `cap`; 3: `by_pair` alone; 4: without `again`)
 //! First the round trip of one batch by its size, alone on the GPU and with a second one behind it, then lines a second
 //! of whole moves, every setting once a round on the same position, in an order that turns.
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ fn main() {
     let net = PvNet::load(std::path::Path::new(&a[2])).unwrap();
     let e = Engine::shipped(&a[1]);
     let (rounds, ms): (usize, u64) = (a[3].parse().unwrap(), a[4].parse().unwrap());
-    let sets: Vec<[usize; 4]> = a[5..].iter().map(|s| { let v: Vec<usize> = s.split(':').map(|x| x.parse().unwrap()).collect(); [v[0], v[1], v[2], v[3]] }).collect();
+    let sets: Vec<[usize; 5]> = a[5..].iter().map(|s| { let v: Vec<usize> = s.split(':').map(|x| x.parse().unwrap()).collect(); [v[0], v[1], v[2], v[3], v.get(4).copied().unwrap_or(0)] }).collect();
     let g = victris_gpunet::GpuNet::open(&net, 10).unwrap();
     let mut rng = Rng::new(7);
     for k in 0..2 {
@@ -44,16 +45,20 @@ fn main() {
     let mut s = e.new_match(1);
     let mut rows: Vec<Vec<f64>> = Vec::new();
     let mut idle = vec![0.0; sets.len()];
+    let mut size = vec![0.0; sets.len()];
+    let mut waits = vec![0.0; sets.len()];
     for k in 0..rounds {
         let mut row = vec![0.0; sets.len()];
         for i in 0..sets.len() {
             let w = (i + k) % sets.len();
-            let [flight, least, deep, cores] = sets[w];
+            let [flight, least, deep, cores, pairs] = sets[w];
             while !g.rested() { std::thread::sleep(Duration::from_micros(50)); }
             let mut q = Search::new(&e, &net, PvConfig { max_nodes: 600_000, ..Default::default() });
             let t = Instant::now();
-            let r = q.iterate_batched(&s, u32::MAX, cores, Some(t + Duration::from_millis(ms)), &g, Batching { flight, least, deep, loss: 0.0, grace: Duration::ZERO, ..Default::default() });
+            let r = q.iterate_batched(&s, u32::MAX, cores, Some(t + Duration::from_millis(ms)), &g, Batching { flight, least, deep, loss: 0.0, by_pair: pairs > 0, again: pairs == 1 || pairs == 2, cap: if pairs == 1 || pairs == 4 { 1.0 } else { 0.0 }, grace: Duration::ZERO, ..Default::default() });
             row[w] = r.lines as f64 / t.elapsed().as_secs_f64();
+            size[w] += r.lines as f64 / r.batches.max(1) as f64 / rounds as f64;
+            waits[w] += r.waits as f64 / r.lines.max(1) as f64 / rounds as f64;
             idle[w] += r.waited.as_secs_f64() / t.elapsed().as_secs_f64() / rounds as f64;
         }
         rows.push(row);
@@ -65,10 +70,10 @@ fn main() {
             if s.result.is_some() { s = e.new_match(k as i64 + 2); }
         }
     }
-    println!("{} {rounds} moves of {ms} ms a setting (under way : batch : out at once : cores)", a[1]);
+    println!("{} {rounds} moves of {ms} ms a setting (under way : batch : out at once : cores : by pair)", a[1]);
     for (w, set) in a[5..].iter().enumerate() {
         let col: Vec<f64> = rows.iter().map(|r| r[w]).collect();
         let by: Vec<f64> = rows.iter().map(|r| r[w] / r[0]).collect();
-        println!("  {set:>14}: {:>7.0} lines a second, best {:>7.0}; {:.2} times {} (middle one); the choosing core waits {:.0}% of the time", mid(col.clone(), 0.5), mid(col, 1.0), mid(by, 0.5), a[5], 100.0 * idle[w]);
+        println!("  {set:>14}: {:>7.0} lines a second, best {:>7.0}; {:.2} times {} (middle one); the choosing core waits {:.0}% of the time; {:.0} lines a batch, {:.2} waits a line", mid(col.clone(), 0.5), mid(col, 1.0), mid(by, 0.5), a[5], 100.0 * idle[w], size[w], waits[w]);
     }
 }
