@@ -20,12 +20,16 @@ const V_MISSES: i32 = 105;
 const V_BORN: i32 = 106;
 const V_ASKED: i32 = 107;
 const V_ACT: i32 = 108;
+/// what a position is likely to be worth
+const V_ESTS: i32 = 109;
+/// the mixes of a wave
+const V_MIXES: i32 = 110;
 /// a layer's number, one buffer each
 const V_LAYER: i32 = 112;
 const HEAD: i32 = 26;
 /// shots in the air a position has room for (TP in that build of the programs)
 pub const SHOTS: usize = 8;
-const GUESS: usize = 16;
+const GUESS: usize = 24;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -152,6 +156,8 @@ struct Layer {
     part: u32,
     all_miss: u32,
     all_born: u32,
+    each: [u32; 3],
+    act_from: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -179,8 +185,9 @@ struct Head {
     now_from: u32,
     now_n: u32,
     now_groups: [u32; 3],
+    tries: u32,
 }
-const _: () = assert!(std::mem::size_of::<Layer>() == 96);
+const _: () = assert!(std::mem::size_of::<Layer>() == 112);
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 struct Node {
@@ -189,12 +196,12 @@ struct Node {
     list: [u32; 2],
     nt: [u16; 2],
     n: [u16; 2],
-    fresh: [u16; 2],
+    fresh: [u32; 2],
     on: [[u16; GUESS]; 2],
     used: [[u8; GUESS]; 2],
     made: u32,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 256);
+const _: () = assert!(std::mem::size_of::<Node>() == 36 + 14 * GUESS);
 
 /// A new position of the layer that was last played: its number, the one it comes from, the turns
 /// that lead to it (`code`s, ours and theirs), its key and the gain of that tick.
@@ -241,7 +248,7 @@ pub struct Room {
 impl Room {
     pub fn bytes(&self) -> usize {
         let all = self.nodes + self.lasts;
-        all * (std::mem::size_of::<WvState>() + 8 + 16) + self.nodes * (256 + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 8 + self.asked * 17 * 8 + self.cells * 8 + self.misses * 36 + self.turns * 4
+        all * (std::mem::size_of::<WvState>() + 8 + 4 + 16) + self.nodes * (36 + 14 * GUESS + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 8 + self.asked * (18 * 4 + 8 * GUESS) + self.cells * 8 + self.misses * 36 + self.turns * 4
     }
 }
 
@@ -283,12 +290,13 @@ pub fn turn(e: &Engine, t: u32) -> RawTurn {
 
 impl LastGpu {
     /// Makes room and puts the positions there, all with `depth` ticks to go.
-    pub fn wave_open(&mut self, room: Room, all: &[(WvState, u128)], depth: u32, eps: f32) {
+    pub fn wave_open(&mut self, room: Room, all: &[(WvState, u128)], depth: u32, eps: f32, tries: u32) {
         let n = room.nodes + room.lasts;
         self.buf_of::<WvState>(0, V_STATES, n);
         self.buf_of::<Node>(0, V_NODES, room.nodes);
         self.buf_of::<[f32; 2]>(0, V_BOUNDS, n);
         self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes);
+        self.buf_of::<f32>(0, V_ESTS, n);
         self.buf_of::<[u64; 2]>(0, V_KEYS, n);
         let slots = (2 * n).next_power_of_two();
         let table = self.buf_of::<u32>(0, V_TABLE, slots);
@@ -299,7 +307,8 @@ impl LastGpu {
         self.buf_of::<[u64; 4]>(0, V_MISSES, room.misses);
         self.buf_of::<u32>(0, V_BORN, room.misses);
         self.buf_of::<u32>(0, V_ASKED, room.asked * 17);
-        self.buf_of::<u32>(0, V_ACT, room.asked * 17);
+        self.buf_of::<u32>(0, V_ACT, room.asked);
+        self.buf_of::<[f32; 2 * GUESS]>(0, V_MIXES, room.asked);
         for r in 0..16 {
             self.buf_of::<u32>(0, V_LAYER + r, 4)[0] = r as u32;
         }
@@ -307,6 +316,7 @@ impl LastGpu {
             self.buf_of::<WvState>(0, V_STATES, n)[i] = *s;
             self.buf_of::<Node>(0, V_NODES, room.nodes)[i] = Node::default();
             self.buf_of::<[f32; 2]>(0, V_BOUNDS, n)[i] = [-1000.0, 1000.0];
+            self.buf_of::<f32>(0, V_ESTS, n)[i] = 0.0;
             self.buf_of::<[u32; 4]>(0, V_ASKS, room.nodes)[i] = [i32::MAX as u32, i32::MIN as u32, 0, 0];
             // (two of them can be the same: each is worked out by itself, and nothing leads to them)
             self.buf_of::<[u64; 2]>(0, V_KEYS, n)[i] = [(k >> 64) as u64, *k as u64];
@@ -323,12 +333,13 @@ impl LastGpu {
             roots: all.len() as u32,
             depth,
             eps,
+            tries,
             ..Default::default()
         };
     }
 
     fn wave_places(&self, r: u32) -> Vec<u32> {
-        places(&[(4, V_STATES), (6, V_NODES), (7, V_BOUNDS), (8, V_ASKS), (9, V_KEYS), (10, V_TABLE), (11, V_STRIPS), (12, V_CELLS), (13, V_TURNS), (14, V_MISSES), (15, V_BORN), (16, V_ASKED), (17, V_ACT), (25, V_LAYER + r as i32)])
+        places(&[(4, V_STATES), (6, V_NODES), (7, V_BOUNDS), (8, V_ASKS), (9, V_KEYS), (10, V_TABLE), (11, V_STRIPS), (12, V_CELLS), (13, V_TURNS), (14, V_MISSES), (15, V_BORN), (16, V_ASKED), (17, V_ACT), (18, V_ESTS), (19, V_MIXES), (25, V_LAYER + r as i32)])
     }
     /// The kernels of a wave, by part: a new wave begins; down through layer `r` up to its new
     /// positions; what they ask of the layer after; and up through it.
@@ -340,13 +351,13 @@ impl LastGpu {
     pub fn wave_begin(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
         // (a `Layer`'s counts: asked, act, cells, miss, born; the groups are the second word of each)
-        l.extend([kernel("wave_begin%"), as_told(96 * r + 4), kernel("wave_part%"), 1]);
+        l.extend([kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_part%"), 1]);
         l
     }
     /// A part of the layer's cells (`wave_left`), and what the next one is.
     pub fn wave_part(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
-        let told = |k: u32| as_told(96 * r + 16 * k + 4);
+        let told = |k: u32| as_told(112 * r + 16 * k + 4);
         let now = as_told(std::mem::offset_of!(Head, now_groups) as u32);
         l.extend([kernel("wave_play%"), now, kernel("wave_same%"), told(3), kernel("wave_born%"), told(4)]);
         l
@@ -354,7 +365,7 @@ impl LastGpu {
     /// And puts the new positions where they lead to (after `wave_born`: until then a cell holds its strip).
     pub fn wave_link(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
-        l.extend([kernel("wave_link%"), as_told(96 * r + 16 * 3 + 4)]);
+        l.extend([kernel("wave_link%"), as_told(112 * r + 16 * 3 + 4)]);
         l
     }
     pub fn wave_next(&self, r: u32) -> Vec<u32> {
@@ -368,12 +379,12 @@ impl LastGpu {
     }
     pub fn wave_ask(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
-        l.extend([kernel("wave_ask%"), as_told(96 * r + 16 + 4)]);
+        l.extend([kernel("wave_ask%"), as_told(112 * r + 96)]);
         l
     }
     pub fn wave_up(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
-        l.extend([kernel("wave_worth%"), as_told(96 * r + 16 + 4)]);
+        l.extend([kernel("wave_worth%"), as_told(112 * r + 96)]);
         l
     }
     /// Has the GPU run these, and waits: its time in ms.
@@ -396,6 +407,7 @@ impl LastGpu {
     }
     pub fn wave_set(&mut self, i: u32, v: [f32; 2]) {
         self.buf_of::<[f32; 2]>(0, V_BOUNDS, i as usize + 1)[i as usize] = v;
+        self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize] = (v[0] + v[1]) * 0.5;
     }
     pub fn wave_state(&self, i: u32) -> WvState {
         self.buf_of::<WvState>(0, V_STATES, i as usize + 1)[i as usize]
@@ -418,10 +430,60 @@ impl LastGpu {
             })
             .collect()
     }
+    /// The worlds' rules, walls and tables, a file each (b00.bin is what is at place 0), for a program that runs without the rest.
+    pub fn wave_worlds(&self, to: &str) -> std::io::Result<()> {
+        let b = self.bytes();
+        for k in [0usize, 1, 2, 3, 5, 21, 22, 23, 24] {
+            std::fs::write(format!("{to}/b{k:02}.bin"), &self.buf_of::<u8>(0, k as i32, b[k] as usize)[..])?;
+        }
+        Ok(())
+    }
     /// A position's lists of turns, ours and theirs: where they begin and how many there are.
     pub fn wave_lists(&mut self, i: u32, list: [u32; 2], nt: [u16; 2]) {
         let q = &mut self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
         (q.list, q.nt) = (list, nt);
+    }
+    /// What a position is likely to be worth, and each side's guess (places in its list).
+    pub fn wave_hint(&mut self, i: u32, est: f32, guess: &[Vec<u16>; 2]) {
+        let v = self.wave_bounds(i);
+        self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize] = est.clamp(v[0], v[1]);
+        if guess.iter().any(|g| g.is_empty()) {
+            return;
+        }
+        let q = &mut self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        for (z, g) in guess.iter().enumerate() {
+            let n = g.len().min(GUESS);
+            q.on[z][..n].copy_from_slice(&g[..n]);
+            q.used[z] = [0; GUESS];
+            q.n[z] = n as u16;
+            q.fresh[z] = (1u32 << n) - 1;
+        }
+        q.made = 1;
+    }
+    /// What the waves came to at a position: what it is likely to be worth, and the turns of each side's last mix.
+    pub fn wave_plan(&self, i: u32) -> Option<(f32, [Vec<u32>; 2])> {
+        let q = &self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        if q.made == 0 {
+            return None;
+        }
+        let l = [0, 1].map(|z| {
+            let last = q.used[z][..q.n[z] as usize].iter().max().copied().unwrap_or(0);
+            (0..q.n[z] as usize).filter(|k| q.used[z][*k] == last).map(|k| q.list[z] + q.on[z][k] as u32).map(|at| self.buf_of::<u32>(0, V_TURNS, at as usize + 1)[at as usize]).collect()
+        });
+        Some((self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize], l))
+    }
+    pub fn wave_list(&self, at: u32, n: u16) -> Vec<u32> {
+        self.buf_of::<u32>(0, V_TURNS, at as usize + n as usize)[at as usize..].to_vec()
+    }
+    /// For a look: what it is likely to be worth, turns in each guess, those new, those in the last mix, and turns there are.
+    pub fn wave_look(&self, i: u32) -> (f32, [[usize; 4]; 2]) {
+        let q = &self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        let l = [0, 1].map(|z| {
+            let n = q.n[z] as usize;
+            let last = q.used[z][..n].iter().max().copied().unwrap_or(0);
+            [n, q.fresh[z].count_ones() as usize, (0..n).filter(|k| q.used[z][*k] == last).count(), q.nt[z] as usize]
+        });
+        (self.buf_of::<f32>(0, V_ESTS, i as usize + 1)[i as usize], l)
     }
     /// Turns from place `at` on.
     pub fn wave_turns(&mut self, at: u32, l: &[u32]) {

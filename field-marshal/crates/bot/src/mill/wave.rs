@@ -30,6 +30,8 @@ pub struct Went {
     /// positions the engine and the GPU don't agree on, their fingerprints, gains
     pub wrong: [u64; 3],
     pub checked: u64,
+    /// positions that were known with a tick less
+    pub hinted: u64,
     /// lists of turns that are not the same, and turns in them
     pub lists: usize,
     pub turns: u32,
@@ -80,8 +82,27 @@ impl Lists {
     }
 }
 
+/// What a solve with a tick less came to, by position and the store's fingerprint: what it is likely to be worth, and the
+/// turns of each side's mix.
+pub type Hints = HashMap<(usize, u128), (f32, [Vec<u32>; 2])>;
+
+fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32) -> bool {
+    let Some((est, guess)) = hints.get(&(i, g.win.key(s, g.x, r - 1).0)) else { return false };
+    let on = [0, 1].map(|z| {
+        let seat = if z == 0 { g.x } else { 1 - g.x };
+        let (at, n) = lists.at[&(w, r, (by.key)(i, s, seat, r))];
+        let l = gpu.wave_list(at, n);
+        let mut to: Vec<u16> = guess[z].iter().filter_map(|t| l.iter().position(|k| k == t).or_else(|| l.iter().position(|k| k & 127 == t & 127)).map(|k| k as u16)).collect();
+        to.sort_unstable();
+        to.dedup();
+        to
+    });
+    gpu.wave_hint(node, *est, &on);
+    true
+}
+
 /// For each position a floor and a ceiling.
-pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, room: Room, by: &By) -> Result<(Vec<[f32; 2]>, Went), String> {
+pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints) -> Result<(Vec<[f32; 2]>, Went), String> {
     let t0 = Instant::now();
     let mut gpu = LastGpu::open()?;
     gpu.kill = KILL.load(Ordering::Relaxed);
@@ -93,15 +114,17 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, room: Room, by: &By
         let s = WvState::of(g.e, &g.s, w, g.x).ok_or("a position the GPU does not hold")?;
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
-    gpu.wave_open(room, &there, depth, eps);
+    gpu.wave_open(room, &there, depth, eps, tries);
     let mut lists = Lists::default();
     for (i, g) in all.iter().enumerate() {
         lists.put(&mut gpu, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, room.turns)?;
+        hint(&mut gpu, &lists, by, hints, g, i, i as u32, there[i].0.world as u32, &g.s, depth);
     }
     let mut went = Went::default();
     // (whose map and rules, and the position)
     let mut seen: HashMap<u32, (usize, State)> = all.iter().enumerate().map(|(i, g)| (i as u32, (i, g.s))).collect();
     let mut first = true;
+    let mut lasts: Vec<(usize, u128, f32)> = Vec::new();
     let (dump, mut most_kept) = (std::env::var("WAVE_DUMP").ok(), 0);
     while went.waves < most {
         let l = gpu.wave_reset();
@@ -115,6 +138,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, room: Room, by: &By
             went.gpu_ms += gpu.wave_run(&l)?;
             let mut kept: Vec<victris_gpu::GState> = Vec::new();
             let mut whose: Vec<u32> = Vec::new();
+            let mut worth: Vec<f32> = Vec::new();
             while gpu.wave_left() > 0 {
                 let l = gpu.wave_part(r);
                 went.gpu_ms += gpu.wave_run(&l)?;
@@ -146,9 +170,14 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, room: Room, by: &By
                             whose.push(there[i].0.world as u32 | (g.x as u32) << 8 | 1 << 9);
                         }
                         let v = (by.last)(i, &st) as f32;
+                        if dump.is_some() {
+                            worth.push(v + lead(&st, g.x) as f32);
+                        }
                         gpu.wave_set(b.node, [v, v]);
+                        lasts.push((i, b.key, v));
                     } else {
                         lists.put(&mut gpu, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, room.turns)?;
+                        went.hinted += hint(&mut gpu, &lists, by, hints, g, i, b.node, there[i].0.world as u32, &st, r - 1) as u64;
                         seen.insert(b.node, (i, st));
                     }
                 }
@@ -166,6 +195,8 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, room: Room, by: &By
                 let bytes = |p: *const u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
                 std::fs::write(format!("{to}/states.bin"), bytes(kept.as_ptr() as *const u8, std::mem::size_of_val(&kept[..]))).unwrap();
                 std::fs::write(format!("{to}/world_x.bin"), bytes(whose.as_ptr() as *const u8, 4 * whose.len())).unwrap();
+                std::fs::write(format!("{to}/worth.bin"), bytes(worth.as_ptr() as *const u8, 4 * worth.len())).unwrap();
+                gpu.wave_worlds(to).unwrap();
                 eprintln!("dumped {} last ticks", kept.len());
             }
             let l = gpu.wave_ask(r);
@@ -180,7 +211,15 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, room: Room, by: &By
         }
         if std::env::var("WAVE_SHOW").is_ok() {
             let v = gpu.wave_bounds(0);
-            eprintln!("wave {}: {:?} {:?}", went.waves, v, (1..=depth).rev().map(|r| gpu.wave_layer(r)).collect::<Vec<_>>());
+            eprintln!("wave {}: {:?} {:?} {:?}", went.waves, v, gpu.wave_look(0), (1..=depth).rev().map(|r| gpu.wave_layer(r)).collect::<Vec<_>>());
+        }
+    }
+    hints.clear();
+    hints.extend(lasts.into_iter().map(|(i, k, v)| ((i, k), (v, [Vec::new(), Vec::new()]))));
+    for (n, (i, s)) in &seen {
+        if let Some(p) = gpu.wave_plan(*n) {
+            let r = depth - (s.tick - all[*i].s.tick) as u32;
+            hints.insert((*i, all[*i].win.key(s, all[*i].x, r).0), p);
         }
     }
     went.told = gpu.wave_told();
