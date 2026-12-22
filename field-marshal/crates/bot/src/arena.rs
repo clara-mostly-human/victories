@@ -119,6 +119,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
             trackers[i].shot_origin = true;
         }
+        trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
