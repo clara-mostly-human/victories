@@ -29,6 +29,8 @@
 //!   shot that does the same on those few tiles. --why-check 1: each of those is solved too.
 //! --limits 1 (default): to rule a left-out turn out it is first asked only whether the next
 //!   situation is worth more than a limit to one side (`limit`), before it is solved in full.
+//! --ties 1: also every turn that makes sure of the worth by itself, for both, as places in the
+//!   turn list for that many ticks (2: some of them are checked with `gives_up`).
 //! --lists R: every line also gets the whole situation and all turns of both for R ticks (with
 //!   --max 0 nothing is solved).
 //! --plain 1: where floor and ceiling of a situation agree, that is its worth; no game is solved.
@@ -1091,6 +1093,8 @@ struct Count {
     limits: u64,
     limited: u64,
     plainly: u64,
+    guesses: u64,
+    guessed: u64,
     /// turns thrown out by another shot of the same move alone
     topped: u64,
     /// --fold-check: pairs with one digest and two fingerprints
@@ -4221,6 +4225,9 @@ fn lean(c: &mut Ctx, s: &State, r: u32, ask: Option<(usize, f64)>) -> Option<(No
                 }
                 if let Some(u) = u.filter(|u| *u > best[z].1) {
                     best[z] = (Some(q), u);
+                    if r >= FIRST.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                 }
             }
         }
@@ -4278,11 +4285,17 @@ struct Limit {
     over: [f64; 2],
     /// the turns that showed it last, ours and theirs
     with: [Vec<RawTurn>; 2],
+    /// for each side the other's mix that holds it to the most it can get
+    held: [Vec<(RawTurn, f32)>; 2],
 }
 
 /// --order R: with `R` ticks to go or more the turns left out are tried in the order of what they
 /// seem worth
 static ORDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5);
+
+/// --first R: with `R` ticks to go or more the first turn found to do better is put back, not the
+/// best of them all (0, the default: never)
+static FIRST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// --least P: `limit` is asked where at least `P` in 100 of the last ones held
 static LEAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(35);
@@ -4336,7 +4349,7 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
             eprintln!("LIMIT WRONG with {r} ticks to go: fighter {} {said:?} than {t}, {v} by itself, at {s:?}", seat + 1);
         }
     }
-    let q = c.kill.limits.entry(k).or_insert_with(|| Limit { most: [(f64::INFINITY, None), (f64::INFINITY, None)], over: [f64::NEG_INFINITY; 2], with: Default::default() });
+    let q = c.kill.limits.entry(k).or_insert_with(|| Limit { most: [(f64::INFINITY, None), (f64::INFINITY, None)], over: [f64::NEG_INFINITY; 2], with: Default::default(), held: Default::default() });
     q.with = [n.xs.iter().map(|k| k.0).collect(), n.ys.iter().map(|k| k.0).collect()];
     if said == Asked::More {
         q.over[z] = q.over[z].max(t);
@@ -4346,7 +4359,75 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
     c.kill.tries[(r as usize).min(LONG)][1] += 1;
     let whole = whole?;
     q.most[z] = (t, Some(whole.clone()));
+    q.held[z] = if z == 0 { n.ys } else { n.xs };
     Some((t, whole))
+}
+
+/// For both sides, ours first: the places in the turn list for `r` ticks of the turns that by
+/// themselves make sure of the worth `v` of `s`, whatever the other plays, so each of them is as
+/// good as the best. None where time ran out. (No turn does where it takes a mix.)
+fn ties(c: &mut Ctx, s: &State, r: u32, v: f64) -> [Option<Vec<usize>>; 2] {
+    let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    turns(c.e, s, c.x, r, &mut ours);
+    turns(c.e, s, 1 - c.x, r, &mut theirs);
+    let lists = [&ours[..], &theirs[..]];
+    let mut kids = Kids::new(c, &ours, &theirs, r);
+    let node = c.memo.get(&key(s, r));
+    let played = node.map(|n| [n.xs.clone(), n.ys.clone()]).unwrap_or_default();
+    [0, 1].map(|z| {
+        let who = if z == 0 { 1 - c.x } else { c.x };
+        let need = if z == 0 { -v } else { v } + 1e-6;
+        // the answer that has beaten a turn lately is tried first
+        let mut answers: Vec<usize> = (0..lists[1 - z].len()).collect();
+        for t in &played[1 - z] {
+            if let Some(i) = answers.iter().position(|q| lists[1 - z][*q] == t.0) {
+                answers[..=i].rotate_right(1);
+            }
+        }
+        let mut good = Vec::new();
+        for q in 0..lists[z].len() {
+            let mut rests = [Why::of(r), Why::of(r)];
+            let mut by = None;
+            for (i, a) in answers.iter().enumerate() {
+                let on = [if z == 0 { (1.0, q, *a) } else { (1.0, *a, q) }];
+                let better = beats_kids(c, s, lists, &mut kids, who, &on, need, Try::Limits, &mut rests).is_some();
+                if c.stop || c.t0.elapsed().as_secs_f64() > c.budget {
+                    return None;
+                }
+                if better {
+                    by = Some(i);
+                    break;
+                }
+            }
+            match by {
+                Some(i) => answers[..=i].rotate_right(1),
+                None => good.push(q),
+            }
+        }
+        Some(good)
+    })
+}
+
+/// --guess R: with `R` ticks to go or more it is first asked whether the worth is that with a tick
+/// less to go (0, the default: never)
+static GUESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The answer for `s` over `r` ticks when its worth is what it is with a tick less to go, as it is
+/// more often than not: neither side gets more than that, which takes no worth of anything after.
+fn guess(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
+    let t = c.memo.get(&key(s, r - 1)).map(|n| n.v).or_else(|| c.near.and_then(|n| n.worths.get(c.win.key(s, c.x, r - 1).0)).map(|w| w.v))?;
+    c.n.guesses += 1;
+    let k = key(s, r);
+    let (_, a) = limit(c, s, r, c.x, t, false)?;
+    let ys = c.kill.limits.get(&k)?.held[0].clone();
+    let (_, b) = limit(c, s, r, 1 - c.x, -t, false)?;
+    let xs = c.kill.limits.get(&k)?.held[1].clone();
+    if xs.is_empty() || ys.is_empty() {
+        return None;
+    }
+    c.n.guessed += 1;
+    c.kill.whole = Some(std::rc::Rc::new([a[0].clone(), b[1].clone()]));
+    Some(Node { v: t, xs, ys })
 }
 
 /// What `s` is worth to us over `r` ticks when each tick both choose without seeing the other's turn.
@@ -4391,7 +4472,17 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
         }
     }
     if r > 1 && c.last.is_some() && c.gpu.is_none() {
-        let Some((n, _)) = lean(c, s, r, None) else { return 0.0 };
+        let found = if r >= GUESS.load(std::sync::atomic::Ordering::Relaxed) { guess(c, s, r) } else { None };
+        if c.stop {
+            return 0.0;
+        }
+        let n = match found {
+            Some(n) => n,
+            None => {
+                let Some((n, _)) = lean(c, s, r, None) else { return 0.0 };
+                n
+            }
+        };
         let v = n.v;
         let whole = c.kill.whole.take();
         if let (Some((k, sym)), Some(w)) = (id, &whole) {
@@ -5334,10 +5425,14 @@ fn main() {
     SLABS.store(num("--slabs", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     WHYS.store(num("--whys", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     WHYS_KEPT.store(num("--whys-kept", 40000.0) as usize, std::sync::atomic::Ordering::Relaxed);
+    let with_ties = num("--ties", 0.0) > 0.0;
+    let tie_check = num("--ties", 0.0) > 1.0;
     // --lists R: every line also gets the whole situation and all turns of both for R ticks
     let lists = num("--lists", 0.0) as u32;
     ORDER.store(num("--order", 5.0) as u32, std::sync::atomic::Ordering::Relaxed);
     LEAST.store(num("--least", 35.0) as u32, std::sync::atomic::Ordering::Relaxed);
+    FIRST.store(match num("--first", 0.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
+    GUESS.store(match num("--guess", 0.0) as u32 { 0 => u32::MAX, r => r }, std::sync::atomic::Ordering::Relaxed);
     LIMITS.store(num("--limits", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     AGAIN.store(num("--again", 3.0) as usize, std::sync::atomic::Ordering::Relaxed);
     WHY_FROM.store(num("--why-from", 0.0) as i32, std::sync::atomic::Ordering::Relaxed);
@@ -5605,10 +5700,41 @@ fn main() {
                             "rows": (n.rows - p.rows) as f64 / nd, "cols": (n.cols - p.cols) as f64 / nd,
                             "rows_merged": (n.rows_merged - p.rows_merged) as f64 / nd, "cols_merged": (n.cols_merged - p.cols_merged) as f64 / nd,
                             "rows_used": (n.rows_used - p.rows_used) as f64 / nd, "cols_used": (n.cols_used - p.cols_used) as f64 / nd,
-                            "put_back": n.put_back - p.put_back, "idle": n.idle - p.idle, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new, "slabs": [n.quick - p.quick, n.slabs_new - p.slabs_new, n.duels - p.duels, n.needs - p.needs, n.slab_played - p.slab_played, n.alike - p.alike, n.topped - p.topped, n.limits - p.limits, n.limited - p.limited, n.plainly - p.plainly],
+                            "put_back": n.put_back - p.put_back, "idle": n.idle - p.idle, "entries": c.memo.len(), "cut": n.cut - p.cut, "tested": n.tested - p.tested, "plain": n.plain - p.plain, "pure_nodes": n.pure_nodes - p.pure_nodes, "shared": n.shared - p.shared, "store_hits": c.store_hits, "fold_hits": c.fold_hits, "gpu": n.gpu - p.gpu, "gpu_flagged": n.gpu_flagged - p.gpu_flagged, "gpu_unfit": n.gpu_unfit - p.gpu_unfit, "ones": n.ones - p.ones, "ones_new": n.ones_new - p.ones_new, "slabs": [n.quick - p.quick, n.slabs_new - p.slabs_new, n.duels - p.duels, n.needs - p.needs, n.slab_played - p.slab_played, n.alike - p.alike, n.topped - p.topped, n.limits - p.limits, n.limited - p.limited, n.plainly - p.plainly, n.guesses - p.guesses, n.guessed - p.guessed],
                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
                         }));
                         last = (now, c.n.clone());
+                        // --ties 1: at the deepest, for both every turn that is as good as the best
+                        if with_ties && d == max && d > 2 && !full {
+                            let t0 = Instant::now();
+                            c.t0 = t0;
+                            let found = ties(&mut c, &start, d, v);
+                            c.stop = false;
+                            if tie_check {
+                                let mut l = Vec::new();
+                                turns(e, &start, x, d, &mut l);
+                                let (mut seen, mut n) = ([0u32; 4], 0u64);
+                                if let Some(f) = &found[0] {
+                                    for (i, t) in l.iter().enumerate() {
+                                        n = n.wrapping_mul(6364136223846793005).wrapping_add(i as u64 + 11);
+                                        let tie = f.contains(&i);
+                                        if (n >> 40) % if tie { (f.len() as u64 / 8).max(1) } else { (l.len() as u64 / 8).max(1) } != 0 {
+                                            continue;
+                                        }
+                                        c.t0 = Instant::now();
+                                        if let Some(u) = gives_up(&mut c, &start, d, *t, v) {
+                                            seen[tie as usize * 2 + (u.abs() * SHARE < 1e-4) as usize] += 1;
+                                            if tie && u.abs() * SHARE >= 1e-4 {
+                                                eprintln!("TIE WRONG: {stem} tick {} turn {i} {t:?} gives up {}", start.tick, u * SHARE);
+                                            }
+                                        }
+                                        c.stop = false;
+                                    }
+                                }
+                                eprintln!("TIES {stem} {}: not marked and gives something up {}, not marked and gives nothing up {}, marked and gives something up {}, marked and gives nothing up {}", start.tick, seen[0], seen[1], seen[2], seen[3]);
+                            }
+                            rows.push(json!({ "ties": d, "ours": found[0], "theirs": found[1], "ties_secs": t0.elapsed().as_secs_f64() }));
+                        }
                         // --grade N: what the turns both really played give up, at the deepest
                         if grade > 0 && start.tick % grade == 0 && d == max && d > 1 && !full {
                             let us = gives_up(&mut c, &start, d, both[x], v);
@@ -5802,7 +5928,13 @@ fn main() {
                     line["turns"] = [x, 1 - x].map(|i| {
                         let mut l = Vec::new();
                         turns(e, &start, i, lists, &mut l);
-                        l.iter().map(|t| marshal::session::turn_json(start.tick, t, e)).collect::<Vec<_>>()
+                        // (short: move, dash, attack, target, null where there is none)
+                        l.iter()
+                            .map(|t| {
+                                let t = marshal::session::turn_json(start.tick, t, e);
+                                json!([t["move"], t["dash"], t["attack"]["name"], t["attack"]["target"]])
+                            })
+                            .collect::<Vec<_>>()
                     }).into();
                 }
                 // the text is made before the lock is taken and written in one go: formatted
@@ -5852,3 +5984,4 @@ fn main() {
         eprintln!("turns in an answer: {:?}", MIX_SIZES.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>());
     }
 }
+
