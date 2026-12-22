@@ -130,6 +130,7 @@ struct WvHead {
     atomic_uint xgiven;     // room for shots looked at by themselves (`extras`): given out, and in all
     uint xmax;
     uint rosy, tell;        // (for trying out)
+    uint shots;             // its own shots put into a guess at once (`wave_tell`)
     uint jobs[3], plans[3], jmax;   // groups on the list, of `wave_shots` and `wave_plan`, and the room
 };
 

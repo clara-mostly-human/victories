@@ -206,6 +206,7 @@ struct Head {
     xmax: u32,
     rosy: u32,
     tell: u32,
+    shots: u32,
     jobs: [u32; 3],
     plans: [u32; 3],
     jmax: u32,
@@ -297,7 +298,7 @@ pub struct Room {
 impl Room {
     pub fn bytes(&self, depth: u32) -> usize {
         let all = self.nodes + self.lasts;
-        all * (std::mem::size_of::<WvState>() + 8 + 8 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 8 * GUESS + 64 + 160 * JOBS) + self.cells * 17 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
+        all * (std::mem::size_of::<WvState>() + 8 + 8 + 16) + self.nodes * (std::mem::size_of::<Node>() + 16) + 4 * (2 * all).next_power_of_two() + self.strips * 16 + self.asked * (18 * 4 + 16 * GUESS + 64 + 160 * JOBS) + self.cells * 17 + self.misses * 36 + self.turns * 4 + self.todo * 8 + 4 * TILES * (self.nodes * (depth as usize - 1) + self.lasts)
     }
 }
 
@@ -377,7 +378,7 @@ impl LastGpu {
         self.buf_of::<u32>(0, V_BORN, room.misses);
         self.buf_of::<u32>(0, V_ASKED, room.asked * 17);
         self.buf_of::<u32>(0, V_ACT, room.asked);
-        self.buf_of::<[f32; 2 * GUESS]>(0, V_MIXES, room.asked);
+        self.buf_of::<[f32; 2 * GUESS]>(0, V_MIXES, room.asked * 2);
         for r in 0..16 {
             self.buf_of::<u32>(0, V_LAYER + r, 4)[0] = r as u32;
         }
@@ -418,6 +419,7 @@ impl LastGpu {
             xmax: room.cells as u32 / 4,
             jmax: room.asked as u32 * JOBS as u32,
             rosy: std::env::var("WAVE_ROSY").map_or(1, |v| v.parse().unwrap()),
+            shots: std::env::var("WAVE_SHOTS").map_or(2, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             ..Default::default()
         };
