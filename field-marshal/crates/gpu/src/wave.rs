@@ -213,6 +213,9 @@ struct Node {
     nx: [u16; 2],
     fresh: [u32; 2],
     xfresh: [[u32; APART / 32]; 2],
+    xneed: [[u32; APART / 32]; 2],
+    xfull: [[u32; APART / 32]; 2],
+    full: [u32; 2],
     on: [[u16; GUESS]; 2],
     x: [[u16; APART]; 2],
     mix: [[f32; GUESS]; 2],
@@ -220,7 +223,7 @@ struct Node {
     xused: [[u8; APART]; 2],
     made: u32,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 44 + 22 * GUESS + 6 * APART + APART / 4);
+const _: () = assert!(std::mem::size_of::<Node>() == 52 + 22 * GUESS + 6 * APART + 3 * APART / 4);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -596,8 +599,15 @@ impl LastGpu {
         (from..from + n.min(most)).map(|k| {
             let q = &self.buf_of::<Node>(0, V_NODES, act[k] as usize + 1)[act[k] as usize];
             let bites = [0, 1].map(|z| (f32::from_bits(a[2 * k + z][0]), a[2 * k + z][1], a[2 * k + z][6], a[2 * k + z][7]));
-            format!("{r}: node {} {:?} asked {:?} made {} {:?} shots {:?} {:?}", act[k], self.wave_bounds(act[k]), q.ab, q.made, self.wave_look(act[k]), q.nx, bites)
+            format!("{r}: node {} {:?} asked {:?} made {} {:?} shots {:?} {:?} told {:?} in use {:?}", act[k], self.wave_bounds(act[k]), q.ab, q.made, self.wave_look(act[k]), q.nx, bites, [0, 1].map(|z| a[2 * k + z][1]), [0, 1].map(|z| { let w = self.buf_of::<Head>(0, HEAD, 1)[0].wave; let mut n = [0; 4]; for i in 0..q.nx[z] as usize { n[((w.wrapping_sub(q.xused[z][i] as u32) & 255) as usize).min(3)] += 1; } n }))
         }).collect()
+    }
+    /// For a look: a position's mixes and extra shots, as turns.
+    pub fn wave_node(&self, id: u32) -> String {
+        let q = &self.buf_of::<Node>(0, V_NODES, id as usize + 1)[id as usize];
+        let say = |t: u32| format!("{}{}{}", t & 31, ["-", "s", "b", "f", "g"][(t >> 5 & 7) as usize], if t >> 5 & 7 == 1 || t >> 5 & 7 == 3 { format!("({},{})", (t >> 8 & 255) as i32 - 64, (t >> 16 & 255) as i32 - 64) } else { String::new() });
+        let turn = |z: usize, at: u32| self.buf_of::<u32>(0, V_TURNS, (q.list[z] + at) as usize + 1)[(q.list[z] + at) as usize];
+        [0, 1].map(|z| format!("side {z}: mix {} | extra {}", (0..q.n[z] as usize).filter(|i| q.mix[z][*i] > 0.0).map(|i| format!("{:.3} {}", q.mix[z][i], say(turn(z, q.on[z][i] as u32)))).collect::<Vec<_>>().join(", "), (0..q.nx[z] as usize).map(|i| say(turn(z, q.x[z][i] as u32))).collect::<Vec<_>>().join(" "))).join("\n")
     }
     /// Turns from place `at` on.
     pub fn wave_turns(&mut self, at: u32, l: &[u32]) {

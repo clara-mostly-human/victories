@@ -233,8 +233,11 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             return Err(format!("no room: {went:?}"));
         }
         if std::env::var("WAVE_SHOW").is_ok_and(|v| v == "2") {
-            for l in (2..depth).rev().flat_map(|r| gpu.wave_worked(r, 3)) {
+            for l in (2..=depth).rev().flat_map(|r| gpu.wave_worked(r, 3)) {
                 eprintln!("  {l}");
+            }
+            if went.waves % 10 == 0 {
+                eprintln!("{:?}\n{}", all[0].s, gpu.wave_node(0));
             }
         }
         if std::env::var("WAVE_SHOW").is_ok() {

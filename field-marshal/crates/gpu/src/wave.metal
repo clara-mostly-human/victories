@@ -12,6 +12,9 @@
 #define WP TP
 // (NONE: a cell's worth is all in its gain; duo.metal has it)
 constant uint BAD = 0xFFFFFFFE, WAITS = 0xFFFFFFFD;
+// (a shot with cells of its own that is not played against this turn: what the cell at `where` says stands for it, that of the same
+// body without a shot in the air)
+constant uint LATER = 0xFFFFFFFC;
 constant float FULL = 30000;
 
 struct WvF {
@@ -53,6 +56,9 @@ struct WvNode {
     ushort n[2], nx[2];    // turns in the guess, ours and theirs, and shots looked at by themselves
     uint fresh[2];         // those whose cells are not there yet
     uint xfresh[2][WX / 32];
+    uint xneed[2][WX / 32];    // shots of side z to be played against the other's mix
+    uint xfull[2][WX / 32];    // and those whose positions are to be proven all the way, for what they say about other shots
+    uint full[2];              // the same for the gun used without a shot, by body
     ushort on[2][WG];      // which turns
     ushort x[2][WX];
     float mix[2][WG];      // the last mix
@@ -60,7 +66,7 @@ struct WvNode {
     uchar xused[2][WX];
     uint made;             // 1: there is a guess; 2 and 4: our floor, their ceiling is worked on in this wave
 };
-static_assert(sizeof(WvNode) == 8 + 16 * WG + 32 + WX / 4 + 4 * WG + 4 * WX + 2 * WG + 2 * WX + 4, "WvNode");
+static_assert(sizeof(WvNode) == 8 + 16 * WG + 40 + 3 * WX / 4 + 4 * WG + 4 * WX + 2 * WG + 2 * WX + 4, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -375,7 +381,7 @@ kernel void wave_part(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
 kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device WvStrip* strips [[buffer(11)]],
                        device WvCell* cells [[buffer(12)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
-                       device const float* ests [[buffer(18)]], device WvTodo* todo [[buffer(20)]], uint tid [[thread_position_in_grid]]) {
+                       device const float* ests [[buffer(18)]], device WvTodo* todo [[buffer(20)]], device const uint* turns [[buffer(13)]], uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.asked, h.lmax)) return;
     uint id = asked[r * h.lmax + tid];
@@ -394,7 +400,8 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
             q.used[z][0] = 0;
             for (int i = 0; i < WG; i++) q.mix[z][i] = 0;
             q.nx[z] = 0;
-            for (int k = 0; k < WX / 32; k++) q.xfresh[z][k] = 0;
+            q.full[z] = 0;
+            for (int k = 0; k < WX / 32; k++) q.xfresh[z][k] = q.xneed[z][k] = q.xfull[z][k] = 0;
         }
     }
     // Only what is likely to be so gets proven: that it is worth `b` at least, or `a` at most; both only
@@ -405,39 +412,55 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     q.b = b;
     for (int z = 0; z < 2; z++) {
         if (!((q.made >> (1 + z)) & 1)) continue;
-        // (a fresh turn against all, and the others against the shots that are new)
-        const uint few = q.few[1 - z], nx = q.nx[1 - z], f = q.fresh[z];
-        uint more = 0;
-        for (int k = 0; k < WX / 32; k++) more += popcount(q.xfresh[1 - z][k]);
-        const uint news = popcount(f), n = news * (few + nx) + (q.n[z] - news) * more;
-        if (n == 0) continue;
-        uint s = atomic_fetch_add_explicit(&h.strips, news, memory_order_relaxed), to = l.from + wv_add(l.cells, n);
+        // A fresh turn against all that aims no shot; and those of the mix against the shots that need it.
+        const int y = 1 - z;
+        const uint few = q.few[y], nx = q.nx[y], f = q.fresh[z], news = popcount(f);
+        device const uint* list = turns + q.list[y];
+        uint n = news * few;
+        for (int i = 0; i < q.n[z]; i++) {
+            if (q.mix[z][i] == 0) continue;
+            const bool fresh = (f >> i) & 1;
+            for (uint w = 0; w < WX / 32; w++) for (uint v = q.xneed[y][w]; v != 0; v &= v - 1) {
+                const uint b = ctz(v);
+                n += fresh || ((q.xfresh[y][w] >> b) & 1) || cells[strips[q.strip[z][i]].at + few + 32 * w + b].child == LATER;
+            }
+        }
+        uint s = atomic_fetch_add_explicit(&h.strips, news, memory_order_relaxed), to = l.from + (n == 0 ? 0 : wv_add(l.cells, n));
         uint at = atomic_fetch_add_explicit(&h.cused, news * (few + WX), memory_order_relaxed);
         if (s + news > h.smax || at + news * (few + WX) > h.cmax || to + n > h.tmax) {
             atomic_fetch_or_explicit(&h.full, s + news > h.smax ? 1 : 2, memory_order_relaxed);
             return;
         }
+        // (the place of what stands for a shot: its body with the gun used)
         for (int i = 0; i < q.n[z]; i++) {
-            if ((f >> i) & 1) {
+            const bool fresh = (f >> i) & 1;
+            if (fresh) {
                 q.strip[z][i] = s;
                 strips[s] = WvStrip{id, (uint)q.on[z][i] | (uint)z << 31, at, 0};
-                for (uint k = 0; k < few + nx; k++) {
-                    cells[at + k] = WvCell{BAD, 0, k < few ? (ushort)k : q.x[1 - z][k - few], 0, 0};
+                for (uint k = 0; k < few; k++) {
+                    cells[at + k] = WvCell{BAD, 0, (ushort)k, 0, 0};
                     todo[to++] = WvTodo{at + k, s};
                 }
                 s++;
                 at += few + WX;
-            } else {
-                const uint own = q.strip[z][i];
-                for (uint w = 0; w < WX / 32; w++) for (uint v = q.xfresh[1 - z][w]; v != 0; v &= v - 1) {
-                    uint k = 32 * w + ctz(v), c = strips[own].at + few + k;
-                    cells[c] = WvCell{BAD, 0, q.x[1 - z][k], 0, 0};
+            }
+            const uint own = q.strip[z][i], first = strips[own].at;
+            for (uint k = 0; k < nx; k++) {
+                const uint c = first + few + k, w = k / 32, b = 1u << (k & 31);
+                if (fresh || (q.xfresh[y][w] & b) != 0) {
+                    const uint shot = q.x[y][k], body = list[shot] & 31;
+                    uint col = few;
+                    while (col > 0 && list[col - 1] != (body | 4 << 5)) col--;
+                    cells[c] = WvCell{LATER, 0, (ushort)shot, col == 0 ? first : first + col - 1, 0};
+                }
+                if (q.mix[z][i] != 0 && (q.xneed[y][w] & b) != 0 && cells[c].child == LATER) {
+                    cells[c] = WvCell{BAD, 0, q.x[y][k], 0, 0};
                     todo[to++] = WvTodo{c, own};
                 }
             }
         }
         q.fresh[z] = 0;
-        for (int k = 0; k < WX / 32; k++) q.xfresh[1 - z][k] = 0;
+        for (int k = 0; k < WX / 32; k++) q.xfresh[y][k] = q.xneed[y][k] = 0;
     }
     uint at = l.act_from + wv_add(l.act, 1);
     if (at < h.lmax) act[at] = id;

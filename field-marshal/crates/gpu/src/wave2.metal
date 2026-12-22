@@ -48,20 +48,21 @@ inline float2 wv_cell(device const WvCell* cells, device const float2* bounds, u
     WvCell o = cells[strip + t];
     float g = o.gain;
     if (o.child == NONE) return float2(g, g);
-    if (o.child >= WAITS) return float2(-1000, 1000);
+    if (o.child >= LATER) return float2(-1000, 1000);
     return bounds[o.child] + g;
 }
 // (and what it is likely to be)
 inline float wv_est(device const WvCell* cells, device const float2* bounds, device const float* ests, uint at) {
     WvCell o = cells[at];
+    if (o.child == LATER) o = cells[o.where];
     float g = o.gain;
     if (o.child == NONE) return g;
-    if (o.child >= WAITS) return g;
+    if (o.child >= LATER) return g;
     return clamp(ests[o.child], bounds[o.child].x, bounds[o.child].y) + g;
 }
 inline void wv_ask(device WvAsk* asks, device WvHead& h, device uint* asked, device const WvCell* cells, uint r, uint strip, uint t, float a, float b) {
     WvCell o = cells[strip + t];
-    if (o.child >= WAITS) return;
+    if (o.child >= LATER) return;
     a = clamp(a - o.gain, -FULL, FULL);
     b = clamp(b - o.gain, -FULL, FULL);
     device WvAsk& q = asks[o.child];
@@ -292,6 +293,8 @@ inline void wv_shot(device WvNode& q, int z, uint t, uint wave) {
     q.x[z][at] = t;
     q.xused[z][at] = wave & 255;
     q.xfresh[z][at / 32] |= 1u << (at & 31);
+    q.xneed[z][at / 32] |= 1u << (at & 31);
+    q.xfull[z][at / 32] &= ~(1u << (at & 31));
 }
 
 // ---- what a game asks of those after it, and the turns that hold each side's guess down
@@ -378,17 +381,24 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         if (r <= 2) continue;
         // what it seems to hold is to be proven, as far as it matters: each to be worth what it is likely to be,
         // less what there is to spare
+        device const uint* list = turns + q.list[1 - z];
         for (uint k = lane; k < many; k += 32) {
             float lo = 0, is = 0;
+            // (what is said about other shots takes more: `wave_aims`; and of the shots only those there is a use for)
+            const bool full = k >= few ? (q.xfull[1 - z][(k - few) / 32] >> ((k - few) & 31)) & 1 : ((list[k] >> 5) & 7) == 4 && ((q.full[1 - z] >> (list[k] & 31)) & 1) != 0;
+            if (k >= few && !full && ((h.wave - q.xused[1 - z][k - few]) & 255) > 1) continue;
+            bool there = true;
+            for (int i = 0; i < n; i++) there = there && (mix[z].p[i] == 0 || cells[strip[i] + k].child != LATER);
+            if (!there && !full) continue;
             for (int i = 0; i < n; i++) {
                 float p = mix[z].p[i];
-                if (p == 0) continue;
+                if (p == 0 || cells[strip[i] + k].child == LATER) continue;
                 float2 v = wv_cell(cells, bounds, strip[i], k);
                 lo += p * (z == 0 ? v.x : -v.y);
                 is += p * wv_side(cells, bounds, ests, strip[i] + k, sign);
             }
-            if (lo >= goal - eps) continue;
-            float spare = max(is - goal, 0.0f);
+            if (lo >= (full ? is : goal) - eps) continue;
+            float spare = full ? 0.0f : max(is - goal, 0.0f);
             for (int i = 0; i < n; i++) {
                 if (mix[z].p[i] == 0) continue;
                 float2 v = wv_cell(cells, bounds, strip[i], k);
@@ -434,7 +444,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
 kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
                        device float2* bounds [[buffer(7)]], device const WvCell* cells [[buffer(12)]], device const uint* act [[buffer(17)]],
                        device float* ests [[buffer(18)]], device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]],
-                       device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                       device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]], device const WvState* states [[buffer(4)]], device const uint* turns [[buffer(13)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];
@@ -452,7 +462,9 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         float sure = INFINITY, likely = INFINITY;
         uint strip[WG];
         for (int i = 0; i < WG; i++) strip[i] = p[i] == 0 ? 0 : strips[q.strip[z][i]].at;
-        for (uint k = lane; k < (uint)q.few[1 - z] + q.nx[1 - z]; k += 32) {
+        // (the other's shots are all in `aims`)
+        const uint few = q.few[1 - z];
+        for (uint k = lane; k < few + q.nx[1 - z]; k += 32) {
             float s = 0, size = 0, e = 0;
             for (int i = 0; i < WG; i++) {
                 if (p[i] == 0) continue;
@@ -463,14 +475,14 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
                 e += p[i] * wv_side(cells, bounds, ests, strip[i] + k, sign);
             }
             // (all that was rounded, taken against it)
-            sure = min(sure, (s - (WG + 6) * 1.2e-7f * size) / whole);
+            if (k < few) sure = min(sure, (s - (WG + 6) * 1.2e-7f * size) / whole);
             likely = min(likely, e / whole);
         }
         device const WvAims& all_else = aims[place * 2 + z];
         sure = min(simd_min(sure), all_else.least);
         // Better than what is known: then the chances are those of this mix.
         if (r < h.depth && sure > (z == 0 ? out.x : -out.y)) {
-            fl_plan(fields, h, id, z, states[id].pic, (int)r, p, whole, strip, (uint)q.few[1 - z] + q.nx[1 - z], cells, lane);
+            fl_plan(fields, h, id, z, states[id].pic, (int)r, p, whole, strip, few, q.nx[1 - z], turns + q.list[1 - z], cells, lane);
         }
         if (z == 0) {
             out.x = max(out.x, sure);
