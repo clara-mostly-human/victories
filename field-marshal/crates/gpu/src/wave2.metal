@@ -339,7 +339,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             }
         }
         const float goal = min(mix[z].holds, z == 0 ? q.b : -q.a);
-        if (lane == 0) aims[place * 2 + z].least = goal - 0.25f * eps;
+        if (lane == 0) aims[place * 2 + z].least = goal - 0.25f * h.eps;
         if (r <= 2) continue;
         // what it seems to hold is to be proven, as far as it matters: each to be worth what it is likely to be,
         // less what there is to spare

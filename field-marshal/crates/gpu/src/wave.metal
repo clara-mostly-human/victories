@@ -134,9 +134,8 @@ struct WvHead {
     uint jobs[3], plans[3], jmax;   // groups on the list, of `wave_shots` and `wave_plan`, and the room
 };
 
-// How near a floor and a ceiling are to be with `d` ticks to go. What is known of the positions after adds up on the way up, so they
-// are to be nearer than those before.
-inline float wv_eps(device const WvHead& h, uint d) { return h.eps * pow(1.6f, (float)d - 2); }
+// How near a floor and a ceiling are to be with `d` ticks to go: each tick adds its part to what the positions after leave open.
+inline float wv_eps(device const WvHead& h, uint d) { return h.eps * (1 + 0.8f * ((float)d - 2)); }
 inline uint wv_add(device WvCount& c, uint k) {
     uint i = atomic_fetch_add_explicit(&c.n, k, memory_order_relaxed);
     uint g = (i + k + 31) / 32 - (i + 31) / 32;
@@ -437,7 +436,9 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     // neither has a guess that could do it, both look for a better one.
     const bool ours = min(q.hope[0], v.y) >= b - eps, theirs = max(q.hope[1], v.x) <= a + eps;
     const float2 e = clamp(ests[id], v.x, v.y);
-    q.made = 1 | (ours == theirs ? (ours ? (e.x + e.y >= a + b ? 2 : 4) : 6) : ours ? 2 : 4);
+    // (what is proven but for the last bit needs no more work)
+    const bool up = v.y <= a + 2 * eps ? true : v.x >= b - 2 * eps ? false : e.x + e.y >= a + b;
+    q.made = 1 | (ours == theirs ? (ours ? (up ? 2 : 4) : 6) : ours ? 2 : 4);
     q.a = a;
     q.b = b;
     for (int z = 0; z < 2; z++) {
