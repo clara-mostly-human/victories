@@ -25,10 +25,7 @@ static inline uint amax(uint* p, uint v) { uint o = *p; if (v > o) *p = v; retur
 static inline uint aswap(uint* p, uint v) { uint o = *p; *p = v; return o; }
 static inline bool acas(uint* p, uint was, uint v) { if (*p != was) return false; *p = v; return true; }
 static inline void faddd(float* p, float v) { *p += v; }
-#define simd_any lanes_any
 #include "lanes.h"
-#undef simd_any
-#define simd_any lanes_any
 #define ONE_LANE
 static inline uint from_one(uint v) { return v; }
 typedef float GRow;

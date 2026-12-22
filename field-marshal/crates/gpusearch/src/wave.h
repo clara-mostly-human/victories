@@ -262,18 +262,28 @@ inline void wave_open(thread const Wave& t) {
     N.args[A_UP][0] = 1;
 }
 
-// Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
-inline void go_on(thread const Wave& t, uint l, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, uint m) {
-    vu id = vu(0u), k0 = vu(0u), k1 = vu(0u);
-    LANES(many > vu(0u)) {
+// Pairs of turns, a thread each: the child + 1 or 0, where its lists are, and how many lines of a wave may go there: one where
+// there is nothing yet, 1 + cap * the lines it had, or any number where the game is over.
+struct Pairs {
+    vu id, k0, k1, room;
+};
+inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread Pairs& p) {
+    LANES(who) {
         WKid k = find_kid(t, node, AT(i), AT(j));
-        AT(id) = k.id;
-        AT(k0) = k.at[0] & 0xffffffu;
-        AT(k1) = k.at[1] & 0xffffffu;
+        uint at = k.at[0] & 0xffffffu;
+        AT(p.id) = k.id;
+        AT(p.k0) = at;
+        AT(p.k1) = k.at[1] & 0xffffffu;
+        AT(p.room) = at == ENDED ? 1u << 20 : (at == 0 ? 1u : 1u + (uint)(t.C->cap * (float)t.nodes[k.id - 1].n));
     }
+}
+// Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
+inline void go_on(thread const Wave& t, uint l, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, thread const Pairs& p, uint m) {
+    vu id = p.id, k0 = p.k0, k1 = p.k1;
     vb some = many > vu(0u), over = k0 == vu(ENDED), down = some && many > vu(1u) && k0 != vu(0u) && !over && vu(l + 1) < vu((uint)LEVELS), line = some && !down;
     vu one = select(vu(0u), vu(1u), down), two = select(vu(0u), vu(1u), line), three = select(vu(0u), many - vu(1u), line && !over);
     uint n1 = simd_sum(one), n2 = simd_sum(two), n3 = simd_sum(three);
+    if (n1 + n2 == 0) return;
     vu p1 = simd_prefix_exclusive_sum(one), p2 = simd_prefix_exclusive_sum(two);
     uint b1 = 0, b2 = 0;
     ONE_LANE {
@@ -332,13 +342,6 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
     device const WNode& d = t.nodes[node];
     uint n = d.n, len[2] = {d.len & 0xffff, d.len >> 16};
     float value = d.v, un[2] = {value - t.C->fpu, -value - t.C->fpu};
-    if (l > 0) {
-        uint most = 1 + (uint)(t.C->cap * (float)n);
-        if (q > most) {
-            ONE_LANE if (part == 0) aadd(&t.N->capped, q - most);
-            q = most;
-        }
-    }
     vu me = lane_numbers(m);
     vf prior[2 * R], w[2 * R];
     vu had[2 * R];
@@ -361,7 +364,11 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
     if (!given && (q <= t.C->seq || (n < t.C->pair_n && q <= SEQ_MOST))) {
         // One after another: a line under way counts as a visit with the average of the pair of turns it took.
         if (part != 0) return;
+        // One that finds no more room there is worth a loss: the next ones go elsewhere.
         vu i = vu(0u), j = vu(0u), many = vu(0u);
+        Pairs p;
+        p.id = p.k0 = p.k1 = vu(0u);
+        p.room = vu(1u);
         for (uint k = 0; k < q; k++) {
             float c_root = c * sqrt((float)max(n + k, 1u));
             uint to[2];
@@ -379,15 +386,16 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
             }
             // (the threads before this one hold the picks before it: one of them has the same pair already, or this one is new)
             vb same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
-            bool again = simd_any(same);
+            bool again = lanes_any(same);
             many = select(many, many + vu(1u), same);
             vb mine = me == vu(k);
             i = select(i, vu(to[0]), mine);
             j = select(j, vu(to[1]), mine);
             many = select(many, vu(again ? 0u : 1u), mine);
+            if (!again) look_up(t, node, i, j, mine, p);
             if (k + 1 == q) break;
             WKid kid = find_kid(t, node, to[0], to[1]);
-            bool there = false;
+            bool there = false, full = lanes_any(i == vu(to[0]) && j == vu(to[1]) && many >= p.room);
             float mean = 0.0f;
             if (kid.id != 0) {
                 device const WNode& s = t.nodes[kid.id - 1];
@@ -399,69 +407,78 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
                     uint a = 2 * r + x;
                     vb one = me + vu(32 * r) == vu(to[x]);
                     vf own = select(vf(un[x]), w[a] / to_f(had[a]), had[a] > vu(0u));
-                    w[a] = select(w[a], w[a] + (there ? vf(x == 0 ? mean : -mean) : own), one);
+                    w[a] = select(w[a], w[a] + (full ? vf(-1.0f) : (there ? vf(x == 0 ? mean : -mean) : own)), one);
                     had[a] = select(had[a], had[a] + vu(1u), one);
                 }
             }
         }
-        go_on(t, l, item, I.way, node, at0, at1, i, j, many, m);
+        vu over = select(vu(0u), many - p.room, many > p.room);
+        uint lost = simd_sum(over);
+        ONE_LANE if (lost != 0) aadd(&t.N->capped, lost);
+        go_on(t, l, item, I.way, node, at0, at1, i, j, many - over, p, m);
         return;
     }
     // All at once: each fighter's turns get the lines that they would one after another, with their averages as they are, but for
-    // the slow growth of the root of n. Then the two fighters' lines are put together so that each turn of the one meets the
-    // turns of the other in proportion.
+    // the slow growth of the root of n; and none more than 1 + cap * the lines it had. (Where the averages of turns that had
+    // thousands of lines change by a hair, one of them would get the whole wave otherwise, and so on down to a position with a
+    // few lines, where next to all of them would end.) Then the two fighters' lines are put together so that each turn of the one
+    // meets the turns of the other in proportion.
     float c_root = c * sqrt((float)max(n, 1u) + 0.5f * (float)q), most = (float)q;
-    vf worth[2 * R], pull[2 * R], add[2 * R];
+    vf worth[2 * R], pull[2 * R], room[2 * R], add[2 * R];
     uint got[2];
+    float salt = 0.754878f * (float)((t.N->now + I.way) & 1023);
     EACH for (uint x = 0; x < 2; x++) {
-        float lo = -1e30f, up = -1e30f;
+        float lo = -1e30f, up = -1e30f, least = 1e30f;
         EACH for (uint r = 0; r < R; r++) {
             uint a = 2 * r + x;
             vb in = prior[a] >= vf(0.0f);
             vf lines = to_f(had[a]);
             worth[a] = select(vf(-1e20f), select(vf(un[x]), w[a] / lines, had[a] > vu(0u)), in);
             pull[a] = select(vf(0.0f), vf(c_root) * prior[a], in);
+            room[a] = select(vf(0.0f), clamp(floor(vf(1.0f) + vf(t.C->cap) * lines), 0.0f, most), in);
             lo = max(lo, simd_max(worth[a] + pull[a] / (lines + vf(most))));
             up = max(up, simd_max(worth[a] + pull[a] / (lines + vf(1.0f))));
+            least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - pull[a] / (lines + room[a]), in)));
         }
+        // how many lines all turns get until none is worth more than `level`
+#define UNTIL(level, a) select(min_of(floor(pull[a] / (vf(level) - worth[a])) - to_f(had[a]), room[a]), room[a], vf(level) <= worth[a])
         // (more than q lines above `lo`, no more than q above `over`)
         float over = up + 1.0f;
-        for (uint k = 0; k < 13; k++) {
-            float mid = k == 0 ? up : 0.5f * (lo + up);
+        for (uint k = 0; k < 16; k++) {
+            float mid = k == 0 ? lo : (k == 1 ? up : 0.5f * (lo + up));
             uint sum = 0;
-            EACH for (uint r = 0; r < R; r++) {
-                uint a = 2 * r + x;
-                vf off = vf(mid) - worth[a];
-                sum += simd_sum(vu(select(clamp(floor(pull[a] / off) - to_f(had[a]), 0.0f, most), vf(most), off <= vf(0.0f))));
-            }
-            if (sum <= q) {
-                over = up = mid;
-                if (q - sum <= 1) break;
-            } else {
+            EACH for (uint r = 0; r < R; r++) sum += simd_sum(vu(UNTIL(mid, 2 * r + x)));
+            if (k == 0) {
+                if (sum > q) continue;
+                up = lo;  // (their rooms are full before)
+                lo = least;
+            } else if (sum > q) {
                 lo = mid;
+                continue;
             }
+            over = up = mid;
+            if (q - sum <= 1) break;
         }
-        uint sum = 0;
+        // and the rest goes to those that come next, in proportion
+        uint sum = 0, next = 0;
         EACH for (uint r = 0; r < R; r++) {
-            uint a = 2 * r + x;
-            vf off = vf(over) - worth[a];
-            add[a] = select(clamp(floor(pull[a] / off) - to_f(had[a]), 0.0f, most), vf(most), off <= vf(0.0f));
-            sum += simd_sum(vu(add[a]));
+            add[2 * r + x] = UNTIL(over, 2 * r + x);
+            sum += simd_sum(vu(add[2 * r + x]));
+            next += simd_sum(vu(UNTIL(lo, 2 * r + x)));
         }
-        // the few that are left, one after another
-        for (uint k = 0; k < 6 && sum < q; k++, sum++) {
-            float top = -1e30f;
-            vf u[R];
+        if (sum < q && next > sum) {
+            float part = min((float)(q - sum) / (float)(next - sum), 1.0f), off = frac(salt);
+            uint at = 0;
             EACH for (uint r = 0; r < R; r++) {
-                uint a = 2 * r + x;
-                u[r] = worth[a] + pull[a] / (vf(1.0f) + to_f(had[a]) + add[a]);
-                top = max(top, simd_max(u[r]));
+                vu more = vu(UNTIL(lo, 2 * r + x) - add[2 * r + x]), from = simd_prefix_exclusive_sum(more) + vu(at);
+                at += simd_sum(more);
+                add[2 * r + x] = add[2 * r + x] + floor(to_f(from + more) * vf(part) + vf(off)) - floor(to_f(from) * vf(part) + vf(off));
             }
-            uint to = NONE;
-            EACH for (uint r = 0; r < R; r++) to = min(to, simd_min(select(vu(NONE), me + vu(32 * r), u[r] == vf(top))));
-            EACH for (uint r = 0; r < R; r++) add[2 * r + x] = select(add[2 * r + x], add[2 * r + x] + vf(1.0f), me + vu(32 * r) == vu(to));
+            sum = 0;
+            EACH for (uint r = 0; r < R; r++) sum += simd_sum(vu(add[2 * r + x]));
         }
-        got[x] = sum;
+#undef UNTIL
+        got[x] = max(sum, 1u);
     }
     if (given) {
         // the first turn of one fighter is given, the other's come in the shares they had
@@ -489,7 +506,6 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
         }
     }
     uint parts = parts_of(l), row = 0;
-    float salt = 0.754878f * (float)((t.N->now + I.way) & 1023);
     EACH for (uint r = 0; r < R; r++) {
         uint left = LANE_BITS(add[2 * r] > vf(0.0f));
         while (left != 0) {
@@ -497,11 +513,33 @@ inline void wave_split_by(thread const Wave& t, uint l, uint number, uint part, 
             left &= left - 1;
             if ((row++ & (parts - 1)) != part) continue;
             float lines = share_out(add[2 * r], i), off = frac(0.618034f * (float)i + salt);
+            vu many[R];
+            Pairs p[R];
+            uint lost = 0;
             EACH for (uint s = 0; s < R; s++) {
                 vf a = vf(lines) * before[s] / vf(all) + vf(off), b = vf(lines) * (before[s] + add[2 * s + 1]) / vf(all) + vf(off);
-                vu many = vu(floor(b) - floor(a));
-                if (simd_any(many > vu(0u))) go_on(t, l, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many, m);
+                many[s] = vu(floor(b) - floor(a));
+                p[s].id = p[s].k0 = p[s].k1 = vu(0u);
+                p[s].room = vu(1u);
+                if (!lanes_any(many[s] > vu(0u))) continue;
+                look_up(t, node, vu(32 * r + i), me + vu(32 * s), many[s] > vu(0u), p[s]);
+                lost += simd_sum(select(vu(0u), many[s] - p[s].room, many[s] > p[s].room));
             }
+            if (lost != 0) {
+                // some have no room for all that would come: the others that were tried before take them, the first ones first
+                uint at = 0;
+                EACH for (uint s = 0; s < R; s++) {
+                    vb tried = had[2 * s + 1] > vu(0u);
+                    look_up(t, node, vu(32 * r + i), me + vu(32 * s), tried && many[s] == vu(0u), p[s]);
+                    vu more = select(vu(0u), p[s].room - many[s], many[s] < p[s].room && (tried || many[s] > vu(0u)));
+                    more = select(more, vu(lost), more > vu(lost));
+                    vu from = simd_prefix_exclusive_sum(more) + vu(at);
+                    at += simd_sum(more);
+                    many[s] = select(many[s], p[s].room, many[s] > p[s].room) + select(vu(0u), select(more, vu(lost) - from, from + more > vu(lost)), from < vu(lost));
+                }
+                if (at < lost) ONE_LANE aadd(&t.N->capped, lost - at);
+            }
+            EACH for (uint s = 0; s < R; s++) go_on(t, l, item, I.way, node, at0, at1, vu(32 * r + i), me + vu(32 * s), many[s], p[s], m);
         }
     }
 }

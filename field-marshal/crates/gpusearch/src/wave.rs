@@ -624,6 +624,7 @@ impl<'a> Slow<'a> {
 impl Slow<'_> {
     /// For measuring: the positions the tree has.
     pub fn nodes(&self) -> &[WNode] { &self.nodes[..self.count.nodes as usize] }
+    pub fn tree(&self) -> (&[WNode], &[GAct], &[WKid]) { (self.nodes(), &self.acts, &self.kids) }
 }
 impl Sea for Slow<'_> {
     fn turn_to(&mut self, map: usize) { self.now = map; }
