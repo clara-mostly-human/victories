@@ -1,7 +1,7 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f0`: `WaveHow::fill`, `s5`: `share` 0.05;
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25;
 //!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one.
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
 //! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
@@ -39,7 +39,7 @@ fn main() {
     let times: Vec<Duration> = a[5..].iter().map(|w| w.split_once('@').map_or(think, |(_, v)| Duration::from_millis(v.parse().expect("ms")))).collect();
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.strip_prefix('w') {
         Some(_) => {
-            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 1), share: set(w, 's', 25) as f32 / 100.0, ..WaveHow::with_room(rooms[0]) };
+            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), fill: set(w, 'f', 0), share: set(w, 's', 5) as f32 / 100.0, ..WaveHow::with_room(rooms[0]) };
             Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
         }
         None => {

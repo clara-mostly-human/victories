@@ -10,6 +10,7 @@
 //!                             ANEW 1: every move from an empty tree
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
 //! swapped, A's points, how much more hp A had left), the score at the end.
+//! LEADS=1: both sides have the shots ahead and round corners that the bot has.
 //! JUDGE=40000 in the environment: a search of so many lines from an empty tree judges every move. A line a move: MOVE game tick, whose
 //! (0 A, 1 B), what the turn gives up by it, whether both could act, hp of the one who moves and of the other, the turn, the judge's.
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -17,7 +18,7 @@ use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{pick, Batching, PvConfig, Reader, Rng, Search};
 use victris_engine::state::FState;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::flow::{Flow, FlowHow, Slow};
+use victris_gpusearch::flow::{Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::wave::{self, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
@@ -82,7 +83,9 @@ fn main() {
     let (e, net) = (Engine::shipped(&a[0]), PvNet::load(std::path::Path::new(&a[1])).expect("the map's network"));
     let (pairs, threads, first) = (n(2), n(3), n(4));
     let wide = net.widened();
-    let cfg = PvConfig::default();
+    // (LEADS=1: with the shots ahead and round corners that the bot has)
+    let leads = std::env::var("LEADS").is_ok_and(|v| v != "0");
+    let cfg = if leads { PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() } } else { PvConfig::default() };
     let judged: Option<u32> = std::env::var("JUDGE").ok().map(|v| v.parse().expect("a number"));
     let next = AtomicUsize::new(0);
     let got = std::sync::Mutex::new(vec![0f64; pairs]);
@@ -93,13 +96,13 @@ fn main() {
             "p" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, by_pair: true, again: true, cap: 1.0, ..Batching::default() }),
             "f" => {
                 let how = FlowHow { most: v[1] as u32, c: v.get(6).copied().unwrap_or(cfg.c), join: v.get(7).copied().unwrap_or(0.0) as u32, kids: v.get(8).copied().unwrap_or(1.0) as u32, together: v.get(9).copied().unwrap_or(1.0) as u32, heavy: v.get(10).copied().unwrap_or(128.0) as u32, ..FlowHow::with_room(v[4] as u32) };
-                let mut f = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 1024, v[3] as usize), &how);
+                let mut f = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how, 1024, v[3] as usize), &how);
                 f.least = v.get(5).copied().unwrap_or(0.0);
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)
             }
             "w" => {
                 let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, ..WaveHow::with_room(v[2] as u32) };
-                One::Waves(Box::new(Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how), &how)), v[0] as u32, false, v.get(5) == Some(&1.0))
+                One::Waves(Box::new(Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how), &how)), v[0] as u32, false, v.get(5) == Some(&1.0))
             }
             _ => One::Alone(Search::new(&e, &net, cfg), v[0] as u32),
         }
@@ -110,7 +113,7 @@ fn main() {
                 let reader = Here::new(&net);
                 let mut judge = judged.map(|lines| {
                     let how = FlowHow { most: 64, walkers: 6, ..FlowHow::with_room(3 * lines) };
-                    (Flow::new(Slow::new(vec![(&wide, Tables::new(&e, false).unwrap())], &how, 64, 1), &how), lines)
+                    (Flow::new(Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how, 64, 1), &how), lines)
                 });
                 let mut by: Vec<One> = a[5..7].iter().map(|s| make(s)).collect();
                 loop {
@@ -145,7 +148,7 @@ fn main() {
                                             f.plant(0, &s, &cfg).unwrap();
                                         }
                                         f.aim(&s, &cfg);
-                                        f.run(*lines, None, *out, None).unwrap();
+                                        f.run(*lines, None, *out, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
                                         *on = true;
                                         f.root()
                                     }
@@ -154,7 +157,7 @@ fn main() {
                                             w.plant(0, &s, &cfg).unwrap();
                                         }
                                         w.aim(&s, &cfg);
-                                        w.run(*lines, None, 1, None).unwrap();
+                                        w.run(*lines, None, 1, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
                                         *on = true;
                                         let _ = anew;
                                         w.root()

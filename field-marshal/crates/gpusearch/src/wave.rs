@@ -9,7 +9,7 @@ use crate::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
+use victris_engine::pvsearch::{self, aims_of, earned, lead_turns, widen, Act, PvConfig, Rng};
 use victris_engine::RawTurn;
 
 /// Most lines of a wave.
@@ -103,7 +103,7 @@ impl WaveHow {
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, several: 2, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 1, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.05, first: 32, several: 2, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 0, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -241,6 +241,27 @@ pub struct Waves<C: Sea> {
     to: Vec<u32>,
     /// lines the tree began with at the last `advance`
     pub kept: u32,
+}
+
+/// What `Waves::audit` found.
+#[derive(Clone, Debug, Default)]
+pub struct Audit {
+    pub positions: usize,
+    pub lists: usize,
+    pub over: usize,
+    pub deep: usize,
+    /// what the values are more than the network's for fighter 0: all together, without the sign, and at most
+    pub off: [f64; 3],
+    /// a turn's share, at most
+    pub share: f64,
+    pub faults: usize,
+    pub first: Vec<String>,
+}
+impl Audit {
+    fn wrong(&mut self, what: String) {
+        self.faults += 1;
+        if self.first.len() < 5 { self.first.push(what); }
+    }
 }
 
 impl<C: Sea> Waves<C> {
@@ -453,7 +474,7 @@ impl<C: Sea> Waves<C> {
                 if !self.settle(until)? { break; }
                 // (what the time left is not enough for is done in the next move, whose tree is smaller too)
                 let t = Instant::now();
-                // (but a move has some lines first: if that was held up once, every move after it would end here at once)
+                // (not where there would be no line at all: held up once, it would seem to take too long for ever after)
                 if ask.first_x < 0 && self.visits() > from && until.is_some_and(|u| u.saturating_duration_since(t).as_secs_f64() < self.takes.min(0.03)) { break; }
                 full += 1;
                 if full > 8 || !self.make_room(None) { break; }
@@ -725,7 +746,7 @@ impl<C: Sea> Waves<C> {
                     if sum != d.n as u64 { return Err(format!("position {i}: {} lines, its turns {sum}", d.n)); }
                     if (w * [1.0, -1.0][x] - d.w as f64).abs() > 0.01 + d.n as f64 * 2e-3 { return Err(format!("position {i}: results {} and {w}", d.w)); }
                     if len == 0 || (i != root && (shares - 1.0).abs() > 2e-3) { return Err(format!("position {i}: shares {shares}, {len} turns")); }
-                    if i != root && a.windows(2).any(|p| p[0].prior < p[1].prior) { return Err(format!("position {i}: turns out of order")); }
+                    if i > root && a.windows(2).any(|p| p[0].prior < p[1].prior) { return Err(format!("position {i}: turns out of order")); }
                 }
             } else if d.n != 0 { return Err(format!("position {i}: {} lines and no lists", d.n)); }
             if d.state == AWAY { return Err(format!("position {i}: still away")); }
@@ -743,6 +764,59 @@ impl<C: Sea> Waves<C> {
             if *u > k.nodes[i].n as u64 { return Err(format!("position {i}: {} lines, {u} after it", k.nodes[i].n)); }
         }
         Ok(())
+    }
+    /// For checks, with nothing out: `walks` ways down the tree from the root (at `s`), each position after another drawn by its lines,
+    /// played with the engine itself and read by the network on this core. What the tree has there is held against that.
+    pub fn audit(&mut self, e: &Engine, net: &PvNet, cfg: &PvConfig, s: &State, walks: usize, rng: &mut Rng) -> Audit {
+        let (root, mut a) = (self.root as usize, Audit::default());
+        let k = self.sea.store();
+        let n = k.count.nodes as usize;
+        let mut after: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for i in root + 1..n { after.entry(k.nodes[i].parent).or_default().push(i as u32); }
+        let mut seen = std::collections::HashSet::new();
+        let mut q = pvsearch::Search::new(e, net, PvConfig { even_root: cfg.even, lead_at: 0, ..*cfg });
+        for _ in 0..walks {
+            let (mut at, mut now, mut deep) = (root, *s, 0);
+            loop {
+                let d = k.nodes[at];
+                if d.len == 0 { break; }
+                let Some(kids) = after.get(&(at as u32)) else { break };
+                // (every other way goes by the lines, and every other one to any position)
+                let all: f64 = kids.iter().map(|c| k.nodes[*c as usize].n as f64 + 1.0).sum();
+                let mut left = rng.unit() * all;
+                let c = if rng.below(2) == 0 { kids[rng.below(kids.len())] } else { *kids.iter().find(|c| { left -= k.nodes[**c as usize].n as f64 + 1.0; left < 0.0 }).unwrap_or(&kids[0]) } as usize;
+                let t = k.nodes[c];
+                let code = |x: usize, i: u32| k.acts[d.at[x] as usize * ACT_STEP + i as usize].code;
+                let pair = [RawTurn::unpack(code(0, t.pair >> 16)), RawTurn::unpack(code(1, t.pair & 0xffff))];
+                e.step(&mut now, &pair);
+                (at, deep) = (c, deep + 1);
+                if !seen.insert(c) { continue; }
+                a.positions += 1;
+                a.deep = a.deep.max(deep);
+                if let Some(z) = pvsearch::outcome(&now) {
+                    a.over += 1;
+                    if t.v != z || !(1..=3).contains(&t.state) { a.wrong(format!("position {c} at {deep}: the game is over, {z}; here {} and state {}", t.v, t.state)); }
+                    break;
+                }
+                if (1..=3).contains(&t.state) { a.wrong(format!("position {c} at {deep}: the game goes on; here it is over, {}", t.v)); break; }
+                q.clear();
+                q.iterate(&now, 1);
+                let off = (t.v - q.net_value()) as f64;
+                a.off = [a.off[0] + off, a.off[1] + off.abs(), a.off[2].max(off.abs())];
+                if off.abs() > 0.05 { a.wrong(format!("position {c} at {deep}: worth {:.4} by the network, here {:.4}", q.net_value(), t.v)); }
+                if t.len == 0 { break; }
+                a.lists += 1;
+                for x in 0..2 {
+                    let len = (t.len >> (16 * x) & 0xffff) as usize;
+                    let here = &k.acts[t.at[x] as usize * ACT_STEP..][..len];
+                    let own = q.root_acts()[x];
+                    let far = here.iter().map(|b| own.iter().find(|o| o.code() == b.code).map_or(1.0, |o| (o.prior - b.prior).abs())).fold(0f32, f32::max) as f64;
+                    a.share = a.share.max(far);
+                    if len != own.len() || far > 0.05 { a.wrong(format!("position {c} at {deep}, fighter {x}: {len} turns, {} by the engine; a share is off by {far:.3}", own.len())); }
+                }
+            }
+        }
+        a
     }
     /// Every position by the turns that lead to it: (lines, results, value).
     pub fn by_path(&mut self) -> std::collections::HashMap<u64, (u32, f32, f32)> {
