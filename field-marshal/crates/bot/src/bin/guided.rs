@@ -11,6 +11,7 @@
 //! 1000 more: bursts that land after the solved ticks are allowed for; 2000: and past four ticks only turns with lines are asked about;
 //! 3000: and what a turn gives up is taken off its results, only those above 8 hp are ruled out; 4000: as 1000, ruled out above 8 hp;
 //! 5000: as 3000, but only told of: nothing below 20 hp is ruled out, and nothing is taken off.
+//! 6000: as 2000 with `store_guide_twice`, ruled out above 8 hp; 7000: as 3000 with it, at --price a hp (0.003).
 //! `acts`: our turns with a hundredth of the lines and more, with their lines and their mean result.
 //! OUT, one line a position: for each way the turn, the lines and their average length, how the
 //! root's lists were cut down and what was looked up and solved inside the tree.
@@ -43,6 +44,7 @@ fn main() {
     };
     let judge = take("--judge").is_some();
     let between: Option<u64> = take("--between").map(|v| v.parse().expect("--between"));
+    let price: f64 = take("--price").map_or(0.003, |v| v.parse().expect("--price"));
     let hidden: Option<u64> = take("--hidden").map(|v| v.parse().expect("--hidden"));
     let on: usize = take("--on").map_or(1, |v| v.parse().expect("--on"));
     let margin: f64 = take("--margin").map_or(2.0, |v| v.parse().expect("--margin"));
@@ -75,7 +77,8 @@ fn main() {
                 s.fighters[1 - x].pos = [0, 1].map(|k| g[0][k].as_i64().expect("a tile") as i32);
                 s
             }).collect();
-            let r = marshal::guide::refuse(e, at, x, (pb.store_guide_ticks, margin, pb.store_guide_ahead), on, Instant::now() + std::time::Duration::from_millis(ms));
+            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
+            let r = marshal::guide::refuse(e, n as i64, at, x, asked);
             std::thread::sleep(std::time::Duration::from_millis(ms + 20));
             let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at])).collect();
             let ways: Vec<_> = r.ways().iter().map(|t| turn_json(s.tick, t, e)).collect();
@@ -116,7 +119,7 @@ fn main() {
                 let mut t = Tracker::for_engine(e.clone(), x, (n * 100 + *w as usize) as i64 + 1);
                 t.belief = Some(s);
                 LAST_GUIDED.with(|l| *l.borrow_mut() = None);
-                let pb = Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 % 10 * 7, store_guide_ahead: *w >= 1000, store_guide_busy: matches!(*w / 1000, 2 | 3 | 5), store_guide_price: [0.0, 0.0, 0.0, 0.012, 0.0, 1e-6][*w as usize / 1000], store_guide_hp: [pb.store_guide_hp, pb.store_guide_hp, pb.store_guide_hp, 8.0, 8.0, 20.0][*w as usize / 1000], store_guide_lines: if *w / 10 % 10 > 0 { 4 } else { pb.store_guide_lines }, ..pb.clone() };
+                let pb = Playbook { store_guide: *w % 10, store_guide_line: *w / 10 % 10, store_guide_further: *w / 100 % 10 * 7, store_guide_ahead: *w >= 1000, store_guide_busy: matches!(*w / 1000, 2 | 3 | 5..), store_guide_twice: *w >= 6000, store_guide_price: [0.0, 0.0, 0.0, 0.012, 0.0, 1e-6, 0.0, price][*w as usize / 1000], store_guide_hp: [pb.store_guide_hp, pb.store_guide_hp, pb.store_guide_hp, 8.0, 8.0, 20.0, 8.0, 8.0][*w as usize / 1000], store_guide_lines: if *w / 10 % 10 > 0 { 4 } else { pb.store_guide_lines }, ..pb.clone() };
                 let mut d = decide(&t, &view, &pb);
                 if let Some(ms) = between {
                     let n = marshal::situation::from_json(e, &v["next"]).expect("the position after it");
@@ -146,7 +149,7 @@ fn main() {
                 }
                 let Some(g) = LAST_GUIDED.with(|l| l.borrow_mut().take()) else { continue };
                 let (lines, depth) = g.depth();
-                let said = g.said.map(|k| json!({ "answer": k.answer.map(|a| turn_json(s.tick, &a, e)),
+                let said = g.said.map(|k| json!({ "answer": k.answer.map(|a| turn_json(s.tick, &a, e)), "unasked": k.unasked,
                     "root": k.root.iter().map(|r| json!([r.ticks, r.at.round(), r.of, r.left, (r.worth * 1e3).round() / 1e3])).collect::<Vec<_>>(),
                     "looks": g.found.map(|f| f[0]), "hits": g.found.map(|f| f[1]), "solved": k.solved, "inside": k.inside, "priced": k.priced, "cost": k.cost.iter().map(|c| json!([turn_json(s.tick, &c.0, e), c.1])).collect::<Vec<_>>(),
                 }));

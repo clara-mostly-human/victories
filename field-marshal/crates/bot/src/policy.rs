@@ -521,6 +521,9 @@ pub struct Playbook {
     pub store_guide_busy: bool,
     /// `guide::How::price`
     pub store_guide_price: f64,
+    /// With `store_guide`: a turn is ruled out only when it gives up too much over both of the last two depths, and is asked about
+    /// anew at each depth. Off: what one depth ruled out stays out.
+    pub store_guide_twice: bool,
     /// With the opponent out of sight and the search over guesses at where it stands (`tree_pv_fog_ticks`): one thread more solves
     /// `store_guide_ticks` ticks from every guess, and a turn whose move gives up more than this many hp at one of them is not
     /// played; the search chooses among the rest. 0 (the default): off.
@@ -791,6 +794,7 @@ impl Default for Playbook {
             store_guide_busy: false,
             store_guide_price: 0.0,
             store_guide_hidden: 0.0,
+            store_guide_twice: false,
             store_guide_between: 0,
             store_found: String::new(),
             store_busy: String::new(),
@@ -1022,6 +1026,7 @@ impl Playbook {
                 *to = x;
             }
         }
+        p.store_guide_twice = v.get("store_guide_twice").and_then(Value::as_bool).unwrap_or(p.store_guide_twice);
         if let Some(x) = v.get("store_guide_hidden").and_then(Value::as_f64) {
             p.store_guide_hidden = x.max(0.0);
         }
@@ -2506,7 +2511,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
                 let among = crate::solvedplay::among();
-                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, shelf, started, end };
+                let how = crate::guide::How { among, threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, price: pb.store_guide_price as f32, twice: pb.store_guide_twice, shelf, started, end };
                 let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, how);
                 search.guide(b.guide.clone());
                 b
@@ -2553,17 +2558,28 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
             }
             let root = search.root();
-            // Played is what the solver's last word leaves standing by itself (a turn that joined the list
-            // after it is not settled; one that is there only as an answer to a turn of the other is not to be played)
+            // Played is what the solver's last word does not refuse. A turn that joined the list after it was not asked about and may be
+            // played too (unless the store names the only turns left); one that is there only as the answer to a turn of the other may not.
             let (settled, mut said) = (search.settled(me), beside.as_ref().map(|b| b.said()));
-            let left = |i: usize| settled.as_ref().is_none_or(|l| l[i]);
-            let stands = |i: usize| said.as_ref().and_then(|s| s.stand.as_ref()).is_none_or(|l| l.contains(&root[me][i].0));
+            let out = said.as_ref().and_then(|s| s.out.as_ref());
+            let word = |i: usize| settled.as_ref().and_then(|l| l[i]);
+            let left = |i: usize| settled.is_none() || word(i).unwrap_or(out.is_some());
+            let refused = |i: usize| out.is_some_and(|l| l.contains(&root[me][i].0));
+            // (one nobody asked about, like a shot ahead of a moving target, goes the way of the turns that move as it does: out when all of them are)
+            let way = |i: usize| (root[me][i].0.mv, root[me][i].0.dash);
+            let alike = |i: usize| {
+                let l: Vec<bool> = (0..root[me].len()).filter(|j| word(*j).is_some() && way(*j) == way(i)).map(&refused).collect();
+                !l.is_empty() && l.iter().all(|r| *r)
+            };
+            let stands = |i: usize| !refused(i) && (settled.is_none() || word(i).is_some() || !alike(i));
             let most = |of: &dyn Fn(usize) -> bool| (0..root[me].len()).filter(|i| of(*i)).max_by_key(|i| root[me][*i].1);
             let front = most(&left);
-            let Some((mut turn, _, mut q)) = most(&|i| left(i) && stands(i)).or_else(|| most(&stands)).or(front).map(|i| root[me][i]) else { return idle };
+            let Some(pick) = most(&|i| left(i) && stands(i)).or_else(|| most(&stands)).or(front) else { return idle };
+            let (mut turn, _, mut q) = root[me][pick];
+            let unasked = settled.is_some() && word(pick).is_none();
             let answer = front.filter(|i| !stands(*i)).map(|i| root[me][i].0);
             if let Some(s) = &mut said {
-                s.answer = answer;
+                (s.answer, s.unasked) = (answer, unasked);
             }
             let lengths: Vec<u64> = search.depth_hist.iter().zip(&was).map(|(a, b)| a - b).collect();
             if !(pb.store_found.is_empty() && pb.store_busy.is_empty() && shelf.is_none()) {
@@ -3831,8 +3847,14 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         .collect();
     // the exact solver at every guess, beside the searches
     let refused = (pb.store_guide_hidden > 0.0).then(|| {
-        let end = started + std::time::Duration::from_millis(deadline);
-        crate::guide::refuse(e, roots.iter().map(|r| r.0).collect(), me, (pb.store_guide_ticks, pb.store_guide_hidden, pb.store_guide_ahead), 1, end)
+        let asked = crate::guide::Asked {
+            ticks: pb.store_guide_ticks,
+            margin: pb.store_guide_hidden,
+            ahead: pb.store_guide_ahead,
+            end: started + std::time::Duration::from_millis(deadline),
+            after: std::time::Duration::from_millis(80),
+        };
+        crate::guide::refuse(e, t.seed, roots.iter().map(|r| r.0).collect(), me, asked)
     });
     for (root, weight) in roots.iter().copied() {
         spent += weight;
@@ -3937,6 +3959,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
                 note = "pv-guess-solved";
             }
         }
+        crate::solvedplay::hidden(&words, note == "pv-guess-solved");
         LAST_REFUSED.with(|l| *l.borrow_mut() = words);
     }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {

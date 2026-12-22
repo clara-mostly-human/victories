@@ -1546,13 +1546,14 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// The root's turns of fighter `x` the solver beside the search has left standing, in the order
-    /// of `root()`; None where it said nothing of them.
-    pub fn settled(&self, x: usize) -> Option<Vec<bool>> {
+    /// What the solver beside the search last said of the root's turns of fighter `x`, in the order of `root()`: whether each stands,
+    /// None for one it was not asked about (shots ahead of a moving target join the list as the lines grow). None where it said
+    /// nothing at all.
+    pub fn settled(&self, x: usize) -> Option<Vec<Option<bool>>> {
         let nd = self.nodes.first()?;
         let was = &nd.was.as_ref()?[x];
-        let l: Vec<bool> = nd.acts[x].iter().enumerate().map(|(i, a)| !a.shut() && was.get(i).is_some_and(|w| w.ruled)).collect();
-        l.contains(&true).then_some(l)
+        let l: Vec<Option<bool>> = nd.acts[x].iter().enumerate().map(|(i, a)| if a.shut() { Some(false) } else { was.get(i).filter(|w| w.ruled).map(|_| true) }).collect();
+        l.contains(&Some(true)).then_some(l)
     }
 
     /// What the search found at the root, for a later one to start from.

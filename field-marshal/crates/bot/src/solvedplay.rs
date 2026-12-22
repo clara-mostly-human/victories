@@ -63,6 +63,9 @@ struct Counts {
     /// and positions inside the tree by ticks ahead: looked up, found, solved, gone on with from an earlier search
     guided: Vec<[f64; 6]>,
     inside: [[u64; 16]; 4],
+    /// `store_guide_hidden`, ticks out of sight: how many ticks deep the guesses were solved, by their place, and turns changed
+    unseen: [BTreeMap<u32, u64>; 3],
+    moved: u64,
     /// offline only: in sight, but the believed position is another than the true one
     wrong: [u64; 2],
 }
@@ -71,6 +74,14 @@ static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
 
 fn count(f: impl FnOnce(&mut Counts)) {
     f(COUNTS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Counts::default));
+}
+
+/// A tick out of sight with the solver at the guesses (`guide::refuse`): what it said, and whether the turn is another for it.
+pub fn hidden(words: &[crate::guide::Word], moved: bool) {
+    count(|c| {
+        c.moved += moved as u64;
+        words.iter().zip(&mut c.unseen).for_each(|(w, u)| *u.entry(w.ticks).or_default() += 1);
+    });
 }
 
 /// The shares of the decided ticks, and the time they took.
@@ -82,7 +93,14 @@ pub fn line() -> Option<String> {
         l.sort_by(f32::total_cmp);
         l.get(((l.len() - 1) as f32 * q) as usize).copied().unwrap_or(0.0)
     };
-    let mut out = format!("solved play, {n} turns decided:\n");
+    let mut out = String::new();
+    if !c.unseen[0].is_empty() {
+        out += &format!("out of sight, guesses solved (ticks deep: times), the likeliest first: {:?}; turns changed {}\n", c.unseen, c.moved);
+        if n == 0 {
+            return Some(out.trim_end().to_string());
+        }
+    }
+    out += &format!("solved play, {n} turns decided:\n");
     for (k, v) in &c.by {
         out += &format!("  {k:<34} {v:>6}  {:>5.1}%\n", 100.0 * *v as f64 / n as f64);
     }
