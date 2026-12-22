@@ -95,7 +95,6 @@ template <> struct Near0<dd> {
 
 // The 32 lanes of a group work on one game together. The lane with the most: its `at` (NONE32:
 // no lane has any).
-constant uint NONE32 = 0xFFFFFFFF;
 inline uint most(float v, uint at, bool any) {
     float h = simd_max(any ? v : -INFINITY);
     return simd_min(any && v == h ? at : NONE32);
@@ -120,7 +119,7 @@ inline void all_see() { threadgroup_barrier(mem_flags::mem_threadgroup); }
 // The game `w.m` of a rows and b columns: what it is worth and both sides' odds, the same in
 // every lane. False: no answer that holds (to 1e-7, in pairs).
 template <int K, typename N>
-[[clang::noinline]] bool small_game(threadgroup Room<K, N>& r, int a, int b, thread N& v, thread N* x, thread N* y, uint lane) {
+[[clang::noinline]] bool small_game(threadgroup Room<K, N>& r, int a, int b, thread N& v, thread N* x, thread N* y, uint lane, thread int* kept = nullptr) {
     threadgroup N* m = r.m;
     threadgroup N* t = r.t;
     if (a == 1 || b == 1) {
@@ -192,6 +191,9 @@ template <int K, typename N>
         basis[lv] = (int)en;
     }
     if (go == 200) return false;
+    if (kept) {
+        for (int i = 0; i < a; i++) kept[i] = basis[i];
+    }
     N one = div(num<N>(1), t[a * W + w - 1]);
     for (int j = 0; j < b; j++) y[j] = num<N>(0);
     for (int i = 0; i < a; i++) {
@@ -222,6 +224,91 @@ template <int K, typename N>
     return !simd_any(bad);
 }
 
+inline dd dd_mulf(dd a, float b) {
+    float p = a.h * b, e = fma(a.h, b, -p);
+    return dd_fast(p, e + a.l * b);
+}
+
+// The same game in pairs, from what `small_game` left of it in floats: which turns are played is known then, and
+// the inverse of their part of the game to some 1e-5, so each round that puts right what is left over makes the
+// error that much smaller. False: that does not hold, and it has to be solved in pairs.
+template <int K>
+[[clang::noinline]] bool put_right(threadgroup Room<K, float>& r, int a, int b, thread const int* basis, thread dd& v, thread dd* x, thread dd* y, uint lane) {
+    const int W = 2 * K + 1;
+    int w = a + b + 1;
+    float mn = r.m[0];
+    for (int i = (int)lane; i < a * b; i += 32) mn = min(mn, r.m[i]);
+    float shift = 1 - simd_min(mn);
+    // (theirs by the places of `basis`, ours by turn, before they are made to sum to one)
+    dd z[K], p[K];
+    for (int i = 0; i < a; i++) {
+        z[i] = dd_of(r.t[i * W + w - 1]);
+        p[i] = dd_of(r.t[a * W + b + i]);
+    }
+    bool in = (int)lane < a;
+    int own = in ? basis[lane < (uint)K ? lane : 0] : 0;
+    for (int go = 0; go < 4; go++) {
+        dd rz = dd_of(1), rp = dd_of(own < b ? 1 : 0);
+        for (int i = 0; i < a; i++) {
+            if (!in) continue;
+            float e = basis[i] < b ? r.m[(int)lane * b + basis[i]] + shift : basis[i] - b == (int)lane ? 1 : 0;
+            float f = own < b ? r.m[i * b + own] + shift : own - b == i ? 1 : 0;
+            rz = dd_add(rz, dd_mulf(z[i], -e));
+            rp = dd_add(rp, dd_mulf(p[i], -f));
+        }
+        float left = simd_max(in ? max(fabs(rz.h), fabs(rp.h)) : 0);
+        if (!(left < 1e-2f)) return false;
+        if (left < 1e-12f) break;
+        float dz = 0, dp = 0;
+        for (int c = 0; c < a; c++) {
+            float qz = simd_shuffle(rz.h, (ushort)c), qp = simd_shuffle(rp.h, (ushort)c);
+            if (!in) continue;
+            dz += r.t[(int)lane * W + b + c] * qz;
+            dp += r.t[c * W + b + (int)lane] * qp;
+        }
+        for (int i = 0; i < a; i++) {
+            z[i] = dd_add(z[i], dd_of(simd_shuffle(dz, (ushort)i)));
+            p[i] = dd_add(p[i], dd_of(simd_shuffle(dp, (ushort)i)));
+        }
+    }
+    dd sum = dd_of(0);
+    for (int i = 0; i < a; i++) {
+        if (basis[i] < b) sum = dd_add(sum, z[i]);
+    }
+    dd one = dd_div(dd_of(1), sum);
+    bool bad = false;
+    for (int j = 0; j < b; j++) y[j] = dd_of(0);
+    for (int i = 0; i < a; i++) {
+        bad = bad || !(z[i].h >= -1e-7f) || !(p[i].h >= -1e-7f);
+        if (basis[i] < b && z[i].h > 0) y[basis[i]] = dd_mul(z[i], one);
+        x[i] = p[i].h > 0 ? dd_mul(p[i], one) : dd_of(0);
+    }
+    v = dd_add(one, dd_of(-shift));
+    // (held against every turn in play, as in `small_game`)
+    dd sx = dd_of(-1), sy = dd_of(-1);
+    for (int i = 0; i < a; i++) sx = dd_add(sx, x[i]);
+    for (int j = 0; j < b; j++) sy = dd_add(sy, y[j]);
+    bad = bad || !(fabs(sx.h) <= Near0<dd>::odds) || !(fabs(sy.h) <= Near0<dd>::odds);
+    if ((int)lane < b) {
+        dd s = dd_neg(v);
+        for (int i = 0; i < a; i++) s = dd_add(s, dd_mulf(x[i], r.m[i * b + (int)lane]));
+        bad = bad || !(s.h >= -Near0<dd>::out);
+    }
+    if ((int)lane < a) {
+        dd s = dd_neg(v);
+        for (int j = 0; j < b; j++) s = dd_add(s, dd_mulf(y[j], r.m[(int)lane * b + j]));
+        bad = bad || !(s.h <= Near0<dd>::out);
+    }
+    return !simd_any(bad);
+}
+// (in floats there is nothing to begin with)
+template <int K>
+inline bool begun(threadgroup Room<K, float>& r, int a, int b, thread const int* basis, thread float& v, thread float* x, thread float* y, uint lane) { return false; }
+template <int K>
+inline bool begun(threadgroup Room<K, dd>& r, int a, int b, thread const int* basis, thread dd& v, thread dd* x, thread dd* y, uint lane) {
+    return a > 1 && b > 1 && put_right<K>(reinterpret_cast<threadgroup Room<K, float>&>(r), a, b, basis, v, x, y, lane);
+}
+
 kernel void mixed_groups(device Trip& n [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
     // (a group for each)
     n.g_mixed[0] = atomic_load_explicit(&n.n_mixed, memory_order_relaxed);
@@ -229,7 +316,6 @@ kernel void mixed_groups(device Trip& n [[buffer(26)]], uint gid [[thread_positi
     n.g_mixed[2] = 1;
 }
 
-constant int BN = 2 * SB;  // bodies a side
 // A last tick on its stand, for the lanes of a group. `val`: for every pair of bodies the hp of both
 // after the tick, each without a hit of this tick's shots and with it (ours, theirs).
 struct Last {
@@ -309,12 +395,14 @@ inline void in_play(thread const Last& l, threadgroup Play<K>& p, int z, int at,
 // Grows the game from the turns in play until neither side has a turn that does better by
 // `gap`: 0 done, 1 a small game failed, 2 there are too many turns, 3 it goes on for too long.
 template <int K, typename N>
-inline int grow(thread const Last& l, threadgroup Room<K, N>& w, threadgroup Scan<K, N>& w2, threadgroup Play<K>& p, thread uint (&on)[2][K], thread int* k, thread N& v, float gap, thread float (&odds)[2][K], uint lane) {
+inline int grow(thread const Last& l, threadgroup Room<K, N>& w, threadgroup Scan<K, N>& w2, threadgroup Play<K>& p, thread uint (&on)[2][K], thread int* k, thread N& v, float gap, thread float (&odds)[2][K], thread int* basis, bool known, uint lane) {
     N x[K], y[K];
     for (int go = 0; go < 2 * K + 20; go++) {
-        for (int c = (int)lane; c < k[0] * k[1]; c += 32) w.m[c] = num<N>(play_gain<K>(l, p, c / k[1], c % k[1]));
-        all_see();
-        if (!small_game<K>(w, k[0], k[1], v, x, y, lane)) return 1;
+        if (go > 0 || !known || !begun<K>(w, k[0], k[1], basis, v, x, y, lane)) {
+            for (int c = (int)lane; c < k[0] * k[1]; c += 32) w.m[c] = num<N>(play_gain<K>(l, p, c / k[1], c % k[1]));
+            all_see();
+            if (!small_game<K>(w, k[0], k[1], v, x, y, lane, basis)) return 1;
+        }
         bool more = false, full = false;
         int had[2] = {k[0], k[1]};
         for (int z = 0; z < 2; z++) {
@@ -382,10 +470,9 @@ inline int grow(thread const Last& l, threadgroup Room<K, N>& w, threadgroup Sca
 
 // All that a group has room for.
 template <int K> struct MixRoom {
-    uchar2 map[2 * AIRS * AIRS];
     uchar4 val[BN * BN];
     Room<K, dd> exact;
-    Scan<K, dd> scan;
+    Scan<K, dd> scan;  // (and before that the shots in the air: `lay_over`)
     Play<K> play;
 };
 
@@ -419,7 +506,9 @@ inline bool mixed_one(threadgroup MixRoom<K>& w, GMixed q, uint lane,
     o.ends = ends + ((uint)s.a - 1);
     o.nb[0] = (uint)(s.a >> 32) & 255;
     o.nb[1] = (uint)(s.a >> 40) & 255;
-    lay_over(o, w.map, R, walls, los, states[m], ways + (ulong)m * GP, x, lane);
+    threadgroup uchar2* map = reinterpret_cast<threadgroup uchar2*>(&w.scan);
+    static_assert(sizeof(w.scan) >= 2 * 2 * AIRS * AIRS, "room for them");
+    lay_over(o, map, R, walls, los, states[m], ways + (ulong)m * GP, x, lane);
     Last l{o, w.val};
     l.bodies[0] = bodies + (s.b & 0xFFFFFF);
     l.bodies[1] = bodies + (s.c & 0xFFFFFF);
@@ -430,7 +519,7 @@ inline bool mixed_one(threadgroup MixRoom<K>& w, GMixed q, uint lane,
     bool odd = false;
     for (uint c = lane; c < o.nb[0] * o.nb[1]; c += 32) {
         uint2 e = o.ends[c];
-        int us = lies(o, w.map, e.x, e.y, 0, odd), them = lies(o, w.map, e.y, e.x, 1, odd);
+        int us = lies(o, map, e.x, e.y, 0, odd), them = lies(o, map, e.y, e.x, 1, odd);
         w.val[c] = uchar4(int4(us, imax_(us - o.hurt[(e.y & E_POWER) != 0 ? 1 : 0], 0), them, imax_(them - o.hurt[(e.x & E_POWER) != 0 ? 1 : 0], 0)));
     }
     uint on[2][K];
@@ -443,9 +532,10 @@ inline bool mixed_one(threadgroup MixRoom<K>& w, GMixed q, uint lane,
     // (in floats until they find no better turn, then in pairs, in the same room)
     float rv;
     float odds[2][K];
-    grow<K, float>(l, reinterpret_cast<threadgroup Room<K, float>&>(w.exact), reinterpret_cast<threadgroup Scan<K, float>&>(w.scan), w.play, on, k, rv, 1e-2f, odds, lane);
+    int basis[K];
+    bool known = grow<K, float>(l, reinterpret_cast<threadgroup Room<K, float>&>(w.exact), reinterpret_cast<threadgroup Scan<K, float>&>(w.scan), w.play, on, k, rv, 1e-2f, odds, basis, false, lane) == 0;
     dd v;
-    int why = grow<K, dd>(l, w.exact, w.scan, w.play, on, k, v, 1e-7f, odds, lane);
+    int why = grow<K, dd>(l, w.exact, w.scan, w.play, on, k, v, 1e-7f, odds, basis, known, lane);
     if (why == 2 && K < MK) return false;
     if (why != 0) {
         if (lane == 0) r.val = (short)why;

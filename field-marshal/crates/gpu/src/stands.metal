@@ -176,7 +176,11 @@ inline void load_stand(thread Ctx& c, constant GRules* worlds, device const ucha
     c.n_ways = 0;
     c.s.n_areas = 0;
     c.s.zone_radius = 100000;
-    for (int i = 0; i < 2; i++) c.s.f[i].hp = c.R->max_hp;
+    for (int i = 0; i < 2; i++) {
+        c.s.f[i].hp = c.R->max_hp;
+        // (a game where somebody still is goes to the CPU: `lay_over`)
+        c.s.f[i].invulnerable = 0;
+    }
     for (int k = 0; k < 8; k++) c.took[k] = 0;
 }
 
@@ -227,7 +231,7 @@ kernel void stand_alone(constant GRules* worlds [[buffer(0)]],
     o.dash = (uchar)b.dash;
     o.burst = b.code > 255;
     bool hard = c.flags != 0 || c.hp_lost[i] != 0 || c.took[i] > 3;
-    for (int k = 0; k < 2; k++) hard = hard || in.f[k].alive == 0 || in.f[k].invulnerable != 0;
+    for (int k = 0; k < 2; k++) hard = hard || in.f[k].alive == 0;
     o.pads = 0;
     for (int k = 0; k < NPADS; k++) {
         if (in.pad_avail[k] != 0 && c.s.pad_avail[k] == 0) o.pads |= (uchar)(1u << k);
@@ -306,7 +310,7 @@ kernel void stand_bodies(constant GRules* worlds [[buffer(0)]],
         bool dash = (z == 0 ? ours.dash : theirs.dash) != 0;
         int lost = c.hp_lost[i], packs = c.took[i], late = c.took[2 + i], power = c.took[6 + i], before = c.took[4 + i];
         int dx = c.s.f[i].px - in.f[i].px, dy = c.s.f[i].py - in.f[i].py;
-        bool bad = c.flags != 0 || in.f[i].alive == 0 || in.f[i].invulnerable != 0 || lost > 255 || lost >= c.R->max_hp || packs > 3 || late > 1 || before > 63;
+        bool bad = c.flags != 0 || in.f[i].alive == 0 || lost > 255 || lost >= c.R->max_hp || packs > 3 || late > 1 || before > 63;
         bad = bad || (!dash && imax_(iabs_(dx), iabs_(dy)) > 7);
         uint e = (uint)(lost & 255) | (uint)(packs & 3) << 8 | where_to(dx, dy, bad) | (uint)(before & 63) << 22;
         // (one pushed onto power has it from the next tick on)
@@ -460,67 +464,85 @@ inline uint lay_over(thread Over& o, threadgroup uchar2* map, constant GRules& R
     return 0;
 }
 
-// One of the other's bodies against the one of ours that is looked at.
-struct Against {
-    int mine;           // ours, after the worst a shot of that body can do
-    int plain, struck;  // theirs, without a hit of ours and with it
-    int more;           // what it comes to for them when more shots hit us than there are
-    uint tile;
-};
-constant int FAR_OFF = 1 << 20;
-inline Against against(thread const Over& o, threadgroup const uchar2* map, int z, uint own, uint i, uint any, thread bool& odd) {
-    uint2 e = o.ends[z == 0 ? own * o.nb[1] + i : i * o.nb[1] + own];
-    uint me = z == 0 ? e.x : e.y, you = z == 0 ? e.y : e.x;
-    int hm = lies(o, map, me, you, z, odd), hy = lies(o, map, you, me, 1 - z, odd);
-    int by_you = (you & E_POWER) != 0 ? 1 : 0, by_me = (me & E_POWER) != 0 ? 1 : 0;
-    Against r;
-    r.mine = worth_of(own < 32 && ((any >> own) & 1) != 0 ? hm - o.hurt[by_you] : hm, o.win);
-    r.plain = worth_of(hy, o.win);
-    r.struck = worth_of(hy - o.hurt[by_me], o.win);
-    r.more = r.plain - worth_of(hm - o.more[by_you], o.win);
-    int2 to = went_to(me);
-    r.tile = (me & E_DASH) != 0 ? 0 : tiles_put(to.x, to.y);
-    return r;
+constant int BN = 2 * SB;  // bodies a side
+constant uint NONE32 = 0xFFFFFFFF;
+// What every pair of bodies comes to in a game: the hp of both after the tick, each without a hit of
+// this tick's shots and with it (7 bits each: ours, theirs), and whether some shot of the other's
+// body hits ours (bit 28) and the other way round (29).
+inline void lay_all(thread const Over& o, threadgroup const uchar2* map, threadgroup uint* val, device const GBody* ours, device const GBody* theirs, uint lane, thread bool& odd) {
+    for (uint c = lane; c < o.nb[0] * o.nb[1]; c += 32) {
+        uint a = c / o.nb[1], b = c % o.nb[1];
+        uint2 e = o.ends[c];
+        int us = lies(o, map, e.x, e.y, 0, odd), them = lies(o, map, e.y, e.x, 1, odd);
+        uint v = (uint)us | (uint)imax_(us - o.hurt[(e.y & E_POWER) != 0 ? 1 : 0], 0) << 7;
+        v |= (uint)them << 14 | (uint)imax_(them - o.hurt[(e.x & E_POWER) != 0 ? 1 : 0], 0) << 21;
+        if (a < 32 && ((theirs[b].any >> a) & 1) != 0) v |= 1u << 28;
+        if (b < 32 && ((ours[a].any >> b) & 1) != 0) v |= 1u << 29;
+        val[c] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-inline int comes_to(thread const Against& r, uint i, uint mask) { return r.mine - (i < 32 && ((mask >> i) & 1) != 0 ? r.struck : r.plain); }
+// one of a pair's four, as it counts (0 and 1 ours, 2 and 3 theirs)
+inline int counted(uint v, uint which, int win) { return worth_of((int)((v >> (7 * which)) & 127), win); }
 
-// What a side can be sure of, with which turn, and the tiles it is on with the best of them.
+// What a side can be sure of, with which turn, and which of its bodies have a turn as good.
 struct Sure {
     int best;
-    uint at, on;
+    uint at;
+    uint2 with;
 };
-inline Sure sure_of(thread const Over& o, threadgroup const uchar2* map, int z, device const GBody* mine, device const GTurn* turns, device const GBody* other, uint lane, thread bool& odd) {
-    uint n = o.nb[1 - z], shot = o.nb[z], j = lane + 32;
-    bool in = lane < n, two = n > 32, in2 = j < n;
-    uint any = in ? other[lane].any : 0, any2 = in2 ? other[j].any : 0;
-    Sure s{-FAR_OFF, 0, TILES_ALL};
-    for (uint a = 0; a < o.nb[z]; a++) {
-        Against r{FAR_OFF, 0, 0, -FAR_OFF, 0}, r2 = r;
-        if (in) r = against(o, map, z, a, lane, any, odd);
-        if (two && in2) r2 = against(o, map, z, a, j, any2, odd);
-        int best = -FAR_OFF;
-        uint at = 0;
-        // (the body alone, then its shots)
-        uint shots = mine[a].shots;
-        for (uint k = 0; k <= shots; k++) {
-            uint t = k == 0 ? a : shot + k - 1, mask = k == 0 ? 0 : mask_of(turns[t]);
-            int v = comes_to(r, lane, mask);
-            if (two) v = imin_(v, comes_to(r2, j, mask));
-            v = simd_min(v);
-            if (v > best) {
-                best = v;
-                at = t;
+constant int FAR_OFF = 1 << 20;
+inline Sure sure_of(thread const Over& o, threadgroup const uint* val, uint z, device const GTurn* turns, uint nt, uint lane) {
+    uint n = o.nb[1 - z];
+    Sure s{-FAR_OFF, 0, uint2(0)};
+    for (uint t = lane; t - lane < nt; t += 32) {
+        int v = -FAR_OFF;
+        uint body = 0;
+        if (t < nt) {
+            GTurn u = turns[t];
+            uint mask = u.shot < 0 ? 0 : mask_of(u);
+            body = u.body;
+            uint at = z == 0 ? body * n : body, by = z == 0 ? 1 : o.nb[1];
+            v = FAR_OFF;
+            // (every lane the same number of times)
+            for (uint i = 0; i < n; i++, at += by) {
+                uint p = val[at];
+                uint hit = i < 32 ? (mask >> i) & 1 : 0;
+                v = imin_(v, counted(p, 2 * z + ((p >> (28 + z)) & 1), o.win) - counted(p, 2 - 2 * z + hit, o.win));
             }
         }
-        shot += shots;
-        if (best < s.best) continue;
-        // (where it is so bad for the other that hits more do not make up for it, the tile does not matter)
-        uint on = r.more > -best ? r.tile : 0;
-        if (two && r2.more > -best) on |= r2.tile;
-        on = simd_or(on);
-        if (best > s.best || popcount(on) < popcount(s.on)) s = Sure{best, at, on};
+        int most = simd_max(v);
+        if (most < s.best) continue;
+        bool mine = v == most;
+        if (most > s.best) s = Sure{most, simd_min(mine ? t : NONE32), uint2(0)};
+        s.with |= simd_or(!mine ? uint2(0) : body < 32 ? uint2(1u << body, 0) : uint2(0, 1u << (body - 32)));
     }
     return s;
+}
+
+// The tiles side `z` is on with the one of its best bodies that needs the fewest: where it is so bad for the
+// other that hits more do not make up for it, the tile does not matter.
+inline uint rests_on(thread const Over& o, threadgroup const uint* val, uint z, Sure s, uint lane) {
+    uint n = o.nb[1 - z], best = TILES_ALL;
+    for (int go = 0; go < 8 && any(s.with != 0); go++) {
+        uint a = s.with.x != 0 ? ctz(s.with.x) : 32 + ctz(s.with.y);
+        if (a < 32) s.with.x &= s.with.x - 1; else s.with.y &= s.with.y - 1;
+        uint on = 0;
+        for (uint i = lane; i < n; i += 32) {
+            uint at = z == 0 ? a * n + i : i * o.nb[1] + a, p = val[at];
+            uint2 e = o.ends[at];
+            uint me = z == 0 ? e.x : e.y, you = z == 0 ? e.y : e.x;
+            if ((me & E_DASH) != 0) continue;
+            int hm = (int)((p >> (14 * z)) & 127), more = o.more[(you & E_POWER) != 0 ? 1 : 0];
+            if (counted(p, 2 - 2 * z, o.win) - worth_of(hm - more, o.win) <= -s.best) continue;
+            int2 to = went_to(me);
+            on |= tiles_put(to.x, to.y);
+        }
+        on = simd_or(on);
+        if (popcount(on) < popcount(best)) best = on;
+        if (best == 0) break;
+    }
+    return best;
 }
 
 // A game that is not sure, for the kernels after this one.
@@ -551,6 +573,7 @@ kernel void ones_play(constant GRules* worlds [[buffer(0)]],
                       uint gid [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_threadgroup]]) {
     threadgroup uchar2 map[2 * AIRS * AIRS];
+    threadgroup uint val[BN * BN];
     uint m = game_miss[gid];
     device GMiss& r = misses[m];
     GStand p;
@@ -571,14 +594,19 @@ kernel void ones_play(constant GRules* worlds [[buffer(0)]],
     uint nt[2] = {(uint)(p.a >> 48), (uint)(p.b >> 48)};
     uint why = nt[0] == 0 || nt[1] == 0 ? F_MANY : 0;
     if (why == 0) why = lay_over(o, map, R, walls, los, states[m], ways + (ulong)m * GP, x, lane);
+    if (R.max_hp > 127) why |= F_INPUT;
     Sure s[2];
     if (why == 0) {
-        device const GBody* list[2] = {bodies + (p.b & 0xFFFFFF), bodies + (p.c & 0xFFFFFF)};
-        device const GTurn* all[2] = {turns + ((p.b >> 24) & 0xFFFFFF), turns + ((p.c >> 24) & 0xFFFFFF)};
         bool odd = false;
-        s[0] = sure_of(o, map, 0, list[0], all[0], list[1], lane, odd);
-        s[1] = sure_of(o, map, 1, list[1], all[1], list[0], lane, odd);
+        lay_all(o, map, val, bodies + (p.b & 0xFFFFFF), bodies + (p.c & 0xFFFFFF), lane, odd);
+        s[0] = sure_of(o, val, 0, turns + ((p.b >> 24) & 0xFFFFFF), nt[0], lane);
+        s[1] = sure_of(o, val, 1, turns + ((p.c >> 24) & 0xFFFFFF), nt[1], lane);
         if (simd_any(odd)) why = F_INPUT;
+    }
+    uint2 on = uint2(r.o[0] == 0 ? TILES_ALL : TILES_ASK);
+    if (why == 0 && r.o[0] == 0 && s[0].best == -s[1].best) {
+        int pic = (int)(r.o[1] >> 60) & 7;
+        for (uint z = 0; z < 2; z++) on[z] = tiles_turned(rests_on(o, val, z, s[z], lane), pic, false);
     }
     if (lane != 0) return;
     if (why != 0) {
@@ -595,10 +623,7 @@ kernel void ones_play(constant GRules* worlds [[buffer(0)]],
     int v = lo - r.here;
     r.what = M_SURE;
     r.val = (short)v;
-    uint2 on = uint2(r.o[0] == 0 ? TILES_ALL : TILES_ASK);
     if (r.o[0] == 0) {
-        int pic = (int)(r.o[1] >> 60) & 7;
-        on = uint2(tiles_turned(s[0].on, pic, false), tiles_turned(s[1].on, pic, false));
         r.o[1] = (r.o[1] & 0xF000000000000000UL) | (ulong)on.x | (ulong)on.y << 25;
     }
     last_put(last_table, lim[0], r.k[0], r.k[1], bits_of(v), v, -v, on);
