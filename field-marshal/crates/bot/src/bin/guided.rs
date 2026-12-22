@@ -21,7 +21,7 @@
 //! --judge 1: only the solver's part: for 3, 4 and 5 ticks how many of the search's own turns
 //! stand for each side, and what it takes.
 //! --grade TICKS: the list has a turn that `was` meant and the one sent `now` (arena, ARENA_CHANGED=1): what each gives up at the
-//! true position over 1 to TICKS ticks, and what it leaves at their end (`endworth`).
+//! true position over 1 to TICKS ticks, and what it leaves at their end (`endworth`); or so for each of a list `turns`.
 //! --hidden MS: the opponent is out of sight and stands on one of the tiles in `our_guesses` ([[tile, weight], ..]): what
 //! `guide::refuse` says of our ways to move after MS on `--on` threads, `--margin` hp allowed.
 
@@ -76,11 +76,12 @@ fn main() {
         let net = marshal::policy::pv_net(&format!("{}/{map}.json", pb.tree_pv_dir)).expect("the network");
         if let Some(most) = grade {
             let mut live = solver::Live::new(e, &s, x, 40.0, None, false);
-            let turns = ["was", "now"].map(|k| RawTurn::from_json(Some(&v[k]), &e.rules));
+            let named: Vec<&Value> = v["turns"].as_array().map_or(vec![&v["was"], &v["now"]], |l| l.iter().collect());
+            let turns: Vec<RawTurn> = named.iter().map(|t| RawTurn::from_json(Some(t), &e.rules)).collect();
             let mut up = Vec::new();
             for d in 1..=most {
                 let Some(w) = live.worth(d) else { break };
-                let gives = turns.map(|t| live.gives_up(d, t, w));
+                let gives: Vec<Option<f64>> = turns.iter().map(|t| live.gives_up(d, *t, w)).collect();
                 if gives.iter().any(|g| g.is_none()) {
                     break;
                 }

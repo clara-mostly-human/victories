@@ -162,7 +162,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
-    let changed = std::env::var_os("ARENA_CHANGED").is_some();
+    let changed: u32 = std::env::var("ARENA_CHANGED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // ARENA_WAIT=ms: both bots ponder that long after each of their turns, as a live one does until
     // the next turn is there (`tree_pv_ponder` does it by lines).
     let wait: u64 = std::env::var("ARENA_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -213,10 +213,23 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let thinking = std::time::Instant::now();
             let d = decide(&trackers[i], &view, book);
-            // ARENA_CHANGED=1: a line for each turn out of sight that the solver changed, with the true position, to be graded
-            if let (Some(was), true) = (crate::policy::UNSOLVED.take(), changed) {
+            // ARENA_CHANGED=1: a line for each turn out of sight that the solver changed, with the true position, to be graded;
+            // 2: for every turn it spoke about, with what it said and the search's shares; 3: with the whole positions believed too
+            if let (Some(g), true) = (crate::policy::LAST_GUESSED.take(), changed > 0) {
                 let named = |t: &RawTurn| crate::session::turn_json(s.tick, t, engine);
-                println!("CHANGED {}", serde_json::json!({ "map": engine.map.name, "x": i, "was": named(&was), "now": named(&d.turn), "state": crate::situation::to_json(engine, &s) }));
+                let mut line = serde_json::json!({ "map": engine.map.name, "x": i, "was": named(&g.meant), "now": named(&d.turn), "state": crate::situation::to_json(engine, &s) });
+                if changed > 1 {
+                    line["at"] = g.at.iter().map(|(g, p)| serde_json::json!([g.fighters[1 - i].pos, p])).collect();
+                    if changed > 2 {
+                        line["guesses"] = g.at.iter().map(|(g, _)| crate::situation::to_json(engine, g)).collect();
+                    }
+                    line["ways"] = g.ways.iter().map(named).collect();
+                    line["words"] = g.words.iter().map(|w| serde_json::json!([w.ticks, w.open, w.cost])).collect();
+                    line["pooled"] = g.pooled.iter().map(|p| serde_json::json!([named(&p.0), p.1])).collect();
+                }
+                if changed > 1 || g.meant != d.turn {
+                    println!("{} {line}", if changed > 1 { "HIDDEN" } else { "CHANGED" });
+                }
             }
             if timing {
                 note_think(&book.name, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);

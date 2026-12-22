@@ -2218,11 +2218,23 @@ thread_local! {
     pub static LAST_GUIDED: std::cell::RefCell<Option<Guided>> = const { std::cell::RefCell::new(None) };
 }
 
+/// `store_guide_hidden`: what a decision out of sight was made from.
+#[derive(Clone)]
+pub struct Guessed {
+    /// the guesses: the whole position as believed and how likely it is
+    pub at: Vec<(State, f32)>,
+    /// what the solver said at each, and of which ways to move
+    pub words: Vec<crate::guide::Word>,
+    pub ways: Vec<RawTurn>,
+    /// the search's turns with their share of the lines
+    pub pooled: Vec<(RawTurn, f32)>,
+    /// the turn it would have sent without the solver
+    pub meant: RawTurn,
+}
+
 thread_local! {
-    /// `store_guide_hidden`: what the solver said at each guess of the last decision out of sight
-    pub static LAST_REFUSED: std::cell::RefCell<Vec<crate::guide::Word>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The turn the search would have sent where the solver at the guesses changed it (`store_guide_hidden`), for offline games.
-    pub static UNSOLVED: std::cell::Cell<Option<RawTurn>> = const { std::cell::Cell::new(None) };
+    /// The last decision out of sight with a solver at the guesses, for offline games.
+    pub static LAST_GUESSED: std::cell::RefCell<Option<Guessed>> = const { std::cell::RefCell::new(None) };
     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
     /// last decision over guesses at a hidden opponent stood against where it really was.
@@ -3974,16 +3986,19 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // there is none, the one refused least
         let (words, weights) = (r.words(), roots.iter().map(|r| r.1).collect::<Vec<_>>());
         let by = |t: &RawTurn| r.weight(&words, &weights, pb.store_guide_hidden as f32, t);
+        let meant = turn;
         if by(&turn) > 0.0 {
             let better = |a: &&(RawTurn, f32, f32), b: &&(RawTurn, f32, f32)| by(&b.0).total_cmp(&by(&a.0)).then(a.1.total_cmp(&b.1));
             if let Some(pick) = pooled.iter().max_by(better).filter(|p| by(&p.0) < by(&turn)) {
-                UNSOLVED.with(|u| u.set(Some(turn)));
                 (turn, q) = (pick.0, pick.2);
                 note = "pv-guess-solved";
             }
         }
         crate::solvedplay::hidden(&words, note == "pv-guess-solved");
-        LAST_REFUSED.with(|l| *l.borrow_mut() = words);
+        LAST_GUESSED.with(|l| {
+            let at = roots.iter().map(|r| (r.0.clone(), r.1)).collect();
+            *l.borrow_mut() = Some(Guessed { at, words, ways: r.ways().to_vec(), pooled: pooled.iter().map(|a| (a.0, a.1)).collect(), meant });
+        });
     }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
         (turn, q) = (pooled[i].0, pooled[i].2);
