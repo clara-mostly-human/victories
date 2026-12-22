@@ -53,7 +53,7 @@ void gs_encode(const Tables* t, const GPos* in, ushort* idx, float* val, ushort*
 void gs_lists(const Tables* t, const GPos* in, const GAims* aim, const float* out, float even, uint* codes, float* priors, ushort* cnt, int n) {
     World c = world(t);
     for (int v = 0; v < 2 * n; v++) {
-        GPos s = in[v / 2];
+        const GPos& s = in[v / 2];
         uint code[TURNS_MAX];
         float prior[TURNS_MAX];
         int k = turns(c, s, v & 1, *aim, code);
@@ -179,7 +179,7 @@ void gs_flow_step(const Tables* w, GPos* pos, const GAsk* asks, GGot* got, unsig
 void gs_flow_learn(const Tables* w, const GPos* pos, const GAims* aim, const GAsk* asks, GGot* got, unsigned n, const float* out, float even, GAct* acts, unsigned* n_acts) {
     World c = world(w);
     for (uint v = 0; v < 2 * n; v++) {
-        GPos s = pos[asks[v / 2].id];
+        const GPos& s = pos[asks[v / 2].id];
         uint code[TURNS_MAX];
         float prior[TURNS_MAX];
         uint k = (uint)turns(c, s, (int)(v & 1), *aim, code);

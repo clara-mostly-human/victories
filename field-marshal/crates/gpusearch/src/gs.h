@@ -156,19 +156,15 @@ inline int cheb(int ax, int ay, int bx, int by) { return imax_(iabs_(ax - bx), i
 // ---------------------------------------------------------------- the map
 
 inline bool in_bounds(thread const World& c, int x, int y) { return x >= 0 && y >= 0 && x < c.R->w && y < c.R->h; }
-inline bool is_wall(thread const World& c, int x, int y) { return !in_bounds(c, x, y) || c.walls[y * c.R->w + x] != 0; }
 // (a fighter always stands on the board)
 inline uint free_steps(thread const World& c, int x, int y) { return c.free[y * c.R->w + x]; }
 inline bool step_blocked(thread const World& c, int x, int y, int dir) { return ((free_steps(c, x, y) >> (4 * dir)) & 15) == 0; }
-// (both on the board; farther apart than 8 is never asked: sight is 8, a frost's square is 1)
-inline bool has_los(thread const World& c, int ax, int ay, int bx, int by) {
-    return c.los[(ay * c.R->w + ax) * LOSS * LOSS + (by - ay + LOSR) * LOSS + (bx - ax + LOSR)] != 0;
-}
-inline bool sees(thread const World& c, int ax, int ay, int bx, int by) {
-    return cheb(ax, ay, bx, by) <= c.R->sight && has_los(c, ax, ay, bx, by);
-}
-inline bool in_blast(thread const World& c, int px, int py, int radius, int x, int y) {
-    return cheb(px, py, x, y) <= radius && !is_wall(c, x, y) && has_los(c, px, py, x, y);
+// whether (bx, by) is at most `within` tiles from (ax, ay), a tile of the board, and in sight from there. (`within`: 8 at most. The
+// table is looked at whatever they are: a load that hangs on nothing goes out together with others)
+inline bool sees(thread const World& c, int ax, int ay, int bx, int by, int within) {
+    int dx = bx - ax, dy = by - ay;
+    bool near = imax_(iabs_(dx), iabs_(dy)) <= within;
+    return c.los[near ? (ay * c.R->w + ax) * LOSS * LOSS + (dy + LOSR) * LOSS + dx + LOSR : 0] != 0 && near;
 }
 
 inline int octant(int dx, int dy) {
@@ -284,14 +280,6 @@ inline void pads_underfoot(thread const World& c, thread GF* f, thread uint& ava
         grant(f[i], take(c, got, f[i], respawn, tick));
     }
 }
-// whether a blast at (px, py) reaches a fighter at (x, y), who stands on no wall
-inline bool reached(thread const World& c, int px, int py, int radius, int x, int y) {
-    int dx = x - px, dy = y - py;
-    bool near = imax_(iabs_(dx), iabs_(dy)) <= radius;
-    uint at = near ? (uint)((py * c.R->w + px) * LOSS * LOSS + (dy + LOSR) * LOSS + dx + LOSR) : 0u;
-    return c.los[at] != 0 && near;
-}
-
 // `to`: `from` one tick on, with the turns of both fighters (every turn as the turn lists make them); another place than `from`.
 // Memory is read in six rounds: the position; the steps free from both tiles; what is thrown and who walks slowed; the steps
 // free for a push; the shots' flights and walls; who a blast reaches.
@@ -373,7 +361,7 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
         EACH for (int j = 0; j < GAREAS; j++) {
             uint a = j < n_area ? ba[j] : 0u;
             int o = 1 - (int)(a & 1), launched = (short)(bb[j] & 0xffff), explodes = (short)(bb[j] >> 16);
-            bool in = reached(c, (int)((a >> 16) & 255), (int)(a >> 24), ice_radius, o != 0 ? f[1].px : f[0].px, o != 0 ? f[1].py : f[0].py);
+            bool in = sees(c, (int)((a >> 16) & 255), (int)(a >> 24), o != 0 ? f[1].px : f[0].px, o != 0 ? f[1].py : f[0].py, ice_radius);
             if (j < n_area && in && tick > launched && tick <= explodes) {
                 if (o == 0) slow[0] = ice_slow;
                 else slow[1] = ice_slow;
@@ -402,10 +390,9 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
         int ai = t[i].atk;
         aimx[i] = t[i].tx - f[i].px;
         aimy[i] = t[i].ty - f[i].py;
-        bool thrown = ai >= 0 && ai == ice, near = thrown && in_bounds(c, t[i].tx, t[i].ty) && imax_(iabs_(aimx[i]), iabs_(aimy[i])) <= imin_(c.R->arange[imax_(ice, 0)], c.R->sight);
-        bool seen = c.los[near ? (uint)((f[i].py * c.R->w + f[i].px) * LOSS * LOSS + (aimy[i] + LOSR) * LOSS + aimx[i] + LOSR) : 0u] != 0;
-        bool wall = c.walls[near ? (uint)(t[i].ty * c.R->w + t[i].tx) : 0u] != 0;
-        if (thrown && (!near || !seen || wall)) ai = -1;
+        bool on = in_bounds(c, t[i].tx, t[i].ty), wall = c.walls[on ? t[i].ty * c.R->w + t[i].tx : 0] != 0 || !on;
+        bool seen = sees(c, f[i].px, f[i].py, t[i].tx, t[i].ty, imin_(c.R->arange[imax_(ice, 0)], c.R->sight));
+        if (ai >= 0 && ai == ice && (wall || !seen)) ai = -1;
         if (ai >= 0 && ai != ring && aimx[i] == 0 && aimy[i] == 0) ai = -1;
         t[i].atk = ai;
         EACH for (int k = 0; k < GATK; k++) {
@@ -508,7 +495,7 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
     EACH for (int j = 0; j < GAREAS; j++) {
         uint a = j < n_area ? ba[j] : 0u;
         int o = 1 - (int)(a & 1);
-        blast[j] = reached(c, (int)((a >> 16) & 255), (int)(a >> 24), ice_radius, o != 0 ? f[1].px : f[0].px, o != 0 ? f[1].py : f[0].py) && j < n_area && !(o != 0 ? invuln[1] : invuln[0]);
+        blast[j] = sees(c, (int)((a >> 16) & 255), (int)(a >> 24), o != 0 ? f[1].px : f[0].px, o != 0 ? f[1].py : f[0].py, ice_radius) && j < n_area && !(o != 0 ? invuln[1] : invuln[0]);
     }
     int kept = 0, hits[2] = {0, 0};
     EACH for (int j = 0; j < GSHOTS; j++) {
@@ -774,7 +761,7 @@ inline int encode(thread const World& c, device const GPos& s, int x, thread Out
 
     // the second round. Of every shot: which of the two it is meant for (0: `f`), where it stands from there and how it flies;
     // of every blast the same, and whether it reaches the one it is meant for
-    bool in_sight = c.los[gap <= c.R->sight ? (uint)((f.py * w + f.px) * LOSS * LOSS + (dy + LOSR) * LOSS + dx + LOSR) : 0u] != 0 && gap <= c.R->sight;
+    bool in_sight = sees(c, f.px, f.py, q.px, q.py, c.R->sight);
     int side[GSHOTS], sx[GSHOTS], sy[GSHOTS], ticks[GSHOTS], octants[GSHOTS];
     EACH for (int j = 0; j < GSHOTS; j++) {
         bool there = j < n_shot;
@@ -798,7 +785,7 @@ inline int encode(thread const World& c, device const GPos& s, int x, thread Out
     EACH for (int j = 0; j < GAREAS; j++) {
         uint a = j < n_area ? ba[j] : 0u;
         area_side[j] = j < n_area ? ((int)(a & 1) == x ? 1 : 0) : -1;
-        reaches[j] = reached(c, (int)((a >> 16) & 255), (int)(a >> 24), c.R->aradius[imax_(c.R->kind_of[1], 0)], area_side[j] != 0 ? q.px : f.px, area_side[j] != 0 ? q.py : f.py);
+        reaches[j] = sees(c, (int)((a >> 16) & 255), (int)(a >> 24), area_side[j] != 0 ? q.px : f.px, area_side[j] != 0 ? q.py : f.py, c.R->aradius[imax_(c.R->kind_of[1], 0)]);
     }
 
     fighter_inputs(c, f, tick, zone, 0, o);
@@ -916,88 +903,77 @@ inline int kind_of_turn(uint code) {
     return m * 4 + ((a & 7) >= 2 ? 1 + imin_((int)((a >> 3) & 7), 2) : 0);
 }
 
-// the shot from (x, y) that reaches (tx, ty) past a corner, or off a wall: 0 none
-inline uint corner_shot(thread const World& c, int gun, int x, int y, int tx, int ty, int corner) {
-    if (x == tx && y == ty) return 0;
-    int i = 2 * ((y * c.R->w + x) * c.R->w * c.R->h + ty * c.R->w + tx);
-    int dx = c.reach[i], dy = c.reach[i + 1];
-    if (dx != 0 || dy != 0) return dx * (ty - y) == dy * (tx - x) ? code_attack(gun, tx, ty) : code_attack(gun, x + dx, y + dy);
-    if (corner > 1 && c.R->abounce[gun] > 0 && c.R->aspeed[gun] == 2) {
-        dx = c.bounce[i];
-        dy = c.bounce[i + 1];
-        if (dx != 0 || dy != 0) return code_attack(gun, x + dx, y + dy);
-    }
-    return 0;
-}
-
-// The turns fighter `x` may take, one way of moving at a time (`m`: 0 stays, 1 to 8 a step, 9 to 16 a dash), so that every way
-// can have a thread of its own. `f` is that fighter, `o` the other one. Returns how many, at most MOVE_TURNS, in the engine's order.
+// The turns fighter `f` may take, one way of moving at a time (`m`: 0 stays, 1 to 8 a step, 9 to 16 a dash), so that every way
+// can have a thread of its own; `o` is the other fighter. Each turn has a place of its own in `out`, in the engine's order: 0 only
+// moves, 1 to 3 shoot at a tile, 4 is the shot past a corner or off a wall that reaches the other, 5 the burst, 6 to 8 throw at a
+// tile. Returns which places hold a turn, a bit each. Memory is read once, all of it together.
 #define MOVES 17
 #define MOVE_TURNS 9
-inline int turns_of(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, int m, thread uint* out) {
-    if (f.st != ST_IDLE) {
-        out[0] = 0;
-        return m == 0 ? 1 : 0;
+#define BY_GUN 0x1eu
+#define BY_RING 0x20u
+#define BY_ICE 0x1c0u
+inline uint turns_of(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, int m, thread uint* out) {
+    int w = c.R->w, h = c.R->h, gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
+    bool dash = m > 8, steps = m > 0 && !dash;
+    int dir = steps ? m - 1 : 0;
+    // where it would shoot from (a step off the board is blocked: then this is not used)
+    int fx = iclamp_(f.px + (steps ? dxs(dir) : 0), 0, w - 1), fy = iclamp_(f.py + (steps ? dys(dir) : 0), 0, h - 1);
+    int gap = cheb(f.px, f.py, o.px, o.py);
+    bool sight = sees(c, f.px, f.py, o.px, o.py, c.R->sight);
+    bool blocked = step_blocked(c, f.px, f.py, dir);
+    int way = 2 * ((fy * w + fx) * w * h + o.py * w + o.px);
+    int ax = c.reach[way], ay = c.reach[way + 1], bx = c.bounce[way], by = c.bounce[way + 1];
+
+    bool idle = f.st == ST_IDLE;
+    uint mv = !idle || m == 0 ? 0u : (dash ? (uint)(m - 7) << 4 : (uint)(m + 1));
+    out[0] = mv;
+    if (!idle) return m == 0 ? 1 : 0;
+    if (dash && f.cd_dash != 0) return 0;
+    if (steps && (f.cd_move != 0 || blocked || (fx == o.px && fy == o.py))) return 0;
+    uint cds = cooldowns(f), have = 1;
+    bool shoots = gun >= 0 && cooldown(cds, gun) == 0, throws = ice >= 0 && cooldown(cds, ice) == 0;
+    // what it aims at: the other, or where that one may be
+    int tx[3], ty[3];
+    uint aims = 0;
+    EACH for (int k = 0; k < 3; k++) {
+        tx[k] = sight ? o.px : aim.x[x][k];
+        ty[k] = sight ? o.py : aim.y[x][k];
+        bool had = tx[k] == f.px && ty[k] == f.py;
+        EACH for (int j = 0; j < 3; j++) had = had || (j < k && tx[j] == tx[k] && ty[j] == ty[k]);
+        aims |= (sight ? k == 0 : k < aim.n[x] && !had) ? 1u << k : 0u;
     }
-    uint mv = 0;
-    int fx = f.px, fy = f.py;
-    bool dash = m > 8;
-    if (dash) {
-        if (f.cd_dash != 0) return 0;
-        mv = (uint)(m - 7) << 4;
-    } else if (m > 0) {
-        if (f.cd_move != 0) return 0;
-        fx += dxs(m - 1);
-        fy += dys(m - 1);
-        if (step_blocked(c, f.px, f.py, m - 1) || (fx == o.px && fy == o.py)) return 0;
-        mv = (uint)(m + 1);
+    EACH for (int k = 0; k < 3; k++) {
+        if (((aims >> k) & 1) == 0) continue;
+        out[1 + k] = mv | code_attack(gun, tx[k], ty[k]);
+        out[6 + k] = mv | code_attack(ice, tx[k], ty[k]);
+        if (shoots) have |= 2u << k;
+        if (throws && cheb(f.px, f.py, tx[k], ty[k]) <= c.R->arange[ice]) have |= 64u << k;
     }
-    bool sight = sees(c, f.px, f.py, o.px, o.py);
-    int tx[3], ty[3], nt = 0;
-    if (sight) {
-        tx[0] = o.px;
-        ty[0] = o.py;
-        nt = 1;
-    } else {
-        for (int k = 0; k < aim.n[x]; k++) {
-            int ax = aim.x[x][k], ay = aim.y[x][k];
-            bool had = ax == f.px && ay == f.py;
-            for (int j = 0; j < nt; j++) had = had || (tx[j] == ax && ty[j] == ay);
-            if (!had) {
-                tx[nt] = ax;
-                ty[nt] = ay;
-                nt++;
-            }
-        }
-    }
-    int d = cheb(f.px, f.py, o.px, o.py);
-    int gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
-    uint cds = cooldowns(f);
     int corner = aim.corner[x];
-    int n = 0;
-    out[n++] = mv;
-    if (gun >= 0 && cooldown(cds, gun) == 0) {
-        for (int k = 0; k < nt; k++) out[n++] = mv | code_attack(gun, tx[k], ty[k]);
-        if (corner > 0 && !dash && !sight && cheb(fx, fy, o.px, o.py) <= c.R->sight) {
-            uint a = corner_shot(c, gun, fx, fy, o.px, o.py, corner);
-            bool had = a == 0;
-            for (int k = 0; k < nt; k++) had = had || a == code_attack(gun, tx[k], ty[k]);
-            if (!had) out[n++] = mv | a;
-        }
+    if (shoots && corner > 0 && !dash && !sight && cheb(fx, fy, o.px, o.py) <= c.R->sight && !(fx == o.px && fy == o.py)) {
+        // the shot that reaches the other past a corner (at its own tile when it points there), or off a wall
+        uint a = 0;
+        if (ax != 0 || ay != 0) a = ax * (o.py - fy) == ay * (o.px - fx) ? code_attack(gun, o.px, o.py) : code_attack(gun, fx + ax, fy + ay);
+        else if (corner > 1 && c.R->abounce[gun] > 0 && c.R->aspeed[gun] == 2 && (bx != 0 || by != 0)) a = code_attack(gun, fx + bx, fy + by);
+        out[4] = mv | a;
+        bool had = a == 0;
+        EACH for (int k = 0; k < 3; k++) had = had || (((aims >> k) & 1) != 0 && out[1 + k] == out[4]);
+        if (!had) have |= 16;
     }
-    if (ring >= 0 && cooldown(cds, ring) == 0 && (d <= 3 || (dash && d <= 3 + c.R->dash_dist))) out[n++] = mv | code_burst(ring);
-    if (ice >= 0 && cooldown(cds, ice) == 0) {
-        for (int k = 0; k < nt; k++) {
-            if (cheb(f.px, f.py, tx[k], ty[k]) <= c.R->arange[ice]) out[n++] = mv | code_attack(ice, tx[k], ty[k]);
-        }
-    }
-    return n;
+    out[5] = mv | code_burst(ring);
+    if (ring >= 0 && cooldown(cds, ring) == 0 && (gap <= 3 || (dash && gap <= 3 + c.R->dash_dist))) have |= BY_RING;
+    return have;
 }
 // all of them, one way of moving after another
-inline int turns(thread const World& c, thread const GPos& s, int x, constant GAims& aim, thread uint* out) {
+inline int turns(thread const World& c, device const GPos& s, int x, constant GAims& aim, thread uint* out) {
     GF f = s.f[x], o = s.f[1 - x];
     int n = 0;
-    for (int m = 0; m < MOVES; m++) n += turns_of(c, f, o, x, aim, m, out + n);
+    for (int m = 0; m < MOVES; m++) {
+        uint code[MOVE_TURNS], have = turns_of(c, f, o, x, aim, m, code);
+        for (int i = 0; i < MOVE_TURNS; i++) {
+            if ((have >> i) & 1) out[n++] = code[i];
+        }
+    }
     return n;
 }
 
