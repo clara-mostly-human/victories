@@ -3,8 +3,8 @@
 
 use crate::last::{as_told, at_place, kernel, LastGpu};
 use crate::lines::*;
-use crate::{from_g, GState, GWay, GP};
-use victris_engine::State;
+use crate::{flown_on, GState, GWay, GP};
+use victris_engine::{Engine, State};
 
 /// `GDuo` for each node, the cells of their lines, the pages of those that are free, and the
 /// lines waiting (the rounds take turns with two of them)
@@ -92,8 +92,8 @@ impl Help {
     pub fn world_x(&self) -> (u32, usize) {
         (self.world_x & 127, (self.world_x >> 8 & 1) as usize)
     }
-    pub fn state(&self) -> State {
-        from_g(&self.s)
+    pub fn state(&self, e: &Engine) -> State {
+        flown_on(e, &self.s)
     }
 }
 
@@ -224,6 +224,43 @@ impl LastGpu {
     pub fn duos_back(&self, slot: usize) -> DuosBack<'_> {
         let head = self.buf_of::<Head>(slot, D_HEAD, 1)[0];
         DuosBack { head, done: self.buf_of(slot, D_DONE, head.n_done as usize), help: self.buf_of(slot, D_HELP, (head.n_help as usize).min(CAP_HELP)), again: self.buf_of(slot, D_AGAIN, head.n_again as usize) }
+    }
+    /// Takes games back that have not begun their next line, until so many pages are free: which
+    /// they are. (While no trip of them is on its way.) When every line waits for a page, none is
+    /// ever freed.
+    pub fn take_back(&mut self, pages: usize) -> Vec<u32> {
+        let now = self.buf_of::<u32>(0, D_NOW, 16 + 2 * self.n_duos);
+        let pool = self.buf_of::<u32>(0, D_POOL, 16 + pages);
+        let mut out: Vec<u32> = Vec::new();
+        let n = now[0] as usize;
+        for e in &now[16..16 + n] {
+            if pool[0] as usize >= pages {
+                break;
+            }
+            let node = e & 0xFF_FFFF;
+            if out.contains(&node) {
+                continue;
+            }
+            out.push(node);
+            let l = self.node_of(node).2;
+            let d = &self.buf_of::<GDuo>(0, D_DUOS, node as usize + 1)[node as usize];
+            for z in 0..2 {
+                let k = (l[1 - z].n as usize).div_ceil(PAGE);
+                for p in d.page[z][..d.n_on[z] as usize].iter().filter(|p| p[0] != u32::MAX) {
+                    let at = pool[0] as usize;
+                    self.buf_of::<u32>(0, D_POOL, 16 + at + k)[16 + at..].copy_from_slice(&p[..k]);
+                    pool[0] += k as u32;
+                }
+            }
+        }
+        let left: Vec<u32> = now[16..16 + n].iter().copied().filter(|e| !out.contains(&(e & 0xFF_FFFF))).collect();
+        now[0] = left.len() as u32;
+        now[16..16 + left.len()].copy_from_slice(&left);
+        out
+    }
+    /// The pages a game with these lists is likely to need.
+    pub fn duo_needs(l: &[List; 2]) -> usize {
+        l.iter().map(|l| (l.n as usize).div_ceil(PAGE)).sum::<usize>() * 6
     }
     /// Pages nobody has (while nothing is on its way).
     pub fn duo_pages(&self) -> usize {

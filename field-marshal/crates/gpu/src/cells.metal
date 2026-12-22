@@ -1093,7 +1093,9 @@ kernel void play_lines(constant GRules* worlds [[buffer(0)]],
     int np = 0;
     for (int j = 0; j < c.n_ways; j++) {
         if (((c.air >> j) & 1) == 0) continue;
-        to.p[np] = c.flights[j].after;
+        // (as it was before the tick, and marked: the CPU flies those it is asked about)
+        to.p[np] = states[n].p[j];
+        to.p[np].id |= 0x80000000;
         device GWay& w = miss_ways[m * GP + np];
         device const GWay& p = c.ways[j];
         w.n = p.m;

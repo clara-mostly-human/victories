@@ -11,6 +11,7 @@
 //! (`Pause::solve`).
 
 mod deep;
+mod desk;
 mod group;
 
 use crate::feed::class_of_work;
@@ -37,6 +38,8 @@ pub struct Plan {
     /// cores only; 0: left as it is)
     pub threads: usize,
     pub qos: u32,
+    /// helpers for each of them, that make the lists of turns (0: it makes them itself)
+    pub listers: usize,
     /// the most solves a thread keeps going, and the most positions under them before no more
     /// are opened
     pub solves: usize,
@@ -138,6 +141,8 @@ pub struct Report {
     pub duos_hard: [u64; 3],
     pub rounds: u64,
     pub duo_trips: u64,
+    /// and those that had to start again, for want of pages
+    pub taken_back: u64,
     /// at each trip of them, how many others were on their way (0, 1, 2 or more), and how many
     /// games were with the GPU, added up
     pub behind: [u64; 3],
@@ -163,6 +168,8 @@ pub struct Report {
     pub ones_ms: f64,
     pub wait_ms: f64,
     pub busy_ms: f64,
+    /// what the helpers that make lists worked, all together
+    pub listers_ms: f64,
     /// time before the first trip: the GPU's programs are made ready
     pub start_ms: f64,
 }
@@ -190,6 +197,7 @@ impl Report {
         (0..3).for_each(|k| self.duos_hard[k] += o.duos_hard[k]);
         self.rounds += o.rounds;
         self.duo_trips += o.duo_trips;
+        self.taken_back += o.taken_back;
         (0..3).for_each(|k| self.behind[k] += o.behind[k]);
         self.duos_there += o.duos_there;
         self.helped += o.helped;
@@ -207,6 +215,7 @@ impl Report {
         self.ones_ms += o.ones_ms;
         self.wait_ms += o.wait_ms;
         self.busy_ms += o.busy_ms;
+        self.listers_ms += o.listers_ms;
         self.start_ms = self.start_ms.max(o.start_ms);
     }
 }
@@ -378,19 +387,28 @@ struct Mill<'a> {
     /// misses to see to, by slot: which, and the cells that wait for them
     news: VecDeque<(usize, std::vec::IntoIter<(u32, Up)>)>,
     woken: Vec<u32>,
+    /// helpers that make lists, what they are asked for next, the lists on their way, and the
+    /// positions that wait for them: of two ticks, and longer ones
+    desk: Option<&'a desk::Desk>,
+    jobs: Vec<desk::Job>,
+    asked: std::collections::HashSet<desk::Key, BuildHasherDefault<Stir>>,
+    ahead: [VecDeque<(u32, Box<deep::Seen>)>; 2],
     /// for the next trip of the games of two ticks: new ones, and lines that waited for the CPU;
     /// how many games are with the GPU, and trips
     to_duos: Vec<u32>,
     to_duos_new: usize,
     duos: usize,
     duo_trips: usize,
+    /// the pages they are likely to need, and whether all of them wait for one
+    duo_pages: usize,
+    stuck: bool,
     n: Report,
     list: Vec<RawTurn>,
     sum: Vec<f64>,
 }
 
 impl<'a> Mill<'a> {
-    fn new(p: Plan, h: &'a Hooks<'a>) -> Result<Mill<'a>, String> {
+    fn new(p: Plan, h: &'a Hooks<'a>, desk: Option<&'a desk::Desk>) -> Result<Mill<'a>, String> {
         let mut gpu = LastGpu::open()?;
         let masks = gpu.look_in(h.ones.memory(), h.near.memory());
         gpu.make_room(NODES, 1 << 23);
@@ -398,7 +416,7 @@ impl<'a> Mill<'a> {
             gpu.duo_room(NODES, 12 * p.duos);
         }
         let room = p.mem / p.threads.max(1);
-        Ok(Mill { p, h, gpu, cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, n: Report::default(), list: Vec::new(), sum: Vec::new() })
+        Ok(Mill { p, h, gpu, desk, jobs: Vec::new(), asked: Default::default(), ahead: Default::default(), cells: 0, room, sleepers: VecDeque::new(), clock: 0, masks, windows: Windows::default(), worlds: Vec::new(), nodes: Vec::new(), free: Vec::new(), alive: 0, deeps: Vec::new(), kids: Vec::new(), known: Vec::new(), duo_of: Vec::new(), free_kids: Vec::new(), by_key: Default::default(), infos: Default::default(), duo_kids: VecDeque::new(), to_open: (0..20).map(|_| VecDeque::new()).collect(), tops: Default::default(), lists: Default::default(), n_codes: 0, best: vec![[NONE; 2]; 20], asks: (0..20).map(|_| VecDeque::new()).collect(), pending: 0, ready: Vec::new(), slots: (0..p.trips.clamp(1, 8)).map(|_| Slot::Free).collect(), flying: VecDeque::new(), news: VecDeque::new(), woken: Vec::new(), to_duos: Vec::new(), to_duos_new: 0, duos: 0, duo_trips: 0, duo_pages: 0, stuck: false, n: Report::default(), list: Vec::new(), sum: Vec::new() })
     }
 
     fn world(&mut self, e: &'static Engine) -> usize {
@@ -411,23 +429,34 @@ impl<'a> Mill<'a> {
         self.worlds.len() - 1
     }
 
+    /// What a list of turns goes by, and the most shots in a group of it.
+    fn list_key(&self, w: u32, e: &Engine, s: &State, seat: usize, r: u32) -> (desk::Key, usize) {
+        let most = if r > 2 && self.p.group > 1 && (self.h.groups)(e, s, seat, r) { self.p.group.min(group::MOST) } else { 0 };
+        ((w, (self.h.turns_key)(e, s, seat, r) | (most as u64) << 58), most)
+    }
     /// A list of turns with the GPU.
     fn list_of(&mut self, w: u32, e: &Engine, s: &State, seat: usize, r: u32) -> List {
-        let most = if r > 2 && self.p.group > 1 && (self.h.groups)(e, s, seat, r) { self.p.group.min(group::MOST) } else { 0 };
-        let k = (w, (self.h.turns_key)(e, s, seat, r) | (most as u64) << 58);
+        let (k, most) = self.list_key(w, e, s, seat, r);
         let had = self.lists.get(&k).copied();
         if let (Some(l), false) = (had, self.h.check) {
             return l;
         }
-        (self.h.turns)(e, s, seat, r, &mut self.list);
-        let info = (r > 2).then(|| deep::Info::of(e, s, seat, &mut self.list, most));
-        let groups = info.as_ref().map_or(&[][..], |i| &i.codes[self.list.len()..]);
+        let mut list = std::mem::take(&mut self.list);
+        let info = desk::make(self.h, e, s, seat, r, most, &mut list);
         if let Some(l) = had {
-            let codes: Vec<u32> = self.list.iter().map(|t| t.pack().unwrap()).chain(groups.iter().copied()).collect();
+            let groups = info.as_ref().map_or(&[][..], |i| &i.codes[list.len()..]);
+            let codes: Vec<u32> = list.iter().map(|t| t.pack().unwrap()).chain(groups.iter().copied()).collect();
             assert_eq!(codes, self.gpu.codes(l.at as usize, l.n as usize), "a list of turns that is not what its key says: {s:?}");
+            self.list = list;
             return l;
         }
-        let l = self.gpu.put_list(e, self.n_codes, &self.list, groups);
+        let l = self.keep_list(k, e, &list, info);
+        self.list = list;
+        l
+    }
+    fn keep_list(&mut self, k: desk::Key, e: &Engine, list: &[RawTurn], info: Option<deep::Info>) -> List {
+        let groups = info.as_ref().map_or(&[][..], |i| &i.codes[list.len()..]);
+        let l = self.gpu.put_list(e, self.n_codes, list, groups);
         self.n_codes += l.room();
         self.lists.insert(k, l);
         if let Some(i) = info {
@@ -443,7 +472,7 @@ impl<'a> Mill<'a> {
     fn open(&mut self, e: &'static Engine, w: u32, s: &State, x: usize, r: u32, keys: [u128; 2]) -> Option<u32> {
         let l = [self.list_of(w, e, s, x, r), self.list_of(w, e, s, 1 - x, r)];
         let n = self.slot();
-        if !self.gpu.put_node(n, e, s, w, x, r - 1, l) {
+        if !self.gpu.put_node(n, e, s, w, x, r - 1, l, true) {
             self.free.push(n);
             return None;
         }
@@ -621,7 +650,14 @@ impl<'a> Mill<'a> {
         }
         // (a second trip of them follows on the first while there is much to do)
         loop {
-            let room = (self.p.duos - self.duos).min(self.duo_kids.len());
+            if self.stuck {
+                if self.duo_trips > 0 {
+                    break;
+                }
+                self.stuck = false;
+                self.some_back();
+            }
+            let room = (self.p.duos - self.duos).min(self.duo_kids.len() + self.ahead[0].len());
             let most = if self.duos + room > 512 { 2 } else { 1 };
             if self.duos + room == 0 || self.duo_trips >= most {
                 break;
@@ -695,7 +731,7 @@ impl<'a> Mill<'a> {
     fn duos_in(&mut self, s: usize) {
         self.duo_trips -= 1;
         let b = self.gpu.duos_back(s);
-        assert!(b.head.rounds > 0 || b.head.waiting == 0, "no room for a single line: {:?}", b.head);
+        self.stuck |= b.head.rounds == 0 && b.head.waiting > 0;
         self.n.rounds += b.head.rounds as u64;
         self.n.lines += b.head.lines as u64;
         self.n.cells += b.head.cells as u64;
@@ -707,7 +743,7 @@ impl<'a> Mill<'a> {
         for h in b.help {
             let (w, x) = h.world_x();
             let e = self.worlds.iter().find(|q| q.w == Some(w)).unwrap().e;
-            let v = (self.h.last)(e, &h.state(), x);
+            let v = (self.h.last)(e, &h.state(e), x);
             self.n.ones_cpu += 1;
             self.h.ones.put(h.key(), v);
             self.h.ones.put(h.other(), Worth { v: -v.v, floor: [v.floor[1], v.floor[0]] });
@@ -723,6 +759,7 @@ impl<'a> Mill<'a> {
             self.n.nodes += 1;
             self.n.duos += 1;
             self.best[2] = d.top;
+            self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(d.node()).2);
             self.free.push(d.node());
             self.alive -= 1;
             self.kid_is(self.duo_of[d.node() as usize], v, Some(d.top));
@@ -849,7 +886,7 @@ impl<'a> Mill<'a> {
                 let v = match self.h.ones.get(keys[0]) {
                     Some(w) => w.v,
                     None => {
-                        let w = (self.h.last)(e, &self.gpu.miss_state(s, m as usize), x);
+                        let w = (self.h.last)(e, &self.gpu.miss_state(s, m as usize, e), x);
                         self.n.ones_cpu += 1;
                         self.h.ones.put(keys[0], w);
                         self.h.ones.put(keys[1], Worth { v: -w.v, floor: [w.floor[1], w.floor[0]] });
@@ -932,9 +969,22 @@ pub fn run(p: &Plan, h: &Hooks, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report
                 scope.spawn(move || {
                     class_of_work(p.qos);
                     let t0 = Instant::now();
-                    let mut m = Mill::new(*p, h)?;
-                    m.n.start_ms = t0.elapsed().as_secs_f64() * 1e3;
-                    one(m, work)
+                    let desk = desk::Desk::default();
+                    let desk = &desk;
+                    std::thread::scope(|by| {
+                        let _shut = desk::Shut(desk);
+                        for _ in 0..p.listers {
+                            by.spawn(move || {
+                                class_of_work(p.qos);
+                                desk.serve(h)
+                            });
+                        }
+                        let mut m = Mill::new(*p, h, (p.listers > 0).then_some(desk))?;
+                        m.n.start_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        let mut r = one(m, work)?;
+                        r.listers_ms = desk.busy_ms();
+                        Ok(r)
+                    })
                 })
             })
             .collect();
@@ -1024,6 +1074,10 @@ fn one(mut m: Mill, work: &(dyn Fn(&Pause) + Sync)) -> Result<Report, String> {
         if m.flying.is_empty() {
             if going == 0 {
                 break;
+            }
+            if let Some(d) = m.desk.filter(|_| !m.asked.is_empty()) {
+                d.help(m.h);
+                continue;
             }
             return Err(format!("{going} solves wait for nothing"));
         }
@@ -1175,7 +1229,7 @@ mod tests {
                     n_codes += l.room();
                     l
                 });
-                assert!(gpu.put_node(n as u32, e, s, w, x, d, at));
+                assert!(gpu.put_node(n as u32, e, s, w, x, d, at, true));
                 for k in 0..4usize {
                     let theirs = k % 2 == 1;
                     let own = &l[theirs as usize];
@@ -1225,7 +1279,7 @@ mod tests {
                             assert_eq!([q.key(), q.other()], keys, "{what}");
                             assert_eq!(q.here, lead(&st));
                             assert_eq!(q.side, [x, 1 - x].map(|i| victris_gpu::last::side_key(&st, i)));
-                            let mut to = gpu.miss_state(0, m);
+                            let mut to = gpu.miss_state(0, m, e);
                             (to.seed, to.rng) = (st.seed, st.rng);
                             assert!(fold || victris_gpu::same_state(&to, &st), "{what}: {to:?} for {st:?}");
                             if fold && keys[0] % 3 == 0 {
@@ -1260,7 +1314,7 @@ mod tests {
             let w = world(&mut gpu, &mut windows, e, &win).unwrap();
             let l = [turns(e, s, 0), turns(e, s, 1)];
             let at = [gpu.put_list(e, 0, &l[0], &[]), gpu.put_list(e, 200_000, &l[1], &[])];
-            gpu.put_node(0, e, s, w, 0, 1, at);
+            gpu.put_node(0, e, s, w, 0, 1, at, true);
             let lines: Vec<Line> = (0..3).map(|k| Line { node: 0, theirs: k % 2 == 1, turn: (k * 7) % at[k as usize % 2].n, cells: at[1 - k as usize % 2].n, bodies: at[1 - k as usize % 2].bodies, from: 0, from_body: 0 }).collect();
             for pass in 0..2 {
                 let n = gpu.send_lines(0, &lines, masks, 1 << 16, true, true, false).unwrap();
@@ -1273,7 +1327,7 @@ mod tests {
                     back_of[pass] += (c.what == HIT) as u64;
                 }
                 for (m, q) in misses.iter().enumerate().filter(|m| m.1.rep as usize == m.0 && (m.1.what != SURE || m.0 % 5 == turn % 5)) {
-                    let st = gpu.miss_state(0, m);
+                    let st = gpu.miss_state(0, m, e);
                     let gains = full(e, &st, 0);
                     let (floor, ceiling) = gains.bounds();
                     if q.what == MIXED {

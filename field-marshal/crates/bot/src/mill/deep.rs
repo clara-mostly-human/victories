@@ -12,6 +12,8 @@ use std::rc::Rc;
 
 /// A cell nobody asked for, and one that is on its way.
 const ON_WAY: u32 = NONE - 1;
+/// The most games of two ticks that wait for their lists.
+const AHEAD: usize = 8192;
 /// How sure a bound is `d` ticks from the end, when a turn left out may be better by `slack`.
 #[inline]
 fn eps(slack: f64, d: u32) -> f64 {
@@ -197,7 +199,7 @@ pub(super) struct Kid {
 }
 pub(super) const KID: usize = std::mem::size_of::<Kid>() + std::mem::size_of::<Worthy>();
 /// A position with its rules and map, the map's number with the GPU, and our seat.
-type Seen = (&'static Engine, u32, usize, State);
+pub(super) type Seen = (&'static Engine, u32, usize, State);
 impl Kid {
     fn new(keys: [u128; 2], d: u32, guess: u8) -> Kid {
         Kid { keys, d, from: (NONE, [0; 2]), node: NONE, queued: false, refs: 0, asks: Asks::default(), top: [NONE; 2], guess, wait: Vec::new() }
@@ -343,7 +345,7 @@ impl<'a> Mill<'a> {
         let (e, w, x, d, top) = (*e, *w, *x, q.d, q.top);
         let l = [self.list_of(w, e, s, x, d), self.list_of(w, e, s, 1 - x, d)];
         let n = self.slot();
-        if !self.gpu.put_node(n, e, s, w, x, d - 1, l) {
+        if !self.gpu.put_node(n, e, s, w, x, d - 1, l, true) {
             self.free.push(n);
             return None;
         }
@@ -379,53 +381,137 @@ impl<'a> Mill<'a> {
 
     /// Opens positions that wait for it, the shortest first, while there is not too much to do.
     pub(super) fn open_more(&mut self) {
-        loop {
-            let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty();
-            if !idle && (self.duo_kids.len() > self.p.duos || self.alive > self.p.nodes || self.held() > self.room) {
-                return;
+        self.lists_in();
+        // (those whose lists were asked for)
+        for _ in 0..self.ahead[1].len() {
+            let (k, s) = self.ahead[1].pop_front().unwrap();
+            if self.listed(&s, self.kids[k as usize].d) {
+                self.open_long(k, &s);
+            } else {
+                self.ahead[1].push_back((k, s));
             }
-            let Some(k) = self.to_open.iter_mut().find_map(|l| l.pop_front()) else { return };
+        }
+        loop {
+            let idle = self.flying.is_empty() && self.news.is_empty() && self.pending == 0 && self.duo_kids.is_empty() && self.ready.is_empty() && self.ahead.iter().all(|l| l.is_empty());
+            if !idle && (self.duo_kids.len() > self.p.duos || self.alive + self.ahead[1].len() > self.p.nodes || self.held() > self.room) {
+                break;
+            }
+            let Some(k) = self.to_open.iter_mut().find_map(|l| l.pop_front()) else { break };
             let q = &mut self.kids[k as usize];
-            q.queued = false;
             let from = q.from;
             if let Some(v) = self.h.near.get(q.keys[0]) {
+                q.queued = false;
                 self.kid_is(k, v.v, None);
                 continue;
             }
-            let s = self.see(from);
-            if self.open_deep(k, &s, Default::default()).is_none() {
-                self.n.whole += 1;
-                let q = &self.kids[k as usize];
-                let (keys, v) = (q.keys, (self.h.whole)(s.0, &s.3, s.2, q.d));
-                self.know(keys, v);
-                self.kid_is(k, v, None);
+            let (d, s) = (q.d, self.see(from));
+            if self.ask_lists(&s, d) {
+                self.open_long(k, &s);
+            } else {
+                self.ahead[1].push_back((k, Box::new(s)));
+            }
+        }
+        self.send_jobs();
+    }
+    fn open_long(&mut self, k: u32, s: &Seen) {
+        self.kids[k as usize].queued = false;
+        if self.open_deep(k, s, Default::default()).is_none() {
+            self.n.whole += 1;
+            let q = &self.kids[k as usize];
+            let (keys, v) = (q.keys, (self.h.whole)(s.0, &s.3, s.2, q.d));
+            self.know(keys, v);
+            self.kid_is(k, v, None);
+        }
+    }
+
+    /// Are both sides' lists of a position with the GPU?
+    fn listed(&self, (e, w, x, s): &Seen, d: u32) -> bool {
+        [*x, 1 - *x].iter().all(|seat| self.lists.contains_key(&self.list_key(*w, e, s, *seat, d).0))
+    }
+    /// The same; those that are not are asked for. (With no helpers they are made when needed.)
+    fn ask_lists(&mut self, (e, w, x, s): &Seen, r: u32) -> bool {
+        if self.desk.is_none() {
+            return true;
+        }
+        let mut all = true;
+        for seat in [*x, 1 - *x] {
+            let (key, most) = self.list_key(*w, e, s, seat, r);
+            if !self.lists.contains_key(&key) {
+                all = false;
+                if self.asked.insert(key) {
+                    self.jobs.push(desk::Job { key, e, s: *s, seat, r, most });
+                }
+            }
+        }
+        all
+    }
+    fn send_jobs(&mut self) {
+        if let Some(d) = self.desk {
+            d.ask(std::mem::take(&mut self.jobs));
+        }
+    }
+    /// The lists that were made.
+    fn lists_in(&mut self) {
+        let Some(d) = self.desk else { return };
+        for m in d.take() {
+            self.asked.remove(&m.key);
+            if !self.lists.contains_key(&m.key) {
+                self.keep_list(m.key, m.e, &m.turns, m.info);
             }
         }
     }
 
     /// The next games of two ticks for the GPU, `room` at the most.
     pub(super) fn open_duos(&mut self, room: usize) {
-        while self.to_duos_new < room {
-            let Some(k) = self.duo_kids.pop_front() else { return };
+        self.lists_in();
+        let pages = 12 * self.p.duos;
+        for _ in 0..self.ahead[0].len() {
+            if self.to_duos_new >= room || self.duo_pages >= pages {
+                break;
+            }
+            let (k, s) = self.ahead[0].pop_front().unwrap();
+            if self.listed(&s, 2) {
+                self.open_duo(k, &s);
+            } else {
+                self.ahead[0].push_back((k, s));
+            }
+        }
+        while self.to_duos_new < room && self.ahead[0].len() < AHEAD && self.duo_pages < pages {
+            let Some(k) = self.duo_kids.pop_front() else { break };
             let q = &mut self.kids[k as usize];
-            q.queued = false;
             let (from, keys) = (q.from, q.keys);
             if let Some(v) = self.h.near.get(keys[0]) {
+                q.queued = false;
                 self.kid_is(k, v.v, None);
                 continue;
             }
-            let (e, w, x, s) = self.see(from);
-            let l = [self.list_of(w, e, &s, x, 2), self.list_of(w, e, &s, 1 - x, 2)];
+            let s = self.see(from);
+            if self.ask_lists(&s, 2) {
+                self.open_duo(k, &s);
+            } else {
+                self.ahead[0].push_back((k, Box::new(s)));
+            }
+        }
+        self.send_jobs();
+    }
+    fn open_duo(&mut self, k: u32, (e, w, x, s): &Seen) {
+        let (e, w, x) = (*e, *w, *x);
+        let q = &mut self.kids[k as usize];
+        q.queued = false;
+        let keys = q.keys;
+        {
+            let l = [self.list_of(w, e, s, x, 2), self.list_of(w, e, s, 1 - x, 2)];
             let n = self.slot();
-            if !self.gpu.put_node(n, e, &s, w, x, 1, l) {
+            let small = self.p.rounds > 0 && l[0].n.max(l[1].n) <= MOST_TURNS;
+            // (of a small one the GPU works out the shots' tiles)
+            if !self.gpu.put_node(n, e, s, w, x, 1, l, !small) {
                 self.free.push(n);
                 self.n.whole += 1;
-                let v = (self.h.whole)(e, &s, x, 2);
+                let v = (self.h.whole)(e, s, x, 2);
                 self.know(keys, v);
                 self.kid_is(k, v, None);
-                continue;
+                return;
             }
-            let small = self.p.rounds > 0 && l[0].n.max(l[1].n) <= MOST_TURNS;
             self.kids[k as usize].node = n;
             if self.duo_of.len() <= n as usize {
                 self.duo_of.resize(n as usize + 1, NONE);
@@ -433,6 +519,7 @@ impl<'a> Mill<'a> {
             self.duo_of[n as usize] = k;
             if small {
                 self.alive += 1;
+                self.duo_pages += LastGpu::duo_needs(&l);
                 self.gpu.put_duo(n, keys[0], keys[1]);
                 self.to_duos.push(n | NEW);
                 self.to_duos_new += 1;
@@ -443,9 +530,27 @@ impl<'a> Mill<'a> {
             }
         }
     }
+    /// The games of two ticks have all pages and every one waits for more: some start again later.
+    pub(super) fn some_back(&mut self) {
+        let l = self.gpu.take_back(4 * self.p.duos);
+        self.to_duos.retain(|e| e & NEW != 0 || !l.contains(&(e & 0xFF_FFFF)));
+        self.n.taken_back += l.len() as u64;
+        for n in l {
+            self.duo_pages -= LastGpu::duo_needs(&self.gpu.node_of(n).2);
+            self.duos -= 1;
+            self.alive -= 1;
+            self.free.push(n);
+            let k = self.duo_of[n as usize];
+            let q = &mut self.kids[k as usize];
+            q.node = NONE;
+            q.queued = true;
+            self.duo_kids.push_back(k);
+        }
+    }
     /// A game of two ticks the GPU gave back: its lines are asked for from here.
     pub(super) fn duo_by_lines(&mut self, n: u32) {
         let (w, x, l) = self.gpu.node_of(n);
+        self.duo_pages -= LastGpu::duo_needs(&l);
         let k = self.duo_of[n as usize];
         let e = self.worlds.iter().find(|q| q.w == Some(w)).unwrap().e;
         self.alive -= 1;

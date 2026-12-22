@@ -708,6 +708,18 @@ pub fn flight_of(e: &Engine, p: &Projectile) -> GFlight {
     f
 }
 
+/// A position the GPU has written down after a tick, in which the shots that were in the air
+/// before it (bit 31 of their number) have yet to fly that tick.
+pub fn flown_on(e: &Engine, g: &GState) -> State {
+    let (mut g, mut one) = (*g, GState { n_proj: 1, n_areas: 0, ..*g });
+    for p in g.p[..g.n_proj as usize].iter_mut().filter(|p| p.id >> 31 != 0) {
+        p.id &= !(1 << 31);
+        one.p[0] = *p;
+        *p = flight_of(e, &from_g(&one).projectiles()[0]).after;
+    }
+    from_g(&g)
+}
+
 fn gproj(p: &Projectile) -> GProj {
     GProj {
         id: p.id,

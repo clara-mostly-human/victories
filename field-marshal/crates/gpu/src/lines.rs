@@ -239,12 +239,17 @@ impl LastGpu {
 
     /// Puts a position at `n`, `d` ticks left after the pairs to be played, with its turns in
     /// `l`. False: it does not fit.
-    pub fn put_node(&mut self, n: u32, e: &Engine, s: &State, w: u32, x: usize, d: u32, l: [List; 2]) -> bool {
+    pub fn put_node(&mut self, n: u32, e: &Engine, s: &State, w: u32, x: usize, d: u32, l: [List; 2], fly: bool) -> bool {
         let n = n as usize;
         let st = &mut self.buf_of::<GState>(0, B_STATES, n + 1)[n];
         let fl = &mut self.buf_of::<GFlight>(0, B_FLIGHTS, (n + 1) * GP)[n * GP..];
         self.buf_of::<GNode>(0, B_NODES, n + 1)[n] = GNode { world_x: w | (x as u32) << 8 | d << 9, pad: 0, codes: l.map(|l| l.at), n: l.map(|l| l.n), nb: l.map(|l| l.bodies) };
-        pack(e, s, st, fl)
+        if fly {
+            return pack(e, s, st, fl);
+        }
+        let Some(g) = to_g(s) else { return false };
+        *st = g;
+        true
     }
     /// The world, our seat and the lists of the position at `n`.
     pub fn node_of(&self, n: u32) -> (u32, usize, [List; 2]) {
@@ -355,7 +360,7 @@ impl LastGpu {
         self.buf_of::<Miss>(slot, B_MISSES, m + 1)[m]
     }
     /// The position of a miss.
-    pub fn miss_state(&self, slot: usize, m: usize) -> State {
-        from_g(&self.buf_of::<GState>(slot, B_MISS_STATES, m + 1)[m])
+    pub fn miss_state(&self, slot: usize, m: usize, e: &Engine) -> State {
+        flown_on(e, &self.buf_of::<GState>(slot, B_MISS_STATES, m + 1)[m])
     }
 }
