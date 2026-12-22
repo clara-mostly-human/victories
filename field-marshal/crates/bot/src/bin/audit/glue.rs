@@ -56,6 +56,12 @@ pub fn audit_fold(on: bool) -> [u64; 2] {
 pub fn audit_slab(on: bool) {
     SLAB_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+/// From how many ticks to go on the solver rules shots out in groups; it then never gives up on it.
+pub fn audit_volleys(r: u32) {
+    VOLLEYS.store(r, std::sync::atomic::Ordering::Relaxed);
+    VOLLEYS_BOUND.store(r, std::sync::atomic::Ordering::Relaxed);
+    OFTEN.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 /// Can fighter `seat` be sure of more than `alpha` over `r` ticks, the other knowing its turn each
 /// tick? By the solver's quick bound or by its long one, with nothing remembered.
 pub fn audit_bound(k: &Desk, s: &State, seat: usize, r: u32, alpha: i32, quick: bool) -> bool {

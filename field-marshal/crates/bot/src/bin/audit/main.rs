@@ -48,6 +48,9 @@
 //!   --at STEM:TICK: only that position
 //!   --pick pads|power|zone|frost|blast|blast+shots|kill|touch|wall: only positions where that is close at hand
 //!       (blast: frost going off within 3 ticks with its victim close by)
+//!   --fire N: both fire for N ticks first, so that several shots of each are in the air
+//!   --volleys R: the solver rules shots out in groups from R ticks to go on (its default is 6),
+//!     and always tries to
 //!   --wild P: this share of positions is made up from the real one: both fighters on random
 //!       tiles near each other, timers, hp, power and stocked pads at random, its shots and
 //!       frost kept
@@ -167,6 +170,45 @@ fn wild(e: &Engine, s: &State, g: &mut Rng) -> State {
         }
     }
     s
+}
+
+/// Both fighters fire for `ticks` ticks, wherever a shot can still matter, so that several shots of
+/// each are in the air at once (in a game the gun has to load in between); some of them twice. The
+/// timers are at random after that.
+fn fire_some(e: &Engine, list: &dyn Fn(&Engine, &State, usize, u32) -> Vec<RawTurn>, s: &mut State, ticks: usize, g: &mut Rng) {
+    let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+    for _ in 0..ticks {
+        for f in &mut s.fighters {
+            (f.cd_move, f.cd_dash) = (0, 99);
+            f.cd_attack.fill(99);
+            f.cd_attack[gun] = 0;
+        }
+        let turns = [0, 1].map(|i| {
+            let l: Vec<RawTurn> = list(e, s, i, 5).into_iter().filter(|t| t.attack != AttackIn::None).collect();
+            if l.is_empty() { RawTurn::IDLE } else { l[g.below(l.len())] }
+        });
+        let had = *s;
+        e.step(s, &turns);
+        if s.result.is_some() {
+            *s = had;
+            break;
+        }
+    }
+    for i in 0..s.n_projectiles as usize {
+        if g.below(3) == 0 && (s.n_projectiles as usize) < 8 {
+            let mut p = s.projectiles[i];
+            p.id = s.next_projectile_id;
+            s.next_projectile_id += 1;
+            s.projectiles[s.n_projectiles as usize] = p;
+            s.n_projectiles += 1;
+        }
+    }
+    for f in &mut s.fighters {
+        for c in [&mut f.cd_move, &mut f.cd_dash].into_iter().chain(&mut f.cd_attack[..e.rules.attacks.len()]) {
+            *c = [0, 0, 1, 2, 4, 6][g.below(6)];
+        }
+        f.cd_move = f.cd_move.min(2);
+    }
 }
 
 struct Spot {
@@ -338,6 +380,7 @@ fn main() {
     let secs = num("--secs", 1e18);
     let n = num("--n", if secs < 1e18 { 1e12 } else { 200.0 }) as usize;
     let wilds = num("--wild", 0.0);
+    let fire = num("--fire", 0.0) as usize;
     let pick = opt("--pick");
     let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
@@ -346,6 +389,9 @@ fn main() {
     let folds = num("--folds", 0.0) > 0.0;
     solver::audit_fold(folds);
     solver::audit_slab(num("--slabs", 0.0) > 0.0);
+    if let Some(r) = opt("--volleys") {
+        solver::audit_volleys(r.parse().unwrap());
+    }
     let files: Vec<String> = std::fs::read_to_string(opt("--list").expect("--list FILES.txt")).unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
     let only: Option<(String, i32)> = opt("--at").and_then(|v| v.split_once(':').map(|(a, b)| (a.to_string(), b.parse().unwrap())));
     let shelves = solver::audit_shelves(20);
@@ -428,6 +474,10 @@ fn main() {
                 if (g.below(1000) as f64) < wilds * 1000.0 {
                     q.s = wild(e, &q.s, &mut g);
                     q.at += &format!(" (made up, seed {seed} job {j})");
+                }
+                if fire > 0 {
+                    fire_some(e, &solver::audit_turns, &mut q.s, fire, &mut g);
+                    q.at += &format!(" (made up: fired, seed {seed} job {j})");
                 }
                 if let Some(f) = opt("--state") {
                     read_state(&std::fs::read_to_string(f).unwrap(), &mut q.s);
