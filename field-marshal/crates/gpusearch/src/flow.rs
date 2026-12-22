@@ -6,6 +6,7 @@
 //! waits counts as the average of the turns it took, and few may wait below one position.
 
 use crate::tree::{root, GAct, GNode, NONE};
+use crate::share::SHARE;
 use crate::turns::Sharing;
 use crate::*;
 use std::ffi::c_void;
@@ -641,7 +642,7 @@ impl<C: Chip> Flow<C> {
     /// (`more`: seconds that the tree is searched on after this)
     fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         let r = self.go_on(lines, until, more, ahead, lead);
-        if self.sharing.is_some() {
+        if self.holding {
             unsafe { gs_flow_most(self.f, self.most) };
             self.holding = false;
         }
@@ -673,9 +674,9 @@ impl<C: Chip> Flow<C> {
                 break;
             }
             // (once a batch: the others begin and end their moves in the middle of ours)
-            if let Some(s) = self.sharing.filter(|_| batches != Some(self.batches)) {
+            if batches != Some(self.batches) {
                 batches = Some(self.batches);
-                let less = s.now();
+                let less = self.sharing.and_then(|s| s.now()).or_else(|| SHARE.now().less(self.most));
                 ahead = less.map_or(most, |l| (l.0.max(1) as usize).min(most));
                 unsafe { gs_flow_most(self.f, less.map_or(self.most, |l| l.1.clamp(1, self.most))) };
                 self.holding = less.is_some();

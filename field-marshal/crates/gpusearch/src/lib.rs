@@ -19,6 +19,7 @@ pub mod gpu;
 #[cfg(gpusearch)]
 pub mod ocean;
 pub mod tree;
+pub mod share;
 pub mod turns;
 pub mod wave;
 

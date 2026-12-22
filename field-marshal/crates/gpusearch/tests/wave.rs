@@ -1,8 +1,10 @@
 //! The search in waves on this processor.
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::{FState, State};
 use victris_engine::Engine;
+use victris_gpusearch::share::{Part, Share};
 use victris_gpusearch::wave::{Slow, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
@@ -24,11 +26,30 @@ fn start(e: &Engine, net: &PvNet, seed: u64) -> State {
 fn net(map: &str) -> PvNet { PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened() }
 
 #[test]
-fn the_tree_holds_together_through_a_game() { game(None) }
+fn the_tree_holds_together_through_a_game() { game(None, false) }
 /// The same with most boards on a Neural Engine whose answers come three waves later.
 #[test]
-fn it_holds_together_with_a_neural_engine() { game(Some((1, 3))) }
-fn game(engine: Option<(usize, u32)>) {
+fn it_holds_together_with_a_neural_engine() { game(Some((1, 3)), false) }
+/// The same while the router changes its part of the chip in the middle of its moves.
+#[test]
+fn it_holds_together_while_its_part_changes() { game(Some((2, 3)), true) }
+fn game(engine: Option<(usize, u32)>, shared: bool) {
+    let share: &'static Share = Box::leak(Box::new(Share::whole()));
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        if shared {
+            s.spawn(|| for k in (0..).take_while(|_| !over.load(Relaxed)) {
+                let wave = [1.0, 0.3, 0.7, 0.0][k % 4];
+                share.set(Part { gpu: 0.5, wave, out: 1 + (k % 3 == 0) as u8, ane: (k * 3 % 9) as u8, cores: 1 });
+                std::thread::sleep(std::time::Duration::from_micros(700));
+            });
+        }
+        let r = std::panic::catch_unwind(|| games(engine, share));
+        over.store(true, Relaxed);
+        r.unwrap();
+    });
+}
+fn games(engine: Option<(usize, u32)>, share: &'static Share) {
     for map in ["arena-21", "columns-21", "pillars-21"] {
         let (e, n) = (Engine::shipped(map), net(map));
         let how = WaveHow { width: 512, nodes: 120_000, grown: 60_000, acts: 700_000, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(1) };
@@ -36,6 +57,7 @@ fn game(engine: Option<(usize, u32)>) {
         slow.engine = engine;
         slow.mixed = [5, 1];
         let mut w = Waves::new(slow, &how);
+        w.share = share;
         let mut rng = Rng::new(5);
         let cfg = PvConfig::default();
         let mut s = start(&e, &n, 11);

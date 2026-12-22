@@ -3,8 +3,10 @@
 //! `Waves` runs on any `Sea`: the GPU (`gpu`), or this processor (`Slow`), with the same functions.
 
 use crate::flow::{Lost, Not};
+use crate::share::{Part, Purse, Share, SHARE};
 use crate::tree::{GAct, NONE};
 use crate::*;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
@@ -132,14 +134,21 @@ pub trait Sea {
     fn back(&mut self) -> bool;
     /// Whether boards are still with the Neural Engine. The next hand-overs with a width of 0 take all of them in.
     fn away(&self) -> bool { false }
+    /// Of every 8 batches that the Neural Engine takes, so many may be this search's from now on (`share::Part::ane`).
+    fn engine(&mut self, _of_8: u8) {}
     /// Twice a second while nothing is asked: the memory stays at hand.
     fn stay_ready(&mut self) {}
+    /// Of the hand-overs that came back since the last call: how many have told the GPU's time, and the seconds it worked on them. It
+    /// waits for none: one that has not told yet counts with a later call.
+    fn spent(&mut self) -> (usize, f64) { (0, 0.0) }
     /// For measuring: the seconds the GPU worked since the last call.
     fn worked(&mut self) -> f64 { 0.0 }
 }
 
 /// How long after its time a search still waits for the waves that are out.
 const GRACE: Duration = Duration::from_millis(15);
+/// While the others have the GPU, a search looks this often whether its part has changed.
+const LOOK: f64 = 200e-6;
 /// As long as the chip thinks a wave may take.
 const PATIENT: f64 = f64::MAX;
 
@@ -154,8 +163,18 @@ pub struct Waves<C: Sea> {
     out: usize,
     lost: bool,
     led: u32,
-    /// seconds a wave takes, by the last ones
+    /// seconds from one wave's end to the next one's, by the last ones: other searches' waves may lie between
     pace: f64,
+    /// what it may use of the chip (`share`), and the GPU's time that it has left of that
+    pub share: &'static Share,
+    purse: Purse,
+    clock: Instant,
+    /// when each wave that is out was handed over, and when the last one came back
+    began: VecDeque<Instant>,
+    ended: Instant,
+    /// seconds the GPU works on a wave, by the last ones, and what was paid for those that have not told theirs yet
+    cost: f64,
+    paid: VecDeque<f64>,
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
     pub waves: u64,
@@ -171,13 +190,16 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
     pub fn recover(&mut self) -> bool {
         if self.lost && self.sea.back() {
             (self.lost, self.out) = (false, 0);
+            self.began.clear();
+            self.paid.clear();
+            self.sea.spent();
             let k = self.sea.store();
             k.boards.fill(WBoard::default());
             k.kids.fill(WKid::default());
@@ -191,9 +213,40 @@ impl<C: Sea> Waves<C> {
             let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()));
             self.lost |= r.is_err();
             if !r? { return Ok(false); }
-            self.out -= 1;
+            self.came();
         }
         Ok(true)
+    }
+
+    /// Hands a wave over and pays for it out of its part of the GPU's time, as much as the last ones took.
+    fn send(&mut self, ask: &WAsk, plant: bool) {
+        self.sea.go(ask, plant);
+        self.out += 1;
+        self.began.push_back(Instant::now());
+        self.purse.pays(self.cost);
+        self.paid.push_back(self.cost);
+    }
+    /// The oldest wave is back. Those that have told how long the GPU worked on them have cost that and not what was paid.
+    fn came(&mut self) {
+        self.out -= 1;
+        let now = Instant::now();
+        let from = self.began.pop_front().map_or(self.ended, |b| b.max(self.ended));
+        // (one that hung for once must not end the moves after it early)
+        self.pace += 0.3 * (now.saturating_duration_since(from).min(GRACE).as_secs_f64() - self.pace);
+        self.ended = now;
+        let (n, seconds) = self.sea.spent();
+        if n > 0 {
+            let paid: f64 = self.paid.drain(..n.min(self.paid.len())).sum();
+            self.purse.pays(seconds - paid);
+            self.cost = seconds / n as f64;
+        }
+        // (some never tell: `worked` asked for them)
+        while self.paid.len() > self.out + 8 { self.paid.pop_front(); }
+    }
+    /// Its part of the chip now, and whether a wave may go.
+    fn may(&mut self) -> (Part, bool) {
+        let part = self.share.now();
+        (part, self.purse.may(self.clock.elapsed().as_secs_f64(), &part))
     }
 
     /// `wait`, until the Neural Engine has nothing of the tree's any more.
@@ -201,8 +254,7 @@ impl<C: Sea> Waves<C> {
         while self.wait(until)? {
             if !self.sea.away() { return Ok(true); }
             let ask = self.ask(0);
-            self.sea.go(&ask, false);
-            self.out += 1;
+            self.send(&ask, false);
         }
         Ok(false)
     }
@@ -225,8 +277,7 @@ impl<C: Sea> Waves<C> {
         // (0 says "no lists" in the table of children)
         *k.count = WCount { nodes: 1, grown: 1, acts: 1, rows: k.count.rows, now: k.count.now, begun: k.count.begun, ..unsafe { std::mem::zeroed() } };
         let ask = self.ask(1);
-        self.sea.go(&ask, true);
-        self.out += 1;
+        self.send(&ask, true);
         if !self.wait(until)? { return Err(Not::Late); }
         self.new_root();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
@@ -287,6 +338,8 @@ impl<C: Sea> Waves<C> {
     }
 
     /// Lines until `lines` more have their result or `until` is past; `ahead` waves out at once. Returns how many it was.
+    /// While others share the chip (`share`) its waves are fewer and smaller, and it hands none over while it has had its part of the
+    /// GPU's time. The part may change with every wave.
     pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         let ask = self.ask(self.how.width);
         self.go(ask, lines, until, ahead, lead)
@@ -302,17 +355,25 @@ impl<C: Sea> Waves<C> {
             // (a wave that is out ends after the time is up by as long as is left of it)
             let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
             let over = left.is_some_and(|l| l <= self.pace * (self.out as f64 + 0.5)) || self.visits() >= to;
-            if self.out > 0 && (over || self.out >= ahead) {
+            let (part, may) = self.may();
+            if self.out > 0 && (over || self.out >= if part.out >= 2 { ahead } else { 1 }) {
                 let t = Instant::now();
                 let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(t).as_secs_f64()));
                 self.lost |= r.is_err();
                 if !r? { break; }
-                let took = t.elapsed().as_secs_f64();
-                self.idle += took;
-                self.out -= 1;
+                self.idle += t.elapsed().as_secs_f64();
+                self.came();
                 continue;
             }
             if over { break; }
+            if !may {
+                let t = Instant::now();
+                std::thread::sleep(Duration::from_secs_f64(self.purse.wait(&part).clamp(20e-6, LOOK).min(left.unwrap_or(LOOK))));
+                self.idle += t.elapsed().as_secs_f64();
+                continue;
+            }
+            ask.width = part.lines(self.how.width, self.how.width / 4);
+            self.sea.engine(part.ane);
             if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
@@ -329,8 +390,7 @@ impl<C: Sea> Waves<C> {
                 ask.root = self.root;
                 continue;
             }
-            self.sea.go(&ask, false);
-            self.out += 1;
+            self.send(&ask, false);
             self.waves += 1;
         }
         self.wait(until)?;
@@ -640,6 +700,7 @@ pub struct Slow<'a> {
     pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
     /// A Neural Engine in play: a wave may fill so many of its places, and their answers are there so many waves later.
     pub engine: Option<(usize, u32)>,
+    of_8: u8,
     away: Vec<WAway>,
     filled: Vec<u32>,
     y: Vec<f32>,
@@ -656,7 +717,7 @@ impl<'a> Slow<'a> {
             maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
             nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
             boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0,
         }
     }
 }
@@ -674,11 +735,15 @@ impl Sea for Slow<'_> {
         let mut ask = WAsk { now: self.count.now.wrapping_add(1), ..*ask };
         self.wave += 1;
         if let (Some((most, late)), false) = (self.engine, plant) {
+            // (the engine takes the boards of all searches in turn, so what one has there at once is its part)
+            let room = PLACES * self.of_8.min(8) as usize / 8;
+            let mut there = self.due.iter().filter(|d| **d != 0).count();
             for p in 0..PLACES {
                 if self.due[p] != 0 && (self.due[p] <= self.wave || ask.width == 0) && (ask.late as usize) < PLACES_MOST {
                     ask.from[ask.late as usize] = p as u32;
                     ask.late += 1;
-                } else if self.due[p] == 0 && ask.width != 0 && (ask.away as usize) < most.min(PLACES_MOST) {
+                } else if self.due[p] == 0 && ask.width != 0 && there < room && (ask.away as usize) < most.min(PLACES_MOST) {
+                    there += 1;
                     ask.into[ask.away as usize] = p as u32;
                     ask.away += 1;
                     self.due[p] = self.wave + late;
@@ -720,6 +785,7 @@ impl Sea for Slow<'_> {
         for p in &ask.from[..ask.late as usize] { self.due[*p as usize] = 0; }
     }
     fn away(&self) -> bool { self.due.iter().any(|d| *d != 0) }
+    fn engine(&mut self, of_8: u8) { self.of_8 = of_8; }
     fn done(&mut self, _: f64) -> Result<bool, Lost> { Ok(true) }
     fn back(&mut self) -> bool { true }
 }

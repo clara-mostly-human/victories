@@ -299,8 +299,9 @@ impl Seat {
     }
 
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
-    /// from there when the game went into it. With `Nothing` the search without the setting is next.
-    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
+    /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
+    /// before the first new one. With `Nothing` the search without the setting is next.
+    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
@@ -326,6 +327,9 @@ impl Seat {
                     return Err(Nothing::NotCovered);
                 }
             }
+        }
+        if let Some((me, tell)) = begins {
+            tell(&if reused > 0 { std::mem::take(&mut flow.root()[me]) } else { Vec::new() });
         }
         let (before, was) = (flow.visits(), (flow.batches, flow.held));
         let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s })).is_ok();

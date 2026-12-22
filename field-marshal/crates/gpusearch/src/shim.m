@@ -538,19 +538,28 @@ int gm_out(void* p) {
     }
 }
 // seconds the GPU worked on the hand-overs that came back since the last call; the first call only begins to count
-double gm_worked(void* p) {
-    Search* g = (__bridge Search*)p;
+static double worked(Search* g, bool wait, int* n) {
     double sum = 0;
+    *n = 0;
     @autoreleasepool {
         if (!g->past) g->past = [NSMutableArray new];
         for (id<MTLCommandBuffer> cb in g->past) {
-            [cb waitUntilCompleted];
+            if (wait) [cb waitUntilCompleted];
+            else if (cb.status < MTLCommandBufferStatusCompleted) break;
+            ++*n;
             double from = cb.GPUStartTime > g->last ? cb.GPUStartTime : g->last;
             if (cb.GPUEndTime <= from) continue;
             sum += cb.GPUEndTime - from;
             g->last = cb.GPUEndTime;
         }
-        [g->past removeAllObjects];
+        for (int i = 0; i < *n; i++) [g->past removeObjectAtIndex:0];
     }
     return sum;
 }
+double gm_worked(void* p) {
+    int n;
+    return worked((__bridge Search*)p, true, &n);
+}
+// The same without a wait (a hand-over's event is raised some time before its command buffer says it is done, and only then are
+// its times known): the first `n` of them, as many as are done.
+double gm_spent(void* p, int* n) { return worked((__bridge Search*)p, false, n); }
