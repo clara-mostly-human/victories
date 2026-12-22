@@ -14,18 +14,20 @@ extern "C" {
     fn gm_stride(g: *mut c_void, slot: i32, bytes: usize);
     fn gm_ptr(g: *mut c_void, b: i32) -> *mut c_void;
     fn gm_bind(g: *mut c_void, slot: i32, b: i32);
-    fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
-    fn gm_ready(g: *mut c_void);
+    pub(crate) fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
+    pub(crate) fn gm_ready(g: *mut c_void);
     fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
+    pub(crate) fn gm_wave(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, place: i32);
+    pub(crate) fn gm_wave_time(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, t: *mut f64) -> i32;
     fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
-    fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
+    pub(crate) fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
-    fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
+    pub(crate) fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
     fn gm_why(g: *mut c_void, did: u32, of: u32);
-    fn gm_anew(g: *mut c_void) -> i32;
-    fn gm_out(g: *mut c_void) -> i32;
-    fn gm_worked(g: *mut c_void) -> f64;
+    pub(crate) fn gm_anew(g: *mut c_void) -> i32;
+    pub(crate) fn gm_out(g: *mut c_void) -> i32;
+    pub(crate) fn gm_worked(g: *mut c_void) -> f64;
     fn gm_close(g: *mut c_void);
 }
 
@@ -39,13 +41,13 @@ struct Cmd {
     value: u32,
 }
 
-const HEAD: &str = include_str!("head.metal");
+pub(crate) const HEAD: &str = include_str!("head.metal");
 const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
 /// The kernels in the order a batch goes through them, and the one of `gm_beat`.
 const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
 const STEPS: usize = 6;
 /// Views a tile of the second and third layer (`net.metal`).
-const TILE: u32 = 16;
+pub(crate) const TILE: u32 = 16;
 
 /// How many views of a batch are new to the network and how many it knows, with the batch's number
 /// (0: every view goes through the network and nothing is kept), and how many are done. `GFresh` in
@@ -72,18 +74,18 @@ struct GKnown {
 pub const PATIENCE: f64 = 0.06;
 /// The same for a batch that is not with the GPU yet, because its memory is still being made ready,
 /// and for one that comes a second or more after the one before it: the GPU may be asleep.
-const COLD: f64 = 0.25;
+pub(crate) const COLD: f64 = 0.25;
 /// And for the very first ones, before any match, when all the memory is made ready for the GPU.
-const FIRST: f64 = 20.0;
+pub(crate) const FIRST: f64 = 20.0;
 /// The GPU counts as ready when an empty batch comes back within so many seconds, on every map, so
 /// many rounds in a row.
-const READY: (f64, u32) = (0.005, 5);
+pub(crate) const READY: (f64, u32) = (0.005, 5);
 
 /// A buffer the processor sees too. It goes with the `Gpu` that made it.
-struct Buf<T> {
-    p: *mut T,
+pub(crate) struct Buf<T> {
+    pub(crate) p: *mut T,
     len: usize,
-    id: i32,
+    pub(crate) id: i32,
 }
 impl<T: Copy> std::ops::Deref for Buf<T> {
     type Target = [T];
@@ -98,7 +100,7 @@ impl<T: Copy> std::ops::DerefMut for Buf<T> {
 }
 
 /// Compiled kernels and the buffers bound to their slots.
-struct Gpu(*mut c_void);
+pub(crate) struct Gpu(pub(crate) *mut c_void);
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe { gm_close(self.0) }
@@ -106,15 +108,15 @@ impl Drop for Gpu {
 }
 impl Gpu {
     /// Err: there is no GPU, or the kernels do not compile (the compiler's words are on stderr).
-    fn open(defs: &[(&str, usize)], side: bool) -> Result<Gpu, String> {
+    pub(crate) fn open(defs: &[(&str, usize)], kernels: &str, names: &[&str], side: bool) -> Result<Gpu, String> {
         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
-        let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
-        let names = KERNEL.map(|n| CString::new(n).unwrap());
-        let names = names.each_ref().map(|n| n.as_ptr());
+        let src = CString::new(format!("{HEAD}\n{defs}{kernels}")).unwrap();
+        let names: Vec<_> = names.iter().map(|n| CString::new(*n).unwrap()).collect();
+        let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
         let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32, side as i32) };
         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
     }
-    fn buffer(&self, slot: i32, bytes: usize, hidden: bool) -> Result<i32, String> {
+    pub(crate) fn buffer(&self, slot: i32, bytes: usize, hidden: bool) -> Result<i32, String> {
         let id = unsafe { gm_buffer(self.0, bytes, hidden as i32) };
         if id < 0 {
             return Err(format!("no room for a buffer of {bytes} bytes"));
@@ -123,7 +125,7 @@ impl Gpu {
         Ok(id)
     }
     /// A buffer both sides see, all zero, bound to `slot`.
-    fn shared<T: Copy>(&self, slot: i32, len: usize) -> Result<Buf<T>, String> {
+    pub(crate) fn shared<T: Copy>(&self, slot: i32, len: usize) -> Result<Buf<T>, String> {
         let id = self.buffer(slot, len * std::mem::size_of::<T>(), false)?;
         Ok(Buf { p: unsafe { gm_ptr(self.0, id) } as *mut T, len, id })
     }
@@ -134,7 +136,7 @@ impl Gpu {
         unsafe { gm_stride(self.0, slot, bytes) };
         Ok(())
     }
-    fn hold<T: Copy>(&self, slot: i32, from: &[T]) -> Result<Buf<T>, String> {
+    pub(crate) fn hold<T: Copy>(&self, slot: i32, from: &[T]) -> Result<Buf<T>, String> {
         let mut b = self.shared(slot, from.len())?;
         b.copy_from_slice(from);
         Ok(b)
@@ -164,7 +166,7 @@ impl Map {
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("SIDE", side as usize)], side)?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("SIDE", side as usize)], KERNELS, &KERNEL, side)?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -188,23 +190,29 @@ impl Map {
         g.hidden(28, views * net.h2 * 2)?;
         // (and a tile's rows more: the known views' stand at the end)
         g.hidden(29, (views + TILE as usize) * OUT * 4)?;
-        // all weights in one buffer, the biases in another; the score and the kinds of turn side by side
-        let (l, h1, h2) = (net.layout(), net.h1, net.h2);
-        let mut last = vec![0.0f32; h2 * OUT];
-        for (i, row) in last.chunks_exact_mut(OUT).enumerate() {
-            row[0] = net.w[l.vw + i];
-            row[1..1 + CLASSES].copy_from_slice(&net.w[l.tp + i * CLASSES..][..CLASSES]);
-        }
-        let mut bias = net.w[l.b1..l.b1 + h1].to_vec();
-        bias.extend(&net.w[l.b2..l.b2 + h2]);
-        bias.push(net.w[l.vb]);
-        bias.extend(&net.w[l.pb..l.pb + CLASSES]);
-        bias.resize(h1 + h2 + OUT, 0.0);
-        let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
+        let (halves, bias) = layers(&net, &t);
         g.hold(25, &halves)?;
         g.hold(26, &bias)?;
-        Ok(Map { h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
+        Ok(Map { h: [net.h1 as u32, net.h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
     }
+}
+
+/// A network's weights as the kernels read them: all of them in one buffer, the biases in another; the score and the kinds of turn
+/// side by side.
+pub(crate) fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
+    let (l, h1, h2) = (net.layout(), net.h1, net.h2);
+    let mut last = vec![0.0f32; h2 * OUT];
+    for (i, row) in last.chunks_exact_mut(OUT).enumerate() {
+        row[0] = net.w[l.vw + i];
+        row[1..1 + CLASSES].copy_from_slice(&net.w[l.tp + i * CLASSES..][..CLASSES]);
+    }
+    let mut bias = net.w[l.b1..l.b1 + h1].to_vec();
+    bias.extend(&net.w[l.b2..l.b2 + h2]);
+    bias.push(net.w[l.vb]);
+    bias.extend(&net.w[l.pb..l.pb + CLASSES]);
+    bias.resize(h1 + h2 + OUT, 0.0);
+    let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
+    (halves, bias)
 }
 
 /// f32 to the nearest half float.

@@ -340,6 +340,64 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
         [g->out addObject:cb];
     }
 }
+// A wave (ocean.rs): its steps one after another in one encoder. A step's number of thread groups is in buffer `counts` at `args`,
+// where the steps before it wrote it, or, with `args` below 0, in `groups`. Every kernel sees `ask` in slot 30, with the step's level
+// in it at `level_at`.
+typedef struct {
+    int32_t kernel, args;
+    uint32_t level, groups[3], threads[3];
+} Step;
+static void wave_steps(Search* g, id<MTLCommandBuffer> cb, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts) {
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    char said[256];
+    memcpy(said, ask, len < sizeof said ? len : sizeof said);
+    for (int i = 0; i < 30; i++)
+        if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
+    for (int i = 0; i < n; i++) {
+        if (i == 0 || s[i].level != s[i - 1].level) {
+            memcpy(said + level_at, &s[i].level, 4);
+            [e setBytes:said length:len atIndex:30];
+        }
+        if (i == 0 || s[i].kernel != s[i - 1].kernel) [e setComputePipelineState:g->kernels[s[i].kernel]];
+        MTLSize each = MTLSizeMake(s[i].threads[0], s[i].threads[1], s[i].threads[2]);
+        if (s[i].args >= 0) [e dispatchThreadgroupsWithIndirectBuffer:g->buffers[counts] indirectBufferOffset:s[i].args threadsPerThreadgroup:each];
+        else [e dispatchThreadgroups:MTLSizeMake(s[i].groups[0], s[i].groups[1], s[i].groups[2]) threadsPerThreadgroup:each];
+    }
+    [e endEncoding];
+}
+void gm_wave(void* p, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts, int place) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+        wave_steps(g, cb, ask, len, level_at, s, n, counts);
+        [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
+        [cb commit];
+        g->places[g->out.count] = place;
+        [g->out addObject:cb];
+    }
+}
+// For measuring, with nothing out: the same, each step in a command buffer of its own. t: the seconds the GPU worked on each. 0: one broke.
+int gm_wave_time(void* p, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts, double* t) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        NSMutableArray<id<MTLCommandBuffer>>* all = [NSMutableArray new];
+        for (int i = 0; i < n; i++) {
+            id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+            wave_steps(g, cb, ask, len, level_at, s + i, 1, counts);
+            [cb commit];
+            [all addObject:cb];
+        }
+        [all.lastObject waitUntilCompleted];
+        for (int i = 0; i < n; i++) {
+            if (all[i].status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "gpu search: step %d: %s\n", i, all[i].error.description.UTF8String);
+                return 0;
+            }
+            t[i] = all[i].GPUEndTime - all[i].GPUStartTime;
+        }
+        return 1;
+    }
+}
 // To be called now and then while nothing else is asked of the GPU: next to no work, but it needs all the buffers at hand, as
 // the batches do. It is not waited for. Returns how long the last one took to come to the GPU, in seconds, 0 when it still is
 // not there, -1 when it broke.
