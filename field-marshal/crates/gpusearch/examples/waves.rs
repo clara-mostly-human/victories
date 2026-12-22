@@ -2,9 +2,12 @@
 //!   waves NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTHS] [ROOM] [MAPS]
 //! WIDTHS: lines of a wave at most, with commas between (512,1024,2048,4096,8192). First, for every map and width, the steps, each
 //! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
-//! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out.
+//! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out. WAVES_NEW=1: every move with a new
+//! tree and no waiting, so that all ways have the same positions to search.
+//! WAVES_FROM=1766412345: every map begins at its moment, the first at that second of the clock, as with `speed`'s GPUSEARCH_FROM: beside a
+//! `speed` with the same times and moves both go through the same positions at once. With one width only.
 //! GPUSEARCH_NINE=MODEL,MODEL,MODEL (or `core`) and GPUSEARCH_NINE_HOW: the Neural Engine and the core beside it (`Ocean::open`).
-//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2,other=1,both=1,pieces=1/2/4/4: other settings of `WaveHow`.
+//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2,other=1,lap=1,both=1,pieces=1/2/4/4: other settings of `WaveHow`.
 
 #[cfg(not(target_os = "macos"))]
 fn main() { println!("this needs the GPU of a Mac"); }
@@ -41,11 +44,13 @@ fn main() {
             "other" => how.other = v.parse().unwrap(),
             "fill" => how.fill = v.parse().unwrap(),
             "both" => how.both = v != "0",
+            "lap" => how.lap = v != "0",
             "pieces" => for (p, v) in how.pieces.iter_mut().zip(v.split('/')) { *p = v.parse().unwrap(); },
             _ => panic!("no setting {k}"),
         }
     }
     let only = std::env::var("WAVES_ONLY").unwrap_or_default();
+    let new = std::env::var_os("WAVES_NEW").is_some();
     let ahead: usize = std::env::var("WAVES_OUT").map_or(2, |v| v.parse().unwrap());
     let sea = Ocean::open(nets.iter().zip(&engines).map(|(n, e)| (n, Tables::new(e, true).unwrap())).collect(), &how).expect("the GPU");
     let mut w = Waves::new(sea, &how);
@@ -122,9 +127,20 @@ fn main() {
     }
     if only == "steps" { return; }
     println!();
+    let from = std::env::var("WAVES_FROM").ok().map(|v| std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(v.parse().expect("a second of the clock")));
     for (m, map) in maps.iter().enumerate() {
         for &width in &widths {
             w.set_width(width);
+            if let Some(from) = from {
+                let begin = from + ((think + wait) * ticks + Duration::from_millis(1500)) * m as u32;
+                if let Ok(late) = std::time::SystemTime::now().duration_since(begin) {
+                    println!("{map}: begins {:.0} ms after its time, so not all of it is at the same time as the other", late.as_secs_f64() * 1e3);
+                }
+                while let Ok(left) = begin.duration_since(std::time::SystemTime::now()) {
+                    w.sea.stay_ready();
+                    std::thread::sleep(left.min(Duration::from_millis(500)));
+                }
+            }
             // sums over the ticks: lines, lines kept, lines while waiting, tick over time, waves, tree kept, waiting, met, capped, deepest
             let mut sum = [0f64; 10];
             let mut read = 0f64;
@@ -133,7 +149,7 @@ fn main() {
             let (mut late, mut moved, mut at_work, mut fewest) = (0f64, (0, 0f64), 0f64, u32::MAX);
             for (t, (s, pair)) in games[m].iter().enumerate() {
                 let begun = Instant::now();
-                let kept = t > 0 && w.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
+                let kept = t > 0 && !new && w.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
                 if kept { w.aim(s, &cfg) } else {
                     moved = (moved.0 + w.moved.0, moved.1 + w.moved.1);
                     w.plant(m, s, &cfg).unwrap();
@@ -148,7 +164,7 @@ fn main() {
                 let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
                 (late, fewest) = (late.max(over), fewest.min(lines));
                 let (now, idle) = (w.told(), w.idle - idle);
-                let more = w.ponder(0, &pair[0], u32::MAX, Some(begun + think + wait), ahead).unwrap().unwrap_or(0);
+                let more = if new { 0 } else { w.ponder(0, &pair[0], u32::MAX, Some(begun + think + wait), ahead).unwrap().unwrap_or(0) };
                 for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, (now.waves - was.waves) as f64, kept as u8 as f64, idle, (now.met - was.met) as f64, (now.capped - was.capped) as f64, now.deep as f64]) { *s += v / ticks as f64; }
             }
             moved = (moved.0 + w.moved.0, moved.1 + w.moved.1);

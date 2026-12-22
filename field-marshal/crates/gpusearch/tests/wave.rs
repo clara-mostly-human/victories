@@ -26,14 +26,17 @@ fn start(e: &Engine, net: &PvNet, seed: u64) -> State {
 fn net(map: &str) -> PvNet { PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened() }
 
 #[test]
-fn the_tree_holds_together_through_a_game() { game(None, false) }
+fn the_tree_holds_together_through_a_game() { game(None, false, 1) }
 /// The same with most boards on a Neural Engine whose answers come three waves later.
 #[test]
-fn it_holds_together_with_a_neural_engine() { game(Some((1, 3)), false) }
+fn it_holds_together_with_a_neural_engine() { game(Some((1, 3)), false, 1) }
+/// The same with some waves in a hand-over: each begins while the one before is put into the tree, and all of them send boards away.
+#[test]
+fn it_holds_together_with_several_waves_in_a_hand_over() { game(Some((3, 2)), false, 3) }
 /// The same while the router changes its part of the chip in the middle of its moves.
 #[test]
-fn it_holds_together_while_its_part_changes() { game(Some((2, 3)), true) }
-fn game(engine: Option<(usize, u32)>, shared: bool) {
+fn it_holds_together_while_its_part_changes() { game(Some((2, 3)), true, 2) }
+fn game(engine: Option<(usize, u32)>, shared: bool, several: u32) {
     let share: &'static Share = Box::leak(Box::new(Share::whole()));
     let over = AtomicBool::new(false);
     std::thread::scope(|s| {
@@ -44,17 +47,17 @@ fn game(engine: Option<(usize, u32)>, shared: bool) {
                 std::thread::sleep(std::time::Duration::from_micros(700));
             });
         }
-        let r = std::panic::catch_unwind(|| games(engine, share));
+        let r = std::panic::catch_unwind(|| games(engine, share, several));
         over.store(true, Relaxed);
         r.unwrap();
     });
 }
-fn games(engine: Option<(usize, u32)>, share: &'static Share) {
+fn games(engine: Option<(usize, u32)>, share: &'static Share, several: u32) {
     for map in ["arena-21", "columns-21", "pillars-21"] {
         let (e, n) = (Engine::shipped(map), net(map));
         let how = WaveHow { width: 512, nodes: 120_000, grown: 60_000, acts: 700_000, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(1) };
         let mut slow = Slow::new(vec![(&n, Tables::new(&e, false).unwrap())], &how);
-        slow.engine = engine;
+        (slow.engine, slow.several) = (engine, several);
         slow.mixed = [5, 1];
         let mut w = Waves::new(slow, &how);
         w.share = share;

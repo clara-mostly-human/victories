@@ -10,6 +10,9 @@
 //!                             ANEW 1: every move from an empty tree
 //!          tMS,WIDTH,POSITIONS,..   the same, but a move is over after MS as if time passed: COST=0.31,0.0262 in the environment is what
 //!                             a wave costs, and each of its lines
+//!          jMS,..,FILL,RATE,PART,LESS,SLOWER,SLICES,WAITING   both together (`joint`), the first numbers as for `t`: the core picks RATE lines a millisecond
+//!                             (one that is for the waves costs it LESS as much) and gets PART of all lines, up to WAITING at once; a wave costs
+//!                             SLOWER times as much, because the GPU does the core's positions too; they tell each other SLICES times a move
 //! Every start is played twice, seats swapped. A line a game as it ends (GAME, twice its start's number and one more with the seats
 //! swapped, A's points, how much more hp A had left, and for searches in waves the new lines, waves and dropped lines a move), the score at the end.
 //! BOTH=1 in the environment: two waves at once (`WaveHow::both`).
@@ -38,6 +41,7 @@ use victris_engine::state::FState;
 use victris_engine::turn::{AttackIn, DirIn};
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Flow, FlowHow, Lead, Slow};
+use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::wave::{self, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
@@ -94,6 +98,8 @@ enum One<'a> {
     /// (.. whether its tree is of the game as it stands)
     Flow(Box<Flow<Slow<'a>>>, u32, usize, bool),
     Waves(Box<Waves<wave::Slow<'a>>>, u32, bool, bool),
+    /// (.. slices, rate, less)
+    Joint(Box<Joint<Slow<'a>, wave::Slow<'a>>>, u32, f64, bool),
 }
 
 fn main() {
@@ -119,7 +125,7 @@ fn main() {
     let got = std::sync::Mutex::new(vec![0f64; pairs]);
     let cost: Vec<f64> = std::env::var("COST").unwrap_or("0.31,0.0262".into()).split(',').map(|v| v.parse().expect("a number")).collect();
     let make = |s: &str| -> One {
-        let v: Vec<f32> = s.trim_start_matches(['b', 'p', 'f', 'w', 't']).split(',').map(|v| v.parse().expect("a setting")).collect();
+        let v: Vec<f32> = s.trim_start_matches(['b', 'p', 'f', 'w', 't', 'j']).split(',').map(|v| v.parse().expect("a setting")).collect();
         match &s[..1] {
             "b" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, ..Batching::default() }),
             "p" => One::Batched(Search::new(&e, &net, cfg), v[0] as u32, Batching { flight: v[1] as usize, least: (v[1] as usize / 4).max(1), loss: 0.0, by_pair: true, again: true, cap: 1.0, ..Batching::default() }),
@@ -129,10 +135,16 @@ fn main() {
                 f.least = v.get(5).copied().unwrap_or(0.0);
                 One::Flow(Box::new(f), v[0] as u32, v[2] as usize, false)
             }
-            "w" | "t" => {
+            "w" | "t" | "j" => {
                 let how = WaveHow { width: v[1] as u32, other: v.get(3).copied().unwrap_or(1.0) as u32, share: v.get(4).copied().unwrap_or(0.25), first: v.get(6).copied().unwrap_or(32.0) as u32, cap: v.get(7).copied().unwrap_or(1.0), grow: v.get(8).copied().unwrap_or(1.0), pair_n: v.get(9).copied().unwrap_or(64.0) as u32, seq: v.get(10).copied().unwrap_or(4.0) as u32, fill: v.get(11).copied().unwrap_or(0.0) as u32, both: std::env::var("BOTH").is_ok_and(|v| v != "0"), ..WaveHow::with_room(v[2] as u32) };
                 let mut w = Waves::new(wave::Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how), &how);
                 if s.starts_with('t') { w.toll = Some([cost[0], cost[1], v[0] as f64, 0.0]); }
+                if s.starts_with('j') {
+                    w.toll = Some([cost[0] * v[15] as f64, cost[1] * v[15] as f64, v[0] as f64, 0.0]);
+                    let how = FlowHow { most: v[17] as u32, kids: 0, ..FlowHow::with_room((v[2] as u32).max(200_000)) };
+                    let f = Flow::new(Slow::new(vec![(&wide, Tables::new(&e, leads).unwrap())], &how, 1024, 8), &how);
+                    return One::Joint(Box::new(Joint::new(f, w, JointHow { core: v[13] as f64, less: v[14] as f64, ..JointHow::default() })), v[16] as u32, v[12] as f64, false);
+                }
                 One::Waves(Box::new(w), if s.starts_with('t') { u32::MAX } else { v[0] as u32 }, false, v.get(5) == Some(&1.0))
             }
             _ => One::Alone(Search::new(&e, &net, cfg), v[0] as u32),
@@ -161,6 +173,17 @@ fn main() {
                             let r = match q {
                                 One::Alone(q, lines) => { q.clear(); q.iterate(&s, *lines); q.root() }
                                 One::Batched(q, lines, how) => { q.clear(); q.iterate_batched(&s, *lines, 1, None, &reader, Batching { ..*how }); q.root() }
+                                One::Joint(j, slices, rate, _) => {
+                                    j.waves.plant(0, &s, &cfg).unwrap();
+                                    j.waves.toll.as_mut().unwrap()[3] = 0.0;
+                                    j.join(0, &s, &cfg, None).unwrap();
+                                    j.as_if(*slices, *rate, 2, lead.as_ref()).unwrap();
+                                    j.waves.adds_up().unwrap();
+                                    let (t, d) = (j.waves.told(), j.did);
+                                    println!("DROPPED {i} {p} {} of {} in {} waves, deepest {}", t.capped, t.lines - t.lent + d.core, t.waves, t.deep);
+                                    println!("JOINT {i} {p} core {} abroad {} waves {} root {} gave {} back {} shared {} moved {}", d.core, d.abroad, t.lines - t.lent, j.waves.visits(), d.gave, d.back, d.shared, d.moved);
+                                    j.waves.root()
+                                }
                                 One::Flow(f, lines, out, _) => { f.plant(0, &s, &cfg).unwrap(); f.run(*lines, None, *out, lead.as_ref()).unwrap(); f.root() }
                                 One::Waves(w, lines, _, _) => {
                                     w.plant(0, &s, &cfg).unwrap();
@@ -235,7 +258,7 @@ fn main() {
                     for q in &mut by {
                         match q {
                             One::Alone(q, _) | One::Batched(q, _, _) => q.clear(),
-                            One::Flow(_, _, _, on) | One::Waves(_, _, on, _) => *on = false,
+                            One::Flow(_, _, _, on) | One::Waves(_, _, on, _) | One::Joint(_, _, _, on) => *on = false,
                         }
                     }
                     let mut did = [[0u64; 4]; 2];
@@ -265,6 +288,18 @@ fn main() {
                                         f.run(*lines, None, *out, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
                                         *on = true;
                                         f.root()
+                                    }
+                                    One::Joint(j, slices, rate, on) => {
+                                        if !*on { j.waves.plant(0, &s, &cfg).unwrap(); }
+                                        j.waves.aim(&s, &cfg);
+                                        j.waves.toll.as_mut().unwrap()[3] = 0.0;
+                                        let (was, had) = (j.waves.told(), j.waves.visits());
+                                        j.join(0, &s, &cfg, None).unwrap();
+                                        j.as_if(*slices, *rate, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        let is = j.waves.told();
+                                        for (t, x) in did[p.min(1)].iter_mut().zip([1, j.waves.visits() - had, is.waves - was.waves, is.capped - was.capped]) { *t += x as u64; }
+                                        *on = true;
+                                        j.waves.root()
                                     }
                                     One::Waves(w, lines, on, anew) => {
                                         if !*on {
@@ -389,6 +424,7 @@ fn main() {
                                     q.advance(&pair[0], &pair[1]);
                                 }
                                 One::Flow(f, _, _, on) => *on = *on && f.advance(&pair, &cfg),
+                                One::Joint(j, _, _, on) => *on = *on && j.waves.advance(&pair, &cfg),
                                 One::Waves(w, _, on, anew) => *on = *on && !*anew && w.advance(&pair, &cfg),
                             }
                         }

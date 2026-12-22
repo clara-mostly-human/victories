@@ -20,6 +20,7 @@ use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
+use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
@@ -91,22 +92,28 @@ pub struct Ways {
     /// two waves at once, and the part of the lines so far that a wave may have (`WaveHow::both`, `share`)
     pub both: bool,
     pub share: f32,
+    /// with `waves`: the core has a half of the search (`victris_gpusearch::joint`), and all of the settings above count for that. The
+    /// waves' tree has room for `wave_nodes` then.
+    pub core: bool,
+    pub wave_nodes: u32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
 }
 
-/// A search and its tree, of either kind.
+/// A search and its tree, of any kind.
 #[allow(clippy::large_enum_variant)]
 enum Tree {
     Flow(Flow<Box<dyn Chip + Send>>),
     Waves(Waves<Box<dyn Sea + Send>>),
+    Joint(Joint<Box<dyn Chip + Send>, Box<dyn Sea + Send>>),
 }
-/// The same of both.
-macro_rules! both {
+/// The same of all.
+macro_rules! any {
     ($tree:expr, $t:ident => $what:expr) => {
         match $tree {
             Tree::Flow($t) => $what,
             Tree::Waves($t) => $what,
+            Tree::Joint($t) => $what,
         }
     };
 }
@@ -115,21 +122,26 @@ impl Tree {
         match self {
             Tree::Flow(f) => f.chip.stay_ready(),
             Tree::Waves(w) => w.sea.stay_ready(),
+            Tree::Joint(j) => {
+                j.flow.chip.stay_ready();
+                j.waves.sea.stay_ready();
+            }
         }
     }
     /// For a search that wants it like this. False: it is lost, and not of use again yet.
     fn like(&mut self, ways: Ways) -> bool {
-        if let Tree::Flow(f) = self {
-            f.least = ways.least;
+        if let Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) = self {
+            f.least = if ways.core { 0.0 } else { ways.least };
             f.ahead_of(ways.ahead);
             f.under_way(ways.waiting);
-            f.together(ways.together, ways.heavy);
+            // (lines in groups would go to the other half all at once)
+            f.together(if ways.core { 1 } else { ways.together }, ways.heavy);
             f.joining(ways.join);
         }
-        !self.lost() || both!(self, t => t.recover())
+        !self.lost() || any!(self, t => t.recover())
     }
     fn lost(&self) -> bool {
-        both!(self, t => t.lost())
+        any!(self, t => t.lost())
     }
     fn sharing(&mut self, how: Option<Sharing>) {
         // (a search in waves goes by the machine's router alone, `victris_gpusearch::share`)
@@ -142,34 +154,39 @@ impl Tree {
         match self {
             Tree::Flow(f) => (f.batches as u64, f.held as u64),
             Tree::Waves(w) => (w.waves, 0),
+            Tree::Joint(j) => (j.batches + j.waves.waves, 0),
         }
     }
     fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, by: Option<Instant>) -> Result<(), Not> {
-        both!(self, t => t.plant_by(map, s, cfg, by))
+        any!(self, t => t.plant_by(map, s, cfg, by))
     }
     fn advance_to(&mut self, e: &Engine, old: &State, now: &State, cfg: &PvConfig) -> bool {
-        both!(self, t => t.advance_to(e, old, now, cfg))
+        any!(self, t => t.advance_to(e, old, now, cfg))
     }
     fn aim(&mut self, s: &State, cfg: &PvConfig) {
-        both!(self, t => t.aim(s, cfg))
+        any!(self, t => t.aim(s, cfg))
     }
     fn run(&mut self, lines: u32, until: Option<Instant>, out: usize, lead: &Lead) -> Result<u32, Lost> {
-        both!(self, t => t.run(lines, until, out, Some(lead)))
+        match self {
+            Tree::Flow(f) => f.run(lines, until, out, Some(lead)),
+            Tree::Waves(w) => w.run(lines, until, out, Some(lead)),
+            Tree::Joint(j) => j.run(lines, until, out, lead),
+        }
     }
     fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, out: usize) -> Result<Option<u32>, Lost> {
-        both!(self, t => t.ponder(me, ours, lines, until, out))
+        any!(self, t => t.ponder(me, ours, lines, until, out))
     }
     fn visits(&mut self) -> u32 {
-        both!(self, t => t.visits())
+        any!(self, t => t.visits())
     }
     fn root(&mut self) -> [Vec<(RawTurn, u32, f32)>; 2] {
-        both!(self, t => t.root())
+        any!(self, t => t.root())
     }
     fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
-        both!(self, t => t.earned(cfg))
+        any!(self, t => t.earned(cfg))
     }
     fn value(&mut self) -> f32 {
-        both!(self, t => t.value())
+        any!(self, t => t.value())
     }
 }
 
@@ -249,22 +266,28 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     // (a wave needs room for all its lines, whatever they come to)
     let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };
-    let wide = WaveHow { width: ways.waves.clamp(1, wave::WIDEST as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(ways.nodes.max(100_000)) };
+    let wide = WaveHow { width: ways.waves.clamp(1, wave::WIDEST as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(if ways.core { ways.wave_nodes } else { ways.nodes }.max(100_000)) };
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
         let parts = parts.clone();
-        if ways.waves > 0 {
+        let sea = if ways.waves > 0 {
             let sea: Box<dyn Sea + Send> = if STAND_IN.load(Relaxed) {
-                let mut slow = wave::Slow::new(parts, &wide);
+                let mut slow = wave::Slow::new(parts.clone(), &wide);
                 slow.silent = Some(&SILENT);
                 slow.engine = (ways.beside > 1).then_some((1, 3));
                 Box::new(slow)
             } else {
-                wave::open(parts, &wide, ways.beside, dir.as_ref())?
+                wave::open(parts.clone(), &wide, ways.beside, dir.as_ref())?
             };
-            stores.push(Mutex::new(Store { tree: Tree::Waves(Waves::new(sea, &wide)), stamp: 0 }));
-            continue;
-        }
+            let waves = Waves::new(sea, &wide);
+            if !ways.core {
+                stores.push(Mutex::new(Store { tree: Tree::Waves(waves), stamp: 0 }));
+                continue;
+            }
+            Some(waves)
+        } else {
+            None
+        };
         let chip: Box<dyn Chip + Send> = if STAND_IN.load(Relaxed) {
             let mut slow = Slow::new(parts, &how, 128, 2);
             slow.silent = Some(&SILENT);
@@ -272,7 +295,12 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
         } else {
             open(parts, &how, BATCH, ways.side, &SILENT)?
         };
-        stores.push(Mutex::new(Store { tree: Tree::Flow(Flow::new(chip, &how)), stamp: 0 }));
+        let flow = Flow::new(chip, &how);
+        let tree = match sea {
+            Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow::default())),
+            None => Tree::Flow(flow),
+        };
+        stores.push(Mutex::new(Store { tree, stamp: 0 }));
     }
     Ok(Folder { maps: maps.iter().map(|(net, e)| (net.map.clone(), rules_of(e))).collect(), stores, rest: Rest::default() })
 }

@@ -110,7 +110,7 @@ extern "C" {
 pub struct EngineHow {
     /// threads that keep the Neural Engine busy: with two its next batch is there when one ends
     pub threads: usize,
-    /// places a wave may fill, and places that may wait at once. A wave fills as many as were emptied in the time of one.
+    /// places a hand-over may fill, and places that may wait at once. It fills as many as were emptied in the time of one.
     pub most: u32,
     pub waiting: u32,
     /// lines the root has before any board goes there: a small tree waits too much for its answers
@@ -132,7 +132,7 @@ struct Nine {
     /// a place whose answers a wave that is out takes in
     read: [bool; PLACES],
     out: VecDeque<Vec<u32>>,
-    /// places a wave fills now; waves handed over, back, and back when `fill` was last looked at; of each place the wave that filled it
+    /// places a hand-over fills now; hand-overs out, back, and back when `fill` was last looked at; of each place the one that filled it
     fill: u32,
     waves: [u32; 3],
     by: [u32; PLACES],
@@ -166,7 +166,7 @@ impl Nine {
         if at + some < n { self.hand = Some((place, map, at + some, n)) } else { unsafe { gm_nine_done(self.q, place) } }
         true
     }
-    /// How many places the next wave fills: one more when all that were filled before the last wave are done, so that nobody runs out of
+    /// How many places the next hand-over fills: one more when all that were filled before the last one are done, so that nobody runs out of
     /// boards; one less when more of them wait than are being worked on.
     fn pace(&mut self, s: &[i32]) {
         if self.waves[1] == self.waves[2] { return; }
@@ -176,32 +176,37 @@ impl Nine {
         self.fill = self.fill.clamp(1, (self.how.most * self.of_8.min(8) as u32).div_ceil(8).clamp(1, PLACES_MOST as u32));
     }
     fn state(&self, p: usize) -> i32 { unsafe { gm_nine_state(self.q, p as i32) } }
-    /// The places that a hand-over empties, and fills if a wave's boards are read in it at all (`send`): `late` and `away` of `ask`, and
-    /// which. False: the Neural Engine failed.
-    fn share(&mut self, ask: &mut WAsk, lines: u32, send: bool) -> bool {
+    /// The places that a hand-over empties, and those that it fills: `late` of its first wave, `away` of the first `read` ones, whose
+    /// boards are read in it, and which. False: the Neural Engine failed.
+    fn share(&mut self, asks: &mut [WAsk], lines: u32, read: usize) -> bool {
         // (a wave without lines takes in all that is still out)
-        let from = Instant::now();
-        while ask.width == 0 && (0..PLACES).any(|p| self.state(p) == 1) && from.elapsed().as_secs_f64() < PATIENCE {
+        let (from, none) = (Instant::now(), asks[read.max(1) - 1].width == 0);
+        while none && (0..PLACES).any(|p| self.state(p) == 1) && from.elapsed().as_secs_f64() < PATIENCE {
             if !self.work() { std::thread::sleep(Duration::from_micros(20)); }
         }
         let s: Vec<i32> = (0..PLACES).map(|p| self.state(p)).collect();
         if s[0] < 0 { return false; }
         let sent = s.iter().filter(|s| **s == 1).count() as u32;
-        let on = send && ask.width > 0 && lines >= self.how.from && self.of_8 > 0;
+        let on = read > 0 && !none && lines >= self.how.from && self.of_8 > 0;
         if on { self.pace(&s); }
         let may = if on { self.fill.min(self.how.waiting.saturating_sub(sent)) } else { 0 };
+        let mut to = 0;
         for p in 0..PLACES {
-            if s[p] == 2 && !self.read[p] && (ask.late as usize) < PLACES_MOST {
-                (ask.from[ask.late as usize], ask.y_at[ask.late as usize]) = (p as u32, self.at[p][1]);
+            if s[p] == 2 && !self.read[p] && (asks[0].late as usize) < PLACES_MOST {
+                let a = &mut asks[0];
+                (a.from[a.late as usize], a.y_at[a.late as usize]) = (p as u32, self.at[p][1]);
                 self.read[p] = true;
-                ask.late += 1;
-            } else if s[p] == 0 && ask.away < may {
-                (ask.into[ask.away as usize], ask.x_at[ask.away as usize]) = (p as u32, self.at[p][0]);
-                ask.away += 1;
+                a.late += 1;
+            } else if s[p] == 0 && to < may {
+                // (its waves by turns: they all have boards)
+                let a = &mut asks[to as usize % read];
+                (a.into[a.away as usize], a.x_at[a.away as usize]) = (p as u32, self.at[p][0]);
+                a.away += 1;
+                to += 1;
                 self.by[p] = self.waves[0];
             }
         }
-        (ask.x_row, ask.y_row) = (self.row[0], self.row[1]);
+        for a in asks { (a.x_row, a.y_row) = (self.row[0], self.row[1]); }
         true
     }
     /// The oldest wave is back: the places it emptied are free.
@@ -231,6 +236,7 @@ pub struct Ocean {
     /// boards in each of the Neural Engine's places, and behind them which (`WAway`)
     filled: Buf<u32>,
     nine: Option<Nine>,
+    lap: bool,
     /// the wave that has only gone down the tree
     half: Option<WAsk>,
     /// the last wave's number, and `WCount::begun` once all that was handed over is back
@@ -286,7 +292,7 @@ impl Ocean {
         let mut o = Ocean {
             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
-            boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None,
+            boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None, lap: how.lap,
             half: None, now_at: 0, begun: 0, each: VecDeque::new(), turn: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
         };
         for m in &o.maps[1..] {
@@ -378,18 +384,15 @@ impl Ocean {
     }
     /// The hand-over's steps, and what is written down for it. `asks`: its waves; `close`: only the first one's second half.
     fn planned(&mut self, asks: &mut Vec<WAsk>, half: bool, close: bool) -> Vec<Vec<Do>> {
-        // the last wave whose positions are worked out in it: that one fills the Neural Engine's places, and the first takes its answers in
+        // the waves whose positions are worked out in it: those fill the Neural Engine's places, and the first takes its answers in
         let last = if asks[0].both == 0 || close { asks.len() } else { asks.len() - 1 };
         if let Some(n) = &mut self.nine {
-            let (lines, at) = (self.nodes[asks[0].root as usize].n, last.max(1) - 1);
-            let mut a = asks[at];
-            self.broke |= !n.share(&mut a, lines, last > 0);
-            asks[0] = WAsk { late: a.late, from: a.from, y_at: a.y_at, x_row: a.x_row, y_row: a.y_row, ..asks[0] };
-            asks[at] = WAsk { away: a.away, into: a.into, x_at: a.x_at, x_row: a.x_row, y_row: a.y_row, ..asks[at] };
+            let lines = self.nodes[asks[0].root as usize].n;
+            self.broke |= !n.share(asks, lines, last);
             n.waves[0] = n.waves[0].wrapping_add(1);
-            n.out.push_back(a.from[..a.late as usize].to_vec());
+            n.out.push_back(asks[0].from[..asks[0].late as usize].to_vec());
         }
-        let all = stages(asks, half, close);
+        let all = stages(asks, half, close, self.lap);
         self.each.push_back(all.iter().flatten().filter(|d| matches!(d.what, What::Open | What::Next)).count() as u32);
         if last < asks.len() { self.half = asks.last().map(|a| WAsk { late: 0, away: 0, ..*a }); }
         all

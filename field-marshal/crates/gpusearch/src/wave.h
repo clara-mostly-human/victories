@@ -71,6 +71,7 @@ struct WNode {
 };
 #define W_READY 0
 #define W_AWAY 4         /* its value is not there yet: its line is still out, or `spare` boards of it are with the Neural Engine */
+#define W_LENT 5         /* the other half of the search does what comes after it (`joint.rs`): it counts like the end of a game with the value `v`, for `spare` lines so far */
 
 struct WKid {
     uint from, id;      // the position | the round << NODE_BITS_; the child + 1
@@ -180,7 +181,8 @@ struct WCount {
     // the last wave's number; how often one was begun, or its second half
     uint now, begun;
     uint away, may, gone;                // boards that would go to the Neural Engine, that may; all that ever went
-    uint reach, spare[2];                // the level the last waves went down to, one less every 16 waves
+    uint reach;                          // the level the last waves went down to, one less every 16 waves
+    uint lent, spare;                    // lines that ended at a position of the other half's (`W_LENT`), part of `lines`
     WOwn own[2];                         // of the waves with an even number, and with an odd one
 };
 
@@ -841,6 +843,10 @@ inline void wave_walk(thread const Wave& t, uint me) {
             // (no lists: the game ends here, its answer is not there yet, or this is the second line that comes)
             uint s = d.state;
             v = d.v;
+            if (s == W_LENT) {
+                aadd(&t.nodes[node].spare, L.many);
+                aadd(&t.N->lent, L.many);
+            }
             state = s == W_AWAY ? L_STOP : (s != W_READY ? L_VALUE : (row_kept(t, d.at[0]) && row_kept(t, d.at[1]) ? L_GROW : L_AGAIN));
             if (state == L_GROW) {
                 // (its turns there are the first of both lists: `wave_leaf` says where those are, and `wave_back` counts them)
