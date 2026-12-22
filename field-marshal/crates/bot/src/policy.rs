@@ -2353,6 +2353,11 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
                 silent = matches!(found, Err(crate::gpuflow::Nothing::Silent));
                 if let Ok(f) = found {
+                    // the tree of the last tick's other search is of no use any more, and the time is up:
+                    // giving back its hundreds of thousands of positions takes 12 to 50 ms
+                    if let Some(k) = kept {
+                        std::thread::spawn(move || drop(k));
+                    }
                     let Some((turn, q)) = pv_turn(t, pb, &s, &f.root) else { return idle };
                     if let Some(stamp) = f.stamp {
                         let theirs = f.root[1 - me].iter().map(|a| (a.0, a.1)).collect();
