@@ -53,6 +53,7 @@ pub struct Ways {
     pub side: bool,
     pub out: u32,
     pub least: f32,
+    pub join: u32,
 }
 
 struct Store {
@@ -245,6 +246,7 @@ fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
     seat.store.flow.least = ways.least;
     seat.store.flow.under_way(ways.waiting);
+    seat.store.flow.joining(ways.join);
     if seat.store.flow.lost() {
         seat.kept = false;
         if !seat.store.flow.recover() {

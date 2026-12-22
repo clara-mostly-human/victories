@@ -29,6 +29,9 @@ pub struct FlowHow {
     pub kids: u32,
     /// lines on their way down at once, so that one goes on while another waits for memory
     pub walkers: u32,
+    /// 1: a position that several ways lead to is there once, and counts the lines that came by any of them.
+    /// 2: and the average of all of them, not the result of the last line alone, goes to the positions before it
+    pub join: u32,
     /// positions and turns the store has room for
     pub max_nodes: u32,
     pub max_acts: u32,
@@ -41,7 +44,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
     }
 }
 
@@ -59,6 +62,8 @@ pub struct Told {
     pub ahead: u32,
     pub deep: u32,
     pub bad: u32,
+    /// positions that turned out to be there already (`FlowHow::join`)
+    pub joined: u32,
 }
 
 /// A position to work out: its number, the position before it and the turns between them.
@@ -78,7 +83,8 @@ pub struct GGot {
     pub result: u32,
     pub acts: [u32; 2],
     pub len: [u32; 2],
-    pub spare: [u32; 2],
+    /// the same for positions that go on alike
+    pub name: [u32; 2],
 }
 
 /// Eight places in the table of children (`FlowKid`): a line of memory.
@@ -99,6 +105,7 @@ extern "C" {
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
@@ -313,6 +320,10 @@ impl<C: Chip> Flow<C> {
         Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), least: 0.0 }
     }
 
+    /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on.
+    pub fn joining(&mut self, join: u32) {
+        unsafe { gs_flow_join(self.f, join) };
+    }
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {
         unsafe { gs_flow_kids(self.f, kids) };

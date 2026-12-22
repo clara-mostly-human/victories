@@ -556,6 +556,49 @@ inline void step(thread const World& c, thread GPos& s, uint c0, uint c1) {
     s.tick = (short)(tick + 1);
 }
 
+// A position's name: positions that go on alike, turn for turn, and look alike to the network have the same one. What no
+// longer counts is left out: places of shots and blasts that are not in use, the end of a state that is over, the time a pad
+// that is stocked came back.
+struct GName {
+    uint a, b;
+};
+inline void name_more(thread GName& k, uint x) {
+    k.a = (k.a ^ x) * 0x9e3779b1u;
+    k.a ^= k.a >> 15;
+    k.b = (k.b + x) * 0x85ebca77u;
+    k.b = (k.b << 13 | k.b >> 19) ^ (k.b >> 7);
+}
+inline GName name_of(thread const GPos& s) {
+    GName k = {0x243f6a88u, 0x13198a2eu};
+    name_more(k, (uint)(ushort)s.tick | (uint)s.zone << 16 | (uint)s.avail << 24);
+    name_more(k, (uint)s.n_shot | (uint)s.n_area << 8);
+    for (int i = 0; i < GPADS; i += 2) {
+        uint x = (s.avail >> i & 1) != 0 ? 0u : (uint)(ushort)s.respawn[i], y = (s.avail >> (i + 1) & 1) != 0 ? 0u : (uint)(ushort)s.respawn[i + 1];
+        name_more(k, x | y << 16);
+    }
+    for (int i = 0; i < 2; i++) {
+        thread const GF& f = s.f[i];
+        name_more(k, (uint)f.px | (uint)f.py << 8 | (uint)f.hp << 16 | (uint)f.st << 24);
+        name_more(k, (f.st == ST_IDLE ? 0u : (uint)(ushort)f.st_end) | (uint)(ushort)f.outside << 16);
+        name_more(k, (uint)(ushort)f.power | (uint)f.dealt << 16);
+        name_more(k, (uint)f.cd_move | (uint)f.cd_dash << 8 | (uint)f.cd_atk[0] << 16 | (uint)f.cd_atk[1] << 24);
+        name_more(k, (uint)f.cd_atk[2]);
+    }
+    for (int j = 0; j < s.n_shot; j++) {
+        thread const GShot& p = s.s[j];
+        name_more(k, (uint)p.meta | (uint)p.k << 8 | (uint)p.px << 16 | (uint)p.py << 24);
+        name_more(k, (uint)p.ox | (uint)p.oy << 8 | (uint)p.dir << 16);
+    }
+    for (int j = 0; j < s.n_area; j++) {
+        thread const GArea& b = s.a[j];
+        name_more(k, (uint)b.owner | (uint)b.attack << 8 | (uint)b.px << 16 | (uint)b.py << 24);
+        name_more(k, (uint)(ushort)b.launched | (uint)(ushort)b.explodes << 16);
+    }
+    k.a ^= k.b >> 16;
+    k.b ^= k.a << 7;
+    return k;
+}
+
 // ---------------------------------------------------------------- the network's inputs (pvnet.rs `encode`)
 
 #define FS_ 27

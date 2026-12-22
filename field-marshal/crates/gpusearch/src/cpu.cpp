@@ -75,6 +75,7 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->nodes = nodes; f->pos = pos; f->acts = acts; f->table = table; f->buckets = places / BUCKET;
     f->lines.resize(how->most + 256 + 64 + how->walkers);
     f->round = 0;
+    f->joins = how->join;
     f->goal = ~0u;
     f->part = PART_LEN(how->max_acts);
     f->left = f->least = 0.0f;
@@ -83,6 +84,7 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
 void gs_flow_close(Flow* f) { delete f; }
 // a new tree: the first position is in `pos[0]`, its answer is the first thing asked for
 void gs_flow_plant(Flow* f) {
+    f->H.join = f->joins;
     flow_forget(*f);
     f->first = -1;
     f->cuts.clear();
@@ -108,6 +110,8 @@ void gs_flow_finish(Flow* f) {
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
+// how the ways to a position share it (`FlowHow::join`), from the next planting on
+void gs_flow_join(Flow* f, unsigned join) { f->joins = join; }
 // pairs of turns worked out ahead, a position that a line waited for
 void gs_flow_kids(Flow* f, unsigned kids) { f->H.kids = kids; }
 // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
@@ -164,6 +168,7 @@ void gs_flow_step(const Tables* w, GPos* pos, const GAsk* asks, GGot* got, unsig
             pos[asks[i].id] = s;
         }
         const GPos s = pos[asks[i].id];
+        got[i].name = name_of(s);
         got[i].result = (uint)s.result | (s.flags != 0 ? 256u : 0u);
         for (uint f = 0; f < 2; f++) cnt[2 * i + f] = (ushort)encode(c, s, (int)f, idx + (2 * i + f) * CAPIN, val + (2 * i + f) * CAPIN);
     }

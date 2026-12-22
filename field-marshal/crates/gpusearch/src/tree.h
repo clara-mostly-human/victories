@@ -22,11 +22,11 @@ struct GNode {
     uint acts[2];       // where each list of turns starts
     uint len;           // fighter 0's length | fighter 1's << 16
     uint hi[2];         // no turn at or past this place has been tried
-    uint q;             // N_AWAY, N_READY or N_SEEN (`flow.h`)
+    uint q;             // N_AWAY, N_READY, N_SEEN or N_SAME (`flow.h`)
     uint place;         // the line that waits for it + 1
     uint weave;         // lines that wait below it
     uint result;        // as `GPos::result`
-    uint salt;          // not used: with it a position takes a whole line of 64 bytes
+    uint same;          // with N_SAME: the place of the same position, that this way leads to; else 1 when several ways lead here
     uint spare;         // its place in the table of children
 };
 // what the lists of turns are made with

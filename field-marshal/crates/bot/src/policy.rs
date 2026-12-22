@@ -493,6 +493,9 @@ pub struct Playbook {
     /// With `tree_pv_flow`: how many lines may be under way at once (1,024, the default; 16 to 2,048).
     /// More of them fill larger batches, and a search of few lines chooses worse for it.
     pub tree_pv_flow_waiting: u32,
+    /// With `tree_pv_flow`: a position that several ways lead to is in the tree once, and the lines that
+    /// came by any of them count for all (`FlowHow::join`, 1 or 2). 0: each way has its own copy.
+    pub tree_pv_flow_join: u32,
     /// With `tree_pv_flow`: batches out at once (1 to 4), and whether the GPU may work on two of them
     /// side by side. Which is fastest depends on the machine, and a wrong one costs more than half
     /// of the lines: `cargo run --release -p victris-gpusearch --example speed` tells them apart.
@@ -741,6 +744,7 @@ impl Default for Playbook {
             tree_pv_flow: false,
             tree_pv_flow_nodes: 1_000_000,
             tree_pv_flow_waiting: 1024,
+            tree_pv_flow_join: 0,
             tree_pv_flow_out: 2,
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
@@ -784,7 +788,7 @@ impl Playbook {
 
     /// The settings of `tree_pv_flow`.
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, join: self.tree_pv_flow_join }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1087,6 +1091,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_nodes").and_then(Value::as_u64) {
             p.tree_pv_flow_nodes = (x as u32).clamp(10_000, 2_000_000);
+        }
+        if let Some(x) = v.get("tree_pv_flow_join").and_then(Value::as_u64) {
+            p.tree_pv_flow_join = x.min(2) as u32;
         }
         if let Some(x) = v.get("tree_pv_flow_waiting").and_then(Value::as_u64) {
             p.tree_pv_flow_waiting = x.clamp(16, crate::gpuflow::MOST as u64) as u32;
