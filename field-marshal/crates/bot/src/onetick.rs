@@ -509,6 +509,65 @@ mod tests {
         assert!(n > 100_000, "{n}");
     }
 
+    /// Every turn with a shot at every tile within 3 of the other fighter: a long list.
+    #[cfg(feature = "gpu")]
+    fn many(e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>) {
+        *out = turns(e, s, seat);
+        let Some(gun) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
+        let (f, at) = (&s.fighters[seat], s.fighters[1 - seat].pos);
+        if f.state != victris_engine::state::FState::Idle || f.cd_attack[gun] > 0 {
+            return;
+        }
+        for i in 0..out.len() {
+            if out[i].attack == AttackIn::None {
+                for k in 0..49 {
+                    out.push(out[i].with_attack(gun as u8, [at[0] + k % 7 - 3, at[1] + k / 7 - 3]));
+                }
+            }
+        }
+    }
+
+    /// Needs a GPU: cargo test --features gpu
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn the_gpu_has_the_same_floor_and_ceiling() {
+        use victris_gpu::last::{Game, LastGpu};
+        let mut gpu = LastGpu::open().unwrap();
+        let mut all: Vec<(&'static Engine, State)> = Vec::new();
+        positions(|e, s| {
+            let e = match all.last() {
+                Some(l) if l.0.map.name == e.map.name => l.0,
+                _ => Box::leak(Box::new(e.clone())),
+            };
+            all.push((e, *s));
+        });
+        let short = |e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>| *out = turns(e, s, seat);
+        let (mut open, mut back, mut worth) = (0, 0, 0);
+        for list in [&short as &dyn Fn(&Engine, &State, usize, &mut Vec<RawTurn>), &many] {
+            for x in 0..2 {
+                let games: Vec<Game> = all.iter().map(|(e, s)| Game { e, s, x }).collect();
+                let mut out = Vec::new();
+                for part in games.chunks(700) {
+                    gpu.play(part, list, &mut out).unwrap();
+                    for (q, got) in part.iter().zip(&out) {
+                        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+                        list(q.e, q.s, x, &mut ours);
+                        list(q.e, q.s, 1 - x, &mut theirs);
+                        let want = OneTick::new(q.e).play(q.s, x, &mut ours, &mut theirs).bounds();
+                        back += got.is_none() as usize;
+                        open += (want.0 != want.1) as usize;
+                        worth += (want != (0, 0)) as usize;
+                        assert!(got.is_none() || *got == Some(want), "{got:?} for {want:?}, seat {x}, tick {} of {}: {:?}", q.s.tick, q.e.map.name, q.s);
+                    }
+                }
+            }
+        }
+        eprintln!("{} positions, {open} open, {worth} not nothing, {back} sent back, {:?}", all.len() * 4, gpu.trips);
+        // (that the test has seen something: games with no plain answer, and with an answer
+        // other than nothing)
+        assert!(back * 50 < all.len() * 4 && open > 20 && worth > 500, "{back} sent back, {open} open, {worth} not nothing");
+    }
+
     #[test]
     fn frost_thrown_now_hurts_nobody_this_tick() {
         positions(|e, s| {

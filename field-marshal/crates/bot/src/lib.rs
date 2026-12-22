@@ -5,6 +5,8 @@
 
 pub mod arena;
 pub mod fleet_hook;
+#[cfg(feature = "gpu")]
+pub mod feed;
 pub mod flight;
 pub mod onetick;
 pub mod policy;
