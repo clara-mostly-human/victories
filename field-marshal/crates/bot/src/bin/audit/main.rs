@@ -1080,8 +1080,8 @@ fn main() {
                         };
                         count("positions", 1);
                         // the next positions: no side is sure of more than they are worth, and the turns
-                        // named see to what it is said to be sure of, whatever the other does (their odds
-                        // are kept to three places: with a kill at stake that is worth up to 0.15 hp)
+                        // named see to what it is said to be sure of, whatever the other does (up to
+                        // 961687a04 their odds are kept to three places: with a kill at stake that is worth up to 0.15 hp)
                         for _ in 0..12.min(said.len()) {
                             let (seat, st, sure, whole, mix) = said.swap_remove(g.below(said.len()));
                             let to = |v: f64| if seat == 0 { v } else { -v };
@@ -1106,7 +1106,7 @@ fn main() {
                             count("next positions", 1);
                             count(if whole { "  said to be all of its worth" } else { "  said to be sure of" }, 1);
                             count("  (sure of all it is worth)", (!whole && (sure - w).abs() <= 2e-3) as u64);
-                            if sure > w + 2e-3 || whole && sure < w - 2e-3 || least.0 < sure - 0.2 {
+                            if sure > w + 2e-3 || whole && sure < w - 2e-3 || least.0 < sure - 0.01 {
                                 count("NEXT WRONG", 1);
                                 println!("DIFF next r{r} {} {} seat {} said {sure} whole {whole}, worth {w:.4}, its turns get {:.4} against {}: {}", q.at, e.map.name, seat + 1, least.0, show(e, &least.1), describe(e, &st));
                             }
