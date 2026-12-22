@@ -234,8 +234,9 @@ fn late(alone: u64) -> Duration {
 #[test]
 fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
-    // (room enough that no search ends because the store is full)
-    let (how, cfg, ms) = (FlowHow::with_room(80_000), PvConfig::default(), Duration::from_millis);
+    // (room enough that no search ends because the store is full, before its time and with nothing under way: a fast machine asks
+    // for some 25,000 positions a turn here)
+    let (how, cfg, ms) = (FlowHow::with_room(400_000), PvConfig::default(), Duration::from_millis);
     static SILENT: AtomicBool = AtomicBool::new(false);
     let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2);
     chip.silent = Some(&SILENT);
@@ -256,6 +257,8 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
         });
         assert!(took < late(35), "it ended {took:?} after its time");
         assert!(!f.lost());
+        assert_eq!(f.moved.0, 0);
+        assert!(f.told().1 < how.max_nodes as usize * 3 / 4, "{} positions: this machine needs more room for the test", f.told().1);
         // (a busy machine may wake that thread too late)
         if silent < until {
             assert!(took >= ms(14) && f.told().2 > 0, "nothing was under way at the end, {took:?} after its time");
