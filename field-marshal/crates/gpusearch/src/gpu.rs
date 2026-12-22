@@ -18,6 +18,7 @@ extern "C" {
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
     fn gm_spin(g: *mut c_void, kernel: i32);
     fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
+    fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
     fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
     fn gm_out(g: *mut c_void) -> i32;
     fn gm_worked(g: *mut c_void) -> f64;
@@ -281,6 +282,13 @@ impl Metal {
             gm_go(g, c.as_ptr(), c.len() as i32, 0);
             if gm_poll(g, FIRST, FIRST) == 1 { Ok(gm_worked(g)) } else { Err(Lost) }
         }
+    }
+    /// For measuring, with nothing out: a batch of `n` positions handed over and waited for (see
+    /// `gm_trip` for what the six numbers of seconds are).
+    pub fn trip(&mut self, n: usize, armed: bool) -> Result<[f64; 6], Lost> {
+        let (c, mut t) = (self.steps(0, n), [0.0; 6]);
+        let r = unsafe { gm_trip(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, armed as i32, t.as_mut_ptr()) };
+        if r == 1 { Ok(t) } else { Err(Lost) }
     }
     /// Seconds the GPU worked on the batches that came back since the last call.
     pub fn worked(&self) -> f64 {

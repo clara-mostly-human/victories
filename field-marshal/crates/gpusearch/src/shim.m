@@ -126,20 +126,59 @@ void gm_ready(void* p) {
     [g->set commit];
     [g->set requestResidency];
 }
+// the steps, one after another, as one encoder's work
+static void encode(Search* g, id<MTLCommandBuffer> cb, const Cmd* c, int n, int place) {
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    for (int i = 0; i < 30; i++)
+        if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:g->stride[i] * place atIndex:i];
+    for (int i = 0; i < n; i++) {
+        if (i == 0 || c[i].value != c[i - 1].value) [e setBytes:&c[i].value length:4 atIndex:30];
+        [e setComputePipelineState:g->kernels[c[i].kernel]];
+        [e dispatchThreadgroups:MTLSizeMake(c[i].groups[0], c[i].groups[1], c[i].groups[2]) threadsPerThreadgroup:MTLSizeMake(c[i].threads[0], c[i].threads[1], c[i].threads[2])];
+    }
+    [e endEncoding];
+}
+// For measuring, with nothing out: the steps handed over in place 0 and waited for. t: seconds to write the hand-over down, to
+// commit it, from there to its start on the GPU, its work, from its end until the core knows; and from the core's word to
+// knowing. With `armed` the GPU has the hand-over 0.3 ms before and waits for the core's word.
+int gm_trip(void* p, const Cmd* c, int n, int armed, double* t) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        id<MTLSharedEvent> go = g->events[PLACES - 1], done = g->events[0];
+        double t0 = now();
+        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+        if (armed) [cb encodeWaitForEvent:go value:++g->sent[PLACES - 1]];
+        encode(g, cb, c, n, 0);
+        [cb encodeSignalEvent:done value:++g->sent[0]];
+        double t1 = now();
+        [cb commit];
+        double t2 = now(), said = t0;
+        if (armed) {
+            while (now() < t2 + 3e-4) __asm__ volatile("yield");
+            said = now();
+            go.signaledValue = g->sent[PLACES - 1];
+        }
+        while (done.signaledValue < g->sent[0]) {
+            if (now() > said + 1) return -1;
+            __asm__ volatile("yield");
+        }
+        double seen = now();
+        [cb waitUntilCompleted];
+        t[0] = t1 - t0;
+        t[1] = t2 - t1;
+        t[2] = cb.GPUStartTime - (armed ? said : t2);
+        t[3] = cb.GPUEndTime - cb.GPUStartTime;
+        t[4] = seen - cb.GPUEndTime;
+        t[5] = seen - said;
+        return 1;
+    }
+}
 // hands the steps over, one after another; nothing else is out in that place
 void gm_go(void* p, const Cmd* c, int n, int place) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
-        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        for (int i = 0; i < 30; i++)
-            if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:g->stride[i] * place atIndex:i];
-        for (int i = 0; i < n; i++) {
-            if (i == 0 || c[i].value != c[i - 1].value) [e setBytes:&c[i].value length:4 atIndex:30];
-            [e setComputePipelineState:g->kernels[c[i].kernel]];
-            [e dispatchThreadgroups:MTLSizeMake(c[i].groups[0], c[i].groups[1], c[i].groups[2]) threadsPerThreadgroup:MTLSizeMake(c[i].threads[0], c[i].threads[1], c[i].threads[2])];
-        }
-        [e endEncoding];
+        encode(g, cb, c, n, place);
         [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
         [cb commit];
         g->places[g->out.count] = place;

@@ -41,6 +41,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @property(readonly) NSError* error;
 @property(readonly) double GPUStartTime, GPUEndTime;
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder;
+- (void)encodeWaitForEvent:(id<MTLSharedEvent>)e value:(uint64_t)v;
 - (void)encodeSignalEvent:(id<MTLSharedEvent>)e value:(uint64_t)v;
 - (void)commit;
 - (void)waitUntilCompleted;

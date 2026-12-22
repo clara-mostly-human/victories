@@ -111,6 +111,26 @@ fn main() {
         println!("{line}");
     }
 
+    println!("where the time of one batch goes, nothing else out: microseconds (middle of 200) to write it down, to commit, until it starts, its work, until the core knows; in all from the core's word");
+    for (n, armed, spin) in [(64usize, false, false), (64, true, false), (64, false, true), (64, true, true), (512, false, false), (512, true, false), (512, false, true), (512, true, true)] {
+        let mut all: Vec<[f64; 6]> = Vec::new();
+        for i in 0..200 {
+            if i % 50 == 0 {
+                chip.clear();
+            }
+            if spin {
+                chip.keep_busy();
+            }
+            all.push(chip.trip(n, armed).unwrap());
+        }
+        let middle = |k: usize| {
+            let mut v: Vec<f64> = all.iter().map(|t| t[k] * 1e6).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!("  {n} positions, {}{}: {:.0} + {:.0} + {:.0} + {:.0} + {:.0}, in all {:.0}", if armed { "with the GPU before the core's word" } else { "as in a search" }, if spin { ", kept awake" } else { "" }, middle(0), middle(1), middle(2), middle(3), middle(4), middle(5));
+    }
+
     println!("microseconds a batch by the time since the GPU was idle for a second (s: with something else for it to do all the time):");
     for (n, out, spin) in [(512usize, 1usize, false), (512, 1, true), (512, 2, false), (512, 2, true), (512, 3, false), (512, 3, true), (512, 4, false), (256, 3, false), (256, 3, true), (256, 4, false)] {
         std::thread::sleep(Duration::from_secs(1));
