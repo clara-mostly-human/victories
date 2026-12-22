@@ -55,13 +55,13 @@ fn main() {
         starts.push(s);
     }
     for t in &a[3..] {
-        let mut o = [0.0f32; 5];
+        let mut o = [0.0f32; 7];
         for (i, v) in t.split(',').enumerate() { o[i] = v.parse().unwrap(); }
         let (mut root, mut deep) = (0.0, 0.0);
         for s in &starts {
             let mut q = Search::new(&e, &net, PvConfig::default());
             if o[1] == 0.0 { q.iterate(s, o[0] as u32); }
-            else { let f = o[1] as usize; q.iterate_batched(s, o[0] as u32, 1, None, &r, Batching { flight: f, least: (f / 4).max(1), loss: o[2], hope: o[3], shake: o[4], ..Batching::default() }); }
+            else { let f = o[1] as usize; q.iterate_batched(s, o[0] as u32, 1, None, &r, Batching { flight: f, least: (f / 4).max(1), loss: o[2], hope: o[3], shake: o[4], apart: o[5], by_pair: o[6] > 0.0, ..Batching::default() }); }
             root += q.in_step(o[0] as u32 * 9 / 10);
             deep += q.in_step(100);
         }
