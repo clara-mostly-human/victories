@@ -36,7 +36,8 @@ fn main() {
     let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), ..FlowHow::with_room(room) };
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
-    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, 1024, std::env::var_os("GPUSEARCH_SIDE").is_some()) {
+    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, 1024, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER) {
         Ok(c) => c,
         Err(why) => {
             println!("on this processor: {why}");

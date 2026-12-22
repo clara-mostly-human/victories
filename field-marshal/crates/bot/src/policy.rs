@@ -2129,6 +2129,17 @@ pub fn decide(t: &Tracker, view: &View, pb: &Playbook) -> Decision {
     d
 }
 
+/// Starts opening what the playbook's searches need of the GPU, if that has not begun, and returns at
+/// once. The bot does so when it starts, a few seconds before it can have a match.
+pub fn warm(pb: &Playbook) {
+    if !pb.tree_pv_gpu_dir.is_empty() {
+        crate::gpu::warm(&pb.tree_pv_gpu_dir);
+        if flow_on(pb) {
+            crate::gpuflow::warm(&pb.tree_pv_gpu_dir, pb.flow_ways());
+        }
+    }
+}
+
 fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
     let idle = Decision { turn: RawTurn::IDLE, sims: 0, score: 0.0, note: "cannot act" };
     let Some(s) = t.belief else { return idle };
@@ -2139,13 +2150,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     if pb.tree_pv_known {
         pv_seen_note(t, &s, view.enemy.is_some());
     }
-    if !pb.tree_pv_gpu_dir.is_empty() {
-        // (starts opening the networks at the match's first decision, seen or not)
-        crate::gpu::warm(&pb.tree_pv_gpu_dir);
-        if flow_on(pb) {
-            crate::gpuflow::warm(&pb.tree_pv_gpu_dir, pb.flow_ways());
-        }
-    }
+    // (at the match's first decision, seen or not, where nobody did it before)
+    warm(pb);
     // standing in the opponent's frostburst before it goes off
     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
     if my.state != FState::Idle {

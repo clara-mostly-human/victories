@@ -161,7 +161,10 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
-    while s.result.is_none() {
+    // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
+    // timing decisions, not for scores.
+    let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
+    while s.result.is_none() && s.tick < stop {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
         // where each teaching fighter's search put the other when it could not see it
         let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
@@ -348,7 +351,10 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
         }
     }
-    let r = s.result.unwrap();
+    let Some(r) = s.result else {
+        out.ticks = s.tick;
+        return out;
+    };
     if let Some(path) = az {
         // saved only when the saved game replays to the same end (the format must carry every turn exactly)
         if let Some(z) = victris_engine::pvsearch::outcome(&s) {

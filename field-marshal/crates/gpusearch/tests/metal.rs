@@ -2,12 +2,17 @@
 //! engine), on every fifth position of searched trees: the turns played, the values, the lists of
 //! turns. Says so and passes where there is no such GPU.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow};
+use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lost};
 use victris_gpusearch::tree::{adds_up, list, NONE};
 use victris_gpusearch::{cpu, Tables, CAPIN, LISTS, OUT};
+
+/// While it is set no answer of the GPU counts.
+static SILENT: AtomicBool = AtomicBool::new(false);
 
 #[test]
 fn the_gpu_works_positions_out_as_the_processor_does() {
@@ -24,7 +29,7 @@ fn check(side: bool) {
     let engines = maps.map(Engine::shipped);
     let how = FlowHow::with_room(40_000);
     let parts = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
-    let mut f = match open(parts, &how, 512, side) {
+    let mut f = match open(parts, &how, 512, side, &SILENT) {
         Ok(chip) => Flow::new(chip, &how),
         Err(why) => return println!("nothing to check on this machine: {why}"),
     };
@@ -98,5 +103,30 @@ fn check(side: bool) {
         }
         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);
         assert!(worst[0] < 0.01 && worst[1] < 0.01, "{}: values off by up to {}, shares by {}", maps[m], worst[0], worst[1]);
+        // The GPU falls silent in the middle of a search, with batches out that it goes on working on:
+        // the search says so, and is of use again once they have ended, with none of them in its tree.
+        let (s, cfg) = (e.new_match(9), PvConfig::default());
+        for _ in 0..3 {
+            f.plant(m, &s, &cfg).unwrap();
+            assert_eq!(f.run(3000, None, 3, None), Ok(3000));
+            let (told, n, waiting) = f.told();
+            assert!(told.bad == 0 && waiting == 0 && f.visits() == 3000);
+            let (nodes, _, acts, _) = f.chip.tree();
+            adds_up(&nodes[..n], acts, 0).unwrap();
+            std::thread::scope(|t| {
+                t.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    SILENT.store(true, Relaxed);
+                });
+                assert_eq!(f.run(u32::MAX, Some(Instant::now() + Duration::from_millis(400)), 3, None), Err(Lost));
+            });
+            assert!(f.lost() && !f.recover() && f.visits() >= 3000);
+            assert!(f.plant(m, &s, &cfg).is_err());
+            SILENT.store(false, Relaxed);
+            let back = Instant::now();
+            while !f.recover() {
+                assert!(back.elapsed() < Duration::from_secs(1), "{}: its batches never ended", maps[m]);
+            }
+        }
     }
 }

@@ -27,7 +27,8 @@ fn main() {
     let a = load("--a", "A");
     let b = load("--b", "B");
     // (the ladder bot plays its first moves without the big networks; games here start with them)
-    marshal::gpuflow::STORES.store(2, std::sync::atomic::Ordering::Relaxed);
+    let trees = [&a, &b].iter().filter(|p| p.tree_pv_flow).count() * threads.max(1);
+    marshal::gpuflow::STORES.store(trees.max(1), std::sync::atomic::Ordering::Relaxed);
     for p in [&a, &b] {
         if !p.tree_pv_gpu_dir.is_empty() {
             marshal::gpu::wait(&p.tree_pv_gpu_dir);
@@ -35,6 +36,19 @@ fn main() {
                 marshal::gpuflow::wait(&p.tree_pv_gpu_dir, p.flow_ways());
             }
         }
+    }
+    // ARENA_SILENT=EVERY,FOR: every EVERY ms the GPU gives no answers for FOR ms, which shows how the
+    // bot decides on such ticks and after them (with ARENA_THINK=1)
+    if let Some((every, silent)) = std::env::var("ARENA_SILENT").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }) {
+        std::thread::spawn(move || loop {
+            for (on, ms) in [(false, every), (true, silent)] {
+                marshal::gpuflow::SILENT.store(on, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        });
     }
     let t0 = Instant::now();
     // --b-clone: B is the sparring partner cloned from the ladder's strong bots.

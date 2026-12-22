@@ -201,13 +201,14 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
 }
 
 /// The GPU, for the maps of `maps`, with batches of up to `size` positions, side by side or one after
-/// another. Err: this machine or this build cannot, in words.
-pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool) -> Result<Box<dyn Chip + Send>, String> {
+/// another. Err: this machine or this build cannot, in words. `silent`, for tests: while it is set no
+/// batch comes back in time.
+pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool, silent: &'static std::sync::atomic::AtomicBool) -> Result<Box<dyn Chip + Send>, String> {
     #[cfg(gpusearch)]
-    return Ok(Box::new(gpu::Metal::open(maps, how, size, side)?));
+    return Ok(Box::new(gpu::Metal::open(maps, how, size, side)?.silent_while(silent)));
     #[cfg(not(gpusearch))]
     {
-        let _ = (maps, how, size, side);
+        let _ = (maps, how, size, side, silent);
         Err("built without Metal 4".into())
     }
 }

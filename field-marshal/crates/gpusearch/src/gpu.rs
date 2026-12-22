@@ -4,6 +4,7 @@ use crate::flow::{buckets, parts, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 use victris_engine::pvnet::{PvNet, CLASSES};
 
@@ -203,6 +204,8 @@ pub struct Metal {
     acts: Buf<GAct>,
     /// when the last batch came back
     last: Instant,
+    /// for tests: while it is set no batch comes back in time, though the GPU does the work
+    silent: Option<&'static AtomicBool>,
 }
 // The buffers are shared memory; between a batch's `start` and its `done` the GPU alone writes what
 // the batch asks for.
@@ -223,7 +226,7 @@ impl Metal {
                 gm_lend(first.g.0, acts.id, m.g.0, 15);
             }
         }
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now(), silent: None };
         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
         // here, and every kernel runs, on batches of no positions.
         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
@@ -250,6 +253,14 @@ impl Metal {
         eprintln!("gpu search: ready after {:.0} ms; rounds of empty batches before that took {} ms", from.elapsed().as_secs_f64() * 1e3, slow.join(", "));
         (m.now, m.last) = (0, Instant::now());
         Ok(m)
+    }
+    /// For tests: no batch comes back in time while `flag` is set.
+    pub fn silent_while(mut self, flag: &'static AtomicBool) -> Metal {
+        self.silent = Some(flag);
+        self
+    }
+    fn is_silent(&self) -> bool {
+        self.silent.is_some_and(|s| s.load(Relaxed))
     }
     /// The steps of a batch of `n` positions, in their order.
     fn steps(&self, slot: usize, n: usize) -> [Cmd; STEPS] {
@@ -335,6 +346,10 @@ impl Chip for Metal {
             (_, true) => COLD,
             _ => PATIENCE,
         };
+        if self.is_silent() {
+            std::thread::sleep(std::time::Duration::from_secs_f64(patience));
+            return if wait { Err(Lost) } else { Ok(false) };
+        }
         match unsafe { gm_poll(self.maps[self.now].g.0, patience, if wait { COLD } else { 0.0 }) } {
             r if r < 0 => Err(Lost),
             0 => Ok(false),
@@ -360,6 +375,6 @@ impl Chip for Metal {
         (&m.asks[slot * self.size..][..self.size], &m.got[slot * self.size..][..self.size])
     }
     fn back(&mut self) -> bool {
-        unsafe { gm_out(self.maps[self.now].g.0) == 0 }
+        !self.is_silent() && unsafe { gm_out(self.maps[self.now].g.0) == 0 }
     }
 }

@@ -24,7 +24,7 @@ use victris_gpusearch::Tables;
 pub static STORES: AtomicUsize = AtomicUsize::new(1);
 /// For tests and for games on other machines: this processor does the GPU's part.
 pub static STAND_IN: AtomicBool = AtomicBool::new(false);
-/// For tests, with `STAND_IN`: the GPU has fallen silent.
+/// For tests: the GPU has fallen silent.
 pub static SILENT: AtomicBool = AtomicBool::new(false);
 
 /// What the process's searches here did: searches that found something, the ones that went on from a
@@ -132,7 +132,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             slow.silent = Some(&SILENT);
             Box::new(slow)
         } else {
-            open(parts, &how, BATCH, ways.side)?
+            open(parts, &how, BATCH, ways.side, &SILENT)?
         };
         stores.push(Mutex::new(Store { flow: Flow::new(chip, &how), stamp: 0 }));
     }
