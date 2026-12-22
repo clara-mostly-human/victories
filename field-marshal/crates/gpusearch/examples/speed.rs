@@ -53,10 +53,12 @@ fn main() {
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
     let engines = maps.map(Engine::shipped);
     let how = FlowHow { most: ways.iter().fold(1024, |m, w| m.max(w.2[1] as u32)), walkers: ways.iter().fold(6, |m, w| m.max(w.2[3] as u32)), join: ways.iter().fold(0, |m, w| m.max(w.2[7] as u32)), known: ways.iter().fold(0, |m, w| m.max(w.2[8] as u32 * 1024)), ..FlowHow::with_room(room) };
+    // (as many lines as wait come to the GPU in two batches or more)
+    let size = if how.most > 2048 { 2048 } else { 1024 };
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, 1024, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER) {
+    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, size, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER) {
         Ok(c) => c,
         Err(why) => {
             println!("on this processor: {why}");
