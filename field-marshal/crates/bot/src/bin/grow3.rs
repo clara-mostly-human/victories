@@ -4377,13 +4377,17 @@ struct Close {
     mixed: Option<Vec<Vec<usize>>>,
 }
 
-/// For both sides, ours first: which turns for `r` ticks at `s`, whose worth is `v`, give up no
-/// more than each of `margins` (from the least on; the first is 0: as good as the best). None
-/// where time ran out.
 /// With --ties 2, how many turns were checked: neither marked nor said to give up more, marked, said
 /// to give up more, both.
 static NEARS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Two results no farther apart than this are the same here. (Asked whether a situation gives more
+/// than a limit that is its very worth, `limit` can say either: the limit is kept off it.)
+const SAME: f64 = 1e-3;
+
+/// For both sides, ours first: which turns for `r` ticks at `s`, whose worth is `v`, give up no
+/// more than each of `margins` (from the least on; the first is 0: as good as the best). None
+/// where time ran out.
 fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option<Close>; 2] {
     let (mut ours, mut theirs) = (Vec::with_capacity(256), Vec::with_capacity(256));
     turns(c.e, s, c.x, r, &mut ours);
@@ -4414,7 +4418,7 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
                 let mut by = None;
                 for (i, a) in answers.iter().enumerate() {
                     let on = [if z == 0 { (1.0, q, *a) } else { (1.0, *a, q) }];
-                    let better = beats_kids(c, s, lists, &mut kids, who, &on, margins[m] - worth + 1e-6, Try::Limits, &mut rests).is_some();
+                    let better = beats_kids(c, s, lists, &mut kids, who, &on, margins[m] - worth + SAME, Try::Limits, &mut rests).is_some();
                     if late(c) {
                         return None;
                     }
@@ -4453,12 +4457,12 @@ fn near_best(c: &mut Ctx, s: &State, r: u32, v: f64, margins: &[f64]) -> [Option
                 let mut from = known;
                 while from > 0 {
                     let mut rests = [Why::of(r), Why::of(r)];
-                    let gets = beats_kids(c, s, lists, &mut kids, me, &on, worth - margins[from - 1] - 1e-5, how, &mut rests);
+                    let gets = beats_kids(c, s, lists, &mut kids, me, &on, worth - margins[from - 1] - SAME, how, &mut rests);
                     if late(c) {
                         return None;
                     }
                     let Some(u) = gets else { break };
-                    from = if how == Try::Limits { from - 1 } else { margins.iter().position(|m| u >= worth - m - 1e-5).unwrap_or(from - 1) };
+                    from = if how == Try::Limits { from - 1 } else { margins.iter().position(|m| u >= worth - m - SAME).unwrap_or(from - 1) };
                     if how == Try::Worths {
                         break;
                     }
