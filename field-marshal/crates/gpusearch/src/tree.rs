@@ -1,5 +1,6 @@
 //! The search tree as it lies in memory (`tree.h`).
 
+use crate::GPos;
 use victris_engine::RawTurn;
 
 /// No position.
@@ -127,4 +128,39 @@ fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), 
         Some(i) => Err(format!("position {i}: {} lines, {} under it", nodes[i].n, under[i])),
         None => Ok(()),
     }
+}
+
+/// With `FlowHow::join`: whether no position is there twice, and every place that only points leads to a position that goes
+/// on alike. How many of those there are. (The root has turns of its own, and no other way leads to it.)
+pub fn once(nodes: &[GNode], pos: &[GPos], at: usize) -> Result<usize, String> {
+    let (mut names, mut point) = (std::collections::HashMap::new(), 0);
+    for (i, d) in nodes.iter().enumerate().filter(|(i, d)| *i != at && d.q != 0 && d.result == 0) {
+        if d.q == 3 {
+            point += 1;
+            if alike(&pos[i]) != alike(&pos[d.same as usize]) {
+                return Err(format!("position {i} is not {}: {:?} and {:?}", d.same, pos[i], pos[d.same as usize]));
+            }
+        } else if let Some(other) = names.insert(alike(&pos[i]), i) {
+            return Err(format!("position {i} is there as {other} already"));
+        }
+    }
+    Ok(point)
+}
+/// Everything of a position that counts for what comes after it.
+fn alike(p: &GPos) -> String {
+    let mut p = *p;
+    p.s[p.n_shot as usize..].fill(Default::default());
+    p.a[p.n_area as usize..].fill(Default::default());
+    for i in 0..p.respawn.len() {
+        if p.avail >> i & 1 != 0 {
+            p.respawn[i] = 0;
+        }
+    }
+    for f in &mut p.f {
+        if f.st == 0 {
+            f.st_end = 0;
+        }
+        f.pad = 0;
+    }
+    format!("{p:?}")
 }

@@ -8,7 +8,7 @@ use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lost};
-use victris_gpusearch::tree::{adds_up, list, NONE};
+use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, NONE};
 use victris_gpusearch::{cpu, Tables, CAPIN, LISTS, OUT};
 
 /// While it is set no answer of the GPU counts.
@@ -103,6 +103,18 @@ fn check(side: bool) {
         }
         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);
         assert!(worst[0] < 0.01 && worst[1] < 0.01, "{}: values off by up to {}, shares by {}", maps[m], worst[0], worst[1]);
+        // all ways to a position share it, by the names that the GPU gives them
+        for join in [1, 2, 0] {
+            f.joining(join);
+            f.plant(m, &e.new_match(5), &PvConfig::default()).unwrap();
+            f.run(12_000, None, 3, None).unwrap();
+            let (_, n, _) = f.told();
+            let (nodes, pos, acts, _) = f.chip.tree();
+            if join > 0 {
+                adds_up_joined(&nodes[..n], acts, 0).unwrap();
+                println!("{}: {} of {n} positions were there before", maps[m], once(&nodes[..n], &pos[..n], 0).unwrap());
+            }
+        }
         // The GPU falls silent in the middle of a search, with batches out that it goes on working on:
         // the search says so, and is of use again once they have ended, with none of them in its tree.
         let (s, cfg) = (e.new_match(9), PvConfig::default());

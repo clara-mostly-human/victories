@@ -10,8 +10,8 @@ use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::State;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, Lead, Lost, Not, Slow};
-use victris_gpusearch::tree::{adds_up, adds_up_joined};
-use victris_gpusearch::{GPos, Tables};
+use victris_gpusearch::tree::{adds_up, adds_up_joined, once};
+use victris_gpusearch::Tables;
 
 fn net(map: &str) -> PvNet {
     PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened()
@@ -207,17 +207,7 @@ fn the_ways_to_a_position_share_it() {
                     let at = f.root_at();
                     let (nodes, pos, acts, _) = f.chip.tree();
                     adds_up_joined(&nodes[..n], acts, at).unwrap_or_else(|why| panic!("{map} turn {turn}: {why}"));
-                    // each place that only points leads to a position that goes on alike, and no position is there twice
-                    let mut names = std::collections::HashMap::new();
-                    for i in (0..n).filter(|&i| i != at && nodes[i].q != 0 && nodes[i].result == 0) {
-                        if nodes[i].q == 3 {
-                            let same = nodes[i].same as usize;
-                            assert_eq!(alike(&pos[i]), alike(&pos[same]), "{map} turn {turn}: {i} is not {same}");
-                        } else {
-                            let other = names.insert(alike(&pos[i]), i);
-                            assert!(other.is_none(), "{map} turn {turn}: {i} is there as {other:?} already");
-                        }
-                    }
+                    once(&nodes[..n], &pos[..n], at).unwrap_or_else(|why| panic!("{map} turn {turn}: {why}"));
                     let old = s;
                     e.step(&mut s, &best);
                     if s.result.is_some() {
@@ -236,25 +226,6 @@ fn the_ways_to_a_position_share_it() {
         }
     });
 }
-/// Everything of a position that counts for what comes after it.
-fn alike(p: &GPos) -> String {
-    let mut p = *p;
-    p.s[p.n_shot as usize..].fill(Default::default());
-    p.a[p.n_area as usize..].fill(Default::default());
-    for i in 0..p.respawn.len() {
-        if p.avail >> i & 1 != 0 {
-            p.respawn[i] = 0;
-        }
-    }
-    for f in &mut p.f {
-        if f.st == 0 {
-            f.st_end = 0;
-        }
-        f.pad = 0;
-    }
-    format!("{p:?}")
-}
-
 /// How late a search may end: `alone` ms when GPUSEARCH_ALONE is set, for a machine that does nothing else (with
 /// `--test-threads=1`); else what one that also builds and plays matches can hold to, still less than waiting for the
 /// batches that are out would take.
