@@ -509,6 +509,10 @@ pub struct Playbook {
     /// more lines can be expected before the search ends (0, the default: everywhere). About 1 saves
     /// a sixth of the GPU's work for the same lines.
     pub tree_pv_flow_least: f32,
+    /// With `tree_pv_flow`: how many of the likely next positions are worked out ahead of each new one, before any line asks
+    /// for them (1, the default; 0 to 6). About half of them are never used, which costs lines where the GPU is the limit and
+    /// saves the lines a wait where the core is.
+    pub tree_pv_flow_ahead: u32,
     /// Fixed search size: stop after this many iterations instead of at `tree_ms` (still never
     /// past the time cap); 0: by time. For self-play: more games an hour, and the same game
     /// every time from the same seed.
@@ -753,6 +757,7 @@ impl Default for Playbook {
             tree_pv_flow_out: 2,
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
+            tree_pv_flow_ahead: 1,
             tree_iters: 0,
             engine_023: false,
             book: std::collections::HashMap::new(),
@@ -793,7 +798,7 @@ impl Playbook {
 
     /// The settings of `tree_pv_flow`.
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1114,6 +1119,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_least").and_then(Value::as_f64) {
             p.tree_pv_flow_least = (x as f32).clamp(0.0, 100.0);
+        }
+        if let Some(x) = v.get("tree_pv_flow_ahead").and_then(Value::as_u64) {
+            p.tree_pv_flow_ahead = x.min(6) as u32;
         }
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;

@@ -54,6 +54,7 @@ pub struct Ways {
     pub side: bool,
     pub out: u32,
     pub least: f32,
+    pub ahead: u32,
     pub join: u32,
     pub known: u32,
 }
@@ -247,6 +248,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
 fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
     seat.store.flow.least = ways.least;
+    seat.store.flow.ahead_of(ways.ahead);
     seat.store.flow.under_way(ways.waiting);
     seat.store.flow.joining(ways.join);
     if seat.store.flow.lost() {
