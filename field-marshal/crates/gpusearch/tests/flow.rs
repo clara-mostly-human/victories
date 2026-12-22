@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
+use victris_engine::pvsearch::{pick, Guide, Keep, PvConfig, Rng, Search, Told};
 use victris_engine::state::State;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Not, Slow, SLOTS};
@@ -523,4 +523,103 @@ fn a_clearing_that_is_given_up_changes_nothing() {
         adds_up(&tree.0[..nodes], tree.2, at).unwrap();
     }
     assert!(went_on >= if alone() { 10 } else { 3 }, "{went_on} of 10 searches went on");
+}
+
+/// A solver's word on the root while the search is under way: turns it rules out get no line more, those it adds are looked at,
+/// a deeper word opens turns again with the lines they had, a shallower one changes nothing, and it is gone with the next root.
+#[test]
+fn turns_a_solver_rules_out_get_no_more_lines() {
+    for (map, seed, me) in [("arena-21", 3, 0), ("columns-21", 11, 1), ("pillars-21", 5, 0)] {
+        let (e, net) = (Engine::shipped(map), net(map));
+        let how = FlowHow { most: 64, ..FlowHow::with_room(30_000) };
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
+        let cfg = PvConfig { lead_at: 256, corner: [2, 2], even_root: 0.05, ..PvConfig::default() };
+        // some turns into the game
+        let (mut s, mut rng) = (e.new_match(seed), Rng::new(seed as u64));
+        for _ in 0..12 {
+            let mut q = Search::new(&e, &net, PvConfig::default());
+            q.iterate(&s, 60);
+            let r = q.root();
+            e.step(&mut s, &[0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng)));
+        }
+        // (both free to act)
+        while !s.fighters.iter().all(|f| f.alive && f.state == victris_engine::state::FState::Idle) {
+            e.step(&mut s, &[RawTurn::IDLE; 2]);
+        }
+        assert!(s.result.is_none());
+        f.plant(0, &s, &cfg).unwrap();
+        let g = std::sync::Arc::new(Guide::new(1, 0, None));
+        f.guide = Some(g.clone());
+        let lead = Lead { e: &e, cfg: &cfg, root: &s };
+        let sound = |f: &mut Flow<Slow>, what: &str| {
+            let (told, nodes, waiting) = f.told();
+            assert!(told.bad == 0 && waiting == 0, "{map} {what}");
+            let at = f.root_at();
+            let tree = f.chip.tree();
+            adds_up(&tree.0[..nodes], tree.2, at).unwrap_or_else(|why| panic!("{map} {what}: {why}"));
+        };
+        assert_eq!(f.run(1000, None, 2, Some(&lead)), Ok(1000));
+        sound(&mut f, "before a word");
+        assert!(f.settled(0).is_none() && f.settled(1).is_none());
+        let (_, lists) = g.root(0).expect("the root's turns were shown");
+        let first = f.root();
+        assert!([0, 1].iter().all(|x| lists[*x].len() <= first[*x].len() && lists[*x].iter().zip(&first[*x]).all(|(a, b)| *a == b.0)));
+        // out: our most searched turn and every third one of ours, and all but two of theirs; one turn that is not in our list is added
+        let most = |l: &[(RawTurn, u32, f32)]| (0..l.len()).max_by_key(|i| l[*i].1).unwrap();
+        let (ours, theirs) = (most(&first[me]), most(&first[1 - me]));
+        let mut open = [vec![], vec![]];
+        open[me] = (0..lists[me].len()).map(|i| i != ours && i % 3 != 1).collect::<Vec<bool>>();
+        open[1 - me] = (0..lists[1 - me].len()).map(|i| i == theirs || i == (theirs + 1) % lists[1 - me].len()).collect();
+        let new = (0..21).flat_map(|x| (0..21).map(move |y| [x, y])).map(|t| RawTurn { attack: victris_engine::turn::AttackIn::Named { attack: 0, target: victris_engine::turn::TargetIn::Tile(t) }, ..RawTurn::IDLE }).find(|t| first[me].iter().all(|a| a.0 != *t)).unwrap();
+        let mut keep = [Keep::All, Keep::All];
+        keep[me] = Keep::Open(open[me].clone(), vec![new]);
+        keep[1 - me] = Keep::Open(open[1 - me].clone(), Vec::new());
+        g.tell(Told { node: 0, ticks: 4, keep, further: Vec::new() });
+        assert_eq!(f.run(1500, None, 2, Some(&lead)), Ok(1500));
+        sound(&mut f, "after a word");
+        let second = f.root();
+        for x in 0..2 {
+            for i in 0..open[x].len() {
+                assert!(open[x][i] || second[x][i].1 == first[x][i].1 && second[x][i].0 == first[x][i].0, "{map}: a turn ruled out went from {} lines to {}", first[x][i].1, second[x][i].1);
+            }
+        }
+        let settled = f.settled(me).expect("something was said");
+        assert!(settled.len() == second[me].len() && (0..open[me].len()).all(|i| settled[i] == open[me][i]));
+        let added = second[me].iter().position(|a| a.0 == new).expect("the added turn is in the list");
+        assert!(settled[added] && second[me][added].1 > 0, "{map}: the added turn has no lines");
+        // the solver is told that nothing goes there
+        let went = g.lines();
+        assert!((0..open[me].len()).all(|i| open[me][i] || went[me][i] == 0) && went[me].iter().sum::<u32>() > 0);
+        // lines earned: none where a turn is out
+        let earned = f.earned(&cfg);
+        assert!((0..open[me].len()).all(|i| open[me][i] || earned[me][i].1 == 0.0) && earned[me].iter().any(|a| a.1 > 0.0));
+        // a shallower word is not heard, a deeper one opens all but one again
+        let all = second[me].len();
+        let mut shallow = [Keep::All, Keep::All];
+        shallow[me] = Keep::Open(vec![true; all], Vec::new());
+        g.tell(Told { node: 0, ticks: 3, keep: shallow, further: Vec::new() });
+        assert_eq!(f.run(300, None, 2, Some(&lead)), Ok(300));
+        let third = f.root();
+        assert!((0..open[me].len()).all(|i| open[me][i] || third[me][i].1 == first[me][i].1), "{map}: a shallower word was heard");
+        let shut = (0..open[me].len()).find(|i| open[me][*i]).unwrap();
+        let mut deep = [Keep::All, Keep::All];
+        deep[me] = Keep::Open((0..all).map(|i| i != shut).collect(), Vec::new());
+        g.tell(Told { node: 0, ticks: 5, keep: deep, further: Vec::new() });
+        assert_eq!(f.run(1500, None, 2, Some(&lead)), Ok(1500));
+        sound(&mut f, "after a deeper word");
+        let last = f.root();
+        assert!(last[me][shut].1 == third[me][shut].1 && last[me][ours].1 > first[me][ours].1, "{map}: {} lines on the turn that was opened again, {} before", last[me][ours].1, first[me][ours].1);
+        assert!((0..open[1 - me].len()).all(|i| open[1 - me][i] || last[1 - me][i].1 == first[1 - me][i].1), "{map}: what was said of the other fighter is gone");
+        // the next root knows nothing of it
+        let pair = f.root().map(|l| l[most(&l)].0);
+        let mut next = s;
+        e.step(&mut next, &pair);
+        f.guide = None;
+        assert!(f.advance_to(&e, &s, &next, &cfg));
+        f.aim(&next, &cfg);
+        assert!(f.settled(0).is_none() && f.settled(1).is_none());
+        assert_eq!(f.run(500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: &next })), Ok(500));
+        sound(&mut f, "at the next root");
+        println!("{map}: {} of {} turns ruled out, {} lines on the added one", open[me].iter().filter(|o| !**o).count(), open[me].len(), second[me][added].1);
+    }
 }

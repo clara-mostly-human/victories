@@ -112,7 +112,8 @@ fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), 
         for x in 0..2 {
             let l = list(d, acts, x);
             let (n, w) = l.iter().fold((0u32, 0f64), |s, a| (s.0 + a.n, s.1 + a.w as f64));
-            let shares: f32 = l.iter().map(|a| a.prior).sum();
+            // (a turn a solver has ruled out has none: `pvsearch::NEVER`)
+            let shares: f32 = l.iter().map(|a| a.prior).filter(|p| i != at || *p != victris_engine::pvsearch::NEVER).sum();
             if n != d.n || (w * [1.0, -1.0][x] - d.w as f64).abs() > 0.01 + d.n as f64 * 1e-3 {
                 return Err(format!("position {i}: {} lines with {}, its turns have {n} with {w}", d.n, d.w));
             }

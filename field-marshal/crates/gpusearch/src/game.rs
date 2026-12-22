@@ -57,7 +57,7 @@ pub fn padded(net: &PvNet, h1: usize, h2: usize) -> PvNet {
     rows(l.vb, 1, to.vb, 1, 1);
     rows(l.tp, CLASSES, to.tp, CLASSES, net.h2);
     rows(l.pb, CLASSES, to.pb, CLASSES, 1);
-    PvNet { map: net.map.clone(), n_in: net.n_in, h1, h2, w }
+    PvNet { map: net.map.clone(), n_in: net.n_in, h1, h2, w, pack: Default::default(), first: Default::default() }
 }
 
 #[cfg(test)]

@@ -119,6 +119,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
             trackers[i].shot_origin = true;
         }
+        trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
@@ -469,6 +470,12 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
                         let Some(&(m, seed, swapped)) = jobs.get(j) else { break };
                         let books = if swapped { [b, Some(a)] } else { [Some(a), b] };
                         let g = play_with(&engines[m], seed, books);
+                        {
+                            let (ia, ib) = if swapped { (1, 0) } else { (0, 1) };
+                            let d = |k: usize| g.stats[k][..4].iter().map(|v| *v as i64).sum::<i64>();
+                            let r = match g.winner { None => 'D', Some(w) if w == ia => 'A', Some(_) => 'B' };
+                            println!("GAME {} {seed} {} {r} ticks {} dealt {} {} zone {} {} power {} {} health {} {}", engines[m].map.name, swapped as u8, g.ticks, d(ia), d(ib), g.stats[ia][4], g.stats[ib][4], g.stats[ia][8], g.stats[ib][8], g.stats[ia][9], g.stats[ib][9]);
+                        }
                         t.games += 1;
                         t.ticks += g.ticks as u64;
                         t.mismatches += g.mismatches;
