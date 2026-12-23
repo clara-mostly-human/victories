@@ -38,6 +38,14 @@ const END: i32 = 4;
 /// The ticks ahead for which it is worked out where they can be.
 const DEEP: usize = 12;
 
+/// A pad as a goal: its place, from which turn on something is on it, and by the turn we are there what that is worth: the hp, a turn later worth `FADE` of it, times
+/// how likely the other hasn't been there before.
+pub(crate) struct Pad {
+    pub place: usize,
+    pub full: usize,
+    pub worth: Vec<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
     Track,
@@ -104,12 +112,6 @@ impl Unseen<'_> {
         }
     }
 
-    /// The goals of exploring: a tile (its place), from which turn on it is one, and its hp.
-    fn goals(&self) -> Vec<(usize, usize, f32)> {
-        let looks = self.lookouts().into_iter().enumerate().map(|(a, hp)| (a, 1, hp));
-        self.pad_goals().into_iter().chain(looks).filter(|g| g.2 > 0.0).collect()
-    }
-
     /// By place, what looking out from there is worth.
     pub(crate) fn lookouts(&self) -> Vec<f32> {
         let t = self.t;
@@ -154,12 +156,20 @@ impl Unseen<'_> {
     }
 
     /// What the best round of the pads left is worth from pad `at` on, there in turn `k`: one after the other, each when it is full.
-    pub(crate) fn round(&self, pads: &[(usize, usize, f32)], had: u32, at: usize, k: usize, fades: &[f32], open: &dyn Fn(usize, usize) -> bool) -> f32 {
-        let (t, from) = (self.t, self.t.m.tiles[pads[at].0]);
-        pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, (a, full, hp))| {
-            let k = (k + t.facts.turns_to((from, 0), t.m.tile(t.m.tiles[*a]))).max(*full);
-            let Some(fade) = fades.get(k).filter(|_| open(*a, k)) else { return 0.0 };
-            hp * fade + self.round(pads, had | 1 << p, p, k, fades, open)
+    pub(crate) fn round(&self, pads: &[Pad], had: u32, at: usize, k: usize, open: &dyn Fn(usize, usize) -> bool) -> f32 {
+        let (t, from) = (self.t, self.t.m.tiles[pads[at].place]);
+        pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, pad)| {
+            let k = (k + t.facts.turns_to((from, 0), t.m.tile(t.m.tiles[pad.place]))).max(pad.full);
+            let Some(worth) = pad.worth.get(k).filter(|_| open(pad.place, k)) else { return 0.0 };
+            worth + self.round(pads, had | 1 << p, p, k, open)
+        }).fold(0.0, f32::max)
+    }
+
+    /// What the best round of the pads is worth, `turns` from where we stand to each place.
+    pub(crate) fn rounds(&self, pads: &[Pad], had: u32, turns: impl Fn(usize) -> usize, open: &dyn Fn(usize, usize) -> bool) -> f32 {
+        pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, pad)| {
+            let k = turns(pad.place).max(pad.full);
+            if k < 64 && open(pad.place, k) { pad.worth[k] + self.round(pads, had | 1 << p, p, k, open) } else { 0.0 }
         }).fold(0.0, f32::max)
     }
 
@@ -176,14 +186,14 @@ impl Unseen<'_> {
         let (t, me) = (self.t, self.me?);
         let (m, e) = (t.m, t.e);
         let plan = self.reasons()?.plan();
-        let (goals, found) = (if plan == Plan::Track { Vec::new() } else { self.goals() }, self.found());
+        let (looks, found) = (if plan == Plan::Track { Vec::new() } else { self.lookouts() }, self.found());
         let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
         let fade = |k: usize| fades.get(k).copied().unwrap_or(0.0);
         // (where the zone has closed by the time we are there is no goal)
         let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
         let far: Vec<i32> = m.tiles.iter().map(|a| chebyshev(m.tile(*a), e.map.center)).collect();
         let at = m.tile_at(me.0);
-        let pads: Vec<(usize, usize, f32)> = goals.iter().filter(|g| self.t.e.map.pads.iter().any(|p| m.place(m.tile_at(p.pos)) == g.0) && g.2 > LOOKOUT).copied().collect();
+        let pads = if plan == Plan::Track { Vec::new() } else { self.pad_goals() };
         Some((plan, std::array::from_fn(|g| {
             let (to, wait) = (m.alone(at, g), m.may(at, me.1, g)?);
             let after = &m.waits[wait];
@@ -202,11 +212,8 @@ impl Unseen<'_> {
                 }).fold(f32::MIN, f32::max);
                 [(goal - met).max(0.0), met]
             } else {
-                let goal = goals.iter().map(|(a, from, hp)| {
-                    let k = turns(*a).max(*from);
-                    let on = pads.iter().position(|p| p.0 == *a).map_or(0.0, |p| self.round(&pads, 1 << p, p, k, &fades, &|a, k| open(a, k)));
-                    if open(*a, k) { hp * fade(k) + on } else { 0.0 }
-                }).fold(0.0, f32::max);
+                let looks = looks.iter().enumerate().map(|(a, hp)| (a, hp, turns(a))).filter(|x| open(x.0, x.2)).map(|(_, hp, k)| hp * fade(k));
+                let goal = looks.fold(self.rounds(&pads, 0, turns, &open), f32::max);
                 [goal, met]
             })
         })))
@@ -225,8 +232,7 @@ impl Unseen<'_> {
         let (m, e) = (t.m, t.e);
         let (settled, risk, map) = (self.settled(worth)?, self.risk_hp()?, self.pads_and_zone()?);
         let plan = self.reasons()?.plan();
-        let (goals, found) = if plan == Plan::Track { (Vec::new(), self.found()) } else { (self.goals(), Vec::new()) };
-        let pads = self.pad_goals();
+        let (looks, found) = if plan == Plan::Track { (Vec::new(), self.found()) } else { (self.lookouts(), Vec::new()) };
         let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
         let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
         let far: Vec<i32> = m.tiles.iter().map(|a| chebyshev(m.tile(*a), e.map.center)).collect();
@@ -237,7 +243,7 @@ impl Unseen<'_> {
             let turns = |a: usize| 1 + t.facts.turns_to(then, m.tile(m.tiles[a]));
             let fade = |k: usize| fades.get(k).copied().unwrap_or(0.0);
             let nudge = (0..t.n).filter(|_| plan == Plan::Track).map(|a| (a, turns(a))).filter(|x| open(x.0, x.1)).map(|(a, k)| FIND * fade(k) * found[k.min(DEEP) - 1][a][0]);
-            let look = goals.iter().filter(|x| !pads.iter().any(|p| p.2 > 0.0 && p.0 == x.0)).map(|(a, _, hp)| (hp, *a, turns(*a))).filter(|x| open(x.1, x.2)).map(|(hp, _, k)| hp * fade(k));
+            let look = looks.iter().enumerate().map(|(a, hp)| (hp, a, turns(a))).filter(|x| open(x.1, x.2)).map(|(hp, _, k)| hp * fade(k));
             let [round, outside] = map[g]?;
             Some([settled[g]?, -risk[g]?, round, -outside, nudge.chain(look).fold(0.0, f32::max)])
         }))
@@ -248,25 +254,39 @@ impl Unseen<'_> {
     pub fn pads_and_zone(&self) -> Option<[Option<[f32; 2]>; GOS]> {
         let (t, me) = (self.t, self.nearly()?);
         let (m, e) = (t.m, t.e);
-        let pads: Vec<(usize, usize, f32)> = self.pad_goals().into_iter().filter(|p| p.2 > 0.0).collect();
-        let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
+        let pads = self.pad_goals();
         let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
         let far = |a: usize| chebyshev(m.tile(m.tiles[a]), e.map.center);
         let open = |a: usize, k: usize| k < 64 && far(a) <= radius[k];
         let at = m.tile_at(me.0);
         Some(std::array::from_fn(|g| {
             let then = (m.alone(at, g), m.may(at, me.1, g)?);
-            let round = pads.iter().enumerate().map(|(p, (a, full, hp))| {
-                let k = (1 + t.facts.turns_to(then, m.tile(m.tiles[*a]))).max(*full);
-                if open(*a, k) { hp * fades[k] + self.round(&pads, 1 << p, p, k, &fades, &open) } else { 0.0 }
-            });
-            Some([round.fold(0.0, f32::max), t.zone_from(self.tick, m.place(then.0), then.1)])
+            let round = self.rounds(&pads, 0, |a| 1 + t.facts.turns_to(then, m.tile(m.tiles[a])), &open);
+            Some([round, t.zone_from(self.tick, m.place(then.0), then.1)])
         }))
     }
 
-    pub(crate) fn pad_goals(&self) -> Vec<(usize, usize, f32)> {
+    /// The pads worth going to.
+    pub(crate) fn pad_goals(&self) -> Vec<Pad> {
         let t = self.t;
-        t.e.map.pads.iter().enumerate().map(|(p, d)| (t.m.place(t.m.tile_at(d.pos)), self.pads[p].max(1) as usize, self.pad_worth(p))).collect()
+        let all: Vec<(usize, usize, f32)> = t.e.map.pads.iter().enumerate().map(|(p, d)| (t.m.place(t.m.tile_at(d.pos)), self.pads[p].max(1) as usize, self.pad_worth(p))).collect();
+        // (each of the places they can be takes the first pad it comes to)
+        let mut there = self.them.clone();
+        let odds = self.their_odds();
+        let mut taken = vec![vec![0.0f32]; all.len()];
+        for k in 1..=DEEP {
+            there = t.step(&there, &odds);
+            for (taken, (place, full, _)) in taken.iter_mut().zip(&all) {
+                let row = &mut there.0[place * t.w..][..t.w];
+                let on = if *full <= k { row.iter_mut().map(std::mem::take).sum() } else { 0.0 };
+                taken.push(taken[k - 1] + on);
+            }
+        }
+        all.into_iter().zip(taken).filter(|p| p.0 .2 > 0.0).map(|((place, full, hp), taken)| {
+            // (from the last turn worked out on as fast as till then)
+            let left = |k: usize| if k <= DEEP { 1.0 - taken[k] } else { (1.0 - taken[DEEP]).max(0.0).powf(k as f32 / DEEP as f32) };
+            Pad { place, full, worth: (0..64).map(|k| hp * FADE.powi(k) * left(k as usize).clamp(0.0, 1.0)).collect() }
+        }).collect()
     }
 }
 

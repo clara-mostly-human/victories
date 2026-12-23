@@ -9,7 +9,7 @@ use crate::movemap::dangers::Threat;
 use crate::geom::{chebyshev, P};
 use crate::movemap::{bit, GOS};
 use crate::openings::There;
-use crate::seek::{Plan, FADE, FIND, SPENT};
+use crate::seek::{Pad, Plan, FADE, FIND, SPENT};
 use crate::setupbook::{Waits, ANY};
 use crate::setuppack::Pack;
 use crate::state::State;
@@ -41,8 +41,8 @@ struct Goals {
     found: Vec<Vec<[f32; 2]>>,
     /// what finding it is worth by itself
     find: f32,
-    /// the pads worth going to: place, turns until it is full, hp; and which of them our feet can reach in the turns looked at (by bit in `Feet`)
-    pads: Vec<(usize, usize, f32)>,
+    /// the pads worth going to, and which of them our feet can reach in the turns looked at (by bit in `Feet`)
+    pads: Vec<Pad>,
     near: Vec<usize>,
     /// by place, what looking out from there is worth
     looks: Vec<f32>,
@@ -105,8 +105,8 @@ impl Unseen<'_> {
     fn to_reach(&self, deep: usize) -> Option<Goals> {
         let (t, at) = (self.t, self.nearly()?);
         let plan = self.reasons()?.plan();
-        let pads: Vec<(usize, usize, f32)> = self.pad_goals().into_iter().filter(|p| p.2 > 0.0).collect();
-        let turns = |p: usize| t.facts.turns_to((t.m.tile_at(at.0), at.1), t.m.tile(t.m.tiles[pads[p].0])).max(pads[p].1);
+        let pads = self.pad_goals();
+        let turns = |p: usize| t.facts.turns_to((t.m.tile_at(at.0), at.1), t.m.tile(t.m.tiles[pads[p].place])).max(pads[p].full);
         let mut near: Vec<usize> = (0..pads.len()).filter(|p| turns(*p) <= deep).collect();
         near.sort_by_key(|p| turns(*p));
         near.truncate(PADS);
@@ -129,9 +129,9 @@ impl Ways<'_, '_> {
         let Some(g) = &self.goals else { return (0.0, 0) };
         let (mut sum, mut had) = (self.met(g, k, before.map_or(0.0, |b| g.found[k - 1][b][0]), at, dash), had);
         for (b, p) in g.near.iter().enumerate() {
-            let (place, full, hp) = g.pads[*p];
-            if place == at && full <= k + 1 && had >> b & 1 == 0 {
-                (sum, had) = (sum + hp * g.fades[k + 1], had | 1 << b);
+            let pad = &g.pads[*p];
+            if pad.place == at && pad.full <= k + 1 && had >> b & 1 == 0 {
+                (sum, had) = (sum + pad.worth[k + 1], had | 1 << b);
             }
         }
         (sum, had)
@@ -161,12 +161,8 @@ impl Ways<'_, '_> {
             open(a, k).then(|| self.met(g, (k - 1).min(62), g.found[last][at][0], a, dash - (k - 1 - last) as i32))
         }).fold(stays, f32::max);
         let had: u32 = g.near.iter().enumerate().filter(|x| had >> x.0 & 1 != 0).map(|x| 1 << x.1).sum();
-        let round = g.pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, (a, full, hp))| {
-            let k = turns(*a).max(*full);
-            if open(*a, k) { hp * g.fades[k] + self.u.round(&g.pads, had | 1 << p, p, k, &g.fades, &open) } else { 0.0 }
-        });
         let look = g.looks.iter().enumerate().map(|(a, hp)| (a, hp, turns(a))).filter(|x| open(x.0, x.2)).map(|(_, hp, k)| hp * g.fades[k]);
-        goes + round.chain(look).fold(0.0, f32::max)
+        goes + look.fold(self.u.rounds(&g.pads, had, turns, &open), f32::max)
     }
 
     /// The price without the setups of standing so after turn `k`.

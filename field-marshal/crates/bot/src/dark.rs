@@ -341,6 +341,10 @@ pub fn seen_closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, u32
 /// The first turn of the best setup that is on for us, if one is: one of its turns by the shares it was solved with (`dice`: evenly from 0 to 1).
 pub fn taken(t: &Tracker, pb: &Playbook, s: &State, dice: f64) -> Option<RawTurn> {
     let packs = setups(&t.engine.map.name).filter(|_| !pb.take_open.is_empty())?.get()?;
+    // (the lists know nothing of what is in the air: with a frost under it, it walked back in)
+    if s.projectiles().iter().any(|p| p.owner as usize != t.me) || s.areas().iter().any(|a| a.owner as usize != t.me) {
+        return None;
+    }
     let (pack, on) = packs.iter().filter_map(|p| p.on(s, t.me).map(|on| (p, on))).max_by(|a, b| a.0.win(a.1).net.total_cmp(&b.0.win(b.1).net))?;
     let turns = pack.turns(on);
     let mut left = dice as f32 * turns.iter().map(|t| t.0).sum::<f32>();
