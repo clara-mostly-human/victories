@@ -10,7 +10,7 @@
 
 use marshal::arena::play;
 use marshal::gpuflow::{wait, COUNTS, SILENT, STAND_IN, STORES};
-use marshal::policy::{pv_forget, pv_kept, Playbook, PV_GUESS_STATS};
+use marshal::policy::{pv_forget, pv_kept, Playbook, PV_GUESS_STATS, PV_MIX_STATS};
 use serde_json::json;
 use std::sync::atomic::Ordering::Relaxed;
 use victris_engine::Engine;
@@ -87,6 +87,17 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
         let searches = counts()[0] - before[0];
         println!("every tick, {map}: {} ticks, {searches} searches", g.ticks);
         assert!(g.mismatches == 0 && counts()[4] == before[4] && searches as i32 > 2 * g.ticks, "{map}: not every tick was decided by this search");
+    }
+
+    // the last choice as a game (`tree_pv_mix`): turns are drawn in sight, by this search, and the engine takes them all; without the setting none is
+    assert_eq!(PV_MIX_STATS[0].load(Relaxed), 0);
+    let mix = Playbook { tree_pv_mix: 0.3, tree_pv_mix_gain: 0.01, ..own };
+    for (map, seed) in [("columns-21", 17), ("pillars-21", 18)] {
+        let before = (counts(), [0, 1].map(|i| PV_MIX_STATS[i].load(Relaxed)));
+        let g = play(&Engine::shipped(map), seed, [&mix, &mix]);
+        let [drawn, other] = [0, 1].map(|i| PV_MIX_STATS[i].load(Relaxed) - before.1[i]);
+        println!("mixed, {map}: {} ticks, {drawn} turns drawn, {other} of them not the most visited one", g.ticks);
+        assert!(g.mismatches == 0 && counts()[4] == before.0[4] && counts()[0] > before.0[0] && drawn > 0, "{map}: no turn was drawn by this search");
     }
     pv_forget();
     assert_eq!(pv_kept(), (0, 0));

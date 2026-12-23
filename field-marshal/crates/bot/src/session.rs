@@ -428,11 +428,15 @@ impl Session {
             };
             let base = self.cfg.playbooks.pick(&opponent).clone();
             let assigned = self.cfg.strategist.as_mut().and_then(|s| s.assign(&info, &base.name));
-            let playbook = match assigned {
+            let mut playbook = match assigned {
                 Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
                 None => base,
             }
             .on_map(&map);
+            // (the match's own seed is told to both sides, so a drawn turn needs dice the other can't know)
+            if playbook.tree_pv_mix > 0.0 {
+                playbook.tree_pv_wander_seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), &id);
+            }
             let tracker = match Tracker::new(msg) {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;

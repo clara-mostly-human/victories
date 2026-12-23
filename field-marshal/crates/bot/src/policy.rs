@@ -2245,6 +2245,9 @@ pub fn pv_known(t: &Tracker, pb: &Playbook, s: &State) -> Option<victris_engine:
     }
 }
 
+/// With `tree_pv_mix`: turns that were drawn, and of those the ones that sent another turn than the most visited one.
+pub static PV_MIX_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// How good the guesses at the hidden opponent were, summed over an arena run: hidden ticks
 /// decided over guesses; the weight (in millionths) the guesses gave the tile the opponent
 /// really stood on; ticks the likeliest guess was that tile; ticks it was within one tile of
@@ -3786,6 +3789,8 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
     let me = t.me;
     let (mut turn, _, mut q) = root[me].iter().max_by_key(|a| a.1).copied()?;
     if let Some(i) = mixed.filter(|m| m.shares.len() > 1).and_then(|m| m.draw(PvDice::new(t.seed, s.tick, pb, me, 0x6d69_7874_7572_6e73).next() as f32)) {
+        PV_MIX_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PV_MIX_STATS[1].fetch_add((root[me][i].0 != turn) as u64, std::sync::atomic::Ordering::Relaxed);
         (turn, q) = (root[me][i].0, root[me][i].2);
     }
     if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
