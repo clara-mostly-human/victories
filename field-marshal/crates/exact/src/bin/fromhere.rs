@@ -64,7 +64,10 @@ fn play(l: &Layers, net: &PvNet, s: &State, x: usize, both: bool, ticks: usize, 
         search.iterate(&s, lines);
         let mut turns = [search.best(0), search.best(1)];
         if !both {
-            let played = l.turn(&s, x, secs, 1);
+            // (one after the other, so that a run takes one core and the solver has its time)
+            let (exact, took) = l.judge(&s, x, secs, 1);
+            let (found, ahead) = l.ahead(&s, x, 1);
+            let played = found.map(|f| l.join(&s, x, f, exact.as_ref(), [ahead, took]));
             turns[x] = played.as_ref().map_or(RawTurn::IDLE, |p| p.turn);
             if let Some(said) = said.as_mut() {
                 said.push(played.map_or(Value::Null, |p| l.record(&s, x, &p)));

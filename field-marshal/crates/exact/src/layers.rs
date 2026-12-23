@@ -15,13 +15,13 @@ use victris_engine::state::{Area, State};
 use victris_engine::tactics::{attack_of, played, settle, turn, Turn};
 use victris_engine::{Engine, RawTurn};
 
-/// The ticks the exact solver looks ahead; with a frost on us, or ours on them, as many as it takes to go off.
+/// The ticks the exact solver looks ahead, unless told otherwise (`solver`).
 const EXACT: u32 = 3;
 /// How far from the edge of our frost the other counts as near it, in tiles.
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 14] = ["unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 15] = ["solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -33,6 +33,8 @@ pub struct Layers {
     saves: [f32; 2],
     /// an attack the solver leaves out because it can't matter within its ticks (a frost goes off after them) gives up what the move alone does
     unlisted: bool,
+    /// the ticks the exact solver looks ahead (`EXACT`), with a frost near as many as it takes to go off
+    solver: u32,
 }
 
 /// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
@@ -108,7 +110,7 @@ impl Layers {
         o.icy = icy.map(|b| Icy::read(c.m, b)).transpose()?;
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, saves: [0.0; 2], unlisted: true };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, saves: [0.0; 2], unlisted: true, solver: EXACT };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -135,6 +137,7 @@ impl Layers {
             "answer" => o.answer = [v[0], v[1]],
             "struck" => o.strikes_ahead = v[0] != 0.0,
             "blast" => o.later_frosts = Some(v[0]).filter(|x| *x >= 0.0),
+            "solver" => self.solver = v[0] as u32,
             "unlisted" => self.unlisted = v[0] != 0.0,
             "saves" => self.saves = [v[0], v[1]],
             "deep" => o.deep = v[0] as usize,
@@ -157,8 +160,8 @@ impl Layers {
     pub fn judge(&self, s: &State, x: usize, secs: f64, threads: usize) -> (Option<Judged>, f64) {
         let t0 = Instant::now();
         let ask = |s: &State, ticks: u32| self.exact.ask(s, x, &Ask { ticks, secs: secs - t0.elapsed().as_secs_f64(), threads, attacks: true, ..Default::default() });
-        let (mut found, mut deep) = (ask(s, EXACT), EXACT);
-        if let Some(ticks) = self.frost(s, x).filter(|t| *t > EXACT) {
+        let (mut found, mut deep) = (ask(s, self.solver), self.solver);
+        if let Some(ticks) = self.frost(s, x).filter(|t| *t > self.solver) {
             // (only when it got through in time)
             let whole = |a: &Answer| a.attacks.iter().flatten().flatten().all(|r| r.exact);
             if let Some(more) = ask(s, ticks).filter(whole) {
