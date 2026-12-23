@@ -199,6 +199,7 @@ static id<MTLBuffer> told_of(VLast* g, int slot, uint32_t n) {
 static uint32_t told(VLast* g, int slot, uint32_t n) { return is_told(n) ? *(const uint32_t*)((const char*)told_of(g, slot, n).contents + (n & 0xFFFF)) : n; }
 
 // `entries`: the kernels' names, in the order they run, with commas between
+static NSMutableArray* twins;
 void* vlast_open(const char* src, const char* entries, char* err, size_t errlen) {
     static NSArray<id<MTLComputePipelineState>>* kept = nil;
     static id<MTLDevice> dev = nil;
@@ -253,6 +254,24 @@ void* vlast_open(const char* src, const char* entries, char* err, size_t errlen)
                     [all addObject:pso];
                 }
                 kept = all;
+                // (VLAST_TWIN=FILE:KERNEL%,KERNEL%: those as that source has them too, to run beside the real ones: `one_by_one`)
+                const char* two = getenv("VLAST_TWIN");
+                if (two) {
+                    NSString* t = [NSString stringWithUTF8String:two];
+                    NSRange cut = [t rangeOfString:@":" options:NSBackwardsSearch];
+                    opts.preprocessorMacros = @{@"TP" : @8, @"WAVE" : @1};
+                    id<MTLLibrary> lib4 = [dev newLibraryWithSource:[NSString stringWithContentsOfFile:[t substringToIndex:cut.location] encoding:NSUTF8StringEncoding error:&e] options:opts error:&e];
+                    if (!lib4) {
+                        put_err(err, errlen, e ? [e description] : @"compile failed");
+                        return NULL;
+                    }
+                    NSArray* names = [[t substringFromIndex:cut.location + 1] componentsSeparatedByString:@","];
+                    twins = [NSMutableArray new];
+                    for (NSString* name in [[NSString stringWithUTF8String:entries] componentsSeparatedByString:@","]) {
+                        id pso = [names containsObject:name] ? [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:[name substringToIndex:name.length - 1]] error:&e] : nil;
+                        [twins addObject:pso ? pso : (id)[NSNull null]];
+                    }
+                }
             }
         }
         VLast* g = [VLast new];
@@ -443,20 +462,44 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
         }
         dump(g, slot, at, which, n);
         take(g, slot, at, what + 2 * k, runs - k, 9, 27);
-        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
-        id<MTLComputePipelineState> pso = g->psos[which];
-        [enc setComputePipelineState:pso];
-        if (is_told(n)) {
-            [enc dispatchThreadgroupsWithIndirectBuffer:told_of(g, slot, n) indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
-            [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        // (a twin: the real one, the twin, the real one again, all on the same; and is what they leave at places 8 and 9 the same?)
+        const int two = twins && twins[which] != [NSNull null];
+        double took[3] = {0};
+        void* left[2] = {0};
+        size_t many[2] = {0};
+        id<MTLCommandBuffer> cb = nil;
+        for (int t = two ? 0 : 2; t < 3; t++) {
+            cb = [g.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
+            id<MTLComputePipelineState> pso = t == 1 ? twins[which] : g->psos[which];
+            [enc setComputePipelineState:pso];
+            if (is_told(n)) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:told_of(g, slot, n) indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
+                [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            took[t] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            if (!two || t == 0) continue;
+            for (int k = 0; k < 2; k++) {
+                if (t == 1) {
+                    many[k] = MIN(at[8 + k].length, (size_t)told(g, slot, n) * (k ? 128 : 32));
+                    left[k] = malloc(many[k]);
+                    memcpy(left[k], at[8 + k].contents, many[k]);
+                } else {
+                    unsigned other = 0;
+                    const uint32_t *a = left[k], *b = at[8 + k].contents;
+                    for (size_t i = 0; i < many[k] / 4; i++) other += a[i] != b[i];
+                    free(left[k]);
+                    if (k == 0) fprintf(stderr, "TWIN %u %u %u %.4f %.4f %u", which, *(const uint32_t*)at[25].contents, told(g, slot, n), took[1], took[2], other);
+                    else fprintf(stderr, " %u\n", other);
+                }
+            }
         }
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
         prof_ms[which % NKERNELS] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         prof_runs[which % NKERNELS]++;
         prof_items[which % NKERNELS] += told(g, slot, n);
@@ -464,6 +507,10 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
         static int each = -2;
         if (each == -2) each = getenv("VLAST_EACH") ? atoi(getenv("VLAST_EACH")) : -1;
         if ((int)which == each) fprintf(stderr, "EACH %u %.3f\n", told(g, slot, n), (cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
+        // (VLAST_RUNS: every run of each, with the layer it is of)
+        static int runs_too = -1;
+        if (runs_too < 0) runs_too = getenv("VLAST_RUNS") != NULL;
+        if (runs_too) fprintf(stderr, "RUN %u %u %u %.4f\n", which, *(const uint32_t*)at[25].contents, told(g, slot, n), (cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
         g->pending[slot] = cb;
     }
     // (so far, now and then: of a run that is stopped there is no end)
@@ -571,7 +618,7 @@ int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
         if (prof > 0 && ++nth % prof == 0) {
             for (int s = 0; s < NSLOTS; s++) if (g->pending[s]) [g->pending[s] waitUntilCompleted];
             static int alone = -1;
-            if (alone < 0) alone = getenv("VLAST_ALONE") || getenv("VLAST_DUMP") || getenv("VLAST_TAKE") || getenv("VLAST_EACH");
+            if (alone < 0) alone = getenv("VLAST_ALONE") || getenv("VLAST_DUMP") || getenv("VLAST_TAKE") || getenv("VLAST_EACH") || getenv("VLAST_RUNS") || getenv("VLAST_TWIN");
             return (alone ? one_by_one : by_clock)(p, slot, what, runs);
         }
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];

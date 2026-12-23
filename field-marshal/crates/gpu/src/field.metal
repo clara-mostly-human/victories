@@ -120,12 +120,21 @@ template <typename P> inline int fl_on(P p, device const Chance* fields, int k, 
     if (off > FW / 2) return TWICE;
     return fields[at + of.off[k] + (v.y + b) * (2 * b + 1) + v.x + b];
 }
-// A plan of a position that may get a better one at the same moment: as it is now, for all lanes the same. `floor`: what is known of that
-// position, as a worth to the side; what comes back is what this plan is good for.
-inline WvPlan fl_seen(device const WvPlan& p, device const Chance* fields, thread float& floor) {
-    WvPlan is = p;
+// The plan of position `n`, that may get a better one at the same moment: as it is now, for all lanes the same. `floor`: what is known of that
+// position, as a worth to the side; what comes back is what this plan is good for. What another group writes in the same pass is not seen in
+// the order it was written in: a place can be there before the chances in it, or a better floor before its place. So nothing is taken from
+// a plan that has its place since the pass began (it is looked at again in the next one), and one that stands still is good for the first floor.
+inline WvPlan fl_seen(device const Chance* fields, device const WvNode& q, uint n, int z, uint fresh, thread float& floor) {
+    WvPlan is = ((device const WvPlan*)fields)[2 * n + z];
     is.at = simd_broadcast_first(is.at);
-    if (is.at != 0) floor = min(floor, fl_told(fields, is.at).floor);
+    if (is.at >= fresh) {
+        is.at = 0;
+        floor = -INFINITY;
+    } else if (is.at != 0) {
+        floor = min(floor, fl_told(fields, is.at).floor);
+    } else if ((is.flags & 1) == 0) {
+        floor = min(floor, z == 0 ? q.first : -(q.first + q.wide));
+    }
     return is;
 }
 // Room for a plan of `d` ticks that go so far (`far`: as `WvTold` has it), and all that is told of it but the chances. `mine`: what this
@@ -188,6 +197,70 @@ inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device Chance* field
     device const WvPlan& p = fl_plan(fields, o.child, z);
     const int is = fl_on<device const WvPlan&>(p, fields, k - 1, v);
     return is == 0 ? 0 : with_power(is, hurt && (p.flags & 2) != 0);
+}
+// The same for one cell and many tiles: what does not hang on the tile, read once.
+struct WvLooks {
+    uint kind;          // 0 nowhere; 1 stays; 2 on any of the tiles around; 3 anywhere; 4 a last tick; 5 a plan that stands still; 6 one with chances
+    uint at, far;       // where the numbers are, and how far off it can be
+    int pic;
+    bool more;          // (its hits count for one and a half)
+    ushort off[8];
+};
+inline void wv_looks(thread WvLooks& l, WvCell o, int z, int d, device Chance* fields, device const WvHead& h) {
+    const bool hurt = ((o.moved >> (17 - z)) & 1) != 0;
+    l.more = hurt;
+    l.at = l.far = 0;
+    l.pic = (int)(o.where >> 16) & 7;
+    if (o.child == NONE) {
+        l.kind = (o.where >> 25) & 1 ? 1 : (o.where >> 24) & 1 ? 2 : 0;
+        return;
+    }
+    if (o.child >= LATER) {
+        l.kind = 3;
+        return;
+    }
+    if (d == 1) {
+        l.kind = 4;
+        l.at = (uint)(2 * (h.nmax - 1 - o.child) + z) * LT;
+        l.more = hurt && (((device const uchar*)(fields + h.lasts_at))[(ulong)l.at + LFLAGS] & 2) != 0;
+        return;
+    }
+    device const WvPlan& p = fl_plan(fields, o.child, z);
+    l.more = hurt && (p.flags & 2) != 0;
+    l.at = p.at;
+    if (l.at == 0) {
+        l.kind = 5;
+        l.at = o.child;
+        l.far = p.far;
+        return;
+    }
+    l.kind = 6;
+    device const WvTold& of = fl_told(fields, l.at);
+    l.far = of.far;
+    for (int k = 0; k < d; k++) l.off[k] = of.off[k];
+}
+inline int wv_chance(thread const WvLooks& l, int z, int k, int d, int2 v, device Chance* fields, device const WvHead& h) {
+    if (k > d || l.kind == 0) return 0;
+    if (l.kind == 3) return TWICE;
+    if (l.kind <= 2) return all(abs(v) <= (int)l.kind - 1) ? (l.more ? TWICE : ONCE) : 0;
+    const int off = max(abs(v.x), abs(v.y));
+    if (l.kind == 4) {
+        if (off > LW / 2) return 0;
+        v = turned(l.pic, v.x, v.y);
+        const int is = ((device const uchar*)(fields + h.lasts_at))[(ulong)l.at + (v.y + LW / 2) * LW + v.x + LW / 2];
+        return is == 0 ? 0 : with_power(is * 257, l.more);
+    }
+    const int far = (l.far >> (4 * (k - 1))) & 15;
+    if (l.kind == 5) {
+        if (off > far && off != 0) return 0;
+        const int is = fl_on<device const WvPlan&>(fl_plan(fields, l.at, z), fields, k - 1, turned(l.pic, v.x, v.y));
+        return is == 0 ? 0 : with_power(is, l.more);
+    }
+    if (off > far && far != 15) return 0;
+    if (off > FW / 2) return TWICE;
+    v = turned(l.pic, v.x, v.y);
+    const int b = min(far, FW / 2), is = fields[l.at + l.off[k - 1] + (v.y + b) * (2 * b + 1) + v.x + b];
+    return is == 0 ? 0 : with_power(is, l.more);
 }
 // how likely it dashes in tick `k`
 inline int wv_dashes(WvCell o, int z, int k, int d, device Chance* fields, device const WvHead& h) {
@@ -378,7 +451,9 @@ kernel void wave_row(constant GWin* wins [[buffer(21)]], constant uint& r [[buff
         device atomic_uint* ex = extras + q.xat[1 - z];
         for (uint k = lane; k < q.nx[1 - z]; k += 32) atomic_fetch_and_explicit(ex + k, ~(XNEED | XFULL | XREST | XUSED), memory_order_relaxed);
         if (lane != 0) continue;
-        const uint few = q.few[1 - z], nt = q.nt[1 - z], n = gun >= 0 && nt > few ? (nt - few + 31) / 32 : 0;
+        // (a new mix that does not do as it is: no need to know what else speaks against it)
+        const bool idle = aims[place * 2 + z].least == -INFINITY;
+        const uint few = q.few[1 - z], nt = q.nt[1 - z], n = gun >= 0 && nt > few && !idle ? (nt - few + 31) / 32 : 0;
         const uint at = n == 0 ? 0 : atomic_fetch_add_explicit((device atomic_uint*)&h.jobs[0], n, memory_order_relaxed);
         if (at + n > h.jmax) atomic_fetch_or_explicit(&h.full, 256, memory_order_relaxed);
         for (uint k = 0; k < n && at + k < h.jmax; k++) jobs[at + k] = WvJob{at + n > h.jmax ? 0xFFFFFFFF : place * 2 + z, k, INFINITY, INFINITY, 0, 0, 0, 0};
@@ -553,6 +628,8 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                 if (w.y <= top.y || (e >= 0 && w.y - w.x > wv_eps(h, r))) continue;
                 tried++;
                 int hurt = 0;
+                WvLooks looks;
+                wv_looks(looks, a, z, (int)r - 1, fields, h);
                 for (int j = 0; j < mine.ticks && hurt < TWICE; j++) {
                     if (mine.lost == j + 1) hurt = TWICE;
                     const int m = e >= 0 && j < ways[k].ticks ? ways[k].n[j] : 0;
@@ -564,7 +641,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                         }
                         bool paid = false;
                         for (int y2 = 0; y2 < m; y2++) paid = paid || all(on == ways[k].on[j][y2]);
-                        if (!paid) hurt += wv_chance(a, z, j, (int)r - 1, int2(on) - me, fields, h);
+                        if (!paid) hurt += wv_chance(looks, z, j, (int)r - 1, int2(on) - me, fields, h);
                     }
                     if (j == 0 && hurt > 0) break;
                 }
@@ -750,6 +827,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             atomic_store_explicit(ex + to++, (few + lane + 32 * (32 * b + ctz(v))) | (q.now & 255) << XWAVE | XNEED, memory_order_relaxed);
         }
         likely = simd_min(likely);
+        if (goal == -INFINITY && q.nt[1 - z] > few) least = -INFINITY;
         if (lane == 0) {
             q.nx[1 - z] = most;
             device WvAims& a = aims[place * 2 + z];

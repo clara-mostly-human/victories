@@ -345,6 +345,7 @@ struct Head {
     heap: u32,
     heap_max: u32,
     odd: u32,
+    fresh: u32,
 }
 /// A list of turns the GPU can look up: by `Lack::key`.
 #[repr(C)]
@@ -769,6 +770,13 @@ impl LastGpu {
         let h = self.buf_of::<Head>(0, HEAD, 1)[0];
         let at = 2 * h.lasts_at as usize + 2 * (h.nmax - 1 - i) as usize * LAST;
         [0, LAST].map(|k| self.buf_of::<u8>(0, V_FIELDS, at + 2 * LAST)[at + k..at + k + 121].iter().map(|p| *p as u16 * 257).collect())
+    }
+    /// How many ticks a position (not one of the first) has to go.
+    pub fn wave_ticks(&self, i: u32) -> u32 {
+        self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize].news[5]
+    }
+    pub fn wave_there(&self) -> u32 {
+        self.buf_of::<Head>(0, HEAD, 1)[0].nodes
     }
     pub fn wave_state(&self, i: u32) -> WvState {
         self.buf_of::<WvState>(0, V_STATES, i as usize + 1)[i as usize]

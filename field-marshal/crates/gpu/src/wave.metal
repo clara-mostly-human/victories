@@ -184,6 +184,7 @@ struct WvHead {
     atomic_uint heap;       // room for chances of plans (`fl_room`): given out, and in all
     uint heap_max;
     atomic_uint odd;        // mixes that came out as no numbers at all (nothing is taken from those)
+    uint fresh;             // `heap` before `wave_lift`: plans from there on are being written in it (`fl_seen`)
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;

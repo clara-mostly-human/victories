@@ -9072,7 +9072,13 @@ fn main() {
                 // (--shelf FILE: what is known of positions already, and where all that is found out goes)
                 let mut shelf = opt("--shelf").map(|p| marshal::mill::shelf::Shelf::open(&p).expect("the shelf"));
                 let mut hints = Default::default();
-                for d in (num("--wave-from", max as f64) as u32).max(2)..=max {
+                // (WAVE_AGAIN=N: the last depth N times more, each from what the one before came to: what the best of guesses would do)
+                let again: u32 = std::env::var("WAVE_AGAIN").map_or(0, |v| v.parse().unwrap());
+                for d in (num("--wave-from", max as f64) as u32).max(2)..=max + again {
+                    if again > 0 {
+                        std::env::set_var("WAVE_ROSY", if d > max { "7" } else { "1" });
+                    }
+                    let d = d.min(max);
                     match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut()) {
                         Ok((v, went)) => {
                             eprintln!("{d} ticks: {went:?}");

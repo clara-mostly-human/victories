@@ -161,7 +161,7 @@ inline void wv_hint(thread Ctx& c, thread const Win& W, uint id, int d, device c
     if (h.hints_mask == 0 || q.nt[0] == 0 || q.nt[1] == 0 || q.made != 0) return;
     WLook l;
     wv_load(c, s);
-    look(c, W, d - 1, l);
+    look(c, W, h.rosy == 7 ? d : d - 1, l);      // (7: from a solve of as many ticks, to see what the best of guesses would do)
     int pic;
     const Hsh k = win_key(c, W, s.x, l, pic);
     if (c.flags != 0) return;

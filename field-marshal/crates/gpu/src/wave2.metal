@@ -218,7 +218,7 @@ inline void kin_lift(thread const Ctx& c, uint id, int d, device const WvState* 
         // (and the plan, as this one's picture has it)
         float floor = simd_broadcast_first(z == 0 ? v.x : -v.y);
         const float held = floor;
-        const WvPlan from = fl_seen(fl_plan(fields, by[z], z), fields, floor);
+        const WvPlan from = fl_seen(fields, nodes[by[z]], by[z], z, h.fresh, floor);
         device WvPlan& plan = fl_plan(fields, id, z);
         if (simd_all((plan.flags & 1) != 0)) continue;
         uint far = 0;
@@ -278,13 +278,33 @@ inline int2 veil_tile(int2 v, VeilWay w) {
     }
     return v;
 }
+// Has fighter `i` power in the same of the next `d` ticks in both, and can it come to more in the same way?
+inline bool same_power(device const WvState& s, device const WvState& o, int i, int k, int d) {
+    device const WvF& a = s.f[i];
+    device const WvF& b = o.f[k];
+    const int p = a.power == -32768 ? -1 : a.power - s.tick, t = b.power == -32768 ? -1 : b.power - o.tick;
+    if (p > d && t > d) return true;
+    bool same = p == t && a.px == b.px && a.py == b.py && a.step == b.step && a.dash == b.dash && s.pads == o.pads;
+    for (int j = 0; j < NPADS && same; j++) same = max(s.respawn[j] - s.tick, 0) == max(o.respawn[j] - o.tick, 0);
+    return same;
+}
+// Is what `on`, the plan of `plan` for side `z`, says of hits by the other to count for one and a half in `s`? The key of the one without shots says
+// nothing of the other's power if nothing it can do now hits; then the others with shots in the air that rest on it need not have the same.
+inline bool veil_more(thread const Ctx& c, device const WvState& s, device const WvNode& q, uint plan, uint flags, int z, int d, device const WvState* states, device Chance* fields) {
+    const int e = z == 0 ? 1 - s.x : s.x;
+    if (!gets_power(c, s, e, d)) return false;
+    if ((flags & 2) != 0) return true;
+    if (plan == q.base || (fl_plan(fields, q.base, z).flags & 2) == 0) return false;
+    device const WvState& o = states[plan];
+    return !same_power(s, o, e, z == 0 ? 1 - o.x : o.x, d);
+}
 // What the shots of the other side can take from side `z` at most, if it does what is behind the floor of `plan`, with `d` ticks to go.
 inline float veil_cost(thread const Ctx& c, thread const Win& W, device const WvState& s, device const WvNode& q, uint plan, thread const WvPlan& on, int z, int d, device const WvState* states,
                        device const WvNode* nodes, device Chance* fields, device const WvHead& h, uint lane, thread float& slowed) {
     const int i = z == 0 ? s.x : 1 - s.x;
     const VeilWay way = veil_way(q.veil, plan, states, nodes);
     const int2 me = int2(s.f[i].px, s.f[i].py);
-    const bool more = simd_any((on.flags & 2) != 0 && gets_power(c, s, 1 - i, d));
+    const bool more = simd_any(veil_more(c, s, q, plan, on.flags, z, d, states, fields));
     float is = 0;
     // (a lane a shot)
     for (int j = lane; j < s.n_proj; j += 32) {
@@ -359,10 +379,10 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
     return cost + ((q.veil >> (3 + z)) & 1 ? c.R->kill * min(is, 1.0f) : 0.0f) + 1e-4f;
 }
 // Are side `me`'s own shots and frost of `o` there in `s` too?
-inline bool veil_own(device const WvState& s, device const WvState& o, int z, uint loose, thread const Win& W) {
+inline bool veil_own(device const WvState& s, device const WvState& o, int z, uint loose, thread const Win& W, int d) {
     const int me = z == 0 ? o.x : 1 - o.x;
-    // (but if this one has them too it is as good. Only where both are seen from the same side)
-    const bool alike = o.x == s.x && o.f[me].px == s.f[me].px && o.f[me].py == s.f[me].py && o.f[1 - me].px == s.f[1 - me].px && o.f[1 - me].py == s.f[1 - me].py;
+    // (but if this one has them too it is as good. Only where both are seen from the same side, and they hit as hard)
+    const bool alike = o.x == s.x && same_power(s, o, me, me, d) && o.f[me].px == s.f[me].px && o.f[me].py == s.f[me].py && o.f[1 - me].px == s.f[1 - me].px && o.f[1 - me].py == s.f[1 - me].py;
     // (the key of the one without shots may say nothing of a side: then here it can do what it could not there)
     for (int y = 0; y < 2; y++) {
         if ((loose >> y & 1) == 0) continue;
@@ -410,7 +430,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
     for (int z = 0; z < 2; z++) {
         float slowed;
         float best = z == 0 ? b.x : -b.y;
-        WvPlan from = fl_seen(fl_plan(fields, q.base, z), fields, best);
+        WvPlan from = fl_seen(fields, nodes[q.base], q.base, z, h.fresh, best);
         const float cost = veil_cost(c, W, s, q, q.base, from, z, d, states, nodes, fields, h, lane, slowed);
         const float had = z == 0 ? v.x : -v.y;
         float to = best - cost;
@@ -426,7 +446,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             if (lane == 0) {
                 of.x = z == 0 ? bounds[p - 1].x : -bounds[p - 1].y;
                 at.y = nodes[p - 1].next;
-                if (p - 1 != id && of.x > max(to, had) + 0.05f * wv_eps(h, d) && !veil_own(s, states[p - 1], z, loose, W)) at.x = p;
+                if (p - 1 != id && of.x > max(to, had) + 0.05f * wv_eps(h, d) && !veil_own(s, states[p - 1], z, loose, W, d)) at.x = p;
             }
             of = simd_broadcast_first(of);
             at = simd_broadcast_first(at);
@@ -435,7 +455,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             tried++;
             float late;
             float its = of.x;
-            const WvPlan other = fl_seen(fl_plan(fields, at.x - 1, z), fields, its);
+            const WvPlan other = fl_seen(fields, nodes[at.x - 1], at.x - 1, z, h.fresh, its);
             const float by = its - veil_cost(c, W, s, q, at.x - 1, other, z, d, states, nodes, fields, h, lane, late);
             if (by > to) {
                 to = by;
@@ -449,7 +469,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
         if (to > had + 0.05f * wv_eps(h, d) && !stays) {
             // (and the plan, as this one's picture has it)
             const VeilWay way = veil_way(q.veil, plan, states, nodes);
-            const bool stronger = simd_any((from.flags & 2) != 0 && (its_plan.flags & 2) == 0 && gets_power(c, s, z == 0 ? 1 - s.x : s.x, d));
+            const bool stronger = simd_any((its_plan.flags & 2) == 0 && veil_more(c, s, q, plan, from.flags, z, d, states, fields));
             // (made slower it can be anywhere that it could have got to, or where it is pushed from there)
             const int late = (int)ceil(min(slowed, 1.0f) * TWICE), push = (q.veil & 32) != 0 && W.w->burst_at >= 0 ? c.R->atk_push[W.w->burst_at] : 0;
             int far = 0;
@@ -498,6 +518,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
 // Of those asked for: which have something to look at (a list of its own, in the place of the layer there is none of).
 kernel void wave_look(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device const WvNode* nodes [[buffer(6)]], device uint* asked [[buffer(16)]], uint tid [[thread_position_in_grid]]) {
     if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
+    if (tid == 0) h.fresh = atomic_load_explicit(&h.heap, memory_order_relaxed);
     const uint id = asked[r * h.lmax + tid];
     device const WvNode& q = nodes[id];
     const bool kin = q.kin != NONE && nodes[q.kin].kin_news >= q.kin_took, veil = q.base != NONE && (nodes[q.base].news >= q.took || q.news >= q.took);

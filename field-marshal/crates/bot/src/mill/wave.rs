@@ -52,6 +52,8 @@ pub struct Went {
     /// lists made in this solve, and those looked at again that were not the ones the CPU has there
     pub made: u64,
     pub lists_checked: [u64; 2],
+    /// how many were solved after how many waves, ms on the GPU and ms in all
+    pub when: Vec<[u32; 4]>,
 }
 
 /// What the CPU still does.
@@ -696,6 +698,9 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let mut sound = vec![[-1000.0f32, 1000.0]; all.len()];
     let mut held: Vec<(std::sync::Arc<Batch>, Vec<Made>)> = Vec::new();
     let mut wait: Vec<victris_gpu::wave::Lack> = Vec::new();
+    // (by ticks to go: lists, turns in them, those that aim no shot; and ms: finding out which, making, handing in)
+    let mut lists_by: std::collections::BTreeMap<u32, [usize; 3]> = Default::default();
+    let mut spent = [0.0f64; 3];
     loop {
         // Lists that are missing.
         let t = Instant::now();
@@ -716,11 +721,17 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         let mut made = std::mem::take(&mut held);
         let mut lacks = std::mem::take(&mut wait);
         if !later {
+            spent[0] += t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
             made.push(makers.make(std::mem::take(&mut to_make)));
+            spent[1] += t.elapsed().as_secs_f64() * 1e3;
             lacks.append(&mut new_lacks);
         }
-        for (m, l) in made.into_iter().flat_map(|(b, l)| l.into_iter().enumerate().map(move |(n, l)| (b.l[n].4, l))) {
+        let hand = Instant::now();
+        for (m, r, l) in made.into_iter().flat_map(|(b, l)| l.into_iter().enumerate().map(move |(n, l)| (b.l[n].4, b.l[n].3, l))) {
             let (l, few) = l.ok_or("a turn without a number")?;
+            let c = lists_by.entry(r).or_insert([0; 3]);
+            (c[0], c[1], c[2]) = (c[0] + 1, c[1] + l.len(), c[2] + few);
             if !gpu.wave_new_list(m, &l, few, room.turns) {
                 went.told = gpu.wave_told();
                 return Ok((sound, no_room(gpu, went, hints, t0)));
@@ -728,6 +739,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             went.made += 1;
         }
         let arrived = gpu.wave_arrived(&lacks, first);
+        spent[2] += hand.elapsed().as_secs_f64() * 1e3;
         went.ms[4] += t.elapsed().as_secs_f64() * 1e3;
         // Last ticks that are left to the CPU.
         let t = Instant::now();
@@ -749,6 +761,10 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             return Ok((sound, no_room(gpu, went, hints, t0)));
         }
         sound = (0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect();
+        let solved = sound.iter().filter(|v| v[1] - v[0] <= 2.0 * eps * (1.0 + 0.8 * (depth as f32 - 2.0)) + 1e-4).count() as u32;
+        if went.when.last().map_or(0, |w| w[0]) < solved {
+            went.when.push([solved, went.told.waves, went.gpu_ms as u32, (t0.elapsed().as_secs_f64() * 1e3) as u32]);
+        }
         if !first {
             let (idle, done) = gpu.wave_idle();
             if done || went.told.waves >= most || idle >= 5 && lacks.is_empty() && new_lacks.is_empty() && back.is_empty() && !more {
@@ -784,6 +800,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let (sums, waves, hinted) = gpu.wave_sums();
     went.waves = waves;
     if std::env::var("WAVE_COUNT").is_ok() {
+        eprintln!("lists made, by ticks to go: {lists_by:?}; ms to find out which, to make them at once, to hand them in: {spent:.0?}");
         eprintln!("{}", gpu.wave_count());
         eprintln!("{}", gpu.wave_proof());
     }
@@ -834,6 +851,24 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     hints.known.clear();
     hints.of = number;
     went.secs = t0.elapsed().as_secs_f64();
+    // (WAVE_FOUND=FILE:R:N:TICK : as WAVE_PROVE, for whole waves and the map of the position with that tick)
+    if let Ok(v) = std::env::var("WAVE_FOUND") {
+        let v: Vec<&str> = v.split(':').collect();
+        let (want, most, tick): (u32, usize, i32) = (v[1].parse().unwrap(), v[2].parse().unwrap(), v[3].parse().unwrap());
+        let i = all.iter().position(|g| g.s.tick == tick).unwrap();
+        let g = &all[i];
+        let mut found: Vec<(u32, u32)> = (all.len() as u32..gpu.wave_there()).map(|n| (n, gpu.wave_ticks(n))).filter(|f| (f.1 == want || want == 0) && gpu.wave_state(f.0).world == there[i].0.world && gpu.wave_state(f.0).x == there[i].0.x && gpu.wave_known(f.0, f.1).is_some()).collect();
+        found.sort_by_key(|f| f.0.wrapping_mul(0x9E37_79B9));
+        eprintln!("found {} on {}", found.len(), g.e.map.name);
+        found.truncate(most);
+        let (mut out, mut one) = (String::new(), String::new());
+        for (n, r) in found {
+            g.e.state_json(&gpu.wave_state(n).state(g.e, &g.s), &mut one);
+            let b = gpu.wave_bounds(n);
+            out += &format!("{{\"state\":{one},\"us\":{},\"game\":\"n{n}\",\"r\":{r},\"lo\":{},\"hi\":{},\"about\":{:?}}}\n", g.x, b[0], b[1], gpu.wave_about(n));
+        }
+        std::fs::write(v[0], out).unwrap();
+    }
     Ok(((0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect(), went))
 }
 
