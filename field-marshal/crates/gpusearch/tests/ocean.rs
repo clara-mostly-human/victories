@@ -2,13 +2,15 @@
 //! `wave.rs` tests). Says so and passes where there is no such GPU.
 #![cfg(target_os = "macos")]
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::{FState, State};
 use victris_engine::Engine;
 use victris_gpusearch::flow::Lost;
 use victris_gpusearch::ocean::Ocean;
-use victris_gpusearch::wave::{Sea, Slow, Store, WAsk, WaveHow, Waves};
+use victris_gpusearch::tree::NONE;
+use victris_gpusearch::wave::{Sea, Slow, Store, WAsk, WNode, WaveHow, Waves, ACT_STEP};
 use victris_gpusearch::{GAims, Tables};
 
 const MAPS: [&str; 3] = ["arena-21", "columns-21", "pillars-21"];
@@ -79,9 +81,41 @@ fn the_tree_holds_together_through_a_game() {
     }
 }
 
-/// The GPU, and all that its network ever said.
-struct Heard(Ocean, HashMap<[u32; 2], Vec<f32>>);
-impl Sea for Heard {
+/// A turn in a position's list: its code, its share, the lines it had and what they brought.
+type Turn = (u32, f32, u32, f32);
+/// A position of a tree: how many turns from the root, its lines and what they brought, what the network says of it, and the two fighters' turns.
+#[derive(Clone, PartialEq)]
+struct Place { deep: u32, n: u32, w: f32, v: f32, turns: [Vec<Turn>; 2] }
+/// A position's name: the turns that lead there from the root.
+fn name_of(k: &Store, i: usize) -> u64 {
+    let d = &k.nodes[i];
+    if d.parent == NONE { 1 } else { name_after(k, name_of(k, d.parent as usize), d) }
+}
+fn name_after(k: &Store, before: u64, d: &WNode) -> u64 {
+    let mix = |mut h: u64| { h = (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93); (h ^ h >> 29).wrapping_mul(0x9fb2_1c65_1e98_df25) ^ h >> 31 };
+    let at = k.nodes[d.parent as usize].at;
+    let [a, b] = [(at[0], d.pair >> 16), (at[1], d.pair & 0xffff)].map(|(l, i)| k.acts[l as usize * ACT_STEP + i as usize].code);
+    mix(before ^ mix((a as u64) << 32 | b as u64 + 1))
+}
+fn lists(d: &WNode) -> [std::ops::Range<usize>; 2] { [0, 1].map(|x| { let at = d.at[x] as usize * ACT_STEP; at..at + (d.len >> (16 * x) & 0xffff) as usize }) }
+fn places(k: &Store) -> HashMap<u64, Place> {
+    let mut names: Vec<(u64, u32)> = vec![];
+    k.nodes[..k.count.nodes as usize].iter().map(|d| {
+        let (name, deep) = if d.parent == NONE { (1, 0) } else { let up = names[d.parent as usize]; (name_after(k, up.0, d), up.1 + 1) };
+        names.push((name, deep));
+        // (`at` is something else for as long as a position has no lists)
+        let turns = lists(d).map(|l| if d.len == 0 { vec![] } else { k.acts[l].iter().map(|a| (a.code, a.prior, a.n, a.w)).collect() });
+        (name, Place { deep, n: d.n, w: d.w, v: d.v, turns })
+    }).collect()
+}
+
+/// The GPU, with all that its network ever said and its tree after each wave since these were last taken.
+struct Heard<S>(S, HashMap<[u32; 2], Vec<f32>>, Vec<HashMap<u64, Place>>);
+/// The processor beside it: after each wave its tree is held against the GPU's, up to the first wave after which they differ, and where they do.
+struct Beside<'a> { slow: Slow<'a>, gpu: Vec<HashMap<u64, Place>>, waves: usize, before: HashMap<u64, Place>, parted: Option<String> }
+trait Says { fn says(&self) -> Vec<([u32; 2], Vec<f32>)>; }
+impl Says for Ocean { fn says(&self) -> Vec<([u32; 2], Vec<f32>)> { self.said() } }
+impl<S: Sea + Says> Sea for Heard<S> {
     fn turn_to(&mut self, map: usize) { self.0.turn_to(map) }
     fn store(&mut self) -> Store<'_> { self.0.store() }
     fn tables(&mut self) -> &mut Tables { self.0.tables() }
@@ -90,75 +124,138 @@ impl Sea for Heard {
     fn go(&mut self, ask: &WAsk, plant: bool) { self.0.go(ask, plant) }
     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
         let r = self.0.done(wait)?;
-        if r { self.1.extend(self.0.said()); }
+        if r {
+            self.1.extend(self.0.says());
+            self.2.push(places(&self.0.store()));
+        }
         Ok(r)
     }
     fn back(&mut self) -> bool { self.0.back() }
 }
+impl Sea for Beside<'_> {
+    fn turn_to(&mut self, map: usize) { self.slow.turn_to(map) }
+    fn store(&mut self) -> Store<'_> { self.slow.store() }
+    fn tables(&mut self) -> &mut Tables { self.slow.tables() }
+    fn repack(&mut self) { self.slow.repack() }
+    fn aims(&mut self) -> &mut GAims { self.slow.aims() }
+    fn go(&mut self, ask: &WAsk, plant: bool) { self.slow.go(ask, plant) }
+    fn done(&mut self, wait: f64) -> Result<bool, Lost> {
+        let r = self.slow.done(wait)?;
+        if r && self.parted.is_none() {
+            let (own, lines) = (places(&self.slow.store()), self.slow.store().nodes[0].n);
+            match self.gpu.get(self.waves) {
+                Some(gpu) if *gpu == own => {}
+                gpu => self.parted = Some(format!("after wave {} ({lines} lines) {}", self.waves, gpu.map_or("the GPU has no such wave".into(), |g| difference(&self.before, g, &own)))),
+            }
+            self.waves += 1;
+            self.before = own;
+        }
+        Ok(r)
+    }
+    fn back(&mut self) -> bool { self.slow.back() }
+}
+/// The position nearest to the root that the two have otherwise. The lines of a wave come from there, so that is where it began.
+fn difference(before: &HashMap<u64, Place>, gpu: &HashMap<u64, Place>, own: &HashMap<u64, Place>) -> String {
+    let many = own.iter().filter(|(k, p)| gpu.get(k) != Some(p)).count() + gpu.keys().filter(|k| !own.contains_key(k)).count();
+    // (a position's own lines are its parent's doing: the one whose turns got other lines with the same lines of its own comes first)
+    let split = |k: &u64| match (gpu.get(k), own.get(k)) { (Some(g), Some(o)) => g.n == o.n, _ => false };
+    let first = own.iter().filter(|(k, p)| gpu.get(k) != Some(p)).map(|(k, p)| (!split(k), p.deep, *k)).chain(gpu.iter().filter(|(k, _)| !own.contains_key(k)).map(|(k, p)| (true, p.deep, *k))).min();
+    let Some((_, deep, k)) = first else { return "nothing differs".into() };
+    let none = Place { deep, n: 0, w: 0.0, v: 0.0, turns: [vec![], vec![]] };
+    let [was, g, o] = [before, gpu, own].map(|t| t.get(&k).unwrap_or(&none));
+    let mut say = format!("{many} positions differ; the first is {deep} turns from the root, {} lines before the wave ({:?}); on the GPU {} lines ({:?}), worth {:?}; on the processor {} ({:?}), {:?}", was.n, was.w, g.n, g.w, g.v, o.n, o.w, o.v);
+    for x in 0..2 {
+        for i in 0..g.turns[x].len().max(o.turns[x].len()) {
+            let [w, a, b] = [was, g, o].map(|p| p.turns[x].get(i).copied().unwrap_or((0, 0.0, 0, 0.0)));
+            if a.2 != w.2 || b.2 != w.2 || a != b {
+                say += &format!("\n    fighter {x}, turn {i} ({:x}, on the processor {:x}): share {:?} and {:?}, lines {} ({:?}); after it {} ({:?}) and {} ({:?})", a.0, b.0, a.1, b.1, w.2, w.3, a.2, a.3, b.2, b.3);
+            }
+        }
+    }
+    say
+}
 
-/// The GPU's tree is the processor's, line by line. The two round the last bit of a quotient, a root or a tanh otherwise. So where two turns are worth the same but
-/// for that they may take another one, and where the network's value of a position lies between two 4096ths they may take another one of these; from there on the
-/// trees part. Then this processor has to come to the GPU's tree too when the constant of its picking rule, or the network's scores, are off by a few last bits in
-/// just that step: if it doesn't, it was no tie.
+/// The GPU's tree is the processor's, line by line and to the last bit.
+/// The two round exp, log, tanh and a sum of many otherwise, and where two turns are worth the same but for that, or the network's value of a position lies between
+/// two 4096ths, they would take another one and the trees would part, with nothing wrong. So here both have the same numbers to go by: what the GPU's network said,
+/// tanh worked out in the same steps (`worth_of`), and the shares as the GPU has them, which may be off this processor's by no more than such rounding. All that is
+/// left are sums, products, quotients and square roots, and those are the same on both. (Before that a parting was a "tie" when a change of the rule's constant by a few
+/// last bits explained it. With the shares off by 4 last bits at most the processor's own trees parted without such a tie in 4 of 36 games, as early as after 513 lines.)
 #[test]
 fn it_is_the_processors_tree() {
     let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
     let how = WaveHow { both: false, width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
     let Some(sea) = open(&nets, &engines, &how, true) else { return };
-    let mut w = Waves::new(Heard(sea, HashMap::new()), &how);
-    // (small steps, so that no more than one tie is likely in any)
+    let mut w = Waves::new(Heard(sea, HashMap::new(), vec![]), &how);
     let mut steps = vec![30u32];
-    while steps.iter().sum::<u32>() < 5_000 { steps.push((steps.iter().sum::<u32>() / 8).max(32)); }
-    let (mut parted, mut lines) = (0, 0);
+    while steps.iter().sum::<u32>() < 20_000 { steps.push((steps.iter().sum::<u32>() / 8).max(32)); }
+    let mut parted = 0;
     for (m, map) in MAPS.iter().enumerate() {
         let (e, n) = (&engines[m], &nets[m]);
         for seed in 0..4 {
             let s = start(e, n, seed);
             let now = w.told().now;
+            w.sea.2.clear();
             w.plant(m, &s, &PvConfig::default()).unwrap();
-            let gpu: Vec<_> = steps.iter().map(|l| { w.run(*l, None, 1, None).unwrap(); w.adds_up().unwrap(); w.by_path() }).collect();
-            let told = w.sea.1.clone();
             // (all maps, because the boards' names go by the map's number too; and its inputs as the GPU lists them)
-            let here = || {
-                let mut slow = Slow::new((0..3).map(|k| { let mut t = Tables::new(&engines[k], true).unwrap(); t.sums = true; (&nets[k], t) }).collect(), &how);
-                slow.told = Some(told.clone());
-                let mut p = Waves::new(slow, &how);
-                // (how two fighters' lines are put together goes by the number of the wave)
-                p.sea.store().count.now = now;
-                p.plant(m, &s, &PvConfig::default()).unwrap();
-                p
-            };
-            // how many of the GPU's positions are not there after step `k`, or with other lines or another value; None: it wants to know of a board the GPU never saw
-            let step = |p: &mut Waves<Slow>, k: usize| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run(steps[k], None, 1, None).unwrap())).ok()?;
-                let (a, b) = (&gpu[k], p.by_path());
-                // (what the network says of a position hangs on nothing but the position, wherever the lines go: no more than one 4096th of it is a matter of rounding)
-                let off = a.iter().filter_map(|(key, v)| b.get(key).map(|o| (o.2 - v.2).abs())).fold(0f32, f32::max);
-                assert!(off < 1.5 / 4096.0, "{map}, start {seed}: values off by up to {off:.1e}");
-                Some(a.iter().filter(|(key, v)| b.get(key).is_none_or(|o| o.0 != v.0 || (o.2 - v.2).abs() > 1e-5)).count() + b.len().abs_diff(a.len()))
-            };
-            let mut p = here();
-            let Some(k) = (0..steps.len()).find(|k| step(&mut p, *k) != Some(0)) else {
-                println!("{map}, start {seed}: the same {} lines", steps.iter().sum::<u32>());
-                lines += steps.iter().sum::<u32>();
-                continue;
-            };
-            let same: u32 = steps[..k].iter().sum();
-            let tie = [1, -1, 2, -2, 3, -3, 5, -5, 8, -8, 13, -13].into_iter().flat_map(|bits| [(bits, 0), (0, bits)]).find(|(rule, scores)| {
-                let mut p = here();
-                for k in 0..k { assert_eq!(step(&mut p, k), Some(0)); }
-                p.sea.store().cfg.c *= 1.0 + *rule as f32 * f32::EPSILON;
-                for said in p.sea.told.as_mut().unwrap().values_mut() { said[0] *= 1.0 + *scores as f32 * f32::EPSILON; }
-                step(&mut p, k) == Some(0)
-            });
-            println!("{map}, start {seed}: the same {same} lines, then they part: {}", tie.map_or("no single tie explains it".into(), |(rule, scores)| format!("a tie, with the constant {rule} and the scores {scores} last bits larger this processor does what the GPU did")));
-            assert!(tie.is_some() || same > 2_000, "{map}, start {seed}: they part after {same} lines, and not at a tie");
-            parted += 1;
-            lines += same;
+            let mut slow = Slow::new((0..3).map(|k| { let mut t = Tables::new(&engines[k], true).unwrap(); t.sums = true; (&nets[k], t) }).collect(), &how);
+            // the GPU's tree as it was last, and of each list that was put right: what this processor had worked out
+            let (last, own) = (Arc::new(Mutex::new(HashMap::<u64, Place>::new())), Arc::new(Mutex::new(HashMap::<(u64, usize), Vec<(u32, f32)>>::new())));
+            slow.after = Some(Box::new({
+                let (last, own, mut in_use) = (last.clone(), own.clone(), vec![]);
+                move |k| {
+                    let (last, mut own) = (last.lock().unwrap(), own.lock().unwrap());
+                    in_use.resize(k.count.nodes as usize, false);
+                    for i in 0..in_use.len() {
+                        let d = k.nodes[i];
+                        if in_use[i] || d.len == 0 { continue; }
+                        let (name, at) = (name_of(&k, i), lists(&d));
+                        in_use[i] = k.acts[at[0].clone()].iter().any(|a| a.n > 0);
+                        let Some(g) = last.get(&name).filter(|_| !in_use[i]) else { continue };
+                        for (x, l) in at.into_iter().enumerate() {
+                            let (to, from) = (&mut k.acts[l], &g.turns[x]);
+                            if to.len() != from.len() || to.iter().zip(from).all(|(a, b)| (a.code, a.prior) == (b.0, b.1)) { continue; }
+                            own.insert((name, x), to.iter().map(|a| (a.code, a.prior)).collect());
+                            for (a, b) in to.iter_mut().zip(from) { (a.code, a.prior) = (b.0, b.1); }
+                        }
+                    }
+                }
+            }));
+            *last.lock().unwrap() = places(&w.sea.store());
+            slow.told = Some(std::mem::take(&mut w.sea.1));
+            let mut p = Waves::new(Beside { slow, gpu: vec![], waves: 0, before: HashMap::new(), parted: None }, &how);
+            // (how two fighters' lines are put together goes by the number of the wave)
+            p.sea.store().count.now = now;
+            p.plant(m, &s, &PvConfig::default()).unwrap();
+            p.sea.before = places(&p.sea.store());
+            p.sea.parted = (p.sea.before != *last.lock().unwrap()).then(|| "in the first position's lists".into());
+            for l in &steps {
+                if p.sea.parted.is_some() { break; }
+                w.sea.2.clear();
+                w.run(*l, None, 1, None).unwrap();
+                w.adds_up().unwrap();
+                p.sea.gpu = std::mem::take(&mut w.sea.2);
+                p.sea.waves = 0;
+                *last.lock().unwrap() = p.sea.gpu.last().unwrap().clone();
+                p.sea.slow.told.as_mut().unwrap().extend(w.sea.1.drain());
+                p.run(*l, None, 1, None).unwrap();
+                assert!(p.sea.parted.is_some() || p.sea.waves == p.sea.gpu.len(), "{map}, start {seed}: another number of waves");
+            }
+            let own = own.lock().unwrap();
+            let mut most = 0f32;
+            for ((name, x), l) in own.iter() {
+                let (mut a, mut b) = (l.clone(), last.lock().unwrap()[name].turns[*x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>());
+                a.sort_by_key(|t| t.0);
+                b.sort_by_key(|t| t.0);
+                assert!(a.iter().zip(&b).all(|(a, b)| a.0 == b.0), "{map}, start {seed}: a list of other turns");
+                most = a.iter().zip(&b).fold(most, |m, (a, b)| m.max((a.1 - b.1).abs() / b.1));
+            }
+            println!("{map}, start {seed}: {} lines, {} lists with shares off by up to {most:.1e} of them; {}", p.visits(), own.len(), p.sea.parted.as_deref().unwrap_or("the same tree"));
+            assert!(most < 1e-5, "more than rounding");
+            parted += p.sea.parted.is_some() as u32;
         }
     }
-    println!("{parted} of 12 parted, {lines} lines the same");
-    assert!(lines > 12_000);
+    assert!(parted == 0, "{parted} of 12 trees part");
 }
 
 /// The GPU moves the store together as the core does.

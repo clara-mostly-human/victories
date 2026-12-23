@@ -266,6 +266,19 @@ inline uint add_kid(thread const Wave& t, uint node, uint pair, uint id) {
 inline bool row_kept(thread const Wave& t, uint row) { return row - (t.N->rows - (t.C->ring - 4 * WMAX)) < t.C->ring; }
 inline float frac(float x) { return x - floor(x); }
 // A line's result, in whole 4096ths: sums of some thousands of them are exact, so they don't hang on the order the threads add in.
+// tanh, for what a position is worth. No two chips round it the same. Where a tree is held against another's (and on the processor always) it is
+// worked out in sums, products and quotients, one after another, which all do.
+#if !defined(__METAL_VERSION__) || defined(EXACT)
+inline float worth_of(float x) {
+    float y = 2.0f * min(fabs(x), 9.0f), k = floor(y * 1.44269504f + 0.5f), r = (y - k * 0.693359375f) + k * 2.12194440e-4f;
+    float e = 1.0f + r * (1.0f + r * (0.5f + r * (0.166666667f + r * (0.0416666667f + r * (0.00833333333f + r * 0.00138888889f)))));
+    for (int i = 0; i < (int)k; i++) e = e * 2.0f;
+    float v = 1.0f - 2.0f / (e + 1.0f);
+    return x < 0.0f ? -v : v;
+}
+#else
+inline float worth_of(float x) { return tanh(x); }
+#endif
 inline float whole(float v) { return floor(v * 4096.0f + 0.5f) * (1.0f / 4096.0f); }
 
 // ---------------------------------------------------------------- down the tree
@@ -1060,7 +1073,7 @@ inline void wave_late(thread const Wave& t, thread const WAway& w) {
     b.row = w.row;
 }
 inline float value_of(thread const Wave& t, uint a, uint b) {
-    return whole(tanh((row_score(t.rows + (size_t)(a & (t.C->ring - 1)) * OUT) - row_score(t.rows + (size_t)(b & (t.C->ring - 1)) * OUT)) * 0.5f));
+    return whole(worth_of((row_score(t.rows + (size_t)(a & (t.C->ring - 1)) * OUT) - row_score(t.rows + (size_t)(b & (t.C->ring - 1)) * OUT)) * 0.5f));
 }
 // Then what a position is worth more or less than it was counted for is added to all before it.
 inline void wave_mend(thread const Wave& t, uint i) {
@@ -1117,7 +1130,7 @@ inline void wave_back(thread const Wave& t, device const float* out, uint me) {
             device WNode& d = t.nodes[L.id];
             float score[2] = {0.0f, 0.0f};
             uint a = row_of(t, out, k, score[0]), b = row_of(t, out, k + 1, score[1]);
-            if (d.spare == 0) v = whole(tanh((score[0] - score[1]) * 0.5f));
+            if (d.spare == 0) v = whole(worth_of((score[0] - score[1]) * 0.5f));
             d.v = v;
             d.at[0] = a;
             d.at[1] = b;

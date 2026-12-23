@@ -17,7 +17,7 @@ pub const WMAX: usize = 1 << WAVE_BITS;
 /// ... and those it may begin with: many find no room on their way.
 pub const WIDEST: usize = 4 * WMAX;
 pub(crate) const WAVE_BITS: usize = 13;
-pub(crate) const ACT_STEP: usize = 8;
+pub const ACT_STEP: usize = 8;
 const NODE_BITS: u32 = 23;
 const KIDS: usize = 4;
 /// Steps in which positions with several lines are gone through, at most, and all steps that find their own number of items.
@@ -1200,8 +1200,12 @@ pub struct Slow<'a> {
     /// [0] not 0: the items of every step are taken in another order each time; [1]: so many threads share a step
     pub mixed: [u32; 2],
     /// For holding the GPU's tree against this one: what its network said of each board, by the board's name (`GSeen`), in place
-    /// of this processor's own. A board that is not there is a fault.
+    /// of this processor's own.
     pub told: Option<std::collections::HashMap<[u32; 2], Vec<f32>>>,
+    /// ... how many of them that one never saw: the trees have parted
+    pub unheard: u32,
+    /// Called after every stage of a wave: a test puts the GPU's own shares in the place of this processor's.
+    pub after: Option<Box<dyn FnMut(Store<'_>) + Send + 'a>>,
     /// A Neural Engine in play: a hand-over may fill so many of its places, and their answers are there so many hand-overs later.
     pub engine: Option<(usize, u32)>,
     /// waves in a hand-over, at most
@@ -1229,7 +1233,7 @@ impl<'a> Slow<'a> {
             maps, now: 0, aim: GAims::default(), cfg: Box::new(how.cfg()), count: Box::new(unsafe { std::mem::zeroed() }), fresh: Box::default(),
             nodes: vec![WNode::default(); how.nodes as usize], pos: vec![GPos::default(); how.grown as usize], acts: vec![GAct::default(); how.acts as usize * ACT_STEP], kids: vec![WKid::default(); how.buckets() * KIDS],
             boards: vec![WBoard::default(); how.known as usize], rows: vec![0.0; how.ring as usize * OUT], seen: vec![[0; 4]; views], scratch: vec![0; unsafe { gs_wave_sizes(7) } as usize / 16 + 1],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, engine: None, several: 1, lap: how.lap, silent: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0, half: None,
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(), mixed: [0, 1], told: None, unheard: 0, after: None, engine: None, several: 1, lap: how.lap, silent: None, of_8: 8, away: vec![WAway::default(); PLACES * PLACE_VIEWS], filled: vec![0; PLACES], y: vec![0.0; PLACES * PLACE_VIEWS * OUT], due: [0; PLACES], wave: 0, half: None,
         }
     }
 }
@@ -1246,7 +1250,7 @@ impl Slow<'_> {
         let mut to = [0.0; OUT];
         if let Some(t) = &self.told {
             let name = [self.seen[v][0], self.seen[v][1]];
-            to.copy_from_slice(t.get(&name).unwrap_or_else(|| panic!("the GPU never asked about board {name:x?}")));
+            match t.get(&name) { Some(row) => to.copy_from_slice(row), None => self.unheard += 1 }
             return to;
         }
         let (k, x) = (self.cnt[v] as usize, &mut self.x);
@@ -1257,6 +1261,12 @@ impl Slow<'_> {
         to[0] = self.p.g;
         to[1..][..CLASSES].copy_from_slice(&self.p.logits);
         to
+    }
+    fn stage_over(&mut self) {
+        if let Some(mut f) = self.after.take() {
+            f(self.store());
+            self.after = Some(f);
+        }
     }
     /// ... of all that are new.
     fn read_new(&mut self) {
@@ -1305,6 +1315,7 @@ impl Slow<'_> {
             }
             let (w, at) = (self.maps[self.now].1.raw(), self.at());
             unsafe { gs_wave_stage(&w, &at, asks.as_ptr(), &self.aim, stage.as_ptr(), stage.len() as u32, self.out.as_ptr(), self.y.as_ptr(), self.mixed.as_mut_ptr()) };
+            self.stage_over();
         }
         for p in &asks[0].from[..asks[0].late as usize] { self.due[*p as usize] = 0; }
         if last < asks.len() { self.half = asks.pop().map(|a| WAsk { away: 0, late: 0, ..a }); }
@@ -1328,6 +1339,7 @@ impl Sea for Slow<'_> {
                 self.read_new();
                 gs_wave_plant(&w, &at, &asks[0], &self.aim, self.out.as_ptr());
             }
+            self.stage_over();
             return;
         }
         self.hand(asks, now, false);

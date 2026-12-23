@@ -261,7 +261,7 @@ impl Ocean {
     pub fn open(maps: Vec<(&PvNet, Tables)>, how: &WaveHow) -> Result<Ocean, String> { Ocean::open_as(maps, how, false) }
     /// `exact`: the kernels do their sums step by step as C++ does, for holding the tree against the processor's. That costs time.
     pub fn open_as(maps: Vec<(&PvNet, Tables)>, how: &WaveHow, exact: bool) -> Result<Ocean, String> {
-        let kernels = if exact { format!("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n{KERNELS}") } else { KERNELS.to_string() };
+        let kernels = if exact { format!("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n#define EXACT 1\n#define sqrt(x) precise::sqrt(x)\n{KERNELS}") } else { KERNELS.to_string() };
         assert!(sizes_agree(), "a struct is laid out otherwise in C++");
         let views = 2 * WMAX;
         let own = own_bytes();
