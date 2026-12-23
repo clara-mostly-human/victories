@@ -15,6 +15,8 @@ use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pa
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
 use crate::movemap::GOS;
+use crate::observe::can_see;
+use crate::setupbook::{Book, On};
 use crate::stayout::{go_of, Gos};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
 use crate::Engine;
@@ -72,6 +74,8 @@ pub struct PvConfig {
     /// The same for a move together with an attack, by the attack's place in the rules' list, on top of
     /// the move's own: less than nothing for a turn that wins more than the search sees.
     pub root_with: [[[f32; GOS]; ATTACKS]; 2],
+    /// winning setups in every position of the tree (the search on the processor only)
+    pub tactics: Option<Tactics>,
 }
 
 /// Room for the rules' attacks in `PvConfig::root_with`.
@@ -93,12 +97,57 @@ impl PvConfig {
     }
 }
 
-/// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
-/// past a corner.
+/// What `sight_at` and `lists_at` need of the config: each fighter's blind aims, whether it has the
+/// shots past a corner, and the setups.
 #[derive(Clone, Copy)]
 struct Aims {
     tiles: [Aim; 2],
     corner: [u8; 2],
+    tactics: Option<Tactics>,
+}
+
+/// Winning setups inside the search, in every position of the tree where the two see each other.
+#[derive(Clone, Copy)]
+pub struct Tactics {
+    pub book: &'static Book,
+    /// What an hp a setup wins adds to the network's value for the side it is on for (and one of the
+    /// other's takes off), before the `tanh`: the network does not know them. 0: nothing.
+    pub value: f32,
+    /// The share of a fighter's turn weights that goes to the turns of the setup that is on for it,
+    /// so that lines try it. 0: only the network's own.
+    pub share: f32,
+}
+
+impl std::fmt::Debug for Tactics {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} setups, value {}, share {}", self.book.lines, self.value, self.share)
+    }
+}
+
+impl Tactics {
+    /// The setup that is on for fighter `f`, if the two see each other.
+    fn on(&self, e: &Engine, s: &State, f: usize) -> Option<On<'static>> {
+        self.book.on(s, f).filter(|_| can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos))
+    }
+
+    /// What the setups that are on add to the network's value for fighter 0, before the `tanh`.
+    fn adds(&self, e: &Engine, s: &State) -> f32 {
+        let hp = |f: usize| self.on(e, s, f).map_or(0.0, |t| t.entry.net);
+        if self.value != 0.0 { (hp(0) - hp(1)) * self.value } else { 0.0 }
+    }
+
+    /// Gives the setup's turns their share of `list`, and puts those in that are not there.
+    fn offered(&self, e: &Engine, s: &State, f: usize, list: &mut Vec<Act>) {
+        let Some(on) = (self.share > 0.0).then(|| self.on(e, s, f)).flatten() else { return };
+        list.iter_mut().for_each(|a| a.prior *= 1.0 - self.share);
+        for (odds, t) in self.book.turns(&on) {
+            let Some(act) = Act::new(&t, odds * self.share) else { continue };
+            match list.iter_mut().find(|a| a.code == act.code) {
+                Some(a) => a.prior += act.prior,
+                None => list.push(act),
+            }
+        }
+    }
 }
 
 /// Tiles an attack at a fighter out of sight may be aimed at.
@@ -106,7 +155,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2] }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2], tactics: None }
     }
 }
 
@@ -246,7 +295,7 @@ struct Spell { since: Option<std::time::Instant>, had: std::time::Duration }
 
 /// A position waiting in a batch.
 /// (`s`, the position, only when its turn lists are made as soon as its answers are back)
-struct Held { line: u32, key: u64, s: Option<Box<State>>, between: Option<std::sync::Arc<State>> }
+struct Held { line: u32, key: u64, adds: f32, s: Option<Box<State>>, between: Option<std::sync::Arc<State>> }
 
 /// The batch being filled, the slots free, and the answers back but not yet taken.
 struct Fill { cur: Option<usize>, n: usize, free: Vec<usize>, back: Vec<(usize, usize, usize)> }
@@ -372,7 +421,7 @@ impl<'r> Batches<'r> {
                 self.r.out(k, 2 * i + f, &mut o[f]);
                 rest[f * CLASSES..(f + 1) * CLASSES].copy_from_slice(&o[f][1..]);
             }
-            let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
+            let v = ((o[0][0] - o[1][0]) * 0.5 + h.adds).tanh();
             // alone, a thread leaves the turn lists until a line is played on from the position
             let child = match &h.s {
                 None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
@@ -428,7 +477,7 @@ impl<'r> Batches<'r> {
             encode(e, &s, f, x);
             self.r.put(k, 2 * i + f, x);
         }
-        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s: lists.then(|| Box::new(s)), between }) };
+        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, adds: aim.tactics.map_or(0.0, |t| t.adds(e, &s)), s: lists.then(|| Box::new(s)), between }) };
         self.written[k].fetch_add(1, SeqCst);
         self.send(k);
     }
@@ -590,7 +639,7 @@ pub fn outcome(s: &State) -> Option<f32> {
 /// turn lists later (`lists_at`).
 /// With `model` (a second network and a seat) that seat's turn shares will come from the
 /// second network (`Search::model_opponent`): its second hidden layer is kept after the two.
-fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Known>, x: &mut Inputs, pass: &mut Pass) -> Node {
+fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Known>, aim: Aims, x: &mut Inputs, pass: &mut Pass) -> Node {
     let h2 = net.h2;
     let mut g = [0.0f32; 2];
     let extra = model.map(|(m, _)| m.h2).unwrap_or(0);
@@ -608,7 +657,8 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
+    let v = ((g[0] - g[1]) * 0.5 + aim.tactics.map_or(0.0, |t| t.adds(e, s))).tanh();
+    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
 }
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
@@ -619,7 +669,7 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
         (true, true) => cfg.blind_tiles[f],
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
     });
-    Aims { tiles, corner: cfg.corner }
+    Aims { tiles, corner: cfg.corner, tactics: cfg.tactics }
 }
 
 /// `aims` as its parts: each fighter's tiles, and whether it has the shots past a corner.
@@ -673,6 +723,9 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
         let flat = 1.0 / list.len() as f32;
         for a in list.iter_mut() {
             a.prior = (1.0 - even) * a.prior / total.max(1e-9) + even * flat;
+        }
+        if let Some(t) = aim.tactics {
+            t.offered(e, s, f, &mut list);
         }
         acts[f] = list;
     }
@@ -985,7 +1038,7 @@ fn work(e: &Engine, net: &PvNet, model: Model, root: &State, even: f32, aim: Aim
         None => {
             // the turn lists too, at once: this thread has the position and the time, and the
             // tree's owner is the one that must not be kept
-            let mut child = sight_at(e, net, model, &s, job.known.map(|k| k.next(e, &s)), x, pass);
+            let mut child = sight_at(e, net, model, &s, job.known.map(|k| k.next(e, &s)), aim, x, pass);
             if let Some(rest) = child.rest.take() {
                 child.acts = lists_at(e, net, model, &s, even, aim, &rest, pass, buf);
             }
@@ -1051,7 +1104,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2] }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], tactics: None }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1092,7 +1145,7 @@ impl<'a> Search<'a> {
     }
 
     fn sight(&mut self, s: &State, known: Option<Known>) -> Node {
-        sight_at(self.e, self.net, self.model, s, known, &mut self.x, &mut self.pass)
+        sight_at(self.e, self.net, self.model, s, known, self.aim, &mut self.x, &mut self.pass)
     }
 
     /// Makes the turn lists of position `node`, which stands at `s`.

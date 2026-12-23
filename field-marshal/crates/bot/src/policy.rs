@@ -436,6 +436,12 @@ pub struct Playbook {
     /// The strategy layer: what a move gives up of the plan for the phase of the game and who is
     /// ahead (`strategy::plan_costs`), this much of the network's value for each point. 0: off.
     pub plan_price: f64,
+    /// The same setups inside the learned search, in every position of its tree where the two see each
+    /// other (`pvsearch::Tactics`): what an hp of one that is on adds to the network's value, before the
+    /// `tanh` (0.008 is what real games say), and the share of the turn weights its own turns get. Only
+    /// the search on the processor has it. 0: off.
+    pub setup_value: f64,
+    pub setup_share: f64,
     /// In place of `stay_out`'s ruling out: every move that is not sure costs what such moves cost on the
     /// ladder in wall pushes (`StayOut::price`, in hp), this much of the network's value for each hp
     /// (the isolation network: 0.01), and the search weighs that against what the move gains.
@@ -789,6 +795,8 @@ impl Default for Playbook {
             setups: String::new(),
             setup_price: 0.0,
             plan_price: 0.0,
+            setup_value: 0.0,
+            setup_share: 0.0,
             stay_out_price: 0.0,
             shot_price: 0.0,
             air_price: 0.0,
@@ -1141,6 +1149,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("setup_price").and_then(Value::as_f64) {
             p.setup_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("setup_value").and_then(Value::as_f64) {
+            p.setup_value = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("setup_share").and_then(Value::as_f64) {
+            p.setup_share = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);
@@ -2313,7 +2327,7 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     if on.stay_out {
         victris_engine::stayout::StayOut::of(&Engine::shipped(map));
     }
-    if on.setup_price > 0.0 {
+    if on.setup_price > 0.0 || on.setup_value > 0.0 || on.setup_share > 0.0 {
         setup_book(&on, &Engine::shipped(map));
     }
     if on.priced() {
@@ -2541,7 +2555,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
             let (root_gos, root_price) = (held_gos(pb, e, &s, me), dear_gos(pb, e, &s, me));
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { root_gos, root_price, lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { root_gos, root_price, tactics: tactics(pb, e), lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -3772,6 +3786,14 @@ fn dear_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [[f32; victris_e
     out
 }
 
+/// The playbook's setups as the search takes them, None when they are off or there are none for the map.
+fn tactics(pb: &Playbook, e: &Engine) -> Option<victris_engine::pvsearch::Tactics> {
+    if pb.setup_value <= 0.0 && pb.setup_share <= 0.0 {
+        return None;
+    }
+    Some(victris_engine::pvsearch::Tactics { book: setup_book(pb, e)?, value: pb.setup_value as f32, share: pb.setup_share as f32 })
+}
+
 /// The playbook's setups for the map of `e`, read once and kept (`None` when there are none).
 fn setup_book(pb: &Playbook, e: &Engine) -> Option<&'static victris_engine::setupbook::Book> {
     use std::collections::HashMap;
@@ -3978,7 +4000,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { root_gos: held_gos(pb, e, &root, me), root_price: dear_gos(pb, e, &root, me), lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let config = PvConfig { root_gos: held_gos(pb, e, &root, me), root_price: dear_gos(pb, e, &root, me), tactics: tactics(pb, e), lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
