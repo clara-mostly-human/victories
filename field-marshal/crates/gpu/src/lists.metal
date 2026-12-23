@@ -2,7 +2,8 @@
 // ---------------------------------------------------------------- what the CPU used to do for each new position of a wave
 //
 // `wave_lists`: which list of turns each side has there, by all that the list depends on (`list_key` in grow3.rs, bit by bit the same).
-// One that is not there yet the CPU makes when the waves it has asked for are done: until then the position waits (`nt` 0).
+// One that is not there yet the CPU makes when the waves it has asked for are done: until then the position waits (`nt` 0). It is asked for
+// when the position is to be worked on (`wave_want`): two in three never are.
 // `wave_hint`: what a solve with a tick less came to there is where it begins. `wave_keep` writes that down when a solve is done.
 struct WvList {
     ulong key;             // (with the world on top)
@@ -98,7 +99,7 @@ inline ulong wv_list_key(thread const Ctx& c, uint world, int seat, int r) {
     LPUT(sooner ? 1 : 0, 1)
     return k;
 }
-inline void wv_lists(thread Ctx& c, uint n, uint d, device const WvState& s, device WvNode& q, device const WvList* lists, device WvLack* lack, device WvHead& h) {
+inline void wv_lists(thread Ctx& c, uint n, uint d, device const WvState& s, device WvNode& q, device const WvList* lists, device WvLack* lack, device WvHead& h, bool want) {
     wv_load(c, s);
     WvLack w{n, d, 0, 0, {0, 0}};
     for (int z = 0; z < 2; z++) {
@@ -117,7 +118,8 @@ inline void wv_lists(thread Ctx& c, uint n, uint d, device const WvState& s, dev
             break;
         }
     }
-    if (w.side == 0) return;
+    q.spare[1] = w.side != 0 && !want ? 1 : 0;
+    if (w.side == 0 || !want) return;
     const uint i = atomic_fetch_add_explicit(&h.n_lack, 1, memory_order_relaxed);
     if (i < h.lack_max) lack[i] = w;
     else atomic_fetch_or_explicit(&h.full, 4096, memory_order_relaxed);
@@ -127,13 +129,13 @@ kernel void wave_lists(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     if (tid >= wv_n(h.l[r].born, h.mmax)) return;
     const uint n = misses[born[tid]].node;
     WV_CTX(c, W, states[n].world)
-    wv_lists(c, n, r - 1, states[n], nodes[n], lists, lack, h);
+    wv_lists(c, n, r - 1, states[n], nodes[n], lists, lack, h, h.eager != 0);
 }
 // (the same for the first positions)
 kernel void wave_first(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device const WvList* lists [[buffer(10)]], device WvLack* lack [[buffer(11)]],
                        uint tid [[thread_position_in_grid]]) {
     WV_CTX(c, W, states[tid].world)
-    wv_lists(c, tid, h.depth, states[tid], nodes[tid], lists, lack, h);
+    wv_lists(c, tid, h.depth, states[tid], nodes[tid], lists, lack, h, true);
 }
 
 // ---- turns as a picture shows them
@@ -157,8 +159,10 @@ inline uint wv_shown(uint t, int pic, int2 me, bool back) {
     return b | k << 5 | (uint)v.x << 8 | (uint)v.y << 16;
 }
 inline void wv_hint(thread Ctx& c, thread const Win& W, uint id, int d, device const WvState& s, device WvHead& h, device WvNode& q, device const float2* bounds, device WvAsk* asks, device float2* ests,
-                    device const uint* turns, device const WvHint* hints, device const WvHintLast* lasts, device const uint* table) {
-    if (h.hints_mask == 0 || q.nt[0] == 0 || q.nt[1] == 0 || q.made != 0) return;
+                    device const uint* turns, device const WvHint* hints, device const WvHintLast* lasts, device const uint* table, bool first) {
+    // (what it seemed to be is told once, the turns when it has its lists)
+    const bool there = q.nt[0] != 0 && q.nt[1] != 0;
+    if (h.hints_mask == 0 || q.made != 0 || (!first && !there)) return;
     WLook l;
     wv_load(c, s);
     look(c, W, h.rosy == 7 ? d : d - 1, l);      // (7: from a solve of as many ticks, to see what the best of guesses would do)
@@ -183,14 +187,16 @@ inline void wv_hint(thread Ctx& c, thread const Win& W, uint id, int d, device c
         }
         break;
     }
-    atomic_fetch_add_explicit(&h.hinted, 1, memory_order_relaxed);
-    est = clamp(est, bounds[id].x, bounds[id].y);
-    asks[id].aim = est;
-    ests[id] = float2(est);
-    device WvNode* nodes = &q - id;
-    if (q.base != NONE) nodes[q.base].news = h.turn;
-    if (q.kin != NONE) nodes[q.kin].kin_news = h.turn;
-    if (v == NONE) return;
+    if (first) {
+        atomic_fetch_add_explicit(&h.hinted, 1, memory_order_relaxed);
+        est = clamp(est, bounds[id].x, bounds[id].y);
+        asks[id].aim = est;
+        ests[id] = float2(est);
+        device WvNode* nodes = &q - id;
+        if (q.base != NONE) nodes[q.base].news = h.turn;
+        if (q.kin != NONE) nodes[q.kin].kin_news = h.turn;
+    }
+    if (v == NONE || !there) return;
     device const WvHint& o = hints[v];
     if (o.n[0] == 0 || o.n[1] == 0) return;
     ushort on[2][HTURNS];
@@ -250,7 +256,7 @@ kernel void wave_hint(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (tid >= wv_n(h.l[r].born, h.mmax)) return;
     const uint n = misses[born[tid]].node;
     WV_CTX(c, W, states[n].world)
-    wv_hint(c, W, n, (int)r - 1, states[n], h, nodes[n], bounds, asks, ests, turns, hints, lasts, table);
+    wv_hint(c, W, n, (int)r - 1, states[n], h, nodes[n], bounds, asks, ests, turns, hints, lasts, table, true);
 }
 // (those that had to wait for a list, and the first positions)
 kernel void wave_late(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]],
@@ -258,7 +264,24 @@ kernel void wave_late(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                       device const WvLack* lack [[buffer(14)]], device float2* ests [[buffer(18)]], uint tid [[thread_position_in_grid]]) {
     const uint n = lack[tid].node;
     WV_CTX(c, W, states[n].world)
-    wv_hint(c, W, n, (int)lack[tid].r, states[n], h, nodes[n], bounds, asks, ests, turns, hints, lasts, table);
+    wv_hint(c, W, n, (int)lack[tid].r, states[n], h, nodes[n], bounds, asks, ests, turns, hints, lasts, table, n < h.roots);
+}
+// Of those asked for (after `wave_veil`): which are to be worked on and have no lists yet. They may be there by now, or are asked for.
+kernel void wave_want(WV_WORLD, device const WvState* states [[buffer(4)]], device WvNode* nodes [[buffer(6)]], device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]],
+                      device const uint* table [[buffer(10)]], device const WvHint* hints [[buffer(11)]], device const WvHintLast* lasts [[buffer(12)]], device const uint* turns [[buffer(13)]],
+                      device const WvList* lists [[buffer(14)]], device WvLack* lack [[buffer(15)]], device const uint* asked [[buffer(16)]], device float2* ests [[buffer(18)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
+    const uint id = asked[r * h.lmax + tid];
+    device WvNode& q = nodes[id];
+    if (q.spare[1] == 0 || (q.base != NONE && q.opened == 0)) return;
+    // (as `wave_begin`)
+    const int ia = atomic_load_explicit(&asks[id].a, memory_order_relaxed), ib = atomic_load_explicit(&asks[id].b, memory_order_relaxed);
+    const float a = ia == INT_MAX ? q.a : ia / 65536.0f, b = ia == INT_MAX ? q.b : ib / 65536.0f, eps = wv_eps(h, r);
+    const float2 v = bounds[id];
+    if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
+    WV_CTX(c, W, states[id].world)
+    wv_lists(c, id, r, states[id], q, lists, lack, h, true);
+    wv_hint(c, W, id, (int)r, states[id], h, q, bounds, asks, ests, turns, hints, lasts, table, false);
 }
 
 // ---- when a solve is done: what the next one, with a tick more, begins with

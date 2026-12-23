@@ -680,6 +680,12 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
     gpu.wave_open(room, &there, depth, eps, tries);
+    // (WAVE_GOAL=N: only whether each is worth N)
+    let goal: Option<f32> = std::env::var("WAVE_GOAL").ok().map(|v| v.parse().unwrap());
+    if let Some(g) = goal {
+        gpu.wave_goal(g);
+    }
+    let near = eps * (1.0 + 0.8 * (depth as f32 - 2.0));
     gpu.wave_begin_from(hints.of);
     // (any position of that map and those rules, seen from the same seat)
     let of_world: HashMap<(u8, u8), usize> = there.iter().enumerate().map(|(i, t)| ((t.0.world, t.0.x), i)).collect();
@@ -761,7 +767,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             return Ok((sound, no_room(gpu, went, hints, t0)));
         }
         sound = (0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect();
-        let solved = sound.iter().filter(|v| v[1] - v[0] <= 2.0 * eps * (1.0 + 0.8 * (depth as f32 - 2.0)) + 1e-4).count() as u32;
+        let solved = sound.iter().filter(|v| v[1] - v[0] <= 2.0 * near + 1e-4 || goal.is_some_and(|g| v[0] >= g - near - 1e-4 || v[1] <= g + near + 1e-4)).count() as u32;
         if went.when.last().map_or(0, |w| w[0]) < solved {
             went.when.push([solved, went.told.waves, went.gpu_ms as u32, (t0.elapsed().as_secs_f64() * 1e3) as u32]);
         }

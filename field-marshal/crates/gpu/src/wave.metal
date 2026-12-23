@@ -185,6 +185,9 @@ struct WvHead {
     uint heap_max;
     atomic_uint odd;        // mixes that came out as no numbers at all (nothing is taken from those)
     uint fresh;             // `heap` before `wave_lift`: plans from there on are being written in it (`fl_seen`)
+    uint only;              // 1: of the first positions no more is asked than whether they are worth `goal`
+    float goal;
+    uint eager;             // 1: lists are asked for when a position is made
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;
@@ -414,7 +417,8 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     for (uint i = 0; i < h.roots; i++) {
         const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y;
         if (hi - lo <= 2 * eps) continue;
-        float a = asks[i].aim, b = a;
+        float a = h.only != 0 ? h.goal : asks[i].aim, b = a;
+        if (h.only != 0 && (lo >= a - eps || hi <= a + eps)) continue;
         if (lo >= a - eps) {
             // (theirs is to come as near as is asked for, and no nearer)
             a = min(lo + 0.9f * eps, 0.5f * (lo + hi));

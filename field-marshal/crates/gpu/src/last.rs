@@ -110,7 +110,7 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 122] = [
+const KERNELS: [&str; 123] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
@@ -123,7 +123,7 @@ const KERNELS: [&str; 122] = [
     "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
     "wide_groups", "ones_mixed_wide",
     "wave_reset%", "wave_clear%", "wave_part%", "wave_begin%", "wave_play%", "wave_same%", "wave_born%", "wave_link%", "wave_ask%", "wave_worth%", "wave_hits%", "wave_zero%", "wave_row%", "wave_shots%", "wave_tell%", "wave_plan%", "wave_base%", "wave_kin%", "wave_kin2%", "wave_veil%", "wave_lift%", "wave_look%", "wave_open%",
-    "wave_lists%", "wave_first%", "wave_hint%", "wave_late%", "wave_keep%", "wave_keep_last%", "wave_sum%",
+    "wave_lists%", "wave_first%", "wave_hint%", "wave_late%", "wave_want%", "wave_keep%", "wave_keep_last%", "wave_sum%",
     "ends_count%", "ends_load%", "ends_give%",
     "rows_begin@", "rows_want@", "rows_round@", "rows_dress@", "rows_plain@", "rows_look@", "rows_late@", "rows_later@", "rows_groups@", "rows_sure@", "rows_tiny@", "rows_mix@", "rows_wide@", "rows_rest@",
 ];

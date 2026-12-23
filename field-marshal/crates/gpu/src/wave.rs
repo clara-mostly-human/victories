@@ -346,6 +346,9 @@ struct Head {
     heap_max: u32,
     odd: u32,
     fresh: u32,
+    only: u32,
+    goal: f32,
+    eager: u32,
 }
 /// A list of turns the GPU can look up: by `Lack::key`.
 #[repr(C)]
@@ -639,6 +642,7 @@ impl LastGpu {
             cols: std::env::var("WAVE_COLS").map_or(1000, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
             lack_max: LACKS as u32,
+            eager: std::env::var("WAVE_EAGER").map_or(0, |v| v.parse().unwrap()),
             lists_mask: LIST_SLOTS as u32 - 1,
             ..Default::default()
         };
@@ -774,6 +778,11 @@ impl LastGpu {
     /// How many ticks a position (not one of the first) has to go.
     pub fn wave_ticks(&self, i: u32) -> u32 {
         self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize].news[5]
+    }
+    /// Of the first positions no more is asked than whether they are worth that. After `wave_open`.
+    pub fn wave_goal(&mut self, goal: f32) {
+        let h = &mut self.buf_of::<Head>(0, HEAD, 1)[0];
+        (h.only, h.goal) = (1, goal);
     }
     pub fn wave_there(&self) -> u32 {
         self.buf_of::<Head>(0, HEAD, 1)[0].nodes
@@ -973,7 +982,16 @@ impl LastGpu {
     }
     fn wave_layers(&self, r: u32, times: u32, rounds: [u32; 2], l: &mut Vec<u32>) {
         for _ in 0..times {
-            l.extend(self.wave_begin(r));
+            let mut down = self.wave_begin(r);
+            if r < self.buf_of::<Head>(0, HEAD, 1)[0].depth {
+                let begin = down.iter().position(|k| *k == kernel("wave_begin%")).unwrap();
+                let mut want = Vec::new();
+                self.wave_hint_places(&mut want);
+                want.extend([at_place(14), V_LISTS as u32, at_place(15), V_LACK as u32, kernel("wave_want%"), as_told(112 * r + 4)]);
+                want.extend(self.wave_places(r));
+                down.splice(begin..begin, want);
+            }
+            l.extend(down);
             l.extend(self.wave_part(r));
             if r > 2 {
                 let born = as_told(112 * r + 16 * 4 + 4);
