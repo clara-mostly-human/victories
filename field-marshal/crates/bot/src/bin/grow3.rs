@@ -9059,14 +9059,17 @@ fn main() {
             // no more than that share of a batch is left, or the room is used up; --wave-keep: how much of the room what is known may take)
             let stream = num("--wave-stream", 0.0) as f32;
             let mut on = (stream > 0.0).then(|| marshal::mill::wave::Stream { share: num("--wave-keep", 0.5) as f32, ..Default::default() });
-            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, 0)).collect();
+            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, (0, 0.02f32))).collect();
             let mut size = size;
+            // (in a stream: beside how often each has been tried there is how much of the room it seems to take. Hard ones rest on so much that few
+            // of them fill it)
+            const FILL: f32 = 0.4;
             while !left.is_empty() {
                 // (those that go on last)
-                let (mut part, old): (Vec<_>, Vec<_>) = left.drain(..size.min(left.len())).partition(|g| on.is_none() || g.1 == 0);
+                let (mut part, old): (Vec<_>, Vec<_>) = left.drain(..if on.is_some() { left.iter().scan(0.0, |w, g| { *w += g.1.1; Some(*w) }).take_while(|w| *w <= FILL).count().clamp(1, size) } else { size }.min(left.len())).partition(|g| on.is_none() || g.1.0 == 0);
                 let fresh = part.len();
                 part.extend(old);
-                let (part, seen): (Vec<_>, Vec<u32>) = part.into_iter().unzip();
+                let (part, seen): (Vec<_>, Vec<(u32, f32)>) = part.into_iter().unzip();
                 let part = &part[..];
                 let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
@@ -9113,6 +9116,7 @@ fn main() {
                     }
                     let solved = marshal::mill::wave::solve(given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut());
                     let sound = hints.stream.as_ref().map(|s| s.sound);
+                    let (goes_on, full) = hints.stream.as_ref().map_or((Vec::new(), 0.0), |s| (s.goes_on.clone(), s.full));
                     on = hints.stream.take().or(on);
                     match solved {
                         Ok((v, went)) => {
@@ -9130,10 +9134,15 @@ fn main() {
                                 }
                                 part.len() > 1 || sound == Some(true)
                             };
-                            let mut rest = Vec::new();
-                            for (((g, v), asked), &tried) in part.iter().zip(v).zip(given).zip(&seen) {
+                            let (mut rest, mut aside) = (Vec::new(), Vec::new());
+                            for (i, (((g, v), asked), &(tried, seems))) in part.iter().zip(v).zip(given).zip(&seen).enumerate() {
+                                // (there was no room for what it rests on: it begins anew, after the others)
+                                if again && sound == Some(true) && !asked.settled(&v, near) && !goes_on[i] {
+                                    aside.push((g.clone(), (0, seems)));
+                                    continue;
+                                }
                                 if again && !asked.settled(&v, near) && tried < goes {
-                                    rest.push((g.clone(), tried + 1));
+                                    rest.push((g.clone(), (tried + 1, seems)));
                                     continue;
                                 }
                                 if tried > 0 && d < max && on.is_none() {
@@ -9143,8 +9152,18 @@ fn main() {
                             }
                             if !rest.is_empty() {
                                 eprintln!("{} of {} go again", rest.len(), part.len());
-                                rest.into_iter().rev().for_each(|g| left.push_front(g));
                             }
+                            if sound == Some(true) {
+                                // (those that are set aside need as much each as those that are not, or more)
+                                let each = full / rest.len().max(1) as f32;
+                                rest.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each.max(0.02));
+                                aside.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each.max(g.1.1));
+                                if !aside.is_empty() {
+                                    eprintln!("{} set aside, {:.3} of the room each", aside.len(), each);
+                                }
+                            }
+                            rest.into_iter().rev().for_each(|g| left.push_front(g));
+                            left.extend(aside);
                         }
                         Err(why) => {
                             eprintln!("wave: {why}");

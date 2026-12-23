@@ -146,6 +146,9 @@ pub struct Stream {
     pub worlds: Vec<usize>,
     /// after a solve: did it end by itself, with all it knows kept for the next one?
     pub sound: bool,
+    /// and for which of its first positions, and how much of the room for positions that takes
+    pub goes_on: Vec<bool>,
+    pub full: f32,
 }
 
 /// A position as it stands (the store's fingerprint is the same for its pictures too, and there the turns point elsewhere).
@@ -707,7 +710,8 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         let s = WvState::of(g.e, &g.s, w, g.x).ok_or("a position the GPU does not hold")?;
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
-    gpu.wave_open(room, &there, depth, eps, tries);
+    // (WAVE_FINER: what a position leads to is worked out that much finer than what is asked of the first ones: for those that stop just short of it)
+    gpu.wave_open(room, &there, depth, eps * std::env::var("WAVE_FINER").map_or(1.0, |v| v.parse::<f32>().unwrap()), tries);
     let mut went = Went::default();
     let goals: Vec<f32> = all.iter().filter_map(|g| g.goal).collect();
     if !goals.is_empty() {
@@ -926,7 +930,19 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     if let Some(on) = hints.stream.as_mut() {
         let t = Instant::now();
         let open: Vec<bool> = all.iter().zip(&sound).map(|(g, v)| !g.settled(v, near + 1e-4)).collect();
-        on.left = gpu.wave_carry(&open, on.share);
+        // (what a few rest on in full is worth more than half of what all of them do: those that came last are set aside, to begin anew later)
+        on.goes_on = open.clone();
+        let mut left;
+        loop {
+            let many = on.goes_on.iter().filter(|o| **o).count();
+            left = gpu.wave_carry(&on.goes_on, on.share, many <= 2, &on.left);
+            if !left.cut || many <= 2 {
+                break;
+            }
+            on.goes_on.iter_mut().filter(|o| **o).take(many.div_ceil(4)).for_each(|o| *o = false);
+        }
+        on.left = left;
+        on.full = on.left.len() as f32 / room.nodes as f32;
         on.sound = true;
         went.carry_ms[1] = t.elapsed().as_secs_f64() * 1e3;
         went.left = on.left.len();
