@@ -28,7 +28,7 @@ pub const DIRW: usize = 64;
 pub const DIR_EXTRA: usize = DIRW * DIRW;
 /// directions beyond the table's own, for shots already in the air: eight, each in its four mirrored forms
 pub const EXTRA: usize = 32;
-pub const LISTS: usize = 160;
+pub const LISTS: usize = 176;
 pub const CAPIN: usize = 192;
 /// ticks since a thing was seen that are told apart
 const AGES: i32 = 40;

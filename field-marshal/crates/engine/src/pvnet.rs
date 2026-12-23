@@ -449,6 +449,12 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
     turns_full(e, s, x, aim, 0, out)
 }
 
+/// `turns_full`'s `corner` bit for a frost burst judged from the tile the turn ends on.
+pub const REACH: u8 = 4;
+/// `turns_full`'s `corner` bit for the two kinds of turn the lists left out: a shot or a frost at a fighter out of sight that a
+/// dash brings into view, and the step onto the other fighter's own tile, plain or with the repulsor.
+pub const WHOLE: u8 = 8;
+
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
 /// but within the sight radius of the tile the shooter fires from (its own, or the one a step
 /// takes it to: the aim is set after the move), when some ray from there reaches the other's
@@ -462,8 +468,18 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
 /// `corner` 3 adds the frost burst at a fighter out of sight, one aim for each tile it is thrown
 /// from (`MapData::throw_aim`): at the other's tile when the step brings it into view, else beside
 /// it, where the blast takes it in all the same.
+///
+/// `corner` + 4 (`REACH`): a frost burst is on offer where the rules take it, seen from the tile the turn ends on, as the engine
+/// judges it: also when a step or dash brings the other within its range, and not when the turn takes it out of range or sight.
+/// Without it the range counts from the tile the turn begins on.
+///
+/// `corner` + 8 (`WHOLE`): two kinds of turn that real players use and the list never had. (1) A dash that brings a hidden
+/// fighter into view goes with the shot (and, with `corner` 3, the frost) at it, as a step does: the aim is judged from where
+/// the dash ends. (2) The step onto the other fighter's tile, plain or with the repulsor: it goes there if the other leaves this
+/// tick, and stays put if not, so the repulsor finds it beside us either way.
 pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
+    let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE));
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
         out.push(RawTurn::IDLE);
@@ -532,7 +548,10 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
     } else {
         None
     };
-    let with_attacks = |mv: RawTurn, dash: bool, from: Option<P>, out: &mut Vec<RawTurn>| {
+    // may a frost be aimed at `t` from `from`? (the engine's own rule)
+    let in_reach = |from: P, t: P| t != from && chebyshev(from, t) <= area_range.min(e.rules.sight_radius) && !e.map.is_wall(t) && e.map.has_line_of_sight(from, t);
+    // `end`: the tile the turn ends on
+    let with_attacks = |mv: RawTurn, dash: bool, from: Option<P>, end: P, out: &mut Vec<RawTurn>| {
         out.push(mv);
         if let Some(a) = shot {
             for t in targets.iter().flatten() {
@@ -549,7 +568,7 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
         }
         if let Some(a) = frost {
             for t in targets.iter().flatten() {
-                if chebyshev(f.pos, *t) <= area_range {
+                if if reach { in_reach(end, *t) } else { chebyshev(f.pos, *t) <= area_range } {
                     out.push(mv.with_attack(a, *t));
                 }
             }
@@ -558,19 +577,35 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
             out.push(mv.with_attack(a, t));
         }
     };
-    with_attacks(RawTurn::IDLE, false, Some(f.pos), out);
+    with_attacks(RawTurn::IDLE, false, Some(f.pos), f.pos, out);
     if f.cd_move == 0 {
         for dir in 0..8u8 {
             let dest = add(f.pos, DIR_VEC[dir as usize]);
-            if e.map.step_blocked(f.pos, dir) || dest == o.pos {
+            if e.map.step_blocked(f.pos, dir) {
                 continue;
             }
-            with_attacks(RawTurn::step(dir), false, Some(dest), out);
+            if dest == o.pos {
+                if whole {
+                    out.push(RawTurn::step(dir));
+                    out.extend(burst.map(|a| RawTurn::step(dir).with_burst(a)));
+                }
+                continue;
+            }
+            with_attacks(RawTurn::step(dir), false, Some(dest), dest, out);
         }
     }
     if f.cd_dash == 0 {
         for dir in 0..8u8 {
-            with_attacks(RawTurn::dash(dir), true, None, out);
+            // where it ends: at the first wall, or beside the other
+            let mut end = f.pos;
+            for _ in 0..if reach || whole { e.rules.dash_distance } else { 0 } {
+                let next = add(end, DIR_VEC[dir as usize]);
+                if e.map.step_blocked(end, dir) || next == o.pos {
+                    break;
+                }
+                end = next;
+            }
+            with_attacks(RawTurn::dash(dir), true, whole.then_some(end), end, out);
         }
     }
 }

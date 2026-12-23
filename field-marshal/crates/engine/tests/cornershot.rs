@@ -187,3 +187,71 @@ fn a_frost_burst_beside_a_fighter_out_of_sight_takes_it_in() {
         assert!(standing > 300 && stepped > 300 && beside > 300);
     }
 }
+
+/// Every step, dash and standing still, each with every attack, at drawn positions: with `REACH` and `WHOLE` the list has a turn
+/// with the frost at the other's tile exactly where the engine takes it, a shot past a corner after a dash is one the engine takes
+/// and reaches the other's tile, and the step onto the other's tile finds it with the repulsor whether it leaves or stays.
+#[test]
+fn the_whole_list_is_what_the_engine_takes() {
+    use victris_engine::pvnet::{REACH, WHOLE};
+    use victris_engine::turn::{DirIn, TargetIn};
+    for map in ["columns-21", "pillars-21", "arena-21"] {
+        let e = Engine::shipped(map);
+        let kind = |want: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| want(&a.kind)).unwrap() as u8;
+        let (frost, ring) = (kind(|k| matches!(k, AttackKind::Area { .. })), kind(|k| matches!(k, AttackKind::Burst { .. })));
+        let open = open_tiles(&e);
+        let mut list = Vec::new();
+        let (mut thrown, mut nearer, mut dashed, mut followed, mut stayed) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for a in open.iter().step_by(5) {
+            for b in open.iter().step_by(2).filter(|b| *b != a && chebyshev(*a, **b) <= 11) {
+                let mut s = e.new_match(1);
+                (s.fighters[0].pos, s.fighters[1].pos) = (*a, *b);
+                let sees = can_see(&e.rules, &e.map, *a, *b);
+                turns_full(&e, &s, 0, &[None; 3], 3 + REACH + WHOLE, &mut list);
+                assert!((1..list.len()).all(|i| !list[..i].contains(&list[i])), "{map}: {a:?} {b:?}: a turn twice on the list");
+                for k in 0..17u8 {
+                    let go = match k { 0 => RawTurn::IDLE, 1..=8 => RawTurn::step(k - 1), _ => RawTurn::dash(k - 9) };
+                    if (1..=8).contains(&k) && e.map.step_blocked(*a, k - 1) {
+                        continue;
+                    }
+                    let mut next = s;
+                    e.step(&mut next, &[go, RawTurn::IDLE]);
+                    let from = next.fighters[0].pos;
+                    if sees {
+                        let throw = go.with_attack(frost, *b);
+                        let mut next = s;
+                        e.step(&mut next, &[throw, RawTurn::IDLE]);
+                        // (the step onto its tile leaves us where we are if it stays: the throw then is the one without a step)
+                        let onto = go.mv != DirIn::None && chebyshev(*a, *b) == 1 && from == *a;
+                        assert_eq!(next.n_areas == 1, list.contains(&throw) || onto, "{map}: {throw:?} from {a:?} at {b:?}");
+                        (thrown, nearer) = (thrown + next.n_areas as u32, nearer + (next.n_areas == 1 && chebyshev(*a, *b) > 7) as u32);
+                    } else if go.dash != DirIn::None {
+                        for t in list.iter().filter(|t| t.dash == go.dash) {
+                            let AttackIn::Named { attack, target: TargetIn::Tile(aim) } = t.attack else { continue };
+                            let mut next = s;
+                            e.step(&mut next, &[*t, RawTurn::IDLE]);
+                            assert!(next.fighters[0].cd_attack[attack as usize] > 0, "{map}: the engine does not take {t:?} from {a:?} at {b:?}");
+                            if attack != frost {
+                                assert_eq!(e.map.shot_aim(from, *b).or_else(|| e.map.shot_aim_off_wall(from, *b, 2)), Some(aim), "{map}: from {from:?} at {b:?}");
+                            }
+                            dashed += 1;
+                        }
+                    }
+                }
+                if chebyshev(*a, *b) == 1 {
+                    let Some(dir) = (0..8u8).find(|d| victris_engine::geom::add(*a, victris_engine::geom::DIR_VEC[*d as usize]) == *b && !e.map.step_blocked(*a, *d)) else { continue };
+                    let push = RawTurn::step(dir).with_burst(ring);
+                    assert!(list.contains(&push) && list.contains(&RawTurn::step(dir)), "{map}: the step from {a:?} onto {b:?}");
+                    for away in (0..8u8).filter(|d| !e.map.step_blocked(*b, *d) && victris_engine::geom::add(*b, victris_engine::geom::DIR_VEC[*d as usize]) != *a).map(RawTurn::step).chain([RawTurn::IDLE]) {
+                        let mut next = s;
+                        e.step(&mut next, &[push, away]);
+                        assert!(next.fighters[1].hp < s.fighters[1].hp, "{map}: {push:?} from {a:?} misses {b:?}, which plays {away:?}");
+                        if away == RawTurn::IDLE { stayed += 1 } else { followed += 1 }
+                    }
+                }
+            }
+        }
+        println!("{map}: {thrown} throws, {nearer} of them only by the turn's own way; {dashed} attacks with a dash at one out of sight; {followed} pushes of one that leaves, {stayed} of one that stays");
+        assert!(thrown > 1000 && nearer > 100 && followed > 100 && stayed > 20 && (dashed > 1000 || map == "arena-21"));
+    }
+}

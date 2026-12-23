@@ -17,8 +17,11 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_unseen_frost` | frost at an opponent out of sight, thrown at the wall or corner that the shots from cover are aimed at. Needs `tree_pv_corner_shots` and `tree_pv_wall_shots`. Without it the search never throws one there, and real opponents throw 1 to 2 a game at us |
 | `tree_pv_unseen_lanes` | shots at every tile an opponent out of sight can be on after its own turn, past corners and off a wall, however far off. Needs `tree_pv_unseen_lead`. Without it there is only the shot at the tile it is believed to stand on now, and none where no line reaches that tile or it is further off than sight goes; about 40% of songbirdx_com's shots from out of sight are of those kinds |
 | `tree_pv_unseen_odds` | a step's shots at an opponent out of sight are first shared out by each one's odds to hit over the ticks it flies. 1: the opponent goes by the network's shares and never learns of the shot. 2: once the shot comes into its sight it gets out of the way if one step or one dash can. Needs `tree_pv_unseen_lanes`. Without it they are shared out by the tile the opponent goes to in this tick, whether the shot flies one tick or five |
+| `tree_pv_frost_reach` | the frost's range is judged from the tile the turn ends on, as the game judges it. Without it it is judged from the tile the turn begins on: a step that brings an opponent 8 tiles off into range never has the throw on offer, and a dash out of range has one that the game does not take |
+| `tree_pv_whole_list` | two kinds of turn the search never had on its list. A dash that brings a hidden opponent into view with the shot (or frost) at it, and the step onto the opponent's own tile, plain or with the repulsor: if it leaves we follow and push it, if it stays we stay beside it and push it all the same |
 
-`isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own, and nothing else changed.
+`isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and
+with `tree_pv_frost_reach` and `tree_pv_whole_list` on columns and pillars.
 (`tree_pv_unseen_odds` is off again: with columns 220 and pillars 140 form 2 was level with none, 46.8% +-6.9 and 50.0% +-6.6 over 200 games each.) Version 16 was
 5c7c8a28c (generation 220 on columns) with the opponent's ages mended in the network of pillars (below), and nothing else changed. 5c7c8a28c was shock-trooper's version 20 (Dec 23: 00434b5f7) with generation 220 on columns in place of 200, and nothing else changed. That was
 spy-master's version 15 (ee898bbaf) with `tree_pv_unseen_lanes` on columns and pillars, which version 15's program
@@ -81,12 +84,31 @@ guesses a move, less for the later doublings of the lines, since each shot is wo
 it (`tests/flow.rs`), and a whole columns game is decided on every tick (`tests/pvflow.rs`).
 **Way back:** `tree_pv_unseen_odds` 0 or the line taken out.
 
+**Turns that were missing from the search's list** (`tree_pv_frost_reach`, `tree_pv_whole_list`). Every attack that players really sent in 197 games on
+the three maps against the list the search has at that position, the opponent's tile known: missing were the frost with a step or dash that brings
+the opponent into range, the shot with a dash that brings it into view (44 sent, 26 hit; other shots at one out of sight hit 8%) and the repulsor with the
+step onto its own tile (27 sent, 26 hit). songbirdx_com plays them 0.20, 0.88 and 0.24 times a game on columns, 0.64, 0.80 and 0.28 on pillars, our
+bots next to never. With both settings the list has a frost at an opponent in sight exactly where the engine takes it (columns, pillars and the open map,
+every turn from a drawn fifth of the tiles), every attack with a dash at one out of sight is one the engine takes, and the repulsor with the step onto its
+tile hits it whatever step it makes itself (`tests/cornershot.rs`). The chip's own code has the same lists (`tests/kernels.rs`) and makes the same
+choices as the ordinary search with them (`tests/flow.rs`); a whole columns game is decided on every tick (`tests/pvflow.rs`).
+The same network with against without, 200 games each at 800 lines, both from their own view, columns / pillars / open map: the frost's range alone
+(columns 246, pillars 203, open map 28) 47.8% +-7.1 / 52.0% +-5.9 / 54.2% +-6.8; `tree_pv_whole_list` alone (247, 204, 30) 59.8% +-7.0 / 51.5% +-6.8 /
+54.5% +-6.5; both 55.8% +-6.6 (hp +7.9 a game) / 52.2% +-6.3 / 51.0% +-6.7. The scouts' own networks with
+both (each side with `tree_pv_unseen_odds` 2): columns 220 58.0% +-7.2 (hp +5.1), pillars 140 52.2% +-5.9 (hp -1.2), the open map's 49.5% +-6.1 (hp -3.2),
+so the open map is left as it was. The same with that setting off, as here: columns 220 51.5% +-6.6 (hp +1.8), pillars 140 54.8% +-6.8 (hp +4.0); both
+sets together columns 54.8% +-4.9, pillars 53.5% +-4.5 (400 games each). How often they play the three a game, over 48 games at 6,400 lines: columns 0.15, 0.75 and 0.09, pillars 0.40, 0.68 and 0.16.
+None of these networks had been taught with them; self-play has both on both sides since 16:44Z (pillars, open map) and 16:48Z (columns) on Dec 23.
+With everything the bot isn't told made up anew it plays the same game byte for byte, on all three maps.
+A line of the search costs up to 8% more on a processor (4,000 lines at positions of real games). The time a turn is the playbook's, as before.
+**Way back:** the two lines taken out.
+
 **The other three settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
 two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map 50.0% +-6.9 (160 games).
 
 `scout-nets/wide` stays the folder for the processor on the open map.
 
-**Build** (on the Mac): the commit that adds `tree_pv_unseen_odds` or later, for all the settings (96a125c30 for all but that one); an older program passes over those it does not know. Networks with 663 inputs need
+**Build** (on the Mac): the commit that adds `tree_pv_whole_list` or later, for all the settings (738751a7f for all but `tree_pv_frost_reach` and `tree_pv_whole_list`); an older program passes over those it does not know. Networks with 663 inputs need
 249e0e4 or later.
 **Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
 **Way back**: spy-master v16's playbook and its networks' folder `isolation-c220-p140-mix`; the release stays; `tree_pv_unseen_lanes` false, or spy-master v15's playbook and release (ee898bbaf); the networks and their folder are the same.

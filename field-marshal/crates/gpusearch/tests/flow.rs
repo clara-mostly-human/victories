@@ -124,7 +124,8 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bo
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
-        let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
+        // (the wider lists, `reach` and `whole`, with the shots into the lanes: the scouts play them together)
+        let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, reach: lanes, whole: lanes, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
         for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
         }

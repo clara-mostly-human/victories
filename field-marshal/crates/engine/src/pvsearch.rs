@@ -68,6 +68,12 @@ pub struct PvConfig {
     /// (`pvnet::turns_full`). Indexed by fighter: the searching side's own to take them, the
     /// other side's so the search knows where it can be hit.
     pub corner: [u8; 2],
+    /// The frost burst is on offer where the rules take it, seen from the tile the turn ends on (`pvnet::REACH`): a step nearer
+    /// brings an opponent 8 tiles off into its range. Both fighters, at every position.
+    pub reach: bool,
+    /// Two kinds of turn the list left out are on offer (`pvnet::WHOLE`): a shot or a frost with the dash that brings a hidden
+    /// opponent into view, and the step onto the other's own tile, plain or with the repulsor. Both fighters, at every position.
+    pub whole: bool,
     /// Every position is read by the network as each fighter knows it (`pvnet::encode_known`):
     /// out of sight a fighter's value and turn shares come from the other as it last saw it and
     /// the ticks since, never from where the other is in the line. For a network taught that
@@ -88,7 +94,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false }
     }
 }
 
@@ -602,10 +608,11 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
         (true, true) => cfg.blind_tiles[f],
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
     });
-    Aims { tiles, corner: cfg.corner }
+    let more = if cfg.reach { crate::pvnet::REACH } else { 0 } + if cfg.whole { crate::pvnet::WHOLE } else { 0 };
+    Aims { tiles, corner: cfg.corner.map(|c| c + more) }
 }
 
-/// `aims` as its parts: each fighter's tiles, and whether it has the shots past a corner.
+/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach` and `whole`.
 pub fn aims_of(cfg: &PvConfig, root: &State) -> ([Aim; 2], [u8; 2]) {
     let a = aims(cfg, root);
     (a.tiles, a.corner)
