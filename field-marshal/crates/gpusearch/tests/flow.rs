@@ -112,11 +112,11 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
     told
 }
 
-fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
-    as_the_search_with(map, seeds, since, PvConfig::default().c, false, 0, false)
+fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool, held: bool) {
+    as_the_search_with(map, seeds, since, held, PvConfig::default().c, false, 0, false)
 }
 
-fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bool, odds: u8, dodge: bool) {
+fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, held: bool, c: f32, lanes: bool, odds: u8, dodge: bool) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
@@ -126,6 +126,12 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bo
         // the settings the live bots use, and some they do not
         // (the wider lists, `reach` and `whole`, with the shots into the lanes: the scouts play them together)
         let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, dodge, reach: lanes, whole: lanes, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
+        // some moves ruled out at the root for one fighter, or a price on some of them and on attacks for both (0.06: some 6 hp)
+        let cfg = match (held, g) {
+            (true, 0) => PvConfig { root_gos: [0, 0b1_0010_1001_0110_1001], ..cfg },
+            (true, _) => PvConfig { root_price: [0, 1].map(|x| std::array::from_fn(|go| if go % 3 == x { 0.06 } else { 0.0 })), root_with: [[[-0.04; 17]; 4], [[0.03; 17]; 4]], ..cfg },
+            _ => cfg,
+        };
         for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
         }
@@ -142,40 +148,44 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bo
 
 #[test]
 fn whole_games_as_the_live_search_on_arena() {
-    as_the_live_search("arena-21", [100, 101], false);
+    as_the_live_search("arena-21", [100, 101], false, false);
 }
 #[test]
 fn whole_games_as_the_live_search_on_columns() {
-    as_the_live_search("columns-21", [100, 101], false);
+    as_the_live_search("columns-21", [100, 101], false, false);
 }
 #[test]
 fn whole_games_as_the_live_search_on_pillars() {
-    as_the_live_search("pillars-21", [100, 101], false);
+    as_the_live_search("pillars-21", [100, 101], false, false);
 }
 
 #[test]
 fn whole_games_with_how_long_ago_things_were_seen() {
-    as_the_live_search("columns-21", [102, 103], true);
-    as_the_live_search("pillars-21", [102, 103], true);
+    as_the_live_search("columns-21", [102, 103], true, false);
+    as_the_live_search("pillars-21", [102, 103], true, false);
+}
+#[test]
+fn whole_games_with_the_root_held_to_some_moves() {
+    as_the_live_search("columns-21", [104, 105], false, true);
 }
 #[test]
 fn whole_games_with_a_weaker_pull_of_the_networks_shares() {
-    as_the_search_with("pillars-21", [5, 6], false, 1.0, false, 0, false);
+    as_the_search_with("pillars-21", [5, 6], false, false, 1.0, false, 0, false);
 }
 #[test]
 fn whole_games_with_shots_into_the_lanes_of_a_fighter_out_of_sight() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 0, false);
-    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true, 0, false);
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 0, false);
+    as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 0, false);
 }
 #[test]
 fn whole_games_where_a_shot_in_sight_is_got_out_of_the_way_of() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 0, true);
-    as_the_search_with("pillars-21", [100, 101], true, PvConfig::default().c, true, 0, true);
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 0, true);
+    as_the_search_with("pillars-21", [100, 101], true, false, PvConfig::default().c, true, 0, true);
 }
 #[test]
 fn whole_games_with_those_shots_shared_out_by_their_odds_to_hit() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 1, false);
-    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true, 2, false);
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 1, false);
+    as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 2, false);
 }
 #[test]
 fn one_store_serves_several_maps_and_comes_back_after_a_silence() { several_maps(false) }

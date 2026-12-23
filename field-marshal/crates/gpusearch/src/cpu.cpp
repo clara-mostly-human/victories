@@ -190,6 +190,7 @@ void gs_flow_finish(Flow* f) {
 }
 // no more than `lines` lines, counted from the planting
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
+void gs_flow_dear(Flow* f, unsigned x, const float* dear, unsigned n) { f->dear[x].assign(dear, dear + n); }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
 // how the ways to a position share it (`FlowHow::join`), from the next planting on

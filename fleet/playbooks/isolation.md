@@ -189,3 +189,29 @@ turn is drawn from the solution; elsewhere the most searched one is sent as befo
 **Look at after the start:** the tick log's `"mixed": [gain, share of the most searched turn, turns to choose from]`, there only where a turn was drawn: about 5 to 15% of the ticks in
 sight; and dashes and repulsors a game, which should stay where they were.
 **Way back:** `isolation.json`.
+
+## The hidden-step rule on columns (`isolation-open-steps.json`)
+
+`isolation-open.json` with one line more in the section of columns-21: `unseen_open`, the folder with the lists of winning setups and, after the `@`, the mark of the list
+of 5 hp and more. Out of sight of the other the search chooses as before; then its turn is changed where another way over the next five turns is at least 1 hp less open to
+a setup of the lists, a shot from where we can't see or a frost, and the better one with what the search says of both. Our own pushes stay, and a pad is only ever a
+reason to stay with the search's turn (`crates/bot/src/dark.rs`, `closed`; `crates/engine/src/route.rs`). Pillars and the open map have no such line: nothing changes there.
+Program: the commit that adds this playbook or later. An older one passes over the line.
+
+Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/setups/`, with two files from `setups/` of the shared folder (140 MB together):
+
+- `columns-12hp.pack`: sha256 `f7ed5a030c0abb5956a73bd14e82556c71dd4f8826d893c99f442ab333f3637f`
+- `columns-5hp-dec23b.pack`: sha256 `d4b6e9312fadd304f7a2de5115487081fe693b5f6634dff628dc4c0d39326079`
+
+They are read as the bot starts. If one can't be read the bot writes `columns-21 is played without its setups lists: ...` to its error log and plays on without the rule.
+
+What is known of it, columns, the scouts' network of generation 160 at 800 lines:
+
+- against the same bot without it 90-94-16 (49.0% +-6.6): level, pads and healing too. On pillars 46.2% +-6.6, so it is off there.
+- the first 45 ticks of the same 799 starts: 1.8 hp further ahead (0.7 to 2.9). From tick 75 on, only the turns it changes played on both ways, 1,138 stretches out of
+  sight: 3.1 hp ahead after 20 ticks (1.6 to 4.7), 1.3 after 30 (0 to 2.6).
+- is the danger it warns of there? In real games, for the turns really made: each hp said above the best way was followed by 1.25 hp lost in the next 8 turns
+  against songbird (473 games, +-0.10), 0.91 against the other bots of the ladder (464 games, +-0.12). That is not yet what the rule saves: the ladder says that.
+- on 32 real games against songbird it changes about 14 turns a game and takes 4 ms a turn out of sight, 33 at the most.
+
+**Way back:** `isolation-open.json`.

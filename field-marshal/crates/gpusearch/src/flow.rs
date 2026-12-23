@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Onward, PvConfig};
+use victris_engine::pvsearch::{aims_of, earned, hold_root, lead_turns, widen, Act, Onward, PvConfig};
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -139,6 +139,7 @@ extern "C" {
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
+    fn gs_flow_dear(f: *mut c_void, x: u32, dear: *const f32, n: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_pull(f: *mut c_void, c: f32);
@@ -753,7 +754,11 @@ impl<C: Chip> Flow<C> {
             self.settle();
         }
         if !self.sound() { return Err(Not::Lost); }
-        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.edit_root(|a| {
+            widen(a, cfg.even, cfg.even_root);
+            hold_root(a, &cfg.root_gos);
+        });
+        self.price_root(cfg);
         Ok(())
     }
     /// Where attacks at a fighter out of sight are aimed from now on: before a search from a root
@@ -794,11 +799,18 @@ impl<C: Chip> Flow<C> {
             for (a, b) in t.2[d.acts[x] as usize..][..n].iter_mut().zip(&l[x]) {
                 *a = GAct { code: b.code(), prior: b.prior, n: b.n, w: b.w };
             }
-            if n > had {
-                // (added turns do not stand by their share: all of them are looked at)
+            if n > had || l[x].iter().any(|a| a.prior < 0.0) {
+                // (added turns do not stand by their share, nor do a root's with some ruled out: all of them are looked at)
                 d.len = d.len & !(0xffff << (16 * x)) | (n as u32) << (16 * x);
                 d.hi[x] = n as u32;
             }
+        }
+    }
+    /// The prices of the root's turns (`PvConfig::price`), one by one: again whenever its lists change.
+    fn price_root(&mut self, cfg: &PvConfig) {
+        for x in 0..2 {
+            let dear: Vec<f32> = if cfg.priced(x) { self.lists()[x].iter().map(|a| cfg.price(x, &a.turn())).collect() } else { Vec::new() };
+            unsafe { gs_flow_dear(self.f, x as u32, dear.as_ptr(), dear.len() as u32) };
         }
     }
     /// What the search did since the tree was planted, positions in the store, lines waiting.
@@ -929,7 +941,11 @@ impl<C: Chip> Flow<C> {
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
                     let mut onward = if self.led == 0 { Onward::default() } else { std::mem::take(&mut self.onward) };
                     self.led = n;
-                    self.edit_root(|a| lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward));
+                    self.edit_root(|a| {
+                        lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward);
+                        hold_root(a, &l.cfg.root_gos);
+                    });
+                    self.price_root(l.cfg);
                     self.onward = onward;
                 }
             }
@@ -1244,7 +1260,11 @@ impl<C: Chip> Flow<C> {
         let Some(id) = self.child(i, j) else { return false };
         unsafe { gs_flow_root(self.f, id) };
         (self.led, self.tidied) = (0, 0);
-        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.edit_root(|a| {
+            widen(a, cfg.even, cfg.even_root);
+            hold_root(a, &cfg.root_gos);
+        });
+        self.price_root(cfg);
         true
     }
 

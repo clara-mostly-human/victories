@@ -452,6 +452,7 @@ impl Session {
                     t.heard_shot |= playbook.track_heard_shot;
                     t.unseen_deeds |= playbook.track_unseen;
                     t.healing |= playbook.track_healing;
+                    t.dark = crate::dark::begin(&playbook, &t.engine);
                     Some(t)
                 }
                 Err(e) => {
