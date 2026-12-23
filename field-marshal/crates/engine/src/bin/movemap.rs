@@ -1,12 +1,16 @@
 //! The movement map of a map (`victris_engine::movemap`): how many positions it has, how large
 //! it is, how long it takes, and a backward pass over it.
 //!
-//! movemap [MAP] [--check 1] [--reached 1] [--ticks N]
+//! movemap [MAP] [--check 1] [--reached 1] [--ticks N] [--setups FILE [--gain HP]]
+//!
+//! With --setups the passes are over the setups of the file (`victris_engine::setups`), with every
+//! weapon ready; without, over an example.
 
 use std::time::Instant;
 use victris_engine::geom::chebyshev;
 use victris_engine::map::PadKind;
 use victris_engine::movemap::MoveMap;
+use victris_engine::setups::{Arms, Setups};
 use victris_engine::step::zone_radius_at;
 use victris_engine::Engine;
 
@@ -55,7 +59,25 @@ fn main() {
         println!("check against the engine: {played} moves played, {wrong} differ ({:.2?})", t.elapsed());
     }
     let ticks = flag("--ticks");
-    if ticks > 0 {
+    if let Some(file) = args.iter().position(|a| a == "--setups").and_then(|i| args.get(i + 1)) {
+        let (s, refused) = Setups::read(&m, &std::fs::read_to_string(file).expect("the setups"));
+        refused.iter().for_each(|r| println!("not used, {r}"));
+        let (ready, gain) = (Arms::default(), flag("--gain") as f64);
+        // power that lasts: a setup that needs it counts
+        let powered = Arms { power: i32::MAX, ..ready };
+        for (name, ours) in [("without power", ready), ("with power", powered)] {
+            let marked = s.marked(&m, &ours, &ready, gain);
+            println!("{} setups, {name}: {} positions", s.all.len(), m.count(&marked));
+            println!("  one tick before, by how many of their replies get out of our best move: {:?}", m.by_escapes(&marked));
+            // the same setups against us, and from where we surely stay out of them
+            let clear = m.outside(&m.swapped(&marked));
+            let (force, mut out) = (s.force(&m, &ours, &ready, gain, ticks), clear.clone());
+            for (k, f) in force.iter().rev().enumerate() {
+                println!("  {k:>2} ticks: we can force one from {:>9} positions, can surely stay out of theirs from {:>9}", m.count(f), m.count(&out));
+                out = m.back(None, Some(&clear), &out);
+            }
+        }
+    } else if ticks > 0 {
         // an example goal: we stand beside them, they did not dash this tick, and a push of the
         // repulsor from here throws them into a wall
         let push = e.rules.attacks.iter().find_map(|a| match a.kind {

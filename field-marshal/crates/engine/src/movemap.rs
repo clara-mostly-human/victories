@@ -190,6 +190,9 @@ impl MoveMap {
     pub fn tile_at(&self, p: P) -> u16 {
         (p[1] * self.w as i32 + p[0]) as u16
     }
+    pub fn is_floor(&self, p: P) -> bool {
+        (0..self.w as i32).contains(&p[0]) && (0..self.h as i32).contains(&p[1]) && bit(&self.floor, self.tile_at(p) as usize)
+    }
     pub fn n_waits(&self) -> usize {
         self.waits.len()
     }

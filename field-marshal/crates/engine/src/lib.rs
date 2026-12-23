@@ -26,6 +26,7 @@ pub mod pvsearch;
 pub mod rawnet;
 pub mod replay;
 pub mod rules;
+pub mod setups;
 pub mod state;
 pub mod step;
 pub mod strategy;
