@@ -6,6 +6,8 @@ use victris_engine::geom::{add, DIR_VEC};
 use victris_engine::movemap::{Mirror, MoveMap, GOS};
 use victris_engine::setuppack::{query, Pack};
 
+mod pass;
+pub use pass::Answer;
 mod seek;
 mod turn;
 use turn::Turns;
@@ -89,6 +91,8 @@ struct Kind {
     back: u32,
     /// one seeker, the other by odds (only with `Form::fine`)
     seek: u32,
+    /// one move of ours for what we get and what they get (`pass`); the second where both mix, the third with the moves held
+    pass: [u32; 3],
     mix: Option<u32>,
     waits: Vec<u32>,
     /// where their part of the list of open positions begins
@@ -106,10 +110,12 @@ pub struct Form {
     pub hp: f32,
     /// tables of floats (`fine`) in place of 16 bits (`values`), only for `far_part`
     pub fine: bool,
+    /// how often the other makes a move after which a setup of ours is on it, as a share of its odds (`pass`)
+    pub clear: f32,
 }
 impl Default for Form {
     fn default() -> Form {
-        Form { alone: false, fade: 1.0, hp: HP, fine: false }
+        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: victris_engine::crossing::CLEAR }
     }
 }
 
@@ -184,13 +190,13 @@ impl<'a> MoveGpu<'a> {
     }
     pub fn open_as(m: &'a MoveMap, off: bool, form: Form) -> Result<MoveGpu<'a>, String> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n{}", form.fade, if form.fine { "#define FINE\n" } else { "" });
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n#define CLEAR {:?}f\n#define SHOT {:?}f\n{}", form.fade, form.clear, form.hp / 6.0, if form.fine { "#define FINE\n" } else { "" });
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let parts = m.parts();
         // the pairs of waits by what they allow
         let can = |w: usize| { let n = parts.next[w]; n[1].is_some() as u32 | (n[2].is_some() as u32) << 1 };
         let head = head + &turn::head(&(0..waits).map(can).collect::<Vec<_>>());
-        let src = CString::new(head + file.as_deref().unwrap_or(concat!(include_str!("move.metal"), include_str!("turn.metal"), include_str!("seek.metal")))).unwrap();
+        let src = CString::new(head + file.as_deref().unwrap_or(concat!(include_str!("move.metal"), include_str!("turn.metal"), include_str!("seek.metal"), include_str!("pass.metal")))).unwrap();
         let mut err = [0 as c_char; 4096];
         let p = unsafe { mg_open(src.as_ptr(), err.as_mut_ptr(), err.len()) };
         if p.is_null() {
@@ -211,10 +217,11 @@ impl<'a> MoveGpu<'a> {
         for (c, v) in of.into_iter().enumerate().filter(|x| !x.1.is_empty()).rev() {
             let (ca, cb) = (c as u32 / 4, c as u32 % 4);
             let many = |c: u32| if c == 3 { 17 } else { 9 };
+            let few = |c: u32| if c == 0 { 1 } else { many(c) };
             let mix = if ca > 0 && cb > 0 { Some(kernel(&format!("mix_{}_{}", many(ca), many(cb)), [ca, cb])?) } else { None };
             let n = v.len();
             is.push(([ca, cb], n * homes * places));
-            kinds.push(Kind { back: kernel("back", [ca, cb])?, seek: if form.fine { kernel("seek", [ca, cb])? } else { NONE }, mix, waits: v, from });
+            kinds.push(Kind { back: kernel("back", [ca, cb])?, seek: if form.fine { kernel("seek", [ca, cb])? } else { NONE }, pass: if form.fine { let x = format!("pass_{}_{}", few(ca), few(cb)); [kernel(&x, [ca, cb])?, if mix.is_some() { kernel(&(x.clone() + "_mixing"), [ca, cb])? } else { NONE }, kernel(&format!("pass_{}_{}_held", few(ca), few(cb)), [ca, cb])?] } else { [NONE; 3] }, mix, waits: v, from });
             from += if mix.is_some() { (n * homes * places) as u32 } else { 0 };
         }
         let paths = (0..m.tiles.len()).map(|i| std::array::from_fn(|go| {

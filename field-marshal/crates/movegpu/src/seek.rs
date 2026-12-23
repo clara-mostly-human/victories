@@ -2,15 +2,15 @@
 
 use super::*;
 
-const ODDS: u32 = 44;
-const SEEN: u32 = 45;
-const WENT: u32 = 46;
+pub(super) const ODDS: u32 = 44;
+pub(super) const SEEN: u32 = 45;
+pub(super) const WENT: u32 = 46;
 
 impl MoveGpu<'_> {
     /// How the other moves: `of(seen, can, go, b)`, the odds of its go from place `b` when it sees the seeker on place `seen`
     /// and may do `can` (1 step, 2 dash, 3 both).
     pub fn habits(&mut self, of: impl Fn(usize, usize, usize, usize) -> f32) {
-        assert!(self.form.fine && self.form.alone);
+        assert!(self.form.fine);
         let n = self.places;
         let odds = self.buf::<f32>(ODDS, n * 4 * n * GOS);
         for (at, to) in odds.chunks_mut(n * GOS).enumerate() {

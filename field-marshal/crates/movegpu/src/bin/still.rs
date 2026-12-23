@@ -39,7 +39,7 @@ fn odds_of(e: &Engine, habits: &str) -> Odds {
 /// The same table worked out on the GPU.
 fn make(e: &Engine, m: &MoveMap, pack: &Pack, out: &str, habits: &str, least: f32, most: usize) {
     let odds = odds_of(e, habits);
-    let mut g = MoveGpu::open_as(m, false, Form { alone: true, fade: FADE, hp: PER_HP, fine: true }).unwrap();
+    let mut g = MoveGpu::open_as(m, false, Form { alone: true, fade: FADE, hp: PER_HP, fine: true, ..Form::default() }).unwrap();
     g.setups(pack);
     g.habits(|seen, can, go, b| odds.of(seen, can, go)[b]);
     let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
@@ -145,7 +145,7 @@ fn main() {
         return make(&e, &m, &pack, &args[2], habits, least, most);
     }
     let by = word("--by").map(|f| std::fs::read(f).unwrap());
-    let mut g = MoveGpu::open_as(&m, false, Form { alone: true, fade: FADE, hp: PER_HP, fine: true }).unwrap();
+    let mut g = MoveGpu::open_as(&m, false, Form { alone: true, fade: FADE, hp: PER_HP, fine: true, ..Form::default() }).unwrap();
     g.setups(&pack);
     let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
     let size = homes * w * w * n;
