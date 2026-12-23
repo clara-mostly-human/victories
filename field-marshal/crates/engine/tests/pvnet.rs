@@ -446,7 +446,10 @@ fn weighing_compares_our_turns_against_what_is_expected_and_their_best_answer() 
             let top = before[0].iter().max_by_key(|a| a.1).unwrap().0;
             assert!(w.iter().any(|a| a.turn == top));
             // the turn to play is the search's own choice, unless another did better against the mix
-            assert!(w[0].turn == top || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
+            // (turns with equally many visits: any of them can be its choice)
+            let most = before[0].iter().map(|a| a.1).max().unwrap();
+            let chosen = before[0].iter().any(|a| a.0 == w[0].turn && a.1 == most);
+            assert!(chosen || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
             // it spent lines, and no more than it was given
             let after: u32 = search.root()[0].iter().map(|a| a.1).sum();
             assert!(after > total && after <= total + 400, "{} lines spent of 400", after - total);
@@ -605,9 +608,13 @@ fn a_position_no_line_was_played_on_from_is_searched_like_a_fresh_one() {
     let net = random_net(23);
     let mut s = e.new_match(11);
     let mut tried = 0;
-    for _ in 0..30 {
-        if s.result.is_some() {
+    // (how often such a position turns up hangs on the made-up network: as many ticks as it takes, 30 at least)
+    for n in 0..200 {
+        if n >= 30 && tried >= 5 {
             break;
+        }
+        if s.result.is_some() {
+            s = e.new_match(11 + n);
         }
         let mut kept = Search::new(&e, &net, PvConfig::default());
         kept.iterate(&s, 400);
@@ -879,6 +886,136 @@ fn the_search_can_lead_its_shots_and_expects_the_other_fighter_to() {
     }
     println!("{searched} positions searched; lead shots in {with_leads} turn lists ({stood} with the other fighter unable to move this tick), {leads_tried} of them tried, the tree moved on under one {moved_on} times");
     assert!(with_leads >= 20 && leads_tried >= 50 && moved_on >= 3 && stood >= 3);
+}
+
+#[test]
+fn the_search_can_shoot_along_any_line_and_throw_frost_beside_the_other_fighter() {
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::{AttackIn, TargetIn};
+    let e = Engine::shipped("columns-21");
+    let net = random_net(31);
+    let kind = |want: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| want(&a.kind)).unwrap() as u8;
+    let (shot, frost) = (kind(|k| matches!(k, AttackKind::Projectile { .. })), kind(|k| matches!(k, AttackKind::Area { .. })));
+    let aim = |t: &RawTurn, with: u8| match t.attack {
+        AttackIn::Named { attack, target: TargetIn::Tile(p) } if attack == with => Some(p),
+        _ => None,
+    };
+    let (mut more_shots, mut beside, mut tried, mut on_it) = (0, 0, 0, 0);
+    for seed in 0..10 {
+        let game = random_game(&e, 700 + seed, 300);
+        let mut s = e.new_match(game.seed);
+        for (k, t) in game.ticks.iter().enumerate() {
+            if k % 5 == 3 && s.result.is_none() {
+                let run = |rays: usize, frosts: usize| {
+                    let mut search = Search::new(&e, &net, PvConfig { lead_at: 100, rays, frosts, ..Default::default() });
+                    search.iterate(&s, 500);
+                    search.root()
+                };
+                let (leads, both) = (run(0, 0), run(4, 2));
+                for x in 0..2 {
+                    let at = s.fighters[1 - x].pos;
+                    assert_eq!(both[x].iter().map(|a| a.1).sum::<u32>(), 500);
+                    // off, a frost is only thrown at the other fighter's tile
+                    assert!(leads[x].iter().all(|a| aim(&a.0, frost).is_none_or(|p| p == at)));
+                    for (i, a) in both[x].iter().enumerate() {
+                        assert!(both[x][..i].iter().all(|b| b.0 != a.0), "a turn is in the list twice");
+                        let (far_shot, side) = (aim(&a.0, shot).is_some_and(|p| p != at), aim(&a.0, frost).is_some_and(|p| p != at));
+                        if !far_shot && !side {
+                            continue;
+                        }
+                        let mut pair = [RawTurn::IDLE; 2];
+                        pair[x] = a.0;
+                        let mut after = s;
+                        e.step(&mut after, &pair);
+                        let with = if side { frost } else { shot };
+                        assert!(after.fighters[x].cd_attack[with as usize] > 0 || after.result.is_some(), "the engine did not take {:?}", a.0);
+                        tried += (a.1 > 0) as u32;
+                        if side {
+                            beside += 1;
+                            // the blast still takes in the tile the other fighter stands on
+                            on_it += after.areas[..after.n_areas as usize].iter().any(|b| b.owner as usize == x && e.map.in_blast(b.pos, b.radius, at)) as u32;
+                        } else if leads[x].iter().all(|b| b.0 != a.0) {
+                            more_shots += 1;
+                        }
+                    }
+                }
+            }
+            e.step(&mut s, &t.turns);
+        }
+    }
+    println!("{more_shots} more aims for shots, {beside} frost throws beside the other fighter, {tried} of all copies tried");
+    assert!(more_shots >= 20 && beside >= 50 && tried >= 50);
+    assert_eq!(on_it, beside);
+}
+
+/// `PvConfig::lanes`: at a fighter out of sight the root also has shots at where it can be after its own turn. Each of them hits, in the engine
+/// itself, a fighter that stands where one of its turns takes it; in sight, with the gun empty and without the switch there are none.
+#[test]
+fn the_search_can_shoot_into_the_lanes_of_a_fighter_out_of_sight() {
+    use victris_engine::observe::can_see;
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::AttackIn;
+    let net = random_net(37);
+    for map in ["columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let shot = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+        let shoots = |t: &RawTurn| matches!(t.attack, AttackIn::Named { attack, .. } if attack as usize == shot);
+        let open: Vec<[i32; 2]> = (0..e.map.h).flat_map(|y| (0..e.map.w).map(move |x| [x, y])).filter(|p| !e.map.is_wall(*p)).collect();
+        let (mut dark, mut light, mut added, mut no_line, mut far) = (0, 0, 0, 0, 0);
+        for k in 0..160usize {
+            let (a, b) = (open[k * 37 % open.len()], open[(k * 101 + 13) % open.len()]);
+            if a == b {
+                continue;
+            }
+            let mut s = e.new_match(k as i64);
+            (s.fighters[0].pos, s.fighters[1].pos) = (a, b);
+            if k % 4 == 3 {
+                s.fighters[1].cd_attack[shot] = 5;
+            }
+            let run = |lanes: bool| {
+                let mut search = Search::new(&e, &net, PvConfig { lead_at: 100, corner: [3; 2], lanes, ..Default::default() });
+                search.iterate(&s, 300);
+                search.root()
+            };
+            let (with, without) = (run(true), run(false));
+            let seen = can_see(&e.rules, &e.map, a, b);
+            if seen { light += 1 } else { dark += 1 }
+            for x in 0..2 {
+                assert_eq!(with[x].iter().map(|a| a.1).sum::<u32>(), 300);
+                let mut list = Vec::new();
+                victris_engine::pvnet::turns_full(&e, &s, x, &[None; 3], 3, &mut list);
+                if seen || s.fighters[x].cd_attack[shot] > 0 {
+                    assert_eq!(with[x].len(), without[x].len(), "{map}: more turns in sight or with an empty gun");
+                    continue;
+                }
+                let mut theirs = Vec::new();
+                victris_engine::pvnet::turns_full(&e, &s, 1 - x, &[None; 3], 0, &mut theirs);
+                theirs.retain(|t| t.attack == AttackIn::None);
+                for (i, (t, _, _)) in with[x].iter().enumerate() {
+                    assert!(with[x][..i].iter().all(|b| b.0 != *t), "{map}: a turn is in the list twice");
+                    if !shoots(t) || list.contains(t) {
+                        continue;
+                    }
+                    added += 1;
+                    no_line += list.iter().all(|u| !shoots(u) || u.mv != t.mv || u.dash != t.dash) as u32;
+                    far += (victris_engine::geom::chebyshev(a, b) > e.rules.sight_radius) as u32;
+                    let hits = theirs.iter().any(|u| {
+                        let (mut pair, mut n, mut to) = ([*t; 2], s, s);
+                        (pair[x], pair[1 - x]) = (RawTurn::IDLE, *u);
+                        e.step(&mut to, &pair);
+                        n.fighters[1 - x].pos = to.fighters[1 - x].pos;
+                        (pair[x], pair[1 - x]) = (*t, RawTurn::IDLE);
+                        e.step(&mut n, &pair);
+                        (0..20).for_each(|_| if n.result.is_none() && n.fighters[1 - x].hp == s.fighters[1 - x].hp { e.step(&mut n, &[RawTurn::IDLE; 2]); });
+                        n.fighters[1 - x].hp < s.fighters[1 - x].hp
+                    });
+                    assert!(hits, "{map}: {t:?} from {:?} at {:?} hits none of its turns", s.fighters[x].pos, s.fighters[1 - x].pos);
+                }
+            }
+        }
+        println!("{map}: {dark} pairs out of sight, {light} in sight; {added} shots into lanes, {no_line} after a step with no shot in the list, {far} further off than sight goes");
+        assert!(dark > 40 && light > 10 && added > 300 && no_line > 50 && far > 50);
+    }
 }
 
 #[test]

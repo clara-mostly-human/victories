@@ -52,6 +52,8 @@ fn main() {
     let mut ticks = [0u64; 5];
     let mut names: Vec<String> = Vec::new();
     let mut games = 0u32;
+    // shots fired while neither saw the other: [side hit][fired, hits, hp], hits by ticks since; and by game what each side lost to them
+    let (mut blind, mut after, mut each) = ([[0f64; 3]; 2], [[0u32; 8]; 2], Vec::new());
     for path in &files {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let Ok(replay) = parse_replay(&text) else { continue };
@@ -68,6 +70,7 @@ fn main() {
         let mut events = Vec::new();
         // ticks in a row out of sight, and ticks since the two last could not see each other
         let (mut out, mut since) = (0u32, 1000u32);
+        let (mut flying, mut took): (Vec<(u32, u8, i32)>, [f64; 2]) = (Vec::new(), [0.0; 2]);
         let side = |fighter: u8| if fighter as usize - 1 == me { 0 } else { 1 };
         for t in replay.ticks.iter() {
             if s.result.is_some() {
@@ -95,6 +98,23 @@ fn main() {
             e.step_events(&mut s, &t.turns, &mut events);
             for ev in &events {
                 match ev {
+                    Event::ProjectileSpawn { projectile, owner, .. } if !seen => {
+                        blind[1 - side(*owner)][0] += 1.0;
+                        flying.push((*projectile, *owner, s.tick));
+                    }
+                    Event::ProjectileEnd { projectile, reason: "hit", .. } => {
+                        if let Some(f) = flying.iter().find(|f| f.0 == *projectile) {
+                            let hp: i32 = events.iter().find_map(|x| match x {
+                                Event::Hit { attacker, attack, damage, .. } if *attacker == f.1 && matches!(e.rules.attacks[*attack as usize].kind, victris_engine::rules::AttackKind::Projectile { .. }) => Some(*damage),
+                                _ => None,
+                            }).unwrap_or(0);
+                            let x = 1 - side(f.1);
+                            blind[x][1] += 1.0;
+                            blind[x][2] += hp as f64;
+                            took[x] += hp as f64;
+                            after[x][((s.tick - f.2) as usize).min(7)] += 1;
+                        }
+                    }
                     Event::Hit { target, attack, damage, .. } => lost[kind][side(*target)][(*attack as usize).min(n - 1)] += *damage as f64,
                     Event::WallSlam { target, damage, .. } => lost[kind][side(*target)][n] += *damage as f64,
                     Event::Collision { fighters, damage, .. } => {
@@ -117,8 +137,12 @@ fn main() {
                 }
             }
         }
+        each.push(took);
     }
     let g = games.max(1) as f64;
+    let mean = each.iter().map(|x| x[0] - x[1]).sum::<f64>() / g;
+    let off = 1.96 * (each.iter().map(|x| (x[0] - x[1] - mean).powi(2)).sum::<f64>()).sqrt() / g;
+    println!("shots fired while neither saw the other: {bot} lost {:.1} hp a game to them, its opponent {:.1}, {mean:+.1} +-{off:.1}; fired at it {:.1} / {:.1} a game, hits {:.3} / {:.3} a shot; by ticks since {:?} / {:?}", blind[0][2] / g, blind[1][2] / g, blind[0][0] / g, blind[1][0] / g, blind[0][1] / blind[0][0], blind[1][1] / blind[1][0], after[0], after[1]);
     println!("{games} games of {bot}; hp a game lost to each kind of hit, and attacks a game started, by kind of tick ({bot} / opponent)");
     for k in 0..5 {
         println!("== {} ({:.0} ticks a game)", KINDS[k], ticks[k] as f64 / g);

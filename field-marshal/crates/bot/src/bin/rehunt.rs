@@ -355,7 +355,7 @@ fn replay_spell(e: &victris_engine::Engine, seed: i64, x: usize, states: &[State
                 }
             });
         }
-        if book.tree_pv_ponder > 0 && d.note == "pv" {
+        if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
             marshal::policy::pv_ponder(&tracker, book, book.tree_pv_ponder, None);
         }
         let mut both = turns[k];

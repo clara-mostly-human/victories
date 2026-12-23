@@ -76,7 +76,14 @@ pub const IN_RING: usize = B_RING_T + N_RING_T;
 const B_SOON: usize = IN_RING;
 const N_SOON: usize = 2 * PADS;
 /// Number of inputs of one view.
-pub const IN: usize = B_SOON + N_SOON;
+pub const IN_SOON: usize = B_SOON + N_SOON;
+// how long ago the side whose knowledge the position is (`State::since`) last saw the other fighter and each pad that may have been taken
+// since: two numbers each, up to 10 and up to 40 ticks. First for the view of that side itself, then the same for the other fighter's view.
+// Nobody's knowledge, or seen now: none of them.
+const B_SINCE: usize = IN_SOON;
+const N_SINCE: usize = 2 * (1 + PADS);
+/// Inputs in all. Networks made before the ones above read the first `IN_SOON`.
+pub const IN: usize = B_SINCE + 2 * N_SINCE;
 /// The most inputs that can be other than zero at once.
 pub const CAP: usize = 192;
 
@@ -88,13 +95,15 @@ pub struct Inputs {
     pub n0: usize,
     /// how many of them, the first, are inputs an `IN_RING` network has
     pub n1: usize,
+    /// how many of them, the first, are inputs an `IN_SOON` network has
+    pub n2: usize,
     pub idx: [u16; CAP],
     pub val: [f32; CAP],
 }
 
 impl Default for Inputs {
     fn default() -> Inputs {
-        Inputs { n: 0, n0: 0, n1: 0, idx: [0; CAP], val: [0.0; CAP] }
+        Inputs { n: 0, n0: 0, n1: 0, n2: 0, idx: [0; CAP], val: [0.0; CAP] }
     }
 }
 
@@ -391,13 +400,25 @@ fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs
         out.put(B_SOON + 2 * i, (10 - left).max(0) as f32 / 10.0);
         out.put(B_SOON + 2 * i + 1, (40 - left).max(0) as f32 / 40.0);
     }
+    out.n2 = out.n;
+    if s.since.who < 2 {
+        let b = B_SINCE + if s.since.who as usize == x { 0 } else { N_SINCE };
+        let mut ago = |k: usize, seen: i16| {
+            let n = (s.tick - seen as i32).max(0);
+            out.put(b + 2 * k, n.min(10) as f32 / 10.0);
+            out.put(b + 2 * k + 1, n.min(40) as f32 / 40.0);
+        };
+        ago(0, s.since.other);
+        // (an empty pad can't be taken)
+        (0..PADS.min(e.map.pads.len())).filter(|i| s.pads[*i].available).for_each(|i| ago(1 + i, s.since.pads[i]));
+    }
 }
 
 pub const MOVES: usize = 17;
 pub const ATTACKS: usize = 4;
 pub const CLASSES: usize = MOVES * ATTACKS;
 /// The widest hidden layer.
-pub const MAX_H: usize = 128;
+pub const MAX_H: usize = 1024;
 
 /// The kind of a turn (`CLASSES`).
 pub fn class_of(t: &RawTurn) -> usize {
@@ -428,6 +449,17 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
     turns_full(e, s, x, aim, 0, out)
 }
 
+/// `turns_full`'s `corner` bit for a frost burst judged from the tile the turn ends on.
+pub const REACH: u8 = 4;
+/// `turns_full`'s `corner` bit for the two kinds of turn the lists left out: a shot or a frost at a fighter out of sight that a
+/// dash brings into view, and the step onto the other fighter's own tile, plain or with the repulsor.
+pub const WHOLE: u8 = 8;
+/// A bit beside those two that `turns_full` passes over: whoever sees a shot that would hit it has its shares on the turns that
+/// get it out (`pvsearch::ways_out`). The list is the same.
+pub const DODGE: u8 = 16;
+/// The same bit for `PvConfig::dodge_into`: nor do they go to a turn that takes it into the line of a shot it sees (`pvsearch::ways_past`). With `DODGE` only.
+pub const INTO: u8 = 32;
+
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
 /// but within the sight radius of the tile the shooter fires from (its own, or the one a step
 /// takes it to: the aim is set after the move), when some ray from there reaches the other's
@@ -437,8 +469,22 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
 ///
 /// `corner` 2 adds the shot off one wall (`MapData::shot_aim_off_wall`) where no straight ray
 /// reaches the other's tile: the same shot on offer, on more tiles.
+///
+/// `corner` 3 adds the frost burst at a fighter out of sight, one aim for each tile it is thrown
+/// from (`MapData::throw_aim`): at the other's tile when the step brings it into view, else beside
+/// it, where the blast takes it in all the same.
+///
+/// `corner` + 4 (`REACH`): a frost burst is on offer where the rules take it, seen from the tile the turn ends on, as the engine
+/// judges it: also when a step or dash brings the other within its range, and not when the turn takes it out of range or sight.
+/// Without it the range counts from the tile the turn begins on.
+///
+/// `corner` + 8 (`WHOLE`): two kinds of turn that real players use and the list never had. (1) A dash that brings a hidden
+/// fighter into view goes with the shot (and, with `corner` 3, the frost) at it, as a step does: the aim is judged from where
+/// the dash ends. (2) The step onto the other fighter's tile, plain or with the repulsor: it goes there if the other leaves this
+/// tick, and stays put if not, so the repulsor finds it beside us either way.
 pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
+    let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE | DODGE | INTO));
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
         out.push(RawTurn::IDLE);
@@ -495,12 +541,22 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
         };
         e.map.shot_aim(from, o.pos).or_else(|| if corner > 1 { off_wall() } else { None }).filter(|a| !targets.contains(&Some(*a)))
     };
+    let frost_dark = if corner > 2 && !in_sight {
+        e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Area { .. })).map(|(i, _)| i as u8)
+    } else {
+        None
+    };
+    // (not a second copy of a blind aim beside the other)
+    let past_wall = |from: P| e.map.throw_aim(from, o.pos, area_range.min(e.rules.sight_radius)).filter(|a| *a == o.pos || !targets.contains(&Some(*a)));
     let burst_far = if burst.is_none() && f.cd_dash == 0 && d <= 3 + e.rules.dash_distance {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })).map(|(i, _)| i as u8)
     } else {
         None
     };
-    let with_attacks = |mv: RawTurn, dash: bool, from: Option<P>, out: &mut Vec<RawTurn>| {
+    // may a frost be aimed at `t` from `from`? (the engine's own rule)
+    let in_reach = |from: P, t: P| t != from && chebyshev(from, t) <= area_range.min(e.rules.sight_radius) && !e.map.is_wall(t) && e.map.has_line_of_sight(from, t);
+    // `end`: the tile the turn ends on
+    let with_attacks = |mv: RawTurn, dash: bool, from: Option<P>, end: P, out: &mut Vec<RawTurn>| {
         out.push(mv);
         if let Some(a) = shot {
             for t in targets.iter().flatten() {
@@ -517,25 +573,46 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
         }
         if let Some(a) = frost {
             for t in targets.iter().flatten() {
-                if chebyshev(f.pos, *t) <= area_range {
+                if if reach { in_reach(end, *t) } else { chebyshev(f.pos, *t) <= area_range } {
                     out.push(mv.with_attack(a, *t));
                 }
             }
         }
+        if let (Some(a), Some(t)) = (frost_dark, from.and_then(|p| past_wall(p))) {
+            out.push(mv.with_attack(a, t));
+        }
     };
-    with_attacks(RawTurn::IDLE, false, Some(f.pos), out);
+    with_attacks(RawTurn::IDLE, false, Some(f.pos), f.pos, out);
     if f.cd_move == 0 {
         for dir in 0..8u8 {
             let dest = add(f.pos, DIR_VEC[dir as usize]);
-            if e.map.step_blocked(f.pos, dir) || dest == o.pos {
+            if e.map.step_blocked(f.pos, dir) {
                 continue;
             }
-            with_attacks(RawTurn::step(dir), false, Some(dest), out);
+            if dest == o.pos {
+                if whole {
+                    out.push(RawTurn::step(dir));
+                    out.extend(burst.map(|a| RawTurn::step(dir).with_burst(a)));
+                }
+                continue;
+            }
+            with_attacks(RawTurn::step(dir), false, Some(dest), dest, out);
         }
     }
     if f.cd_dash == 0 {
         for dir in 0..8u8 {
-            with_attacks(RawTurn::dash(dir), true, None, out);
+            // where it ends: at the first wall, or beside the other
+            let mut end = f.pos;
+            for _ in 0..if reach || whole { e.rules.dash_distance } else { 0 } {
+                let next = add(end, DIR_VEC[dir as usize]);
+                if e.map.step_blocked(end, dir) || next == o.pos {
+                    break;
+                }
+                end = next;
+            }
+            // (only where it brings the other into view: past a corner it would aim at one that sees the dash come)
+            let into_view = whole && !in_sight && end != o.pos && can_see(&e.rules, &e.map, end, o.pos);
+            with_attacks(RawTurn::dash(dir), true, into_view.then_some(end), end, out);
         }
     }
 }
@@ -723,6 +800,8 @@ impl PvNet {
     fn count(&self, x: &Inputs) -> usize {
         if self.n_in == IN {
             x.n
+        } else if self.n_in == IN_SOON {
+            x.n2
         } else if self.n_in == IN_RING {
             x.n1
         } else {
@@ -742,6 +821,11 @@ impl PvNet {
         w.resize(IN * self.h1, 0.0);
         w.extend_from_slice(&self.w[old.b1..]);
         PvNet { map: self.map.clone(), n_in: IN, h1: self.h1, h2: self.h2, w }
+    }
+
+    /// Whether it has learned anything from how long ago things were seen (`State::since`).
+    pub fn reads_since(&self) -> bool {
+        self.n_in == IN && self.w[B_SINCE * self.h1..IN * self.h1].iter().any(|w| *w != 0.0)
     }
 
     /// One pass over one view's inputs.
@@ -848,7 +932,7 @@ impl PvNet {
         let h1 = v.get("h1")?.as_u64()? as usize;
         let h2 = v.get("h2")?.as_u64()? as usize;
         let n_in = v.get("in")?.as_u64()? as usize;
-        if (n_in != IN && n_in != IN_RING && n_in != IN_OLD) || v.get("classes")?.as_u64()? as usize != CLASSES || h1 > MAX_H || h2 > MAX_H {
+        if (n_in != IN && n_in != IN_SOON && n_in != IN_RING && n_in != IN_OLD) || v.get("classes")?.as_u64()? as usize != CLASSES || h1 > MAX_H || h2 > MAX_H {
             return None;
         }
         let w: Vec<f32> = v.get("w")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
@@ -1090,6 +1174,7 @@ impl Sym {
         }
         for (i, j) in self.pad[k].iter().enumerate() {
             t.pads[i] = s.pads[*j];
+            t.since.pads[i] = s.since.pads[*j];
         }
         t
     }

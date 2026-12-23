@@ -1,0 +1,10 @@
+[package]
+name = "victris-gpusearch"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+victris-engine = { path = "../engine" }
+libc = "0.2"

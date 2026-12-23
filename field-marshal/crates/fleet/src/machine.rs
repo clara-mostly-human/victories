@@ -23,10 +23,16 @@ pub struct Machine {
     pub disk_free_gb: Option<f64>,
 }
 
+#[cfg(target_os = "macos")]
 fn sysctl_raw(name: &str, buf: *mut libc::c_void, len: usize) -> bool {
     let Ok(c) = std::ffi::CString::new(name) else { return false };
     let mut l = len;
     unsafe { libc::sysctlbyname(c.as_ptr(), buf, &mut l, std::ptr::null_mut(), 0) == 0 && l == len }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sysctl_raw(_: &str, _: *mut libc::c_void, _: usize) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -40,9 +46,15 @@ fn swap() -> Option<(u64, u64)> {
     None
 }
 
+#[cfg(target_os = "macos")]
 fn memory_level() -> Option<u32> {
     let mut v: libc::c_int = 0;
     sysctl_raw("kern.memorystatus_level", &mut v as *mut _ as *mut libc::c_void, std::mem::size_of::<libc::c_int>()).then_some(v as u32)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memory_level() -> Option<u32> {
+    None
 }
 
 pub fn disk_free_gb(path: &Path) -> Option<f64> {

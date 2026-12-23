@@ -6,6 +6,7 @@
 //!           [--prefer-address ip,ip] [--requeue-delay-ms N]
 //!   --stdio --provisional: before each decision, also write a quick fallback turn marked
 //!           "provisional": true (the gateway holds it in case the real one is late)
+//!   --local: play from this process although the playbook has a `link` to another Mac
 //!   marshal --bot <name> --stdio      read server frames on stdin, write replies on stdout (tests)
 //!
 //! The token comes from ARENA_TOKEN, else from --token-file, else from <repo>/bots/<name>.
@@ -45,6 +46,8 @@ struct Args {
     prefer: Vec<std::net::IpAddr>,
     requeue_delay_ms: u64,
     provisional: bool,
+    /// the local brain of a linked bot: the playbook's `link` is passed over
+    local: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
         prefer: std::env::var("ARENA_PREFER_ADDRESS").map(|t| fleet::net::parse_addresses(&t)).unwrap_or_default(),
         requeue_delay_ms: 0,
         provisional: false,
+        local: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -83,6 +87,7 @@ fn parse_args() -> Result<Args, String> {
             "--release" => a.release = Some(val()?),
             "--experiments" => a.experiments = true,
             "--provisional" => a.provisional = true,
+            "--local" => a.local = true,
             "--prefer-address" => a.prefer = fleet::net::parse_addresses(&val()?),
             "--requeue-delay-ms" => a.requeue_delay_ms = val()?.parse().map_err(|_| "--requeue-delay-ms needs a number")?,
             "--ours" => a.ours = val()?.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -207,10 +212,15 @@ fn run_stdio(mut session: Session, provisional: bool) {
             }
         }
         session.frame_wait_ms = 0;
+        // Told that another turn was played than ours: the time until the next frame is still ours.
+        sent_turn |= session.in_match() && line.contains(r#""type":"played""#);
         if sent_turn && queued.is_empty() {
             if let Some(x) = ponder_until_next_frame(&mut session, &rx) {
                 queued.push_back(x);
             }
+        } else if queued.is_empty() && session.in_match() {
+            // (a word from the gateway came in the middle of the wait: no more pondering)
+            marshal::chip::rest(None);
         }
     }
 }
@@ -220,24 +230,43 @@ fn is_observation(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).ok().is_some_and(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("observation"))
 }
 
+/// How long the bot thinks on after its turn when no frame comes.
+const PONDER: Duration = Duration::from_millis(1500);
+
 /// Grows the learned search's kept tree in short slices until the next frame arrives (or
 /// there is nothing to ponder, or 1.5 s have gone by without a frame), and returns that frame.
 /// Each slice is sized to take about 1 to 2 ms, so a frame waits at most a couple of milliseconds.
 fn ponder_until_next_frame(session: &mut Session, rx: &std::sync::mpsc::Receiver<(Instant, String)>) -> Option<(Instant, String)> {
-    use std::sync::mpsc::TryRecvError;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     let started = Instant::now();
     let mut slice: u32 = 16;
+    // After a turn that took no search there is nothing to grow, and our part of the chip is free.
+    let Some(most) = session.to_ponder() else {
+        marshal::chip::rest(session.last_lines);
+        return None;
+    };
+    marshal::chip::ponder(most, PONDER.as_millis() as u64, session.last_lines);
     loop {
         match rx.try_recv() {
             Ok(line) => return Some(line),
             Err(TryRecvError::Disconnected) => return None,
             Err(TryRecvError::Empty) => {}
         }
-        if started.elapsed() > Duration::from_millis(1500) {
+        if started.elapsed() > PONDER {
+            marshal::chip::rest(None);
             return None;
+        }
+        // Others are on the clock: nothing until the frame comes, or the router says otherwise.
+        if marshal::chip::stands_still() {
+            match rx.recv_timeout(Duration::from_micros(500)) {
+                Ok(line) => return Some(line),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
         }
         let t = Instant::now();
         if session.ponder(slice, None) == 0 {
+            marshal::chip::rest(None);
             return None;
         }
         let took = t.elapsed();
@@ -332,6 +361,9 @@ fn run_connection(session: &mut Session, url: &str, token: &str, stop: &AtomicBo
                         }
                     }
                 }
+                if session.in_match() {
+                    marshal::chip::rest(session.last_lines); // (no pondering on a connection of our own)
+                }
             }
             Ok(Message::Close(_)) => return Closed::Dropped("server closed the connection".into()),
             Ok(_) => last_heard = Instant::now(), // ping, pong or binary
@@ -376,13 +408,32 @@ fn main() {
     let playbooks = match &args.playbooks {
         None => Playbooks::default(),
         Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
-            Ok(v) => Playbooks::from_json(&v),
+            Ok(v) => {
+                // Two brains: this process only passes the frames on (see `marshal::link`).
+                if let Some(link) = marshal::link::Link::from_json(&v).filter(|_| args.stdio && !args.local) {
+                    let mut near = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "marshal".into()));
+                    near.args(std::env::args_os().skip(1)).arg("--local");
+                    std::process::exit(marshal::link::run(&link, &args.bot, near, args.log_dir.clone()));
+                }
+                Playbooks::from_json(&v)
+            }
             Err(e) => {
                 eprintln!("marshal: cannot read playbooks {}: {e}", p.display());
                 std::process::exit(2);
             }
         },
     };
+    if playbooks.default.chip_router {
+        match marshal::chip::sock_path(args.fleet_db.as_deref()) {
+            Some(path) => marshal::chip::start(path, &args.bot),
+            None => eprintln!("marshal: chip_router needs --fleet-db, to find the router"),
+        }
+    }
+    // (a few seconds' work, which the first match need not wait for)
+    for pb in [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()) {
+        marshal::policy::warm(pb);
+        marshal::policy::read_ahead(pb);
+    }
     let cfg = Config {
         bot: args.bot.clone(),
         version: args.version.clone(),
