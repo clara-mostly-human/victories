@@ -35,6 +35,9 @@
 //!   fleet release promote <id> [--force "<reason>"]
 //!   fleet release mark <id> <status> --reason "<why>"
 //!
+//!   fleet duel <new> <old> [--games 200] [--at-once 1] [--seed 1]    the play test: two release folders, each bot with its own file, whole games
+//!   fleet speed <folder> [<folder> ..]            the speed test: the lines a move of each, alone, on the same positions
+//!
 //!   fleet collect import                          bring in replays the GitHub workflow fetched (corpus branch)
 //!   fleet collect run | once [--max N] | index    the local collector (off: it disturbs the live bots)
 //!   fleet corpus [--min-rating 2400] [--bot name] [--ours | --not-ours] [--since 24h] [--limit N] [--count]
@@ -49,6 +52,7 @@
 
 use fleet::collect::{self, Collector};
 use fleet::config::Config;
+use fleet::duel::{self, Side};
 use fleet::plan::PENDING_MS;
 use fleet::release::{self, EvidenceOptions, GateOptions};
 use fleet::stats::{table, Filter};
@@ -657,6 +661,61 @@ fn release_cmd(root: &Path, store: &Store, cfg: &Config, a: &Args) -> Result<(),
     Ok(())
 }
 
+/// Where the bots of a test write their logs.
+fn test_logs() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("fleet-test-{}", std::process::id()))
+}
+
+/// The mean over a bot's matches: on each map, and all together.
+fn lines_in_words(lines: &[(String, f64)]) -> String {
+    let mean = |v: Vec<f64>| if v.is_empty() { "?".to_string() } else { format!("{:.0}", v.iter().sum::<f64>() / v.len() as f64) };
+    let by_map: Vec<String> = victris_engine::shipped::MAP_NAMES.iter().map(|m| format!("{m} {}", mean(lines.iter().filter(|l| l.0 == *m).map(|l| l.1).collect()))).collect();
+    format!("{} new lines a move ({})", mean(lines.iter().map(|l| l.1).collect()), by_map.join(", "))
+}
+
+/// The play test (see `fleet::duel`).
+fn duel(root: &Path, a: &Args) -> Result<i32, String> {
+    let logs = test_logs();
+    let sides = [Side::release(Path::new(a.word(1, "the new release's folder")?), "new", &logs)?, Side::release(Path::new(a.word(2, "the old release's folder")?), "old", &logs)?];
+    let (games, at_once, seed) = (a.num("--games")?.unwrap_or(200), a.num("--at-once")?.unwrap_or(1), a.num("--seed")?.unwrap_or(1));
+    // Live bots come first: no game starts while the load guard says stop.
+    let ready = || while fleet::online::pause_file(root).exists() { std::thread::sleep(Duration::from_secs(5)) };
+    let played = duel::duel(&sides, games, at_once, seed, ready, |g| {
+        let side = |d: &duel::Did| json!({ "mean": d.mean_ms.round(), "max": d.max_ms.round() });
+        println!("{}", json!({
+            "map": g.map, "seed": g.seed, "a_seat": g.seat + 1, "result": if g.score == 1.0 { "win" } else if g.score == 0.0 { "loss" } else { "draw" }, "reason": g.reason, "ticks": g.ticks,
+            "a_timeouts": g.did[0].late, "b_timeouts": g.did[1].late, "a_refused": g.did[0].refused, "b_refused": g.did[1].refused, "a_ms": side(&g.did[0]), "b_ms": side(&g.did[1]),
+        }));
+    })?;
+    let points = |games: &[duel::Game]| {
+        let (score, off) = duel::score(games);
+        format!("{:.1}% +-{:.1} of {}", 100.0 * score, 100.0 * off, games.len())
+    };
+    eprintln!("the new one scores {} games", points(&played));
+    for m in victris_engine::shipped::MAP_NAMES {
+        eprintln!("  {m}: {}", points(&played.iter().filter(|g| g.map == m).cloned().collect::<Vec<_>>()));
+    }
+    for (i, name) in ["new", "old"].iter().enumerate() {
+        let (late, refused) = played.iter().fold((0, 0), |s, g| (s.0 + g.did[i].late, s.1 + g.did[i].refused));
+        let longest = played.iter().map(|g| g.did[i].max_ms).fold(0.0, f64::max);
+        eprintln!("  {name}: {}; longest turn {longest:.0} ms, {late} too late, {refused} parts refused", lines_in_words(&duel::lines(&sides[i])));
+    }
+    let _ = std::fs::remove_dir_all(logs);
+    Ok(0)
+}
+
+/// The speed test (see `fleet::duel`).
+fn speed(a: &Args) -> Result<i32, String> {
+    let logs = test_logs();
+    a.word(1, "a release's folder")?;
+    for (i, folder) in a.words[1..].iter().enumerate() {
+        let lines = duel::speed(&Side::release(Path::new(folder), &format!("bot-{i}"), &logs)?)?;
+        println!("{folder}: {}", lines_in_words(&lines));
+    }
+    let _ = std::fs::remove_dir_all(logs);
+    Ok(0)
+}
+
 /// One health pass: bring in results the bots did not write themselves, and restart a bot
 /// that is alive but has gone silent.
 fn watch(root: &Path, store: &Store, cfg: &Config) -> Result<(), String> {
@@ -962,6 +1021,12 @@ fn main_inner() -> Result<i32, String> {
     if cmd == "mock-engine" {
         fleet::mock::run_engine(a.num("--think-ms")?.unwrap_or(5), a.num("--die-at")?, a.get("--provisional") == Some("yes"));
         return Ok(0);
+    }
+    if cmd == "duel" {
+        return duel(&root, &a);
+    }
+    if cmd == "speed" {
+        return speed(&a);
     }
     if cmd == "chip" {
         return chip(&root, &a);

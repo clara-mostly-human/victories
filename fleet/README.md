@@ -325,10 +325,9 @@ A release is a frozen build of one commit (`marshal`, `arena`, the playbooks fil
     fleet release promote <id>                # make it live; deploys to managed flagships
     fleet release list
 
-- The arena gate plays the candidate against the live release with `fleet/duel.mjs`: two
-  `marshal --stdio` processes, the official simulator as referee, the ladder's time limits,
-  every seed played from both seats. A sequential test stops it as soon as the candidate is
-  shown to score 56% or shown not to beat 50% (`--s0`, `--s1`, `--games`, `--workers`).
+- The arena gate plays the candidate against the live release with `fleet duel` (below).
+  A sequential test stops it as soon as the candidate is shown to score 56% or shown not to
+  beat 50% (`--s0`, `--s1`, `--games`, `--workers`).
 - Arena wins overstate ladder gains, so a gated release then has to earn ladder evidence on
   the canary: at least 60 games, at least 5 opponents in common with the baseline, and 90%
   confidence that it scores better opponent by opponent.
@@ -336,6 +335,23 @@ A release is a frozen build of one commit (`marshal`, `arena`, the playbooks fil
   and `fleet release mark <id> <status> --reason ...` override, and are logged in `events`.
 - A deploy is a hot swap: the store is changed and the bot gets SIGTERM. It finishes its
   match and exits; the supervisor starts the new release under the next version label.
+
+## The speed test and the play test
+
+One of each, the same for everybody. Both take release folders (`marshal` and
+`playbooks/default.json`) and run each bot as the ladder would: its own process, its own file,
+the ladder's frames and time limits. So a part that is switched off, a file that is not found
+and a turn that comes too late show here before they cost games.
+
+    fleet speed <folder> [<folder> ..]                        # new lines a move of each, alone, on the same 180 positions
+    fleet duel <new> <old> [--games 200] [--at-once 1]        # whole games, every seed from both seats
+
+- Run them on the Mac the release is for; numbers from two machines do not compare.
+- `duel` says the new one's score with its range (95 in 100), by map as well, and for both bots
+  the lines a move, the longest turn, turns too late and parts refused. 200 games tell a
+  difference of 7 points, 800 one of 3.5.
+- What a release scored goes into `fleet/results.md`, one line, in the pull request that
+  brings the change.
 
 ## Supervisor
 
