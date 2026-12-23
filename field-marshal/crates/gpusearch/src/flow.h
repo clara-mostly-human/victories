@@ -489,13 +489,14 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     }
     uint to = k->id - 1;
     if (!leads) {
-        // no lists: its answer is not there, or the game ends there
+        // no lists: its answer is not there, or the game ends there, or its value came first (`flow_settle`)
         GNode& t = f.nodes[to];
         if (t.q == N_AWAY) {
             if (t.place != 0) return L_FULL;
             t.place = slot + 1;
             return L_WAITS;
         }
+        if (t.result == 0) return L_FULL;
         t.q = N_SEEN;
         v = t.v;
         return L_DONE;
@@ -920,14 +921,17 @@ static void flow_joined(Flow& f, uint id, uint same) {
     }
     flow_result(f, id, (t.w + t.v) / (float)(t.n + 1));
 }
-// the answers of a batch: `asks` as they were handed over
-static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
+// The answers of a batch: `asks` as they were handed over. They may come in two parts, first A_VALUES, how the game stands and what the
+// network makes of it, which is all that the waiting lines need, then A_LISTS, the lists of turns. Between the two no line goes on from there.
+enum { A_VALUES = 1, A_LISTS = 2 };
+static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n, uint what) {
+    bool values = (what & A_VALUES) != 0, lists = (what & A_LISTS) != 0;
     flow_unstop(f);
-    if (n > 0) {
+    if (n > 0 && lists) {
         while (!f.cuts.empty() && f.cuts.back() >= asks[0].id) f.cuts.pop_back();
         f.cuts.push_back(asks[0].id);
     }
-    f.settled += n;
+    if (lists) f.settled += n;
     for (uint i = 0; i < n; i++) {
         // (which lines end here and where they went is known: their memory is asked for a few answers ahead)
         if (i + 12 < n) {
@@ -937,12 +941,12 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
         if (i + 8 < n) {
             const GNode& t = f.nodes[asks[i + 8].id];
             if (t.parent != NONE) fetch(f.table + t.spare);
-            if (t.place != 0) {
+            if (values && t.place != 0) {
                 fetch_line(f.lines.data() + t.place - 1);
                 fetch_line((const char*)(f.lines.data() + t.place - 1) + 128);
             }
             // its lists and the place of its children: the next line that comes here goes there
-            if (f.H.kids > 0) {
+            if (f.H.kids > 0 && lists) {
                 fetch(f.acts + got[i + 8].acts[0]);
                 fetch(f.acts + got[i + 8].acts[1]);
                 fetch_line(flow_home(f, asks[i + 8].id));
@@ -971,10 +975,12 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
         uint id = asks[i].id;
         GNode& d = f.nodes[id];
         const GGot& g = got[i];
-        if (g.result & 256) f.told.bad++;
-        d.result = g.result & 255;
-        d.v = d.result != 0 ? outcome_of(d.result) : g.v;
-        if (d.result == 0) {
+        if (values) {
+            if (g.result & 256) f.told.bad++;
+            d.result = g.result & 255;
+            d.v = d.result != 0 ? outcome_of(d.result) : g.v;
+        }
+        if (d.result == 0 && lists) {
             d.acts[0] = g.acts[0];
             d.acts[1] = g.acts[1];
             d.len = g.len[0] | g.len[1] << 16;
@@ -996,15 +1002,16 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
                 f.table[d.spare].acts[1] |= g.acts[1] / LIST_STEP;
             }
         }
-        d.q = N_READY;
+        if (values) d.q = N_READY;
         if (id == f.root) {
-            flow_root(f, id);
+            if (lists) flow_root(f, id);
             continue;
         }
-        if (d.place == 0) continue;
-        d.q = N_SEEN;
-        flow_result(f, id, d.v);
-        if (d.result == 0 && f.H.kids > 0) f.kids.push_back({id, 0});
+        if (values && d.place != 0) {
+            d.q = N_SEEN;
+            flow_result(f, id, d.v);
+        }
+        if (d.q == N_SEEN && d.result == 0 && lists && f.H.kids > 0) f.kids.push_back({id, 0});
     }
 }
 

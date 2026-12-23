@@ -56,6 +56,7 @@ typedef struct {
     id<MTLCommandBuffer> first[PLACES];
     id<MTLSharedEvent> asked[PLACES], read[PLACES];
     uint64_t halves[PLACES];
+    NSMutableArray<id<MTLCommandBuffer>>* begun;  // those of `gm_early`, until they are done
     id<MTLCommandQueue> beside;                   // for `gm_beat`: its last hand-over, and when that was
     id<MTLBuffer> waste;
     id<MTLCommandBuffer> beat;
@@ -114,6 +115,7 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
         g->out = [NSMutableArray new];
+        g->begun = [NSMutableArray new];
         for (int i = 0; i < 30; i++) g->bound[i] = -1;
         MTLCompileOptions* o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion4_0;
@@ -250,6 +252,7 @@ void gm_close(void* p) {
         [g->ring[atomic_load(&g->made) % RING] waitUntilCompleted];
     }
     for (id<MTLCommandBuffer> cb in g->out) [cb waitUntilCompleted];
+    for (id<MTLCommandBuffer> cb in g->begun) [cb waitUntilCompleted];
     [g->beat waitUntilCompleted];
     g = nil;
 }
@@ -488,7 +491,7 @@ void gm_why(void* p, unsigned did, unsigned of) {
 int gm_anew(void* p) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
-        if (out(g)) return 0;
+        if (out(g) || g->begun.count) return 0;
         id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue], after = [g->dev newCommandQueue];
         if (!queue || !beside || !after) return 0;
         [queue addResidencySet:g->set];
@@ -561,8 +564,9 @@ int gm_out(void* p) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
         while (out(g) && oldest(g).status >= MTLCommandBufferStatusCompleted) back(g);
+        while (g->begun.count && g->begun[0].status >= MTLCommandBufferStatusCompleted) [g->begun removeObjectAtIndex:0];
         [g->past removeAllObjects];
-        return out(g);
+        return out(g) + (int)g->begun.count;
     }
 }
 // seconds the GPU worked on the hand-overs that came back since the last call; the first call only begins to count

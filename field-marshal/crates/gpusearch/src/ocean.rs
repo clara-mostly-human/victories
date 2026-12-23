@@ -103,7 +103,7 @@ extern "C" {
     pub(crate) fn gm_nine_did(q: *mut c_void, t: *mut f64);
     fn gm_nine_take(q: *mut c_void, map: *mut i32, n: *mut i32) -> i32;
     fn gm_nine_done(q: *mut c_void, place: i32);
-    fn gm_nine_ptr(q: *mut c_void, place: i32, side: i32) -> *mut u16;
+    pub(crate) fn gm_nine_ptr(q: *mut c_void, place: i32, side: i32) -> *mut u16;
 }
 /// How a search uses the Neural Engine and its own core beside the GPU (`Ocean::engine`).
 #[derive(Clone, Copy, Debug)]

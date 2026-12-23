@@ -78,12 +78,18 @@ struct GNine {
     uint pad[2];
 };
 #define NINE constant GNine* nine [[buffer(20)]]
-kernel void f_look(READING, NINE) {
+// Where a view's score will be is told in `GGot::acts` (its row, or the score itself where the network has said it before) and `len` (1 there),
+// for the core to read before the lists are made (`gm_early`).
+kernel void f_look(READING, NINE, device GGot* got [[buffer(19)]]) {
     if (v / 2 >= value >> 16) return;
     WORLD;
     c.sums = false;
     uint row;
-    if (!read_view(c, asks, value, idx, val, cnt, fresh[PLACE], seen, known, kept, out, pos, v, row)) return;
+    bool new_to_it = read_view(c, asks, value, idx, val, cnt, fresh[PLACE], seen, known, kept, out, pos, v, row);
+    device GGot& g = got[(value & 0xffff) + v / 2];
+    g.acts[v & 1] = new_to_it ? row : as_type<uint>(out[row * OUT]);
+    g.len[v & 1] = new_to_it ? 0u : 1u;
+    if (!new_to_it) return;
     constant GNine& n = nine[PLACE];
     device half* r = n.x[row / VIEWS] + (row % VIEWS) * n.x_row;
     for (uint k = 0; k < NET_IN; k++) r[k] = 0.0h;

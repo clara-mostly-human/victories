@@ -138,12 +138,15 @@ extern "C" {
     fn gs_flow_batch(f: *mut c_void, out: *mut GAsk, most: u32) -> u32;
     fn gs_flow_full(f: *const c_void) -> bool;
     fn gs_flow_wants(f: *const c_void) -> u32;
-    fn gs_flow_settle(f: *mut c_void, asks: *const GAsk, got: *const GGot, n: u32);
+    fn gs_flow_settle(f: *mut c_void, asks: *const GAsk, got: *const GGot, n: u32, what: u32);
     fn gs_flow_told(f: *const c_void, out: *mut Told, nodes: *mut u32, waiting: *mut u32);
     fn gs_flow_step(w: *const RawTables, pos: *mut GPos, asks: *const GAsk, got: *mut GGot, n: u32, idx: *mut u16, val: *mut f32, cnt: *mut u16);
     fn gs_flow_learn(w: *const RawTables, pos: *const GPos, aim: *const GAims, asks: *const GAsk, got: *mut GGot, n: u32, out: *const f32, even: f32, acts: *mut GAct, n_acts: *mut u32);
 }
 
+/// What of a batch's answers is there: `A_VALUES`, `A_LISTS` in `flow.h`.
+const A_VALUES: u32 = 1;
+const A_LISTS: u32 = 2;
 /// Batches that may be out at once. The store of lists has a part for each (`PARTS` in `flow.h`).
 pub const SLOTS: usize = 4;
 /// Turns the root's lists have room for, and where the other lists begin (as in `flow.h`).
@@ -181,6 +184,16 @@ pub trait Chip {
     /// than a batch ever should, and was waited for as long as that.
     fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost>;
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]);
+    /// Whether a batch's values come before its lists of turns: `valued` tells of the first, `done` of the second. The lists are made with
+    /// the next batch, or by themselves at `flush`, for all batches whose values were taken by then.
+    fn early(&self) -> bool {
+        false
+    }
+    /// As `done`, for the values (`GGot::v` and `result`) of the oldest batch that hasn't given them.
+    fn valued(&mut self, _slot: usize, _wait: f64) -> Result<bool, Lost> {
+        Ok(false)
+    }
+    fn flush(&mut self) {}
     /// After a loss: whether nothing is out any more, so that the store may be used again. The boards kept from before
     /// (`FlowHow::known`) are forgotten then.
     fn back(&mut self) -> bool;
@@ -247,6 +260,15 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         (**self).answers(slot)
+    }
+    fn early(&self) -> bool {
+        (**self).early()
+    }
+    fn valued(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        (**self).valued(slot, wait)
+    }
+    fn flush(&mut self) {
+        (**self).flush()
     }
     fn back(&mut self) -> bool {
         (**self).back()
@@ -369,6 +391,9 @@ pub struct Flow<C: Chip> {
     /// batches out: their places
     out: std::collections::VecDeque<(usize, usize)>,
     next: usize,
+    /// how many of them have given their values and not their lists yet (`Chip::early`), and which of the two came last (`done`)
+    valued: usize,
+    came: u32,
     lost: bool,
     /// lines through the root when it last got shots ahead
     led: u32,
@@ -412,8 +437,8 @@ unsafe impl<C: Chip + Send> Send for Flow<C> {}
 
 impl<C: Chip> Drop for Flow<C> {
     fn drop(&mut self) {
-        while let (false, Some((slot, _))) = (self.lost, self.out.pop_front()) {
-            self.lost = self.chip.done(slot, PATIENT).is_err();
+        while !self.lost && !self.out.is_empty() {
+            if self.done(PATIENT).is_ok() { self.taken(); }
         }
         unsafe { gs_flow_close(self.f) };
         // a GPU that fell silent keeps its memory: it may still write there
@@ -428,16 +453,18 @@ impl<C: Chip> Flow<C> {
         let sizes = [std::mem::size_of::<GAct>(), std::mem::size_of::<GNode>(), std::mem::size_of::<Kid>() / 8, std::mem::size_of::<FlowHow>()];
         assert!(cpu::sizes_agree() && cpu::sizes(6..10).eq(sizes), "a struct is laid out otherwise in C++");
         assert!(how.max_nodes < 1 << NODE_BITS && how.max_acts <= 8 << 24, "the table of children has 21 bits for a position and 24 for a list's place");
+        // (a position's name is of use only with its lists)
+        let how = &FlowHow { join: if chip.early() { 0 } else { how.join }, ..*how };
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
     /// opened without.)
     pub fn joining(&mut self, join: u32) {
-        unsafe { gs_flow_join(self.f, if self.chip.names() { join } else { 0 }) };
+        unsafe { gs_flow_join(self.f, if self.chip.names() && !self.chip.early() { join } else { 0 }) };
     }
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {
@@ -463,6 +490,7 @@ impl<C: Chip> Flow<C> {
         if self.lost && self.chip.back() {
             self.lost = false;
             self.out.clear();
+            self.valued = 0;
         }
         !self.lost
     }
@@ -488,20 +516,48 @@ impl<C: Chip> Flow<C> {
         self.worked += n as u64;
         true
     }
-    /// Whether the oldest batch is back, after a wait of up to `wait` seconds.
+    /// Whether another batch may go when up to `ahead` may be out for their values.
+    fn may(&self, ahead: usize) -> bool {
+        self.out.len() - self.valued < ahead && self.out.len() < SLOTS
+    }
+    /// Whether the oldest batch is back, or the values of the oldest that has none yet, after a wait of up to `wait` seconds.
     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
-        let r = self.chip.done(self.out[0].0, wait);
+        let (oldest, early) = (self.out[0].0, self.chip.early());
+        self.came = if early { A_LISTS } else { A_VALUES | A_LISTS };
+        let mut r = Ok(false);
+        if !early || self.valued > 0 {
+            let all = self.valued == self.out.len();
+            if early && all && wait > 0.0 { self.chip.flush(); }
+            r = self.chip.done(oldest, if !early || all { wait } else { 0.0 });
+        }
+        if early && r == Ok(false) && self.valued < self.out.len() {
+            self.came = A_VALUES;
+            r = self.chip.valued(self.out[self.valued].0, wait);
+        }
         self.lost |= r.is_err();
         r
+    }
+    /// What came by the last `done`: of which batch.
+    fn taken(&mut self) -> (usize, usize) {
+        match self.came {
+            A_VALUES => {
+                self.valued += 1;
+                self.out[self.valued - 1]
+            }
+            _ => {
+                self.valued = self.valued.saturating_sub(1);
+                self.out.pop_front().unwrap()
+            }
+        }
     }
     /// The same after a wait that is over `GRACE` after `until`.
     fn done_by(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         self.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()))
     }
     fn settle(&mut self) {
-        let (slot, n) = self.out.pop_front().unwrap();
+        let (slot, n) = self.taken();
         let (a, g) = self.chip.answers(slot);
-        unsafe { gs_flow_settle(self.f, a.as_ptr(), g.as_ptr(), n as u32) };
+        unsafe { gs_flow_settle(self.f, a.as_ptr(), g.as_ptr(), n as u32, self.came) };
     }
     /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after
     /// `until`; the lines still under way count with their turns' averages, and whoever goes on with
@@ -548,7 +604,7 @@ impl<C: Chip> Flow<C> {
             if !self.done_by(until)? {
                 return Err(Not::Late);
             }
-            self.out.pop_front();
+            self.taken();
         }
         self.open = false;
         self.chip.turn_to(map);
@@ -558,10 +614,12 @@ impl<C: Chip> Flow<C> {
         self.chip.clear();
         unsafe { gs_flow_plant(self.f) };
         self.hand_over();
-        if !self.done_by(until)? {
-            return Err(Not::Late);
+        while !self.out.is_empty() {
+            if !self.done_by(until)? {
+                return Err(Not::Late);
+            }
+            self.settle();
         }
-        self.settle();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())
     }
@@ -742,7 +800,7 @@ impl<C: Chip> Flow<C> {
                 }
                 continue;
             }
-            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 {
+            if self.may(ahead) && unsafe { gs_flow_wants(self.f) } > 0 {
                 if self.least > 0.0 {
                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
@@ -752,7 +810,7 @@ impl<C: Chip> Flow<C> {
                 }
             }
             if unsafe { gs_flow_walk(self.f, 8) } == 0 {
-                if self.out.len() < ahead && self.hand_over() {
+                if self.may(ahead) && self.hand_over() {
                     continue;
                 }
                 if self.out.is_empty() {
@@ -812,12 +870,19 @@ impl<C: Chip> Flow<C> {
     pub(crate) fn turn(&mut self, ahead: usize) -> Result<Option<u32>, Lost> {
         while !self.out.is_empty() && self.done(0.0)? { self.settle(); }
         // (only what waits is still worked out then)
-        if unsafe { gs_flow_full(self.f) } { return Ok((self.out.len() < ahead && self.hand_over()).then_some(0)); }
-        if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 && self.hand_over() { return Ok(Some(0)); }
+        if unsafe { gs_flow_full(self.f) } { return Ok(self.last_ones(ahead)); }
+        if self.may(ahead) && unsafe { gs_flow_wants(self.f) } > 0 && self.hand_over() { return Ok(Some(0)); }
         match unsafe { gs_flow_walk(self.f, 8) } {
-            0 => Ok((self.out.len() < ahead && self.hand_over()).then_some(0)),
+            0 => Ok(self.last_ones(ahead)),
             n => Ok(Some(n as u32)),
         }
+    }
+    /// With no line to send down: what is left goes to the chip, if it may.
+    fn last_ones(&mut self, ahead: usize) -> Option<u32> {
+        if self.may(ahead) && self.hand_over() { return Some(0); }
+        // (lines may have stopped where only the lists are wanted)
+        if self.valued > 0 { self.chip.flush(); }
+        None
     }
     /// Waits for the oldest batch, if one is out.
     pub(crate) fn pause(&mut self, until: Option<Instant>) -> Result<(), Lost> {
@@ -952,6 +1017,10 @@ pub struct Slow<'a> {
     /// a batch counts as done only when it has been asked after this many times
     pub lag: usize,
     asked: usize,
+    /// the values come before the lists (`Chip::early`); the batches whose lists are to be made: place, positions; how many each place has
+    pub early: bool,
+    late: Vec<usize>,
+    many: [usize; SLOTS],
     /// for tests: while it is set no batch is ever done
     pub silent: Option<&'a std::sync::atomic::AtomicBool>,
     even: f32,
@@ -976,10 +1045,10 @@ impl<'a> Slow<'a> {
         let (n, views) = (how.max_nodes as usize, 2 * size);
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
-            maps, now: 0, aim: GAims::default(), lag, asked: 0, silent: None, even: how.even, size,
+            maps, now: 0, aim: GAims::default(), lag, asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], silent: None, even: how.even, size,
             nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); how.max_acts as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts),
             asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
-            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(),
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT * SLOTS], x: Inputs::default(), p: Pass::default(),
         }
     }
 }
@@ -1010,6 +1079,9 @@ impl Chip for Slow<'_> {
         &mut self.asks[slot * self.size..][..self.size]
     }
     fn start(&mut self, slot: usize, n: usize) {
+        self.flush();
+        self.many[slot] = n;
+        let out = &mut self.out[slot * 2 * self.size * OUT..];
         let (net, tables) = &self.maps[self.now];
         let (w, asks, got) = (tables.raw(), &self.asks[slot * self.size..][..n], &mut self.got[slot * self.size..][..n]);
         assert!(self.n_acts[slot] as usize + n * 2 * LISTS <= (slot + 1) * part_len(self.acts.len() as u32) as usize);
@@ -1020,12 +1092,47 @@ impl Chip for Slow<'_> {
             self.x.idx[..k].copy_from_slice(&self.idx[v * CAPIN..][..k]);
             self.x.val[..k].copy_from_slice(&self.val[v * CAPIN..][..k]);
             net.forward(&self.x, &mut self.p);
-            self.out[v * OUT] = self.p.g;
-            self.out[v * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
+            out[v * OUT] = self.p.g;
+            out[v * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
         }
-        unsafe { gs_flow_learn(&w, self.pos.as_ptr(), &self.aim, asks.as_ptr(), got.as_mut_ptr(), n as u32, self.out.as_ptr(), self.even, self.acts.as_mut_ptr(), &mut self.n_acts[slot]) };
+        if self.early {
+            // (what is not there yet would lead far off)
+            for (i, g) in got.iter_mut().enumerate() { (g.v, g.acts, g.len) = (((out[2 * i * OUT] - out[(2 * i + 1) * OUT]) * 0.5).tanh(), [!0; 2], [!0; 2]); }
+        } else {
+            self.learn(slot);
+        }
     }
-    fn done(&mut self, _: usize, wait: f64) -> Result<bool, Lost> {
+    fn early(&self) -> bool {
+        self.early
+    }
+    fn flush(&mut self) {
+        for slot in std::mem::take(&mut self.late) { self.learn(slot); }
+    }
+    fn valued(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        let r = self.ended(wait);
+        if r == Ok(true) { self.late.push(slot); }
+        r
+    }
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        if self.late.contains(&slot) { return Ok(false); }
+        self.ended(wait)
+    }
+    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
+        (&self.asks[slot * self.size..][..self.size], &self.got[slot * self.size..][..self.size])
+    }
+    fn back(&mut self) -> bool {
+        self.late.clear();
+        !self.silent.is_some_and(|s| s.load(Relaxed))
+    }
+}
+impl Slow<'_> {
+    /// The lists of the batch in place `slot`.
+    fn learn(&mut self, slot: usize) {
+        let (n, w) = (self.many[slot], self.maps[self.now].1.raw());
+        let (asks, got) = (&self.asks[slot * self.size..][..n], &mut self.got[slot * self.size..][..n]);
+        unsafe { gs_flow_learn(&w, self.pos.as_ptr(), &self.aim, asks.as_ptr(), got.as_mut_ptr(), n as u32, self.out[slot * 2 * self.size * OUT..].as_ptr(), self.even, self.acts.as_mut_ptr(), &mut self.n_acts[slot]) };
+    }
+    fn ended(&mut self, wait: f64) -> Result<bool, Lost> {
         if self.silent.is_some_and(|s| s.load(Relaxed)) {
             return silence(wait, SILENCE);
         }
@@ -1035,11 +1142,5 @@ impl Chip for Slow<'_> {
             return Ok(true);
         }
         Ok(false)
-    }
-    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
-        (&self.asks[slot * self.size..][..self.size], &self.got[slot * self.size..][..self.size])
-    }
-    fn back(&mut self) -> bool {
-        !self.silent.is_some_and(|s| s.load(Relaxed))
     }
 }

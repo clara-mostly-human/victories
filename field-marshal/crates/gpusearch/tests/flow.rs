@@ -135,7 +135,10 @@ fn whole_games_as_the_live_search_on_pillars() {
 }
 
 #[test]
-fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
+fn one_store_serves_several_maps_and_comes_back_after_a_silence() { several_maps(false) }
+#[test]
+fn it_does_where_the_values_come_first() { several_maps(true) }
+fn several_maps(early: bool) {
     let maps = ["columns-21", "pillars-21"];
     let (nets, engines) = (maps.map(net), maps.map(Engine::shipped));
     let how = FlowHow { most: 64, ..FlowHow::with_room(10_000) };
@@ -144,7 +147,9 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
     // each map in a store of its own
     let own: Vec<_> = (0..2)
         .map(|m| {
-            let mut f = Flow::new(Slow::new(vec![part(m)], &how, 64, 2), &how);
+            let mut chip = Slow::new(vec![part(m)], &how, 64, 2);
+            chip.early = early;
+            let mut f = Flow::new(chip, &how);
             f.plant(0, &engines[m].new_match(5), &cfg).unwrap();
             f.run(1000, None, 2, None).unwrap();
             f.root()
@@ -152,7 +157,7 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
         .collect();
     let silent = AtomicBool::new(false);
     let mut chip = Slow::new(vec![part(0), part(1)], &how, 64, 2);
-    chip.silent = Some(&silent);
+    (chip.silent, chip.early) = (Some(&silent), early);
     let mut f: Flow<Box<dyn Chip>> = Flow::new(Box::new(chip), &how);
     let mut took = Vec::new();
     for m in [0, 1, 1, 0] {
@@ -241,14 +246,18 @@ fn in_time(mut late: Vec<Duration>, most: u64) {
 }
 
 #[test]
-fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() { late_answers(false) }
+#[test]
+fn it_does_where_the_values_come_before_the_lists() { late_answers(true) }
+fn late_answers(early: bool) {
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
     // (room enough that no search ends because the store is full, before its time and with nothing under way: a fast machine asks
     // for some 25,000 positions a turn here)
     let (how, cfg, ms) = (FlowHow::with_room(400_000), PvConfig::default(), Duration::from_millis);
-    static SILENT: AtomicBool = AtomicBool::new(false);
+    static SILENT: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let silent_now = &SILENT[early as usize];
     let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2);
-    chip.silent = Some(&SILENT);
+    (chip.silent, chip.early) = (Some(silent_now), early);
     let mut f = Flow::new(chip, &how);
     let mut s = e.new_match(5);
     f.plant(0, &s, &cfg).unwrap();
@@ -259,7 +268,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
         let (took, silent) = std::thread::scope(|t| {
             let quiet = t.spawn(|| {
                 std::thread::sleep(ms(60));
-                SILENT.store(true, Relaxed);
+                silent_now.store(true, Relaxed);
                 Instant::now()
             });
             f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
@@ -274,7 +283,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
             assert!(took >= ms(14) && f.told().2 > 0, "nothing was under way at the end, {took:?} after its time");
         }
         let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
-        SILENT.store(false, Relaxed);
+        silent_now.store(false, Relaxed);
         // the tree is whole, whichever way it goes on
         let old = s;
         e.step(&mut s, &best);
@@ -366,13 +375,15 @@ fn of_many_lines_every_one_comes_back() {
     // (where many have been a few go down as one: each of them has a result all the same, and counts once)
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
     let cfg = PvConfig::default();
-    for (seed, tick, together, heavy) in [(3, 0, 1, 128), (8, 60, 4, 16), (3, 0, 16, 2), (8, 60, 21, 1)] {
+    for (seed, tick, together, heavy, early) in [(3, 0, 1, 128, false), (8, 60, 4, 16, false), (3, 0, 16, 2, false), (8, 60, 21, 1, false), (3, 0, 1, 128, true), (8, 60, 8, 32, true)] {
         let how = FlowHow { most: 1024, together, heavy, ..FlowHow::with_room(200_000) };
         let mut s = e.new_match(seed);
         for _ in 0..tick {
             e.step(&mut s, &[RawTurn::IDLE; 2]);
         }
-        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 20), &how);
+        let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 20);
+        chip.early = early;
+        let mut f = Flow::new(chip, &how);
         f.plant(0, &s, &cfg).unwrap();
         assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
         assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));

@@ -192,6 +192,30 @@ void gm_split(void* p, const Cmd* c, int n, int half, int place, void* q, int ma
         [g->out addObject:b];
     }
 }
+// The same in another order, so that nobody waits twice behind what else the GPU has to do: the core reads the values where the Neural Engine
+// writes them (`gm_nine_ptr`) as soon as it is done (`gm_nine_state`), and the last steps of the batches in the places `of`, `each` steps for
+// each of the `many`, go with the first `n` steps of the batch in `place`. `n` 0: they go alone. `gm_poll` tells when the last steps are done.
+void gm_early(void* p, const Cmd* last, int each, const int* of, int many, const Cmd* c, int n, int place, void* q, int map, int from, const uint32_t* boards) {
+    Search* g = (__bridge Search*)p;
+    if (many + n == 0) return;
+    @autoreleasepool {
+        while (g->begun.count && g->begun[0].status >= MTLCommandBufferStatusCompleted) [g->begun removeObjectAtIndex:0];
+        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+        for (int k = 0; k < many; k++) encode(g, cb, last + k * each, each, of[k]);
+        if (n > 0) {
+            encode(g, cb, c, n, place);
+            [cb encodeSignalEvent:g->asked[place] value:++g->halves[place]];
+        }
+        for (int k = 0; k < many; k++) [cb encodeSignalEvent:g->events[of[k]] value:++g->sent[of[k]]];
+        [cb commit];
+        [g->begun addObject:cb];
+        for (int k = 0; k < many; k++) {
+            g->places[g->out.count] = of[k];
+            [g->out addObject:cb];
+        }
+        if (n > 0) nine_ask((__bridge Nine*)q, map, from, boards, g->asked[place], g->halves[place], nil);
+    }
+}
 // For the core: the place that waits longest, if its wave is over; whoever takes it says `gm_nine_done`. -1: none does. `map`, `n`: whose
 // network, and the boards in it.
 int gm_nine_take(void* q, int* map, int* n) {

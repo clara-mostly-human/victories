@@ -124,8 +124,9 @@ fn check(side: bool, models: Option<&std::path::Path>) {
             f.plant(m, &e.new_match(5), &PvConfig::default()).unwrap();
             f.run(12_000, None, 3, None).unwrap();
             let ((_, n, _), stayed) = (f.told(), f.stayed);
+            let shares = !f.chip.early();
             let (nodes, pos, acts, _) = f.chip.tree();
-            if join > 0 {
+            if join > 0 && shares {
                 adds_up_joined(&nodes[..n], acts, 0).unwrap();
                 println!("{}: {} of {n} positions were there before", maps[m], once(&nodes[..n], &pos[..n], 0, stayed).unwrap());
             }

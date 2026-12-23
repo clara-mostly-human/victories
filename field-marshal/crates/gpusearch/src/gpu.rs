@@ -1,8 +1,8 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
-use crate::corenet::{half, last_layer};
+use crate::corenet::{half, last_layer, whole};
 use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, HOLLOW, SLOTS};
-use crate::ocean::{gm_nine, gm_nine_at, gm_nine_did, gm_nine_drop, gm_nine_row, gm_nine_state};
+use crate::ocean::{gm_nine, gm_nine_at, gm_nine_did, gm_nine_drop, gm_nine_ptr, gm_nine_row, gm_nine_state};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
@@ -21,6 +21,7 @@ extern "C" {
     fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
     fn gm_split(g: *mut c_void, c: *const Cmd, n: i32, half: i32, place: i32, q: *mut c_void, map: i32, from: i32, boards: *const u32);
+    fn gm_early(g: *mut c_void, last: *const Cmd, each: i32, of: *const i32, many: i32, c: *const Cmd, n: i32, place: i32, q: *mut c_void, map: i32, from: i32, boards: *const u32);
     fn gm_there() -> i32;
     pub(crate) fn gm_wave(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, place: i32);
     pub(crate) fn gm_wave_time(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, t: *mut f64) -> i32;
@@ -262,6 +263,9 @@ pub struct Metal {
     /// the Neural Engine's queue (`nine.m`), once it runs the network for the batches (`engine`), and whether it still does
     nine: *mut c_void,
     split: bool,
+    /// the core reads the values from there itself (`Chip::early`), and the lists of the batches in `late` are made with the next one
+    early: bool,
+    late: Vec<i32>,
     /// for tests: while it is set no batch comes back in time, though the GPU does the work
     silent: Option<&'static AtomicBool>,
 }
@@ -288,7 +292,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, early: false, late: Vec::new(), silent: None };
         // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
         let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
         m.apart = side && ahead <= 0;
@@ -349,7 +353,10 @@ impl Metal {
             }
         }
         (self.nine, self.split) = (q, true);
-        self.ready()
+        self.ready()?;
+        // (`GPUSEARCH_LATE`: for measuring, a batch's values come with its lists)
+        self.early = std::env::var_os("GPUSEARCH_LATE").is_none();
+        Ok(())
     }
     /// For tests: no batch comes back in time while `flag` is set.
     pub fn silent_while(mut self, flag: &'static AtomicBool) -> Metal {
@@ -380,6 +387,13 @@ impl Metal {
         let [play, read, .., learn] = self.steps(slot, n);
         [play, Cmd { kernel: STEPS as i32 + 1, ..read }, Cmd { kernel: STEPS as i32 + 2, ..read }, learn]
     }
+    /// The steps after the network of the batches in `late`, one batch after another.
+    fn last_steps(&self) -> Vec<Cmd> {
+        self.late.iter().flat_map(|slot| {
+            let slot = *slot as usize;
+            self.split_steps(slot, if HOLLOW.load(Relaxed) { 0 } else { self.asked[slot] as usize })[HALF..].to_vec()
+        }).collect()
+    }
     /// A batch of `n` positions goes to the GPU.
     fn hand_over(&mut self, slot: usize, n: usize) {
         self.handed = self.handed.wrapping_add(1).max(1);
@@ -388,6 +402,11 @@ impl Metal {
         self.maps[self.now].fresh[slot] = GFresh { now, new: if self.split && now == 0 { 2 * n as u32 } else { 0 }, ..GFresh::default() };
         self.asked[slot] = n as u32;
         let work = if HOLLOW.load(Relaxed) { 0 } else { n };
+        if self.early {
+            let (last, late) = (self.last_steps(), std::mem::take(&mut self.late));
+            let (c, m) = (self.split_steps(slot, work), &self.maps[self.now]);
+            return unsafe { gm_early(m.g.0, last.as_ptr(), (SPLIT - HALF) as i32, late.as_ptr(), late.len() as i32, c.as_ptr(), HALF as i32, slot as i32, self.nine, self.now as i32, (slot * EACH) as i32, &(*m.fresh.p.add(slot)).new) };
+        }
         if self.split {
             let (c, m) = (self.split_steps(slot, work), &self.maps[self.now]);
             return unsafe { gm_split(m.g.0, c.as_ptr(), c.len() as i32, HALF as i32, slot as i32, self.nine, self.now as i32, (slot * EACH) as i32, &(*m.fresh.p.add(slot)).new) };
@@ -499,6 +518,59 @@ impl Chip for Metal {
             }
         }
     }
+    fn early(&self) -> bool {
+        self.early
+    }
+    fn valued(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        let patience = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+        if self.is_silent() {
+            return silence(wait, patience());
+        }
+        let place = (slot * EACH) as i32;
+        let mut state = unsafe { gm_nine_state(self.nine, place) };
+        // (the core looks after every few lines, and the clock would cost it more than the look)
+        if state == 1 && wait <= 0.0 { return Ok(false); }
+        let (from, patience) = (Instant::now(), patience());
+        while state == 1 {
+            let t = from.elapsed().as_secs_f64();
+            if t >= patience {
+                eprintln!("gpu search: no values in {:.0} ms", t * 1e3);
+                return Err(Lost);
+            }
+            if t >= wait { break; }
+            std::hint::spin_loop();
+            state = unsafe { gm_nine_state(self.nine, place) };
+        }
+        if state < 0 {
+            eprintln!("gpu search: the Neural Engine failed; from now on the GPU runs the network");
+            (self.split, self.early) = (false, false);
+            return Err(Lost);
+        }
+        if state == 1 { return Ok(false); }
+        // SAFETY: the Neural Engine is done with the places, and the GPU reads them only once it is asked for the lists.
+        let (row, y) = unsafe { (gm_nine_row(self.nine, 1) as usize, std::array::from_fn::<_, EACH, _>(|i| gm_nine_ptr(self.nine, place + i as i32, 1) as *const u16)) };
+        let n = self.asked[slot] as usize;
+        let got = &mut self.maps[self.now].got[slot * self.size..][..n];
+        if got.iter().any(|g| (0..2).any(|x| g.len[x] == 0 && g.acts[x] as usize >= 2 * n)) {
+            eprintln!("gpu search: a batch without the places of its scores");
+            return Err(Lost);
+        }
+        for g in got {
+            let [a, b] = [0, 1].map(|x| {
+                let at = g.acts[x] as usize;
+                if g.len[x] != 0 { f32::from_bits(g.acts[x]) } else { unsafe { whole(*y[at / VIEWS].add(at % VIEWS * row)) } }
+            });
+            g.v = ((a - b) * 0.5).tanh();
+        }
+        self.late.push(slot as i32);
+        self.last = Instant::now();
+        Ok(true)
+    }
+    fn flush(&mut self) {
+        let (last, late) = (self.last_steps(), std::mem::take(&mut self.late));
+        if late.is_empty() { return; }
+        unsafe { gm_early(self.maps[self.now].g.0, last.as_ptr(), (SPLIT - HALF) as i32, late.as_ptr(), late.len() as i32, std::ptr::null(), 0, 0, self.nine, 0, 0, std::ptr::null()) };
+    }
     fn stay_ready(&mut self) {
         for m in &self.maps {
             let late = unsafe {
@@ -540,6 +612,7 @@ impl Chip for Metal {
     }
     fn back(&mut self) -> bool {
         // (what waits for the Neural Engine has its word first, or it would stay out)
+        self.late.clear();
         let free = self.nine.is_null() || unsafe { gm_nine_drop(self.nine) == 1 };
         let all = !self.is_silent() && free && unsafe { gm_out(self.maps[self.now].g.0) == 0 };
         if all && std::mem::take(&mut self.broke) {

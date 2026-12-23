@@ -203,7 +203,7 @@ void gs_flow_room(const Flow* f, unsigned* nodes, unsigned* acts) {
 unsigned gs_flow_batch(Flow* f, GAsk* out, unsigned most) { return flow_batch(*f, out, most); }
 bool gs_flow_full(const Flow* f) { return flow_full(*f); }
 unsigned gs_flow_wants(const Flow* f) { return (uint)(f->asks.size() + f->kids.size()); }
-void gs_flow_settle(Flow* f, const GAsk* asks, const GGot* got, unsigned n) { flow_settle(*f, asks, got, n); }
+void gs_flow_settle(Flow* f, const GAsk* asks, const GGot* got, unsigned n, unsigned what) { flow_settle(*f, asks, got, n, what); }
 void gs_flow_told(const Flow* f, FlowTold* out, unsigned* nodes, unsigned* waiting) { *out = f->told; *nodes = f->n_nodes; *waiting = f->waiting; }
 // the graphics chip's part, one position after another: turns played and inputs, then (the network's numbers in `out`) the lists
 void gs_flow_step(const Tables* w, GPos* pos, const GAsk* asks, GGot* got, unsigned n, ushort* idx, float* val, ushort* cnt) {
