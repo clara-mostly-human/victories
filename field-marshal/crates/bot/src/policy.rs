@@ -421,6 +421,10 @@ pub struct Playbook {
     /// whoever has the shots past a corner. On columns-21 and pillars-21 that covers most of the
     /// tiles within sight radius that no straight ray reaches.
     pub tree_pv_wall_shots: bool,
+    /// With the shots off a wall: a frost burst at a fighter out of sight is on offer too, at its
+    /// tile where a step brings that into view, else beside it where the blast takes it in
+    /// (`MapData::throw_aim`), on the maps and for the fighters that have those shots.
+    pub tree_pv_unseen_frost: bool,
     /// The searches over guesses at a hidden opponent have the shots ahead of a moving target too
     /// (`tree_pv_lead`), as the search at an opponent in sight has.
     pub tree_pv_unseen_lead: bool,
@@ -769,6 +773,7 @@ impl Default for Playbook {
             tree_pv_corner_shots: false,
             tree_pv_corner_theirs: None,
             tree_pv_wall_shots: false,
+            tree_pv_unseen_frost: false,
             tree_pv_unseen_lead: false,
             tree_pv_carry: false,
             tree_pv_corner_maps: Vec::new(),
@@ -828,7 +833,7 @@ impl Playbook {
         if !self.tree_pv_corner_maps.is_empty() && !self.tree_pv_corner_maps.iter().any(|m| m == map) {
             return [0; 2];
         }
-        let level = |on: bool| if on { 1 + self.tree_pv_wall_shots as u8 } else { 0 };
+        let level = |on: bool| if on { 1 + self.tree_pv_wall_shots as u8 * (1 + self.tree_pv_unseen_frost as u8) } else { 0 };
         let mut b = [level(self.tree_pv_corner_theirs.unwrap_or(self.tree_pv_corner_shots)); 2];
         b[me] = level(self.tree_pv_corner_shots);
         b
@@ -1122,6 +1127,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_wall_shots").and_then(Value::as_bool) {
             p.tree_pv_wall_shots = x;
+        }
+        if let Some(x) = v.get("tree_pv_unseen_frost").and_then(Value::as_bool) {
+            p.tree_pv_unseen_frost = x;
         }
         if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
             p.tree_pv_unseen_lead = x;

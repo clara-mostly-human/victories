@@ -54,7 +54,7 @@ typedef char schar;
 #define REACHN 30      /* directions up to 30 tiles off a side have a number of their own */
 #define DIRW 64        /* (a power of two: both sides are read out of the number without a division) */
 #define DIR_EXTRA (DIRW * DIRW)
-#define TURNS_MAX 160  /* room for the turns of one list: MOVES * MOVE_TURNS and a few */
+#define TURNS_MAX 160  /* room for the turns of one list: at most 10 for staying and each step, 8 for each dash, and a few */
 #define KINDS 68       /* kinds of turn the network has a number for */
 #define NET_IN 663
 #define CAPIN 192
@@ -135,7 +135,8 @@ struct GAims {
 struct World {
     constant GRules* R;
     device const uchar* walls;    // w * h
-    device const uint* free;      // w * h, 4 bits a direction: how many steps can be taken before one is blocked, at most 15
+    device const uint* free;      // w * h, 4 bits a direction: how many steps can be taken before one is blocked, at most 15; then
+                                  // w * h, 4 bits a tile round it: how many of the nine a blast there takes in (`MapData::blasts_round`)
     device const uchar* los;      // w * h * 17 * 17
     device const ulong* near7;    // w * h, the 7 x 7 walls around
     device const GSweep* sweeps;  // direction * kmax
@@ -938,12 +939,12 @@ inline int kind_of_turn(uint code) {
 // The turns fighter `f` may take, one way of moving at a time (`m`: 0 stays, 1 to 8 a step, 9 to 16 a dash), so that every way
 // can have a thread of its own; `o` is the other fighter. Each turn has a place of its own in `out`, in the engine's order: 0 only
 // moves, 1 to 3 shoot at a tile, 4 is the shot past a corner or off a wall that reaches the other, 5 the burst, 6 to 8 throw at a
-// tile. Returns which places hold a turn, a bit each. Memory is read once, all of it together.
+// tile, 9 throws where the blast takes in the other out of sight. Returns which places hold a turn, a bit each. Memory is read once, all of it together.
 #define MOVES 17
-#define MOVE_TURNS 9
+#define MOVE_TURNS 10
 #define BY_GUN 0x1eu
 #define BY_RING 0x20u
-#define BY_ICE 0x1c0u
+#define BY_ICE 0x3c0u
 inline uint turns_of(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, int m, thread uint* out) {
     int w = c.R->w, h = c.R->h, gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
     bool dash = m > 8, steps = m > 0 && !dash;
@@ -991,6 +992,26 @@ inline uint turns_of(thread const World& c, thread const GF& f, thread const GF&
         bool had = a == 0;
         EACH for (int k = 0; k < 3; k++) had = had || (((aims >> k) & 1) != 0 && out[1 + k] == out[4]);
         if (!had) have |= 16;
+    }
+    if (throws && corner > 2 && !dash && !sight) {
+        // at the other's tile when that is in view from here, else beside it (`MapData::throw_aim`)
+        int far = imin_(c.R->arange[ice], c.R->sight), ix = o.px, iy = o.py;
+        uint round = c.free[w * h + o.py * w + o.px], most = 0;
+        bool own = !(fx == o.px && fy == o.py) && sees(c, fx, fy, o.px, o.py, far);
+        EACH for (int k = 0; k < 8; k++) {
+            int qx = o.px + ((0x9224 >> (2 * k)) & 3) - 1, qy = o.py + ((0xa940 >> (2 * k)) & 3) - 1;  // (row by row)
+            uint n = (round >> (4 * k)) & 15;
+            bool open = !(qx == fx && qy == fy) && sees(c, fx, fy, qx, qy, far);
+            if (!own && open && n > most) {
+                most = n;
+                ix = qx;
+                iy = qy;
+            }
+        }
+        out[9] = mv | code_attack(ice, ix, iy);
+        bool had = !own && most == 0;
+        EACH for (int k = 0; k < 3; k++) had = had || (!own && ((aims >> k) & 1) != 0 && out[6 + k] == out[9]);
+        if (!had) have |= 512;
     }
     out[5] = mv | code_burst(ring);
     if (ring >= 0 && cooldown(cds, ring) == 0 && (gap <= 3 || (dash && gap <= 3 + c.R->dash_dist))) have |= BY_RING;
