@@ -27,9 +27,9 @@ inline uint listed(thread const World& c, device const GPos& s, thread const GF&
     thrown = ices != 0 ? exp(thrown - top) : 0.0f;
     float mine = alone + (float)guns * shot + burst + (float)ices * thrown, sum = simd_sum(mine), flat = even / (float)total;
     if ((aim.corner[x] & 16) != 0) {
-        // who sees a shot that would hit it has its shares on the ways of moving that get it out (`ways_out`: every thread looks at its own)
+        // who sees a shot that would hit it (with bit 32: or that it could step into) has its shares on the ways of moving that get it out (`ways_past`: every thread looks at its own)
         ushort at[ROUNDS];
-        bool shot_at = crossed(c, s, f, x, at), out = shot_at && m < MOVES && gets_out(c, f, o, at, (int)m);
+        bool shot_at = crossed(c, s, f, x, (aim.corner[x] & 32) != 0, at), out = shot_at && m < MOVES && gets_out(c, f, o, at, (int)m);
         float saved = simd_sum(out ? mine : 0.0f);
         if (shot_at && saved > 1e-6f * sum) {
             sum = saved;

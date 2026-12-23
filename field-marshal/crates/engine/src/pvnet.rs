@@ -459,6 +459,8 @@ pub const REACH: u8 = 4;
 pub const WHOLE: u8 = 8;
 /// A bit beside those two for the graphics chip's lists (`forest`), `PvConfig::dodge`.
 pub const DODGE: u8 = 16;
+/// And with it `PvConfig::dodge_into`.
+pub const INTO: u8 = 32;
 
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
 /// but within the sight radius of the tile the shooter fires from (its own, or the one a step
@@ -478,7 +480,7 @@ pub const DODGE: u8 = 16;
 /// goes there if the other leaves this tick, and stays put if not, so the repulsor finds it beside us either way.
 pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
-    let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE | DODGE));
+    let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE | DODGE | INTO));
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
         out.push(RawTurn::IDLE);

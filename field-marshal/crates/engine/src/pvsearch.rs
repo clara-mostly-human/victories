@@ -11,7 +11,7 @@
 //! of picks leads to the next position.
 
 use crate::geom::P;
-use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pass, PvNet, DODGE};
+use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pass, PvNet, DODGE, INTO};
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
@@ -56,6 +56,9 @@ pub struct PvConfig {
     /// At every position, for either fighter: one that sees a shot which would hit it where it stands has its shares on the turns that still get it out
     /// of the way (`ways_out`), if there are any; `even` of the shares stays spread over all its turns, so that a hit may still be taken where it pays.
     pub dodge: bool,
+    /// With `dodge`: who sees a shot that would miss it where it stands doesn't step or dash into its line either, where it could not get out again in time
+    /// (`ways_past`; commit 557731dcf). Without it nearly half of the hits that `dodge` leaves in the lines of the search begin that way.
+    pub dodge_into: bool,
     /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`Search::lines_of_fire`):
     /// the ones that hit for most of the moves the search expects of the other. 0: none.
     pub rays: usize,
@@ -101,6 +104,7 @@ struct Aims {
     tiles: [Aim; 2],
     corner: [u8; 2],
     dodge: bool,
+    into: bool,
     /// the power a known opponent's shares are raised to (`PvConfig::sharp`), 0: not an attack
     sharp: f32,
 }
@@ -110,7 +114,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
     }
 }
 
@@ -791,7 +795,7 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
         (true, true) => cfg.blind_tiles[f],
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
     });
-    Aims { tiles, corner: cfg.corner.map(|c| c + if cfg.reach { crate::pvnet::REACH } else { 0 } + if cfg.whole { crate::pvnet::WHOLE } else { 0 }), dodge: cfg.dodge, sharp: cfg.sharp }
+    Aims { tiles, corner: cfg.corner.map(|c| c + if cfg.reach { crate::pvnet::REACH } else { 0 } + if cfg.whole { crate::pvnet::WHOLE } else { 0 }), dodge: cfg.dodge, into: cfg.dodge_into, sharp: cfg.sharp }
 }
 
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
@@ -814,7 +818,7 @@ fn list_of(e: &Engine, s: &State, f: usize, even: f32, aim: &Aims, theirs: bool,
         top = top.max(number);
         list.push(act);
     }
-    let out = if aim.dodge && list.len() > 1 { ways_out(e, s, f) } else { None };
+    let out = if aim.dodge && list.len() > 1 { ways_past(e, s, f, aim.into) } else { None };
     let mut total = 0.0f32;
     for a in list.iter_mut() {
         a.prior = (a.prior - top).exp();
@@ -948,6 +952,12 @@ pub fn feet(t: &RawTurn) -> usize {
 /// the other standing: with that alone, or with one step or one dash more as soon as it is ready. None: no such shot would hit it where it stands, or
 /// nothing it can do gets it out.
 pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
+    ways_past(e, s, f, false)
+}
+
+/// `ways_out`, and with `into` (`PvConfig::dodge_into`) also where no such shot would hit it as it stands: the ways that are not among them then are those
+/// that take it into the line of a shot it sees, too late to leave it again. None: all of them get it past.
+pub fn ways_past(e: &Engine, s: &State, f: usize, into: bool) -> Option<[bool; 17]> {
     const DEEP: usize = 9;
     let (rules, map, me) = (&e.rules, &e.map, &s.fighters[f]);
     if s.n_projectiles == 0 || me.state != FState::Idle || me.invulnerable {
@@ -969,7 +979,7 @@ pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
             }
         }
     }
-    if !crossed.iter().any(|c| c.1 == me.pos) {
+    if crossed.is_empty() || !into && !crossed.iter().any(|c| c.1 == me.pos) {
         return None;
     }
     // is a fighter on `at` from tick `a` to before tick `b` missed?
@@ -1013,7 +1023,7 @@ pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
             out[0]
         };
     }
-    out.contains(&true).then_some(out)
+    (out.contains(&true) && !(into && out == [true; 17])).then_some(out)
 }
 
 /// Can fighter `o` keep the shot `id` from hitting it (the other standing): by standing, or by one step or one dash as soon as it can make it? `known`: the
@@ -1188,7 +1198,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge, sharp: cfg.sharp }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false, sharp: 0.0 }, goal: 0, ahead: 0, onward: Default::default(), hits: Default::default(), model: None, pair: None, told: false, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge, into: cfg.dodge_into, sharp: cfg.sharp }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false, into: false, sharp: 0.0 }, goal: 0, ahead: 0, onward: Default::default(), hits: Default::default(), model: None, pair: None, told: false, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1857,7 +1867,7 @@ impl<'a> Search<'a> {
             }
             self.ready(root);
             let nd = &self.nodes[0];
-            self.far = g.plant(self.net, root, &self.aim.tiles, self.aim.corner.map(|c| c + if self.cfg.dodge { DODGE } else { 0 }), nd.v, [&nd.acts[0], &nd.acts[1]], count);
+            self.far = g.plant(self.net, root, &self.aim.tiles, self.aim.corner.map(|c| c + if self.cfg.dodge { DODGE } else { 0 } + if self.cfg.dodge && self.cfg.dodge_into { INTO } else { 0 }), nd.v, [&nd.acts[0], &nd.acts[1]], count);
             if self.far.is_none() {
                 return false;
             }
@@ -3580,3 +3590,17 @@ pub fn pick(visits: &[(RawTurn, u32)], wander: f64, rng: &mut Rng) -> RawTurn {
     }
     visits.iter().max_by_key(|v| v.1).map(|v| v.0).unwrap_or(RawTurn::IDLE)
 }
+
+/// The odds that each of `turns` hits (gun shots of fighter `x` with one and the same step), as `Search::by_odds` works them out: 32 ways of the
+/// other from `root` by the network's shares, and once the shot comes into its sight it gets out of the way if one step or one dash can.
+pub fn shot_odds(e: &Engine, net: &PvNet, root: &State, x: usize, shot: usize, turns: &[RawTurn]) -> Vec<f32> {
+    let Some(first) = turns.first() else { return Vec::new() };
+    let step = RawTurn { attack: AttackIn::None, ..*first };
+    let mut search = Search::new(e, net, PvConfig { odds: [2; 2], ..PvConfig::default() });
+    search.iterate(root, 0);
+    // (one shot alone isn't shared out, so it goes in with itself)
+    search.nodes[0].acts[x] = turns.iter().chain(turns.iter().take(1)).filter_map(|t| Act::new(t, 1.0)).collect();
+    search.by_odds(root, x, shot, &[step]);
+    turns.iter().map(|t| search.hits[x].iter().find(|a| a.0 == *t).map_or(0.0, |a| a.1)).collect()
+}
+

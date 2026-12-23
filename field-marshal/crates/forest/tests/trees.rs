@@ -23,7 +23,7 @@ fn number(name: &str, or: usize) -> usize { std::env::var(name).map_or(or, |v| v
 /// The settings of the training games.
 fn config(map: &str) -> PvConfig {
     let wide = map != "arena-21";
-    PvConfig { even_root: 0.25, lead_at: 256, lanes: [true; 2], odds: [if wide { 2 } else { 0 }; 2], corner: [if wide { 3 } else { 0 }; 2], reach: true, whole: true, ..PvConfig::default() }
+    PvConfig { even_root: 0.25, lead_at: 256, lanes: [true; 2], odds: [if wide { 2 } else { 0 }; 2], corner: [if wide { 3 } else { 0 }; 2], reach: true, whole: true, dodge: wide, dodge_into: wide, ..PvConfig::default() }
 }
 /// Both fighters' turns with their lines.
 type Root = [Vec<(RawTurn, u32, f32)>; 2];
