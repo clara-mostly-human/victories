@@ -12,9 +12,6 @@
 //!      `f512` positions that a batch waits for, `i1` pairs worked out ahead for each position, `r800` thousand positions in a store.
 //!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
 //!      hundredths (10); `v24` times in a search each tells the others what it knows near the root (0); `h1` the last of them with the Neural Engine.
-//!      In games, `y50`: the move is drawn from the solved table of the pairs already played (`mixturn`; a pair with few lines counts as its two turns say), where an
-//!      opponent who knew the most searched turn could take 50 thousandths; else, and without `y`, that turn is sent. `y1`: always drawn, and no turn stands lower
-//!      than it came out.
 //!      `p`: what the chip does is done on the processor by the chip's own code (any machine). An answer comes when no more lines can go meanwhile, as good as always
 //!      so on a chip; with `l2` when it was asked for a third time.
 //! A line PLACE for each: its number, game, tick, whose knowledge, whether the two see each other, how many ticks the game had. A line SAID for each way: new lines,
@@ -23,7 +20,6 @@
 
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use victris_engine::mixturn::{How, Table};
 use victris_engine::observe::can_see;
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
@@ -145,27 +141,12 @@ fn think(side: &mut Side, e: &Engine, before: Option<&State>, s: &State, lines: 
     }
 }
 
-/// The turn that a way sends as fighter `me`.
-fn sent(side: &mut Side, e: &Engine, s: &State, root: &Root, me: usize, w: &str, rng: &mut Rng) -> RawTurn {
-    let lists = root[me].iter().map(|a| (a.0, a.1)).collect::<Vec<_>>();
-    if s.tick < 12 { return pick(&lists, 1.0, rng); }
-    let gain = set(w, 'y', 0);
-    if let (Side::Flow(f, _), true) = (side, gain > 0) {
-        let value = f.value();
-        let how = How { gain: gain as f32 / 1000.0, handicap: if gain > 1 { How::default().handicap } else { 0.0 }, ..How::default() };
-        let f = std::cell::RefCell::new(f);
-        let met = |i: usize, j: usize| f.borrow_mut().pair(i, j);
-        let whole = |i: usize, j: usize| {
-            let (v, n) = met(i, j);
-            let alone = (root[0][i].2 - root[1][j].2 - value).clamp(-1.0, 1.0);
-            ((v * n as f32 + alone * 10.0) / (n as f32 + 10.0), how.floor)
-        };
-        let mixed = Table::of(e, s, root, me, &how, &met).and_then(|t| t.solve(&how, &whole));
-        if let Some(k) = mixed.and_then(|m| m.draw(rng.unit() as f32)) { return root[me][k].0; }
-    }
-    pick(&lists, 0.0, rng)
+/// The turn that a way sends as fighter `me`: by chance in the first ticks, so that no two games are alike, then the one most lines went through.
+fn sent(root: &Root, me: usize, tick: i32, rng: &mut Rng) -> RawTurn {
+    pick(&root[me].iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(), if tick < 12 { 1.0 } else { 0.0 }, rng)
 }
-fn play(e: &Engine, net: &PvNet, first: usize, games: usize, ways: &[String]) {
+/// Whole games of the first way against the second. Returns the first one's points, a game each.
+pub fn play(e: &Engine, net: &PvNet, first: usize, games: usize, ways: &[String]) -> Vec<f64> {
     let lines = ways.iter().map(|w| w[1..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u32>().expect("lines")).collect::<Vec<_>>();
     let mut sides: Vec<Side> = ways.iter().zip(&lines).map(|(w, l)| side(e, net, w, (3 * *l as usize).clamp(60_000, 1_200_000))).collect();
     let mut points = Vec::new();
@@ -181,7 +162,7 @@ fn play(e: &Engine, net: &PvNet, first: usize, games: usize, ways: &[String]) {
                     let (me, begun) = ((w + k) % 2, Instant::now());
                     let did = think(side, e, before.as_ref(), &s, lines[w], None);
                     ms[w] += begun.elapsed().as_secs_f64() * 1e3;
-                    pair[me] = sent(side, e, &s, &did.root, me, &ways[w], &mut rng[me]);
+                    pair[me] = sent(&did.root, me, s.tick, &mut rng[me]);
                 }
             }
             before = can_act(&s).then_some(s);
@@ -195,6 +176,7 @@ fn play(e: &Engine, net: &PvNet, first: usize, games: usize, ways: &[String]) {
     let (many, sum) = (points.len() as f64, points.iter().sum::<f64>());
     let off = (points.iter().map(|p| (p - sum / many).powi(2)).sum::<f64>() / many).sqrt() * 1.96 / many.sqrt();
     println!("SCORE {} against {}: {:.1}% +-{:.1} of {many} games", ways[0], ways[1], 100.0 * sum / many, 100.0 * off);
+    points
 }
 
 fn main() {
@@ -224,7 +206,8 @@ fn main() {
         return;
     }
     if a[0] == "play" {
-        return play(&e, &net, n(3), n(4), &a[5..7]);
+        play(&e, &net, n(3), n(4), &a[5..7]);
+        return;
     }
     let games: Vec<Game> = std::fs::read_to_string(&a[3]).expect("the games").lines().filter_map(|l| {
         let mut l = l.strip_prefix("GAME ")?.split_whitespace();
