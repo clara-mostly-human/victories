@@ -1380,18 +1380,24 @@ pub fn lp_game(m: &[f64], nr: usize, nc: usize) -> (f64, Vec<f64>, Vec<f64>) {
     // give no row more. A solve that fails the check is done again another way.
     LP_COUNT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut best: Option<(f64, (f64, Vec<f64>, Vec<f64>))> = None;
+    // (the simplex keeps a row for each of our turns: with more of ours than of theirs the game is
+    // solved from the other side, in fewer and safer steps)
+    let turned = nr > nc;
+    let game: std::borrow::Cow<[f64]> = if turned { (0..nr * nc).map(|k| -m[(k % nr) * nc + k / nr]).collect::<Vec<_>>().into() } else { m.into() };
+    let (rows, cols) = if turned { (nc, nr) } else { (nr, nc) };
     // (worths in hundredths of an hp with a kill at 130 hp: entries of 1 to 26,000, too wide for the limits in the
     // simplex. So that game is solved with entries from 1 to 2.)
-    let least = m.iter().copied().fold(f64::INFINITY, f64::min);
-    let wide = m.iter().copied().fold(f64::NEG_INFINITY, f64::max) - least;
-    let small: Vec<f64> = m.iter().map(|v| (v - least) / wide).collect();
+    let least = game.iter().copied().fold(f64::INFINITY, f64::min);
+    let wide = game.iter().copied().fold(f64::NEG_INFINITY, f64::max) - least;
+    let small: Vec<f64> = game.iter().map(|v| (v - least) / wide).collect();
     for (way, (bland, nudge, small_way)) in [(false, false, false), (false, false, true), (true, false, true), (true, false, false), (false, true, true), (true, true, true)].into_iter().skip(endworth::on() as usize).enumerate() {
         let (v, x, y) = if small_way {
-            let (v, x, y) = simplex(&small, nr, nc, bland, nudge);
+            let (v, x, y) = simplex(&small, rows, cols, bland, nudge);
             (v * wide + least, x, y)
         } else {
-            simplex(m, nr, nc, bland, nudge)
+            simplex(&game, rows, cols, bland, nudge)
         };
+        let (v, x, y) = if turned { (-v, y, x) } else { (v, x, y) };
         let (lo, hi) = holds_between(m, nr, nc, &x, &y);
         let gap = hi - lo;
         if gap.is_finite() && gap <= 1e-7 && (v - lo).abs() <= 1e-6 {
@@ -1797,26 +1803,48 @@ fn stepped(c: &mut Ctx) {
 
 const INF: i32 = 1_000_000;
 
-/// The store's answer for this situation solved `r` ticks deep, when it has one: nothing is
-/// solved again. Our mix comes from our side's record, theirs from their side's (if stored).
+/// --deeper N: inside a solve a stored answer of up to `N` ticks serves where fewer are asked, the
+/// deepest first (default 0: only one of just as many ticks, so that the store changes no worth).
+/// Every line of a solve then no longer ends at the same tick.
+static DEEPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The store's record of `s` for `seat` solved `r` ticks deep (with --deeper: or deeper), and the
+/// picture it was made in.
+fn on_shelf(c: &mut Ctx, s: &State, seat: usize, r: u32) -> Option<(Answer, Sym)> {
+    if r < c.keep_min {
+        return None;
+    }
+    let st = c.shelf?.read().unwrap();
+    // (the position to be solved itself is asked for tick by tick)
+    let most = if r < c.depth { DEEPER.load(std::sync::atomic::Ordering::Relaxed).max(r) } else { r };
+    for d in (r..=most).rev() {
+        let (k, sym) = c.win.key(s, seat, d);
+        if let Some(a) = st.get(k).filter(|a| a.depth as u32 == d && !a.cut) {
+            c.store_hits += 1;
+            return Some((a, sym));
+        }
+    }
+    None
+}
+
+/// The store's answer for this situation solved `r` ticks deep, when it has one: nothing is solved
+/// again. Our mix comes from our side's record, theirs from their side's (if stored).
 fn stored(c: &mut Ctx, s: &State, r: u32) -> Option<Node> {
     if r < c.keep_min || (c.shelf.is_none() && !c.fold) {
         return None;
     }
-    let (k, sym) = c.win.key(s, c.x, r);
-    let (k2, sym2) = c.win.key(s, 1 - c.x, r);
-    let ok = |a: &Answer| a.depth as u32 == r && !a.cut;
     if c.fold {
+        let (k, sym) = c.win.key(s, c.x, r);
+        let (k2, sym2) = c.win.key(s, 1 - c.x, r);
+        let ok = |a: &Answer| a.depth as u32 == r && !a.cut;
         if let Some(a) = c.fresh.get(&k).filter(|a| ok(a)) {
             let ys = c.fresh.get(&k2).filter(|b| ok(b)).map(|b| b.mix(s.fighters[1 - c.x].pos, sym2)).unwrap_or_default();
             c.fold_hits += 1;
             return Some(Node { v: a.worth as f64, xs: a.mix(s.fighters[c.x].pos, sym), ys });
         }
     }
-    let st = c.shelf?.read().unwrap();
-    let a = st.get(k).filter(|a| ok(a))?;
-    let ys = st.get(k2).filter(|b| ok(b)).map(|b| b.mix(s.fighters[1 - c.x].pos, sym2)).unwrap_or_default();
-    c.store_hits += 1;
+    let (a, sym) = on_shelf(c, s, c.x, r)?;
+    let ys = on_shelf(c, s, 1 - c.x, r).filter(|b| b.0.depth == a.depth).map(|(b, sym)| b.mix(s.fighters[1 - c.x].pos, sym)).unwrap_or_default();
     Some(Node { v: a.worth as f64, xs: a.mix(s.fighters[c.x].pos, sym), ys })
 }
 
@@ -2511,6 +2539,12 @@ fn pure_seen(c: &mut Ctx, seat: usize, s: &State, r: u32, alpha: i32, beta: i32,
             }
         }
         hint = e.best;
+    } else if let Some((a, _)) = on_shelf(c, s, seat, r) {
+        // (what the fighter can guarantee is no more than the worth, and the worth no less than what
+        // it can: so both kinds of bound may take the worth in its place, a whole number below it)
+        let v = (a.worth as f64 + 1e-7).floor() as i32;
+        k.keep(c, seat, s, PEntry { v, flag: 0, best: None });
+        return v;
     }
     if whys && c.kill.uses_holds() {
         return pure_held(c, seat, s, r, k, hint, alpha, seen);
@@ -7684,6 +7718,18 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
         }
         HELD[2][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if r < c.depth {
+        if let Some((a, _)) = on_shelf(c, s, seat, r) {
+            let v = a.worth as f64;
+            if v > t {
+                c.kill.more = true;
+                return None;
+            }
+            let mut whole: [Why; 2] = Default::default();
+            whole[z] = Why::anywhere(c.e, s, 1 - seat, r);
+            return Some((v, std::rc::Rc::new(whole)));
+        }
+    }
     // (an answer "more" is work for nothing where the worth is needed: where most of them were
     // that lately, only one in eight is asked)
     let least = LEAST.load(std::sync::atomic::Ordering::Relaxed);
@@ -9101,6 +9147,7 @@ fn main() {
     // fighters are within --maxdist is solved, the game's last tick first (so a solve finds the
     // ticks after it already in the store).
     let all_ticks = num("--all-ticks", 0.0) as i32;
+    DEEPER.store(num("--deeper", 0.0) as u32, std::sync::atomic::Ordering::Relaxed);
     // --store-merge N: the store writes its new records to disk each time N have gathered
     // (0: all at the end, into one file). --store-cap N: the run ends once it holds N records.
     let store_merge = num("--store-merge", 0.0) as usize;
