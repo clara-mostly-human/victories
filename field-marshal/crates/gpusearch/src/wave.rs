@@ -542,7 +542,7 @@ impl<C: Sea> Waves<C> {
         *self.sea.aims() = GAims::new(&tiles, corner);
     }
 
-    fn lists(&mut self) -> [Vec<Act>; 2] {
+    pub(crate) fn lists(&mut self) -> [Vec<Act>; 2] {
         let root = self.root as usize;
         let k = self.sea.store();
         let d = k.nodes[root];
@@ -704,7 +704,7 @@ impl<C: Sea> Waves<C> {
     }
 
     /// The position the pair of the root's turns leads to, when it has lists.
-    fn child(&mut self, i: usize, j: usize) -> Option<u32> {
+    pub(crate) fn child(&mut self, i: usize, j: usize) -> Option<u32> {
         let at = self.kid(self.root, i, j)?;
         let e = self.sea.store().kids[at];
         (![0, ENDED].contains(&(e.at[0] & 0xff_ffff))).then_some(e.id - 1)
@@ -750,7 +750,7 @@ impl<C: Sea> Waves<C> {
         }
         false
     }
-    fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
+    pub(crate) fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
         let Some(id) = self.child(i, j) else { return false };
         let k = self.sea.store();
         // (no room for the root's own lists: the store is moved together for the new root first)

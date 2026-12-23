@@ -34,6 +34,7 @@ fn main() {
             "grain" => how.grain = v.parse().unwrap(),
             "shared" => how.shared = v.parse().unwrap(),
             "less" => how.less = v.parse().unwrap(),
+            "keeps" => how.keeps = v != "0",
             "little" => how.little = v.parse().unwrap(),
             "thin" => how.thin = v.parse().unwrap(),
             "few" => how.few = v.parse().unwrap(),

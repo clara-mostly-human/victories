@@ -174,7 +174,7 @@ fn main() {
                                 One::Alone(q, lines) => { q.clear(); q.iterate(&s, *lines); q.root() }
                                 One::Batched(q, lines, how) => { q.clear(); q.iterate_batched(&s, *lines, 1, None, &reader, Batching { ..*how }); q.root() }
                                 One::Joint(j, slices, rate, _) => {
-                                    j.waves.plant(0, &s, &cfg).unwrap();
+                                    j.plant_by(0, &s, &cfg, None).unwrap();
                                     j.waves.toll.as_mut().unwrap()[3] = 0.0;
                                     j.join(0, &s, &cfg, None).unwrap();
                                     j.as_if(*slices, *rate, 2, lead.as_ref()).unwrap();
@@ -290,7 +290,7 @@ fn main() {
                                         f.root()
                                     }
                                     One::Joint(j, slices, rate, on) => {
-                                        if !*on { j.waves.plant(0, &s, &cfg).unwrap(); }
+                                        if !*on { j.plant_by(0, &s, &cfg, None).unwrap(); }
                                         j.waves.aim(&s, &cfg);
                                         j.waves.toll.as_mut().unwrap()[3] = 0.0;
                                         let (was, had) = (j.waves.told(), j.waves.visits());
@@ -417,6 +417,7 @@ fn main() {
                             }
                         }
                         played.push(pair.map(|t| t.pack().unwrap_or(0)));
+                        let old = s;
                         e.step(&mut s, &pair);
                         for q in &mut by {
                             match q {
@@ -424,7 +425,7 @@ fn main() {
                                     q.advance(&pair[0], &pair[1]);
                                 }
                                 One::Flow(f, _, _, on) => *on = *on && f.advance(&pair, &cfg),
-                                One::Joint(j, _, _, on) => *on = *on && j.waves.advance(&pair, &cfg),
+                                One::Joint(j, _, _, on) => *on = *on && j.advance(&pair, &old, &s, &cfg),
                                 One::Waves(w, _, on, anew) => *on = *on && !*anew && w.advance(&pair, &cfg),
                             }
                         }

@@ -184,3 +184,43 @@ fn late_answers(early: bool) {
     }
     assert!(whole >= 4, "only {whole} of 12 moves ended in time");
 }
+
+// The next position is most often the one after the pair of turns that most lines went to, and that pair is the core's or shared. What the core had there
+// used to be forgotten at every move: a third of the lines of a move, and in some positions next to all of them.
+#[test]
+fn the_core_goes_on_with_its_tree() {
+    let (mut kept, mut most) = (0, 0.0f64);
+    for (map, seed) in [("columns-21", 5), ("pillars-21", 6)] {
+        let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
+        let e = Engine::shipped(map);
+        let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
+        let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(seed));
+        let wide = WaveHow { width: 256, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(120_000) };
+        let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+        // (little room: the core's store is moved together on the way)
+        let how = FlowHow { most: 256, together: 8, kids: 0, ..FlowHow::with_room(40_000) };
+        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.008), &wide), JointHow { think: 0.1, ..JointHow::default() });
+        q.plant_by(0, &s, &cfg, None).unwrap();
+        for t in 0..14 {
+            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+            let had = q.visits();
+            q.run(5000, None, 2, &lead).unwrap();
+            q.agree().unwrap();
+            let r = q.root();
+            // (now and then a turn that few lines went to)
+            let best = [0, 1].map(|x| { let mut l = r[x].clone(); l.sort_by_key(|a| std::cmp::Reverse(a.1)); l[if t % 5 == 4 { 1.min(l.len() - 1) } else { 0 }].0 });
+            let old = s;
+            e.step(&mut s, &best);
+            // (nobody can do anything for a tick now and then: the trees go along)
+            let on = q.advance_to(&e, &old, &s, &cfg);
+            let core = q.agree().unwrap();
+            if !on { q.plant_by(0, &s, &cfg, None).unwrap(); }
+            let (now, whole) = (q.visits(), q.agree().unwrap());
+            println!("{map} tick {}: {} lines, {had} of them from before, the core's {}; {now} stay, {whole} of them the core's own; the waves had it: {on}, {core}; moved {:?}", old.tick, r[0].iter().map(|t| t.1).sum::<u32>(), q.did.core, q.flow.moved);
+            assert!(now >= whole, "the core has {whole} of {now} lines");
+            kept += (whole > 100) as u32;
+            most = most.max(whole as f64 / now.max(1) as f64);
+        }
+    }
+    assert!(kept >= 10 && most > 0.3, "the core went on with its tree {kept} times, with {most:.2} of the lines at most");
+}

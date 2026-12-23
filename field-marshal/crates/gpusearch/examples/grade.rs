@@ -125,7 +125,7 @@ fn main() {
         let most = limit.strip_suffix('l').map_or(u32::MAX, |v| v.parse().expect("lines"));
         let think = if most < u32::MAX { Duration::from_secs(still) } else if limit.is_empty() { Duration::from_millis(ms) } else { Duration::from_millis(limit.parse().expect("ms")) };
         let (kind, d) = (w.chars().next().unwrap(), JointHow::default());
-        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, pause: set(w, 'p', d.pause as u32) as f64, ..d };
+        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, ..d };
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
         let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: set(w, 's', 10) as f32 / 100.0, cap: set(w, 'c', 1) as f32, grow: set(w, 'g', 1) as f32, ..WaveHow::with_room(rooms[0]) };
         let (known, together) = (set(w, 'n', 512), set(w, 't', if alone { 8 } else { 1 }));

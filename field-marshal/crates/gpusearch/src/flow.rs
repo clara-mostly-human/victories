@@ -587,7 +587,7 @@ impl<C: Chip> Flow<C> {
         Ok(true)
     }
     /// Whether nothing is under way any more that a search before this left (`GRACE`).
-    fn closed(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+    pub(crate) fn closed(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         if self.lost {
             return Err(Lost);
         }
@@ -838,6 +838,20 @@ impl<C: Chip> Flow<C> {
     pub(crate) fn apart(&mut self, core: f64, grain: f64, most: u32) {
         unsafe { gs_flow_apart(self.f, core as f32, grain as f32, most) };
     }
+    /// The next search of the half begins, with the tree of the last one.
+    pub(crate) fn again(&mut self) {
+        (self.batches, self.worked, self.idle, self.led) = (0, 0, 0.0, 0);
+        unsafe { gs_flow_goal(self.f, u32::MAX) };
+    }
+    /// Whether the store may have no room for `lines` more and half as many again.
+    pub(crate) fn tight(&self, lines: u32) -> bool {
+        let (mut n, mut acts) = (0, 0);
+        unsafe { gs_flow_room(self.f, &mut n, &mut acts) };
+        let more = 1.5 * lines as f64 + 4.0 * self.chip.batch() as f64;
+        n as f64 + more > self.how.max_nodes as f64 || acts as f64 * (1.0 + more / n.max(1) as f64) > self.how.max_acts as f64
+    }
+    /// With nothing out: the store is moved together. false: there is no room.
+    pub(crate) fn gather(&mut self) -> bool { self.make_room(None, None) == Room::Made }
     /// Position `node` is the `k`th shared one, and counts there as it stands now. To be said again after every change to its counts.
     pub(crate) fn share(&mut self, k: usize, node: u32) {
         unsafe { gs_flow_share(self.f, k as u32, node) };
@@ -967,11 +981,13 @@ impl<C: Chip> Flow<C> {
         }
         false
     }
-    fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
+    /// The position that a pair of the root's turns leads to, when its answer is there and the game goes on from it.
+    pub(crate) fn child(&self, i: usize, j: usize) -> Option<u32> {
         let id = unsafe { gs_flow_child(self.f, i as u32, j as u32) };
-        if id == NONE {
-            return false;
-        }
+        (id != NONE).then_some(id)
+    }
+    pub(crate) fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
+        let Some(id) = self.child(i, j) else { return false };
         unsafe { gs_flow_root(self.f, id) };
         (self.led, self.tidied) = (0, 0);
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));

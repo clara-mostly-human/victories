@@ -61,7 +61,7 @@ fn main() {
             f.chip.look_up(how.known > 0);
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
-            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, thin: set(w, 'u', 0) as f64 * 1e5, pause: set(w, 'p', 1) as f64, ..d };
+            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, thin: set(w, 'u', 0) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', 1) as f64, ..d };
             Side::Joint(Box::new(Joint::new(f, waves(w, 'j'), how)), set(w, 'o', 2) as usize)
         }
         _ => {
