@@ -40,4 +40,16 @@ The first plays random moves from made-up boards, works out each position it com
 (every pair of moves, exact mixes in f64) and compares it with the same search of all positions without the far part. The
 second times real boards. Kernels: src/move.metal (compiled at run time; MOVE_METAL=FILE takes them from there).
 
+## One seeker, both mixing
+
+`Form { alone: true, fade: 0.98, hp: 512.0, .. }` with `MoveGpu::open_as` makes the search of one side after its setups and the
+other only stopping it (what is said holds against anybody). The settled table of it in the form of searcher/crossing/FORM.md:
+
+```
+cargo run --release -p victris-movegpu --bin still -- columns-21 columns-12hp.pack OUT [--by OTHER_TABLE]
+```
+
+It settles within 16 ticks (0.25 s on the GPU for each of the four cases) and goes through all 4 x 22,026,840 positions again on
+the cores. `--by` lays another table of the same form beside it.
+
 Memory: seven tables of 44 MB (22 million positions, 16 bits each) and 70 MB beside them.
