@@ -25,7 +25,7 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
             })
             .collect();
         let (from, d, margin) = (Instant::now(), 3, 2.0);
-        let how = How { saver: None, threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+        let how = How { saver: None, threads: 1, ticks: d, further: 0, margin, fine: 0.0, alone: 0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
         let round = start_round(e, &at, me, how);
         let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
         // (the second search begins when the first has been told something)
@@ -97,7 +97,7 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
     let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
     let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
     let from = Instant::now();
-    let how = |end: u64| How { saver: None, threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+    let how = |end: u64| How { saver: None, threads: 1, ticks: 3, further: 0, margin: 2.0, fine: 0.0, alone: 0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
     let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
     let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
     for (b, name) in [(one, "in sight"), (round, "hidden")] {
@@ -137,7 +137,7 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
     let net: &'static PvNet = Box::leak(Box::new(net));
     for (twice, round) in [(false, false), (true, false), (false, true), (true, true)] {
         let from = Instant::now();
-        let how = How { saver: None, threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let how = How { saver: None, threads: 1, ticks: 5, further: 0, margin: 8.0, fine: 0.0, alone: 0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
         b.guide.show(list.clone());
         // what was said over 3, 4 and 5 ticks (on a busy machine a word may be gone before it is read: the next one stands in its place)
@@ -181,7 +181,7 @@ fn a_turn_that_comes_up_late_is_refused_too() {
     let net: &'static PvNet = Box::leak(Box::new(net));
     for round in [false, true] {
         let from = Instant::now();
-        let how = How { saver: None, threads: 1, ticks: 4, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let how = How { saver: None, threads: 1, ticks: 4, further: 0, margin: 8.0, fine: 0.0, alone: 0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
         let mut l = list.clone();
         l[me].remove(bad);
@@ -198,6 +198,53 @@ fn a_turn_that_comes_up_late_is_refused_too() {
         b.guide.show(l.clone());
         let open = word(l[me].len());
         assert!(!open[l[me].len() - 1] || b.said().only.contains(&list[me][bad]), "round {round}: {:?} stands", list[me][bad]);
+    }
+}
+
+/// A loss that only shows over 4 ticks: the rule of two depths lets the turn through where no fifth is reached, with `alone` 4 it is refused, by
+/// one thread or by more, on one likely position or two; and one that costs a little less than twice the limit is refused with finer steps.
+#[test]
+fn four_ticks_count_by_themselves() {
+    std::env::set_var("VICTRIS_STORE_BITS", "18");
+    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
+    let e = lasting(&r.engine);
+    let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+    let mut s = e.new_match(r.seed);
+    let mut found = None;
+    for t in &r.ticks {
+        for me in 0..2 {
+            if s.tick < 8 || s.fighters[me].state != victris_engine::state::FState::Idle || found.is_some() {
+                continue;
+            }
+            let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+            let mut live = Live::new(e, &s, me, 60.0, None, false);
+            let by: Vec<Vec<f64>> = (3..=4).map(|d| { let v = live.worth(d).unwrap(); live.at_least(d, v, &list[me], &[0.5, 4.0], false).unwrap() }).collect();
+            let least = by[1].iter().copied().fold(f64::MAX, f64::min);
+            if let Some(bad) = (0..list[me].len()).find(|i| by[0][*i] == 0.0 && by[1][*i] >= 4.0 && least == 0.0) {
+                found = Some((s, me, list, bad));
+            }
+        }
+        e.step(&mut s, &t.turns);
+    }
+    let (s, me, list, bad) = found.expect("a turn that costs nothing over 3 ticks and 4 hp or more over 4");
+    for (alone, threads, places) in [(0, 1, 1), (4, 1, 1), (4, 2, 2), (4, 3, 2), (0, 2, 2)] {
+        let from = Instant::now();
+        let how = How { saver: None, threads, ticks: 4, further: 0, margin: 2.0, fine: 0.5, alone, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let at = vec![(s, 1.0); places];
+        let all = start_round(e, &at, me, how);
+        all.iter().for_each(|b| b.guide.show(list.clone()));
+        // the last word: said when each position was asked about over 4 ticks
+        let mut stands = None;
+        while all.iter().any(|b| b.said().root.last().is_none_or(|r| r.ticks < 4)) {
+            assert!(from.elapsed() < Duration::from_secs(50), "nothing said over 4 ticks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        for t in all[0].guide.heard() {
+            let Keep::Open(open, _) = &t.keep[me] else { panic!("nothing said of our turns") };
+            stands = Some(open[bad] && !all[0].said().only.contains(&list[me][bad]));
+        }
+        assert_eq!(stands, Some(alone == 0), "alone {alone}, {threads} threads, {places} positions, tick {}: {:?}", s.tick, list[me][bad]);
     }
 }
 
@@ -244,7 +291,7 @@ fn the_way_to_a_pad_counts_for_a_turn() {
     // turns left standing for us after 3 ticks, without and with what the ticks do not count
     let left = |own: bool, ends: f64, round: bool| -> usize {
         let from = Instant::now();
-        let how = How { saver: None, threads: 1, ticks: 3, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+        let how = How { saver: None, threads: 1, ticks: 3, further: 0, margin: 8.0, fine: 0.0, alone: 0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
         b.guide.show(list.clone());
         loop {
