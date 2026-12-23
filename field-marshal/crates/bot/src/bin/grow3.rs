@@ -45,6 +45,15 @@
 //!   (see there); the worths are the same.
 //! --ties 1: also every turn that makes sure of the worth by itself, for both, as places in the
 //!   turn list for that many ticks (2: some of them are checked with `gives_up`).
+//!   --values 12: what the best turn with each move gives up against the other's best mix, up to that
+//!     many hp: a line { "values": ticks solved, "ours", "theirs", "secs" } with 17 entries a side,
+//!     waiting, the steps, the dashes (`shotmask::slot`): [ticks, hp, `RawTurn::pack`]; [ticks, hp]:
+//!     that much or more; [ticks]: no such move in the list (it can't be made, or does what another
+//!     does); null: no time. For laying what a shot costs (`shotmask::costs`) on an answer without it.
+//!     A tick more costs several times as much, so they are worked out for --values-less 3 ticks less,
+//!     then two, one, and all, for as long as --values-share 0.25 of the solve's time allows, and each
+//!     move has the most ticks that were finished. --values-all 0: only turns with no attack or one
+//!     of the best mixes' (faster), --values-check 1: against every turn played out
 //!   --within 1,2: with it, for each of these margins in hp, the turns that by themselves make
 //!   sure of the worth less that much (`within_us`, `within_them`: a list for every margin), and
 //!   those that get no less than that against the other's best mix (`gives_us`, `gives_them`). So
@@ -8395,6 +8404,155 @@ fn check_next(c: &Ctx, s: &State, r: u32, seat: usize, a: &Answer, whole: bool) 
     eprintln!("NEXT {} {} worth {v:.3}, said {said:.3}, turns give up {gives:.3?}", if bad { "WRONG" } else { "right" }, if whole { "whole" } else { "sure" });
 }
 
+/// The moves of a turn, attack aside: waiting, the eight steps, the eight dashes.
+const MOVES: usize = 17;
+
+/// A turn's move: 0 waiting, 1 to 8 a step, 9 to 16 a dash, by direction (as in shotmask.rs).
+fn slot(t: &RawTurn) -> usize {
+    match (t.mv, t.dash) {
+        (DirIn::None, DirIn::Dir(d)) => 9 + d as usize,
+        (DirIn::Dir(d), DirIn::None) => 1 + d as usize,
+        _ => 0,
+    }
+}
+
+/// What a move gives up (`by_move`).
+#[derive(Clone, Copy, Debug)]
+enum Gives {
+    /// the best turn with it, and what that gives up
+    Turn(f64, RawTurn),
+    /// every turn with it gives up this much or more
+    More(f64),
+    /// no turn with it is in the list: it can't be made, or does what another does
+    None,
+    /// not worked out in the time there was
+    Late,
+}
+
+/// For both sides (ours first), for each of the `MOVES` what the best turn with it gives up at `s` over `r` ticks, against
+/// the other's best mix, up to `most`. The other keeps to that mix: a turn that gives up nothing by itself may not be
+/// what to play every time. `v`: the worth of `s`. `every`: of all turns with a move, else of those with no attack, with an
+/// attack that a best mix for some number of ticks up to `r` uses (at most 3), and the turns of those mixes.
+fn by_move(c: &mut Ctx, s: &State, r: u32, v: f64, most: f64, every: bool) -> [[Gives; MOVES]; 2] {
+    let side = [listed(c.e, s, c.x, r), listed(c.e, s, 1 - c.x, r)];
+    let lists = [&side[0].turns[..], &side[1].turns[..]];
+    let mut kids = Kids::new(c, s, side.clone(), r);
+    // the turns of the best mixes, those for the most ticks first
+    let mut known: [Vec<(RawTurn, f32)>; 2] = Default::default();
+    let mut deep: [Vec<(RawTurn, f32)>; 2] = Default::default();
+    for d in (1..=r).rev() {
+        let Some(n) = c.memo.get(&key(s, d)) else { continue };
+        for (z, l) in [&n.xs, &n.ys].into_iter().enumerate() {
+            let mut l: Vec<_> = l.iter().filter(|t| t.1 > 1e-6).copied().collect();
+            l.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if d == r {
+                deep[z] = l.clone();
+            }
+            known[z].extend(l);
+        }
+    }
+    [0, 1].map(|z| {
+        let me = if z == 0 { c.x } else { 1 - c.x };
+        let worth = if z == 0 { v } else { -v };
+        let mix: Vec<(f64, usize)> = deep[1 - z].iter().filter_map(|t| lists[1 - z].iter().position(|q| *q == t.0).map(|i| (t.1 as f64, i))).collect();
+        let all: f64 = mix.iter().map(|k| k.0).sum();
+        if (all - 1.0).abs() > 1e-3 {
+            return [Gives::Late; MOVES];
+        }
+        let mut arms = Vec::new();
+        for t in &known[z] {
+            if t.0.attack != RawTurn::IDLE.attack && arms.len() < 3 && !arms.contains(&t.0.attack) {
+                arms.push(t.0.attack);
+            }
+        }
+        // those that do best most likely come first: they rule the others out
+        let rank = |t: &RawTurn| match known[z].iter().position(|k| k.0 == *t) {
+            Some(i) => i,
+            None if t.attack == RawTurn::IDLE.attack => 1000,
+            None => arms.iter().position(|a| *a == t.attack).map_or(usize::MAX, |i| 1001 + i),
+        };
+        let mut out = [Gives::None; MOVES];
+        let mut by: [Vec<(usize, usize)>; MOVES] = Default::default();
+        for (q, t) in lists[z].iter().enumerate() {
+            out[slot(t)] = Gives::More(most);
+            let at = rank(t);
+            if every || at < usize::MAX {
+                by[slot(t)].push((at, q));
+            }
+        }
+        for (l, out) in by.iter_mut().zip(&mut out) {
+            l.sort();
+            for (_, q) in l {
+                if deep[z].iter().any(|k| k.0 == lists[z][*q]) {
+                    *out = Gives::Turn(0.0, lists[z][*q]);
+                    break;
+                }
+                let least = match out {
+                    Gives::Turn(g, _) => *g,
+                    _ => most,
+                };
+                let on: Vec<(f64, usize, usize)> = mix.iter().map(|(w, a)| if z == 0 { (w / all, *q, *a) } else { (w / all, *a, *q) }).collect();
+                let mut rests = [Why::of(r), Why::of(r)];
+                // (no turn gets more than the worth against that mix: one that is shown to get no less gives up nothing,
+                // which is asked first because it is much cheaper than what a turn gets, and so often so)
+                let same = mix.len() == 1 && beats_kids(c, s, lists, &mut kids, me, &on, worth - SAME, Try::Beats, &mut rests).is_some();
+                if same && !c.stop {
+                    *out = Gives::Turn(0.0, lists[z][*q]);
+                    break;
+                }
+                let gets = if c.stop { None } else { beats_kids(c, s, lists, &mut kids, me, &on, worth - least + SAME, Try::Worths, &mut rests) };
+                if c.stop || c.t0.elapsed().as_secs_f64() > c.budget {
+                    c.stop = true;
+                    if let Gives::More(_) = out {
+                        *out = Gives::Late;
+                    }
+                    break;
+                }
+                if let Some(u) = gets.filter(|u| worth - u < least) {
+                    *out = Gives::Turn((worth - u).max(0.0), lists[z][*q]);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// `by_move` against every turn of the lists played out against the other's best mix.
+fn check_by_move(c: &mut Ctx, s: &State, r: u32, v: f64, most: f64, every: bool, said: &[[Gives; MOVES]; 2]) {
+    let Some((xs, ys)) = c.memo.get(&key(s, r)).map(|n| (n.xs.clone(), n.ys.clone())) else { return };
+    for z in 0..2 {
+        let mut l = Vec::new();
+        turns(c.e, s, if z == 0 { c.x } else { 1 - c.x }, r, &mut l);
+        let mix = if z == 0 { &ys } else { &xs };
+        let all: f64 = mix.iter().map(|k| k.1 as f64).sum();
+        let mut least = [f64::INFINITY; MOVES];
+        for t in &l {
+            let mut u = 0.0;
+            for (o, w) in mix {
+                let st = if z == 0 { step(c, s, *t, *o) } else { step(c, s, *o, *t) };
+                u += *w as f64 / all * (endworth::gain(c.e, s, &st, r, c.x) as f64 + value(c, &st, r - 1));
+            }
+            let g = if z == 0 { v - u } else { u - v };
+            least[slot(t)] = least[slot(t)].min(g);
+            if let Gives::Turn(said, q) = said[z][slot(t)] {
+                if q == *t && (said - g).abs() > 1e-3 {
+                    eprintln!("BY MOVE WRONG: side {z} {t:?} gives up {g}, said {said}");
+                }
+            }
+        }
+        for (m, g) in least.iter().enumerate() {
+            let right = match said[z][m] {
+                Gives::Turn(u, _) => (u - g).abs() < 1e-3 || !every && u > *g,
+                Gives::More(u) => *g > u - 1e-3 || !every,
+                Gives::None => g.is_infinite(),
+                Gives::Late => true,
+            };
+            let short = !every && matches!(said[z][m], Gives::Turn(..) | Gives::More(_)) && g.min(most) < match said[z][m] { Gives::Turn(u, _) => u, _ => most } - 0.05;
+            eprintln!("BY MOVE {} side {z} move {m}: {g:.3}, said {:?}", if !right { "WRONG" } else if short { "short" } else { "right" }, said[z][m]);
+        }
+    }
+}
+
 /// how often `gives_up` makes the turn be played
 const SHARE: f64 = 1e-3;
 
@@ -9116,6 +9274,9 @@ fn main() {
     WHYS.store(num("--whys", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
     WHYS_KEPT.store(num("--whys-kept", 400000.0) as usize, std::sync::atomic::Ordering::Relaxed);
     let with_ties = num("--ties", 0.0) > 0.0;
+    let by_moves = num("--values", 0.0);
+    let (by_moves_less, by_moves_share) = (num("--values-less", 3.0) as u32, num("--values-share", 0.25));
+    let (by_moves_all, by_moves_check) = (num("--values-all", 1.0) > 0.0, num("--values-check", 0.0) > 0.0);
     let tie_check = num("--ties", 0.0) > 1.0;
     let within: Vec<f64> = opt("--within").map(|l| l.split(',').map(|v| v.parse().expect("--within")).collect()).unwrap_or_default();
     // (in what the worths of a solve are in: `endworth::unit`)
@@ -9552,6 +9713,49 @@ fn main() {
                             }
                             rows.push(json!({ "grade": d, "us": us, "them": them, "their_worth": hp(w), "sight": dist <= e.rules.sight_radius && e.map.has_line_of_sight(start.fighters[0].pos, start.fighters[1].pos), "their_turn": marshal::session::turn_json(start.tick, &both[1 - x], e) }));
                         }
+                    }
+                    // --values HP: what each move gives up over the most ticks it was solved for
+                    let solved = rows.iter().rev().find_map(|q| q["ours"].as_array().and(q["d"].as_u64())).unwrap_or(0) as u32;
+                    if by_moves > 0.0 && !full && solved > 1 {
+                        let unit = endworth::unit() as f64;
+                        let took = last.0;
+                        let was = std::mem::replace(&mut c.budget, by_moves_share * took + 0.02);
+                        (c.t0, c.stop) = (Instant::now(), false);
+                        // (a tick more costs several times as much: the ones before cost little, and stay where the time is up)
+                        let mut said = [[(Gives::Late, 0); MOVES]; 2];
+                        let mut by = Vec::new();
+                        for d in 2.max(solved.saturating_sub(by_moves_less))..=solved {
+                            let Some(v) = c.memo.get(&key(&start, d)).map(|n| n.v) else { continue };
+                            let now = by_move(&mut c, &start, d, v, by_moves * unit, by_moves_all);
+                            by.push(c.t0.elapsed().as_secs_f64());
+                            for (old, new) in said.iter_mut().flatten().zip(now.iter().flatten()) {
+                                if !matches!(new, Gives::Late) {
+                                    *old = (*new, d);
+                                }
+                            }
+                            if c.stop {
+                                break;
+                            }
+                            if by_moves_check {
+                                let t0 = c.t0;
+                                let own = std::mem::replace(&mut c.budget, was);
+                                c.t0 = Instant::now();
+                                check_by_move(&mut c, &start, d, v, by_moves * unit, by_moves_all, &now);
+                                (c.stop, c.budget) = (false, own + t0.elapsed().as_secs_f64() - by[by.len() - 1]);
+                                c.t0 = t0;
+                            }
+                        }
+                        let secs = c.t0.elapsed().as_secs_f64();
+                        (c.stop, c.budget) = (false, was);
+                        let [us, them] = said.map(|l| {
+                            json!(l.map(|(g, d)| match g {
+                                Gives::Turn(u, t) => json!([d, (u / unit * 1000.0).round() / 1000.0, t.pack()]),
+                                Gives::More(u) => json!([d, u / unit]),
+                                Gives::None => json!([d]),
+                                Gives::Late => json!(null),
+                            }))
+                        });
+                        rows.push(json!({ "values": solved, "ours": us, "theirs": them, "secs": secs, "by": by }));
                     }
                     // what was solved goes into the store (a solve cut short adds only what it finished)
                     if let (Some(shelf), Some(list)) = (&shelf, c.keep.take()) {
