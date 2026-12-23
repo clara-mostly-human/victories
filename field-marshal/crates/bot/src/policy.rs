@@ -419,6 +419,10 @@ pub struct Playbook {
     /// at the opponent is searched with the moves that are sure against that guess, so a move is
     /// held back by as much as the places it is not sure against weigh.
     pub stay_out: bool,
+    /// A wall push that lands in this very turn whatever the opponent, in sight, does
+    /// (`searcher::sure_push`) is played in place of the learned search's turn when the engine
+    /// says it wins at least this many hp more in the turn, in the worst case. 0: off.
+    pub sure_push: i32,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -757,6 +761,7 @@ impl Default for Playbook {
             tree_pv_unseen_lead: false,
             tree_pv_carry: false,
             stay_out: false,
+            sure_push: 0,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -1092,6 +1097,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_carry").and_then(Value::as_bool) {
             p.tree_pv_carry = x;
+        }
+        if let Some(x) = v.get("sure_push").and_then(Value::as_i64) {
+            p.sure_push = x as i32;
         }
         if let Some(x) = v.get("stay_out").and_then(Value::as_bool) {
             p.stay_out = x;
@@ -3710,6 +3718,13 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
         let offered: Vec<(RawTurn, f32, f32)> = root[me].iter().map(|a| (a.0, a.1 as f32, a.2)).collect();
         if let Some(forced) = pv_snipe(t, pb, s, &offered) {
             turn = forced;
+        }
+    }
+    if pb.sure_push > 0 {
+        if let Some(push) = victris_engine::searcher::sure_push(&t.engine, s, me, &turn, pb.sure_push) {
+            // (worth what the search made of it, where it looked at it at all)
+            q = root[me].iter().find(|a| a.0 == push && a.1 > 0).map_or(q, |a| a.2);
+            turn = push;
         }
     }
     Some((turn, q))
