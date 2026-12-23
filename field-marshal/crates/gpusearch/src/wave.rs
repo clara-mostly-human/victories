@@ -45,7 +45,7 @@ pub struct WKid { pub from: u32, pub id: u32, pub at: [u32; 2] }
 pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub keen: f32, pub sink: f32, pub odds: [f32; LISTS + 1] }
+pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub soon: u32, pub sink: f32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub both: u32, pub pieces: [u32; 4], pub bold: f32, pub more: f32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
@@ -98,7 +98,7 @@ pub struct WaveHow {
     /// ... and into how many pieces the wide steps are cut for that, to run beside a level each: the new places in the store, the
     /// lists, the new positions, the way back
     pub pieces: [u32; 4],
-    /// a turn gets at most 1 + `cap` x its lines so far of a wave, the position after a pair of turns 1 + `grow` x
+    /// a turn gets at most 1 + `cap` x its lines so far of a wave, the position after a pair of turns 1 + `grow` x (or `soon`)
     pub cap: f32,
     pub grow: f32,
     /// A search that begins with few lines takes larger steps at first: `share`, `cap` and `grow` are so many times as large, and that goes down to 1 by
@@ -115,13 +115,14 @@ pub struct WaveHow {
     /// 1: and those of a pair to other pairs of the position. (With 0 and 1 a position whose best answer has few lines yet is worth
     /// what the worse ones are, so that a danger looks small.)
     pub fill: u32,
+    /// ... but room for so many of a wave's lines however few it had, once its lists are there. (Without it a turn that has just become the best one grows by one line
+    /// a wave at first, then by two, and at positions where nothing else is as good the whole wave waits for that: Dec 23, 3 to 100 new lines a wave)
+    pub soon: u32,
     /// All lines of a wave see the same averages, so all would go to the turns that are best at this moment, and on to the same few positions, which have no
     /// room for them. (Dec 23, at positions with few good turns: nine of ten.) One after another they go to all the turns that a fighter mixes, as the averages
-    /// move. So a turn gets at most so many times the part of them that it had of all lines so far, and one more; 0: any
-    pub keen: f32,
-    /// ... or, better: what a line that is under way counts for less than its turn's average, for the lines of the wave that come after it. Turns that are as
-    /// good as each other share the wave as they shared the lines so far, and one that is clearly better gets all of it. (With `keen` 3 most of a wave went on to
-    /// a turn that was known to be 0.07 worse, because the better one had had few lines so far: Dec 23, 14 hp a game lost)
+    /// move. So a line that is under way counts for so much less than its turn's average, for the lines of the wave that come after it. Turns that are as
+    /// good as each other share the wave as they shared the lines so far, and one that is clearly better gets all of it. (A limit by the part of the lines that a
+    /// turn had so far sent most of a wave on to one that was known to be 0.07 worse, because the better one had had few lines so far: Dec 23, 14 hp a game lost)
     pub sink: f32,
     /// positions, those of them that have lists of turns, and turns (in eights) there is room for
     pub nodes: u32,
@@ -140,7 +141,7 @@ impl WaveHow {
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.03, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 0.3, grow: 0.3, bold: 3.3, calm: 0.4, pair_n: 64, seq: 4, other: 1, fill: 2, keen: 0.0, sink: 0.02, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.03, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 0.3, grow: 0.3, bold: 3.3, calm: 0.4, pair_n: 64, seq: 4, other: 1, fill: 2, soon: 32, sink: 0.02, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -151,7 +152,7 @@ impl WaveHow {
     }
     pub(crate) fn cfg(&self) -> WCfg {
         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WIDEST);
-        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, fill: self.fill, keen: self.keen, sink: self.sink, odds: [0.0; LISTS + 1] }
+        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, fill: self.fill, soon: self.soon, sink: self.sink, odds: [0.0; LISTS + 1] }
     }
 }
 

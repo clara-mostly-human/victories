@@ -97,7 +97,7 @@ struct WSum {           // of an item: the lines that came back, and their resul
 };
 
 struct WCfg {
-    float c, fpu, even, cap;      // `cap`: a turn gets at most 1 + cap * lines-so-far of a wave,
+    float c, fpu, even, cap;      // `cap`: a turn gets at most 1 + cap * lines-so-far of a wave (or `soon`),
     float share;                  // a wave has at most this part of the lines so far
     uint first;                   // and at least so many
     uint pair_n, seq;             // positions with fewer lines, and any with no more than `seq` of this wave, pick one after another
@@ -106,7 +106,7 @@ struct WCfg {
     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
     uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
     uint fill;                    // lines that a turn or a pair has no room for: 2: there are fewer, 0: those of a turn go to the next best ones, 1: and those of a pair to other pairs
-    float keen;                   // a turn gets at most so many times the part of a wave's lines that it had of all lines so far, and one more; 0: no such limit
+    uint soon;                    // lines of a wave that a turn, or the position after a pair, has room for however few it had, once it has its lists
     float sink;                   // what a line of a wave that is under way counts for less than its turn's average, for those that come after it
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
@@ -398,7 +398,7 @@ inline void wave_up(thread const Wave& t, uint k) {
 }
 
 // Pairs of turns, a thread each: the child + 1 or 0, where its lists are, and how many lines of a wave may go there: one where
-// there is nothing yet, none while its board is with the Neural Engine, 1 + grow * the lines it had, or any number where the game is over.
+// there is nothing yet, none while its board is with the Neural Engine, 1 + grow * the lines it had or `soon`, or any number where the game is over.
 // The lines it had, its lists' lengths, and what a line there is worth so far, if that is known (`here`: 1).
 struct Pairs {
     vu id, k0, k1, room, n, len, here;
@@ -427,7 +427,7 @@ inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread 
         AT(p.id) = k.id;
         AT(p.k0) = at;
         AT(p.k1) = at1;
-        AT(p.room) = at == ENDED ? 1u << 20 : (at != 0 ? 1u + (uint)(t.A->bold * t.C->grow * (float)n) : (k.id == 0 ? 1u : here));
+        AT(p.room) = at == ENDED ? 1u << 20 : (at != 0 ? max(1u + (uint)(t.A->bold * t.C->grow * (float)n), t.C->soon) : (k.id == 0 ? 1u : here));
         AT(p.n) = n;
         AT(p.len) = len;
         AT(p.here) = here;
@@ -624,15 +624,14 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
         return;
     }
     // All at once: each fighter's turns get the lines that they would one after another, with their averages as they are, but for
-    // the slow growth of the root of n; and none more than 1 + cap * the lines it had. (Where the averages of turns that had
+    // the slow growth of the root of n; and none more than 1 + cap * the lines it had, or `soon`. (Where the averages of turns that had
     // thousands of lines change by a hair, one of them would get the whole wave otherwise, and so on down to a position with a
     // few lines, where next to all of them would end.) Then the two fighters' lines are put together so that each turn of the one
     // meets the turns of the other in proportion.
     // With `cut` the lines that a turn has no room for are left out of the wave, not given to the next best ones: those are worse, and
     // the position would be worth less than its best answer is, for as long as that has few lines. There a danger would look small.
-    // With `keen` no turn gets more than so many times the part of the wave that it had of all lines so far. One after another they would
-    // go to all the turns that a fighter mixes, since each line moves the averages. Here all of them see the same ones, and went to the
-    // one turn that was best at the moment, on down to a few positions that had no room for them.
+    // One after another the lines would go to all the turns that a fighter mixes, since each one moves the averages. Here all of them see the same
+    // ones, and went to the one turn that was best at the moment, on down to a few positions that had no room for them.
     // With `sink` each line that a turn gets makes it look worse to the next ones of the wave, as if it had come back with so much less than the average.
     // Turns that are as good as each other then share the wave as they shared the lines before it, and one that is clearly better gets it all.
     float c_root = c * sqrt((float)max(n, 1u) + 0.5f * (float)q), most = (float)q, sink = t.C->sink;
@@ -649,8 +648,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             vf lines = to_f(had[a]);
             worth[a] = select(vf(-1e20f), select(vf(un[x]), w[a] / lines, had[a] > vu(0u)), in);
             pull[a] = select(vf(0.0f), vf(c_root) * prior[a], in);
-            room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * lines), 0.0f, most), in);
-            if (t.C->keen > 0.0f) room[a] = min_of(room[a], floor(vf(1.0f) + vf(t.C->keen * most / (float)max(n, 1u)) * lines));
+            room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * lines), min((float)t.C->soon, most), most), in);
             lo = max(lo, simd_max(worth[a] + (pull[a] - vf(sink * (most - 1.0f))) / (lines + vf(most))));
             up = max(up, simd_max(worth[a] + pull[a] / (lines + vf(1.0f))));
             least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - (pull[a] - vf(sink) * (room[a] - vf(1.0f))) / (lines + room[a]), in)));
@@ -698,7 +696,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             sum = 0;
             EACH for (uint r = 0; r < R; r++) {
                 uint a = 2 * r + x;
-                add[a] = min_of(add[a], floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * to_f(had[a])));
+                add[a] = min_of(add[a], clamp(floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * to_f(had[a])), (float)t.C->soon, 1e9f));
                 sum += simd_sum(vu(add[a]));
             }
             left_out = max(left_out, all - sum);

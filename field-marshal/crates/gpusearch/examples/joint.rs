@@ -44,7 +44,7 @@ fn main() {
             "guess" => how.guess = v.parse().unwrap(),
             "calm" => how.calm = v.parse().unwrap(),
             "share" => wide.share = v.parse().unwrap(),
-            "keen" => wide.keen = v.parse().unwrap(),
+            "soon" => wide.soon = v.parse().unwrap(),
             "sink" => wide.sink = v.parse().unwrap(),
             "both" => wide.both = v != "0",
             "out" => out = v.parse().unwrap(),

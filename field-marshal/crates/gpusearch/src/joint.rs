@@ -52,7 +52,7 @@ pub struct JointHow {
     /// second then is what the two have to beat. The waves are called, and when after `tries` of them both halves do less than `pays` times that they rest: until
     /// the tree is half as large again, or `rests` times as long as that took, and twice as long after every further time (a tree that was kept from the move
     /// before doesn't grow by half). Infinite: they are never called. (Dec 23, a real M1 Max: at two of three positions both halves had three quarters of the
-    /// lines that the core has alone, and this was made for them. Nine of ten lines of the waves had been thrown away there, which `WaveHow::keen` mends.)
+    /// lines that the core has alone, and this was made for them. Nine of ten lines of the waves had been thrown away there, which `WaveHow::sink` mends.)
     pub pays: f64,
     pub tries: u32,
     pub rests: f64,

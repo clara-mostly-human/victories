@@ -1,7 +1,7 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `K30`: `keen` 3.0, `E5`: `sink` 0.005, `b1`: two at once (`WaveHow::both`);
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `K32`: `soon` 32, `E5`: `sink` 0.005, `b1`: two at once (`WaveHow::both`);
 //!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
 //!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go, `u9999`: they are never called), `l15`: `ends` 1.5 million, `e4`: the
@@ -51,7 +51,7 @@ fn main() {
     let waves = |w: &str, letter: char| {
             let d = WaveHow::with_room(rooms[0]);
             let part = |c: char, of: f32, or: f32| set(w, c, (or * of).round() as u32) as f32 / of;
-            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), keen: part('K', 10.0, d.keen), sink: part('E', 1000.0, d.sink), ..d };
+            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), soon: set(w, 'K', d.soon), sink: part('E', 1000.0, d.sink), ..d };
             Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)
     };
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.chars().next() {

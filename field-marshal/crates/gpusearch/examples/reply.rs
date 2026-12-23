@@ -6,7 +6,7 @@
 //!   d         that part of the lines (an `e` before the way: as many lines as the last way without one came to)
 //!   m         (waves) those of an M1 Max for so many ms and not so many lines
 //!   f k i     `WaveHow::fill`, `seq`, `first`
-//!   h c g v K E q its `share` in hundredths, `cap`, `grow`, `bold` and `keen` in tenths, `sink` in thousandths, `calm` in hundredths
+//!   h c g v K E q its `share` in hundredths, `cap`, `grow` and `bold` in tenths, `soon`, `sink` in thousandths, `calm` in hundredths
 //!   z l s r t u `JointHow`: exchanges, `core` in hundredths, `step` in hundredths, `grain` in thousandths, `trust` in tenths, y `pays` in hundredths; `b0`: not `hands`; `w0`: not `follows`; `x4096`: so many lines of the core's under way at once; `n64`: `patient`; `G1`: `guess`; `p0`: the core takes nothing over
 //! TOLL=0.19,0.00027: what a wave and each of its new lines cost in ms, here on the live mini; without it an M1 Max.
 //! KEPT=4: each way has searched the four positions before it in the game as well, and goes on from there with its tree, as in a match (the deep ones begin anew).
@@ -163,7 +163,7 @@ fn main() {
             all
         } else {
             let d = WaveHow::with_room(if kept { 2_000_000 } else { lines + lines / 2 + 100_000 });
-            let how = WaveHow { width: most, fill: set('f', 2), cap: set('c', (d.cap * 10.0).round() as u32) as f32 / 10.0, grow: set('g', (d.grow * 10.0).round() as u32) as f32 / 10.0, share: set('h', (d.share * 100.0).round() as u32) as f32 / 100.0, bold: set('v', (d.bold * 10.0) as u32) as f32 / 10.0, calm: set('q', 40) as f32 / 100.0, seq: set('k', 4), first: set('i', 32), keen: set('K', (d.keen * 10.0) as u32) as f32 / 10.0, sink: set('E', (d.sink * 1000.0).round() as u32) as f32 / 1000.0, ..d };
+            let how = WaveHow { width: most, fill: set('f', 2), cap: set('c', (d.cap * 10.0).round() as u32) as f32 / 10.0, grow: set('g', (d.grow * 10.0).round() as u32) as f32 / 10.0, share: set('h', (d.share * 100.0).round() as u32) as f32 / 100.0, bold: set('v', (d.bold * 10.0) as u32) as f32 / 10.0, calm: set('q', 40) as f32 / 100.0, seq: set('k', 4), first: set('i', 32), soon: set('K', d.soon), sink: set('E', (d.sink * 1000.0).round() as u32) as f32 / 1000.0, ..d };
             let mut w = Waves::new(wave::Slow::new(tables.clone(), &how), &how);
             let mut both;
             let mut theirs = Seen::new();

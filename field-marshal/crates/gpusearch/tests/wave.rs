@@ -163,7 +163,7 @@ fn small_groups_go_to_the_best_turns() {
             w.set_width(16);
             w.run(1_500, None, 1, None).unwrap();
             for k in 0..100 {
-                let q = [5, 6, 8, 11, 16, 24, 40][k % 7];
+                let q = [5, 6, 8, 11, 16, 24, 40, 64][k % 8];
                 w.set_width(q);
                 let (value, visits, before, waves) = (w.sea.nodes()[w.at_root() as usize].v, w.visits(), w.root(), w.told().waves);
                 w.run(q, None, 1, None).unwrap();
@@ -178,9 +178,9 @@ fn small_groups_go_to_the_best_turns() {
                         let (_, had, mean) = before[x][i];
                         (if had > 0 { mean } else { un }) + (c * priors[x][i] - how.sink * (more - 1) as f32) / (had + more) as f32
                     };
-                    // (with `keen` none gets more than so many times the part of them that it had of all lines so far, and one)
-                    let most = |i: usize| if how.keen > 0.0 { 1 + (how.keen * q as f32 / visits as f32 * before[x][i].1 as f32) as u32 } else { q };
-                    let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q.min(most(i))).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
+                    // (and none gets more than it has room for)
+                    let most = |i: usize| ((1.0 + how.bold * how.cap * before[x][i].1 as f32) as u32).max(how.soon);
+                    let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
                     all.sort_by(|a, b| b.total_cmp(a));
                     let (last, top) = (all[(q as usize).min(all.len()) - 1], all[0]);
                     let slack = 2e-5 + 2e-3 * (top - last).abs();

@@ -164,7 +164,7 @@ fn main() {
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
         let room = WaveHow::with_room(rooms[0]);
         let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };
-        let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: part('s', 100.0, room.share), cap: part('c', 10.0, room.cap), grow: part('g', 10.0, room.grow), bold: part('v', 10.0, room.bold), keen: part('K', 10.0, room.keen), sink: part('E', 1000.0, room.sink), ..room };
+        let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: part('s', 100.0, room.share), cap: part('c', 10.0, room.cap), grow: part('g', 10.0, room.grow), bold: part('v', 10.0, room.bold), soon: set(w, 'K', room.soon), sink: part('E', 1000.0, room.sink), ..room };
         let (known, together) = (set(w, 'n', 512), set(w, 't', if alone { 8 } else { 1 }));
         let waiting = if kind == 'j' { set(w, 'w', 2048) } else { 2048 };
         let key = if both { format!("{wide:?} {known} {together} {waiting}") } else { w.to_string() };
