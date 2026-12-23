@@ -889,6 +889,66 @@ fn the_search_can_lead_its_shots_and_expects_the_other_fighter_to() {
 }
 
 #[test]
+fn the_search_can_shoot_along_any_line_and_throw_frost_beside_the_other_fighter() {
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::{AttackIn, TargetIn};
+    let e = Engine::shipped("columns-21");
+    let net = random_net(31);
+    let kind = |want: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| want(&a.kind)).unwrap() as u8;
+    let (shot, frost) = (kind(|k| matches!(k, AttackKind::Projectile { .. })), kind(|k| matches!(k, AttackKind::Area { .. })));
+    let aim = |t: &RawTurn, with: u8| match t.attack {
+        AttackIn::Named { attack, target: TargetIn::Tile(p) } if attack == with => Some(p),
+        _ => None,
+    };
+    let (mut more_shots, mut beside, mut tried, mut on_it) = (0, 0, 0, 0);
+    for seed in 0..10 {
+        let game = random_game(&e, 700 + seed, 300);
+        let mut s = e.new_match(game.seed);
+        for (k, t) in game.ticks.iter().enumerate() {
+            if k % 5 == 3 && s.result.is_none() {
+                let run = |rays: usize, frosts: usize| {
+                    let mut search = Search::new(&e, &net, PvConfig { lead_at: 100, rays, frosts, ..Default::default() });
+                    search.iterate(&s, 500);
+                    search.root()
+                };
+                let (leads, both) = (run(0, 0), run(4, 2));
+                for x in 0..2 {
+                    let at = s.fighters[1 - x].pos;
+                    assert_eq!(both[x].iter().map(|a| a.1).sum::<u32>(), 500);
+                    // off, a frost is only thrown at the other fighter's tile
+                    assert!(leads[x].iter().all(|a| aim(&a.0, frost).is_none_or(|p| p == at)));
+                    for (i, a) in both[x].iter().enumerate() {
+                        assert!(both[x][..i].iter().all(|b| b.0 != a.0), "a turn is in the list twice");
+                        let (far_shot, side) = (aim(&a.0, shot).is_some_and(|p| p != at), aim(&a.0, frost).is_some_and(|p| p != at));
+                        if !far_shot && !side {
+                            continue;
+                        }
+                        let mut pair = [RawTurn::IDLE; 2];
+                        pair[x] = a.0;
+                        let mut after = s;
+                        e.step(&mut after, &pair);
+                        let with = if side { frost } else { shot };
+                        assert!(after.fighters[x].cd_attack[with as usize] > 0 || after.result.is_some(), "the engine did not take {:?}", a.0);
+                        tried += (a.1 > 0) as u32;
+                        if side {
+                            beside += 1;
+                            // the blast still takes in the tile the other fighter stands on
+                            on_it += after.areas[..after.n_areas as usize].iter().any(|b| b.owner as usize == x && e.map.in_blast(b.pos, b.radius, at)) as u32;
+                        } else if leads[x].iter().all(|b| b.0 != a.0) {
+                            more_shots += 1;
+                        }
+                    }
+                }
+            }
+            e.step(&mut s, &t.turns);
+        }
+    }
+    println!("{more_shots} more aims for shots, {beside} frost throws beside the other fighter, {tried} of all copies tried");
+    assert!(more_shots >= 20 && beside >= 50 && tried >= 50);
+    assert_eq!(on_it, beside);
+}
+
+#[test]
 fn a_full_tree_makes_room_and_goes_on_growing() {
     // the tree holds at most `max_nodes` positions; full, it drops the half the fewest lines
     // ran through and the search carries on (it used to take no new positions from then on)

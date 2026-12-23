@@ -42,6 +42,12 @@ pub struct PvConfig {
     pub lead_at: u32,
     /// how many of a fighter's shots get the copies
     pub lead_turns: usize,
+    /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`lines_of_fire`):
+    /// the ones that hit for most of the moves the search expects of the other. 0: none.
+    pub rays: usize,
+    /// With the lead shots: so many of a fighter's most searched frost throws get copies thrown at the tiles around the other (`frost_beside`).
+    /// 0: none.
+    pub frosts: usize,
     /// Shots and frost bursts at a fighter out of sight are on offer too (`pvnet::turns_with`):
     /// either side may fire at where the other stands though it cannot see it, as the engine
     /// allows. Off: an attack is offered only with the target in sight at the start of the tick.
@@ -75,7 +81,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false }
     }
 }
 
@@ -648,6 +654,124 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
     acts
 }
 
+/// `PvConfig::frosts`: copies of fighter `x`'s most searched frost throws at the other's tile, thrown at the eight tiles around it, so that the
+/// blast still covers the tile but shuts another way out. True when one was added.
+fn frost_beside(e: &Engine, cfg: &PvConfig, root: &State, x: usize, acts: &mut Vec<Act>) -> bool {
+    if cfg.frosts == 0 {
+        return false;
+    }
+    let Some((frost, reach)) = e.rules.attacks.iter().enumerate().find_map(|(i, a)| match a.kind { AttackKind::Area { range, .. } => Some((i, range)), _ => None }) else { return false };
+    let at = root.fighters[1 - x].pos;
+    let mut throws: Vec<usize> = (0..acts.len())
+        .filter(|&i| {
+            let a = &acts[i];
+            a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == frost && t == at)
+        })
+        .collect();
+    throws.sort_by_key(|&i| std::cmp::Reverse(acts[i].n));
+    throws.truncate(cfg.frosts);
+    let mut added = false;
+    for i in throws {
+        let (turn, prior) = (acts[i].turn(), acts[i].prior);
+        let from = {
+            let mut pair = [RawTurn::IDLE; 2];
+            pair[x] = RawTurn { attack: AttackIn::None, ..turn };
+            let mut s = *root;
+            e.step(&mut s, &pair);
+            s.fighters[x].pos
+        };
+        for d in crate::geom::DIR_VEC {
+            let to = crate::geom::add(at, d);
+            // on the map, in reach and in line of sight as the throw asks, and still covering the tile
+            if to == from || e.map.is_wall(to) || crate::geom::chebyshev(from, to) > reach || !e.map.has_line_of_sight(from, to) || !e.map.in_blast(to, 1, at) {
+                continue;
+            }
+            let turn = RawTurn { attack: AttackIn::Named { attack: frost as u8, target: TargetIn::Tile(to) }, ..turn };
+            if acts.iter().any(|b| b.turn() == turn) {
+                continue;
+            }
+            let Some(act) = Act::new(&turn, prior / 9.0) else { continue };
+            acts.push(act);
+            added = true;
+        }
+    }
+    added
+}
+
+/// `PvConfig::rays`: the lines a shot from `from` can fly along that no aim at one of `stands` gives and that hit fighter `o` for at least as
+/// much of what it is expected to do (`expected`: the tiles it goes to this turn, with their shares) as the best of those. A line hits it on a
+/// tile it sweeps in the turn it is fired, when the other does not know of it yet, or when it sweeps in the next turn every tile the other can
+/// then be on. The aim that stands for a line is the nearest tile of the map on it. Each comes with the share of the moves it hits.
+fn lines_of_fire(e: &Engine, cfg: &PvConfig, root: &State, o: usize, from: P, expected: &[(P, f32)], stands: &[P]) -> Vec<(P, f32)> {
+    // where it can be a turn later from each of the tiles
+    let mut list = Vec::new();
+    turns_full(e, root, o, &[], 0, &mut list);
+    let go = |s: &State, t: &RawTurn| {
+        let mut pair = [RawTurn::IDLE; 2];
+        pair[o] = *t;
+        let mut n = *s;
+        e.step(&mut n, &pair);
+        n
+    };
+    let mut then: Vec<Option<Vec<P>>> = vec![None; expected.len()];
+    for t in list.iter().filter(|t| matches!(t.attack, AttackIn::None)) {
+        let s = go(root, t);
+        let Some(j) = expected.iter().position(|v| v.0 == s.fighters[o].pos) else { continue };
+        if then[j].is_some() || s.result.is_some() {
+            continue;
+        }
+        let mut next = Vec::new();
+        turns_full(e, &s, o, &[], 0, &mut next);
+        let mut at: Vec<P> = next.iter().filter(|t| matches!(t.attack, AttackIn::None)).map(|t| go(&s, t).fighters[o].pos).collect();
+        at.sort_unstable();
+        at.dedup();
+        then[j] = Some(at);
+    }
+    let speed = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Projectile { speed, .. } => Some(speed as i64 * crate::geom::SUB), _ => None }).unwrap_or(0);
+    let mut buf = crate::geom::ShotBuf::new();
+    // which of the expected tiles a line hits, as bits
+    let mut hits = |to: P| -> u64 {
+        let ray = crate::geom::Ray::new(from, to);
+        let mut swept: [Vec<P>; 2] = Default::default();
+        'fly: for (k, tiles) in swept.iter_mut().enumerate() {
+            crate::geom::shot_tiles(&ray, k as i64 * speed, (k as i64 + 1) * speed, &mut buf);
+            for rt in buf.as_slice() {
+                if e.map.is_wall(rt.tile) {
+                    break 'fly;
+                }
+                tiles.push(rt.tile);
+            }
+        }
+        expected.iter().zip(&then).enumerate().filter(|(_, (v, n))| swept[0].contains(&v.0) || n.as_ref().is_some_and(|n| n.iter().all(|p| swept[1].contains(p)))).fold(0, |b, (j, _)| b | 1 << (j & 63))
+    };
+    let worth = |b: u64| expected.iter().enumerate().filter(|(j, _)| b >> (j & 63) & 1 == 1).map(|v| v.1 .1).sum::<f32>();
+    let mut known: Vec<u64> = stands.iter().filter(|p| **p != from).map(|p| hits(*p)).collect();
+    let best = known.iter().map(|b| worth(*b)).fold(0.0, f32::max);
+    let mut found: Vec<(P, f32)> = Vec::new();
+    let gcd = |mut a: i32, mut b: i32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    };
+    for y in 0..e.map.h {
+        for x in 0..e.map.w {
+            if gcd(x - from[0], y - from[1]) != 1 {
+                continue;
+            }
+            let b = hits([x, y]);
+            let w = worth(b);
+            if b != 0 && w >= best && !known.contains(&b) {
+                known.push(b);
+                found.push(([x, y], w));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found.truncate(cfg.rays);
+    found
+}
+
 /// The copies of `Search::lead`, added to a root's lists.
 pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>; 2]) {
     let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
@@ -670,9 +794,7 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
                 a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
             })
             .collect();
-        if shots.is_empty() {
-            continue;
-        }
+        let mut added = frost_beside(e, cfg, root, x, &mut acts[x]);
         shots.sort_by_key(|&i| std::cmp::Reverse(acts[x][i].n));
         shots.truncate(cfg.lead_turns);
         // the tiles the other fighter can be on after its move, each with the share of its lines that went there
@@ -700,6 +822,7 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
                 None => aims.push((to, share)),
             }
         }
+        let expected = if cfg.rays > 0 { aims.clone() } else { Vec::new() };
         let f = &root.fighters[o];
         if aims.len() == 1 && f.alive && f.state == FState::Idle {
             // it cannot move this tick but can before a shot from farther off arrives
@@ -720,9 +843,8 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
             }
         }
         if aims.len() == 1 {
-            continue;
+            shots.clear();
         }
-        let mut added = false;
         for i in shots {
             let a = acts[x][i];
             let from = if moves(&a.turn()) { after(x, &a.turn()) } else { root.fighters[x].pos };
@@ -737,6 +859,18 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
                 let Some(act) = Act::new(&turn, a.prior * share) else { continue };
                 acts[x].push(act);
                 added = true;
+            }
+            if cfg.rays > 0 {
+                let stands: Vec<P> = aims.iter().map(|t| t.0).collect();
+                for (to, share) in lines_of_fire(e, cfg, root, o, from, &expected, &stands) {
+                    let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
+                    if acts[x].iter().any(|b| b.turn() == turn) {
+                        continue;
+                    }
+                    let Some(act) = Act::new(&turn, a.prior * share) else { continue };
+                    acts[x].push(act);
+                    added = true;
+                }
             }
         }
         if added {
