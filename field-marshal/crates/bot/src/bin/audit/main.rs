@@ -32,6 +32,9 @@
 //!   audit shelf --list FILES.txt --r 4 [--least 3]
 //!       solved with a store that holds a part of what the solve itself comes by: the same worth, and
 //!       turns that hold it
+//!   audit ready --list FILES.txt --r 3
+//!       waits made longer or shorter at random: is more ready never worse, and do the turns found
+//!       where a fighter is less ready hold as much where it is more ready
 //!   audit bounds --list FILES.txt --r 2 --threads 1
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
@@ -989,6 +992,59 @@ fn main() {
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
+                        }
+                    }
+                    "ready" => {
+                        // more ready is never worse: the worth lies between those of the same position
+                        // with one fighter's waits longer and the other's shorter, and the reverse
+                        let mut other = |more: usize| {
+                            let mut st = q.s.clone();
+                            for (i, f) in st.fighters.iter_mut().enumerate() {
+                                for c in [&mut f.cd_move, &mut f.cd_dash].into_iter().chain(f.cd_attack.iter_mut()) {
+                                    if g.below(2) == 0 {
+                                        *c = if i == more { g.below((*c).max(0) as usize + 1) as i32 } else { (*c).max(0) + g.below(r as usize + 1) as i32 };
+                                    }
+                                }
+                            }
+                            st
+                        };
+                        let (up, down) = (other(0), other(1));
+                        let new = || solver::audit_shelves(16);
+                        let solve = |s: &State| solver::audit_value_in(&desk, &new(), s, 0, r, budget);
+                        let (Some(mid), Some(hi), Some(lo)) = (solve(&q.s), solve(&up), solve(&down)) else {
+                            count("too big", 1);
+                            continue;
+                        };
+                        count(&format!("{r} ticks: positions"), 1);
+                        if (hi.0 - lo.0).abs() < 1e-4 {
+                            count(&format!("{r} ticks: both ends worth the same"), 1);
+                        }
+                        if mid.0 > hi.0 + 1e-3 || mid.0 < lo.0 - 1e-3 {
+                            count(&format!("{r} ticks: MORE READY IS WORSE"), 1);
+                            println!("DIFF ready r{r} {} {}: {:.4} with fighter 1 less ready, {:.4} as it is, {:.4} with it more ready\n  {}\n  less {}\n  more {}", q.at, e.map.name, lo.0, mid.0, hi.0, describe(e, &q.s), describe(e, &down), describe(e, &up));
+                        }
+                        // a side's turns where it is less ready hold as much where it is more ready
+                        if r <= 3 {
+                            let (t, sum) = (std::time::Instant::now(), lo.1.iter().map(|m| m.1 as f64).sum::<f64>());
+                            let mut worst = f64::INFINITY;
+                            for o in p.turns(&q.s, 1, r) {
+                                if t.elapsed().as_secs_f64() > budget {
+                                    worst = f64::NAN;
+                                    break;
+                                }
+                                worst = worst.min(lo.1.iter().map(|(m, k)| {
+                                    let st = p.step(&q.s, *m, o);
+                                    *k as f64 / sum * ((lead(&st) - lead(&q.s)) as f64 + if st.result.is_some() || r == 1 { 0.0 } else { solver::audit_value(&desk, &shelves, &st, 0, r - 1).0 })
+                                }).sum());
+                            }
+                            if worst.is_nan() || lo.1.is_empty() {
+                                count(&format!("{r} ticks: too many replies"), 1);
+                            } else if worst < lo.0 - 0.02 {
+                                count(&format!("{r} ticks: THE TURNS HOLD LESS"), 1);
+                                println!("DIFF ready turns r{r} {} {}: {:.4} where it is less ready, its turns hold {worst:.4} here\n  {}\n  less {}", q.at, e.map.name, lo.0, describe(e, &q.s), describe(e, &down));
+                            } else {
+                                count(&format!("{r} ticks: its turns there hold as much here"), 1);
+                            }
                         }
                     }
                     "shelf" => {
