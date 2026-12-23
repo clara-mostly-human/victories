@@ -47,6 +47,30 @@ pub fn query(me: &(Waits, i32), them: &(Waits, i32)) -> u64 {
     fields(&me.0, &them.0, me.1, (them.1 > 0) as u64)
 }
 
+/// From which tick to which a setup that asks for this is hot, `ticks` the last one looked at (from after to: never).
+#[inline]
+pub fn times(ask: u64, me: &(Waits, i32), them: &(Waits, i32), ticks: i32) -> (i32, i32) {
+    let field = |k: u32| (ask >> (4 * k) & 15) as i32;
+    let (mut from, mut to) = (0, ticks);
+    for k in 3..6u32 {
+        let (most, least) = (field(k), 15 - field(6 + k));
+        if most < 15 {
+            from = from.max(me.0[k as usize] as i32 - most);
+        }
+        if least > 0 {
+            to = to.min(them.0[k as usize] as i32 - least);
+        }
+    }
+    let power = 15 - field(12);
+    if power > 0 {
+        to = to.min(me.1 - power);
+    }
+    if field(13) == 0 {
+        from = from.max(them.1);
+    }
+    (from, to)
+}
+
 /// What a setup wins and how it is played.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Win {
@@ -207,30 +231,20 @@ impl Pack {
         for pair in 0..self.starts.len() - 1 {
             for place in self.starts[pair] as usize..self.starts[pair + 1] as usize {
                 let ask = self.asks[place];
-                let field = |k: u32| (ask >> (4 * k) & 15) as i32;
-                let (mut from, mut to) = (0, ticks as i32);
-                for k in 3..6u32 {
-                    let (most, least) = (field(k), 15 - field(6 + k));
-                    if most < 15 {
-                        from = from.max(me.0[k as usize] as i32 - most);
-                    }
-                    if least > 0 {
-                        to = to.min(them.0[k as usize] as i32 - least);
-                    }
-                }
-                let power = 15 - field(12);
-                if power > 0 {
-                    to = to.min(me.1 - power);
-                }
-                if field(13) == 0 {
-                    from = from.max(them.1);
-                }
+                let (from, to) = times(ask, me, them, ticks as i32);
                 if from <= to {
                     out.push(Hot { pair: pair as u32, place: place as u32, from: from as u8, to: to as u8 });
                 }
             }
         }
         out
+    }
+
+    /// What the setups of a pair of tiles ask for, and their places in the pack.
+    #[inline]
+    pub fn asks(&self, pair: usize) -> (std::ops::Range<usize>, &[u64]) {
+        let places = self.starts[pair] as usize..self.starts[pair + 1] as usize;
+        (places.clone(), &self.asks[places])
     }
 
     /// May a setup start with our feet waiting for `me` and theirs for `them` (blocked, step, dash)?

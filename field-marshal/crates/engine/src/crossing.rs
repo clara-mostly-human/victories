@@ -11,6 +11,11 @@
 //! it takes, is worked out once for a map (`Still`). On the board only the ticks until then are gone through, over the
 //! places the two can be in by then.
 
+#[path = "ahead.rs"]
+pub mod ahead;
+#[path = "eight.rs"]
+mod eight;
+
 use crate::geom::chebyshev;
 use crate::habits::{self, Odds};
 use crate::map::PadKind;
@@ -120,6 +125,11 @@ impl<'a> Crossing<'a> {
         let home = m.tiles.iter().map(|t| m.home_of(*t)).map(|(h, x)| (m.homes.binary_search(&h).unwrap(), nr(x))).collect();
         let plain = habits::sums(facts, e, &calm(e), 0, &habits);
         Crossing { facts, m, pack, habits, plain, still: Vec::new(), images, pairs, near, to, can, next, mirrored, home }
+    }
+
+    /// The odds of the moves of fighter `i` of `s` over the whole map.
+    pub fn odds(&self, e: &Engine, s: &State, i: usize) -> Odds {
+        Odds::new(self.facts, e, s, i, &self.habits)
     }
 
     fn goes(&self, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -652,6 +662,17 @@ impl Crossing<'_> {
         let (a2, b2) = self.meet(a, b, ours, theirs);
         let k = l.places[0][1].at[a2 * w + wa2] as usize * l.places[1][1].list.len() + l.places[1][1].at[b2 * w + wb2] as usize;
         FADE * l.hp[0][k]
+    }
+
+    /// What each first move of the seeker's is worth against the other's by its odds, in hp.
+    pub fn firsts(&self, l: &Look) -> [Option<f32>; GOS] {
+        let (n, (a, wa), (b, wb)) = (self.m.tiles.len(), l.places[0][0].list[0], l.places[1][0].list[0]);
+        let (a, b, can) = (a as usize, b as usize, self.can[wb as usize]);
+        std::array::from_fn(|go| {
+            self.m.may(self.m.tiles[a], wa as usize, go)?;
+            let odds = &l.odds[self.seen(a, b, go)];
+            Some(self.goes(b, wb as usize).map(|(g, _)| if can == 0 { 1.0 } else { odds[(can * GOS + g) * n + b] } * self.after(l, go, g)).sum())
+        })
     }
 
     fn meet(&self, a: usize, b: usize, ga: usize, gb: usize) -> (usize, usize) {
