@@ -43,7 +43,7 @@ struct GFresh { uint now, had, n[NETS], from[NETS]; };
 struct GSeen { uint a, b, row, view; };
 #define H2 256
 #include "tree.h"
-static inline void row_put(GRow* to, const float* from) {
+static inline void row_put(GRow* to, GRow* too, const float* from) {
     float top = -1e30f;
     for (uint i = 0; i < KINDS; i++) top = std::max(top, from[1 + i]);
     memset(to + 4 + KINDS, 0, WAYS);
@@ -53,6 +53,7 @@ static inline void row_put(GRow* to, const float* from) {
         to[4 + KINDS + i / 4] |= (uchar)((b & 3) << 2 * (i & 3));
     }
     memcpy(to, from, 4);
+    memcpy(too, to, ROW);
 }
 static inline void row_copy(GRow* to, const GRow* from) { memcpy(to, from, ROW); }
 static inline float row_kind(const GRow* r, uint k) { float b = (float)((uint)r[4 + k] << 2 | (r[4 + KINDS + k / 4] >> 2 * (k & 3) & 3)) * (1.0f / BELOW); return -b * b; }

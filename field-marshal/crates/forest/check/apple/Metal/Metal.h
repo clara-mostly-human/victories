@@ -20,6 +20,8 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @end
 @protocol MTLComputePipelineState
 @property(readonly) NSUInteger threadExecutionWidth;
+@property(readonly) NSUInteger maxTotalThreadsPerThreadgroup;
+@property(readonly) NSUInteger staticThreadgroupMemoryLength;
 @end
 @protocol MTLLibrary
 - (id<MTLFunction>)newFunctionWithName:(NSString*)n;

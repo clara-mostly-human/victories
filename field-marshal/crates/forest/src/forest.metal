@@ -19,9 +19,7 @@ kernel void w_grow(TABLES, FOREST, uint i [[thread_position_in_grid]]) {
 }
 // a SIMD group a list: fighter `g & 1`'s at a position that a second line came to
 kernel void w_lists(TABLES, FOREST, uint g [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
-    threadgroup uint codes[TURNS_MAX];
-    threadgroup float4 pool[TURNS_MAX / 4];
-    threadgroup float* part = (threadgroup float*)pool;
+    threadgroup atomic_uint marks[MARKS];
     WORLD;
     THIS;
     if (g / 2 >= count->n_growing) return;
@@ -33,14 +31,13 @@ kernel void w_lists(TABLES, FOREST, uint g [[threadgroup_position_in_grid]], uin
     device const GPos& s = t.pos[d.grown - 1];
     float4 z = row_way(t.rows + (size_t)(2 * node + x) * ROW, way_of(m));
     GF f = s.f[x], o = s.f[1 - x];
-    uint total = listed(c, s, f, o, (int)x, w.told[L.slot].aim, z, ask.even, m, codes, part);
+    uint code[MOVE_TURNS];
+    Way way;
+    uint total = listed(c, s, f, o, (int)x, w.told[L.slot].aim, z, ask.even, m, marks, code, way);
     uint room = room_of(L, x, total, from, to), at = 0;
     if (simd_is_first()) at = aadd(&t.T->acts, room);
     at = simd_broadcast_first(at);
-    for (uint i = m; i < total; i += 32) {
-        uint place = place_of(pool, total, i);
-        if (place >= from && place < to) new_act(t.acts[at * ACT_STEP + place - from], codes[i], part[i]);
-    }
+    put_turns(t.acts + at * ACT_STEP, way, code, from, to);
     if (simd_is_first()) lists_at(d, L, x, total, at);
 }
 kernel void w_leaf(TABLES, FOREST, NETIN, uint i [[thread_position_in_grid]]) {

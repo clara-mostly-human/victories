@@ -22,6 +22,10 @@ inline uint fake_max(__global atomic_uint* p, uint v) { return 0; }
 #define atomic_compare_exchange_weak_explicit(p, e, v, a, b) fake_cas(p, e, v)
 inline bool fake_cas(__global atomic_uint* p, __private uint* e, uint v) { return true; }
 
+#define atomic_fetch_or_explicit(p, v, o) fake_or(p, v)
+inline uint fake_or(__local atomic_uint* p, uint v) { return 0; }
+#define atomic_store_explicit(p, v, o) fake_store(p, v)
+inline void fake_store(__local atomic_uint* p, uint v) {}
 inline uint simd_prefix_exclusive_sum(uint v) { return 0; }
 inline uint simd_sum(uint v) { return v; }
 inline float simd_sum(float v) { return v; }

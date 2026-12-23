@@ -20,7 +20,7 @@ play() { # NAME SECONDS MAP GAMES STORE_GB SLICE more...
     n=$1; s=$2; m=$3; g=$4; st=$5; k=$6; shift 6
     echo "== $n: $m, $g games at once, store $st GB, $k lines at a time, $*"
     "$bin" "$m" "$here/measure/$m" 90 "$g" --games 100000 --first 1 --net "$here/nets/$m.json" --no-store --forest "$st,$k" --memory "$limit" --seconds "$s" "$@" --out "$here/out/$n.own" > "out/$n.txt" 2> "out/$n.log"
-    grep -v "^forest," "out/$n.log" | head -5; grep "^forest," "out/$n.log" | tail -n 2; if grep ENDED "out/$n.log"; then exit 3; fi
+    grep -v "^forest,\|threads a group" "out/$n.log" | head -5; grep "^forest," "out/$n.log" | tail -n 2; if grep ENDED "out/$n.log"; then exit 3; fi
 }
 case ${1:-} in
 build)
@@ -30,15 +30,14 @@ build)
 check) # the trees on the GPU against the processor's own search, and the leak check
     (cd "$src" && FOREST_NETS=$here/nets cargo test --release -p victris-forest -- --nocapture --test-threads 1) > out/check.log 2>&1
     grep -E "searches|tables|test result|panicked|forest:" out/check.log
-    for x in a b; do "$bin" "$map" "$here/measure/$map" 90 24 --games 24 --first 1 --lines 800 --net "$here/nets/$map.json" --no-store --forest 1,8 --memory "$limit" $([ $x = b ] && echo --scramble) --out "$here/out/leak-$x.own" > /dev/null 2> "out/leak-$x.log"; done
+    # (both at once: a few games do not fill the GPU)
+    for x in a b; do "$bin" "$map" "$here/measure/$map" 90 24 --games 24 --first 1 --lines 400 --net "$here/nets/$map.json" --no-store --forest 1,8 --memory "$limit" $([ $x = b ] && echo --scramble) --out "$here/out/leak-$x.own" > /dev/null 2> "out/leak-$x.log" & done; wait
     cmp out/leak-a.own out/leak-b.own && echo "24 games with all that is hidden made up anew: byte for byte the same" ;;
 speed) play speed 240 "$map" "$games" "$store" 8 ;;
 steps) play steps 60 "$map" "$games" "$store" 8 --time 20 ;;
-sweep) # (what more lines of a tree in one wave and a third queue bring)
-    play k8 50 "$map" "$games" "$store" 8
-    play k16 50 "$map" "$games" "$store" 16
-    play k32 50 "$map" "$games" "$store" 32
-    play k16s3 50 "$map" "$games" "$store" 16 --streams 3
-    play k16steps 50 "$map" "$games" "$store" 16 --time 20 ;;
+sweep) # (the games at once of run.sh, and more of them; then the time of each step)
+    play g256 60 "$map" "$games" "$store" 8
+    play g320 60 "$map" $(( games * 5 / 4 )) "$store" 8
+    FOREST_SAY=1 play g256steps 40 "$map" "$games" "$store" 8 --time 20; grep "threads a group" out/g256steps.log ;;
 *) sed -n 2,3p "$0" ;;
 esac

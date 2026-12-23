@@ -9,6 +9,6 @@ all=$(mktemp -d)/all.clcpp
     cat src/gs.h
     sed -n '/^#define ACT/,/^\/\/ a tile of `TILE`/p' src/net.metal
     cat src/tree.h src/lists.metal src/lanes.h src/forest.h src/forest.metal
-} | sed 's/^#define ACT(z).*/#define ACT(z) ((z) \/ (1.0f + fabs(z)))/; s/packed_half4(half4(\(.*\)));$/fake_half4(\1);/; s/^    threadgroup uint codes.TURNS_MAX.;/    threadgroup uint* codes = 0;/; s/^    threadgroup float4 pool.TURNS_MAX . 4.;/    threadgroup float4* pool = 0;/' > "$all"
+} | sed 's/^#define ACT(z).*/#define ACT(z) ((z) \/ (1.0f + fabs(z)))/; s/packed_half4(half4(\(.*\)));$/fake_half4(\1);/; s/^    threadgroup atomic_uint marks.MARKS.;/    threadgroup atomic_uint* marks = 0;/' > "$all"
 clang -x clcpp -cl-std=clc++2021 -Xclang -finclude-default-header -fsyntax-only -target spir64-unknown-unknown -Wno-unknown-attributes -Wno-ignored-attributes "$all" && echo "the kernels read without a fault"
 clang -x objective-c -fblocks -fobjc-arc -fobjc-runtime=macosx-15.0 -fsyntax-only -Wall -Icheck/apple src/shim.m && echo "shim.m read without a fault"

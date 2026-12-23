@@ -544,8 +544,7 @@ inline float row_of(thread const Forest& w, device const float* out, uint v, dev
     device const float* from = out + (size_t)(w.A->from[q] + r) * OUT;
     for (uint p = 0; p < q; p++) row += w.fresh->n[p];
     row += r;
-    row_put(w.ring + (size_t)(row & mask) * ROW, from);
-    row_put(to, from);
+    row_put(to, w.ring + (size_t)(row & mask) * ROW, from);
     device FBoard& b = w.boards[a & w.A->known_mask];
     if (aswap(&b.now, w.A->now) != w.A->now) {
         b.a = a;

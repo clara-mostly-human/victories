@@ -1107,9 +1107,9 @@ inline bool crossed(thread const World& c, device const GPos& s, thread const GF
     }
     return true;
 }
-// is a tile with these ticks missed from tick `a` to before tick `b`?
+// (`At`: where the ticks of the tiles are, a pointer to `ushort` in one of Metal's memories.) Is a tile with these ticks missed from tick `a` to before tick `b`?
 inline bool unhurt(uint ticks, int a, int b) { return (ticks & ((1u << imin_(b, DEEP)) - 1) & ~((1u << imin_(a, DEEP)) - 1)) == 0; }
-inline uint ticks_at(thread const GF& f, thread const ushort* at, int px, int py) { return at[(py - f.py + ROUND) * (2 * ROUND + 1) + px - f.px + ROUND]; }
+template <class At> inline uint ticks_at(thread const GF& f, At at, int px, int py) { return at[(py - f.py + ROUND) * (2 * ROUND + 1) + px - f.px + ROUND]; }
 // how far a way of moving goes from a tile: `most` tiles, to the first wall or to beside the other
 inline int run_of(thread const World& c, thread const GF& o, int px, int py, int dir, int most) {
     int gap = cheb(px, py, o.px, o.py), run = imin_((int)((free_steps(c, px, py) >> (4 * dir)) & 15), most);
@@ -1117,7 +1117,7 @@ inline int run_of(thread const World& c, thread const GF& o, int px, int py, int
     return run;
 }
 // it stands on a tile from tick `k` on, its step ready at tick `m`, its dash at tick `n`: can it stay unhurt with one of them at most?
-inline bool safe_from(thread const World& c, thread const GF& f, thread const GF& o, thread const ushort* at, int px, int py, int k, int m, int n) {
+template <class At> inline bool safe_from(thread const World& c, thread const GF& f, thread const GF& o, At at, int px, int py, int k, int m, int n) {
     uint here = ticks_at(f, at, px, py);
     m = imax_(m, k);
     n = imax_(n, k);
@@ -1131,7 +1131,7 @@ inline bool safe_from(thread const World& c, thread const GF& f, thread const GF
     return out;
 }
 // does way of moving `m` (as in `turns_of`) still get it past them all?
-inline bool gets_out(thread const World& c, thread const GF& f, thread const GF& o, thread const ushort* at, int m) {
+template <class At> inline bool gets_out(thread const World& c, thread const GF& f, thread const GF& o, At at, int m) {
     int walks = f.cd_move, dashes = f.cd_dash, dir = m == 0 ? 0 : (m - 1) & 7;
     int far = m == 0 ? 0 : run_of(c, o, f.px, f.py, dir, m > 8 ? c.R->dash_dist : 1), px = f.px + far * dxs(dir), py = f.py + far * dys(dir);
     // (no shot hits a fighter in the tick of its dash)

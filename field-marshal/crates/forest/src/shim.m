@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SLOTS 31
@@ -55,6 +56,8 @@ void* fm_open(const char* src, const char** names, int n) {
                 fprintf(stderr, "forest: %s: %s\n", names[i], !f ? "not there" : !p ? e.description.UTF8String : "its SIMD groups are not 32 wide");
                 return NULL;
             }
+            // (how many threads of it a core can hold at once: fewer than 1024 say that a thread has many numbers to keep)
+            if (getenv("FOREST_SAY")) fprintf(stderr, "forest: %s: up to %lu threads a group, %lu bytes a group\n", names[i], (unsigned long)p.maxTotalThreadsPerThreadgroup, (unsigned long)p.staticThreadgroupMemoryLength);
             [g->kernels addObject:p];
         }
         return (__bridge_retained void*)g;

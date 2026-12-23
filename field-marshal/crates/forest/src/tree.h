@@ -16,17 +16,23 @@ inline void faddd(device float* p, float v) { atomic_fetch_add_explicit((device 
 #define ONE_LANE if (simd_is_first())
 inline uint from_one(uint v) { return simd_broadcast_first(v); }
 inline uint4 from_one(uint4 v) { return simd_broadcast_first(v); }
-inline void row_put(device GRow* to, device const float* from) {
+// (to two places at once: where all find it, and into the tree)
+inline void row_put(device GRow* a, device GRow* b, device const float* from) {
     device const packed_float4* z = (device const packed_float4*)(from + 1);
     float4 most = float4(-1e30f);
     EACH for (uint i = 0; i < WAYS; i++) most = max(most, float4(z[i]));
     float top = max(max(most.x, most.y), max(most.z, most.w));
+    device uint* to = (device uint*)a;
+    device uint* too = (device uint*)b;
+    to[0] = too[0] = as_type<uint>(from[0]);
+    uint low[(WAYS + 3) / 4];
+    EACH for (uint i = 0; i < (WAYS + 3) / 4; i++) low[i] = 0;
     EACH for (uint i = 0; i < WAYS; i++) {
-        uint4 b = uint4(min(sqrt(float4(top) - float4(z[i])) * BELOW + 0.5f, float4(1023.0f)));
-        ((device packed_uchar4*)(to + 4))[i] = packed_uchar4(uchar4(b >> 2u));
-        (to + 4 + KINDS)[i] = (uchar)((b.x & 3) | (b.y & 3) << 2 | (b.z & 3) << 4 | (b.w & 3) << 6);
+        uint4 v = uint4(min(sqrt(float4(top) - float4(z[i])) * BELOW + 0.5f, float4(1023.0f)));
+        to[1 + i] = too[1 + i] = (v.x >> 2) | (v.y >> 2) << 8 | (v.z >> 2) << 16 | (v.w >> 2) << 24;
+        low[i / 4] |= ((v.x & 3) | (v.y & 3) << 2 | (v.z & 3) << 4 | (v.w & 3) << 6) << (8 * (i & 3));
     }
-    ((device float*)to)[0] = from[0];
+    EACH for (uint i = 0; i < (WAYS + 3) / 4; i++) to[1 + WAYS + i] = too[1 + WAYS + i] = low[i];
 }
 inline void row_copy(device GRow* to, device const GRow* from) {
     EACH for (uint i = 0; i < ROW / 4; i++) ((device uint*)to)[i] = ((device const uint*)from)[i];
