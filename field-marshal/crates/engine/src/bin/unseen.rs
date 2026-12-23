@@ -65,7 +65,7 @@ fn main() {
     let (who, part) = (of("--who").unwrap_or("songbirdx_com".into()), of("--part").unwrap_or("dark, after".into()));
     let e = Engine::shipped("columns-21");
     let start = std::time::Instant::now();
-    let facts = Facts::of(&e);
+    let facts = &Facts::of_feet(&e);
     println!("facts {:.1} s", start.elapsed().as_secs_f32());
     let w: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[0]).unwrap()).unwrap();
     let start = std::time::Instant::now();

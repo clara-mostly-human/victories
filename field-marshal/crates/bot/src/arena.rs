@@ -126,6 +126,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         }
         trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
         trackers[i].healing = books[i].map(|b| b.track_healing).unwrap_or(false);
+        trackers[i].dark = books[i].and_then(|b| crate::dark::begin(b, &engine));
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();

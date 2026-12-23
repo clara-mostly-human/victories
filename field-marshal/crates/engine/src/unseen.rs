@@ -434,6 +434,7 @@ struct Tick {
 }
 
 /// Both pictures through a game, from what one fighter is told.
+#[derive(Clone)]
 pub struct Unseen<'a> {
     pub t: &'a Tables<'a>,
     /// where they are
@@ -449,12 +450,15 @@ pub struct Unseen<'a> {
     shots: Vec<u32>,
     hp: i32,
     pads: Vec<i32>,
+    /// the tick their power-up lasts to, as far as we saw, and where we are with which wait
+    power: i32,
+    me: Option<(P, usize)>,
 }
 
 impl<'a> Unseen<'a> {
     pub fn new(t: &'a Tables<'a>) -> Unseen<'a> {
         let nowhere = Guess(vec![0.0; t.n * t.w]);
-        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, pads: vec![i32::MAX; t.e.map.pads.len()] }
+        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, pads: vec![i32::MAX; t.e.map.pads.len()], power: 0, me: None }
     }
 
     /// What we are told before each turn, in sight or not.
@@ -492,6 +496,8 @@ impl<'a> Unseen<'a> {
             }
         }
         self.tick = v.tick;
+        let slow = Wait { step: v.me.cd_move, dash: v.me.cd_dash, held: if v.me.state == FState::Idle { 0 } else { v.me.state_ticks_left } };
+        self.me = t.m.waits.iter().position(|w| *w == slow).map(|w| (v.me.pos, w));
         if let Some(o) = &v.enemy {
             // what its step waits for is not told: as far as that follows from where we took it to be
             let (tile, dash) = (t.m.place(t.m.tile_at(o.pos)), o.dash_cooldown);
@@ -504,6 +510,7 @@ impl<'a> Unseen<'a> {
             }
             self.us = t.at(v.me.pos, t.wait(v.me.cd_move, v.me.cd_dash, v.me.state == FState::Recovering));
             self.hp = o.hp;
+            self.power = v.tick + o.power_ticks_left.unwrap_or(0);
             self.seen = Some(v.tick);
         } else {
             self.narrow(at);
@@ -587,6 +594,14 @@ impl<'a> Unseen<'a> {
             let to = t.to[g][a] as usize * t.w + t.m.may(t.m.tiles[a], me.1, g)?;
             Some((danger[0][to], danger[0][to] + least[1][to]))
         })
+    }
+
+    /// `risk` in hp for the board as it is, over all the ticks planned for. None: we are slowed or stunned, or in a dash.
+    pub fn risk_hp(&self) -> Option<[Option<f32>; GOS]> {
+        let gun = self.t.e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. }))?;
+        let more = self.t.e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| self.power > self.tick).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
+        let hits = self.risk(&self.next(), self.me?);
+        Some(hits.map(|h| h.map(|h| h.1 * gun.damage as f32 * more)))
     }
 
     /// The danger by tick and place, and by tick the least of it that is still to come from there.
