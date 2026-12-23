@@ -77,9 +77,13 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->goal = ~0u;
     f->part = PART_LEN(how->max_acts);
     f->left = f->least = 0.0f;
+    f->coarse = 1024.0f;
+    f->chance = 1;
     return f;
 }
 void gs_flow_close(Flow* f) { delete f; }
+// sums of results from `from` on are rounded by chance (`flow_add`), as it begins from 1024
+void gs_flow_coarse(Flow* f, float from) { f->coarse = from; }
 // a new tree: the first position is in `pos[0]`, its answer is the first thing asked for
 void gs_flow_plant(Flow* f) {
     f->H.join = f->joins;

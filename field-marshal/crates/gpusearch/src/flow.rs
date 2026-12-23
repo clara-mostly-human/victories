@@ -111,6 +111,7 @@ extern "C" {
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_pull(f: *mut c_void, c: f32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
+    fn gs_flow_coarse(f: *mut c_void, from: f32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
     fn gs_flow_at(f: *const c_void) -> u32;
@@ -371,6 +372,14 @@ impl<C: Chip> Flow<C> {
     /// opened without.)
     pub fn joining(&mut self, join: u32) {
         unsafe { gs_flow_join(self.f, if self.chip.names() { join } else { 0 }) };
+    }
+    /// Large sums of results are rounded to the nearest, all the same way, as they were until Dec 23 2026 (`flow_add`): to measure what that did.
+    pub fn rounded_to_nearest(&mut self) {
+        self.rounded_by_chance_from(f32::INFINITY);
+    }
+    /// They are rounded by chance from this size on (1,024).
+    pub fn rounded_by_chance_from(&mut self, size: f32) {
+        unsafe { gs_flow_coarse(self.f, size) };
     }
     /// How hard the shares of the network pull the search from now on (`FlowHow::c`).
     pub fn pulling(&mut self, c: f32) {
