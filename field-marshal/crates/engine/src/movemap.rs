@@ -47,7 +47,7 @@ pub type Board = [u64; WORDS];
 const EMPTY: Board = [0; WORDS];
 
 #[inline]
-fn bit(b: &Board, t: usize) -> bool {
+pub(crate) fn bit(b: &Board, t: usize) -> bool {
     b[t >> 6] >> (t & 63) & 1 != 0
 }
 #[inline]

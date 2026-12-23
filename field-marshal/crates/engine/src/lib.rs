@@ -25,6 +25,7 @@ pub mod movefeat;
 pub mod movemap;
 pub mod observe;
 pub mod openings;
+pub mod route;
 pub mod plan;
 pub mod proposals;
 pub mod reach;

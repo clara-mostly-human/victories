@@ -45,7 +45,7 @@ const ANY: f32 = 0.2;
 const LEAST: f32 = 0.0003;
 /// The turns in which a shot of theirs is reckoned with, and the ticks our own moves are planned for.
 const TURNS: usize = 3;
-const PLAN: usize = 5;
+pub(crate) const PLAN: usize = 5;
 /// Songbird's shots hit this much more often than `Unseen::risk` says (39 for 25 in 60 games).
 const REAL: f32 = 1.5;
 /// In the settled tables: hp a tick from songbird's shots without an aim, up to this many tiles away (1,674 games, columns-guns6-dec23.json).
@@ -109,7 +109,7 @@ pub struct Tables<'a> {
     /// what it may do and move, by its tile (`habits::sums`)
     plain: Vec<f32>,
     /// by move and tile, where it leads
-    to: Vec<Vec<u16>>,
+    pub(crate) to: Vec<Vec<u16>>,
     /// by wait: what it may do (1 step, 2 dash, 3 both), and the wait after standing, a step, a dash
     can: Vec<usize>,
     next: Vec<[usize; 3]>,
@@ -121,7 +121,7 @@ pub struct Tables<'a> {
     /// how much a fighter that waits on a tile sees, and from how many tiles out of its sight one with everything ready can
     /// come and shoot so that it is hit whatever it does, or dash beside it and push it into a wall
     pub outlook: Vec<Outlook>,
-    dodge: Dodge<'a>,
+    pub(crate) dodge: Dodge<'a>,
     seen_from: Vec<Board>,
     /// by tick, from the first on at which a fighter can be late: what the zone takes at the least from one that stands on a tile with a wait after its turn on
     /// that tick, on it and on all the ticks after it, in hp (`zone_costs`)
@@ -731,14 +731,30 @@ impl<'a> Unseen<'a> {
         [self.t.ahead(&self.them, now.at, &now.known), self.t.ahead(&self.us, self.likeliest(), &now.known)]
     }
 
-    /// How likely they are on each tile with each wait after the turn now to come.
-    pub(crate) fn after_next(&self) -> &[f32] {
-        &self.then().0[0][0].0
+    /// How likely they are on each tile with each wait after turn `k` from now (0: the one to come).
+    pub(crate) fn after(&self, k: usize) -> &[f32] {
+        &self.then().0[0][k].0
     }
 
-    /// How likely their gun is ready after it, in one tick more, in two ...
-    pub fn their_gun(&self) -> Vec<f32> {
-        loaded(&self.loads, self.fires)
+    /// How likely their gun is ready after turn `k` from now, in one tick more, in two ...
+    pub fn their_gun(&self, k: usize) -> Vec<f32> {
+        (0..=k).fold(self.loads.clone(), |l, _| loaded(&l, self.fires))
+    }
+
+    /// By turn from the one to come on, place and wait: the hp their shots from out of sight take there on average.
+    pub(crate) fn blind_by_turn(&self) -> Option<Vec<Vec<f32>>> {
+        let hp = self.blind_hp()?;
+        let (next, sums) = self.then();
+        let mut danger = self.danger(next, sums);
+        danger.iter_mut().flatten().for_each(|h| *h *= hp);
+        Some(danger)
+    }
+
+    /// The hp one of their shots takes, times how much oftener they hit than said (`REAL`).
+    fn blind_hp(&self) -> Option<f32> {
+        let gun = self.t.e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. }))?;
+        let more = self.t.e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| self.power > self.tick).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
+        Some(REAL * gun.damage as f32 * more)
     }
 
     /// Where we are, with the wait on the list that is most like ours: slowed or stunned there is none.
@@ -876,13 +892,12 @@ impl<'a> Unseen<'a> {
 
     /// `risk` in hp for the board as it is, over all the ticks planned for, slowed or stunned too.
     pub fn risk_hp(&self) -> Option<[Option<f32>; GOS]> {
-        let gun = self.t.e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. }))?;
-        let more = self.t.e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| self.power > self.tick).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
+        let hp = self.blind_hp()?;
         let (pos, wait) = self.feet?;
         let (next, sums) = self.then();
         let (danger, least) = self.safest(next, sums);
         let at = self.t.m.place(self.t.m.tile_at(pos));
-        Some(std::array::from_fn(|g| self.hits_after(&danger, &least, 0, at, wait, g).map(|h| h * REAL * gun.damage as f32 * more)))
+        Some(std::array::from_fn(|g| self.hits_after(&danger, &least, 0, at, wait, g).map(|h| h * hp)))
     }
 
     /// What the position after each of our moves is worth from there on, in hp, over where they can be then, without the shots from out of sight that

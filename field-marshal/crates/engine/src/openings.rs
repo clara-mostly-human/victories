@@ -20,43 +20,60 @@ pub struct Open {
     pub ours_hidden: f32,
 }
 
+/// Where the other can be after one of the next turns, and how its attacks and its power-up stand then.
+pub struct There {
+    /// by its tile: that tile, its place, and with how it stands then how likely that is
+    at: Vec<(u16, usize, Vec<((Waits, i32), f32)>)>,
+}
+
 impl Unseen<'_> {
-    /// For each of `turns`, how we stand after it (`stands`; None: we can't make it). `theirs`: what their push and frost wait for now, as far as we know
-    /// (their gun the picture knows).
+    /// `There` after turn `k` from now (0: the one to come). `theirs`: what their push and frost wait for now, as far as we know (their gun the picture knows).
+    pub(crate) fn there(&self, k: usize, theirs: [i32; 2]) -> There {
+        let (t, m) = (self.t, self.t.m);
+        let power = (self.their_power() - self.tick - 1 - k as i32).max(0);
+        let [push, frost] = theirs.map(|x| (x - 1 - k as i32).max(0) as u8);
+        let loads: Vec<(u8, f32)> = self.their_gun(k).iter().enumerate().filter(|x| *x.1 > 0.02).map(|(k, p)| (k as u8, *p)).collect();
+        let at = self.after(k).chunks(t.w).enumerate().filter_map(|(b, r)| {
+            let stands = r.iter().zip(&m.waits).filter(|x| *x.0 > LEAST).flat_map(|(p, w)| {
+                loads.iter().map(move |(gun, load)| (([w.held as u8, w.step as u8, w.dash as u8, *gun, push, frost], power), p * load))
+            }).collect::<Vec<_>>();
+            (!stands.is_empty()).then_some((m.tiles[b], b, stands))
+        }).collect();
+        There { at }
+    }
+
+    /// Hp of the setups they have on us with our feet on tile `a` and with these waits, each times how likely they stand so: while we see each other, and while
+    /// we don't.
+    pub(crate) fn opens_to(&self, packs: &[Pack], there: &There, a: u16, mine: &(Waits, i32)) -> [f32; 2] {
+        let from = self.t.m.place(a);
+        let mut out = [0.0; 2];
+        for (tile, b, stands) in there.at.iter().filter(|x| packs.iter().any(|k| k.any(x.0 as usize, a as usize))) {
+            let sum: f32 = stands.iter().map(|(them, p)| p * wins(packs, *tile, a, query(them, mine))).sum();
+            out[!self.t.sees[from][*b] as usize] += sum;
+        }
+        out
+    }
+
+    /// For each of `turns`, how we stand after it (`stands`; None: we can't make it). `theirs`: as for `there`.
     pub fn openings(&self, packs: &[Pack], turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2]) -> Vec<Option<Open>> {
-        let t = self.t;
-        let m = t.m;
-        let feet: Vec<[u8; 3]> = m.waits.iter().map(|w| [w.held as u8, w.step as u8, w.dash as u8]).collect();
-        let power = (self.their_power() - self.tick - 1).max(0);
-        let [push, frost] = theirs.map(|x| (x - 1).max(0) as u8);
-        let loads: Vec<(u8, f32)> = self.their_gun().iter().enumerate().filter(|x| *x.1 > 0.02).map(|(k, p)| (k as u8, *p)).collect();
-        let there: Vec<(usize, usize, f32)> = self.after_next().chunks(t.w).enumerate().flat_map(|(b, r)| r.iter().enumerate().filter(|x| *x.1 > LEAST).map(move |(x, p)| (b, x, *p))).collect();
-        let their: Vec<Vec<((Waits, i32), f32)>> = feet.iter().map(|f| loads.iter().map(|(gun, p)| (([f[0], f[1], f[2], *gun, push, frost], power), *p)).collect()).collect();
+        let there = self.there(0, theirs);
         turns.iter().map(|x| {
             let (pos, mine) = (*x)?;
-            let a = m.tile_at(pos);
-            let from = m.place(a);
-            let mut out = Open::default();
-            for (b, x, p) in &there {
-                let tile = m.tiles[*b];
-                if !packs.iter().any(|k| k.any(tile as usize, a as usize) || k.any(a as usize, tile as usize)) {
-                    continue;
-                }
-                let seen = t.sees[from][*b];
-                for (them, load) in &their[*x] {
-                    let p = p * load;
-                    let win = |who: u16, on: u16, q: u64| packs.iter().filter_map(|k| k.best(who as usize, on as usize, q).map(|o| k.win(o))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain);
-                    let (theirs, ours) = (win(tile, a, query(them, &mine)), win(a, tile, query(&mine, them)));
-                    if seen {
-                        (out.seen, out.ours_seen) = (out.seen + p * theirs, out.ours_seen + p * ours);
-                    } else {
-                        (out.hidden, out.ours_hidden) = (out.hidden + p * theirs, out.ours_hidden + p * ours);
-                    }
-                }
+            let a = self.t.m.tile_at(pos);
+            let [seen, hidden] = self.opens_to(packs, &there, a, &mine);
+            let mut ours = [0.0; 2];
+            for (tile, b, stands) in there.at.iter().filter(|x| packs.iter().any(|k| k.any(a as usize, x.0 as usize))) {
+                let sum: f32 = stands.iter().map(|(them, p)| p * wins(packs, a, *tile, query(&mine, them))).sum();
+                ours[!self.t.sees[self.t.m.place(a)][*b] as usize] += sum;
             }
-            Some(out)
+            Some(Open { seen, hidden, ours_seen: ours[0], ours_hidden: ours[1] })
         }).collect()
     }
+}
+
+/// What the best setup that is on for a fighter on tile `who` against one on `on` brings it.
+fn wins(packs: &[Pack], who: u16, on: u16, asked: u64) -> f32 {
+    packs.iter().filter_map(|k| k.best(who as usize, on as usize, asked).map(|o| k.win(o))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain)
 }
 
 /// How fighter `i` stands after each of `turns` with the other out of its way: where, and what everything waits for by the rules (a gun just fired; a step

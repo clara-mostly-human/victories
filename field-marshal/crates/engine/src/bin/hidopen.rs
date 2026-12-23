@@ -210,7 +210,7 @@ fn moves(args: &[String]) {
                                     let b = t.m.place(t.m.tile_at(f.pos));
                                     let there = &u.next()[0][0].0[b * t.w..][..t.w];
                                     let near = t.near(f.cd_move, f.cd_dash, f.state != victris_engine::FState::Idle);
-                                    rows.push((usize::MAX, format!("{id}-{i}\t{k}\t{since}\t{go}\t{}\t{gain:.1}\t{:.3}\t{:.3}\t{:.4}\t{:.4}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", sees as u8, o.seen, o.hidden, there.iter().sum::<f32>(), there[near], u.their_gun()[0], f.cd_move, f.cd_dash, f.cd_attack[1], f.cd_attack[2], f.cd_attack[0], (f.power_until > s.tick) as u8, known as u8)));
+                                    rows.push((usize::MAX, format!("{id}-{i}\t{k}\t{since}\t{go}\t{}\t{gain:.1}\t{:.3}\t{:.3}\t{:.4}\t{:.4}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", sees as u8, o.seen, o.hidden, there.iter().sum::<f32>(), there[near], u.their_gun(0)[0], f.cd_move, f.cd_dash, f.cd_attack[1], f.cd_attack[2], f.cd_attack[0], (f.power_until > s.tick) as u8, known as u8)));
                                 }
                                 return;
                             }

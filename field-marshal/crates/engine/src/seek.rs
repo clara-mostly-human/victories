@@ -27,7 +27,7 @@ const FIND: f32 = 4.0;
 const LOOKOUT: f32 = 2.0;
 /// What a dash that still waits costs when both come into each other's sight again, by the ticks it waits, in hp: the hp less won in the next 10 to 20
 /// ticks than with it ready, on 34,000 such moments of the ladder and 12,000 against songbird (`bin/hidmeet`). 11 and 12: it dashes into their sight.
-const SPENT: [f32; 13] = [0.0, 0.4, 0.8, 1.5, 2.1, 2.8, 3.4, 4.0, 4.4, 4.7, 4.9, 6.5, 7.0];
+pub(crate) const SPENT: [f32; 13] = [0.0, 0.4, 0.8, 1.5, 2.1, 2.8, 3.4, 4.0, 4.4, 4.7, 4.9, 6.5, 7.0];
 /// Turns to the last place that are close by, and far; hp apart that count as level; ticks before a pad fills that count as soon.
 const CLOSE: usize = 5;
 const FAR: usize = 10;

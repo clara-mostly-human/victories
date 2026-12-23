@@ -20,7 +20,7 @@ use std::collections::HashMap;
 /// What a fighter still waits for: blocked, step, dash, gun, push, frost.
 pub type Waits = [u8; 6];
 /// As a wait of ours in a setup: any.
-const ANY: u8 = u8::MAX;
+pub(crate) const ANY: u8 = u8::MAX;
 
 /// Which attacks are the gun, the push and the frost burst.
 pub fn weapons(e: &Engine) -> [usize; 3] {

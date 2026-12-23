@@ -19,7 +19,7 @@
 //!
 //! The sets are large but say the same in most places, so equal ones are kept once ([`Small`]).
 
-use super::dangers::Dodge;
+use super::dangers::{Dodge, Threat};
 use super::{bit, flip, flip_go, kind, parallel, position, put, turn_of, wait_of, Board, Layer, Mirror, MoveMap, Wait, EMPTY, GOS, WORDS};
 use crate::events::Event;
 use crate::geom::{chebyshev, P};
@@ -660,6 +660,14 @@ impl Facts {
         let blasts = s.areas().iter().filter(|a| a.owner as usize == o).map(|a| (d.blast(a, s.tick), a.damage));
         let slow = d.slowing(s, i);
         shots.chain(blasts).map(|(t, hp)| Air { hp: hp_of(e, s, o, hp), out: d.gets_out_after(s, i, &t.with(&slow)) }).collect()
+    }
+
+    /// Every shot and blast of the other's in the air with the hp it takes from `i`, and where they slow its step.
+    pub fn flying(&self, e: &Engine, s: &State, i: usize) -> (Vec<(Threat, f32)>, Threat) {
+        let (d, o) = (&self.dodge, 1 - i);
+        let shots = s.projectiles().iter().filter(|p| p.owner as usize == o).map(|p| (d.shot(p), p.damage));
+        let blasts = s.areas().iter().filter(|a| a.owner as usize == o).map(|a| (d.blast(a, s.tick), a.damage));
+        (shots.chain(blasts).map(|(t, hp)| (t, hp_of(e, s, o, hp) as f32)).collect(), d.slowing(s, i))
     }
 
     /// The tiles a fighter can be on at the end of one of the next `turns` turns (at most `REACH_TURNS`), its own
