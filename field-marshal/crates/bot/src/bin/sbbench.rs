@@ -1,20 +1,22 @@
 //! sbbench: a playbook's decisions on chosen ticks of real games, one JSON line each.
 //!
 //!   sbbench --list FILES.txt --who NAME [--vs NAME*] [--map M] --book A.json [--book B.json ...] --out OUT.jsonl
-//!           [--from T --to T] [--hidden D] [--pads B,A] [--all] [--iters N] [--threads T] [--limit N]
+//!           [--from T --to T] [--hidden D] [--pads B,A] [--all] [--at TICKS.tsv] [--iters N] [--threads T] [--limit N]
 //!
 //! FILES.txt names ladder replays (plain .jsonl), one a line. In each game of fighter X (--who)
 //! the chosen ticks are decided again by each playbook from the real position, through the same
 //! tracker and `decide` as the live bot; the tracker is always fed the real game (as in foresee).
 //! Ticks are chosen by: --from/--to (a tick range), --hidden D (X does not see the other and the
-//! other is within D tiles), --pads B,A (B ticks before a power pad appears to A after), --all.
+//! other is within D tiles), --pads B,A (B ticks before a power pad appears to A after), --all,
+//! --at TICKS.tsv (game, seat, tick a line: these, for the fighter in that seat, whoever it is).
 //!
 //! Each line: the game (file stem), map, tick, playbook, what decided (`note`), both positions and hp,
 //! whether X sees the other, the turn the playbook sent and the turn X really sent, and what each
 //! leads to against the other's REAL turns: after one tick, and after a second tick in which X
 //! stands still and the other plays its real next turn (so a shot in flight lands): hp of both,
 //! tiles from X to the nearest power pad. Also what the other really did that tick and, when the
-//! learned search decided, its value and the share of its lines on the other's real turn.
+//! learned search decided, its value, the share of its lines on the other's real turn, and our turns
+//! at the root with their lines and worths.
 //! Nothing here is a result of a game.
 
 use marshal::policy::{decide, pv_forget, pv_ponder, Playbook, LAST_ROOT};
@@ -63,6 +65,13 @@ fn main() {
         Some((it.next()?, it.next()?))
     });
     let all = args.iter().any(|a| a == "--all");
+    let at: Option<std::collections::HashSet<(String, usize, usize)>> = opt("--at").map(|p| {
+        let row = |l: &str| {
+            let f: Vec<&str> = l.split('\t').collect();
+            Some((f.first()?.to_string(), f.get(1)?.parse().ok()?, f.get(2)?.parse().ok()?))
+        };
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}")).lines().filter_map(row).collect()
+    });
     let limit: usize = opt("--limit").and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let threads: usize = opt("--threads").and_then(|s| s.parse().ok()).unwrap_or(1);
     let iters: Option<u64> = opt("--iters").and_then(|s| s.parse().ok());
@@ -99,12 +108,13 @@ fn main() {
                 if r.bots.len() < 2 || map.as_ref().map(|m| &r.engine.map.name != m).unwrap_or(false) {
                     continue;
                 }
-                let xs: Vec<usize> = (0..2).filter(|&x| named(&who, &r.bots[x]) && named(&vs, &r.bots[1 - x])).collect();
+                let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let asked = |x: usize| at.as_ref().is_none_or(|a| a.iter().any(|t| t.0 == stem && t.1 == x));
+                let xs: Vec<usize> = (0..2).filter(|&x| named(&who, &r.bots[x]) && named(&vs, &r.bots[1 - x]) && asked(x)).collect();
                 if xs.is_empty() {
                     continue;
                 }
                 taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let winner = r.result.as_ref().and_then(|w| w.winner);
                 let e = &r.engine;
                 let mut s = e.new_match(r.seed);
@@ -141,6 +151,9 @@ fn main() {
                     let appears: Vec<usize> = (1..n).filter(|&k| evs[k].iter().any(|ev| matches!(ev, Event::PickupSpawn { kind: PadKind::Power, .. }))).collect();
                     let mut marked = vec![all; n];
                     for k in 0..n {
+                        if at.as_ref().is_some_and(|a| a.contains(&(stem.clone(), x, k))) {
+                            marked[k] = true;
+                        }
                         let st = &states[k];
                         if st.tick >= from && st.tick <= to {
                             marked[k] = true;
@@ -200,7 +213,7 @@ fn main() {
                             if !marked[k] {
                                 continue;
                             }
-                            let root = LAST_ROOT.with(|l| l.borrow().as_ref().filter(|r| r.root.tick == st.tick).map(|r| (if x == 0 { r.value } else { -r.value }, r.acts[o].clone())));
+                            let root = LAST_ROOT.with(|l| l.borrow().as_ref().filter(|r| r.root.tick == st.tick).map(|r| (if x == 0 { r.value } else { -r.value }, r.acts[o].clone(), r.acts[x].clone())));
                             let real_next = &states[k + 1];
                             let (b1, b2, bk) = two(st, d.turn, k);
                             let (r1, r2, rk) = two(st, turns[k][x], k);
@@ -222,7 +235,7 @@ fn main() {
                             let mut share: Option<f64> = None;
                             let mut listed = false;
                             let mut value: Option<f64> = None;
-                            if let (Some((v, theirs)), true) = (root.as_ref(), d.note == "pv") {
+                            if let (Some((v, theirs, _)), true) = (root.as_ref(), d.note == "pv") {
                                 value = Some(*v);
                                 let all_lines: u32 = theirs.iter().map(|t| t.1).sum();
                                 let want = phys(*real_next);
@@ -241,6 +254,8 @@ fn main() {
                                 }
                                 share = Some(on as f64 / all_lines.max(1) as f64);
                             }
+                            // our turns at the root: each with its lines and what they were worth
+                            let mine: Vec<Value> = root.iter().flat_map(|r| r.2.iter()).filter(|t| t.1 > 0).map(|t| json!([marshal::session::turn_json(st.tick, &t.0, e), t.1, (t.2 * 1000.0).round() / 1000.0])).collect();
                             let me = st.fighters[x];
                             let pw = |f: &victris_engine::state::Fighter| if f.power_until != NO_BUFF { (f.power_until - st.tick).max(0) } else { 0 };
                             let line = json!({
@@ -249,7 +264,7 @@ fn main() {
                                 "xcd": [me.cd_move, me.cd_dash, shot.map(|i| me.cd_attack[i]).unwrap_or(0), frost.map(|i| me.cd_attack[i]).unwrap_or(0), burst.map(|i| me.cd_attack[i]).unwrap_or(0)],
                                 "sent": marshal::session::turn_json(st.tick, &d.turn, e), "real": marshal::session::turn_json(st.tick, &turns[k][x], e),
                                 "same": phys(b1) == phys(*real_next),
-                                "oreal": marshal::session::turn_json(st.tick, &turns[k][o], e), "okind": okind, "share": share, "listed": listed, "value": value,
+                                "oreal": marshal::session::turn_json(st.tick, &turns[k][o], e), "okind": okind, "share": share, "mine": mine, "listed": listed, "value": value,
                                 "b1": [b1.fighters[x].hp, b1.fighters[o].hp], "r1": [r1.fighters[x].hp, r1.fighters[o].hp],
                                 "b2": [b2.fighters[x].hp, b2.fighters[o].hp], "r2": [r2.fighters[x].hp, r2.fighters[o].hp],
                                 "bpos": b1.fighters[x].pos, "rpos": r1.fighters[x].pos, "bk": bk, "rk": rk,

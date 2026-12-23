@@ -22,6 +22,8 @@
 
 #[path = "dangers.rs"]
 pub mod dangers;
+#[path = "races.rs"]
+pub mod races;
 
 use crate::geom::{add, chebyshev, DIR_VEC, P};
 use crate::state::{FState, State};
