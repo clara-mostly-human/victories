@@ -381,7 +381,7 @@ kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
     if (q.opened != 0) return;
     // (something new is known of it: who asked for it is to see that first)
-    if ((h.veils & 128) != 0 && (any(abs(bounds[id] - had) > 0.1f * wv_eps(h, r)) || any(abs(ests[id] - hoped) > 0.1f * wv_eps(h, r)))) return;
+    if ((h.veils & 128) != 0 && (any(abs(bounds[id] - had) > 0.1f * wv_eps(h, r)) || untried(hoped.x) != untried(ests[id].x) || untried(hoped.y) != untried(ests[id].y))) return;
     const int ia = atomic_load_explicit(&asks[id].a, memory_order_relaxed), ib = atomic_load_explicit(&asks[id].b, memory_order_relaxed);
     const float a = ia == INT_MAX ? q.a : ia / 65536.0f, b = ia == INT_MAX ? q.b : ib / 65536.0f, eps = wv_eps(h, r);
     const float2 v = bounds[id], o = bounds[q.base];
