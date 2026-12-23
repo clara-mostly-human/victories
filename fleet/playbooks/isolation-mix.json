@@ -69,10 +69,15 @@
         "tree_pv_frost_reach": true,
         "tree_pv_whole_list": true,
         "tree_pv_dodge": true,
-        "tree_pv_mix": 0.07
+        "tree_pv_mix": 0.07,
+        "tree_pv_mix_read": 0.7
+      },
+      "arena-21": {
+        "tree_pv_mix": 0.07,
+        "tree_pv_mix_read": 0.7
       }
     }
   },
   "opponents": {},
-  "_note": "isolation.json with one more setting on columns and pillars: with the opponent in sight the final turn is drawn where always sending the most searched one could be read (tree_pv_mix: the share of the move's time held back for it). Older programs pass over it. The way back is isolation.json; everything else: isolation.md beside this file."
+  "_note": "isolation.json with one more setting on every map: with the opponent in sight the final turn is drawn where always sending the most searched one could be read (tree_pv_mix: the share of the move's time held back for it; tree_pv_mix_read: how far it counts on being read, on pillars and the open map 70% of the time). Older programs pass over it. The way back is isolation.json; everything else: isolation.md beside this file."
 }
