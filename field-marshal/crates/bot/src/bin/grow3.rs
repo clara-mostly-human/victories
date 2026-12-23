@@ -9266,6 +9266,7 @@ fn main() {
     // (with several threads by so much for each)
     MEMORY.store(num("--memory", 0.0) as u64 * threads.max(1) as u64, std::sync::atomic::Ordering::Relaxed);
     let maxdist = num("--maxdist", 99.0) as i32;
+    let no_shots = num("--no-shots", 0.0) > 0.0;
     let limit = num("--limit", 1e9) as usize;
     let check = num("--check", 0.0) as u32;
     let full = opt("--mode").map(|m| m == "full").unwrap_or(false);
@@ -9500,6 +9501,12 @@ fn main() {
                 if let Some(p) = opt("--state") {
                     let text = std::fs::read_to_string(&p).expect("cannot read --state");
                     found = vec![(printed(&text, s), [RawTurn::IDLE; 2])];
+                }
+                // --no-shots 1: each position is solved as if no shot were in the air (frost on its way
+                // stays): one answer for every pattern of shots, which `shotmask` lays over it. Its
+                // line says `"no_shots": true`
+                if no_shots {
+                    found.iter_mut().for_each(|(s, _)| s.n_projectiles = 0);
                 }
                 // --fighters "x,y,hp,cd_move,cd_dash,a0,a1,a2,a3,power;x,y,..." [| more]: for
                 // looking into one situation: the position is solved once per spec with both
@@ -9976,6 +9983,9 @@ fn main() {
                 if let Some(v) = whole {
                     line["state"] = v["state"].clone();
                     line["map"] = v["map"].clone();
+                }
+                if no_shots {
+                    line["no_shots"] = json!(true);
                 }
                 line["kill"] = json!(KILL.load(std::sync::atomic::Ordering::Relaxed) != 0);
                 line["dies_in"] = json!((1..=dies).find(|d| win.can_die(&start, *d)));
