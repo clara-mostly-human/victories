@@ -84,10 +84,8 @@ impl Shots {
 
 /// What each of our moves loses to their shots from out of sight on average, in hp, and with `unseen_seek` what it gives up of
 /// the plan, less what our own best shot after it brings; and less the one that loses least.
-pub fn risks(t: &Tracker, pb: &Playbook, s: &State, shots: Option<&Shots>) -> Option<[f32; GOS]> {
-    // (what is in the air already the search sees and these numbers don't: then it is left alone)
-    let air = s.projectiles().iter().any(|p| p.owner as usize != t.me) || s.areas().iter().any(|a| a.owner as usize != t.me);
-    let d = t.dark.as_ref().filter(|_| on(pb) && !air)?;
+pub fn risks(t: &Tracker, pb: &Playbook, shots: Option<&Shots>) -> Option<[f32; GOS]> {
+    let d = t.dark.as_ref().filter(|_| on(pb))?;
     let mut hp = d.risk_hp()?;
     if pb.unseen_seek > 0.0 {
         // (slowed or stunned: the danger alone)
@@ -101,10 +99,16 @@ pub fn risks(t: &Tracker, pb: &Playbook, s: &State, shots: Option<&Shots>) -> Op
     Some(hp.map(|x| x.map_or(1000.0, |x| x - least)))
 }
 
+/// The hp each of our moves surely loses to what they have in the air already: `risks` only knows what is not fired yet.
+pub fn in_the_air(t: &Tracker, s: &State) -> [i32; GOS] {
+    let air = t.dark.as_ref().map_or(Vec::new(), |d| d.t.facts.air(&t.engine, s, t.me));
+    std::array::from_fn(|g| air.iter().filter(|a| a.out[g] == Some(false)).map(|a| a.hp).sum())
+}
+
 /// The turn to play of these (each with its share of the lines and its result): among the moves with `near` of the lines of the most
 /// searched one that by the search's own results lose less than they save, the one that saves the most, if that is enough to count;
-/// with what is searched most of its attacks. None: the search's own.
-pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], near: f32) -> Option<usize> {
+/// with what is searched most of its attacks. A move that `air` hits harder than the first is none. None: the search's own.
+pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS], near: f32) -> Option<usize> {
     let mut lines = [0.0f32; GOS];
     let mut most: [Option<usize>; GOS] = [None; GOS];
     for (i, a) in turns.iter().enumerate() {
@@ -117,7 +121,7 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], near: f32) -> Op
     let first = (0..GOS).max_by(|a, b| lines[*a].total_cmp(&lines[*b]))?;
     let had = turns[most[first]?].2;
     let saves = |g: usize| risks[first] - risks[g];
-    let good = |g: &usize| lines[*g] >= near * lines[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + HP * saves(*g) >= had);
+    let good = |g: &usize| lines[*g] >= near * lines[first] && air[*g] <= air[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + HP * saves(*g) >= had);
     (0..GOS).filter(good).max_by(|a, b| saves(*a).total_cmp(&saves(*b))).and_then(|g| most[g])
 }
 
@@ -134,20 +138,23 @@ mod tests {
 
     #[test]
     fn the_least_risk_of_the_moves_about_as_good() {
-        let mut risks = [0.0; GOS];
+        let (mut risks, mut air) = ([0.0; GOS], [0; GOS]);
         (risks[1], risks[2], risks[3]) = (1.0, 0.4, 0.0);
         let turn = |d: u8| RawTurn::step(d);
         let turns = [(turn(0), 0.5, 0.0), (turn(1), 0.3, 0.0), (turn(2), 0.05, 0.0), (turn(3), 0.15, 0.0)];
         // (two steps have no risk: one with a third of the lines of the first, one with a tenth)
-        assert_eq!(safer(&turns, &risks, 0.25), Some(3));
-        assert_eq!(safer(&turns, &risks, 0.5), Some(1));
-        assert_eq!(safer(&turns, &risks, 0.9), None);
+        assert_eq!(safer(&turns, &risks, &air, 0.25), Some(3));
+        assert_eq!(safer(&turns, &risks, &air, 0.5), Some(1));
+        assert_eq!(safer(&turns, &risks, &air, 0.9), None);
         // (what it saves is less than the search says it loses)
         let mut worse = turns;
         worse[3].2 = -0.011;
-        assert_eq!(safer(&worse, &risks, 0.25), Some(1));
+        assert_eq!(safer(&worse, &risks, &air, 0.25), Some(1));
+        // (a shot in the air hits it there)
+        air[4] = 12;
+        assert_eq!(safer(&turns, &risks, &air, 0.25), Some(1));
         risks[1] = 0.09;
-        assert_eq!(safer(&turns, &risks, 0.25), None);
+        assert_eq!(safer(&turns, &risks, &air, 0.25), None);
     }
 
     #[test]

@@ -72,7 +72,7 @@ type Sums = Vec<f32>;
 pub struct Tables<'a> {
     pub e: &'a Engine,
     pub m: &'a MoveMap,
-    pub(crate) facts: &'a Facts,
+    pub facts: &'a Facts,
     /// tiles and waits
     pub n: usize,
     pub w: usize,
