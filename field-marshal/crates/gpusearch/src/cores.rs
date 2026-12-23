@@ -253,14 +253,14 @@ impl Pieces {
     fn open_if(&self, batch: u32, of: usize) -> bool {
         self.0.compare_exchange(Pieces::word(batch, 0, 0), Pieces::word(batch, 0, of), SeqCst, SeqCst).is_ok()
     }
-    /// One of them.
-    fn take(&self) -> Option<usize> {
+    /// One of them, and which batch's.
+    fn take(&self) -> Option<(u32, usize)> {
         let mut w = self.0.load(Acquire);
         loop {
             let (next, of) = (w >> 16 & 0xffff, w & 0xffff);
             if next >= of { return None; }
             match self.0.compare_exchange_weak(w, w + (1 << 16), SeqCst, Acquire) {
-                Ok(_) => return Some(next as usize),
+                Ok(_) => return Some(((w >> 32) as u32, next as usize)),
                 Err(now) => w = now,
             }
         }
@@ -352,34 +352,47 @@ impl Work {
     }
     fn of(&self, slot: usize, network: bool) -> bool {
         let p = &self.place[slot];
-        // (which batch it is does not change while a piece of it is out)
-        let (pieces, job) = (|| (p.n.load(Relaxed) as usize).div_ceil(PIECE), p.job.get());
-        let span = |k: usize| ((k * PIECE) as u32, ((k + 1) * PIECE).min(p.n.load(Relaxed) as usize) as u32);
-        if let Some(k) = p.lists.take() {
-            let (from, (a, b)) = (Instant::now(), span(k));
+        // How many positions it has does not change while a piece of it is out. It may as soon as the piece is counted as done: a thread that is held up right there
+        // must not look again, or it takes the next batch, only begun, for a finished one. And what comes after a piece is opened under the number that the piece
+        // had: by now the search may have given that batch up.
+        let (job, all) = (p.job.get(), || p.n.load(Relaxed));
+        let span = |k: usize, n: u32| ((k * PIECE) as u32, (((k + 1) * PIECE) as u32).min(n));
+        let last = |n: u32, done: &AtomicU32| {
+            let k = done.fetch_add(1, AcqRel) + 1;
+            #[cfg(test)]
+            tests::held();
+            k == n.div_ceil(PIECE as u32)
+        };
+        if let Some((_, k)) = p.lists.take() {
+            let (from, n) = (Instant::now(), all());
+            let (a, b) = span(k, n);
             unsafe { gs_cores_lists(job, a, b) };
             self.did[3].fetch_add(from.elapsed().as_nanos() as u64, Relaxed);
-            if p.listed.fetch_add(1, AcqRel) as usize + 1 == pieces() { p.state.store(DONE, Release); }
+            if last(n, &p.listed) { p.state.store(DONE, Release); }
             return true;
         }
-        if network && p.judge.take().is_some() {
-            self.read(slot);
+        if let Some((batch, _)) = network.then(|| p.judge.take()).flatten() {
+            self.read(slot, batch);
             return true;
         }
-        if let Some(k) = p.make.take() {
-            let (from, (a, b)) = (Instant::now(), span(k));
+        if let Some((batch, k)) = p.make.take() {
+            let (from, n) = (Instant::now(), all());
+            let (a, b) = span(k, n);
             unsafe { gs_cores_make(job, a, b) };
             self.did[3].fetch_add(from.elapsed().as_nanos() as u64, Relaxed);
-            if p.made.fetch_add(1, AcqRel) as usize + 1 == pieces() {
-                p.judge.open_if(p.batch.load(Relaxed), 1);
-                if network && p.judge.take().is_some() { self.read(slot); } else { self.ring(); }
+            if last(n, &p.made) {
+                p.judge.open_if(batch, 1);
+                match network.then(|| p.judge.take()).flatten() {
+                    Some((batch, _)) => self.read(slot, batch),
+                    None => self.ring(),
+                }
             }
             return true;
         }
         false
     }
-    /// The network reads a batch's boards, and its values are known.
-    fn read(&self, slot: usize) {
+    /// The network reads the boards of `batch`, and its values are known.
+    fn read(&self, slot: usize, batch: u32) {
         let p = &self.place[slot];
         let (n, rows) = (p.n.load(Relaxed), p.rows.load(Acquire) as usize);
         if rows > 0 {
@@ -391,7 +404,7 @@ impl Work {
         unsafe { gs_cores_values(p.job.get(), n) };
         // (before the lists can be: `DONE` comes after this)
         p.state.store(VALUED, Release);
-        if p.lists.open_if(p.batch.load(Relaxed), (n as usize).div_ceil(PIECE)) { self.ring(); }
+        if p.lists.open_if(batch, (n as usize).div_ceil(PIECE)) { self.ring(); }
     }
 }
 
@@ -617,5 +630,75 @@ impl Chip for Cores {
         let did = &self.work.did;
         let of = |k: usize| did[k].swap(0, Relaxed) as f64;
         [of(0), of(1), of(2) * 1e-9, of(3) * 1e-9]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use victris_engine::Engine;
+
+    /// Milliseconds that the next run of the network takes longer.
+    static LATE: AtomicU32 = AtomicU32::new(0);
+    /// The thread that counts this one of the next pieces as done stands still for 100 ms right after that, as when another program takes its core. 0: none does.
+    static HELD: AtomicU32 = AtomicU32::new(0);
+    pub(super) fn held() {
+        if HELD.fetch_update(Relaxed, Relaxed, |k| k.checked_sub(1)) == Ok(1) { std::thread::sleep(Duration::from_millis(100)); }
+    }
+    /// One test at a time.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// With a new match as position 0, and position 1 after it asked for in place 1 and there.
+    fn cores(threads: usize) -> Cores {
+        let (net, e) = (PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/columns-21.json")).unwrap().widened(), Engine::shipped("columns-21"));
+        let mut read = Nets::new([&net], 64);
+        read.late = Some(&LATE);
+        let mut c = Cores::new(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow::with_room(20_000), 64, Box::new(read), threads, 0).unwrap();
+        c.tree().1[0] = c.tables().pack(&e.new_match(3)).unwrap();
+        ask(&mut c, 1, 1, 1);
+        ended(&mut c, 1);
+        c
+    }
+    /// `n` positions after the first one, the first of them position `id`.
+    fn ask(c: &mut Cores, place: usize, id: u32, n: u32) {
+        for k in 0..n { c.asks(place)[k as usize] = GAsk { id: id + k, from: 0, code: [0; 2] }; }
+        c.start(place, n as usize);
+    }
+
+    /// Until that place's batch is done, without lending a hand.
+    fn ended(c: &mut Cores, place: usize) {
+        while !c.done(place, 0.0).unwrap() { std::thread::sleep(Duration::from_millis(1)); }
+    }
+
+    /// A thread is held up right after its piece, while the others finish the batch and the search puts the next one in its place.
+    #[test]
+    fn a_thread_that_is_held_up_does_not_end_the_next_batch() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = cores(3);
+        // (two pieces to make, then two of lists: whoever is done with the first of those)
+        HELD.store(3, Relaxed);
+        ask(&mut c, 0, 2, 2 * PIECE as u32);
+        ended(&mut c, 0);
+        LATE.store(300, Relaxed);
+        let begun = Instant::now();
+        ask(&mut c, 0, 100, 1);
+        ended(&mut c, 0);
+        assert!(begun.elapsed() >= Duration::from_millis(300), "done after {:?}, before the network had read it", begun.elapsed());
+    }
+
+    /// A thread is held up in a batch that the search gives up on meanwhile. Nothing of that batch comes back to life when it goes on: its later pieces would be
+    /// done while the place is another batch's, and counted there.
+    #[test]
+    fn a_batch_that_was_given_up_stays_so() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = cores(1);
+        LATE.store(200, Relaxed);
+        ask(&mut c, 0, 2, 1);
+        while LATE.load(Relaxed) > 0 { std::thread::sleep(Duration::from_millis(1)); }
+        assert!(!c.back(), "the thread is still at it");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(c.back());
+        assert_eq!(c.work.place[0].state.load(Relaxed), VALUED, "its lists were made after all");
     }
 }
