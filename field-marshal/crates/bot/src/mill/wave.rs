@@ -220,6 +220,11 @@ impl Went {
 /// GPUs that were opened and are not in use: opening one and making its room takes 0.3 s.
 static OPEN: std::sync::Mutex<Vec<LastGpu>> = std::sync::Mutex::new(Vec::new());
 
+/// WAVE_GOAL=N: only whether each is worth N.
+pub fn goal() -> Option<f32> {
+    std::env::var("WAVE_GOAL").ok().map(|v| v.parse().unwrap())
+}
+
 /// For each position a floor and a ceiling.
 pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
     let t0 = Instant::now();
@@ -680,11 +685,16 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
     gpu.wave_open(room, &there, depth, eps, tries);
-    // (WAVE_GOAL=N: only whether each is worth N)
-    let goal: Option<f32> = std::env::var("WAVE_GOAL").ok().map(|v| v.parse().unwrap());
+    let goal = goal();
     if let Some(g) = goal {
         gpu.wave_goal(g);
     }
+    // (WAVE_WINDOW=N: so many positions at a time, the next when one is done, each for `most` waves)
+    let window: u32 = std::env::var("WAVE_WINDOW").map_or(0, |v| v.parse().unwrap());
+    if window > 0 {
+        gpu.wave_window(window, most);
+    }
+    let most = if window > 0 { most * (all.len() as u32).div_ceil(window) + 100 } else { most };
     let near = eps * (1.0 + 0.8 * (depth as f32 - 2.0));
     gpu.wave_begin_from(hints.of);
     // (any position of that map and those rules, seen from the same seat)
@@ -773,8 +783,12 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         }
         if !first {
             let (idle, done) = gpu.wave_idle();
-            if done || went.told.waves >= most || idle >= 5 && lacks.is_empty() && new_lacks.is_empty() && back.is_empty() && !more {
+            let stuck = idle >= 5 && lacks.is_empty() && new_lacks.is_empty() && back.is_empty() && !more;
+            if done || went.told.waves >= most || stuck && window == 0 {
                 break;
+            }
+            if stuck {
+                gpu.wave_give_up();
             }
         }
         first = false;

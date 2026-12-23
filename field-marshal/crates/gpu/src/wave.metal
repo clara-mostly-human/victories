@@ -194,6 +194,7 @@ struct WvHead {
     uint fresh;             // `heap` before `wave_lift`: plans from there on are being written in it (`fl_seen`)
     uint only;              // 1: of the first positions no more is asked than whether they are worth `goal`
     float goal;
+    uint window, patience;  // so many of the first positions at a time, each for so many waves at the most (0: all, for as long as it goes)
     atomic_uint guesses;    // places for guesses: given out, and in all
     uint gmax;
     uint eager;             // 1: lists are asked for when a position is made
@@ -434,7 +435,7 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
     }
     if (atomic_load_explicit(&h.full, memory_order_relaxed) != 0) return;
     uint n = 0;
-    for (uint i = 0; i < h.roots; i++) {
+    for (uint i = 0; i < h.roots && (h.window == 0 || n < h.window); i++) {
         const float eps = wv_eps(h, h.depth), lo = bounds[i].x, hi = bounds[i].y;
         if (hi - lo <= 2 * eps) continue;
         float a = h.only != 0 ? h.goal : asks[i].aim, b = a;
@@ -447,6 +448,7 @@ kernel void wave_reset(device WvHead& h [[buffer(26)]], device const float2* bou
             b = max(hi - 0.9f * eps, 0.5f * (lo + hi));
             a = min(b - 2 * eps, max(untried(ests[i].x) ? hi - 0.5f : ests[i].x, lo));
         }
+        if (h.patience != 0 && atomic_fetch_add_explicit(&asks[i].wave, 1, memory_order_relaxed) >= h.patience) continue;
         atomic_store_explicit(&asks[i].a, (int)(clamp(a, -FULL, FULL) * 65536), memory_order_relaxed);
         atomic_store_explicit(&asks[i].b, (int)(clamp(b, -FULL, FULL) * 65536), memory_order_relaxed);
         asked[h.depth * h.lmax + n++] = i;

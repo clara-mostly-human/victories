@@ -212,6 +212,8 @@ pub struct Windows {
     wins: Vec<GWin>,
     around: Vec<u64>,
     reach: Vec<u8>,
+    /// worlds whose window is there
+    there: Vec<bool>,
 }
 
 impl LastGpu {
@@ -225,6 +227,10 @@ impl LastGpu {
     /// The window of world `w`: `win` with its tables (`around`: none if the map has no walls),
     /// and the lines of shots, the same for every world.
     pub fn put_window(&mut self, all: &mut Windows, w: u32, mut win: GWin, around: &[u64], reach: &[u8], legs: &[u8]) {
+        all.there.resize(all.there.len().max(w as usize + 1), false);
+        if std::mem::replace(&mut all.there[w as usize], true) {
+            return;
+        }
         win.around = all.around.len() as i32;
         win.reach = all.reach.len() as i32;
         all.around.extend(around);

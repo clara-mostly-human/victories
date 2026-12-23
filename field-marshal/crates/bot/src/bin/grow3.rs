@@ -9042,7 +9042,14 @@ fn main() {
             let all = std::mem::take(&mut *gathered.lock().unwrap());
             // (--mill-lists 0: the lists as the CPU solver makes them, which takes far longer)
             let (quick, checked, lists_made) = (num("--mill-lists", 1.0) > 0.0, std::env::var("WAVE_LISTS").is_ok(), std::sync::atomic::AtomicUsize::new(0));
-            for part in all.chunks(num("--wave", 0.0) as usize) {
+            // (--wave-soon N: every batch stops after so many waves in the deepest solve, and those still open go together once more at the end, with
+            // --wave-most: a few hard ones do not keep the GPU busy)
+            let soon = num("--wave-soon", 0.0) as u32;
+            let size = num("--wave", 0.0) as usize;
+            let mut parts: std::collections::VecDeque<(Vec<_>, bool)> = all.chunks(size).map(|c| (c.to_vec(), soon > 0)).collect();
+            let mut rest = Vec::new();
+            while let Some((part, short)) = parts.pop_front() {
+                let part = &part[..];
                 let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
                 let given: Vec<marshal::mill::wave::Given> = part.iter().zip(&wins).map(|(g, win)| marshal::mill::wave::Given { e: g.3, win, s: g.1.clone(), x: g.2 }).collect();
@@ -9079,14 +9086,22 @@ fn main() {
                         std::env::set_var("WAVE_ROSY", if d > max { "7" } else { "1" });
                     }
                     let d = d.min(max);
-                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut()) {
+                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, if short && d == max { soon } else { num("--wave-most", 60.0) as u32 }, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut()) {
                         Ok((v, went)) => {
                             eprintln!("{d} ticks: {went:?}");
                             if std::env::var("VLAST_PROF").is_ok() {
                                 eprintln!("  by kernel, so far: {}", victris_gpu::last::by_kernel().iter().map(|k| format!("{} {:.1} ms {} runs", k.0, k.1, k.2)).collect::<Vec<_>>().join(", "));
                             }
                             let mut f = out.lock().unwrap();
+                            let near = num("--wave-eps", 0.004) as f32 * (1.0 + 0.8 * (d as f32 - 2.0)) + 1e-4;
                             for (g, v) in part.iter().zip(v) {
+                                if short && d == max && v[1] - v[0] > 2.0 * near && !marshal::mill::wave::goal().is_some_and(|g| v[0] >= g - near || v[1] <= g + near) {
+                                    rest.push(g.clone());
+                                    continue;
+                                }
+                                if !short && soon > 0 && d < max {
+                                    continue;
+                                }
                                 let _ = writeln!(f, "{}", json!({"g": g.0, "t": g.1.tick, "x": g.2, "d": d, "lo": v[0], "hi": v[1]}));
                             }
                         }
@@ -9095,6 +9110,9 @@ fn main() {
                             break;
                         }
                     }
+                }
+                if parts.is_empty() && !rest.is_empty() {
+                    parts.extend(std::mem::take(&mut rest).chunks(size).map(|c| (c.to_vec(), false)));
                 }
             }
         }

@@ -348,6 +348,8 @@ struct Head {
     fresh: u32,
     only: u32,
     goal: f32,
+    window: u32,
+    patience: u32,
     guesses: u32,
     gmax: u32,
     eager: u32,
@@ -796,6 +798,23 @@ impl LastGpu {
     pub fn wave_goal(&mut self, goal: f32) {
         let h = &mut self.buf_of::<Head>(0, HEAD, 1)[0];
         (h.only, h.goal) = (1, goal);
+    }
+    /// No more than `window` of the first positions at a time, and each for `patience` waves. After `wave_open`.
+    pub fn wave_window(&mut self, window: u32, patience: u32) {
+        let h = &mut self.buf_of::<Head>(0, HEAD, 1)[0];
+        (h.window, h.patience) = (window, patience);
+        for a in &mut self.buf_of::<[u32; 4]>(0, V_ASKS, h.roots as usize)[..h.roots as usize] {
+            a[2] = 0;
+        }
+    }
+    /// Nothing comes of those asked for: on with the others.
+    pub fn wave_give_up(&mut self) {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        let from = h.depth as usize * h.lmax as usize;
+        let n = h.l[h.depth as usize].asked.n as usize;
+        for i in self.buf_of::<u32>(0, V_ASKED, from + n)[from..from + n].to_vec() {
+            self.buf_of::<[u32; 4]>(0, V_ASKS, h.roots as usize)[i as usize][2] = h.patience;
+        }
     }
     pub fn wave_there(&self) -> u32 {
         self.buf_of::<Head>(0, HEAD, 1)[0].nodes
