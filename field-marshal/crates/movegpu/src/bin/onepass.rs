@@ -171,11 +171,20 @@ fn main() {
         hot_test(&m, &real, &args[i + 1], &args[i + 2]);
         return;
     }
+    // --views PREFIX: how far ahead the tables PREFIX-nobody, -ours-10 .. and -theirs-10 .. have us, read from either side, against what came
+    if let Some(f) = word("--views") {
+        views(&m, &boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")), f);
+        return;
+    }
     // --table FILE (a block, 1/512 hp): how well it goes with the real moves by the first of --forms, and how well its odds foresee
     // them; and stops
     if let Some(f) = word("--table") {
         let answer = match word("--forms").unwrap() { "habit" => Answer::Habit, x if x.starts_with("seesfor:") => Answer::SeesFor(x[8..].parse().unwrap()), x => { let v: Vec<&str> = x.split(':').collect(); Answer::Answers(v[1].parse().unwrap(), v[2].parse().unwrap()) } };
-        let (now, real) = (from_block(&m, &std::fs::read(f).unwrap()), boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")));
+        let (mut now, real) = (from_block(&m, &std::fs::read(f).unwrap()), boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")));
+        // (--even: what a place is worth for both alike: the mean of the table and of the same place seen by the other)
+        if args.iter().any(|a| a == "--even") {
+            now = even(&m, &now);
+        }
         let of = |a: u16, b: u16, wa: usize, wb: usize| { let (h, by) = m.home_of(a); now[((wa * m.n_waits() + wb) * m.homes.len() + m.homes.binary_search(&h).unwrap()) * m.tiles.len() + m.place(m.image(b, by))] };
         // (--moves TURNS OUT: what the table says of every move in the turns of a file, a json line each; a line for each with
         // [the way it goes, 0 to 2 steps x and y, a dash or not, hp])
@@ -233,6 +242,12 @@ fn main() {
         }
         if args.iter().any(|a| a == "--by-distance") {
             by_distance(&m, &real, of);
+            seen(&e, &m, &real, of);
+            return;
+        }
+        // (--shares: how often the other's real move is its best answer, by our dash and how far apart)
+        if args.iter().any(|a| a == "--shares") {
+            shares(&e, &m, &Habits::as_flat(&m, odds_at(0), 1.0), &real, of);
             return;
         }
         let ready: i32 = word("--ready").map_or(0, |x| x.parse().unwrap());
@@ -1286,7 +1301,7 @@ fn by_distance(m: &MoveMap, real: &[Board], of: impl Fn(u16, u16, usize, usize) 
         let k = if x == 0 { 0 } else if x <= 3 { 1 } else if x <= 6 { 2 } else { 3 };
         let v = of(b.tiles[0], b.tiles[1], b.waits[0], b.waits[1]);
         let s = &mut sum[k][band_of(chebyshev(m.tile(b.tiles[0]), m.tile(b.tiles[1])))];
-        for (s, x) in s.iter_mut().zip([1.0, get(v[0]) / PER_HP, v[1] / PER_HP, then.took[1], then.took[0], b.dealt[0], b.dealt[1]]) {
+        for (s, x) in s.iter_mut().zip([1.0, get(v[0]) / PER_HP, v[1] / PER_HP, then.took[0], then.took[1], b.dealt[0], b.dealt[1]]) {
             *s += x as f64;
         }
     }
@@ -1297,6 +1312,164 @@ fn by_distance(m: &MoveMap, real: &[Board], of: impl Fn(u16, u16, usize, usize) 
             println!("  {d:2} or less: {:7.0}; the table: we get {:5.1}, they {:5.1}, the difference {:+5.2}; in 12 ticks: we {:5.1}, they {:5.1}, {:+5.2}; to the end: we {:5.1}, they {:5.1}, {:+5.2}", s[0], s[1] / n, s[2] / n, (s[1] - s[2]) / n, s[3] / n, s[4] / n, (s[3] - s[4]) / n, s[5] / n, s[6] / n, (s[5] - s[6]) / n);
         }
     }
+}
+
+/// What it is worth to be seen, at the same distance and with the same dashes: by the table, and what came in the real games
+/// (seen less hidden, a turn's error by whole games).
+fn seen(e: &Engine, m: &MoveMap, real: &[Board], of: impl Fn(u16, u16, usize, usize) -> [f32; 2]) {
+    // by our dash, their dash, the band: by game, by hidden or seen, how many and the sums
+    let calm = std::env::args().any(|a| a == "--calm");
+    for who in [true, false] {
+    let mut sum = std::collections::BTreeMap::<(usize, usize, usize), std::collections::HashMap<usize, [[f64; 4]; 2]>>::new();
+    for b in real.iter().filter(|b| b.power == 0 && b.when.0 >= 60 && b.tiles[0] != b.tiles[1] && b.hp.iter().all(|h| *h >= 50.0) && b.songbird == who && (b.calm || !calm)) {
+        let Some(then) = b.soon[4] else { continue };
+        let [x, y] = b.waits.map(|w| match m.waits[w].dash { 0 => 0, 1..=6 => 1, _ => 2 });
+        let [p, q] = b.tiles.map(|t| m.tile(t));
+        let v = of(b.tiles[0], b.tiles[1], b.waits[0], b.waits[1]);
+        let to = [1.0, ((get(v[0]) - v[1]) / PER_HP) as f64, (then.took[0] - then.took[1]) as f64, (b.dealt[0] - b.dealt[1]) as f64];
+        let s = &mut sum.entry((x, y, band_of(chebyshev(p, q)))).or_default().entry(b.game).or_insert([[0.0; 4]; 2])[e.map.has_line_of_sight(p, q) as usize];
+        for (s, x) in s.iter_mut().zip(to) {
+            *s += x;
+        }
+    }
+    println!("{}: seen less hidden, by our dash (0 ready, 1: 1 to 6 ticks, 2: 7 and more), theirs, how far:", if who { "songbird" } else { "the others" });
+    for ((x, y, d), by) in &sum {
+        let mean = |leave: Option<usize>| {
+            let mut s = [[0f64; 4]; 2];
+            by.iter().filter(|(g, _)| Some(**g) != leave).for_each(|(_, v)| (0..2).for_each(|i| (0..4).for_each(|j| s[i][j] += v[i][j])));
+            ([1, 2, 3].map(|j| s[1][j] / s[1][0].max(1.0) - s[0][j] / s[0][0].max(1.0)), [s[0][0], s[1][0]])
+        };
+        let (all, n) = mean(None);
+        if n[0] < 200.0 || n[1] < 200.0 {
+            continue;
+        }
+        let mut off = [0f64; 3];
+        for g in by.keys() {
+            let x = mean(Some(*g)).0;
+            (0..3).for_each(|j| off[j] += (x[j] - all[j]).powi(2));
+        }
+        println!("  {x} {y} {:2} or less: hidden {:6} seen {:6}; the table {:+5.2}; in 12 ticks {:+5.2} (+-{:.2}); to the end {:+5.2} (+-{:.2})", [1, 2, 4, 6, 8, 12, 99][*d], n[0], n[1], all[0], all[1], off[1].sqrt(), all[2], off[2].sqrt());
+    }
+    }
+}
+
+/// How far ahead the first is, by how far apart, for the power-ups and the dashes: by its own table, by the other's, by the mean of
+/// both, and what came in 12 ticks and to the end of the game. With --against only where the other is the one of --them.
+fn views(m: &MoveMap, real: &[Board], prefix: &str) {
+    let at = |a: u16, b: u16, wa: usize, wb: usize| { let (h, by) = m.home_of(a); ((wa * m.n_waits() + wb) * m.homes.len() + m.homes.binary_search(&h).unwrap()) * m.tiles.len() + m.place(m.image(b, by)) };
+    let against = std::env::args().any(|a| a == "--against");
+    let real: Vec<&Board> = real.iter().filter(|b| b.power != 3 && (b.songbird || !against) && b.when.0 >= 60 && b.tiles[0] != b.tiles[1] && b.hp.iter().all(|h| *h >= 40.0) && b.soon[4].is_some()).collect();
+    let left = |b: &Board| if b.power == 0 { 0 } else { b.arms[b.power - 1].power + 1 };
+    let mut rows = vec![[0f64; 5]; real.len()];
+    // (between two of them by how long it lasts)
+    for (name, side, last) in std::iter::once(("nobody".to_string(), 0, 0)).chain([("ours", 1), ("theirs", 2)].into_iter().flat_map(|(n, s)| (1..=5).map(move |k| (format!("{n}-{}", 10 * k), s, 10 * k)))) {
+        let table = table_of(m, &format!("{prefix}-{name}.still"));
+        for (b, r) in real.iter().zip(&mut rows) {
+            let part = (1.0 - (left(b) - last).abs() as f64 / 10.0).max(0.0);
+            let net = |a: usize, c: usize| { let x = table[at(b.tiles[a], b.tiles[c], b.waits[a], b.waits[c])]; ((get(x[0]) - x[1]) / PER_HP) as f64 };
+            if part > 0.0 && (last == 0 || side == b.power) { r[0] += part * net(0, 1) }
+            if part > 0.0 && (last == 0 || side == 3 - b.power) { r[1] -= part * net(1, 0) }
+        }
+    }
+    for (b, r) in real.iter().zip(&mut rows) {
+        let t = b.soon[4].unwrap();
+        (r[3], r[4]) = ((t.took[0] - t.took[1]) as f64, (b.dealt[0] - b.dealt[1]) as f64);
+        r[2] = (r[0] + r[1]) / 2.0;
+    }
+    let dash = |b: &Board, x: usize| m.waits[b.waits[x]].dash;
+    let kinds: [(&str, &dyn Fn(&Board) -> bool); 8] = [
+        ("nobody powered, both dashes ready", &|b| b.power == 0 && dash(b, 0) == 0 && dash(b, 1) == 0),
+        ("our dash back in 1 to 6, theirs ready", &|b| b.power == 0 && (1..=6).contains(&dash(b, 0)) && dash(b, 1) == 0),
+        ("our dash back in 7 and more, theirs ready", &|b| b.power == 0 && dash(b, 0) > 6 && dash(b, 1) == 0),
+        ("theirs back in 1 to 6, ours ready", &|b| b.power == 0 && (1..=6).contains(&dash(b, 1)) && dash(b, 0) == 0),
+        ("theirs back in 7 and more, ours ready", &|b| b.power == 0 && dash(b, 1) > 6 && dash(b, 0) == 0),
+        ("we alone powered, 31 and more ticks left", &|b| b.power == 1 && left(b) > 30),
+        ("they alone powered, 31 and more ticks left", &|b| b.power == 2 && left(b) > 30),
+        ("we alone powered, up to 30 ticks left", &|b| b.power == 1 && left(b) <= 30),
+    ];
+    println!("how far ahead the first is by its own table, by the other's, the mean; in 12 ticks, to the end ({} positions)", real.len());
+    for (name, of) in kinds {
+        println!(" {name}:");
+        for z in 0..7 {
+            let of: Vec<(usize, &[f64; 5])> = real.iter().zip(&rows).filter(|(b, _)| of(b) && band_of(chebyshev(m.tile(b.tiles[0]), m.tile(b.tiles[1]))) == z).map(|(b, r)| (b.game, r)).collect();
+            if of.len() < 100 { continue }
+            let n = of.len() as f64;
+            let mean = |k: usize| of.iter().map(|r| r.1[k]).sum::<f64>() / n;
+            let off = |k: usize| { let a = mean(k); let mut by = std::collections::HashMap::<usize, f64>::new(); of.iter().for_each(|r| *by.entry(r.0).or_default() += r.1[k] - a); by.values().map(|x| x * x).sum::<f64>().sqrt() / n };
+            println!("   {:2} or less: {:6}; {:+6.2} {:+6.2} {:+6.2}; {:+6.2} (+-{:.2}), {:+6.2} (+-{:.2})", [1, 2, 4, 6, 8, 12, 99][z], of.len(), mean(0), mean(1), mean(2), mean(3), off(3), mean(4), off(4));
+        }
+    }
+}
+
+/// How often the other's real move is its best answer to ours by the table, and by habit else: the share that makes the real moves
+/// likeliest, and how much of the way from habit to the best answer what they really chose goes (in hp). By the other (the one of
+/// --them, everyone else), by our dash, by how far apart.
+fn shares(e: &Engine, m: &MoveMap, odds: &Habits, real: &[Board], of: impl Fn(u16, u16, usize, usize) -> [f32; 2] + Sync) {
+    let open = *m.tiles.iter().find(|t| (0..GOS).all(|g| m.may(**t, 0, g).is_some())).unwrap();
+    let can = |x: usize| m.may(open, x, 1).is_some() as usize + 2 * m.may(open, x, 9).is_some() as usize;
+    let boards: Vec<&Board> = real.iter().filter(|b| b.power == 0 && b.when.0 >= 60 && b.tiles[0] != b.tiles[1] && b.hp.iter().all(|h| *h >= 40.0)).collect();
+    // (who, our dash, their dash, how far apart, the game; how likely by habit, whether it is the best answer, the hp by habit, chosen, best)
+    let rows: Vec<_> = parallel(boards.len(), |i| {
+        let b = boards[i];
+        let ([a, t], [wa, wb]) = (b.tiles, b.waits);
+        let wa2 = m.may(a, wa, b.made[0])?;
+        let theirs: Vec<(usize, usize)> = (0..GOS).filter_map(|x| Some((x, m.may(t, wb, x)?))).collect();
+        if theirs.len() < 2 { return None }
+        let y = theirs.iter().position(|x| x.0 == b.made[1])?;
+        // (theirs by songbird's odds or by the others')
+        let q: Vec<f64> = theirs.iter().map(|x| (if b.songbird { odds.them(can(wa), m.place(a), can(wb), x.0)[m.place(t)] } else { odds.us(can(wa), m.place(a), can(wb), x.0)[m.place(t)] }) as f64).collect();
+        let all: f64 = q.iter().sum();
+        // (what it does more than by habit: comes nearer, is seen, stands, dashes; a setup of ours is on it then; what we get, they get)
+        let marks: Vec<[f64; 7]> = theirs.iter().map(|(g, w)| {
+            let (a2, b2) = m.after(a, t, b.made[0], *g);
+            let [x, y] = [a2, b2].map(|x| m.tile(x));
+            let [g2, l2] = of(a2, b2, wa2, *w);
+            [-chebyshev(x, y) as f64, e.map.has_line_of_sight(x, y) as usize as f64, (*g == 0) as usize as f64, (*g > 8) as usize as f64, (g2 < 0.0) as usize as f64, (get(g2) / PER_HP) as f64, (l2 / PER_HP) as f64]
+        }).collect();
+        let more: [f64; 7] = std::array::from_fn(|k| marks[y][k] - marks.iter().zip(&q).map(|(x, q)| x[k] * q).sum::<f64>() / all);
+        let v: Vec<f64> = theirs.iter().map(|(g, w)| { let (a2, b2) = m.after(a, t, b.made[0], *g); let [g, l] = of(a2, b2, wa2, *w); ((l - get(g)) / PER_HP) as f64 }).collect();
+        let best = v.iter().copied().fold(f64::MIN, f64::max);
+        let as_good = v.iter().filter(|x| **x > best - 0.05).count() as f64;
+        let habit = v.iter().zip(&q).map(|(v, q)| v * q).sum::<f64>() / all;
+        let dash = |w: usize| match m.waits[w].dash { 0 => 0usize, 1..=6 => 1, _ => 2 };
+        Some((b.songbird, dash(wa), dash(wb), band_of(chebyshev(m.tile(a), m.tile(t))), b.game, q[y] / all, if v[y] > best - 0.05 { 1.0 / as_good } else { 0.0 }, habit, v[y], best, more))
+    }).into_iter().flatten().collect();
+    println!("the share of best answers: the likeliest (by moves), and how far from habit to the best (by hp); what a best answer is worth over habit");
+    for who in [true, false] {
+        for x in 0..3 { for y in 0..3 {
+            println!(" {} answers, dash of the one answered {}, its own {}:", if who { "the one of --them" } else { "another" }, ["ready", "back in 1 to 6", "7 and more"][x], ["ready", "back in 1 to 6", "7 and more"][y]);
+            for z in 0..6 {
+                let of: Vec<_> = rows.iter().filter(|r| r.0 == who && r.1 == x && r.2 == y && r.3 == z).collect();
+                if of.len() < 300 { continue }
+                let like = |e: f64| of.iter().map(|r| ((1.0 - e) * r.5 + e * r.6).max(1e-9).ln()).sum::<f64>();
+                let e = (0..100).map(|k| k as f64 / 100.0).max_by(|a, b| like(*a).total_cmp(&like(*b))).unwrap();
+                let (up, down) = of.iter().fold((0.0, 0.0), |s, r| (s.0 + r.8 - r.7, s.1 + r.9 - r.7));
+                let mut by = std::collections::HashMap::<usize, f64>::new();
+                of.iter().for_each(|r| *by.entry(r.4).or_default() += (r.8 - r.7) - up / down * (r.9 - r.7));
+                let off = by.values().map(|x| x * x).sum::<f64>().sqrt() / down;
+                println!("   {:2} or less: {:6}; by moves {e:.2}; by hp {:.2} (+-{off:.2}); best over habit {:.2} hp", [1, 2, 4, 6, 8, 12, 99][z], of.len(), up / down, down / of.len() as f64);
+                let more: [f64; 7] = std::array::from_fn(|k| of.iter().map(|r| r.10[k]).sum::<f64>() / of.len() as f64);
+                println!("        more than by habit: nearer {:+.3} tiles, seen {:+.3}, stands {:+.3}, dashes {:+.3}, on a setup of the other's {:+.3}; what the other gets {:+.3}, what it gets {:+.3}", more[0], more[1], more[2], more[3], more[4], more[5], more[6]);
+            }
+        } }
+    }
+}
+
+/// A table for two that play alike: the mean of what it says for one and what it says for the other of the same places. In the form
+/// for one that picks its best move against one that answers by habit both would be ahead, each by its own table.
+fn even(m: &MoveMap, now: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let (w, homes, n) = (m.n_waits(), m.homes.len(), m.tiles.len());
+    parallel(w * w, |x| {
+        let (wa, wb) = (x / w, x % w);
+        (0..homes * n).map(|i| {
+            let (a, b) = (m.homes[i / n], m.tiles[i % n]);
+            let mine = now[(x * homes + i / n) * n + i % n];
+            let (h, by) = m.home_of(b);
+            let his = now[((wb * w + wa) * homes + m.homes.binary_search(&h).unwrap()) * n + m.place(m.image(a, by))];
+            let (g, l) = ((get(mine[0]) + his[1]) / 2.0, (mine[1] + get(his[0])) / 2.0);
+            [if mine[0] < 0.0 { -1.0 - g } else { g }, l]
+        }).collect::<Vec<_>>()
+    }).concat()
 }
 
 /// The two numbers of a table in a file (in 1/512 hp), as `MoveGpu::both` has them.
@@ -1353,7 +1526,9 @@ fn hot(m: &MoveMap, pack: &Pack, k: usize, most: usize, odds: &Habits, three: &[
         let mut ready: Vec<[f32; 2]> = nobody.iter().map(|x| plain(*x)).collect();
         // what it costs its owner's side, and brings the other, that it waits after it was used: by place and by the waits `hits` is asked with
         let mut price = vec![0f32; 2 * size];
-        let rounds: usize = std::env::args().skip_while(|a| a != "--rounds").nth(1).map_or(5, |x| x.parse().unwrap());
+        let mut last = Vec::new();
+        let rounds: usize = std::env::args().skip_while(|a| a != "--rounds").nth(1).map_or(30, |x| x.parse().unwrap());
+        let ticks: usize = std::env::args().skip_while(|a| a != "--each").nth(1).map_or(1, |x| x.parse().unwrap());
         // (the last time from the mean over how long it waits: this is what the table is)
         let mut base: Vec<[f32; 2]> = Vec::new();
         for round in 0..=rounds + 1 {
@@ -1419,9 +1594,15 @@ fn hot(m: &MoveMap, pack: &Pack, k: usize, most: usize, odds: &Habits, three: &[
                     v / PER_HP
                 }).collect::<Vec<f32>>()
             }).concat();
+            // (the mean of this time and the last: a step is made every second tick, so what comes out swings from tick to tick, and what
+            // it costs to have used it would make the swing grow)
+            let two: Vec<f32> = if round == 0 { new.clone() } else { new.iter().zip(&last).map(|(x, y)| (x + y) / 2.0).collect() };
+            last = new;
+            let new = two;
+            let moved = new.iter().zip(&price).fold((0f32, 0f64), |s, (x, y)| (s.0.max((x - y).abs()), s.1 + (x - y).abs() as f64));
             price = new;
             // how likely it is used: by its owner's place and the other's feet; for the other's number by the mean of these
-            let use_of = |i: usize, a: usize, b: usize, x: usize| if i == side { fit[(side * 6 + 3 + k) * size + (a * n + b) * w + x] } else { (0..w).map(|y| feet[1 - i][y] * fit[(side * 6 + 3 + k) * size + (b * n + a) * w + y]).sum::<f32>() };
+            let use_of = |i: usize, a: usize, b: usize, x: usize| if i == side { fit[(side * 6 + 3 + k) * size + (a * n + b) * w + x] } else { (0..w).map(|y| feet[i][y] * fit[(side * 6 + 3 + k) * size + (b * n + a) * w + y]).sum::<f32>() };
             let warm: Vec<f32> = parallel(2 * n, |z| (0..n * w).map(|i| {
                 let (q, a, b, x) = (z / n, z % n, i / w, i % w);
                 if a == b { return 0.0 }
@@ -1434,16 +1615,17 @@ fn hot(m: &MoveMap, pack: &Pack, k: usize, most: usize, odds: &Habits, three: &[
             g.shots([&|a, b, x| hits(0, a, b, x), &|a, b, x| hits(1, a, b, x)]);
             g.pass_from(&ready);
             let mean = later(&nobody);
-            for _ in 0..3 { ms += g.pass(0, Answer::SeesFor(0.35), 50, false, false, mean).unwrap() }
+            ms += g.pass(0, Answer::SeesFor(0.35), ticks, false, false, mean).unwrap();
             let [now, then] = g.both();
             if round == rounds - 1 { *COLD.write().unwrap() = Some((forms[1], [[0; 3]; 2])); once_more_by(m, pack, odds, &hits, now, then, g.best_goes(), g.answers(), 0, 15, Answer::SeesFor(0.35), mean, |_, _, _, _, _| None); *COLD.write().unwrap() = None }
             let (mut most_off, mut mean) = ([0f32; 2], [0f64; 2]);
             for (x, y) in ready.iter_mut().zip(now) {
                 let v = plain(*y);
                 for z in 0..2 { most_off[z] = most_off[z].max((v[z] - x[z]).abs() / PER_HP); mean[z] += ((v[z] - x[z]).abs() / PER_HP) as f64 }
-                *x = v;
+                // (halfway: what swings from tick to tick stands still so)
+                *x = [(x[0] + v[0]) / 2.0, (x[1] + v[1]) / 2.0];
             }
-            println!("{} {}, round {round}: ready changed by {:.2} and {:.2} hp at most, {:.4} and {:.4} on average ({ms:.0} ms on the GPU, {:.1?} in all)", ["our", "their"][side], NAMES[k], most_off[0], most_off[1], mean[0] / ready.len() as f64, mean[1] / ready.len() as f64, t.elapsed());
+            if round % 5 == 4 { println!("{} {}, round {round}: what it costs that it waits changed by {:.3} hp at most, {:.4} on average; ready changed by {:.2} and {:.2} hp at most, {:.4} and {:.4} on average ({ms:.0} ms on the GPU, {:.1?} in all)", ["our", "their"][side], NAMES[k], moved.0, moved.1 / price.len() as f64, most_off[0], most_off[1], mean[0] / ready.len() as f64, mean[1] / ready.len() as f64, t.elapsed()) }
         }
     }
 }
@@ -1473,7 +1655,15 @@ impl Hots {
         Hots { k: m.homes.len() * m.n_waits() * m.n_waits() * m.tiles.len(), of: ["gun", "push", "frost"].iter().map(|k| ["ours", "theirs"].iter().map(|s| (0..16).map_while(|c| std::fs::read(format!("{prefix}-{k}-{s}-{c}.add")).ok()).collect()).collect()).collect() }
     }
     /// what weapon `k` of `side` changes, waiting so long
+    /// (--even: the mean of it and of what the same place changes seen by the other)
     fn at(&self, m: &MoveMap, t: [u16; 2], waits: [usize; 2], k: usize, side: usize, wait: i32) -> [f32; 2] {
+        static EVEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::args().any(|a| a == "--even"));
+        let x = self.one(m, t, waits, k, side, wait);
+        if !*EVEN { return x }
+        let y = self.one(m, [t[1], t[0]], [waits[1], waits[0]], k, 1 - side, wait);
+        [(x[0] + y[1]) / 2.0, (x[1] + y[0]) / 2.0]
+    }
+    fn one(&self, m: &MoveMap, t: [u16; 2], waits: [usize; 2], k: usize, side: usize, wait: i32) -> [f32; 2] {
         let v = &self.of[k][side];
         if v.is_empty() { return [0.0; 2] }
         let f = &v[(wait.max(0) as usize).min(v.len() - 1)];
@@ -1487,10 +1677,13 @@ impl Hots {
 /// The table and what the weapons change against what came in the real games from tick 60 on: by how far apart and how long a weapon
 /// waits; then what a hp of each is worth there.
 fn hot_test(m: &MoveMap, real: &[Board], table: &str, prefix: &str) {
-    let (now, hots) = (table_of(m, table), Hots::read(m, prefix));
+    let (mut now, hots) = (table_of(m, table), Hots::read(m, prefix));
+    if std::env::args().any(|a| a == "--even") { now = even(m, &now) }
     let (w, homes, n) = (m.n_waits(), m.homes.len(), m.tiles.len());
     let of = |b: &Board| { let (h, by) = m.home_of(b.tiles[0]); let x = now[((b.waits[0] * w + b.waits[1]) * homes + m.homes.binary_search(&h).unwrap()) * n + m.place(m.image(b.tiles[1], by))]; [get(x[0]) / PER_HP, x[1] / PER_HP] };
-    let boards: Vec<&Board> = real.iter().filter(|b| b.power == 0 && b.when.0 >= 60 && b.tiles[0] != b.tiles[1] && b.hp.iter().all(|h| *h >= 50.0) && b.soon[4].is_some()).collect();
+    let calm = std::env::args().any(|a| a == "--calm");
+    let boards: Vec<&Board> = real.iter().filter(|b| b.power == 0 && b.when.0 >= 60 && b.tiles[0] != b.tiles[1] && b.hp.iter().all(|h| *h >= 50.0) && b.soon[4].is_some() && (b.calm || !calm)).collect();
+    // (--calm: only with nothing in the air: what was thrown before hits as well)
     // (the difference: the table's, what each weapon of both adds, in 12 ticks, to the end)
     let rows: Vec<(usize, usize, [f64; 9])> = boards.iter().map(|b| {
         let v = of(b);
