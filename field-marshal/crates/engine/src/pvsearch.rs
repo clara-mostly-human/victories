@@ -16,6 +16,7 @@ use crate::rules::AttackKind;
 use crate::state::{FState, State};
 use crate::movemap::GOS;
 use crate::observe::can_see;
+use crate::padrace::PadRaces;
 use crate::setupbook::{Book, On};
 use crate::stayout::{go_of, Gos};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
@@ -106,41 +107,48 @@ struct Aims {
     tactics: Option<Tactics>,
 }
 
-/// Winning setups inside the search, in every position of the tree where the two see each other.
+/// What the network's value misses, put right in every position of the tree: winning setups that are on where the
+/// two see each other, and health pads that one side is surely first at.
 #[derive(Clone, Copy)]
 pub struct Tactics {
-    pub book: &'static Book,
+    pub book: Option<&'static Book>,
     /// What an hp a setup wins adds to the network's value for the side it is on for (and one of the
     /// other's takes off), before the `tanh`: the network does not know them. 0: nothing.
     pub value: f32,
     /// The share of a fighter's turn weights that goes to the turns of the setup that is on for it,
     /// so that lines try it. 0: only the network's own.
     pub share: f32,
+    /// The races to the health pads, and what an hp of the heal adds for the side that is surely first there
+    /// (as much of it as that side is missing), before the `tanh`.
+    pub heals: Option<&'static PadRaces>,
+    pub heal: f32,
 }
 
 impl std::fmt::Debug for Tactics {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{} setups, value {}, share {}", self.book.lines, self.value, self.share)
+        write!(f, "{} setups, value {}, share {}, heal {}", self.book.map_or(0, |b| b.lines), self.value, self.share, self.heal)
     }
 }
 
 impl Tactics {
     /// The setup that is on for fighter `f`, if the two see each other.
     fn on(&self, e: &Engine, s: &State, f: usize) -> Option<On<'static>> {
-        self.book.on(s, f).filter(|_| can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos))
+        self.book?.on(s, f).filter(|_| can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos))
     }
 
     /// What the setups that are on add to the network's value for fighter 0, before the `tanh`.
     fn adds(&self, e: &Engine, s: &State) -> f32 {
         let hp = |f: usize| self.on(e, s, f).map_or(0.0, |t| t.entry.net);
-        if self.value != 0.0 { (hp(0) - hp(1)) * self.value } else { 0.0 }
+        let setups = if self.value != 0.0 { (hp(0) - hp(1)) * self.value } else { 0.0 };
+        let heals = self.heals.map_or(0.0, |r| r.heals(e, s));
+        setups + heals * self.heal
     }
 
     /// Gives the setup's turns their share of `list`, and puts those in that are not there.
     fn offered(&self, e: &Engine, s: &State, f: usize, list: &mut Vec<Act>) {
         let Some(on) = (self.share > 0.0).then(|| self.on(e, s, f)).flatten() else { return };
         list.iter_mut().for_each(|a| a.prior *= 1.0 - self.share);
-        for (odds, t) in self.book.turns(&on) {
+        for (odds, t) in self.book.map_or(Vec::new(), |b| b.turns(&on)) {
             let Some(act) = Act::new(&t, odds * self.share) else { continue };
             match list.iter_mut().find(|a| a.code == act.code) {
                 Some(a) => a.prior += act.prior,

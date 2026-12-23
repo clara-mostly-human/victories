@@ -3,7 +3,7 @@
 
 use crate::geom::chebyshev;
 use crate::map::PadKind;
-use crate::movemap::races::Race;
+use crate::movemap::races::walks;
 use crate::movemap::{wait_of, Layer, MoveMap};
 use crate::state::State;
 use crate::step::zone_radius_at;
@@ -47,7 +47,12 @@ impl PadRaces {
                 None => {
                     pads.push((n, at.len(), false));
                     at.push(p.pos);
-                    sure.push(Race::new(&m, p.pos, BEFORE, AHEAD).sure);
+                    // (as `Race::new`, without the sets that only its own questions need)
+                    let mut first = m.none();
+                    walks(&m, p.pos, None, None, 1, AHEAD).iter().skip(1).for_each(|k| first.join(&k[0]));
+                    let mut all = vec![first];
+                    (0..BEFORE).for_each(|r| all.push(m.back(None, None, &all[r])));
+                    sure.push(all);
                 }
             }
         }
@@ -82,5 +87,65 @@ impl PadRaces {
             out.push(Standing { pad, left, sure });
         }
         Some(out)
+    }
+
+    /// The hp that fighter 0 is surely first to get from these pads, less what fighter 1 is: as much of a heal as it
+    /// is missing now. 0 where a fighter's feet are not on the map.
+    pub fn heals(&self, e: &Engine, s: &State) -> f32 {
+        let Some(amount) = e.rules.pickups.as_ref().and_then(|p| p.health).map(|h| h.amount) else { return 0.0 };
+        let missing = s.fighters.map(|f| (e.rules.max_hp - f.hp).clamp(0, amount) as f32);
+        if missing == [0.0; 2] {
+            return 0.0;
+        }
+        // (one heal at most for what is missing now)
+        let mut hp = [0.0f32; 2];
+        for f in self.standings(e, s).iter().flatten().filter_map(|t| t.sure) {
+            hp[f] = missing[f];
+        }
+        hp[0] - hp[1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movemap::races::Race;
+    use crate::movemap::{position, Wait};
+
+    const READY: Wait = Wait { step: 0, dash: 0, held: 0 };
+
+    #[test]
+    fn a_pad_is_sure_for_the_same_side_as_in_the_race_and_turned_with_the_map() {
+        let e = Engine::shipped("columns-21");
+        let r = PadRaces::new(&e, PadKind::Health);
+        let pads: Vec<usize> = (0..e.map.pads.len()).filter(|n| e.map.pads[*n].kind == PadKind::Health).collect();
+        let race = Race::new(&r.m, e.map.pads[pads[0]].pos, BEFORE, AHEAD);
+        let ready = r.m.waits.iter().position(|w| *w == READY).unwrap();
+        let turned = |p: [i32; 2]| [p[0], e.map.h - 1 - p[1]];
+        let mut found = [0; 3];
+        for (n, &a) in r.m.tiles.iter().enumerate() {
+            for &b in r.m.tiles.iter().skip(n % 5).step_by(7).filter(|b| **b != a) {
+                let left = (n + b as usize) % (BEFORE + 1);
+                let (pa, pb) = (r.m.tile(a), r.m.tile(b));
+                let mut s = position(&e, [pa, pb], [READY; 2]);
+                let mut other = position(&e, [turned(pb), turned(pa)], [READY; 2]);
+                for (s, pad) in [(&mut s, pads[0]), (&mut other, pads[1])] {
+                    s.pads.iter_mut().for_each(|p| *p = crate::state::Pad { available: false, respawn_tick: s.tick + 100 });
+                    s.pads[pad] = crate::state::Pad { available: left == 0, respawn_tick: s.tick + left as i32 };
+                    s.fighters.iter_mut().for_each(|f| f.hp -= 50);
+                }
+                let sure = match (r.m.has(&race.sure[left], a, b, ready, ready), r.m.has(&race.sure[left], b, a, ready, ready)) {
+                    (true, _) => Some(0),
+                    (_, true) => Some(1),
+                    _ => None,
+                };
+                assert_eq!(r.standings(&e, &s).unwrap(), [Standing { pad: pads[0], left, sure }]);
+                assert_eq!(r.standings(&e, &other).unwrap(), [Standing { pad: pads[1], left, sure: sure.map(|f| 1 - f) }]);
+                let heal = e.rules.pickups.as_ref().unwrap().health.unwrap().amount as f32;
+                assert_eq!(r.heals(&e, &s), sure.map_or(0.0, |f| if f == 0 { heal } else { -heal }));
+                found[sure.map_or(2, |f| f)] += 1;
+            }
+        }
+        assert!(found.iter().all(|n| *n > 500), "{found:?}");
     }
 }

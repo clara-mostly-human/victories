@@ -283,6 +283,24 @@ impl MoveMap {
         }
     }
 
+    /// The tiles a move can end on, whoever is in its way: where it leads alone, and every tile it can be stopped on.
+    pub fn stops(&self, t: u16, go: usize) -> impl Iterator<Item = u16> + '_ {
+        let end = self.solo[self.place[t as usize] as usize][go].unwrap_or(t);
+        let (a, b) = (self.tile(t), self.tile(end));
+        let (dx, dy) = ((b[0] - a[0]).signum(), (b[1] - a[1]).signum());
+        (0..=chebyshev(a, b)).map(move |k| self.tile_at([a[0] + dx * k, a[1] + dy * k]))
+    }
+
+    /// Where a move leads with nobody in the way.
+    pub fn alone(&self, t: u16, go: usize) -> u16 {
+        self.solo[self.place[t as usize] as usize][go].unwrap_or(t)
+    }
+
+    /// The place of a floor tile in `tiles`.
+    pub fn place(&self, t: u16) -> usize {
+        self.place[t as usize] as usize
+    }
+
     // ---------------------------------------------------------------- how many
 
     /// Placements of the two fighters on two different tiles: all, mirror images once, and with
