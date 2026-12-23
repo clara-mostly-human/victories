@@ -33,5 +33,7 @@ Frost (a frost hits 6 ticks after the throw, so the 3-tick setups can't hold one
 `frost_windows.py`: how often a side can throw at someone whose dash is gone for 7+ ticks, throws and hits; `frost_after.py`: the hp 7 and 15 ticks later.
 `frost_kinds.py MAP LETTER N`: every kind of such a turn in the real games (placement, how the other is held, both steps), most frequent first, one real turn
 of each as solver jobs, 7 ticks, with the frost ready (F) and not (N). `frost_file.py MAP KINDS OUT ANSWERS..` writes the file: F less N is what the frost adds.
+`frost_again.py MAP LETTER FIRST-NUMBER ANSWERS..`: the turns that ran out of time as new jobs, 900 s each. `frost_fit.py`: a formula fitted to the finished
+file, for turns that are not in it, with examples to check another program's reading of it.
 `frost_worth.py`: the same difference by the state of the other's dash. `frost_follow.py`, `frost_follow_read.py`: the turns after a real throw, exact, with
 the frost on the ground: on which turn its worth is given away.
