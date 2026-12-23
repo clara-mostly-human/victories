@@ -1,10 +1,12 @@
 //! Does a search on a chip choose as well as the same search one line after the other on the processor? The same positions for all, early and late in games, with
 //! trees that go on for some ticks as in a match, and the choices held against a deep search on the processor with code of its own (`pvsearch::Search`).
 //!   compare games NETS MAP FIRST GAMES LINES > GAMES.txt        whole games of that search with itself, LINES a move; each is one fighter's knowledge (`State::since`)
-//!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them
+//!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them,
+//!                                                               or only those whose numbers are in COMPARE_ONLY="3 17 20"
 //! WAY: `s330000` the processor, one line after the other, so many new lines a tick; `j2000000` the same with a new tree at the last tick, the judge; `g600000` the GPU as the live bots have it (2 batches out, 2,048 lines waiting);
 //!      `e330000` the Neural Engine with five threads that make its batches (4 batches out, 2,048 waiting, up to 8 lines as one; models in the folder COMPARE_MODELS); `@450` in place of
 //!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept,
+//!      `q1` a new tree at the last tick, as `j`;
 //!      `f512` positions that a batch waits for, `i1` pairs worked out ahead for each position, `r800` thousand positions in a store.
 //!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
 //!      hundredths (10); `v24` times in a search each tells the others what it knows near the root (0); `h1` the last of them with the Neural Engine.
@@ -184,14 +186,15 @@ fn main() {
         // (the chips' stores as large as the live bots')
         side(&e, &net, w, if w.starts_with(['s', 'j']) { (lines * (TICKS + 1)).max(800_000) } else { 800_000 })
     }).collect();
-    for (i, &(last, g)) in all.iter().enumerate().skip(n(4)).step_by(step).take(n(5)) {
+    let only: Option<Vec<usize>> = std::env::var("COMPARE_ONLY").ok().map(|v| v.split_whitespace().map(|k| k.parse().expect("COMPARE_ONLY: numbers")).collect());
+    for (i, &(last, g)) in all.iter().enumerate().filter(|p| only.as_ref().is_none_or(|o| o.contains(&p.0))).skip(n(4)).step_by(step).take(n(5)) {
         let states = &games[g].states;
         let s = &states[last];
         let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
         println!("PLACE {i} {} {} {} {} {}", games[g].number, s.tick, s.since.who, if sees { "seen" } else { "hidden" }, states.len());
         for (w, side) in ways.iter().zip(&mut sides) {
             let mut before = None;
-            for t in if w.starts_with('j') { last } else { last + 1 - TICKS }..=last {
+            for t in if w.starts_with('j') || set(w, 'q', 0) > 0 { last } else { last + 1 - TICKS }..=last {
                 let s = &states[t];
                 let begun = Instant::now();
                 if !can_act(s) {
