@@ -603,10 +603,11 @@ impl<'a> Unseen<'a> {
         let t = self.t;
         let at = t.m.place(t.m.tile_at(v.me.pos));
         // (what a pad is doing is told when it is in sight and runs on from there)
-        let gone = (v.tick - self.tick).max(1);
-        if self.tick == i32::MIN {
-            let first = t.e.new_match(0);
-            self.pads = (0..t.e.map.pads.len()).map(|p| Facts::pad_clock(&first, p) as i32).collect();
+        let first = self.tick == i32::MIN;
+        let gone = if first { 1 } else { (v.tick - self.tick).max(1) };
+        if first {
+            let start = t.e.new_match(0);
+            self.pads = (0..t.e.map.pads.len()).map(|p| Facts::pad_clock(&start, p) as i32).collect();
             let start = t.e.map.spawns.iter().find(|p| v.tick == 0 && **p != v.me.pos);
             self.them = start.map_or(t.anywhere(at), |p| t.at(*p, 0));
             self.us = t.at(v.me.pos, 0);
