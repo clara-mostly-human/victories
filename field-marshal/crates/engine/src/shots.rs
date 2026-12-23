@@ -44,7 +44,7 @@ impl Crossing<'_> {
     }
 
     fn one(&self, tile: usize) -> Places {
-        Places::one(tile, self.m.tiles.len() * self.m.n_waits())
+        Places::one(tile, self.m.n_waits(), self.m.tiles.len() * self.m.n_waits())
     }
 
     /// How likely it is hit. `first`: the odds of its move of this very turn, if known better than by `odds`.
@@ -72,7 +72,8 @@ impl Crossing<'_> {
                     _ => odds[(can * GOS + g) * n + b],
                 };
                 let to = self.to[g][b];
-                let h = if danger.contains(&to) { 1.0 } else { next.map_or(0.0, |x| then.get(x.at[to as usize * w + wb2] as usize).copied().unwrap_or(0.0)) };
+                // (nothing hits a fighter in the turn it dashes)
+                let h = if danger.contains(&to) && g < 9 { 1.0 } else { next.map_or(0.0, |x| then.get(x.at[to as usize * w + wb2] as usize).copied().unwrap_or(0.0)) };
                 let p = p * (eps * h + 1.0 - h);
                 (hit, all) = (hit + p * h, all + p);
             }
@@ -111,7 +112,7 @@ impl Crossing<'_> {
         likely.dedup();
         match e.rules.attacks[attack].kind {
             AttackKind::Projectile { .. } => {
-                let mut dirs: Vec<P> = likely.iter().map(|t| [t[0] - from[0], t[1] - from[1]]).map(|d| { let g = gcd(d[0].abs(), d[1].abs()); [d[0] / g, d[1] / g] }).collect();
+                let mut dirs: Vec<P> = likely.iter().map(|t| [t[0] - from[0], t[1] - from[1]]).map(shortest).collect();
                 dirs.sort_unstable();
                 dirs.dedup();
                 dirs.into_iter().map(|d| (add(from, d), self.flies(e, attack, from, d))).collect()
@@ -123,6 +124,12 @@ impl Crossing<'_> {
             AttackKind::Burst { .. } => Vec::new(),
         }
     }
+}
+
+/// The same direction in the smallest whole numbers.
+pub fn shortest(d: P) -> P {
+    let g = gcd(d[0].abs(), d[1].abs());
+    [d[0] / g, d[1] / g]
 }
 
 fn gcd(a: i32, b: i32) -> i32 {

@@ -241,6 +241,24 @@ impl Pack {
         })
     }
 
+    /// The setups of a pair of tiles, their places in the pack, the one that wins most first.
+    pub fn of_pair(&self, pair: usize) -> std::ops::Range<usize> {
+        self.starts[pair] as usize..self.starts[pair + 1] as usize
+    }
+
+    /// Is a setup on as far as `query` goes?
+    #[inline]
+    pub fn fits(&self, place: usize, query: u64) -> bool {
+        fits(query, self.asks[place])
+    }
+
+    /// The most our feet may wait for it (blocked, step, dash; 15: any) and the least theirs have to.
+    #[inline]
+    pub fn asks_of_feet(&self, place: usize) -> [[u8; 3]; 2] {
+        let field = |k: u32| (self.asks[place] >> (4 * k) & 15) as u8;
+        [[field(0), field(1), field(2)], [15 - field(6), 15 - field(7), 15 - field(8)]]
+    }
+
     /// Every pair of tiles there are setups for (counted row by row), and which list each has.
     pub fn places(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         let n = (self.w * self.h) as usize;

@@ -22,6 +22,9 @@ use crate::setuppack::{query, Hot, Pack};
 use crate::state::State;
 use crate::Engine;
 
+#[path = "onepass.rs"]
+pub mod onepass;
+
 /// What a tick more on the way leaves of a setup's worth.
 pub const FADE: f32 = 0.98;
 /// In place of a move: a setup is on, start it; or a pad is taken.
@@ -391,6 +394,11 @@ impl<'a> Crossing<'a> {
         self.near[a].iter().filter(move |x| far > 0 && chebyshev(at, self.m.tile(self.m.tiles[x.0 as usize])) <= far).map(|x| (x.0 as usize, &*x.1))
     }
 
+    /// Where a move from `from` ends with nobody in the way.
+    pub fn landing(&self, go: usize, from: crate::geom::P) -> crate::geom::P {
+        self.m.tile(self.m.alone(self.m.tile_at(from), go))
+    }
+
     /// Where the seeker is taken to be after its move by the odds of the other's.
     fn seen(&self, a: usize, b: usize, go: usize) -> usize {
         let to = self.to[go][a] as usize;
@@ -441,9 +449,9 @@ pub(crate) struct Places {
 
 impl Places {
     /// Just this one, with no wait.
-    pub(crate) fn one(tile: usize, all: usize) -> Places {
+    pub(crate) fn one(tile: usize, waits: usize, all: usize) -> Places {
         let mut at = vec![NONE; all];
-        at[tile * (all / 411)] = 0;
+        at[tile * waits] = 0;
         Places { list: vec![(tile as u16, 0)], at }
     }
 }
