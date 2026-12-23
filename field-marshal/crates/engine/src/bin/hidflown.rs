@@ -1,4 +1,4 @@
-//! hidflown LIST DIR: what hits a fighter in a turn that began with neither seeing the other. A line for each such hit of a shot or blast: game, the name of who is
+//! hidflown LIST DIR [MAP]: (columns-21) what hits a fighter in a turn that began with neither seeing the other. A line for each such hit of a shot or blast: game, the name of who is
 //! hit, tick, turns out of sight, what (shot, blast), hp, turns since it was fired, whether the one it hits saw it being fired, for how many turns it had it
 //! in sight or had seen it before while a move still led out, and whether it made one that did not in the last of these.
 //! What happens beside that (pushes, slams) gets a line with "other".
@@ -24,7 +24,7 @@ struct Flown {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let base = Engine::shipped("columns-21");
+    let base = Engine::shipped(args.get(2).map_or("columns-21", |m| m));
     let facts = Facts::of_feet(&base);
     for id in std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').next().unwrap()) {
         let Some(r) = std::fs::read_to_string(format!("{}/{id}.jsonl", args[1])).ok().and_then(|t| parse_replay(&t).ok()) else { continue };

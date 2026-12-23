@@ -221,6 +221,26 @@ What is known of it, columns, the scouts' network of generation 160 at 800 lines
   against songbird (473 games, +-0.10), 0.91 against the other bots of the ladder (464 games, +-0.12). That is not yet what the rule saves: the ladder says that.
 - on 32 real games against songbird it changes about 14 turns a game and takes 4 ms a turn out of sight, 33 at the most.
 
+**On pillars too: `isolation-open-steps-pillars.json`**, the same line in the section of pillars-21 as well. Two more files in the same folder (174 MB):
+
+- `pillars-12hp.pack`: sha256 `f05053584e8f12b58c1f9248255ecdf92dc037a175223cfe3085787d62051995`
+- `pillars-5hp-dec23b.pack`: sha256 `1c02f3e72916c30f0701c5cf22d93595ecab8b197c2a7a956ad4564bb35083f7`
+
+What is known of it on pillars, generation 140 at 800 lines: 85-100-15 in the first 200 games (above). Then only the turns it changes, played on both ways (737 stretches out
+of sight, `hidroll --changed`): 2.9 hp ahead after 10 ticks (1.8 to 3.9), 1.7 after 20 (0.4 to 3.0), 1.1 after 40 (-0.5 to 2.7). Where it gives up something at a pad it is ahead too.
+The whole 440 games: 206-202-32 (50.5% +-4.5).
+
+**From the pull request of `unseen_open`'s rule beside the search on, with the same playbooks and lists.** Not on pillars before its games are in: against the same bot without
+the rule the new price stands at 39-16-5 on columns and 24-32-4 on pillars (Dec 23).
+
+- The rule's work runs beside the search. After the search it takes under 0.1 ms; before, it took 5 to 20 ms more than the move had, now and then 70. What isn't there 5 ms
+  after the move's time is left out. It gives the same choice (2,494 hidden moves of games on both maps).
+- The price of shots from out of sight is that of songbird's real aims (`Tables::aimed` in `crates/engine/src/unseen.rs`). A shot of its was on us 2.5 times as often as said on
+  pillars, 2 times on columns: it takes the best aim far more strictly than was taken for likely, and in about one of five shots goes by where we really are. Fitted on half of 12,000
+  shots, on the other half it says 0.06 of the 0.09 that are on us on pillars and 0.08 of 0.08 on columns (before: 0.03 and 0.04).
+- On the turns really made against songbird (17,783 on pillars, 24,366 on columns, `hidbot --claims`) the new price tells better than the old one what the next 3, 5 and 8 turns take, on both maps.
+- What it takes of a setup it has on us is as said on pillars too (1,500 games): 1.08 of each hp when it sees us, 0.56 when it doesn't, 0.41 with our step slowed.
+
 **Way back:** `isolation-open.json`.
 
 ## One bot on a whole Mac (`air-trees.json`)

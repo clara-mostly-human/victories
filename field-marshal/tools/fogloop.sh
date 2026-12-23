@@ -125,7 +125,7 @@ step() {
 #   live     as the bot plays on the ladder
 book() {
   kind=$1; dir=$2; lines=$3; wander=${4:-0}; seed=${5:-1}; roam=${6:-0}; wide=${7:-0}
-  live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_weigh": 0.0, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"]'
+  live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"]'
   if [ $kind = learner ]; then
     own='"tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true'
     [ -s "$D/learner" ] && own=$(head -1 "$D/learner")
