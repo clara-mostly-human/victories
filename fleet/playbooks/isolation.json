@@ -52,17 +52,19 @@
         "tree_pv_open": true,
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
-        "tree_pv_unseen_frost": true
+        "tree_pv_unseen_frost": true,
+        "tree_pv_unseen_lanes": true
       },
       "pillars-21": {
         "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c200-p140",
         "tree_pv_open": true,
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
-        "tree_pv_unseen_frost": true
+        "tree_pv_unseen_frost": true,
+        "tree_pv_unseen_lanes": true
       }
     }
   },
   "opponents": {},
-  "_note": "shock-trooper v19's playbook (columns and pillars with the networks of the isolation self-play, each side taught from its own view only) with generation 200 on columns in place of 160 and frost at an opponent out of sight (tree_pv_unseen_frost) on columns and pillars, which v19's program passes over. Networks, checks and the way back: isolation.md beside this file."
+  "_note": "spy-master v15's playbook (columns 200 and pillars 140 of the isolation self-play, each side taught from its own view only) with one more setting on both maps: shots into the lanes an opponent out of sight can step into (tree_pv_unseen_lanes), which v15's program passes over. Networks, checks and the way back: isolation.md beside this file."
 }
