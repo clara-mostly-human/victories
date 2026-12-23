@@ -444,6 +444,8 @@ pub struct Playbook {
     /// In the search whoever sees a shot that would hit it where it stands gets out of its way when a step or dash can, for either fighter
     /// (`PvConfig::dodge`). Without it the network's shares leave many such hits standing, and the search counts on more of them than come.
     pub tree_pv_dodge: bool,
+    /// With `tree_pv_dodge`: nor does it step or dash into the line of a shot it sees, where it could not get out again in time (`PvConfig::dodge_into`).
+    pub tree_pv_dodge_into: bool,
     /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an
     /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
     /// forget them: the next guess starts again from where the opponent was last seen.
@@ -796,6 +798,7 @@ impl Default for Playbook {
             tree_pv_frost_reach: false,
             tree_pv_whole_list: false,
             tree_pv_dodge: false,
+            tree_pv_dodge_into: false,
             tree_pv_carry: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
@@ -1163,6 +1166,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_dodge").and_then(Value::as_bool) {
             p.tree_pv_dodge = x;
+        }
+        if let Some(x) = v.get("tree_pv_dodge_into").and_then(Value::as_bool) {
+            p.tree_pv_dodge_into = x;
         }
         if let Some(x) = v.get("tree_pv_unseen_odds").and_then(Value::as_u64) {
             p.tree_pv_unseen_odds = x as u32;
@@ -2504,7 +2510,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let mut done = 0u32;
                 for (j, root) in starts.iter().enumerate() {
                     let until = begun + deadline.saturating_sub(begun) * (j as u64 + 1) / n as u64;
-                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
+                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
                     search.root_known = pv_known(t, pb, &s);
                     pv_model(&mut search, pb, &e.map.name, me);
                     let mut mine = 0u32;
@@ -2544,7 +2550,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() };
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -3824,7 +3830,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         _ => {
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
-                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() });
+                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() });
                     pv_model(&mut search, pb, &e.map.name, me);
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
@@ -3967,7 +3973,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() };
+        let config = PvConfig { lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
@@ -4162,7 +4168,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         Some(b) => (b.net(), pb.tree_pv_gpu_nodes),
         None => (net, pb.tree_pv_nodes),
     };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
     pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;

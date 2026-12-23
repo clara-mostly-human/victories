@@ -53,6 +53,9 @@ pub struct PvConfig {
     /// get it out of the way (`ways_out`), if there are any. `even` of the shares stays spread over all its turns, so that a hit may still be
     /// taken where it pays.
     pub dodge: bool,
+    /// With `dodge`: who sees a shot that would miss it where it stands doesn't step or dash into its line either, where it could not get out again in time
+    /// (`ways_past`). Without it nearly half of the hits that `dodge` leaves in the lines of the search begin that way.
+    pub dodge_into: bool,
     /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`lines_of_fire`):
     /// the ones that hit for most of the moves the search expects of the other. 0: none.
     pub rays: usize,
@@ -98,7 +101,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, dodge: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, dodge: false, dodge_into: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false }
     }
 }
 
@@ -613,11 +616,11 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
     });
     let bit = |on: bool, b: u8| if on { b } else { 0 };
-    let more = bit(cfg.reach, crate::pvnet::REACH) + bit(cfg.whole, crate::pvnet::WHOLE) + bit(cfg.dodge, crate::pvnet::DODGE);
+    let more = bit(cfg.reach, crate::pvnet::REACH) + bit(cfg.whole, crate::pvnet::WHOLE) + bit(cfg.dodge, crate::pvnet::DODGE) + bit(cfg.dodge && cfg.dodge_into, crate::pvnet::INTO);
     Aims { tiles, corner: cfg.corner.map(|c| c + more) }
 }
 
-/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach`, `whole` and `dodge`.
+/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach`, `whole`, `dodge` and `dodge_into`.
 pub fn aims_of(cfg: &PvConfig, root: &State) -> ([Aim; 2], [u8; 2]) {
     let a = aims(cfg, root);
     (a.tiles, a.corner)
@@ -665,7 +668,7 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
             a.prior = (a.prior - top).exp();
             total += a.prior;
         }
-        if let Some(out) = if aim.corner[f] & crate::pvnet::DODGE != 0 { ways_out(e, s, f) } else { None } {
+        if let Some(out) = if aim.corner[f] & crate::pvnet::DODGE != 0 { ways_past(e, s, f, aim.corner[f] & crate::pvnet::INTO != 0) } else { None } {
             let saved: f32 = list.iter().filter(|a| out[feet(&a.turn())]).map(|a| a.prior).sum();
             if saved > 1e-6 * total {
                 list.iter_mut().filter(|a| !out[feet(&a.turn())]).for_each(|a| a.prior = 0.0);
@@ -694,6 +697,12 @@ pub fn feet(t: &RawTurn) -> usize {
 /// the other standing: with that alone, or with one step or one dash more as soon as it is ready. None: no such shot would hit it where it stands, or
 /// nothing it can do gets it out.
 pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
+    ways_past(e, s, f, false)
+}
+
+/// `ways_out`, and with `into` (`PvConfig::dodge_into`) also where no such shot would hit it as it stands: the ways that are not among them then are those
+/// that take it into the line of a shot it sees, too late to leave it again. None: all of them get it past.
+pub fn ways_past(e: &Engine, s: &State, f: usize, into: bool) -> Option<[bool; 17]> {
     const DEEP: usize = 9;
     let (rules, map, me) = (&e.rules, &e.map, &s.fighters[f]);
     if s.n_projectiles == 0 || me.state != FState::Idle || me.invulnerable {
@@ -715,7 +724,7 @@ pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
             }
         }
     }
-    if !crossed.iter().any(|c| c.1 == me.pos) {
+    if crossed.is_empty() || !into && !crossed.iter().any(|c| c.1 == me.pos) {
         return None;
     }
     // is a fighter on `at` from tick `a` to before tick `b` missed?
@@ -759,7 +768,7 @@ pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
             out[0]
         };
     }
-    out.contains(&true).then_some(out)
+    (out.contains(&true) && !(into && out == [true; 17])).then_some(out)
 }
 
 /// `PvConfig::frosts`: copies of fighter `x`'s most searched frost throws at the other's tile, thrown at the eight tiles around it, so that the

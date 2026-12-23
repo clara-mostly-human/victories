@@ -1075,11 +1075,11 @@ inline int flies(thread const World& c, thread uint& a, thread uint& b, thread i
     return n;
 }
 // `PvConfig::dodge` (pvsearch.rs `ways_out`). First the tiles round fighter `x` that the other's shots in its sight cross in the next `DEEP` ticks,
-// the other standing: a bit a tick in `at`. False: none of them would hit it where it stands (then `at` is not filled in).
+// the other standing: a bit a tick in `at`. False: none of them would hit it where it stands (then `at` is not filled in); `into`: none crosses a tile round it.
 #define DEEP 9
 #define ROUND 7  /* a dash after a dash, and one to spare */
 #define ROUNDS ((2 * ROUND + 1) * (2 * ROUND + 1))
-inline bool crossed(thread const World& c, device const GPos& s, thread const GF& f, int x, thread ushort* at) {
+inline bool crossed(thread const World& c, device const GPos& s, thread const GF& f, int x, bool into, thread ushort* at) {
     int tx[SWT], ty[SWT];
     bool hit = false;
     if (f.st != ST_IDLE) return false;
@@ -1093,7 +1093,7 @@ inline bool crossed(thread const World& c, device const GPos& s, thread const GF
                 int n = flies(c, a, b, tx, ty, on);
                 for (int i = 0; i < n; i++) {
                     int dx = tx[i] - f.px, dy = ty[i] - f.py;
-                    if (pass == 0) hit = hit || (dx == 0 && dy == 0);
+                    if (pass == 0) hit = hit || (dx == 0 && dy == 0) || (into && iabs_(dx) <= ROUND && iabs_(dy) <= ROUND);
                     else if (iabs_(dx) <= ROUND && iabs_(dy) <= ROUND) at[(dy + ROUND) * (2 * ROUND + 1) + dx + ROUND] |= (ushort)(1 << k);
                 }
             }
@@ -1138,14 +1138,14 @@ inline bool gets_out(thread const World& c, thread const GF& f, thread const GF&
 
 // the network's shares of the turns `code[0..n]` (`even` of them spread evenly), and the turns put in order of their share,
 // the largest first (turns with the same share stay in the engine's order). `out`: a bit for each way of moving that gets it past the shots it sees, if that is asked for
-// and one would hit it (`ways_out`), else 0
+// and one would hit it (`ways_out`), or with bit 32 it could step into the line of one (`ways_past`), else 0
 inline uint ways_out(thread const World& c, device const GPos& s, int x, constant GAims& aim) {
     ushort at[ROUNDS];
     GF f = s.f[x], o = s.f[1 - x];
     uint out = 0;
-    if ((aim.corner[x] & 16) == 0 || !crossed(c, s, f, x, at)) return 0;
+    if ((aim.corner[x] & 16) == 0 || !crossed(c, s, f, x, (aim.corner[x] & 32) != 0, at)) return 0;
     for (int m = 0; m < MOVES; m++) out |= gets_out(c, f, o, at, m) ? 1u << m : 0u;
-    return out;
+    return (aim.corner[x] & 32) != 0 && out == (1u << MOVES) - 1 ? 0 : out;
 }
 inline void shares(device const float* logits, float even, uint out, int n, thread uint* code, thread float* prior) {
     float top = -1e30f;
