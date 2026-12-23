@@ -158,6 +158,12 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
     device const float* p = odds + (CA & 2 ? 0 : SET) + ((place * 4 + CB) * PLACES + r.b) * GOS;
     device const float* own = odds + (CB & 2 ? 2 : 3) * SET + ((r.b * 4 + CA) * PLACES + place) * GOS;
     const float share = answer < 3 ? 1.0f : float(which.pad[1] >> 8) / 1024.0f;
+    // (how much oftener than its habit says it makes a move after which our setup is on it, by its dash and how far apart we are)
+#ifdef BY_CLASS
+    const float clear = CLEARS[CB & 2 ? 0 : 1][min(uint(shots[((PLACES + r.b) * PLACES + place) * WAITS + r.w / WAITS].y) / 10, 7u)];
+#else
+    const float clear = CLEARS[CB & 2 ? 0 : 1][0];
+#endif
     // (the pairs of moves are only kept to mix)
     float a[MIXING || ANSWERS ? NA_MOST * NB_MOST : 1], b[MIXING || ANSWERS ? NA_MOST * NB_MOST : 1], get[NA_MOST], lose[NA_MOST];
     uchar gas[NA_MOST];
@@ -191,7 +197,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
                 if (who != 0) after = taken(end, who, there, took, left);
             }
             const bool on = after.x < 0;
-            const float q = CB == 0 ? 1.0f : on ? p[gb] * (CB & 2 ? CLEAR : CLEAR_WAITING) : p[gb];
+            const float q = CB == 0 ? 1.0f : on ? p[gb] * clear : p[gb];
             const float x = on ? -1 - after.x : after.x;
             if (ANSWERS) {
                 a[m * NB_MOST + j] = after.y;

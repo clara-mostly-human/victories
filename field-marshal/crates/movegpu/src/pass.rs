@@ -49,12 +49,14 @@ fn bits(x: f32, hp: f32) -> u32 {
 
 /// The nearest number of 16 bits (0 to 65,504; nothing below 0, and what is under 0.00006 is 0).
 fn to_half(x: f32) -> u16 {
+    if x < 0.0 { return to_half(-x) | 0x8000 }
     assert!((0.0..65504.0).contains(&x), "{x}");
     if x < 6.2e-5 { 0 } else { (((x.to_bits() + 0x1000) >> 13) - (112 << 10)) as u16 }
 }
 
 /// The number as the GPU has it after `to_half`.
 pub fn half(x: f32) -> f32 {
+    if x < 0.0 { return -half(-x) }
     let h = to_half(x) as u32;
     if h == 0 { 0.0 } else { f32::from_bits((h + (112 << 10)) << 13) }
 }
@@ -103,6 +105,12 @@ impl MoveGpu<'_> {
         self.pass_setups(power)
     }
 
+    /// From here on gun, push and frost of ours and of theirs still wait for so long: which setups are on is worked out anew.
+    pub fn cold(&mut self, waits: [[i32; 3]; 2], power: usize) -> Result<f64, String> {
+        self.waiting = waits;
+        self.pass_setups(power)
+    }
+
     fn pass_setups(&self, power: usize) -> Result<f64, String> {
         let mut bufs: [u32; NARGS] = std::array::from_fn(|b| b as u32);
         bufs[8] = NONE;
@@ -112,7 +120,7 @@ impl MoveGpu<'_> {
 
     fn with(&self, power: usize, answer: Answer, waits: u32) -> [u32; 12] {
         // (bit 4 of `power`: what a setup brings is not counted)
-        let arms = [0, 1].map(|z| Arms { waits: [0; 3], power: if power >> z & 1 != 0 { self.running[z] } else { 0 } });
+        let arms = [0, 1].map(|z| Arms { waits: self.waiting[z], power: if power >> z & 1 != 0 { self.running[z] } else { 0 } });
         let [ours, theirs] = self.asks(arms, 0, 0).map(|q| q & !(0xfff | 0xfff << 24));
         let homes = self.homes as u32;
         let kept = answer;

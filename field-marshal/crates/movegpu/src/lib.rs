@@ -112,7 +112,7 @@ pub struct Form {
     /// tables of floats (`fine`) in place of 16 bits (`values`), only for `far_part`
     pub fine: bool,
     /// how often the other makes a move after which a setup of ours is on it, as a share of its odds (`pass`)
-    pub clear: [f32; 2],
+    pub clear: [[f32; 7]; 2],
     pub paid: Paid,
     /// the tiles of the power-ups that may lie there in `pass`: two that are each other's mirror image where the map uses that
     /// mirror, else one (the second `u16::MAX`); none: `[u16::MAX; 2]`
@@ -242,7 +242,7 @@ impl Paid {
 }
 impl Default for Form {
     fn default() -> Form {
-        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: [victris_engine::crossing::CLEAR; 2], paid: Paid::COLUMNS, pads: [u16::MAX; 2] }
+        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: [[victris_engine::crossing::CLEAR; 7]; 2], paid: Paid::COLUMNS, pads: [u16::MAX; 2] }
     }
 }
 
@@ -296,6 +296,8 @@ pub struct MoveGpu<'a> {
     pub lasts: i32,
     /// for how many ticks a power-up of ours and of theirs still runs in `pass` (15 and more: longer than any setup asks for)
     running: [i32; 2],
+    /// `cold`: how long gun, push and frost of both still wait in the next `pass`
+    waiting: [[i32; 3]; 2],
     /// which of `Form::pads` lie there in `pass`: 1 the first, 2 the second
     pub there: u32,
     /// how deep the far part is
@@ -321,7 +323,9 @@ impl<'a> MoveGpu<'a> {
     }
     pub fn open_as(m: &'a MoveMap, off: bool, form: Form) -> Result<MoveGpu<'a>, String> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n#define CLEAR {:?}f\n#define CLEAR_WAITING {:?}f\n#define SHOT {:?}f\n{}{}", form.fade, form.clear[0], form.clear[1], form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
+        // (by how far apart, the bands of `Classes`; the last, both on one tile, is never asked)
+        let clears = |k: usize| form.clear[k].iter().chain([&1.0]).map(|x| format!("{x:?}f")).collect::<Vec<_>>().join(", ");
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\nconstant float CLEARS[2][8] = {{{{{}}}, {{{}}}}};\n#define SHOT {:?}f\n{}{}", form.fade, clears(0), clears(1), form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let parts = m.parts();
         // the pairs of waits by what they allow
@@ -367,7 +371,7 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, running: [15; 2], there: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
+        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, running: [15; 2], waiting: [[0; 3]; 2], there: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
         g.buf::<u32>(OPENS, 128);
         g.buf::<[u32; 4]>(GROUPS, 3 * KINDS);
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));
