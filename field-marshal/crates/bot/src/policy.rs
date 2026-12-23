@@ -266,6 +266,9 @@ pub struct Playbook {
     pub tree_pv_fog_ticks: u32,
     /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
     pub track_shot_origin: bool,
+    /// Every guess gets what is known of the hidden opponent's guns and power-up (the tracker's, from its shots and blasts in view
+    /// and with `track_unseen`), in place of those of a fighter that has not attacked since it went out of sight.
+    pub tree_pv_fog_timers: bool,
     /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
     /// worked out from what is shown afterwards.
     pub track_unseen: bool,
@@ -726,6 +729,7 @@ impl Default for Playbook {
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
+            tree_pv_fog_timers: false,
             track_unseen: false,
             track_healing: false,
             tree_pv_fog_maps: Vec::new(),
@@ -1010,6 +1014,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("track_healing").and_then(Value::as_bool) {
             p.track_healing = x;
+        }
+        if let Some(x) = v.get("tree_pv_fog_timers").and_then(Value::as_bool) {
+            p.tree_pv_fog_timers = x;
         }
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
@@ -3878,6 +3885,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
         let known = root.fighters[1 - me];
         root.fighters[1 - me] = victris_engine::state::Fighter { hp: if t.healing { o.hp } else { known.hp }, ..*o };
+        if pb.tree_pv_fog_timers {
+            let o = &mut root.fighters[1 - me];
+            o.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
+            o.power_until = o.power_until.max(known.power_until);
+        }
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };

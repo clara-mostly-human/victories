@@ -9,12 +9,14 @@ the search at an opponent in sight has had since version 10.
 | `maps` | settings of one map, laid over the others when a match is played there |
 | `track_unseen` | hp, timers and pads of an opponent out of sight are worked out from what is shown (da53bdfc0), and how long it has stood in the zone |
 | `track_healing` | a hidden opponent gets what the pads it walks onto give (hp, power-up), in every guess for itself, and a pad seen empty that we did not take tells what it got. Without it an opponent that healed out of sight kept its old hp |
+| `tree_pv_fog_timers` | every guess at a hidden opponent keeps what is known of its guns' reload times and its power-up, from shots and blasts in view; without it its guns count as ready |
+| `track_shot_origin` | a shot that comes into view tells the tile its hidden shooter stood on |
 | `tree_pv_carry` | the guesses at a hidden opponent go on while we can't act (our own dashes); without it each dash makes the bot forget them |
 | `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
 
 `isolation.json`: columns with the network that taught itself in isolation (each side sees only its own view, 512x256 from blank). There the
 search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden (`tree_pv_fog_ticks` 1000), as in
-its lessons. The other two maps as spy-master, with its networks, plus `track_unseen`, `track_healing` and `tree_pv_carry`.
+its lessons. The other two maps as spy-master, with its networks, plus `track_unseen`, `track_healing`, `tree_pv_fog_timers`, `track_shot_origin` and `tree_pv_carry`.
 
 **Beside spy-master on one GPU:** a search gets GPU time by the lines it has waiting. This one has `tree_pv_flow_out` 1 and
 `tree_pv_flow_waiting` 512 to spy-master's 2 and 2,048. Its store is 800,000 positions, about 0.9 GB.

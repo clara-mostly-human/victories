@@ -43,6 +43,8 @@
     "tree_pv_carry": true,
     "track_unseen": true,
     "track_healing": true,
+    "tree_pv_fog_timers": true,
+    "track_shot_origin": true,
     "maps": {
       "columns-21": {
         "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100",
