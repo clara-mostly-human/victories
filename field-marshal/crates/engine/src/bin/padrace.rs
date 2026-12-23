@@ -1,7 +1,8 @@
 //! padrace MAP NAME FILE..: who gets a pad that is full or fills in the next 12 ticks, and what the picture of a hidden opponent said of that. For each such pad in every turn in
 //! which a side called NAME ("" for both sides) doesn't see the other: game and side, tick, 1 for a power pad, ticks until it fills, our turns to have it, how likely by the picture the
 //! other needs less and as many (`Unseen::races`), how likely it is still there for us as the route search has it, the other's real turns to have it, who took it next
-//! (0 we, 1 the other, 2 nobody), how many ticks on, and our hp less the other's now and 25 ticks after that.
+//! (0 we, 1 the other, 2 nobody), how many ticks on, our hp less the other's now and 25 ticks after that, and the turns until it really fills
+//! (it may have been taken out of our sight).
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use victris_engine::events::Event;
@@ -54,7 +55,7 @@ fn main() {
                             let real = facts.turns_to(stand, e.map.pads[p].pos).max(full as usize);
                             let (who, on) = taken.iter().find(|x| x.0 > k && x.1 == p).map_or((2, 999), |x| ((x.2 != i) as i32, x.0 - k));
                             let power = (e.map.pads[p].kind == PadKind::Power) as u8;
-                            out += &format!("{id}-{i}\t{}\t{power}\t{full}\t{ours}\t{less:.3}\t{same:.3}\t{left:.3}\t{real}\t{who}\t{on}\t{}\t{}\n", s.tick, ahead(k), ahead(k + 25));
+                            out += &format!("{id}-{i}\t{}\t{power}\t{full}\t{ours}\t{less:.3}\t{same:.3}\t{left:.3}\t{real}\t{who}\t{on}\t{}\t{}\t{}\n", s.tick, ahead(k), ahead(k + 25), Facts::pad_clock(s, p));
                         }
                     }
                 }

@@ -10,6 +10,8 @@
 //! --set dash+push plays the turn on with our dash and push just used (any of dash, push, gun, frost, joined
 //! by +; "none" for as it was), every --book with every --set; both fighters then know each other's waits
 //! while they see each other.
+//! --take plays each turn on twice with every --book: as it is, and (the book's name with /take) with our side going straight to the power pad next to it first, if one is
+//! full, whatever the search says: what having it is worth beside waiting there.
 //! With --differ a turn is only played on when the books do not all begin with the same move.
 //! One line each: game, seat, tick, book, which time, hp ahead before and after 1, 2, 3... turns, the turns
 //! our fighter sent, what took hp ([turns after the start, 1 if it was ours, what, hp]), and the result if
@@ -20,10 +22,22 @@ use marshal::session::turn_json;
 use marshal::tracker::Tracker;
 use serde_json::{json, Value};
 use victris_engine::events::{visible_events, Event};
+use victris_engine::map::PadKind;
+use victris_engine::movemap::facts::Facts;
+use victris_engine::movemap::{turn_of, GOS};
 use victris_engine::observe::{can_see, View};
 use victris_engine::replay::{parse_replay, Replay};
 use victris_engine::state::State;
 use victris_engine::turn::RawTurn;
+
+/// The step of fighter `x` on its shortest way to the full power pad nearest to it. None: there is none, or it can't move.
+fn to_pad(f: &Facts, e: &victris_engine::Engine, s: &State, x: usize) -> Option<RawTurn> {
+    let (tile, wait) = f.at(s, x)?;
+    let pads = e.map.pads.iter().enumerate().filter(|(k, p)| p.kind == PadKind::Power && s.pads[*k].available);
+    let pad = pads.map(|(_, p)| p.pos).min_by_key(|p| f.turns_to((tile, wait), *p))?;
+    let ways = (0..GOS).filter_map(|g| Some((g, f.turns_to((f.m.alone(tile, g), f.m.may(tile, wait, g)?), pad))));
+    ways.min_by_key(|w| w.1).map(|w| turn_of(w.0))
+}
 
 fn book(path: &str, iters: u64) -> (String, Playbook) {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"))).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -43,8 +57,9 @@ struct Line {
 }
 
 /// The game from turn `at` on.
-fn play(r: &Replay, x: usize, at: usize, ours: &Playbook, theirs: &Playbook, ticks: usize, set: Option<&str>) -> Line {
+fn play(r: &Replay, x: usize, at: usize, ours: &Playbook, theirs: &Playbook, ticks: usize, set: Option<&str>, take: Option<&Facts>) -> Line {
     let e = &r.engine;
+    let mut take = take;
     pv_forget();
     let mut s: State = e.new_match(r.seed);
     let mut trackers = [0, 1].map(|i| Tracker::for_engine(e.clone(), i, r.seed));
@@ -87,6 +102,14 @@ fn play(r: &Replay, x: usize, at: usize, ours: &Playbook, theirs: &Playbook, tic
                 let d = decide(&trackers[i], &view, pb);
                 if k >= at {
                     both[i] = d.turn;
+                    if i == x {
+                        // (once it is taken, or gone, it plays as ever)
+                        take = take.filter(|_| s.fighters[x].power_until <= s.tick);
+                        match take.map(|f| to_pad(f, e, &s, x)) {
+                            Some(Some(t)) => both[i] = t,
+                            _ => take = None,
+                        }
+                    }
                 }
             }
             prev[i] = Some(both[i]);
@@ -122,6 +145,7 @@ fn main() {
     let number = |name: &str, or: usize| opt(name).map_or(or, |s| s.parse().unwrap_or_else(|_| panic!("{name} {s}")));
     let (iters, ticks, again) = (number("--iters", 800) as u64, number("--ticks", 30), number("--again", 1));
     let differ = args.iter().any(|a| a == "--differ");
+    let takes = args.iter().any(|a| a == "--take");
     let dir = opt("--games").expect("--games DIR");
     let paths: Vec<&String> = args.iter().enumerate().filter(|(i, _)| *i > 0 && args[i - 1] == "--book").map(|(_, a)| a).collect();
     let mut sets: Vec<Option<String>> = args.iter().enumerate().filter(|(i, _)| *i > 0 && args[i - 1] == "--set").map(|(_, a)| Some(a.clone())).collect();
@@ -155,14 +179,16 @@ fn main() {
                 let Some(r) = std::fs::read_to_string(format!("{dir}/{id}.jsonl")).ok().and_then(|t| parse_replay(&t).ok()).filter(|r| *tick < r.ticks.len()) else { continue };
                 let (books, other) = &rounds[*a];
                 if differ {
-                    let first: Vec<Value> = books.iter().flat_map(|(_, b)| play(&r, *x, *tick, b, other, 1, None).sent).collect();
+                    let first: Vec<Value> = books.iter().flat_map(|(_, b)| play(&r, *x, *tick, b, other, 1, None, None).sent).collect();
                     if first.windows(2).all(|w| w[0] == w[1]) {
                         continue;
                     }
                 }
-                for (name, b, set) in books.iter().flat_map(|(n, b)| sets.iter().map(move |s| (n, b, s))) {
-                    let Line { lead, sent, hits, result } = play(&r, *x, *tick, b, other, ticks, set.as_deref());
-                    let name = set.as_ref().map_or(name.clone(), |s| format!("{name}/{s}"));
+                let facts = takes.then(|| Facts::of_feet(&r.engine));
+                let arms = books.iter().flat_map(|(n, b)| sets.iter().map(move |s| (n, b, s))).flat_map(|x| [Some((x, None)), facts.as_ref().map(|f| (x, Some(f)))]);
+                for ((name, b, set), take) in arms.flatten() {
+                    let Line { lead, sent, hits, result } = play(&r, *x, *tick, b, other, ticks, set.as_deref(), take);
+                    let name = set.as_ref().map_or(name.clone(), |s| format!("{name}/{s}")) + if take.is_some() { "/take" } else { "" };
                     println!("{}", json!({ "g": id, "x": x, "t": tick, "book": name, "again": a, "lead": lead, "sent": sent, "hits": hits, "result": result }));
                 }
             });
