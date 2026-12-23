@@ -94,7 +94,7 @@ fn main() {
                 let Some(id) = list.get(k) else { return };
                 let Ok(text) = std::fs::read_to_string(format!("{}/{id}.jsonl", args[1])) else { eprintln!("no {id}"); continue };
                 let Some(r) = parse_replay(&text).ok().filter(|r| r.engine.rules.hash == e.rules.hash) else { eprintln!("not {id}"); continue };
-                let Some(i) = (0..2).find(|i| r.bots[1 - i] == "songbirdx_com") else { eprintln!("no songbird {id}"); continue };
+                let Some(i) = (0..2).find(|i| r.bots[1 - i] == std::env::var("WHO").unwrap_or("songbirdx_com".into())) else { eprintln!("no songbird {id}"); continue };
                 let mut s = r.engine.new_match(r.seed);
                 let mut u = Unseen::new(&t);
                 let mut since = 0;
@@ -107,6 +107,20 @@ fn main() {
                     u.told(&v);
                     let hidden = v.enemy.is_none();
                     since = if hidden { since + 1 } else { 0 };
+                    // (what stands behind the odds of a shot: is their gun ready, do they fire, from where)
+                    if hidden && std::env::var_os("FIRED").is_some() {
+                        let o = &s.fighters[1 - i];
+                        let ready = o.cd_attack[gun as usize] == 0 && o.state == victris_engine::FState::Idle;
+                        let mut x = s;
+                        let mut ev = Vec::new();
+                        e.step_events(&mut x, &turn.turns, &mut ev);
+                        let shot = ev.iter().find_map(|x| match x { Event::ProjectileSpawn { owner, pos, target, .. } if *owner as usize == 2 - i => Some((*pos, [target[0] - pos[0], target[1] - pos[1]])), _ => None });
+                        let all = u.best_from();
+                        let b = t.m.place(t.m.tile_at(x.fighters[1 - i].pos));
+                        // the tiles with half a percent and up: chance and best shot
+                        let list: Vec<String> = all.iter().enumerate().filter(|x| x.1 .0 > 0.002 || x.0 == b).map(|(k, x)| format!("{}{:.4}:{:.4}", if k == b { "*" } else { "" }, x.0, x.1)).collect();
+                        println!("F\t{}\t{}\t{}\t{:.3}\t{}", ready as u8, shot.is_some() as u8, since, shot.map_or(-1.0, |f| u.made_of(f.0, f.1).2), list.join(" "));
+                    }
                     if hidden && (since - 1) % every == 0 {
                         let first = u.risk_hp();
                         // (turns until the recorded two see each other: from then on its turns are an answer to the recorded ones)
@@ -123,6 +137,9 @@ fn main() {
                         }
                     }
                     e.step(&mut s, &turn.turns);
+                }
+                if std::env::var_os("RATE").is_some() {
+                    println!("R\t{id}\t{:.3}", u.fires);
                 }
                 use std::io::Write;
                 out.lock().unwrap().write_all(lines.as_bytes()).unwrap();
