@@ -8503,9 +8503,8 @@ fn by_move(c: &mut Ctx, s: &State, r: u32, v: f64, most: f64, every: bool) -> [[
                 let gets = if c.stop { None } else { beats_kids(c, s, lists, &mut kids, me, &on, worth - least + SAME, Try::Worths, &mut rests) };
                 if c.stop || c.t0.elapsed().as_secs_f64() > c.budget {
                     c.stop = true;
-                    if let Gives::More(_) = out {
-                        *out = Gives::Late;
-                    }
+                    // (also with a number from an earlier turn of it: a later one may give up less)
+                    *out = Gives::Late;
                     break;
                 }
                 if let Some(u) = gets.filter(|u| worth - u < least) {
