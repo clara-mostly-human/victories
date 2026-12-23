@@ -102,6 +102,8 @@ fn main() {
         q.flow.chip.engine_did();
         let mut nine = [0f64; 3];
         let mut stood = [0f64; 2];
+        // times that the waves' store was moved together in the moves and in the waits, and the longest of either in ms; moves that ended without it
+        let (mut moved, mut moving, mut rested) = ([0; 2], [0f64; 2], 0);
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && !new && q.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
@@ -129,6 +131,7 @@ fn main() {
             for (s, v) in sum.iter_mut().zip([lines as f64, q.did.core as f64, waves, if kept { had as f64 } else { 0.0 }, 0.0, (is.waves - if kept { was.waves } else { 0 }) as f64, (is.capped - if kept { was.capped } else { 0 }) as f64, q.did.times as f64, q.did.took * 1e3, over]) { *s += v / ticks as f64; }
             if each { println!("BOTH {map}, move {t}: {lines} lines, core {} waves {waves:.0} in {} waves, stops {}, stood {:.0} ms, {} exchanges, waves called {} times, {} kept", q.did.core, is.waves - if kept { was.waves } else { 0 }, q.did.stops, q.did.idle * 1e3, q.did.times, q.did.called, if kept { had } else { 0 }); }
             for (s, n) in stood.iter_mut().zip([q.did.stops as f64, q.did.idle * 1e3]) { *s += n / ticks as f64; }
+            (moved[0], moving[0], rested) = (moved[0] + q.did.moved, moving[0].max(q.did.moving * 1e3 / q.did.moved.max(1) as f64), rested + q.did.rested as u32);
             for (s, n) in why.iter_mut().zip(q.did.why) { *s += n as f64 / ticks as f64; }
             if check {
                 assert!(q.waves.quiet());
@@ -140,10 +143,14 @@ fn main() {
                 if a.faults > 0 { println!("{map}, move {t}: {} of {} positions wrong: {:?}", a.faults, a.positions, a.first); }
                 wrong += a.faults;
             }
-            if !new && !wait.is_zero() { sum[4] += q.ponder(0, &pair[0], by_lines.map_or(u32::MAX, |n| n / 5), if by_lines.is_some() { None } else { Some(Instant::now() + wait) }, out).unwrap().unwrap_or(0) as f64 / ticks as f64; }
+            if !new && !wait.is_zero() {
+                let was = q.waves.moved;
+                sum[4] += q.ponder(0, &pair[0], by_lines.map_or(u32::MAX, |n| n / 5), if by_lines.is_some() { None } else { Some(Instant::now() + wait) }, out).unwrap().unwrap_or(0) as f64 / ticks as f64;
+                (moved[1], moving[1]) = (moved[1] + q.waves.moved.0 - was.0, moving[1].max((q.waves.moved.1 - was.1) * 1e3));
+            }
         }
-        println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0} ({:.0} more stopped, and it stood idle for {:.0} ms), the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times ({:.0} by the clock, {:.0} as the tree grew, {:.0} as the waves starved, {:.0} as the core ran ahead), {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most",
-            think.as_millis(), sum[0], sum[1], stood[0], stood[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], why[0], why[1], why[2], why[3], sum[8], sum[9]);
+        println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0} ({:.0} more stopped, and it stood idle for {:.0} ms), the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times ({:.0} by the clock, {:.0} as the tree grew, {:.0} as the waves starved, {:.0} as the core ran ahead), {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most; the waves' store was moved together {} times in the moves, {:.1} ms at most, and {} times in the waits, {:.1} ms at most; {rested} moves had no time left for it",
+            think.as_millis(), sum[0], sum[1], stood[0], stood[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], why[0], why[1], why[2], why[3], sum[8], sum[9], moved[0], moving[0], moved[1], moving[1]);
         if nine[0] > 0.0 { println!("{map}: the Neural Engine read {:.0} boards a move for the core's half in {:.0} runs, {:.0} ms of work", nine[1], nine[0], nine[2] * 1e3); }
     }
     if check { println!("{wrong} wrong"); }

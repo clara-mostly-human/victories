@@ -189,6 +189,7 @@ fn late_answers(early: bool) {
 // used to be forgotten at every move: a third of the lines of a move, and in some positions next to all of them.
 #[test]
 fn the_core_goes_on_with_its_tree() {
+    clock::by_count(LOOK);
     let (mut kept, mut most) = (0, 0.0f64);
     for (map, seed) in [("columns-21", 5), ("pillars-21", 6)] {
         let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
@@ -230,6 +231,7 @@ fn the_core_goes_on_with_its_tree() {
 // their lines ended there for nothing.
 #[test]
 fn nothing_is_found_twice() {
+    clock::by_count(LOOK);
     let map = "columns-21";
     let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
     let e = Engine::shipped(map);
@@ -269,27 +271,32 @@ fn nothing_is_found_twice() {
 // change when their store is moved together; and what the waves do alone between two moves must not be lost when the pair goes back.
 #[test]
 fn what_stays_with_the_waves_is_found_again() {
-    let (mut moved, mut pondered, mut own) = ([0; 2], 0, 0);
+    clock::by_count(LOOK);
+    // (the waves' store in a move and in the wait after it, the core's)
+    let (mut moved, mut pondered, mut own) = ([0; 3], 0, 0);
     for (map, seed) in [("columns-21", 25), ("pillars-21", 26)] {
         let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
         let e = Engine::shipped(map);
         let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
         let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(seed));
         // (little room for both)
-        let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(24_000) };
-        let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(24_000) };
+        let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(12_000) };
+        let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(16_000) };
         let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
-        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.004), &wide), JointHow { think: 0.1, ..JointHow::default() });
+        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.0008), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
-        for _ in 0..12 {
+        for t in 0..12 {
             let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
-            q.run(6000, None, 2, &lead).unwrap();
+            q.run(9000, None, 2, &lead).unwrap();
+            moved[0] += q.did.moved;
             q.agree().unwrap();
+            let was = q.waves.moved.0;
             let r = q.root();
             let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
-            pondered += q.ponder(0, &best[0], 1500, None, 2).unwrap().unwrap_or(0);
+            // (after a wait there is room for the whole next move)
+            if t % 2 == 0 { pondered += q.ponder(0, &best[0], 1500, None, 2).unwrap().unwrap_or(0); }
             own += q.agree().unwrap();
-            moved = [moved[0] + q.waves.moved.0, moved[1] + q.flow.moved.0];
+            moved = [moved[0], moved[1] + q.waves.moved.0 - was, moved[2] + q.flow.moved.0];
             let old = s;
             e.step(&mut s, &best);
             if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }
@@ -297,7 +304,47 @@ fn what_stays_with_the_waves_is_found_again() {
         }
     }
     println!("moved together {moved:?} times, {pondered} lines between the moves, {own} the core's own after that");
-    assert!(moved[0] > 0 && moved[1] > 0 && pondered > 0 && own > 0);
+    assert!(moved.iter().all(|n| *n >= 5) && pondered > 0 && own > 0);
+}
+
+// On the mini three of 1,057 moves ended 39 to 55 ms after their time: the waves' store was full in their last moment, and it was moved together then as at any
+// other time. Now the waves rest there and the core goes on alone.
+#[test]
+fn no_move_is_late_because_the_store_was_full_at_its_end() {
+    clock::by_count(LOOK);
+    let (mut late, mut moved, mut rested) = (0.0f64, [0; 2], 0);
+    for (map, seed) in [("columns-21", 31), ("pillars-21", 32)] {
+        let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
+        let e = Engine::shipped(map);
+        let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
+        let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(seed));
+        let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(12_000) };
+        let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(40_000) };
+        let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
+        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.002), &wide), JointHow { think: 0.1, ..JointHow::default() });
+        q.waves.longer = 0.02;
+        q.plant_by(0, &s, &cfg, None).unwrap();
+        for t in 0..16 {
+            // (they end at another place in the store's round each time)
+            let until = clock::now() + Duration::from_millis(100 + 7 * t);
+            q.run(u32::MAX / 2, Some(until), 2, &flow::Lead { e: &e, cfg: &cfg, root: &s }).unwrap();
+            let over = clock::since(until);
+            println!("{map} move {t}: {:.1} ms over its time, the store moved together {} times, too late for it: {}, whole {}", over * 1e3, q.did.moved, q.did.rested, q.did.whole);
+            (late, moved[0], rested) = (late.max(over), moved[0] + q.did.moved, rested + q.did.rested as u32);
+            q.agree().unwrap();
+            let r = q.root();
+            let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
+            let was = q.waves.moved.0;
+            q.ponder(0, &best[0], 1500, None, 2).unwrap();
+            q.agree().unwrap();
+            moved[1] += q.waves.moved.0 - was;
+            let old = s;
+            e.step(&mut s, &best);
+            if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }
+        }
+    }
+    println!("{:.1} ms late at most; the store moved together {moved:?} times in the moves and between them, {rested} moves were too far on for it", late * 1e3);
+    assert!(late < 0.008 && moved[0] >= 10 && moved[1] >= 10 && rested >= 5);
 }
 
 // On a Mac mini 11 of 24 moves ended with positions that had fewer lines than their turns together, up to 2,500 fewer. The halves' networks don't agree to the last
@@ -305,6 +352,7 @@ fn what_stays_with_the_waves_is_found_again() {
 // theirs, and the position itself got none. And of a position in another order nothing went back to the waves.
 #[test]
 fn halves_with_their_turns_in_another_order_fit_together() {
+    clock::by_count(LOOK);
     let (mut handed, mut lost) = (0, 0);
     // (and with the values before the lists, as with the Neural Engine, late: the core gives pairs back that no line of its own came to)
     for (map, game, early) in [("columns-21", 5, true), ("arena-21", 3, false), ("pillars-21", 4, false)] {
@@ -344,14 +392,16 @@ fn halves_with_their_turns_in_another_order_fit_together() {
 // A network that has learned from how long ago one fighter saw the other and each pad reads it in both halves, along every line and from move to move.
 #[test]
 fn both_halves_carry_how_long_ago_things_were_seen() {
-    let mut hidden = [0; 2];
+    clock::by_count(LOOK);
+    let (mut hidden, mut more) = ([0; 2], 0);
     for (map, me) in [("columns-21", 0), ("pillars-21", 1)] {
         let mut net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
         let (h1, mut rng) = (net.h1, Rng::new(3));
         net.w[IN_SOON * h1..IN * h1].iter_mut().for_each(|w| *w = rng.unit() as f32 * 0.6 - 0.3);
         let e = Engine::shipped(map);
         let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
-        let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(31));
+        // (on pillars frost may be thrown at a fighter out of sight too)
+        let (cfg, mut s) = (PvConfig { lead_at: 256, corner: if me == 1 { [3, 3] } else { [2, 2] }, ..PvConfig::default() }, e.new_match(31));
         while s.tick < 20 { e.step(&mut s, &[victris_engine::RawTurn::IDLE; 2]); }
         s.since = Since { other: 13, ..Since::new(me) };
         let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(150_000) };
@@ -373,6 +423,15 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
                 if let Some(p) = all.iter().find(|p| !good(p)) { panic!("{map}, half {half}: not seen for {} ticks by {} at tick {}, the first position {since} at {first}", p.other, p.who, p.tick); }
                 hidden[half] += all.iter().filter(|p| p.other > 0).count();
             }
+            // each position of the waves' has the turns that the search on one core gives it, and those of the core's half are the waves' at the root (`agree`)
+            let a = q.waves.audit(&e, &net, &cfg, &s, 40, &mut rng);
+            assert!(a.faults == 0 && a.lists > 0, "{map}: {} of {} positions wrong: {:?}", a.faults, a.positions, a.first);
+            let turns = |corner| {
+                let mut one = Search::new(&e, &net, PvConfig { corner, ..cfg });
+                one.iterate(&s, 1);
+                one.root_acts().iter().map(|l| l.len()).sum::<usize>()
+            };
+            more += turns(cfg.corner) - turns([2, 2]);
             let r = q.root();
             let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
             let old = s;
@@ -380,6 +439,6 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
             if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }
         }
     }
-    println!("positions with the other fighter out of sight: {hidden:?}");
-    assert!(hidden.iter().all(|n| *n > 1000), "{hidden:?}");
+    println!("positions with the other fighter out of sight: {hidden:?}; {more} turns that throw frost there at the positions played");
+    assert!(hidden.iter().all(|n| *n > 1000) && more > 0, "{hidden:?} {more}");
 }

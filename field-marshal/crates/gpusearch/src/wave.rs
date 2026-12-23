@@ -364,8 +364,14 @@ pub struct Waves<C: Sea> {
     /// how often the store was moved together, and the seconds it took
     pub moved: (u32, f64),
     /// how long that took the last time; before the first: longer than it should
-    takes: f64,
+    pub(crate) takes: f64,
+    /// Positions, positions with lists and turns there were when a search began (`begins`) or the store was moved together after that, and how many it had taken
+    /// by then
+    held_then: [u32; 3],
+    taken: [u32; 3],
     pub waves: u64,
+    /// For tests: so many seconds longer it takes to move the store together.
+    pub longer: f64,
     /// For measuring, as if time passed: what a wave costs, and each of its lines, what a `run` has, and what it used so far.
     pub toll: Option<[f64; 4]>,
     /// how many times as large as usual the steps are now
@@ -407,7 +413,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, held_then: [0; 3], taken: [0; 3], waves: 0, idle: 0.0, longer: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -989,13 +995,34 @@ impl<C: Sea> Waves<C> {
     }
     /// With nothing out: whether the store has to be moved together before the next wave.
     pub(crate) fn full(&mut self) -> bool { self.told().full != 0 }
+    /// What the store holds: positions, those with lists, and their turns.
+    fn holds(&mut self) -> [u32; 3] {
+        let t = self.told();
+        [t.nodes, t.grown, t.acts]
+    }
+    /// A search begins, and `needed` says from now on how much room it has taken.
+    pub(crate) fn begins(&mut self) { (self.held_then, self.taken) = (self.holds(), [0; 3]) }
+    pub(crate) fn needed(&mut self) -> [u32; 3] {
+        let now = self.holds();
+        std::array::from_fn(|i| self.taken[i] + now[i].saturating_sub(self.held_then[i]))
+    }
+    /// Whether the store may have no room for `needed` and `more` times as much again.
+    pub(crate) fn tight(&mut self, needed: [u32; 3], more: f64) -> bool {
+        let (now, room) = (self.holds(), [self.how.nodes, self.how.grown, self.how.acts]);
+        (0..3).any(|i| now[i] as f64 + (1.0 + more) * needed[i] as f64 > room[i] as f64)
+    }
 
     /// For tests and for measuring, with nothing out: the root's place, and the store moved together now.
     pub fn at_root(&self) -> u32 { self.root }
     pub fn set_root(&mut self, root: u32) { self.root = root; }
-    pub fn gather_now(&mut self) -> bool {
+    pub fn gather_now(&mut self) -> bool { self.gather_under(None) }
+    /// The same, and of what comes after the root only that stays which comes after this turn of a fighter.
+    pub(crate) fn gather_under(&mut self, first: Option<(usize, usize)>) -> bool {
         let t = clock::now();
-        let room = matches!(self.settle(None), Ok(true)) && self.make_room(None);
+        self.taken = self.needed();
+        let room = matches!(self.settle(None), Ok(true)) && self.make_room(first);
+        if self.longer > 0.0 { clock::pass(self.longer); }
+        self.held_then = self.holds();
         self.takes = clock::since(t);
         room
     }
@@ -1039,7 +1066,7 @@ impl<C: Sea> Waves<C> {
                 let e = k.kids[d.place as usize];
                 if e.from != d.parent | k.cfg.round << NODE_BITS || e.id != i as u32 + 1 || (e.at[0] >> 24) != d.pair >> 16 || (e.at[1] >> 24) != d.pair & 0xffff || !slots.insert(d.place) { return Err(format!("position {i}: not where the table has it")); }
                 // (nobody comes to a root from above any more: its lists moved away alone)
-                if i > root && d.len != 0 && (e.at[0] & 0xff_ffff != d.at[0] || e.at[1] & 0xff_ffff != d.at[1]) || i > root && d.len == 0 && [e.at[0] & 0xff_ffff, e.at[1] & 0xff_ffff] != [if d.state == 0 { 0 } else { ENDED }, 0] { return Err(format!("position {i}: the table has other lists")); }
+                if i > root && d.len != 0 && (e.at[0] & 0xff_ffff != d.at[0] || e.at[1] & 0xff_ffff != d.at[1]) || i > root && d.len == 0 && [e.at[0] & 0xff_ffff, e.at[1] & 0xff_ffff] != [if d.state == 0 { 0 } else { ENDED }, 0] { return Err(format!("position {i}: the table has other lists: {d:?} and {e:?}")); }
             }
         }
         // (what lies before the root is not counted any more)

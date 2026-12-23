@@ -18,6 +18,7 @@ use crate::wave::{Sea, WNode, Waves, ACT_STEP};
 use crate::LISTS;
 use std::time::Instant;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::state::State;
 use victris_engine::{Engine, RawTurn};
@@ -128,7 +129,10 @@ struct Given {
 /// What a search did: the core's own lines, its picks that were for the waves, the exchanges, pairs given, taken back, positions shared.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Did { pub core: u32, pub abroad: u32, pub times: u32, pub gave: u32, pub back: u32, pub shared: u32,
+    /// times that the waves' store was moved together, and the seconds that the halves stood still for it; whether that was not begun any more (`TIDY`)
     pub moved: u32,
+    pub moving: f64,
+    pub rested: bool,
     /// lines of the core's that the waves went on from, and of the waves' that the core did
     pub handed: u32,
     pub brought: u32,
@@ -212,6 +216,8 @@ pub struct Joint<C: Chip, S: Sea> {
     /// where the core's tree stands, as long as it goes on from there; whether the game went there since the last search
     here: Option<State>,
     went: bool,
+    /// the room in the waves' store that the last search took (`Waves::needed`)
+    needs: [u32; 3],
     /// what the next exchange is for (`Did::why`)
     why: Option<usize>,
     /// so many waves go before it is asked whether they starve
@@ -229,8 +235,16 @@ use crate::wave::MOVED;
 const FEW: u32 = 1024;
 /// Waves of a search after which only what they brought says what they are good for.
 const SURE: f64 = 40.0;
+/// Searches that ended late, of which the first are told.
+static LATE: AtomicU32 = AtomicU32::new(0);
 /// They don't tell each other anything any more when less time is left than this many times the longest that it took in the search.
 const LAST: f64 = 4.0;
+/// The waves' store is not moved together any more when less time is left than this, or this part of a short search: then the waves rest, and the core goes on
+/// alone. On the mini moves came up to 55 ms late where it began in their last moment.
+const TIDY: f64 = 0.06;
+const TIDY_PART: f64 = 0.25;
+/// In the wait for the next move it is, when that one and the wait may otherwise not have the room: they take as much as the last move and this part more.
+const WAITS: f64 = 0.25;
 /// Milliseconds that the halves take to tell each other, for `as_if`.
 const TELLS: f64 = 0.2;
 /// What comes of one of the waves' lines when nobody knows.
@@ -285,7 +299,7 @@ fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
 impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
         flow.ahead_of(how.guess);
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, stops: 0, told: 0, stood: 0.0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, going: false, since: 0, not_before: [0.0; 2], failed: 0, vain: 0, alone: 0.0, seen_at: 0.0, both: [0.0; 2], clock: 0.0, mark: (0.0, 0), wait: None, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, why: None, patience: FEWEST, moved: 0, base: 0, pays: false }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, stops: 0, told: 0, stood: 0.0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], needs: [0; 3], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, going: false, since: 0, not_before: [0.0; 2], failed: 0, vain: 0, alone: 0.0, seen_at: 0.0, both: [0.0; 2], clock: 0.0, mark: (0.0, 0), wait: None, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, why: None, patience: FEWEST, moved: 0, base: 0, pays: false }
     }
     /// The core's half starts at the waves' root, `s`: a position of map `map`. It goes on with its tree if that stands there, else it starts
     /// anew. Nothing of the waves may be out if it goes on (`goes_on`).
@@ -436,15 +450,20 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         (self.flow.chip.tree().0[f as usize].len != 0).then_some(f)
     }
 
-    /// The store of the waves is moved together: their places have to be found anew. Nothing of them may be out. false: there is no room.
-    fn gather(&mut self) -> bool {
+    /// The store of the waves is moved together: their places have to be found anew. With `first` only that stays which comes after this turn of a fighter at
+    /// the root. Nothing of them may be out, and the halves are together then (`lend` parts them again). false: there is no room.
+    fn gather(&mut self, first: Option<(usize, usize)>) -> bool {
+        let t = clock::now();
         self.take_back();
         self.open_all();
-        if !self.waves.gather_now() { return false; }
-        for k in 0..self.shared.len() { self.find_anew(k); }
-        self.relink_all();
-        self.lend();
-        true
+        let room = self.waves.gather_under(first);
+        if room {
+            for k in 0..self.shared.len() { self.find_anew(k); }
+            self.relink_all();
+        }
+        self.did.moved += 1;
+        self.did.moving += clock::since(t);
+        room
     }
     /// The place of the shared position `k` in the waves' tree, which was moved.
     fn find_anew(&mut self, k: usize) {
@@ -1294,7 +1313,13 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 if self.waves.lost() || self.flow.lost() { return Err(Lost); }
                 if !self.waves.wait(until)? { return Ok(Some(0)); }
                 // (the core has nothing here: the game went where only the waves had been, or it was late)
-                let both = self.here.is_some() && self.shared.first().is_some_and(|p| p.on) && matches!(self.flow.closed(None), Ok(true)) && self.goes_apart();
+                let mut both = self.here.is_some() && self.shared.first().is_some_and(|p| p.on) && matches!(self.flow.closed(None), Ok(true));
+                // (now nobody waits for an answer, and what comes after another of our turns is never wanted again)
+                if both && self.waves.tight(self.needs, WAITS) {
+                    let i = self.waves.lists()[me].iter().position(|a| a.turn() == *ours);
+                    both = i.is_none_or(|i| self.gather(Some((me, i))));
+                }
+                both = both && self.goes_apart();
                 if !both {
                     self.here = None;
                     return self.waves.ponder(me, ours, lines, until, ahead);
@@ -1308,7 +1333,8 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         };
         let was = self.has_done(&trip);
         let r = self.goes(&mut trip, was.saturating_add(lines), until, ahead, None, true);
-        let done = self.has_done(&trip) - was;
+        // (of a wave that is out only the lines may be counted so far that ended at the core's pairs)
+        let done = self.has_done(&trip).saturating_sub(was);
         self.wait = Some((me, *ours, trip));
         // (with none it would seem that there is nothing to do here)
         r.map(|_| Some(done.max(1)))
@@ -1344,8 +1370,16 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             Err(_) => return Err(Lost),
         }
         let mut trip = self.sets_out(whole);
+        self.waves.begins();
         self.goes(&mut trip, lines, until, ahead, Some(lead), false)?;
+        self.needs = self.waves.needed();
+        let went = until.map_or(0.0, clock::since);
         self.end(until)?;
+        let late = until.map_or(0.0, clock::since);
+        if late > 0.008 && LATE.fetch_add(1, Relaxed) < 100 {
+            eprintln!("gpu search: both halves ended {:.0} ms after their time, the last lines began {:.0} ms after it; the waves' store was moved together {} times in {:.0} ms, they told each other {} times, {:.0} ms at most; whole: {}",
+                late * 1e3, went * 1e3, self.did.moved, self.did.moving * 1e3, self.did.times, trip.longest * 1e3, self.did.whole);
+        }
         notes::note(notes::SEARCH, [ahead as u32, self.how.out as u32, 0, 0], trip.noted);
         Ok((self.visits()).saturating_sub(from))
     }
@@ -1375,12 +1409,16 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             self.clock = t;
             self.waves.dare((t / trip.whole).max(done as f64 / lines as f64));
             // (in the last moment of a search it would only make the answers late)
-            let hold = self.waves.full() || ((on || until.is_none() || trip.whole - t > LAST * trip.longest) && self.speaks(t >= trip.next));
+            let left = if on || until.is_none() { f64::INFINITY } else { trip.whole - t };
+            let hold = self.waves.full() || (left > LAST * trip.longest && self.speaks(t >= trip.next));
             let out = self.waves.turn(if on { None } else { until }, if self.going { ahead } else { 0 }, hold)?;
-            if hold && out == 0 {
-                if self.waves.full() {
-                    self.did.moved += 1;
-                    if !self.gather() { break; }
+            let full = hold && out == 0 && self.waves.full();
+            let rests = full && left < TIDY.max(1.5 * self.waves.takes).min(TIDY_PART * trip.whole);
+            self.did.rested |= rests;
+            if hold && out == 0 && !rests {
+                if full {
+                    if !self.gather(None) { break; }
+                    self.lend();
                 }
                 self.waves.lead(lead);
                 // (the first ones come sooner after one another: who does what is found then)
@@ -1488,6 +1526,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         // (the first exchanges are sooner after one another: who does what is found then)
         let (mut k, mut told_at, mut left) = (1, 0.0, 0.0);
         self.begins(whole / 1e3);
+        self.waves.begins();
         let when = |k: u32| whole * (k as f64 / slices as f64).powf(1.5);
         while time(self) < whole {
             // a wave, and what the core does in its time
@@ -1497,8 +1536,8 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             let rests = !self.going;
             if !rests { self.waves.run(u32::MAX, None, 1, lead)?; }
             if self.waves.full() {
-                self.did.moved += 1;
-                if !self.gather() { break; }
+                if !self.gather(None) { break; }
+                self.lend();
             }
             let cost = time(self) - from;
             let rest = if rests { whole - time(self) } else { 0.0 };
@@ -1545,6 +1584,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             }
         }
         self.waves.toll.as_mut().unwrap()[2] = whole;
+        self.needs = self.waves.needed();
         self.end(None).map(|_| ())
     }
 }
