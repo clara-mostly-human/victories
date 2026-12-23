@@ -1,7 +1,8 @@
 //! habits DIR OUT [--of NAME] [--every K] [--games N] [--net FILE]..: fits the odds of `victris_engine::habits` on the
 //! recorded games in DIR and tells on games left out how well they foresee the moves made.
 //!
-//! --of: only the moves of bots whose name starts so (default: everybody's). Every K-th tick of a game with a choice.
+//! --of: only the moves of bots whose name starts so (default: everybody's); with --against those of whoever plays against them.
+//! --list FILE: only these games of DIR (the replay's name first on each line). Every K-th tick of a game with a choice.
 //! --net: a network's own odds beside them. --from OUT: starts from the weights of another run, held to them by --hold.
 
 use std::path::Path;
@@ -22,7 +23,11 @@ fn main() {
     let e = Engine::shipped("columns-21");
     let facts = Facts::of(&e);
     let nets: Vec<PvNet> = all("--net").iter().map(|p| PvNet::load(Path::new(p)).expect("a network")).collect();
-    let mut files: Vec<_> = std::fs::read_dir(&args[0]).unwrap().map(|f| f.unwrap().path()).collect();
+    let mut files: Vec<_> = match all("--list").first() {
+        Some(list) => std::fs::read_to_string(list).unwrap().lines().map(|l| Path::new(&args[0]).join(format!("{}.jsonl", l.split('\t').next().unwrap()))).collect(),
+        None => std::fs::read_dir(&args[0]).unwrap().map(|f| f.unwrap().path()).collect(),
+    };
+    let against = args.iter().any(|a| a == "--against");
     files.sort();
     // (the newest games)
     files.reverse();
@@ -34,7 +39,7 @@ fn main() {
                 let Some(path) = files.get(k).filter(|_| used.load(Relaxed) < most) else { return };
                 let Ok(text) = std::fs::read_to_string(path) else { continue };
                 let head: serde_json::Value = serde_json::from_str(text.lines().next().unwrap_or("")).unwrap_or_default();
-                let who = [0, 1].map(|i| head["bots"][i]["name"].as_str().unwrap_or("").starts_with(&of));
+                let who = [0, 1].map(|i| head["bots"][if against { 1 - i } else { i }]["name"].as_str().unwrap_or("").starts_with(&of));
                 if who == [false; 2] {
                     continue;
                 }

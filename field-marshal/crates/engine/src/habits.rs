@@ -17,12 +17,12 @@ use crate::step::zone_radius_at;
 use crate::Engine;
 
 /// Distances that count as one: 1, 2, 3, 4, 5 and 6, more.
-const FAR: usize = 6;
+pub(crate) const FAR: usize = 6;
 pub const FEET: usize = 7 * FAR + 4;
 pub const NUMBERS: usize = FEET + 20;
 pub type Numbers = [f32; NUMBERS];
 
-fn bucket(d: i32) -> usize {
+pub(crate) fn bucket(d: i32) -> usize {
     match d {
         ..=4 => (d.max(1) - 1) as usize,
         5 | 6 => 4,
@@ -146,10 +146,10 @@ const SPOTS: usize = 55;
 const AT_SPOT: usize = NUMBERS;
 const FROM: usize = AT_SPOT + 2 * SPOTS * GOS;
 const SIGHT: usize = FROM + 441 * GOS;
-const ARMED: usize = SIGHT + 12;
+pub(crate) const ARMED: usize = SIGHT + 12;
 /// Kinds of move for the weapons: standing, a step or a dash that closes in, keeps the distance or gets away.
-const KINDS: usize = 7;
-const FLAGS: usize = 9;
+pub(crate) const KINDS: usize = 7;
+pub(crate) const FLAGS: usize = 9;
 pub const WEIGHTS: usize = ARMED + FAR * KINDS * FLAGS;
 
 /// A move with its marks: the weights that count for it, each with how much.
