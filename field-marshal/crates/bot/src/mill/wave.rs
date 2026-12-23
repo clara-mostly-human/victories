@@ -1,7 +1,9 @@
 //! Whole games in waves on the GPU (`victris_gpu::wave`): what the CPU does for them. With `check` it follows
 //! every new position with the engine and the store's own fingerprint and names what differs.
 
+use super::shelf::Shelf;
 use super::*;
+use crate::store::SYMS;
 use std::sync::atomic::Ordering;
 use victris_gpu::wave::{code, is_shot, turn, unaimed, used_gun, Room, WvState};
 
@@ -32,6 +34,9 @@ pub struct Went {
     pub checked: u64,
     /// positions that were known with a tick less
     pub hinted: u64,
+    /// new positions the shelf had something of, those of them it had the answer of, and what went into it: positions, and those solved
+    pub had: [u64; 2],
+    pub kept: [u64; 2],
     /// lists of turns that are not the same, and turns in them
     pub lists: usize,
     pub turns: u32,
@@ -111,6 +116,28 @@ fn stands(e: &victris_engine::Engine, s: &State, x: usize) -> Option<u128> {
     Some((h[0] as u128) << 64 | h[1] as u128)
 }
 
+/// Is there anything in the air that a position is known without?
+fn aired(s: &State, frost: bool) -> bool {
+    s.n_projectiles > 0 || (frost && s.n_areas > 0)
+}
+
+/// Puts what is known of a position from before to a new one.
+fn know(gpu: &mut LastGpu, lists: &Lists, by: &By, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32, k: &victris_gpu::wave::Known) {
+    let l = [0, 1].map(|z| {
+        let (at, n, _) = lists.at[&(w, r, (by.key)(i, s, if z == 0 { g.x } else { 1 - g.x }, r))];
+        gpu.wave_list(at, n)
+    });
+    let exact = [0, 1].map(|z| k.plans[z].iter().flat_map(|p| &p.turns).filter_map(|(t, p)| l[z].iter().position(|k| k == t).map(|k| (k as u16, *p))).collect::<Vec<_>>());
+    gpu.wave_know(node, r, k, &exact);
+    let on = [0, 1].map(|z| {
+        let mut to: Vec<u16> = k.guess[z].iter().filter_map(|t| l[z].iter().position(|k| k == t).or_else(|| l[z].iter().position(|k| k & 255 == t & 255))).map(|k| k as u16).collect();
+        to.sort_unstable();
+        to.dedup();
+        to
+    });
+    gpu.wave_guess(node, &on);
+}
+
 fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32) -> bool {
     let known = stands(g.e, s, g.x).and_then(|k| hints.get(&(i, k)));
     let Some((est, guess)) = known.or_else(|| hints.get(&(i, g.win.key(s, g.x, r - 1).0))) else { return false };
@@ -128,7 +155,7 @@ fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: 
 }
 
 /// For each position a floor and a ceiling.
-pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints) -> Result<(Vec<[f32; 2]>, Went), String> {
+pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, mut shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
     let t0 = Instant::now();
     let mut gpu = LastGpu::open()?;
     gpu.kill = KILL.load(Ordering::Relaxed);
@@ -145,6 +172,10 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     for (i, g) in all.iter().enumerate() {
         lists.put(&mut gpu, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, room.turns)?;
         hint(&mut gpu, &lists, by, hints, g, i, i as u32, there[i].0.world as u32, &g.s, depth);
+        let pic = SYMS.iter().position(|y| *y == g.win.key(&g.s, g.x, depth).1).unwrap();
+        if let Some(k) = shelf.as_ref().filter(|_| !std::env::var("WAVE_SHELF_ROOT").is_ok_and(|v| v == "0")).and_then(|l| l.get(g.e, there[i].1, [g.s.fighters[g.x].pos, g.s.fighters[1 - g.x].pos], pic)) {
+            know(&mut gpu, &lists, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, &k);
+        }
     }
     let mut went = Went::default();
     // (whose map and rules, and the position)
@@ -153,6 +184,10 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     let mut lasts: Vec<(usize, u128, f32)> = Vec::new();
     let tree = std::env::var("WAVE_TREE").ok();
     let frost = gpu.wave_frost();
+    // (WAVE_SHELF_ALL=1: those with something in the air too)
+    let since: u32 = std::env::var("WAVE_SHELF_FROM").map_or(0, |v| v.parse().unwrap());
+    let use_of: u32 = std::env::var("WAVE_SHELF_USE").map_or(0, |v| v.parse().unwrap());
+    let all_kept = std::env::var("WAVE_SHELF_ALL").is_ok_and(|v| v == "1");
     let mut ends: Vec<(u32, victris_gpu::GState, u32)> = Vec::new();
     let (dump, mut most_kept) = (std::env::var("WAVE_DUMP").ok(), 0);
     // (how often what is asked for is gone through before the tick above goes on: with two ticks to go, and with more)
@@ -233,6 +268,27 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                         lasts.push((i, b.key, v));
                     } else {
                         lists.put(&mut gpu, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, room.turns)?;
+                        let known = match (&shelf, depth >= since && (b.bare || !aired(&st, frost) || all_kept)) {
+                            (Some(shelf), true) => shelf.get(g.e, b.key, [st.fighters[g.x].pos, st.fighters[1 - g.x].pos], gpu.wave_state(b.node).pic as usize),
+                            _ => None,
+                        };
+                        // (WAVE_SHELF_USE: for trials. 1 only those solved, 2 not what each side could hope for, 4 not their turns)
+                        let known = known.filter(|k| use_of & 1 == 0 || k.v[1] - k.v[0] <= 2.0 * eps * (1.0 + 0.8 * (r as f32 - 3.0))).map(|mut k| {
+                            if use_of & 2 != 0 {
+                                k.ests = [-20000.0, 20000.0];
+                            }
+                            if use_of & 4 != 0 {
+                                k.guess = Default::default();
+                            }
+                            k
+                        });
+                        if let Some(k) = known {
+                            know(&mut gpu, &lists, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, &k);
+                            went.had[0] += 1;
+                            went.had[1] += (k.v[1] - k.v[0] <= 2.0 * eps * (1.0 + 0.8 * (r as f32 - 3.0))) as u64;
+                            seen.insert(b.node, (i, st));
+                            continue;
+                        }
                         went.hinted += hint(&mut gpu, &lists, by, hints, g, i, b.node, there[i].0.world as u32, &st, r - 1) as u64;
                         seen.insert(b.node, (i, st));
                     }
@@ -309,6 +365,23 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             }
             hints.insert((*i, all[*i].win.key(s, all[*i].x, r).0), p);
         }
+    }
+    if let Some(shelf) = &mut shelf {
+        for (n, (i, s)) in &seen {
+            let (g, r) = (&all[*i], depth - (s.tick - all[*i].s.tick) as u32);
+            // (of those asked for themselves it is not known where the plan stands: kept as they are)
+            if r < 2 || !(all_kept || *n < all.len() as u32 || !aired(s, frost)) {
+                continue;
+            }
+            let Some(k) = gpu.wave_known(*n, r) else { continue };
+            let done = k.v[1] - k.v[0] <= 2.0 * eps * (1.0 + 0.8 * (r as f32 - 2.0));
+            let pic = if *n < all.len() as u32 { SYMS.iter().position(|y| *y == g.win.key(s, g.x, r).1).unwrap() } else { gpu.wave_state(*n).pic as usize };
+            if shelf.put(g.e, gpu.wave_key(*n), &k, [s.fighters[g.x].pos, s.fighters[1 - g.x].pos], pic) {
+                went.kept[0] += 1;
+                went.kept[1] += done as u64;
+            }
+        }
+        shelf.save().map_err(|e| e.to_string())?;
     }
     // (WAVE_TREE=FOLDER: the whole solved game of the last depth)
     if let Some(to) = tree {

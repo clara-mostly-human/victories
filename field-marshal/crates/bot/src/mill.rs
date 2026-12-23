@@ -15,6 +15,7 @@ mod desk;
 mod group;
 mod holds;
 mod index;
+pub mod shelf;
 mod shelves;
 mod trios;
 pub mod wave;

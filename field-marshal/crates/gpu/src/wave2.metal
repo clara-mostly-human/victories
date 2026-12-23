@@ -38,6 +38,8 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         v = float2(-loss[0] - more[1], loss[1] + more[0]);
         nodes[n].made = 0;
         nodes[n].wide = v.y - v.x;
+        nodes[n].first = v.x;
+        for (int k = 0; k < 2 * WKEPT; k++) nodes[n].odds[k / WKEPT][k % WKEPT] = 0;
         nodes[n].calls = nodes[n].many = 0;
         nodes[n].base = nodes[n].kin = NONE;
         nodes[n].kin_first = nodes[n].kin_next = 0;
@@ -375,8 +377,11 @@ kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (q.kin != NONE) kin_lift(id, (int)r, states, nodes, bounds, ests, fields, h);
     if (q.base == NONE) return;
     WV_CTX(c, W, states[id].world)
+    const float2 had = bounds[id], hoped = ests[id];
     veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
     if (q.opened != 0) return;
+    // (something new is known of it: who asked for it is to see that first)
+    if ((h.veils & 128) != 0 && (any(abs(bounds[id] - had) > 0.1f * wv_eps(h, r)) || any(abs(ests[id] - hoped) > 0.1f * wv_eps(h, r)))) return;
     const int ia = atomic_load_explicit(&asks[id].a, memory_order_relaxed), ib = atomic_load_explicit(&asks[id].b, memory_order_relaxed);
     const float a = ia == INT_MAX ? q.a : ia / 65536.0f, b = ia == INT_MAX ? q.b : ib / 65536.0f, eps = wv_eps(h, r);
     const float2 v = bounds[id], o = bounds[q.base];
@@ -1061,6 +1066,17 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
                         jobs[at++] = WvJob{place * 2 + z, (uint)k << 8 | t / 32, 0, 0, (uint)box[k], (uint)far[k], 0, 0};
                     }
                 }
+            }
+        }
+        if (lane == 0 && sure > (z == 0 ? out.x : -out.y)) {
+            for (int k = 0; k < WKEPT; k++) {
+                int at = 0;
+                for (int i = 1; i < WG; i++) {
+                    if (p[i] > p[at]) at = i;
+                }
+                q.best[z][k] = q.on[z][at];
+                q.odds[z][k] = p[at] > 0 ? (ushort)clamp(p[at] / whole * 65535, 1.0f, 65535.0f) : 0;
+                p[at] = 0;
             }
         }
         if (z == 0) {

@@ -56,6 +56,7 @@ struct WvState {
 static_assert(sizeof(WvF) == 18 && sizeof(WvP) == 12 && sizeof(WvA) == 10, "WvF");
 static_assert(sizeof(WvState) == 104 + 12 * WP, "WvState");
 
+#define WKEPT 8
 struct WvNode {
     float a, b;            // what is asked in this wave: only worths between the two matter
     // Each guessed turn has a strip of cells: one for each of the other side's turns that aims no shot (among them, for each
@@ -90,9 +91,11 @@ struct WvNode {
     float wide;            // how far apart its floor and ceiling were before anything was known
     // (of one without what is in the air: in how many passes some with it had to be worked on, and how many there are)
     uint calls, many;
-    uint none;
+    float first;           // (and its floor then)
+    // The mix behind each side's floor (their ceiling): which turns, and how likely of 65535 (0: none; the likeliest eight if there are more).
+    ushort best[2][WKEPT], odds[2][WKEPT];
 };
-static_assert(sizeof(WvNode) == 160 + 22 * WG, "WvNode");
+static_assert(sizeof(WvNode) == 160 + 22 * WG + 8 * WKEPT, "WvNode");
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;

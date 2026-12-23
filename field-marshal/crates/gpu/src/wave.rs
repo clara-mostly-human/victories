@@ -41,6 +41,8 @@ const HEAD: i32 = 26;
 /// shots in the air a position has room for (TP in that build of the programs)
 pub const SHOTS: usize = 8;
 const GUESS: usize = 32;
+/// turns kept of the mix behind a floor or a ceiling
+const BEST: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -89,7 +91,7 @@ pub struct WvState {
     pub x: u8,
     pads: u8,
     over: u8,
-    pic: u8,
+    pub pic: u8,
     none: u8,
     f: [WvF; 2],
     p: [WvP; SHOTS],
@@ -305,9 +307,11 @@ struct Node {
     wide: f32,
     calls: u32,
     many: u32,
-    none: u32,
+    first: f32,
+    best: [[u16; BEST]; 2],
+    odds: [[u16; BEST]; 2],
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 160 + 22 * GUESS);
+const _: () = assert!(std::mem::size_of::<Node>() == 160 + 22 * GUESS + 8 * BEST);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -335,6 +339,29 @@ pub struct Born {
     pub gain: i16,
     /// without the shots in the air
     pub bare: bool,
+}
+
+/// What is known of a position when the waves are done.
+#[derive(Clone, Default, Debug)]
+pub struct Known {
+    /// it is worth so much at least and at most, and likely
+    pub v: [f32; 2],
+    /// what each side could hope for (20000 and more either way: nobody has tried)
+    pub ests: [f32; 2],
+    /// What stands behind the floor (ours) and the ceiling (theirs). None: nothing was found that does better than what holds for
+    /// every plan.
+    pub plans: [Option<Plan>; 2],
+    /// the turns that were thought of last (`code`s)
+    pub guess: [Vec<u32>; 2],
+}
+#[derive(Clone, Default, Debug)]
+pub struct Plan {
+    /// (`code`s, and how likely of 65535; none: they are not known, the plan is that of a position that is the same but for the timers)
+    pub turns: Vec<(u32, u16)>,
+    /// How likely at most it stands on a tile when the shots of each tick fly: for each tick how far off it can be, and tiles of 15 x 15
+    /// around where it stands now, as the picture of the position's key shows them, with their chance: 170 is for sure, more if the
+    /// other hits with power then.
+    pub on: Vec<(u8, Vec<(u8, u8)>)>,
 }
 
 /// What so many waves came to, in all.
@@ -706,6 +733,82 @@ impl LastGpu {
             (0..q.n[z] as usize).filter(|k| q.used[z][*k] == last).map(|k| q.list[z] + q.on[z][k] as u32).map(|at| self.buf_of::<u32>(0, V_TURNS, at as usize + 1)[at as usize]).collect()
         });
         Some((self.est(i), l))
+    }
+    fn field(&self, i: u32, z: usize, r: u32) -> std::ops::Range<usize> {
+        let h = &self.buf_of::<Head>(0, HEAD, 1)[0];
+        let at = (2 * i as usize + z) * h.fs as usize;
+        at..at + r as usize * TILES
+    }
+    pub fn wave_key(&self, i: u32) -> u128 {
+        let k = self.buf_of::<[u64; 2]>(0, V_KEYS, i as usize + 1)[i as usize];
+        (k[0] as u128) << 64 | k[1] as u128
+    }
+    /// What is known of a position with `r` ticks to go (not of those the waves began with), if it is more than what holds for every plan.
+    pub fn wave_known(&self, i: u32, r: u32) -> Option<Known> {
+        let q = &self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        let v = self.wave_bounds(i);
+        let root = i < self.buf_of::<Head>(0, HEAD, 1)[0].roots;
+        let first = if root { [-1000.0, 1000.0] } else { [q.first, q.first + q.wide] };
+        let more = [v[0] > first[0] + 1e-3, v[1] < first[1] - 1e-3];
+        if more == [false; 2] {
+            return None;
+        }
+        let plans = [0, 1].map(|z| {
+            more[z].then(|| Plan {
+                turns: (0..BEST).filter(|k| q.odds[z][*k] > 0).map(|k| (self.buf_of::<u32>(0, V_TURNS, (q.list[z] + q.best[z][k] as u32) as usize + 1)[(q.list[z] + q.best[z][k] as u32) as usize], q.odds[z][k])).collect(),
+                on: if root { Vec::new() } else {
+                    let f = self.field(i, z, r);
+                    self.buf_of::<u16>(0, V_FIELDS, f.end)[f].chunks(TILES).map(|t| (t[225].min(255) as u8, t[..225].iter().enumerate().filter(|c| *c.1 > 0).map(|c| (c.0 as u8, (*c.1 as u32).div_ceil(257) as u8)).collect())).collect()
+                },
+            })
+        });
+        Some(Known { v, ests: self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize], plans, guess: self.wave_plan(i).map_or(Default::default(), |p| p.1) })
+    }
+    /// Puts what was found before to a new position with `r` ticks to go (its lists are there): what is better than what it has.
+    pub fn wave_know(&mut self, i: u32, r: u32, k: &Known, places: &[Vec<(u16, u16)>; 2]) {
+        let mut v = self.wave_bounds(i);
+        for z in 0..2 {
+            let Some(p) = &k.plans[z] else { continue };
+            let root = i < self.buf_of::<Head>(0, HEAD, 1)[0].roots;
+            if (p.on.len() != r as usize && !root) || (if z == 0 { k.v[0] <= v[0] } else { k.v[1] >= v[1] }) {
+                continue;
+            }
+            v[z] = k.v[z];
+            let f = if root { 0..0 } else { self.field(i, z, r) };
+            for (to, (far, on)) in self.buf_of::<u16>(0, V_FIELDS, f.end)[f].chunks_mut(TILES).zip(&p.on) {
+                to.fill(0);
+                to[225] = *far as u16;
+                for (t, c) in on {
+                    to[*t as usize] = *c as u16 * 257;
+                }
+            }
+            let q = &mut self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+            q.odds[z] = [0; BEST];
+            for (n, (t, p)) in places[z].iter().take(BEST).enumerate() {
+                (q.best[z][n], q.odds[z][n]) = (*t, *p);
+            }
+        }
+        self.buf_of::<[f32; 2]>(0, V_BOUNDS, i as usize + 1)[i as usize] = v;
+        self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize] = k.ests.map(|e| if e.abs() > 0.5 * UNTRIED { e } else { e.clamp(v[0], v[1]) });
+    }
+    /// The turns each side is to begin with at a position nobody has worked on.
+    pub fn wave_guess(&mut self, i: u32, guess: &[Vec<u16>; 2]) {
+        let was = (self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize], self.buf_of::<[u32; 4]>(0, V_ASKS, i as usize + 1)[i as usize][3]);
+        self.wave_hint(i, 0.0, guess);
+        self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize] = was.0;
+        self.buf_of::<[u32; 4]>(0, V_ASKS, i as usize + 1)[i as usize][3] = was.1;
+        // (and the mix known for it: those with something in the air begin with that)
+        let q = &mut self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        if q.made == 0 {
+            return;
+        }
+        for z in 0..2 {
+            for (t, p) in q.best[z].iter().zip(q.odds[z]).filter(|b| b.1 > 0) {
+                if let Some(k) = q.on[z][..q.n[z] as usize].iter().position(|o| o == t) {
+                    q.mix[z][k] = p as f32 / 65535.0;
+                }
+            }
+        }
     }
     pub fn wave_list(&self, at: u32, n: u16) -> Vec<u32> {
         self.buf_of::<u32>(0, V_TURNS, at as usize + n as usize)[at as usize..].to_vec()

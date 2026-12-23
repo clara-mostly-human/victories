@@ -9056,9 +9056,11 @@ fn main() {
                 let room = victris_gpu::wave::Room { nodes: m("--wave-nodes", 1.0), lasts: m("--wave-lasts", 1.0), strips: m("--wave-strips", 0.5), asked: m("--wave-asked", 0.5), cells: m("--wave-cells", 8.0), misses: m("--wave-misses", 2.0), turns: m("--wave-turns", 20.0), todo: m("--wave-todo", 8.0) };
                 eprintln!("room for the waves: {:.2} GB", room.bytes(max) as f64 / 1e9);
                 // (--wave-from N: with so many ticks first, then one more at a time, each from what the last came to)
+                // (--shelf FILE: what is known of positions already, and where all that is found out goes)
+                let mut shelf = opt("--shelf").map(|p| marshal::mill::shelf::Shelf::open(&p).expect("the shelf"));
                 let mut hints = Default::default();
                 for d in (num("--wave-from", max as f64) as u32).max(2)..=max {
-                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints) {
+                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut()) {
                         Ok((v, went)) => {
                             eprintln!("{d} ticks: {went:?}");
                             if std::env::var("VLAST_PROF").is_ok() {
