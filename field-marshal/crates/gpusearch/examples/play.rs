@@ -185,7 +185,7 @@ fn main() {
                 // the turns that the ways would play, worked out closer by the judges where they had few lines: how much less they are worth than the judge's own
                 let mut line = format!("{k}: tick {}, value{};", now.tick, truth.iter().map(|t| format!(" {:.4}", t.1)).collect::<String>());
                 for p in 0..ways {
-                    let (_, l, _) = ask(&mut by[p], old.as_ref(), now, think, u32::MAX);
+                    let (_, l, _) = ask(&mut by[p], old.as_ref(), now, times[p], u32::MAX);
                     if truth.is_empty() { continue; }
                     let (root, v) = worth(&mut by[p]);
                     let uneven: f64 = [0, 1].map(|x| {
