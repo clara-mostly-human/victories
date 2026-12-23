@@ -139,6 +139,8 @@ fn pairs_as_one_by_one(map: &str) {
     // by floor: tables, pairs, how far they were off in the forest and by the yardstick, and the table's gain likewise
     let mut off = [(0u32, 0u32, 0f64, 0f64, 0f64, 0f64); 2];
     let mut went_on = 0;
+    // the root solved as a table (`Search::root_settled`): how far its worth is off, in the forest and by the yardstick, and how far it is from the mean of the lines
+    let mut worth = [0f64; 3];
     for g in 0..100 {
         if off[0].0 >= 6 { break; }
         let mut s: State = e.new_match(g);
@@ -185,6 +187,8 @@ fn pairs_as_one_by_one(map: &str) {
                     *o = (o.0 + 1, o.1 + turns.len() as u32, o.2 + apart(1), o.3 + apart(2), o.4, o.5);
                     if let [Some(a), Some(b), Some(c)] = gain { (o.4, o.5) = (o.4 + (a - b).abs(), o.5 + (a - c).abs()); }
                 }
+                let w = [0, 1, 2].map(|k| all[k].root_settled(&s).1);
+                worth.iter_mut().zip([w[0] - w[1], w[0] - w[2], w[0] - all[0].value()]).for_each(|(a, b)| *a += b.abs() as f64);
                 let last = s;
                 let pair = [0, 1].map(|x| lists[0][x].iter().max_by_key(|a| a.1).unwrap().0);
                 e.step(&mut s, &pair);
@@ -203,6 +207,9 @@ fn pairs_as_one_by_one(map: &str) {
         }
     }
     f.close();
+    let n = off[0].0 as f64;
+    println!("{map}: the root solved as a table is {:.4} off its worth in pvsearch, by the yardstick {:.4}; from the mean of the lines {:.4}", worth[0] / n, worth[1] / n, worth[2] / n);
+    assert!(worth[0] < 2.0 * worth[1] + 0.005 * n);
     for (o, floor) in off.iter().zip([50, 400]) {
         println!("{map}: {} tables, {} pairs up to {floor} lines: a pair is {:.4} off its result in pvsearch, by the yardstick {:.4}; the gain of the mix {:.4} and {:.4}; {went_on} went on",
             o.0, o.1, o.2 / o.1.max(1) as f64, o.3 / o.1.max(1) as f64, o.4 / o.0.max(1) as f64, o.5 / o.0.max(1) as f64);
@@ -217,3 +224,62 @@ fn pairs_get_their_lines_on_columns() { pairs_as_one_by_one("columns-21"); }
 fn pairs_get_their_lines_on_pillars() { pairs_as_one_by_one("pillars-21"); }
 #[test]
 fn pairs_get_their_lines_on_arena() { pairs_as_one_by_one("arena-21"); }
+
+/// Trees of several networks at once, in the same waves: each search and each reading must be, to the last bit, what it is with nothing else
+/// under way.
+#[test]
+fn networks_side_by_side() {
+    let map = "pillars-21";
+    let (e, cfg, lines) = (Engine::shipped(map), config(map), number("LINES", 900) as u32);
+    let mut rng = Rng::new(11);
+    let nets: Vec<Arc<PvNet>> = (0..6).map(|k| {
+        let mut n = net_of(map);
+        n.w.iter_mut().for_each(|w| *w *= 1.0 + k as f32 * (rng.unit() as f32 - 0.5) / 8.0);
+        Arc::new(n.widened())
+    }).collect();
+    let mut at: Vec<State> = Vec::new();
+    for g in 0..8 {
+        let (mut s, mut buf) = (e.new_match(g), Vec::new());
+        for _ in 0..4 * g {
+            if s.result.is_some() { break; }
+            let pair = [0, 1].map(|x| { turns_full(&e, &s, x, &[None; 3], 0, &mut buf); buf[rng.below(buf.len())] });
+            let was = s;
+            e.step(&mut s, &pair);
+            if s.result.is_some() { s = was; }
+        }
+        at.push(s);
+    }
+    let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 1024, most: 8, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
+    let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) };
+    // (with six networks new places are taken, and used again)
+    let mut last: Option<Vec<_>> = None;
+    for together in [true, false, true] {
+        let minds: Vec<_> = nets.iter().map(|n| f.mind(n).unwrap()).collect();
+        let one = |i: usize| {
+            let (s, net) = (&at[i / nets.len()], i % nets.len());
+            let ground = minds[net].ground(i);
+            let read = ground.read(&[(*s, 0), (*s, 1)]).unwrap();
+            on_ground(Some(ground));
+            let mut a = Search::new(&e, &nets[net], cfg);
+            a.iterate(s, lines);
+            on_ground(None);
+            (a.root(), a.value().to_bits(), a.visits(), read.concat().iter().map(|v| v.to_bits()).collect::<Vec<u32>>())
+        };
+        let all = nets.len() * at.len();
+        let start = std::sync::Barrier::new(all);
+        let now: Vec<_> = if together {
+            std::thread::scope(|t| {
+                let on: Vec<_> = (0..all).map(|i| { let (one, start) = (&one, &start); t.spawn(move || { start.wait(); one(i) }) }).collect();
+                on.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        } else { (0..all).map(one).collect() };
+        for (i, a) in now.iter().enumerate() {
+            assert!(a.2 >= lines);
+            if i % nets.len() > 0 { assert!(a.0 != now[i - 1].0 && a.3 != now[i - 1].3, "position {}: networks {} and {} say the same", i / nets.len(), i % nets.len() - 1, i % nets.len()); }
+            if let Some(l) = &last { assert!(*a == l[i], "position {}, network {}: another tree beside others than alone", i / nets.len(), i % nets.len()); }
+        }
+        last = Some(now);
+    }
+    f.close();
+    assert_eq!(f.used()[0], 0, "some of the store was never given back");
+}

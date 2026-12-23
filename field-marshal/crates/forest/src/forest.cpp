@@ -38,14 +38,25 @@ static inline uint mulhi(uint a, uint b) { return (uint)((uint64_t)a * b >> 32);
 #define ONE_LANE
 static inline uint from_one(uint v) { return v; }
 static inline uint4 from_one(uint4 v) { return v; }
-typedef float GRow;
-static inline void row_put(GRow* to, const float* from) { memcpy(to, from, OUT * sizeof(float)); }
-static inline void row_copy(GRow* to, const GRow* from) { memcpy(to, from, OUT * sizeof(float)); }
-static inline float row_score(const GRow* r) { return r[0]; }
-struct GFresh { uint now, n, had, spare; };
+#define NETS 8
+struct GFresh { uint now, had, n[NETS], from[NETS]; };
 struct GSeen { uint a, b, row, view; };
 #define H2 256
 #include "tree.h"
+static inline void row_put(GRow* to, const float* from) {
+    float top = -1e30f;
+    for (uint i = 0; i < KINDS; i++) top = std::max(top, from[1 + i]);
+    memset(to + 4 + KINDS, 0, WAYS);
+    for (uint i = 0; i < KINDS; i++) {
+        uint b = (uint)std::min(sqrtf(top - from[1 + i]) * BELOW + 0.5f, 1023.0f);
+        to[4 + i] = (uchar)(b >> 2);
+        to[4 + KINDS + i / 4] |= (uchar)((b & 3) << 2 * (i & 3));
+    }
+    memcpy(to, from, 4);
+}
+static inline void row_copy(GRow* to, const GRow* from) { memcpy(to, from, ROW); }
+static inline float row_kind(const GRow* r, uint k) { float b = (float)((uint)r[4 + k] << 2 | (r[4 + KINDS + k / 4] >> 2 * (k & 3) & 3)) * (1.0f / BELOW); return -b * b; }
+static inline float row_score(const GRow* r) { float v; memcpy(&v, r, 4); return v; }
 #include "forest.h"
 
 struct Tables {  // (as `RawTables` in lib.rs)
@@ -74,7 +85,9 @@ static void f_lists(const Forest& w, const World& c, uint g) {
     uint code[TURNS_MAX];
     float prior[TURNS_MAX];
     int n = turns(c, s, (int)x, aim, code);
-    shares(t.rows + (size_t)(2 * node + x) * OUT + 1, w.A->even, ways_out(c, s, (int)x, aim), n, code, prior);
+    float said[KINDS];
+    for (uint k = 0; k < KINDS; k++) said[k] = row_kind(t.rows + (size_t)(2 * node + x) * ROW, k);
+    shares(said, w.A->even, ways_out(c, s, (int)x, aim), n, code, prior);
     uint at = aadd(&t.T->acts, room_of(L, x, (uint)n, from, to));
     for (uint i = from; i < to; i++) new_act(t.acts[at * ACT_STEP + i - from], code[i], prior[i]);
     lists_at(d, L, x, (uint)n, at);
@@ -95,7 +108,7 @@ template <class F> static void each(uint many, uint threads, F body) {
 
 extern "C" {
 unsigned fo_sizes(int k) {
-    const unsigned z[] = {sizeof(GPos), sizeof(GF), sizeof(GShot), sizeof(GArea), sizeof(GRules), sizeof(GAims), sizeof(FNode), sizeof(FTree), sizeof(FAsk), sizeof(FCount), sizeof(FBoard), sizeof(GFresh), sizeof(GSeen), SC_ALL, sizeof(GRow) * OUT, TURNS_MAX, LINES_MOST, LISTS_ROOM, UNIT, PAIRS_MOST};
+    const unsigned z[] = {sizeof(GPos), sizeof(GF), sizeof(GShot), sizeof(GArea), sizeof(GRules), sizeof(GAims), sizeof(FNode), sizeof(FTree), sizeof(FAsk), sizeof(FCount), sizeof(FBoard), sizeof(GFresh), sizeof(GSeen), SC_ALL, ROW, TURNS_MAX, LINES_MOST, LISTS_ROOM, UNIT, PAIRS_MOST, NETS};
     return k < (int)(sizeof z / sizeof z[0]) ? z[k] : 0;
 }
 struct At {  // (as `RawAt` in forest.rs)

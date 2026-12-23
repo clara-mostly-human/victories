@@ -8,11 +8,12 @@ src=$here/field-marshal; bin=$src/target/release/ownplay
 gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 # Memory: the GPU's store is taken once and never grows. The program ends itself (exit 3, "ENDED") at `limit` GB, everything counted, and
 # when macOS says for 3 seconds that the machine is short of memory, whoever uses it.
-store=${STORE:-$(( gb >= 60 ? 12 : gb >= 30 ? 3 : 2 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : gb >= 30 ? 7 : 5 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : gb >= 30 ? 192 : 128 ))}
+if [ $gb -ge 60 ]; then store=12; elif [ $gb -ge 30 ]; then store=3.5; else store=2; fi; store=${STORE:-$store}
+limit=${LIMIT:-$(( gb >= 60 ? 24 : gb >= 30 ? 7 : 5 ))}; games=${GAMES:-$(( gb >= 60 ? 768 : gb >= 30 ? 256 : 160 ))}
 map=${MAP:-$(cat map 2>/dev/null || echo pillars-21)}
 root() { # MAP: a folder as the training's, with its settings of Dec 23
     r=$here/measure/$1; mkdir -p "$r"; echo "$2" > "$r/lines.txt"; echo 50 > "$r/steady.txt"; touch "$r/reach" "$r/whole"
-    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; echo 2 > "$r/sum_aims.txt"; echo 12000 > "$r/mix.txt"; touch "$r/dodge" "$r/dodge_into"; fi
+    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; echo 1 > "$r/sum_aims.txt"; touch "$r/by_table"; echo 12000 > "$r/mix.txt"; touch "$r/dodge" "$r/dodge_into"; fi
 }
 root pillars-21 6400; root columns-21 6400; root arena-21 1600
 play() { # NAME SECONDS MAP GAMES STORE_GB SLICE more...
@@ -33,12 +34,11 @@ check) # the trees on the GPU against the processor's own search, and the leak c
     cmp out/leak-a.own out/leak-b.own && echo "24 games with all that is hidden made up anew: byte for byte the same" ;;
 speed) play speed 240 "$map" "$games" "$store" 8 ;;
 steps) play steps 60 "$map" "$games" "$store" 8 --time 20 ;;
-sweep)
-    play g256 60 "$map" 256 "$store" 8
-    play s1 60 "$map" "$games" "$store" 8 --streams 1
-    play s3 60 "$map" "$games" "$store" 8 --streams 3
-    play w2048 60 "$map" "$games" "$store" 8 --wave 2048
-    play w8192 60 "$map" "$games" "$store" 8 --wave 8192
-    play waves4 60 "$map" "$games" "$store" 8 --waves 4 ;;
+sweep) # (32 GB: what more games at once and more queues bring)
+    play g192 50 "$map" 192 "$store" 8
+    play g288 50 "$map" 288 "$store" 8
+    play g288s3 50 "$map" 288 "$store" 8 --streams 3
+    play g288s4 50 "$map" 288 "$store" 8 --streams 4
+    play g288steps 50 "$map" 288 "$store" 8 --time 20 ;;
 *) sed -n 2,3p "$0" ;;
 esac

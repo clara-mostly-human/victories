@@ -10,7 +10,7 @@
 //   f_grow    a position             where a second line came to: the position itself, from the one before it
 //   f_lists   a SIMD group a list    ... and either fighter's turns there
 //   f_leaf    a new position         the turns played, and the board as each fighter sees it
-//   (the network, for the boards it has not read lately)
+//   (the networks, for the boards they have not read lately: trees of several are in one wave, each network has rows of its own)
 //   f_back    a line                 its result, counted at all positions it went by
 // Nobody but a tree's own SIMD group touches it in `f_walk`, so there the counts are plain numbers. A line counts on its way down as
 // what the position is worth so far (`FStep::est`); on the way back that is put right. A position that a line of this wave made or
@@ -51,6 +51,7 @@ struct FTree {
     uint nodes, grown, acts;                   // what is there
     uint full;                                 // 1: no room for the next lines
     uint dropped, steps;                       // lines that were taken back; positions that lines went by
+    uint net;                                  // the network it is searched with, below NETS
     uint pairs;                                // not 0: every line begins with one of so many pairs of the root's turns, the one with the fewest lines
     GAims aim;
     uint pair[PAIRS_MOST], kid[PAIRS_MOST];    // they, and the position that each leads to + 1 (0: none yet)
@@ -66,7 +67,8 @@ struct FLine {
 enum { L_NONE = 0, L_NEW = 1, L_GROW = 2, L_VALUE = 3, L_STOP = 4, L_WIDE = 5 };
 
 struct FBoard { uint a, b, now, row; };        // a board the network was asked about: its name, the wave that wrote it, where its numbers are
-#define FRESH_ROW 0x40000000u
+#define FRESH_ROW 0x40000000u  /* | the network << FRESH_NET | its place among the new boards of that */
+#define FRESH_NET 27
 
 // what a wave is told (slot 30)
 struct FAsk {
@@ -75,7 +77,8 @@ struct FAsk {
     float c, fpu, even, share;  // share: a tree has at most 1 + share * the lines so far under way
     uint ring, known_mask;      // boards whose numbers are kept, and places for their names - 1: powers of two
     uint reads;                 // positions that somebody wants the network's numbers of, no tree's: read beside the lines' new ones
-    uint salt;                  // the network's own: what another one said of a board is not what this one says
+    uint salt[NETS];            // a network's own: what another one said of a board is not what this one says
+    uint from[NETS];            // where the rows of the boards that are new to it begin: a multiple of 16, with room for all it can be asked
 };
 #define A_GROW 0
 #define A_LISTS 1
@@ -102,7 +105,7 @@ struct Forest {
     device const FPlace* table;
     device GRow* ring;
     device FBoard* boards;
-    device const GPos* asked;   // the positions of `FAsk::reads`, whose sight of each (0, 1), and where the numbers go, OUT each
+    device const GPos* asked;   // the positions of `FAsk::reads`, whose sight of each (0, 1) | the network << 1, and where the numbers go, ROW each
     device const uint* asked_view;
     device GRow* answers;
     // of the wave
@@ -127,7 +130,7 @@ struct Grove {
     device GPos* pos;
     device GAct* acts;
     device uint4* kids;         // the position + 1 (0: free), the pair, the child + 1
-    device GRow* rows;          // OUT a board, two boards a position
+    device GRow* rows;          // ROW a board, two boards a position
 };
 inline Grove grove(thread const Forest& w, uint slot) {
     Grove t;
@@ -414,10 +417,13 @@ inline void f_next(thread const Forest& w) {
     device FCount& N = *w.N;
     N.begun += 1;
     // (the boards of the wave before have their places now)
-    N.rows += w.fresh->n;
+    for (uint q = 0; q < NETS; q++) {
+        N.rows += w.fresh->n[q];
+        w.fresh->n[q] = 0;
+        w.fresh->from[q] = w.A->from[q];
+    }
     N.had += w.fresh->had;
     w.fresh->now = w.A->now;
-    w.fresh->n = 0;
     w.fresh->had = 0;
     N.n_leaves = N.leaves + w.A->reads;
     N.n_growing = N.growing;
@@ -502,7 +508,8 @@ inline void f_read(thread const Forest& w, thread const World& c, uint v, device
     if (k >= w.N->n_leaves || w.leaf_row[v] == NONE) return;
     Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, true);
     cnt[v] = (ushort)encode(c, w.leaf_pos[k], (int)(v & 1), o);
-    o.name.a ^= w.A->salt;
+    uint made = w.N->n_leaves - w.A->reads, q = k < made ? w.told[w.lines[w.leaf[k]].slot].net : w.asked_view[k - made] >> 1;
+    o.name.a ^= w.A->salt[q];
     FBoard b = w.boards[o.name.a & w.A->known_mask];
     w.seen[v].a = o.name.a;
     w.seen[v].b = o.name.b;
@@ -512,14 +519,14 @@ inline void f_read(thread const Forest& w, thread const World& c, uint v, device
         aadd(&w.fresh->had, 1);
         return;
     }
-    uint row = aadd(&w.fresh->n, 1);
+    uint row = aadd(&w.fresh->n[q], 1);
     if ((row & 3) == 0) aadd(&w.N->args[A_FIRST][1], 1);
     if ((row & 15) == 0) {
         aadd(&w.N->args[A_SECOND][1], 1);
         aadd(&w.N->args[A_THIRD][1], 1);
     }
-    w.seen[row].view = v;
-    w.leaf_row[v] = FRESH_ROW | row;
+    w.seen[w.A->from[q] + row].view = v;
+    w.leaf_row[v] = FRESH_ROW | q << FRESH_NET | row;
 }
 // ---------------------------------------------------------------- and back
 
@@ -528,14 +535,16 @@ inline void f_read(thread const Forest& w, thread const World& c, uint v, device
 inline float row_of(thread const Forest& w, device const float* out, uint v, device GRow* to) {
     uint r = w.leaf_row[v], mask = w.A->ring - 1;
     if ((r & FRESH_ROW) == 0) {
-        device const GRow* from = w.ring + (size_t)r * OUT;
+        device const GRow* from = w.ring + (size_t)r * ROW;
         row_copy(to, from);
         return row_score(from);
     }
-    r &= ~FRESH_ROW;
-    device const float* from = out + (size_t)r * OUT;
-    uint row = w.N->rows + r, a = w.seen[v].a;
-    row_put(w.ring + (size_t)(row & mask) * OUT, from);
+    uint q = (r & ~FRESH_ROW) >> FRESH_NET, row = w.N->rows, a = w.seen[v].a;
+    r &= (1u << FRESH_NET) - 1;
+    device const float* from = out + (size_t)(w.A->from[q] + r) * OUT;
+    for (uint p = 0; p < q; p++) row += w.fresh->n[p];
+    row += r;
+    row_put(w.ring + (size_t)(row & mask) * ROW, from);
     row_put(to, from);
     device FBoard& b = w.boards[a & w.A->known_mask];
     if (aswap(&b.now, w.A->now) != w.A->now) {
@@ -559,8 +568,8 @@ inline void f_back(thread const Forest& w, device const float* out, uint me) {
     if (L.leaf != 0) {
         uint k = 2 * (L.leaf - 1);
         if (w.leaf_row[k] != NONE) {
-            device GRow* to = t.rows + (size_t)(2 * L.id) * OUT;
-            float a = row_of(w, out, k, to), b = row_of(w, out, k + 1, to + OUT);
+            device GRow* to = t.rows + (size_t)(2 * L.id) * ROW;
+            float a = row_of(w, out, k, to), b = row_of(w, out, k + 1, to + ROW);
             v = whole(worth_of((a - b) * 0.5f));
             t.nodes[L.id].v = v;
             t.nodes[L.id].state = W_READY;
@@ -593,5 +602,5 @@ inline void f_back(thread const Forest& w, device const float* out, uint me) {
 // the numbers that somebody asked for (`FAsk::reads`)
 inline void f_answer(thread const Forest& w, device const float* out, uint i) {
     if (i >= w.A->reads) return;
-    row_of(w, out, 2 * (w.N->n_leaves - w.A->reads + i) + (w.asked_view[i] & 1), w.answers + (size_t)i * OUT);
+    row_of(w, out, 2 * (w.N->n_leaves - w.A->reads + i) + (w.asked_view[i] & 1), w.answers + (size_t)i * ROW);
 }

@@ -9,6 +9,7 @@
 #define kernel
 #define packed_float4 float4
 #define packed_half4 half4
+#define packed_uchar4 uchar4
 #define as_uint_ as_uint
 template <class T, class U> inline T as_type(U v) { return *(__private T*)&v; }
 #define packed_ushort4 ushort4
@@ -48,3 +49,13 @@ inline float4 fake_float4(half4 v) { return convert_float4(v); }
 #define float4(v) fake_float4(v)
 inline half4 fake_half4(float4 v) { return convert_half4(v); }
 inline half4 fake_half4(half4 v) { return v; }
+inline float4 fake_float4(float v) { return (float4)(v, v, v, v); }
+inline float4 fake_float4(uint4 v) { return convert_float4(v); }
+inline uint4 fake_uint4(float4 v) { return convert_uint4(v); }
+inline uint4 fake_uint4(uchar4 v) { return convert_uint4(v); }
+inline uint4 fake_uint4(uint v) { return (uint4)(v, v, v, v); }
+inline uint4 fake_uint4(uint a, uint b, uint c, uint d) { return (uint4)(a, b, c, d); }
+#define uint4(...) fake_uint4(__VA_ARGS__)
+inline uchar4 fake_uchar4(uint4 v) { return convert_uchar4(v); }
+inline uchar4 fake_uchar4(uchar4 v) { return v; }
+#define uchar4(v) fake_uchar4(v)

@@ -27,6 +27,16 @@ pub struct PvConfig {
     pub even: f32,
     /// the same at the root (self-play raises it to look wider)
     pub even_root: f32,
+    /// Only this fighter's root is that wide, the other's keeps `even`: what a side tries out itself says nothing of what the other does. None: both are.
+    pub wide_only: Option<usize>,
+    /// In this share of the lines through a position a fighter takes one of its usual turns by chance, drawn from its own counts there, in place of its best one. Both take their best turn by the
+    /// same counts, so without this they fall into step, some pairs of turns never meet, and where both must mix the mean is that of play in step, not the solution's. 0: always the best.
+    pub shake: f32,
+    /// The same only at positions so many lines ran through.
+    pub shake_from: u32,
+    /// The chance turns are drawn from the solution of the position's own table (what the pairs of its most searched turns came to so far, solved again each time the lines there double) in place of
+    /// each side's counts.
+    pub settle: bool,
     /// a turn not yet tried counts as the position's own value less this
     pub fpu: f32,
     /// a line never runs longer than this many ticks
@@ -117,7 +127,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, sum_aims: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, wide_only: None, shake: 0.0, shake_from: 2, settle: false, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, sum_aims: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
     }
 }
 
@@ -474,6 +484,8 @@ pub struct Search<'a> {
     nodes: Vec<Node>,
     index: Index,
     path: Vec<(u32, u16, u16)>,
+    /// `PvConfig::settle`: the solved tables by position, and how many lines had run through it then
+    mixes: std::collections::HashMap<usize, (u32, ([Vec<(u16, f32)>; 2], f32))>,
     asked: u64,
     pass: [Pass; 2],
     reads: std::rc::Rc<std::cell::RefCell<Reads>>,
@@ -1209,7 +1221,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge, into: cfg.dodge_into, sharp: cfg.sharp }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false, into: false, sharp: 0.0 }, goal: 0, ahead: 0, extra: 0, far_cells: Default::default(), onward: Default::default(), hits: Default::default(), model: None, pair: None, told: false, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge, into: cfg.dodge_into, sharp: cfg.sharp }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), mixes: Default::default(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false, into: false, sharp: 0.0 }, goal: 0, ahead: 0, extra: 0, far_cells: Default::default(), onward: Default::default(), hits: Default::default(), model: None, pair: None, told: false, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1340,7 +1352,12 @@ impl<'a> Search<'a> {
             let known = self.cfg.known.then(|| self.root_known.unwrap_or_else(|| Known::start(self.e, root)));
             let nd = self.sight(root, known);
             self.nodes.push(nd);
-            self.lists(0, root, self.cfg.even_root);
+            if self.cfg.wide_only.is_some() {
+                self.lists(0, root, self.cfg.even);
+                self.widen_root();
+            } else {
+                self.lists(0, root, self.cfg.even_root);
+            }
         } else if self.nodes[0].rest.is_some() {
             self.lists(0, root, self.cfg.even);
             self.widen_root();
@@ -1350,8 +1367,9 @@ impl<'a> Search<'a> {
     /// The root's lists as wide as a root's are; what a known opponent does is not widened.
     fn widen_root(&mut self) {
         let (even, wide) = (self.cfg.even, self.cfg.even_root);
-        match (self.pair, self.model) {
-            (Some(_), Some((_, seat))) => {
+        let kept = self.cfg.wide_only.map(|x| 1 - x).or(match (self.pair, self.model) { (Some(_), Some((_, seat))) => Some(seat), _ => None });
+        match kept {
+            Some(seat) => {
                 let theirs = std::mem::take(&mut self.nodes[0].acts[seat]);
                 widen(&mut self.nodes[0].acts, even, wide);
                 self.nodes[0].acts[seat] = theirs;
@@ -1376,7 +1394,27 @@ impl<'a> Search<'a> {
                 return best.1;
             }
         }
-        select_in(&self.nodes[node], x, &self.cfg)
+        let nd = &self.nodes[node];
+        if self.cfg.shake > 0.0 && !self.cfg.settle && nd.n >= self.cfg.shake_from.max(2) {
+            // (by the place in the tree and the lines so far: the same search twice is the same)
+            let mut h = ((node as u64) << 33 | (nd.n as u64) << 1 | x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = (h ^ h >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h = (h ^ h >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^= h >> 31;
+            if ((h >> 40) as f32) < self.cfg.shake * (1u32 << 24) as f32 {
+                let all: u32 = nd.acts[x].iter().map(|a| a.n).sum();
+                if all > 0 {
+                    let mut left = ((h & 0xffff_ffff) * all as u64 >> 32) as u32;
+                    for (i, a) in nd.acts[x].iter().enumerate() {
+                        if left < a.n {
+                            return i;
+                        }
+                        left -= a.n;
+                    }
+                }
+            }
+        }
+        select_in(nd, x, &self.cfg)
     }
 
     /// Lead shots, when they are due (`PvConfig::lead_at`).
@@ -1884,7 +1922,7 @@ impl<'a> Search<'a> {
     fn go_far(&mut self, root: &State, count: u32) -> bool {
         if self.far.is_none() {
             let Some(g) = GROUND.with(|a| a.borrow().clone()) else { return false };
-            if count == 0 || self.visits() > 0 || self.model.is_some() || self.cfg.known || self.cfg.share > 0 {
+            if count == 0 || self.visits() > 0 || self.model.is_some() || self.cfg.known || self.cfg.share > 0 || self.cfg.shake > 0.0 {
                 return false;
             }
             self.ready(root);
@@ -2678,6 +2716,7 @@ impl<'a> Search<'a> {
             }
             let (i0, i1) = match first {
                 Some(pair) if node == 0 => pair,
+                _ if self.cfg.settle && self.nodes[node].n >= self.cfg.shake_from.max(2) => self.both(root, node),
                 _ => (self.select(node, 0), self.select(node, 1)),
             };
             path.push((node as u32, i0 as u16, i1 as u16));
@@ -2838,6 +2877,7 @@ impl<'a> Search<'a> {
             }
             let (i0, i1) = match first {
                 Some(pair) if node == 0 => pair,
+                _ if self.cfg.settle && self.nodes[node].n >= self.cfg.shake_from.max(2) => self.both(root, node),
                 _ => (self.select(node, 0), self.select(node, 1)),
             };
             self.path.push((node as u32, i0 as u16, i1 as u16));
@@ -2915,6 +2955,93 @@ impl<'a> Search<'a> {
             self.nodes.push(child);
         }
         v
+    }
+
+    /// The next line's turns at a position whose table is solved (`PvConfig::settle`).
+    fn both(&mut self, root: &State, node: usize) -> (usize, usize) {
+        let n = self.nodes[node].n;
+        if self.mixes.get(&node).is_none_or(|m| n >= 2 * m.0) {
+            let m = self.settled(root, node);
+            self.mixes.insert(node, (n, m));
+        }
+        let mut h = ((node as u64) << 32 | n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut dice = || {
+            h = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = (h ^ h >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ z >> 31) >> 40) as f32 / (1u32 << 24) as f32
+        };
+        if dice() < self.cfg.shake {
+            let mix = &self.mixes[&node].1 .0;
+            let mut draw = |x: usize| {
+                let mut left = dice();
+                for t in &mix[x] {
+                    left -= t.1;
+                    if left < 0.0 {
+                        return Some(t.0 as usize);
+                    }
+                }
+                mix[x].first().map(|t| t.0 as usize)
+            };
+            if let (Some(a), Some(b)) = (draw(0), draw(1)) {
+                return (a, b);
+            }
+        }
+        (self.select(node, 0), self.select(node, 1))
+    }
+
+    /// A position as a table of its most searched turns, from what the lines through each pair came to, solved: how often each side sends which, and what that is worth to fighter 0. A pair met by few
+    /// lines leans on what its two turns came to by themselves.
+    fn settled(&self, root: &State, node: usize) -> ([Vec<(u16, f32)>; 2], f32) {
+        const MOST: usize = 10;
+        const LEAN: f32 = 4.0;
+        let nd = &self.nodes[node];
+        let top = [0, 1].map(|x| {
+            let mut o: Vec<usize> = (0..nd.acts[x].len()).filter(|i| nd.acts[x][*i].n > 0).collect();
+            o.sort_by_key(|i| std::cmp::Reverse(nd.acts[x][*i].n));
+            o.truncate(MOST);
+            o
+        });
+        let (m, k) = (top[0].len(), top[1].len());
+        let mean = nd.acts[0].iter().map(|a| a.w).sum::<f32>() / nd.n.max(1) as f32;
+        let q = |x: usize, i: usize| nd.acts[x][i].w / nd.acts[x][i].n as f32;
+        let mut t: Vec<f32> = top[0].iter().flat_map(|i| top[1].iter().map(move |j| (q(0, *i) - q(1, *j) - mean).clamp(-1.0, 1.0))).collect();
+        let mut met = vec![false; m * k];
+        let mut lean = |pair: u32, sum: f32, n: u32| {
+            let (Some(i), Some(j)) = (top[0].iter().position(|i| *i == (pair >> 16) as usize), top[1].iter().position(|j| *j == (pair & 0xffff) as usize)) else { return };
+            let v = &mut t[i * k + j];
+            *v = (sum + LEAN * *v) / (n as f32 + LEAN);
+            met[i * k + j] = true;
+        };
+        match &self.far {
+            Some(far) => far.cells().iter().for_each(|c| lean(c.0, c.1 * c.2 as f32, c.2)),
+            None => for &(pair, child) in &nd.kids {
+                let c = &self.nodes[child as usize];
+                lean(pair, c.v + c.acts[0].iter().map(|a| a.w).sum::<f32>(), 1 + c.n);
+            },
+        }
+        let s = if node == 0 { root } else { nd.state.as_deref().unwrap_or(root) };
+        if node == 0 || nd.state.is_some() {
+            for (c, _) in met.iter().enumerate().filter(|c| !c.1) {
+                let mut o = *s;
+                self.e.step(&mut o, &[nd.acts[0][top[0][c / k]].turn(), nd.acts[1][top[1][c % k]].turn()]);
+                if let Some(v) = outcome(&o) {
+                    t[c] = v;
+                }
+            }
+        }
+        let x = crate::mixturn::solve(&t, m, k);
+        let turned: Vec<f32> = (0..m * k).map(|c| -t[c % m * k + c / m]).collect();
+        let y = crate::mixturn::solve(&turned, k, m);
+        let worth = (0..m * k).map(|c| x[c / k] * y[c % k] * t[c]).sum();
+        let list = |o: &[usize], p: &[f32]| o.iter().zip(p).map(|(i, p)| (*i as u16, *p)).collect();
+        ([list(&top[0], &x), list(&top[1], &y)], worth)
+    }
+
+    /// The root solved as a table (`settled`): each side's turns with how often to send them, and its worth to fighter 0.
+    pub fn root_settled(&self, root: &State) -> ([Vec<(RawTurn, f32)>; 2], f32) {
+        let (l, worth) = self.settled(root, 0);
+        ([0, 1].map(|x| l[x].iter().map(|t| (self.nodes[0].acts[x][t.0 as usize].turn(), t.1)).collect()), worth)
     }
 
     /// Counts the line in `path` and its result.
@@ -3027,7 +3154,7 @@ impl<'a> Search<'a> {
                 return vec![(RawTurn::IDLE, 0.0)];
             };
             let acts = &nd.acts[x];
-            let (even, wide) = (self.cfg.even, self.cfg.even_root);
+            let (even, wide) = (self.cfg.even, if self.cfg.wide_only.is_some_and(|w| w != x) { self.cfg.even } else { self.cfg.even_root });
             let flat = 1.0 / acts.len().max(1) as f32;
             // the share this turn would have anywhere but at the root
             let share = |a: &Act| (1.0 - even) * ((a.prior - wide * flat) / (1.0 - wide).max(1e-6)).max(0.0) + even * flat;
@@ -3514,6 +3641,7 @@ impl<'a> Search<'a> {
     /// turns that led to a position left out keep their counts and results: a line that takes
     /// them again finds no position there and makes it anew.
     fn keep_under(&mut self, start: u32, least: u32) {
+        self.mixes.clear();
         let mut old = std::mem::take(&mut self.nodes);
         self.index.clear();
         // copy the kept part in the order found: each position's children follow it

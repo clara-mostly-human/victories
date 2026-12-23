@@ -31,7 +31,7 @@ kernel void w_lists(TABLES, FOREST, uint g [[threadgroup_position_in_grid]], uin
     Grove t = grove(w, L.slot);
     device FNode& d = t.nodes[node];
     device const GPos& s = t.pos[d.grown - 1];
-    float4 z = float4(((device const packed_half4*)(t.rows + (size_t)(2 * node + x) * OUT + 1))[way_of(m)]);
+    float4 z = row_way(t.rows + (size_t)(2 * node + x) * ROW, way_of(m));
     GF f = s.f[x], o = s.f[1 - x];
     uint total = listed(c, s, f, o, (int)x, w.told[L.slot].aim, z, ask.even, m, codes, part);
     uint room = room_of(L, x, total, from, to), at = 0;

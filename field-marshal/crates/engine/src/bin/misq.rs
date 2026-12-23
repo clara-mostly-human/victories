@@ -48,7 +48,7 @@ fn main() {
     let (next, rows) = (AtomicUsize::new(0), Mutex::new(Vec::<[f64; 8]>::new()));
     std::thread::scope(|sc| for _ in 0..4 { sc.spawn(|| while let Some((r, wc, ww)) = q.get(next.fetch_add(1, Relaxed)) {
         let me = r.me as usize;
-        let cfg = PvConfig { lead_at: 256, max_nodes: 400_000, corner: [2; 2], reach: true, whole: true, dodge: true, dodge_into: true, odds: [2; 2], even_root: 0.25, ..Default::default() };
+        let cfg = PvConfig { lead_at: 256, max_nodes: 400_000, corner: [2; 2], reach: true, whole: true, dodge: true, dodge_into: true, odds: [2; 2], sum_aims: 2, even_root: std::env::var("WIDE").map_or(0.25, |v| v.parse().unwrap()), wide_only: std::env::var("ALONE").is_ok().then_some(me), ..Default::default() };
         let mut s = Search::new(&e, &net, cfg);
         s.iterate(&r.s, lines);
         let root = s.root();

@@ -1,4 +1,14 @@
 // What the steps of `forest.h` take from Metal, and a turn as it lies in a tree.
+
+// The network's numbers of a board as they are kept, ROW bytes: the score, a float, and ten bits for each of the 68 kinds of turn: 316 times the square root of how far it
+// lies below the likeliest, at most 1023 (a share of less than a thirty-thousandth of the largest is kept as that). Shares are made of the kinds' distances from each other
+// alone, so this keeps them as well as half floats would, and the trees take a sixth less memory. First the upper eight bits of all kinds, then for every way of moving, four
+// kinds each, a byte with their lower two.
+typedef uchar GRow;
+#define ROW 92
+#define BELOW 316.0f
+#define WAYS (KINDS / 4)
+
 #ifdef __METAL_VERSION__
 inline uint aadd(device uint* p, uint v) { return atomic_fetch_add_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
 inline uint aswap(device uint* p, uint v) { return atomic_exchange_explicit((device atomic_uint*)p, v, memory_order_relaxed); }
@@ -6,17 +16,28 @@ inline void faddd(device float* p, float v) { atomic_fetch_add_explicit((device 
 #define ONE_LANE if (simd_is_first())
 inline uint from_one(uint v) { return simd_broadcast_first(v); }
 inline uint4 from_one(uint4 v) { return simd_broadcast_first(v); }
-// The network's numbers of a board, OUT halves: [1..68] the kinds of turn, [70] and [71] the two halves of the score, a float.
-typedef half GRow;
 inline void row_put(device GRow* to, device const float* from) {
-    EACH for (uint i = 0; i < OUT / 4 - 1; i++) ((device packed_half4*)to)[i] = packed_half4(half4(float4(((device const packed_float4*)from)[i])));
-    to[OUT - 4] = half(from[OUT - 4]);
-    ((device uint*)(to + OUT - 2))[0] = as_type<uint>(from[0]);  // (a row begins on a whole word)
+    device const packed_float4* z = (device const packed_float4*)(from + 1);
+    float4 most = float4(-1e30f);
+    EACH for (uint i = 0; i < WAYS; i++) most = max(most, float4(z[i]));
+    float top = max(max(most.x, most.y), max(most.z, most.w));
+    EACH for (uint i = 0; i < WAYS; i++) {
+        uint4 b = uint4(min(sqrt(float4(top) - float4(z[i])) * BELOW + 0.5f, float4(1023.0f)));
+        ((device packed_uchar4*)(to + 4))[i] = packed_uchar4(uchar4(b >> 2u));
+        (to + 4 + KINDS)[i] = (uchar)((b.x & 3) | (b.y & 3) << 2 | (b.z & 3) << 4 | (b.w & 3) << 6);
+    }
+    ((device float*)to)[0] = from[0];
 }
 inline void row_copy(device GRow* to, device const GRow* from) {
-    EACH for (uint i = 0; i < OUT / 8; i++) ((device packed_uint4*)to)[i] = ((device const packed_uint4*)from)[i];
+    EACH for (uint i = 0; i < ROW / 4; i++) ((device uint*)to)[i] = ((device const uint*)from)[i];
 }
-inline float row_score(device const GRow* r) { return as_type<float>(((device const uint*)(r + OUT - 2))[0]); }
+// the four kinds of turn of a way of moving
+inline float4 row_way(device const GRow* r, uint way) {
+    uint low = (r + 4 + KINDS)[way];
+    float4 b = float4(uint4(uchar4(((device const packed_uchar4*)(r + 4))[way])) << 2u | (uint4(low, low >> 2, low >> 4, low >> 6) & 3u)) * (1.0f / BELOW);
+    return -b * b;
+}
+inline float row_score(device const GRow* r) { return ((device const float*)r)[0]; }
 #endif
 
 #define NONE 0xffffffffu

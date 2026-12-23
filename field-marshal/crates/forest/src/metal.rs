@@ -72,9 +72,9 @@ impl Gpu {
     }
 }
 /// What the processor writes for a hand-over and reads after it, one for each that may be out: buffers and where they are.
-struct Place { table: (i32, *mut FPlace), asked: (i32, *mut GPos), views: (i32, *mut u32), answers: (i32, *const u16) }
+struct Place { table: (i32, *mut FPlace), asked: (i32, *mut GPos), views: (i32, *mut u32), answers: (i32, *const u8) }
 /// A stream's part of it.
-struct Line { q: *mut c_void, counts: i32, count: *mut FCount, places: Vec<Place>, weights: Vec<[i32; 2]> }
+struct Line { q: *mut c_void, counts: i32, count: *mut FCount, places: Vec<Place> }
 unsafe impl Send for Line {}
 impl Line {
     fn steps(&self, asks: &[FAsk]) -> Vec<Step> {
@@ -100,7 +100,7 @@ impl Line {
             std::ptr::copy_nonoverlapping(l.table.as_ptr(), p.table.1, l.table.len());
             std::ptr::copy_nonoverlapping(l.asked.as_ptr(), p.asked.1, l.asked.len());
             std::ptr::copy_nonoverlapping(l.views.as_ptr(), p.views.1, l.views.len());
-            for (slot, b) in [(10, p.table.0), (17, p.asked.0), (18, p.views.0), (21, p.answers.0), (25, self.weights[l.net][0]), (26, self.weights[l.net][1])] {
+            for (slot, b) in [(10, p.table.0), (17, p.asked.0), (18, p.views.0), (21, p.answers.0)] {
                 fm_bind(self.q, slot, b, 0);
             }
         }
@@ -117,7 +117,7 @@ impl Chip for Line {
     }
     fn busy(&self) -> f64 { unsafe { fm_worked(self.q) } }
     fn count(&self) -> FCount { unsafe { std::ptr::read_volatile(self.count) } }
-    fn told(&self, place: usize, n: usize) -> Vec<f32> { unsafe { numbers(self.places[place].answers.1 as *const u8, 2, 0, n * OUT) }.collect() }
+    fn told(&self, place: usize, n: usize) -> Vec<u8> { unsafe { std::slice::from_raw_parts(self.places[place].answers.1, n * ROW) }.to_vec() }
     fn time(&mut self, asks: &[FAsk], load: &Load) -> Vec<f64> {
         self.load(0, load);
         let s = self.steps(asks);
@@ -127,8 +127,8 @@ impl Chip for Line {
     }
 }
 
-/// Where the networks' weights and biases are.
-struct Weights { tables: Tables, at: Vec<[(i32, *mut u8, usize); 2]> }
+/// Where the networks' weights and biases are: one after another, so many bytes each.
+struct Weights { tables: Tables, at: [(*mut u8, usize); 2] }
 unsafe impl Send for Weights {}
 unsafe impl Sync for Weights {}
 impl Nets for Weights {
@@ -139,11 +139,11 @@ impl Nets for Weights {
             return Err(format!("a network of another shape ({} inputs, {}x{})", n.n_in, n.h1, n.h2));
         }
         let (w, b) = layers(&n, &self.tables);
-        let [to_w, to_b] = self.at[place];
-        assert!(size_of_val(&w[..]) == to_w.2 && size_of_val(&b[..]) == to_b.2);
+        let [to_w, to_b] = self.at;
+        assert!(place < NETS && size_of_val(&w[..]) == to_w.1 && size_of_val(&b[..]) == to_b.1);
         unsafe {
-            std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, to_w.1, to_w.2);
-            std::ptr::copy_nonoverlapping(b.as_ptr() as *const u8, to_b.1, to_b.2);
+            std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, to_w.0.add(place * to_w.1), to_w.1);
+            std::ptr::copy_nonoverlapping(b.as_ptr() as *const u8, to_b.0.add(place * to_b.1), to_b.1);
         }
         Ok(())
     }
@@ -152,7 +152,7 @@ impl Nets for Weights {
 /// A forest on the GPU. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
 pub fn open(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Result<Arc<Forest>, String> {
     tables.told = true;
-    let src = CString::new(KERNELS.replace("FOREST_DEFINES", &format!("#define NV {VIEWS}\n#define ROWS {}", tables.n_rows()))).unwrap();
+    let src = CString::new(KERNELS.replace("FOREST_DEFINES", &format!("#define NETS {NETS}\n#define NV {VIEWS}\n#define ROWS {}", tables.n_rows()))).unwrap();
     let names: Vec<CString> = STEPS[..N].iter().map(|s| CString::new(s.0).unwrap()).collect();
     let names: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
     let g = Gpu(unsafe { fm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) });
@@ -165,31 +165,27 @@ pub fn open(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Result
     all.extend([(9, trees), (14, store), (15, trees)]);
     // (as many as `layers` gives)
     let sizes = [(tables.n_rows() * 512 + 512 * 256 + 256 * OUT) * 2, (512 + 256 + OUT) * 4];
-    let mut at = Vec::new();
-    for _ in 0..how.nets {
-        let b = sizes.map(|n| g.buffer(n, false, false).map(|b| (b, ptr(b) as *mut u8, n)));
-        let [w, b] = b;
-        at.push([w?, b?]);
-    }
-    let weights: Vec<[i32; 2]> = at.iter().map(|b| [b[0].0, b[1].0]).collect();
+    let (weights, biases) = (g.buffer(sizes[0] * NETS, false, false)?, g.buffer(sizes[1] * NETS, false, false)?);
+    all.extend([(25, weights), (26, biases)]);
+    let at = [(ptr(weights) as *mut u8, sizes[0]), (ptr(biases) as *mut u8, sizes[1])];
     let mut chips: Vec<Box<dyn Chip>> = Vec::new();
     for _ in 0..how.streams {
         let q = unsafe { fm_line(g.0) };
         let own = |bytes: usize, hidden: bool| g.buffer(bytes, hidden, true);
         let counts = own(size_of::<FCount>(), false)?;
-        let mine = [(11, counts), (12, own(size_of::<GFresh>(), false)?), (13, own(VIEWS * size_of::<GSeen>(), true)?), (16, own(own_bytes(), true)?), (19, own(how.ring * OUT * 2, true)?), (20, own(how.ring * size_of::<FBoard>(), false)?),
-            (22, own(VIEWS * CAPIN * 2, true)?), (23, own(VIEWS * CAPIN * 4, true)?), (24, own(VIEWS * 2, true)?), (25, weights[0][0]), (26, weights[0][1]), (27, own(VIEWS * 512 * 2, true)?), (28, own(VIEWS * 256 * 2, true)?), (29, own(VIEWS * OUT * 4, true)?)];
+        let mine = [(11, counts), (12, own(size_of::<GFresh>(), false)?), (13, own(VIEWS * size_of::<GSeen>(), true)?), (16, own(own_bytes(), true)?), (19, own(how.ring * ROW, true)?), (20, own(how.ring * size_of::<FBoard>(), false)?),
+            (22, own(VIEWS * CAPIN * 2, true)?), (23, own(VIEWS * CAPIN * 4, true)?), (24, own(VIEWS * 2, true)?), (27, own(VIEWS * 512 * 2, true)?), (28, own(VIEWS * 256 * 2, true)?), (29, own(VIEWS * OUT * 4, true)?)];
         for (slot, b) in all.iter().chain(&mine) {
             unsafe { fm_bind(q, *slot, *b, 0) };
         }
         let mut places = Vec::new();
         for _ in 0..how.out {
-            let b = [LINES_MOST * size_of::<FPlace>(), READS_MOST * size_of::<GPos>(), READS_MOST * 4, READS_MOST * OUT * 2].map(|n| g.buffer(n, false, false));
+            let b = [LINES_MOST * size_of::<FPlace>(), READS_MOST * size_of::<GPos>(), READS_MOST * 4, READS_MOST * ROW].map(|n| g.buffer(n, false, false));
             let [t, a, v, w] = b;
             let (t, a, v, w) = (t?, a?, v?, w?);
-            places.push(Place { table: (t, ptr(t) as *mut FPlace), asked: (a, ptr(a) as *mut GPos), views: (v, ptr(v) as *mut u32), answers: (w, ptr(w) as *const u16) });
+            places.push(Place { table: (t, ptr(t) as *mut FPlace), asked: (a, ptr(a) as *mut GPos), views: (v, ptr(v) as *mut u32), answers: (w, ptr(w) as *const u8) });
         }
-        chips.push(Box::new(Line { q, counts, count: ptr(counts) as *mut FCount, places, weights: weights.clone() }));
+        chips.push(Box::new(Line { q, counts, count: ptr(counts) as *mut FCount, places }));
     }
     unsafe { fm_ready(g.0) };
     let room = unsafe { fm_room(g.0) } as usize;
@@ -198,7 +194,7 @@ pub fn open(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Result
     }
     let shared = Shared { store: ptr(store) as *mut u8, trees: ptr(trees) as *mut FTree };
     let nets = Weights { tables: tables.clone(), at };
-    Ok(Forest::open(how, tables, shared, OUT * 2, chips, Box::new(nets), c, fpu, even))
+    Ok(Forest::open(how, tables, shared, chips, Box::new(nets), c, fpu, even))
 }
 /// Whether this machine has a GPU that this runs on.
 pub fn there() -> bool { cfg!(target_os = "macos") }
