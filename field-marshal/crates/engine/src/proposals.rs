@@ -5,7 +5,7 @@
 use crate::events::Event;
 use crate::geom::chebyshev;
 use crate::map::{PadKind, MAX_PADS};
-use crate::movemap::facts::{Facts, Replies, Stand, AWAY_TURNS};
+use crate::movemap::facts::{Facts, Stand, AWAY_TURNS};
 use crate::movemap::{turn_of, GOS};
 use crate::observe::can_see;
 use crate::reach::{ways, Way};
@@ -24,22 +24,39 @@ pub struct Searcher {
     pub ticks: usize,
 }
 
-/// A pad after a move, ours first.
+/// Where a move of ours and one of theirs lead.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct End {
+    /// hp of the setups that can still be reached from there, ours and theirs
+    pub ours: f32,
+    pub theirs: f32,
+    /// by pad of the map, for those that are there or come within `PAD_TURNS` turns
+    pub pads: [Option<Stake>; MAX_PADS],
+    /// they see us
+    pub seen: bool,
+    /// tiles between the two
+    pub apart: i32,
+    /// how likely we get out of their sight and shots within `AWAY_TURNS` - 1 turns, and they out of ours
+    pub away: f32,
+    pub flees: f32,
+}
+
+/// A pad after a turn, ours first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stake {
     pub kind: PadKind,
-    /// turns until something is on it before the move; 0: it is there
+    /// turns until something is on it; 0: it is there, or was taken in the turn
     pub left: usize,
-    /// how likely each side is to be first at it
-    pub first: [f32; 2],
-    /// after how many of their replies each side is surely first
-    pub sure: [u8; 2],
+    /// the side that is surely first at it whatever the other does with its feet, or has taken it in the turn
+    pub sure: Option<usize>,
+    /// how likely each side is to get it; 1: it has
+    pub gets: [f32; 2],
     /// turns each side takes to it, nobody in its way
     pub turns: [f32; 2],
 }
 
 /// One move and its reasons.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Proposal {
     pub go: usize,
     /// the attack that starts a setup which is on now, by its place in the rules, and the hp that setup wins
@@ -49,17 +66,8 @@ pub struct Proposal {
     pub leaves: Way,
     /// hp of shots and frost in the air that it no longer gets out of the way of
     pub air: f32,
-    /// the pads that are there or come within `PAD_TURNS` turns, by their place on the map
-    pub pads: [Option<Stake>; MAX_PADS],
-    /// their wall pushes and the zone: do we stay out of both for good
-    pub walls: Replies,
-    /// do we get out of their sight and shots within `AWAY_TURNS` turns, and they out of ours
-    pub away: Replies,
-    pub flees: Replies,
-    /// how far apart the two are after it, and how many of their replies still see us
-    pub apart: f32,
-    pub seen: f32,
-    pub replies: u32,
+    /// by each move they can make in the same turn
+    pub ends: Vec<End>,
 }
 
 /// A move is sound that is at most so many hp behind the best one in the ticks looked at.
@@ -87,12 +95,11 @@ impl Searcher {
         let w = ways(facts.m, self.book, e, s, x, self.ticks);
         let on = self.book.on(s, x);
         let starts: Vec<RawTurn> = on.iter().flat_map(|t| self.book.turns(t)).map(|t| t.1).collect();
-        let (air, walls, away) = (facts.air(e, s, x), facts.push_moves(e, s, x), facts.away_moves(s, x, AWAY_TURNS));
-        let races: Vec<_> = (0..e.map.pads.len()).map(|p| facts.pad_moves(s, x, p)).collect();
+        let air = facts.air(e, s, x);
         let replies: Vec<usize> = (0..GOS).filter(|g| may(e, s, o, *g)).collect();
         let (mut out, mut events) = (Vec::new(), Vec::new());
         for go in (0..GOS).filter(|g| may(e, s, x, *g)) {
-            let mut p = Proposal { go, replies: replies.len() as u32, ..Default::default() };
+            let mut p = Proposal { go, ..Default::default() };
             if let Some(w) = &w {
                 let (Some(into), Some(leaves)) = (w.ours[go], w.theirs[go]) else { continue };
                 (p.into, p.leaves) = (into, leaves);
@@ -103,37 +110,13 @@ impl Searcher {
                 Some((attack, t.entry.net))
             });
             p.air = air.iter().filter(|a| a.out[go] == Some(false)).map(|a| a.hp as f32).sum();
-            p.walls = walls.and_then(|w| w[go]).unwrap_or_default();
-            p.away = away[go].unwrap_or_default();
-            // where each reply leaves us; a side that took a pad in the turn is no turns from it (a dash can end past it)
-            let mut turns = [[0.0; 2]; MAX_PADS];
             for r in &replies {
                 let mut n = *s;
                 let mut both = [turn_of(*r); 2];
                 both[x] = turn_of(go);
                 e.step_events(&mut n, &both, &mut events);
-                let took = |pad: usize, i: usize| events.iter().any(|v| matches!(v, Event::Pickup { fighter, pad: q, .. } if *fighter as usize == i + 1 && *q as usize == pad + 1));
-                for (k, i) in [x, o].into_iter().enumerate() {
-                    let f = &n.fighters[i];
-                    let at = facts.at(&n, i).unwrap_or((facts.m.tile_at(f.pos), 0));
-                    for (pad, d) in e.map.pads.iter().enumerate().filter(|(pad, _)| !took(*pad, i)) {
-                        turns[pad][k] += (facts.turns_to(at, d.pos) as f32 + (f.cd_move - 1).max(0) as f32) / replies.len() as f32;
-                    }
-                }
-                let (a, b) = (n.fighters[x].pos, n.fighters[o].pos);
-                p.apart += chebyshev(a, b) as f32 / replies.len() as f32;
-                p.seen += can_see(&e.rules, &e.map, a, b) as u8 as f32 / replies.len() as f32;
-                let stand = facts.away(&n, o, AWAY_TURNS - 1);
-                p.flees.all += 1;
-                p.flees.sure += (stand == Stand::Sure) as u8;
-                p.flees.lost += (stand == Stand::Lost) as u8;
-            }
-            for (pad, race) in races.iter().enumerate() {
-                let Some(r) = race.as_ref().and_then(|r| r[go]) else { continue };
-                let t = turns[pad];
-                let open = (r.all - r.sure - r.lost) as f32 * chance(t);
-                let ours = (r.sure as f32 + open) / r.all as f32;
-                p.pads[pad] = Some(Stake { kind: e.map.pads[pad].kind, left: Facts::pad_clock(s, pad), first: [ours, 1.0 - ours], sure: [r.sure, r.lost], turns: t });
+                let cells = w.as_ref().map_or([0.0; 2], |w| [0, 1].map(|k| w.cells[k][go][*r]));
+                p.ends.push(self.end(e, &n, x, cells, &events));
             }
             out.push(p);
         }
@@ -141,12 +124,53 @@ impl Searcher {
         out.retain(|p| p.tactics() >= best - SOUND);
         Some(out)
     }
+
+    /// What fighter `x` has of the position `n` after a turn, `events` what happened in it.
+    fn end(&self, e: &Engine, n: &State, x: usize, setups: [f32; 2], events: &[Event]) -> End {
+        let (facts, sides) = (self.facts, [x, 1 - x]);
+        let at = sides.map(|i| (facts.at(n, i).unwrap_or((facts.m.tile_at(n.fighters[i].pos), 0)), (n.fighters[i].cd_move - 1).max(0) as f32));
+        let took = |pad: usize| events.iter().find_map(|v| if let Event::Pickup { fighter, pad: q, .. } = v { (*q as usize == pad + 1).then(|| *fighter as usize - 1) } else { None });
+        let mut out = End { ours: setups[0], theirs: setups[1], ..Default::default() };
+        for (pad, d) in e.map.pads.iter().enumerate() {
+            let turns = at.map(|(at, held)| facts.turns_to(at, d.pos) as f32 + held);
+            let left = Facts::pad_clock(n, pad);
+            // (a dash can end past the pad it took)
+            out.pads[pad] = if let Some(i) = took(pad) {
+                let gets = sides.map(|k| (k == i) as u8 as f32);
+                Some(Stake { kind: d.kind, left: 0, sure: Some((i != x) as usize), gets, turns: std::array::from_fn(|k| turns[k] * (1.0 - gets[k])) })
+            } else {
+                facts.pad(n, x, pad).map(|stand| {
+                    let [first, other] = TAKES[(left > 6) as usize];
+                    let (sure, gets) = match stand {
+                        Stand::Sure => (Some(0), [first, other]),
+                        Stand::Open => (None, [EITHER; 2]),
+                        Stand::Lost => (Some(1), [other, first]),
+                    };
+                    Stake { kind: d.kind, left, sure, gets, turns }
+                })
+            };
+        }
+        let (a, b) = (n.fighters[x].pos, n.fighters[1 - x].pos);
+        out.seen = can_see(&e.rules, &e.map, a, b);
+        out.apart = chebyshev(a, b);
+        [out.away, out.flees] = sides.map(|i| likely(facts.away(n, i, AWAY_TURNS - 1)));
+        out
+    }
 }
 
-/// How likely we are to be first at a pad that neither side is sure of, by the turns each takes to it.
-fn chance(turns: [f32; 2]) -> f32 {
-    (0.5 + 0.04 * (turns[1] - turns[0])).clamp(0.1, 0.9)
+fn likely(stand: Stand) -> f32 {
+    match stand {
+        Stand::Sure => 1.0,
+        Stand::Open => 0.5,
+        Stand::Lost => 0.0,
+    }
 }
+
+/// How often the side that is surely first at a power pad really takes it, and how often the other does, up to 6 turns
+/// before something is on it and earlier (28,000 games on columns: shots and pushes come between). Where neither is sure
+/// it is the same for both, however far away each is.
+const TAKES: [[f32; 2]; 2] = [[0.64, 0.18], [0.62, 0.30]];
+const EITHER: f32 = 0.45;
 
 fn may(e: &Engine, s: &State, i: usize, go: usize) -> bool {
     let f = &s.fighters[i];
@@ -174,24 +198,25 @@ impl std::fmt::Display for Proposal {
         if self.air > 0.0 {
             why.push(format!("runs into {:.0} hp in the air", self.air));
         }
-        for p in self.pads.iter().flatten() {
+        let n = self.ends.len();
+        for pad in 0..MAX_PADS {
+            let all: Vec<Stake> = self.ends.iter().filter_map(|e| e.pads[pad]).collect();
+            let Some(p) = all.first() else { continue };
             let name = if p.kind == PadKind::Power { "power" } else { "health" };
-            let when = if p.left == 0 { "now".to_string() } else { format!("in {} turns", p.left) };
+            let when = if p.left == 0 { "there now".to_string() } else { format!("{} turns after this one", p.left) };
             for (k, whose) in ["ours", "theirs"].into_iter().enumerate() {
-                if p.sure[k] as u32 == self.replies {
-                    why.push(format!("{name} pad {when} surely {whose}, {:.0} turns away", p.turns[k]));
-                } else if p.first[k] > 0.5 {
-                    why.push(format!("{name} pad {when} {whose} in {:.0}%", 100.0 * p.first[k]));
+                let sure = all.iter().filter(|p| p.sure == Some(k)).count();
+                if sure > 0 {
+                    let turns = all.iter().map(|p| p.turns[k]).sum::<f32>() / all.len() as f32;
+                    why.push(format!("the {name} pad {when} is {whose} {}, {turns:.0} turns away", if sure == n { "whatever the other does".to_string() } else { format!("after {sure} of their {n} moves") }));
                 }
             }
         }
-        for (r, what) in [(self.walls, "lets them force us into a wall or out of the zone"), (self.flees, "keeps them in our sight")] {
-            if r.lost > 0 {
-                why.push(format!("{what} after {} of their {} moves", r.lost, r.all));
+        for (k, what) in ["gets us out of their sight", "lets them out of our sight"].into_iter().enumerate() {
+            let sure = self.ends.iter().filter(|e| [e.away, e.flees][k] == 1.0).count();
+            if sure > 0 {
+                why.push(format!("{what} after {sure} of their {n} moves"));
             }
-        }
-        if self.away.sure > 0 {
-            why.push(format!("gets us out of their sight after {} of their {} moves", self.away.sure, self.away.all));
         }
         if why.is_empty() { write!(f, ": nothing") } else { write!(f, ": {}", why.join("; ")) }
     }

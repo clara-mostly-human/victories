@@ -13,7 +13,8 @@
 //! counts in full in every phase.
 
 use crate::map::PadKind;
-use crate::proposals::Proposal;
+use crate::proposals::{End, Proposal};
+use crate::reach::play;
 use crate::state::{State, NO_BUFF};
 use crate::Engine;
 
@@ -45,8 +46,8 @@ pub const END: i32 = 400;
 pub const LEAD: f32 = 15.0;
 
 /// What a move is good for and what it risks, each as a number of its own; a plan is a weight for each (`Plan::weights`).
-pub const TERMS: usize = 13;
-pub const NAMES: [&str; TERMS] = ["setups of ours", "a reply like any other", "setups on us", "a reply like any other", "power-up ours", "power-up theirs", "healing", "their healing", "in sight", "apart", "we get away", "they get away", "hit in the air"];
+pub const TERMS: usize = 11;
+pub const NAMES: [&str; TERMS] = ["setups of ours", "setups on us", "power-up ours", "power-up theirs", "healing", "their healing", "in sight", "apart", "we get away", "they get away", "hit in the air"];
 pub type Terms = [f32; TERMS];
 
 impl Plan {
@@ -95,8 +96,7 @@ impl Plan {
             Plan::Disengage => (ours, theirs, heal, press) = (0.75, 1.5, 1.0, -2.0),
             Plan::Kite => (ours, theirs, take, heal, press) = (0.75, 1.5, 25.0, 1.0, -2.0),
         }
-        let [exact, any] = [EXACT, 1.0 - EXACT];
-        [ours * exact, ours * any, -theirs * exact, -theirs * any, take, -deny, heal, -starve, press, -0.2 * press, (-press).max(0.0), -press.max(0.0), -1.0]
+        [ours, -theirs, take, -deny, heal, -starve, press, -0.2 * press, (-press).max(0.0), -press.max(0.0), -1.0]
     }
 }
 
@@ -118,7 +118,7 @@ pub fn edge(s: &State, x: usize) -> f32 {
 }
 
 /// A proposal and what it does for the plan.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Ranked {
     pub proposal: Proposal,
     /// in hp, more is better; without what its attack starts
@@ -143,15 +143,12 @@ impl Ranked {
 /// What is left of a pad's worth a turn further away.
 const TURN: f32 = 0.975;
 
-/// How much of a way in or out counts where the other plays it well, the rest being for a reply like any other.
-const EXACT: f32 = 0.7;
-
-/// The terms of a proposal of fighter `x`.
-pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal) -> Terms {
+/// The terms of a proposal of fighter `x` where one of the other's moves leads.
+pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal, end: &End) -> Terms {
     let heals = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
-    // Being surely first is worth it in full only on the pad: every turn still to go takes something off, or a pad that
-    // is ours would never be walked to. A second health pad heals what the first leaves.
-    let pads = |kind: PadKind, k: usize| p.pads.iter().flatten().filter(move |q| q.kind == kind).map(move |q| q.first[k] * TURN.powf(q.turns[k].max(q.left as f32)));
+    // Every turn still to go takes something off, or a pad that is ours would never be walked to. A second health pad
+    // heals what the first leaves.
+    let pads = |kind: PadKind, k: usize| end.pads.iter().flatten().filter(move |q| q.kind == kind).map(move |q| q.gets[k] * TURN.powf(q.turns[k].max(q.left as f32)));
     let heal = |k: usize, i: usize| {
         let mut all: Vec<f32> = pads(PadKind::Health, k).collect();
         all.sort_by(|a, b| b.total_cmp(a));
@@ -162,34 +159,40 @@ pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal) -> Terms {
             c * now as f32
         }).sum::<f32>()
     };
-    let share = |r: crate::movemap::facts::Replies| r.sure as f32 / r.all.max(1) as f32;
     [
-        p.into.hp,
-        p.into.mean,
-        p.leaves.hp,
-        p.leaves.mean,
+        end.ours,
+        end.theirs,
         pads(PadKind::Power, 0).sum(),
         pads(PadKind::Power, 1).sum(),
         heal(0, x),
         heal(1, 1 - x),
-        p.seen,
-        (p.apart - 5.0).max(0.0),
-        share(p.away),
-        share(p.flees),
+        end.seen as u8 as f32,
+        (end.apart as f32 - 5.0).max(0.0),
+        end.away,
+        end.flees,
         p.air,
     ]
 }
 
-/// The searcher's proposals for fighter `x` in the order of a plan's weights, the best first.
+/// The searcher's proposals for fighter `x` in the order of a plan's weights, the best first. Both move at once: a move
+/// is worth what it is against the moves the other side would make if it wanted the opposite.
 pub fn rank(e: &Engine, s: &State, x: usize, w: &Terms, list: &[Proposal]) -> Vec<Ranked> {
+    let Some(first) = list.first() else { return Vec::new() };
+    let all: Vec<Vec<Terms>> = list.iter().map(|p| p.ends.iter().map(|end| terms(e, s, x, p, end)).collect()).collect();
+    let worth: Vec<Vec<f32>> = all.iter().map(|row| row.iter().map(|t| (0..TERMS).map(|k| w[k] * t[k]).sum()).collect()).collect();
+    let (_, theirs) = play(list.len(), first.ends.len(), &|r, c| worth[r][c], ROUNDS);
+    let mean = |by: &dyn Fn(usize) -> f32| theirs.iter().enumerate().filter(|q| *q.1 > 0.0).map(|(c, q)| q * by(c)).sum::<f32>();
     let mut out: Vec<Ranked> = list
         .iter()
-        .map(|p| {
-            let terms = terms(e, s, x, p);
-            let start = p.starts.map_or(0.0, |(_, hp)| ((w[0] + w[1]) * hp - w[0] * terms[0] - w[1] * terms[1]).max(0.0));
-            Ranked { proposal: *p, worth: (0..TERMS).map(|k| w[k] * terms[k]).sum(), start, terms }
+        .enumerate()
+        .map(|(r, p)| {
+            let terms: Terms = std::array::from_fn(|k| mean(&|c| all[r][c][k]));
+            let start = p.starts.map_or(0.0, |(_, hp)| (w[0] * (hp - terms[0])).max(0.0));
+            Ranked { proposal: p.clone(), worth: mean(&|c| worth[r][c]), start, terms }
         })
         .collect();
     out.sort_by(|a, b| b.all().total_cmp(&a.all()).then(a.proposal.go.cmp(&b.proposal.go)));
     out
 }
+
+const ROUNDS: usize = 200;

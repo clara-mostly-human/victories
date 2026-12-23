@@ -36,6 +36,8 @@ pub struct Ways {
     pub ours: [Option<Way>; GOS],
     /// setups of theirs on us that it leaves them
     pub theirs: [Option<Way>; GOS],
+    /// the same hp by our move and their reply, ours first
+    pub cells: [[[f32; GOS]; GOS]; 2],
 }
 
 /// What a fighter can stand on and wait for after so many ticks.
@@ -171,8 +173,12 @@ pub fn ways(m: &MoveMap, book: &Book, e: &Engine, s: &State, x: usize, ticks: us
                     for side in 0..2 {
                         let table = Table { rows: mine.len(), cols: n, cell: std::array::from_fn(|r| std::array::from_fn(|c| if some[side] && r < mine.len() && c < n { later[side][cells[r][c] as usize] } else { Worth::default() })) };
                         if t == 0 {
-                            out.get_or_insert_with(|| Ways { ours: [None; GOS], theirs: [None; GOS] });
+                            out.get_or_insert_with(|| Ways { ours: [None; GOS], theirs: [None; GOS], cells: [[[0.0; GOS]; GOS]; 2] });
                             let out = out.as_mut().unwrap();
+                            let answers = (0..GOS).filter(|g| m.may(tb, wb as usize, *g).is_some());
+                            for (c, gb) in answers.enumerate() {
+                                mine.iter().enumerate().for_each(|(r, (ga, _))| out.cells[side][*ga][gb] = table.cell[r][c].hp);
+                            }
                             let to = if side == 0 { &mut out.ours } else { &mut out.theirs };
                             table.by_row(side == 0, &mine, to);
                         } else if some[side] {
@@ -201,35 +207,8 @@ struct Table {
 impl Table {
     /// How both play for it: the shares of the rows and of the columns. `up`: the rows want the hp, else the columns.
     fn play(&self, up: bool) -> ([f32; GOS], [f32; GOS]) {
-        let (rows, cols) = (self.rows, self.cols);
         let hp = |r: usize, c: usize| if up { self.cell[r][c].hp } else { -self.cell[r][c].hp };
-        // a move of each that neither wants to leave, if there is one
-        let worst = |r: usize| (0..cols).map(|c| hp(r, c)).fold(f32::MAX, f32::min);
-        let best = |c: usize| (0..rows).map(|r| hp(r, c)).fold(f32::MIN, f32::max);
-        let r = (0..rows).max_by(|a, b| worst(*a).total_cmp(&worst(*b))).unwrap();
-        let c = (0..cols).min_by(|a, b| best(*a).total_cmp(&best(*b))).unwrap();
-        let (mut p, mut q) = ([0.0; GOS], [0.0; GOS]);
-        if worst(r) >= best(c) {
-            (p[r], q[c]) = (1.0, 1.0);
-            return (p, q);
-        }
-        // else regret matching, later rounds counting more
-        let (mut a, mut b) = ([0.0f32; GOS], [0.0f32; GOS]);
-        let share = |r: &[f32; GOS], n: usize| -> [f32; GOS] {
-            let all: f32 = r[..n].iter().sum();
-            std::array::from_fn(|k| if k >= n { 0.0 } else if all > 0.0 { r[k] / all } else { 1.0 / n as f32 })
-        };
-        for round in 1..=ROUNDS {
-            let (x, y) = (share(&a, rows), share(&b, cols));
-            let mine: [f32; GOS] = std::array::from_fn(|r| if r < rows { (0..cols).map(|c| hp(r, c) * y[c]).sum() } else { 0.0 });
-            let cost: [f32; GOS] = std::array::from_fn(|c| if c < cols { (0..rows).map(|r| hp(r, c) * x[r]).sum() } else { 0.0 });
-            let value: f32 = (0..rows).map(|r| mine[r] * x[r]).sum();
-            (0..rows).for_each(|r| a[r] = (a[r] + mine[r] - value).max(0.0));
-            (0..cols).for_each(|c| b[c] = (b[c] + value - cost[c]).max(0.0));
-            (0..rows).for_each(|r| p[r] += x[r] * round as f32);
-            (0..cols).for_each(|c| q[c] += y[c] * round as f32);
-        }
-        (share(&p, rows), share(&q, cols))
+        play(self.rows, self.cols, &hp, ROUNDS)
     }
 
     /// What it is worth when both play for it, and in how many ticks, by hp.
@@ -263,3 +242,35 @@ impl Table {
 }
 
 const ROUNDS: usize = 60;
+
+/// How both play one turn in which each moves without knowing the other's move: the shares of the rows, who want `worth`
+/// (row, column), and of the columns, who want it low.
+pub fn play(rows: usize, cols: usize, worth: &dyn Fn(usize, usize) -> f32, rounds: usize) -> ([f32; GOS], [f32; GOS]) {
+    // a move of each that neither wants to leave, if there is one
+    let worst = |r: usize| (0..cols).map(|c| worth(r, c)).fold(f32::MAX, f32::min);
+    let best = |c: usize| (0..rows).map(|r| worth(r, c)).fold(f32::MIN, f32::max);
+    let r = (0..rows).max_by(|a, b| worst(*a).total_cmp(&worst(*b))).unwrap();
+    let c = (0..cols).min_by(|a, b| best(*a).total_cmp(&best(*b))).unwrap();
+    let (mut p, mut q) = ([0.0; GOS], [0.0; GOS]);
+    if worst(r) >= best(c) {
+        (p[r], q[c]) = (1.0, 1.0);
+        return (p, q);
+    }
+    // else regret matching, later rounds counting more
+    let (mut a, mut b) = ([0.0f32; GOS], [0.0f32; GOS]);
+    let share = |r: &[f32; GOS], n: usize| -> [f32; GOS] {
+        let all: f32 = r[..n].iter().sum();
+        std::array::from_fn(|k| if k >= n { 0.0 } else if all > 0.0 { r[k] / all } else { 1.0 / n as f32 })
+    };
+    for round in 1..=rounds {
+        let (x, y) = (share(&a, rows), share(&b, cols));
+        let mine: [f32; GOS] = std::array::from_fn(|r| if r < rows { (0..cols).map(|c| worth(r, c) * y[c]).sum() } else { 0.0 });
+        let cost: [f32; GOS] = std::array::from_fn(|c| if c < cols { (0..rows).map(|r| worth(r, c) * x[r]).sum() } else { 0.0 });
+        let value: f32 = (0..rows).map(|r| mine[r] * x[r]).sum();
+        (0..rows).for_each(|r| a[r] = (a[r] + mine[r] - value).max(0.0));
+        (0..cols).for_each(|c| b[c] = (b[c] + value - cost[c]).max(0.0));
+        (0..rows).for_each(|r| p[r] += x[r] * round as f32);
+        (0..cols).for_each(|c| q[c] += y[c] * round as f32);
+    }
+    (share(&p, rows), share(&q, cols))
+}

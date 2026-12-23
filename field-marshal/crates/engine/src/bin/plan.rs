@@ -17,6 +17,8 @@ use victris_engine::proposals::Searcher;
 use victris_engine::replay::parse_replay;
 use victris_engine::setupbook::Book;
 use victris_engine::state::{State, NO_BUFF};
+use victris_engine::events::Event;
+use victris_engine::movemap::facts::Facts;
 use victris_engine::movemap::GOS;
 use victris_engine::stayout::go_of;
 use victris_engine::Engine;
@@ -50,6 +52,7 @@ fn main() {
         std::fs::write(format!("{o}.names"), names.join("\n")).unwrap();
         Mutex::new(std::io::BufWriter::new(std::fs::File::create(o).unwrap()))
     });
+    let races = opt("--races").map(|o| Mutex::new(std::io::BufWriter::new(std::fs::File::create(o).unwrap())));
     let (times, shown, next) = (Mutex::new(Vec::new()), Mutex::new(HashMap::<&str, usize>::new()), AtomicUsize::new(0));
     let (of, lines) = (opt("--of"), number("--search", 0));
     std::thread::scope(|sc| {
@@ -59,12 +62,14 @@ fn main() {
                 let who: Vec<&str> = g[2].split('|').collect();
                 let Some(r) = std::fs::read_to_string(format!("{}/{}.jsonl", args[1], g[0])).ok().and_then(|t| parse_replay(&t).ok()).filter(|r| r.engine.rules.hash == e.rules.hash) else { continue };
                 let mut states: Vec<State> = vec![r.engine.new_match(r.seed)];
+                let (mut taken, mut events): (Vec<Vec<(usize, usize)>>, Vec<Event>) = (Vec::new(), Vec::new());
                 for t in &r.ticks {
                     let mut s = *states.last().unwrap();
                     if s.result.is_some() {
                         break;
                     }
-                    e.step(&mut s, &t.turns);
+                    e.step_events(&mut s, &t.turns, &mut events);
+                    taken.push(events.iter().filter_map(|v| if let Event::Pickup { fighter, pad, .. } = v { Some((*pad as usize - 1, *fighter as usize - 1)) } else { None }).collect());
                     states.push(s);
                 }
                 let last = states.len() - 1;
@@ -76,6 +81,19 @@ fn main() {
                     (0..2).for_each(|i| had[i] |= s.fighters[i].power_until != NO_BUFF);
                     for x in 0..2 {
                         if (k + 3 * x + g[0].len()) % every != 0 || of.as_ref().is_some_and(|n| n != who[x]) {
+                            continue;
+                        }
+                        if let Some(out) = &races {
+                            // stand, turns until the fill, turns each side takes, who had it first within 60 turns of the fill
+                            let mut line = String::new();
+                            for (pad, d) in e.map.pads.iter().enumerate() {
+                                let (f, Some(stand)) = (searcher.facts, searcher.facts.pad(s, x, pad)) else { continue };
+                                let left = Facts::pad_clock(s, pad);
+                                let turns = [x, 1 - x].map(|i| f.at(s, i).map_or(99, |at| f.turns_to(at, d.pos)));
+                                let first = (k..last.min(k + left + 60)).find_map(|j| taken[j].iter().find(|t| t.0 == pad).map(|t| if t.1 == x { 1 } else { -1 })).unwrap_or(0);
+                                line += &format!("{} {left} {} {} {first} {:?}\n", stand as u8, turns[0], turns[1], d.kind);
+                            }
+                            out.lock().unwrap().write_all(line.as_bytes()).unwrap();
                             continue;
                         }
                         let t0 = Instant::now();
@@ -140,9 +158,12 @@ fn main() {
         }
     });
     let mut times = times.into_inner().unwrap();
+    if times.is_empty() {
+        return;
+    }
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times[(q * (times.len() - 1) as f64) as usize];
     println!("\n{} turns, both layers, ms: middle {:.2}, 90% {:.2}, 99% {:.2}, most {:.2}", times.len(), at(0.5), at(0.9), at(0.99), at(1.0));
 }
 
-const _: () = assert!(ROWS == 9 + 5 + 4 * (3 + TERMS));
+
