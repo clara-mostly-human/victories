@@ -6,8 +6,16 @@ tick after; a side with a setup on may take what it wins instead. Which setups a
 the weapons and power-ups have ready by that tick.
 
 Once every weapon is ready nothing changes from tick to tick any more. That far part is the same for every turn of every game
-on a map: `settle` works it out once, for each of the four cases of who has a power-up. A search then only goes through the
-ticks until everything is ready (14 at most), and only over the positions that can come up from the board.
+on a map: `settle` works it out once, for each of the four cases of who has a power-up. Only pairs of places with any worth in
+them are kept.
+
+A search has one table for all ticks and begins with the far part in it. Going back a tick it looks only at positions that can
+come up from the board and in which another setup is on than a tick later, or after which a position changed: a few hundred
+to 800,000 a tick instead of 22 million. It first tries the pair of moves that settled the position the last time, then all
+moves against all, then both mixing.
+
+A power-up counts as there for good if it lasts 8 ticks longer than every wait (`MoveGpu::lasts`). On 718 real boards with a
+power-up no entry of the first turn came out different from what it is when none counts as there for good.
 
 ## One board
 
@@ -17,17 +25,22 @@ let m = MoveMap::new(&e, |_| true);
 let pack = Pack::from_bytes(&e, &std::fs::read("columns-12hp.pack")?)?;
 let mut g = MoveGpu::open(&m, false)?;          // compiles the kernels (about 1 s the first time)
 g.setups(&pack);
-g.settle(50)?;                                  // 4 s on an M5; keep `far_bytes()` in a file and `read_far` it (176 MB)
+g.settle(50)?;                                  // 1 to 4 s on an M5; keep `far_bytes()` in a file and `read_far` it (48 MB)
 // each turn:
 let now = Now {
     tiles: [m.tile_at(us), m.tile_at(them)],
     waits: [m.wait(step, dash).unwrap(), ..],   // None: stunned or slowed, not a position of this map
     arms: [Arms { waits: [gun, push, frost], power }, ..],   // ticks to wait; ticks the power-up lasts
 };
-let t = g.turn(&now, 14)?;                      // t.goes, t.worth[ours][theirs], t.mix, t.value
+let t = g.turn(&now)?;                          // t.goes, t.worth[ours][theirs] in hp, t.mix, t.value
 ```
 
-`g.values()[g.place(a, b, wa, wb)]` is the worth of any position that can come up in one tick, in 1/250 hp.
+`g.worth(a, b, wa, wb)` is the worth of any position that can come up in one tick, in 1/250 hp; after `g.search(&now, n)` of
+any that can come up in n ticks.
+
+On an M5 (MacBook Air, other games on the GPU at the same time), 410 boards from recorded ladder games on columns, all 517,986
+setups in: half under 0.7 ms on the GPU, one in ten over 3.5, one in a hundred over 12.6, the slowest 28 (a power-up that runs
+out late), average 1.5; on the clock 0.3 to 1.8 ms more.
 
 ## Is it right, how long does it take
 
@@ -36,7 +49,8 @@ cargo run --release -p victris-movegpu -- columns-21 --setups columns-12hp.pack 
 cargo run --release -p victris-movegpu -- columns-21 --setups columns-12hp.pack --check 0 --games DIR_OF_RECORDED_GAMES
 ```
 
-The first plays random moves from made-up boards, works out each position it comes to again on the CPU from the tick after
+(--lasts 99 --power 51: power-ups up to 50 ticks long, none counted as there for good. --whole beside --games: every entry of
+the first turn against the search of all positions.) The first plays random moves from made-up boards, works out each position it comes to again on the CPU from the tick after
 (every pair of moves, exact mixes in f64) and compares it with the same search of all positions without the far part. The
 second times real boards. Kernels: src/move.metal (compiled at run time; MOVE_METAL=FILE takes them from there).
 
@@ -50,6 +64,8 @@ cargo run --release -p victris-movegpu --bin still -- columns-21 columns-12hp.pa
 ```
 
 It settles within 16 ticks (0.25 s on the GPU for each of the four cases) and goes through all 4 x 22,026,840 positions again on
-the cores. `--by` lays another table of the same form beside it.
+the cores. `--by` lays another table of the same form beside it. `still MAP PACK TABLE --odds HABITS` checks a table made by
+how the other side really moves: every entry worked out again on the cores from the table itself.
 
-Memory: seven tables of 44 MB (22 million positions, 16 bits each) and 70 MB beside them.
+Memory: 0.4 GB beside the far part's file for a live search; the search of all positions (`whole`, `settle`) needs its seven
+tables of 44 MB besides.

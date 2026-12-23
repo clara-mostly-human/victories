@@ -223,8 +223,10 @@ kernel void mix_groups(device uint* opens [[buffer(11)]], device Groups* groups 
 // `by_lane` in crates/gpu/games, branch claude/many-games).
 template <uint NA_MOST, uint NB_MOST>
 static inline float2 play(thread WORTH* a, uint m, uint n, WIDE low, WIDE top) {
-    // first what nobody needs is left out: goes that give no more anywhere than the surest one is sure of
+    // First what nobody needs is left out: goes that give no more anywhere than the surest one is sure of. The surest one
+    // itself has to stay, also if it gives the same everywhere: a mix of the others can be worth less.
     for (uint again = 0; again < 2; again++) {
+        uint surest = 0, lowest = 0;
         WORTH sure = -32767, most[NA_MOST], ceiling = 32767, least[NB_MOST], top_of[NB_MOST];
         for (uint j = 0; j < n; j++) {
             least[j] = 32767;
@@ -240,16 +242,24 @@ static inline float2 play(thread WORTH* a, uint m, uint n, WIDE low, WIDE top) {
                 top_of[j] = max(top_of[j], v);
             }
             most[i] = hi;
-            sure = max(sure, lo);
+            if (lo > sure) {
+                sure = lo;
+                surest = i;
+            }
         }
-        for (uint j = 0; j < n; j++) ceiling = min(ceiling, top_of[j]);
+        for (uint j = 0; j < n; j++) {
+            if (top_of[j] < ceiling) {
+                ceiling = top_of[j];
+                lowest = j;
+            }
+        }
         uchar cols[NB_MOST];
         uint n2 = 0, m2 = 0;
         for (uint j = 0; j < n; j++) {
-            if (least[j] < ceiling) cols[n2++] = j;
+            if (least[j] < ceiling || j == lowest) cols[n2++] = j;
         }
         for (uint i = 0; i < m; i++) {
-            if (most[i] <= sure) continue;
+            if (most[i] <= sure && i != surest) continue;
             for (uint j = 0; j < n2; j++) a[m2 * NB_MOST + j] = a[i * NB_MOST + cols[j]];
             m2++;
         }

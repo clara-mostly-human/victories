@@ -67,6 +67,16 @@ const FEET: u32 = 19;
 const SETUPS: usize = 1 << 21;
 const KINDS: usize = 16;
 const MOST_TICKS: usize = 128;
+/// What a position with these waits asks the setups for: ours, theirs.
+pub fn asks(m: &MoveMap, arms: [Arms; 2], wa: usize, wb: usize) -> [u64; 2] {
+    let side = |w: usize, a: &Arms| {
+        let (x, c) = (m.waits[w], |v: i32| v.clamp(0, 254) as u8);
+        ([c(x.held), c(x.step), c(x.dash), c(a.waits[0]), c(a.waits[1]), c(a.waits[2])], a.power)
+    };
+    let (a, b) = (side(wa, &arms[0]), side(wb, &arms[1]));
+    [query(&a, &b), query(&b, &a)]
+}
+
 /// `MoveGpu::lasts` to begin with: no entry of the first turn of 718 real boards with a power-up comes out
 /// different from what it is when none counts as there for good (with 6 one does, with 1 to 5 three).
 const LASTS: i32 = 8;
@@ -342,12 +352,7 @@ impl<'a> MoveGpu<'a> {
 
     /// What a position asks the setups with, by the pair of waits: for ours and for theirs.
     pub fn asks(&self, arms: [Arms; 2], wa: usize, wb: usize) -> [u64; 2] {
-        let side = |w: usize, a: &Arms| {
-            let (x, c) = (self.m.waits[w], |v: i32| v.clamp(0, 254) as u8);
-            ([c(x.held), c(x.step), c(x.dash), c(a.waits[0]), c(a.waits[1]), c(a.waits[2])], a.power)
-        };
-        let (a, b) = (side(wa, &arms[0]), side(wb, &arms[1]));
-        [query(&a, &b), query(&b, &a)]
+        asks(&self.m, arms, wa, wb)
     }
 
     fn all(&self) -> Need {

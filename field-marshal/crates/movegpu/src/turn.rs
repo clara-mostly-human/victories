@@ -302,16 +302,20 @@ impl MoveGpu<'_> {
         let when = self.buf::<u8>(WHEN, pairs);
         when.fill(255);
         let [a, b] = [0, 1].map(|i| self.soonest(now.tiles[i], now.waits[i], last));
-        let nr = |by: Mirror| self.m.mirrors.iter().position(|x| *x == by).unwrap();
         let mirrored: Vec<Vec<u8>> = self.m.mirrors.iter().map(|by| {
             let mut out = vec![255; self.places];
             (0..self.places).for_each(|i| out[self.m.place(self.m.image(self.m.tiles[i], *by))] = b[i]);
             out
         }).collect();
         for (i, t) in a.iter().enumerate().filter(|x| *x.1 != 255) {
-            let (h, by) = self.home_of[i];
+            let h = self.home_of[i].0;
             let row = &mut when[h as usize * self.places..][..self.places];
-            row.iter_mut().zip(&mirrored[nr(by)]).for_each(|(x, b)| *x = (*x).min(*b.max(t)));
+            // (a tile on an axis is its own mirror image: then there are two pictures of the pair, and a move can lead to either)
+            for (by, b) in self.m.mirrors.iter().zip(&mirrored) {
+                if self.m.image(self.m.tiles[i], *by) == self.m.homes[h as usize] {
+                    row.iter_mut().zip(b).for_each(|(x, b)| *x = (*x).min(*b.max(t)));
+                }
+            }
         }
 
         let asks = |arms: [Arms; 2]| self.asks(arms, 0, 0).map(of_arms);
@@ -375,6 +379,11 @@ impl MoveGpu<'_> {
     /// How many positions of the last search had to be looked at with all goes against all.
     pub fn in_full(&self) -> u64 {
         self.buf::<u32>(OPENS, 128)[96..112].iter().map(|x| *x as u64).sum()
+    }
+
+    /// How far apart the bounds of a mixed position were at most in the last search, in hp.
+    pub fn apart(&self) -> f32 {
+        self.buf::<u32>(OPENS, 128)[112] as f32 / 16.0 / self.form.hp
     }
 
     /// The most any list was filled in the last search, of all there could be in it, and how many blocks it wrote.

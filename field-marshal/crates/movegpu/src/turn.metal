@@ -347,7 +347,7 @@ template <uint NA_MOST, uint NB_MOST>
 [[kernel]] void turn_mix(device const uint* idx [[buffer(0)]], device const short* data [[buffer(1)]], constant uint* ours [[buffer(2)]],
                       device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                       device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* list [[buffer(9)]],
-                      device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
+                      device const uint* open [[buffer(10)]], device atomic_uint* counts [[buffer(11)]], device const Groups* groups [[buffer(12)]],
                       device short* fresh [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(19)]],
                       device const ushort2* many [[buffer(20)]], constant uint* rooms [[buffer(21)]], constant Look& look [[buffer(30)]], uint id [[thread_position_in_grid]]) {
     if (id >= groups[look.kind].n) return;
@@ -373,6 +373,7 @@ template <uint NA_MOST, uint NB_MOST>
         m++;
     }
     const float2 sure = play<NA_MOST, NB_MOST>(a, m, n, low, top);
+    atomic_fetch_max_explicit(&counts[112], uint(clamp(sure.y - sure.x, 0.0f, 1e6f) * 16), memory_order_relaxed);
     fresh[k] = marked(later((sure.x + sure.y) * 0.5f), marks_at(r, starts, hots, many, look.setups));
 }
 #define TURN_MIX(name, m, n) template [[host_name(name)]] [[kernel]] decltype(turn_mix<m, n>) turn_mix<m, n>

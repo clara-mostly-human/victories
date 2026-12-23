@@ -6,6 +6,7 @@
 //! --games DIR: from --each ticks of every recorded game there on this map, only timed.
 //! --at: after how many ticks the positions that are checked come up (1,2,5,9,13).
 //! --lasts: a power-up that lasts this many ticks longer than every wait counts as there for good (8); 99: none does.
+//! --whole: with --games, every entry of the first turn against the search of all positions.
 //! --powers: with --games, what that costs and spoils.
 //! --power: up to how long the power-ups of the made-up boards last; over 12: always.
 //! --far: how deep the far part is worked out (kept beside FILE; --anew: not from there). --check: positions to work out again on the CPU from the tick after, trying
@@ -78,7 +79,7 @@ fn main() {
     g.lasts = flag("--lasts", g.lasts as usize) as i32;
     let has = |n: &str| args.iter().any(|a| a == n);
     if let Some(dir) = word("--games") {
-        return games(&e, &m, &mut g, dir, flag("--each", 3), flag("--again", 3), has("--spread"), has("--powers"), &mut dice);
+        return games(&e, &m, &mut g, dir, flag("--each", 3), flag("--again", 3), has("--spread"), has("--powers"), if has("--whole") { far } else { 0 }, &mut dice);
     }
     let (mut wrong, mut worst, mut checked, mut other, mut furthest, mut apart) = (0, 0f64, 0, 0, 0, 0f64);
     let (mut spent, mut most, mut clock) = (0.0, 0f64, 0.0);
@@ -98,7 +99,7 @@ fn main() {
             clock = t.elapsed().as_secs_f64() * 1e3;
             least = least.min(ms);
         }
-        println!("board {board}: {} ticks and {far} more in {least:.1} ms on the GPU, {clock:.1} on the clock", g.went.1);
+        println!("board {board}: {} ticks and {far} more in {least:.1} ms on the GPU, {clock:.1} on the clock; bounds of a mixed position {:.4} hp apart at most", g.went.1, g.apart());
         spent += least;
         most = most.max(least);
         // positions that really come up after `to` ticks, worked out again from the tick after; and the same search without leaving anything out
@@ -139,15 +140,26 @@ fn main() {
                 checked += 1;
                 worst = worst.max(off);
                 wrong += (off > 0.01) as usize;
+                if off > 0.01 && wrong <= 12 {
+                    println!("  wrong: {now:?} after {to}: {a} {b}, waits {wa} {wb}: {:.4}, by trying every pair of moves {want:.4} (setups {:?} {:?}, bounds {:.4} {:.4})", v as f64 / HP as f64, win(a, b, ours), win(b, a, theirs),
+                        game.iter().map(|r| r.iter().copied().fold(f64::MAX, f64::min)).fold(f64::MIN, f64::max), (0..game[0].len()).map(|j| game.iter().map(|r| r[j]).fold(f64::MIN, f64::max)).fold(f64::MAX, f64::min));
+                }
             }
             g.whole(&now, settled.max(to + 1) + far, to).unwrap();
             let whole = g.values();
+            let mut odd = None;
             for (a, b, wa, wb, v) in at {
                 let p = g.place(a, b, wa, wb);
                 let d = (whole[p] as i32 - v as i32).abs();
                 furthest = furthest.max(d);
                 apart += d as f64;
                 other += (d > 2) as usize;
+                if d > 2 {
+                    odd = Some((a, b, wa, wb));
+                }
+            }
+            if let (Some(at), true) = (odd, has("--trace")) {
+                trace(&pack, &m, &mut g, &now, to, settled.max(to + 1) + far, at);
             }
         }
     }
@@ -159,7 +171,51 @@ fn main() {
     std::thread::sleep(std::time::Duration::from_secs(flag("--linger", 0) as u64));
 }
 
-fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again: usize, spread: bool, powers: bool, dice: &mut Dice) {
+/// From a position that came out unlike in the search of all positions on to one after it that did too, till there is none.
+fn trace(pack: &Pack, m: &MoveMap, g: &mut MoveGpu, now: &Now, mut to: usize, deep: usize, mut at: (u16, u16, usize, usize)) {
+    println!("  {now:?}");
+    loop {
+        let (a, b, wa, wb) = at;
+        println!("  after {to}: {a} {b}, waits {wa} {:?} {wb} {:?}", m.waits[wa], m.waits[wb]);
+        to += 1;
+        let next: Vec<_> = (0..GOS).filter_map(|x| Some((x, m.may(a, wa, x)?))).flat_map(|(x, wa2)| (0..GOS).filter_map(move |y| Some((y, m.may(b, wb, y)?))).map(move |(y, wb2)| {
+            let (a2, b2) = m.after(a, b, x, y);
+            ((a2, b2, wa2, wb2), x, y)
+        })).collect();
+        g.search(now, to).unwrap();
+        let is: Vec<i16> = next.iter().map(|x| g.worth(x.0 .0, x.0 .1, x.0 .2, x.0 .3)).collect();
+        g.whole(now, deep, to).unwrap();
+        let off: Vec<_> = next.iter().zip(is).filter(|(x, is)| (g.values()[g.place(x.0 .0, x.0 .1, x.0 .2, x.0 .3)] as i32 - *is as i32).abs() > 2).collect();
+        println!("    {} of {} after it unlike: {:?}", off.len(), next.len(), off.iter().take(4).map(|(x, is)| (x.1, x.2, x.0, *is, g.values()[g.place(x.0 .0, x.0 .1, x.0 .2, x.0 .3)])).collect::<Vec<_>>());
+        match off.first() {
+            Some((x, _)) => at = x.0,
+            None => break,
+        }
+    }
+    // the last one: its worth in each tick from here on, and what its goes give there
+    let (a, b, wa, wb) = at;
+    let ours: Vec<_> = (0..GOS).filter_map(|x| Some((x, m.may(a, wa, x)?))).collect();
+    let theirs: Vec<_> = (0..GOS).filter_map(|x| Some((x, m.may(b, wb, x)?))).collect();
+    for t in to - 1..to + 5 {
+        g.search(now, t).unwrap();
+        let is = g.worth(a, b, wa, wb);
+        g.search(now, t + 1).unwrap();
+        let game: Vec<Vec<f64>> = ours.iter().map(|(x, wa2)| theirs.iter().map(|(y, wb2)| {
+            let (a2, b2) = m.after(a, b, *x, *y);
+            g.worth(a2, b2, *wa2, *wb2) as f64
+        }).collect()).collect();
+        let [x, y] = g.asks(now.arms.map(|a| a.after(t as i32)), wa, wb);
+        let on = |a: u16, b: u16, q: u64| pack.best(a as usize, b as usize, q).map(|o| pack.win(o).net * HP);
+        g.whole(now, deep, t).unwrap();
+        let whole = g.values()[g.place(a, b, wa, wb)];
+        println!("    tick {t}: {is}, in the search of all {whole}, by the tick after {:.1}, setups {:?} {:?}, arms {:?}", solve(&game).0, on(a, b, x), on(b, a, y), now.arms.map(|a| a.after(t as i32)));
+        if t == to - 1 {
+            game.iter().for_each(|r| println!("      {r:?}"));
+        }
+    }
+}
+
+fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again: usize, spread: bool, powers: bool, whole: usize, dice: &mut Dice) {
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     files.sort();
     let kinds = weapons(e);
@@ -209,6 +265,31 @@ fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again
     for x in all.iter().rev().take(5).chain(all.iter().filter(|x| x.2 .1 == 6).take(1)) {
         println!("  {:.1} ms: {} ticks live, {:.1} million positions, {} tick {}, {:?}", x.0, x.2 .1, x.2 .0 as f64 / 1e6, x.4, x.5, x.3);
     }
+    if whole > 0 {
+        let (mut entries, mut wrong, mut boards, mut most) = (0, 0, 0, 0f64);
+        for (now, game, tick) in all.iter().map(|x| (&x.3, &x.4, x.5)) {
+            let y = g.turn(now).unwrap();
+            let settled = now.arms.iter().map(|a| a.waits.iter().copied().max().unwrap().max(a.power)).max().unwrap() as usize;
+            g.whole(now, settled.max(2) + whole, 1).unwrap();
+            let ([a, b], [wa, wb]) = (now.tiles, now.waits);
+            let mut off = 0f64;
+            for (i, ga) in y.goes[0].iter().enumerate() {
+                for (j, gb) in y.goes[1].iter().enumerate() {
+                    let (a2, b2) = m.after(a, b, *ga, *gb);
+                    let v = g.values()[g.place(a2, b2, m.may(a, wa, *ga).unwrap(), m.may(b, wb, *gb).unwrap())] as f64 / HP as f64;
+                    let d = (v - y.worth[i][j]).abs();
+                    (entries, wrong, off) = (entries + 1, wrong + (d > 0.01) as usize, off.max(d));
+                }
+            }
+            if off > 0.01 {
+                boards += 1;
+                println!("  unlike by {off:.3}: {game} tick {tick}, {now:?}");
+            }
+            most = most.max(off);
+        }
+        println!("  against the search of all positions: {wrong} of {entries} entries of the first turn unlike, in {boards} of {} boards, by {most:.4} hp at most", all.len());
+        return;
+    }
     if powers {
         // the first turn with power-ups counted as there for good earlier, against the slowest way
         let powered: Vec<_> = all.iter().filter(|x| x.3.arms.iter().any(|a| a.power > 0)).collect();
@@ -237,44 +318,7 @@ fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again
             println!("  {:.1} ms, {} ticks, {:.2} million, {:.2} looked at in full: hot {:.2}, reply {:.2}, plan {:.2}, try {:.2}, look {:.2}, mix {:.2}, put {:.2}, small {:.2}; {} blocks", x.0, x.2 .1, x.2 .0 as f64 / 1e6, g.in_full() as f64 / 1e6, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], g.used().1);
         }
         return;
-        for x in all.iter().rev().take(6) {
-            spread_of(m, g, &x.3, x.2 .1);
-        }
     }
     let x = &all[all.len() / 2];
     println!("the turn of the middle one ({} tick {}): {:.2?}", x.4, x.5, g.turn(&x.3).unwrap());
-}
-
-/// What changes from tick to tick, and how many positions have a changed one after them.
-fn spread_of(m: &MoveMap, g: &mut MoveGpu, now: &Now, live: usize) {
-    println!("  {now:?}");
-    let (w, homes, n) = (m.n_waits(), m.homes.len(), m.tiles.len());
-    let home: Vec<(usize, usize)> = m.tiles.iter().map(|t| m.home_of(*t)).map(|(h, x)| (m.homes.binary_search(&h).unwrap(), m.mirrors.iter().position(|y| *y == x).unwrap())).collect();
-    let image: Vec<Vec<usize>> = m.mirrors.iter().map(|x| m.tiles.iter().map(|t| m.place(m.image(*t, *x))).collect()).collect();
-    let mut last: Option<Vec<bool>> = None;
-    for to in (1..=live).rev() {
-        g.whole(now, 14, to).unwrap();
-        let (v, then) = (g.values(), g.older());
-        let delta: Vec<bool> = v.iter().zip(then).map(|(a, b)| a != b).collect();
-        let (d, d1) = (delta.iter().filter(|x| **x).count(), v.iter().zip(then).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 1).count());
-        // (needs a look at `to`: something after it changed at `to` + 1)
-        let looks = last.map_or(0, |last| victris_engine::movemap::parallel(homes, |h| {
-            let (a, mut many) = (m.homes[h], 0usize);
-            for wa in 0..w {
-                let ours: Vec<(usize, usize)> = (0..GOS).filter_map(|x| Some((x, m.may(a, wa, x)?))).collect();
-                for wb in 0..w {
-                    for b in m.tiles.iter().filter(|b| **b != a) {
-                        many += ours.iter().any(|(x, wa2)| (0..GOS).filter_map(|y| Some((y, m.may(*b, wb, y)?))).any(|(y, wb2)| {
-                            let (a2, b2) = m.after(a, *b, *x, y);
-                            let (h2, by) = home[m.place(a2)];
-                            last[((wa2 * w + wb2) * homes + h2) * n + image[by][m.place(b2)]]
-                        })) as usize;
-                    }
-                }
-            }
-            many
-        }).iter().sum());
-        println!("    tick {to:>2}: changed {d} ({d1} by more than 0.004 hp); with one that changed a tick later after it {looks}");
-        last = Some(delta);
-    }
 }

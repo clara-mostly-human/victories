@@ -5,8 +5,14 @@
 //! Worked out on the GPU in floats until no position changes by more than --least hp, then every position gone through
 //! once more on the cores (all pairs of moves, exact mixes), which also gives the seeker's move.
 //! --by: a table of the same form to lay beside it.
+//!
+//! still MAP PACK TABLE --odds HABITS
+//!
+//! Checks a table made against how the other side really moves (`crossing --work-out`): every entry worked out again from
+//! the table itself, every move of the seeker against every move of the other by its odds. HABITS: its weights.
 
 use std::time::Instant;
+use victris_engine::habits::Odds;
 use victris_engine::movemap::{parallel, MoveMap, GOS};
 use victris_engine::setuppack::Pack;
 use victris_engine::Engine;
@@ -16,12 +22,93 @@ const PER_HP: f32 = 512.0;
 const FADE: f32 = 0.98;
 const START: u8 = 255;
 
+fn by_odds(e: &Engine, m: &MoveMap, pack: &Pack, table: &[u8], habits: &str) {
+    let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(habits).unwrap()).unwrap();
+    let weights: Vec<f32> = serde_json::from_value(habits["weights"]["map, after"].clone()).unwrap();
+    let facts = victris_engine::movemap::facts::Facts::of(e);
+    let mut s = e.new_match(0);
+    s.tick = 100;
+    s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
+    let odds = Odds::new(facts, e, &s, 0, &weights);
+    let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
+    // (any tile with every move open tells what a wait allows)
+    let open = *m.tiles.iter().find(|t| (0..GOS).all(|g| m.may(**t, 0, g).is_some())).unwrap();
+    let cans: Vec<usize> = (0..w).map(|x| m.may(open, x, 1).is_some() as usize + 2 * m.may(open, x, 9).is_some() as usize).collect();
+    // the table holds only one of the mirror images: that is right if the odds are the same in all of them
+    for by in &m.mirrors {
+        let turned: Vec<usize> = (0..GOS).map(|g| (0..GOS).find(|x| (*x > 8) == (g > 8) && (*x > 0) == (g > 0) && m.alone(m.image(open, *by), *x) == m.image(m.alone(open, g), *by)).unwrap()).collect();
+        let (mut most, mut many, mut all) = (0f32, 0, 0);
+        for a in 0..n {
+            let a2 = m.place(m.image(m.tiles[a], *by));
+            for (can, go) in (0..4).flat_map(|c| (0..GOS).map(move |g| (c, g))) {
+                let (p, q) = (odds.of(a, can, go), odds.of(a2, can, turned[go]));
+                for b in (0..n).filter(|b| *b != a) {
+                    let off = (p[b] - q[m.place(m.image(m.tiles[b], *by))]).abs();
+                    (most, many, all) = (most.max(off), many + (off > 0.001) as usize, all + 1);
+                }
+            }
+        }
+        println!("odds in a mirror image: {many} of {all} differ by more than 0.001, the most {most:.4}");
+    }
+    let size = homes * w * w * n;
+    assert_eq!(table.len(), 12 * size);
+    for (power, name) in ["nobody has a power-up", "the seeker has one", "the other has one", "both have one"].iter().enumerate() {
+        let t = Instant::now();
+        let block = &table[power * 3 * size..][..3 * size];
+        let worth = |a: u16, b: u16, wa: usize, wb: usize| {
+            let (h, by) = m.home_of(a);
+            let at = ((m.homes.binary_search(&h).unwrap() * w + wa) * w + wb) * n + m.place(m.image(b, by));
+            u16::from_le_bytes([block[2 * at], block[2 * at + 1]]) as f32
+        };
+        let arms = [1, 2].map(|z| Arms { waits: [0; 3], power: if power & z != 0 { 15 } else { 0 } });
+        // how many are off by more than 0.01 hp, the most, how many have another move that gives more by 0.01 hp
+        let parts = parallel(homes, |h| {
+            let a = m.homes[h];
+            let (mut wrong, mut most, mut poor) = (0u64, 0f32, 0u64);
+            for wa in 0..w {
+                let ours: Vec<(usize, usize)> = (0..GOS).filter_map(|x| Some((x, m.may(a, wa, x)?))).collect();
+                for wb in 0..w {
+                    let ask = victris_movegpu::asks(m, arms, wa, wb)[0];
+                    for b in (0..n).filter(|b| m.tiles[*b] != a) {
+                        let tb = m.tiles[b];
+                        let theirs: Vec<(usize, usize)> = (0..GOS).filter_map(|x| Some((x, m.may(tb, wb, x)?))).collect();
+                        let can = cans[wb];
+                        let gives: Vec<f32> = ours.iter().map(|(x, wa2)| {
+                            let alone = m.alone(a, *x);
+                            let p = m.place(if alone == tb { a } else { alone });
+                            theirs.iter().map(|(y, wb2)| {
+                                let (a2, b2) = m.after(a, tb, *x, *y);
+                                odds.of(p, can, *y)[b] * worth(a2, b2, *wa2, *wb2)
+                            }).sum::<f32>() * FADE
+                        }).collect();
+                        let best = gives.iter().copied().fold(0.0, f32::max);
+                        let on = pack.best(a as usize, tb as usize, ask).map_or(0.0, |on| pack.win(on).net * PER_HP);
+                        let at = ((h * w + wa) * w + wb) * n + b;
+                        let is = u16::from_le_bytes([block[2 * at], block[2 * at + 1]]) as f32;
+                        let off = (is - best.max(on)).abs() / PER_HP;
+                        most = most.max(off);
+                        wrong += (off > 0.01) as u64;
+                        let go = block[2 * size + at];
+                        let got = if go == START { on } else { ours.iter().position(|x| x.0 == go as usize).map_or(-PER_HP, |i| gives[i]) };
+                        poor += (got < best.max(on) - 0.01 * PER_HP) as u64;
+                    }
+                }
+            }
+            (wrong, most, poor)
+        });
+        println!("{name}: {} of {size} entries off by more than 0.01 hp, the most {:.4} hp; in {} the move is not the best one ({:.1?})", parts.iter().map(|p| p.0).sum::<u64>(), parts.iter().map(|p| p.1).fold(0.0, f32::max), parts.iter().map(|p| p.2).sum::<u64>(), t.elapsed());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = |n: &str| args.iter().position(|a| a == n).map(|i| args[i + 1].as_str());
     let e = Engine::shipped(&args[0]);
     let m = MoveMap::new(&e, |_| true);
     let pack = Pack::from_bytes(&e, &std::fs::read(&args[1]).unwrap()).unwrap();
+    if let Some(habits) = word("--odds") {
+        return by_odds(&e, &m, &pack, &std::fs::read(&args[2]).unwrap(), habits);
+    }
     let least: f32 = word("--least").map_or(0.001, |x| x.parse().unwrap());
     let most: usize = word("--most").map_or(200, |x| x.parse().unwrap());
     let by = word("--by").map(|f| std::fs::read(f).unwrap());
@@ -107,7 +194,7 @@ fn main() {
                     off.push((x - y).abs());
                     sum += x as f64;
                     below += (x < y - 0.05) as u64;
-                    if x > 0.05 {
+                    if x > 0.05 && y > 0.05 {
                         open += 1;
                         goes += (block[2 * size + at] != p.1[k]) as u64;
                     }
@@ -115,7 +202,7 @@ fn main() {
             }
             off.sort_unstable_by(f32::total_cmp);
             let mean = off.iter().map(|x| *x as f64).sum::<f64>() / size as f64;
-            println!("  the other table: {:.3} hp on average; apart by {mean:.3} on average, half by {:.3} at most, one in ten by {:.2} or more, one in a hundred by {:.2} or more, at most {:.2}; it is the lower one (by more than 0.05 hp) in {below}; the first move differs in {goes} of {open} where it has something to gain",
+            println!("  the other table: {:.3} hp on average; apart by {mean:.3} on average, half by {:.3} at most, one in ten by {:.2} or more, one in a hundred by {:.2} or more, at most {:.2}; it is the lower one (by more than 0.05 hp) in {below}; the first move differs in {goes} of {open} where both have something to gain",
                 sum / size as f64, off[size / 2], off[size / 10 * 9], off[size / 100 * 99], off[size - 1]);
         }
         parts.iter().for_each(|p| out.extend(p.0.iter().flat_map(|x| x.to_le_bytes())));
