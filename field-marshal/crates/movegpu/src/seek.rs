@@ -14,11 +14,12 @@ impl MoveGpu<'_> {
     }
 
     /// The same by set: 0 theirs while the seeker's dash is ready, 1 theirs while it is not, 2 and 3 the seeker's own, as the
-    /// other sees it, while the other's dash is ready and while it is not (`seek` knows only the first).
+    /// other sees it, while the other's dash is ready and while it is not (`seek` knows only the first); 4 and 5 are 1 and 3 while
+    /// that dash is far off (`habits::FAR_OFF`).
     pub fn all_habits(&mut self, of: impl Fn(usize, usize, usize, usize, usize) -> f32) {
         assert!(self.form.fine);
         let n = self.places;
-        let odds = self.buf::<f32>(ODDS, 4 * n * 4 * n * GOS);
+        let odds = self.buf::<f32>(ODDS, 6 * n * 4 * n * GOS);
         for (at, to) in odds.chunks_mut(n * GOS).enumerate() {
             (0..n * GOS).for_each(|i| to[i] = of(at / 4 / n, at / 4 % n, at % 4, i % GOS, i / GOS));
         }

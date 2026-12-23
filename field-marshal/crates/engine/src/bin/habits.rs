@@ -116,11 +116,11 @@ fn main() {
     let (hold, rounds) = (all("--hold").first().map_or(1e-5, |v| v.parse().unwrap()), number("--rounds", 6));
     let mut kept = serde_json::Map::new();
     std::thread::scope(|sc| {
-        let hands: Vec<_> = [("map", Part::Map), ("weapons", Part::Weapons), ("all", Part::All)]
+        let hands: Vec<_> = [("map", Part::Map), ("feet", Part::Feet), ("weapons", Part::Weapons), ("all", Part::All)]
             .into_iter()
             .flat_map(|(name, part)| [(format!("{name}, now"), part, &rows, false), (format!("{name}, after"), part, &after, true)])
             .map(|(name, part, rows, later)| {
-                let start: Vec<f32> = before.as_ref().map_or(vec![0.0; WEIGHTS], |b| serde_json::from_value(b["weights"][&name].clone()).unwrap());
+                let start: Vec<f32> = before.as_ref().map_or(vec![0.0; WEIGHTS], |b| { let mut w: Vec<f32> = serde_json::from_value(b["weights"][if b["weights"][&name].is_null() { name.replace("feet", "map") } else { name.clone() }].clone()).unwrap(); w.resize(WEIGHTS, 0.0); w });
                 sc.spawn(move || {
                     let w = fit(rows, part, &start, hold, rounds);
                     (name, w, start, later)

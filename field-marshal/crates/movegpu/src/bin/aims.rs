@@ -12,7 +12,8 @@ fn main() {
     let e = Engine::shipped(&args[0]);
     let pack = Pack::from_bytes(&e, &std::fs::read(&args[1]).unwrap()).unwrap();
     let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[2]).unwrap()).unwrap();
-    let weights: Vec<f32> = serde_json::from_value(habits["weights"]["weapons, now"].clone()).unwrap();
+    let mut weights: Vec<f32> = serde_json::from_value(habits["weights"]["weapons, now"].clone()).unwrap();
+    weights.resize(victris_engine::habits::WEIGHTS, 0.0);
     let c = Crossing::new(&e, Facts::of(&e), &pack, weights.clone());
     // (no pad there or to come)
     let mut s = e.new_match(0);

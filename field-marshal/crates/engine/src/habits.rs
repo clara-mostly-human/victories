@@ -137,6 +137,8 @@ pub fn numbers(facts: &Facts, e: &Engine, s: &State, i: usize, other: P, part: P
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Map,
+    /// `Map` and how long the other's dash still takes: what they do on average over every state of the weapons
+    Feet,
     Weapons,
     All,
 }
@@ -149,7 +151,9 @@ const SIGHT: usize = FROM + 441 * GOS;
 pub(crate) const ARMED: usize = SIGHT + 12;
 /// Kinds of move for the weapons: standing, a step or a dash that closes in, keeps the distance or gets away.
 pub(crate) const KINDS: usize = 7;
-pub(crate) const FLAGS: usize = 9;
+pub(crate) const FLAGS: usize = 10;
+/// From how many ticks on a dash is far off.
+pub const FAR_OFF: i32 = 7;
 pub const WEIGHTS: usize = ARMED + FAR * KINDS * FLAGS;
 
 /// A move with its marks: the weights that count for it, each with how much.
@@ -160,6 +164,7 @@ impl Part {
         match self {
             Part::All => true,
             Part::Map => weight < FEET + 4 || (AT_SPOT..ARMED).contains(&weight),
+            Part::Feet => Part::Map.has(weight) || weight >= ARMED + 8 * FAR * KINDS,
             Part::Weapons => !(FEET + 4..FEET + 10).contains(&weight),
         }
     }
@@ -194,7 +199,8 @@ pub fn marks(facts: &Facts, e: &Engine, s: &State, i: usize, other: P, part: Par
     let kinds: [fn(&crate::rules::AttackKind) -> bool; 3] = [|k| matches!(k, crate::rules::AttackKind::Projectile { .. }), |k| matches!(k, crate::rules::AttackKind::Burst { .. }), |k| matches!(k, crate::rules::AttackKind::Area { .. })];
     let mut flags = [false; FLAGS];
     (0..6).for_each(|n| flags[n] = ready(if n < 3 { i } else { 1 - i }, kinds[n % 3]));
-    (flags[6], flags[7], flags[8]) = (f.power_until > s.tick, o.power_until > s.tick, o.cd_dash == 0);
+    // (the last one: its dash is far off, the time to come close; weights from before it was there have nothing for it)
+    (flags[6], flags[7], flags[8], flags[9]) = (f.power_until > s.tick, o.power_until > s.tick, o.cd_dash == 0, o.cd_dash >= FAR_OFF);
     let seen = can_see(&e.rules, &e.map, f.pos, other) as usize;
     let (home, mirror) = facts.m.home_of(facts.m.tile_at(f.pos));
     let list = numbers(facts, e, s, i, other, part);

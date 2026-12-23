@@ -28,7 +28,8 @@ const START: u8 = 255;
 
 fn odds_of(e: &Engine, habits: &str) -> Odds {
     let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(habits).unwrap()).unwrap();
-    let weights: Vec<f32> = serde_json::from_value(habits["weights"]["map, after"].clone()).unwrap();
+    let mut weights: Vec<f32> = serde_json::from_value(habits["weights"]["map, after"].clone()).unwrap();
+    weights.resize(victris_engine::habits::WEIGHTS, 0.0);
     let facts = victris_engine::movemap::facts::Facts::of(e);
     let mut s = e.new_match(0);
     s.tick = 100;

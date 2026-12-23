@@ -325,7 +325,9 @@ impl<'a> MoveGpu<'a> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
         // (by how far apart, the bands of `Classes`; the last, both on one tile, is never asked)
         let clears = |k: usize| form.clear[k].iter().chain([&1.0]).map(|x| format!("{x:?}f")).collect::<Vec<_>>().join(", ");
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\nconstant float CLEARS[2][8] = {{{{{}}}, {{{}}}}};\n#define SHOT {:?}f\n{}{}", form.fade, clears(0), clears(1), form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
+        // (a bit for every wait with the dash far off)
+        let far_off = m.waits.iter().enumerate().map(|(i, w)| ((w.dash as i32 >= victris_engine::habits::FAR_OFF) as u32) << i).sum::<u32>();
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\nconstant float CLEARS[2][8] = {{{{{}}}, {{{}}}}};\n#define FAR_OFF {}u\n#define SHOT {:?}f\n{}{}", form.fade, clears(0), clears(1), far_off, form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let parts = m.parts();
         // the pairs of waits by what they allow

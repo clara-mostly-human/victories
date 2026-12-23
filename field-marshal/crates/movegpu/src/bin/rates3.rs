@@ -100,7 +100,8 @@ fn main() {
     // the odds of the one who is pushed: [ours push: NAME moves, theirs push: the others move]
     let odds: [Odds; 2] = [&args[3], &args[4]].map(|f| {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
-        let weights: Vec<f32> = serde_json::from_value(v["weights"]["weapons, now"].clone()).unwrap();
+        let mut weights: Vec<f32> = serde_json::from_value(v["weights"]["weapons, now"].clone()).unwrap();
+    weights.resize(victris_engine::habits::WEIGHTS, 0.0);
         let mut s = e.new_match(0);
         s.tick = 100;
         s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
@@ -565,6 +566,9 @@ fn main() {
             for c in 0..MAY { let x = o.plain[q][k][c][z]; rates[q][k][c][z][1] = (x[1] + 40.0 * row[1] / row[0].max(1.0)) / (x[0] + 40.0) }
         } } }
         by_state(o, &rates);
+        if args.iter().any(|a| a == "--flow") {
+            flow(o, &paid["classes"], &rates);
+        }
     }
     paid["other"] = json!(if elsewhere { nets } else { [0.0; 2] });
     for q in 0..2 {
@@ -715,7 +719,12 @@ struct Once {
     setups: Vec<Piece>,
     /// every piece without a setup, for each fighter: who, how it stands (`kind_of`), its places by weapon, hp by weapon
     ticks: Vec<(usize, usize, [Option<(usize, usize)>; 3], [f64; 3])>,
+    /// every piece in order: the game, its first tick, for each fighter its place in `begin`, how far, its cells by weapon, how long the
+    /// other's dash takes, the net of its setup that begins and of the one there with every weapon ready, the hp the piece brought it
+    flow: Vec<(usize, usize, i32, bool, [Going; 2])>,
 }
+#[derive(Clone, Copy)]
+struct Going { who: usize, may: usize, dash: usize, at: [Option<(usize, usize)>; 3], begins: f64, ready: f64, hp: f64 }
 
 struct Piece {
     who: usize,
@@ -737,11 +746,11 @@ struct Piece {
 fn once(games: &[Vec<Step>], from: usize) -> Once {
     let cell = |s: &Step| [0, 1].map(|q| ((s.hp[s.who.iter().position(|x| *x == q).unwrap()] / 20.0) as usize).min(6));
     let mut usual: HashMap<[usize; 2], [f64; 3]> = HashMap::new();
-    let mut o = Once { cold: Box::new([[[[[[0.0; 4]; MAY]; 7]; 3]; 2]; 2]), waits: Box::new([[[[0.0; 16]; 7]; 3]; 2]), warm: Box::new([[[[[[0.0; 4]; MAY]; 7]; 3]; 2]; 2]), fit: vec![[[[[0.0; 2]; CLASSES]; MAY]; 3]; 2], begin: [[[[0.0; 4]; MAY]; 7]; 2], plain: vec![[[[[0.0; 2]; CLASSES]; MAY]; 3]; 2], lost: [[[[0.0; 2]; MAY]; 7]; 2], setups: Vec::new(), ticks: Vec::new() };
+    let mut o = Once { cold: Box::new([[[[[[0.0; 4]; MAY]; 7]; 3]; 2]; 2]), waits: Box::new([[[[0.0; 16]; 7]; 3]; 2]), warm: Box::new([[[[[[0.0; 4]; MAY]; 7]; 3]; 2]; 2]), fit: vec![[[[[0.0; 2]; CLASSES]; MAY]; 3]; 2], begin: [[[[0.0; 4]; MAY]; 7]; 2], plain: vec![[[[[0.0; 2]; CLASSES]; MAY]; 3]; 2], lost: [[[[0.0; 2]; MAY]; 7]; 2], setups: Vec::new(), ticks: Vec::new(), flow: Vec::new() };
     let (mut all, mut nowhere, mut plain_hp, mut setup_hp, mut before) = ([0f64; 2], [0f64; 2], [0f64; 2], [0f64; 2], [0f64; 2]);
     let mut early = [0f64; 2];
     let (mut pieces, mut plain_ticks, mut in_setups) = (0usize, 0usize, 0usize);
-    for g in games {
+    for (game, g) in games.iter().enumerate() {
         // the piece each tick is in: its first tick
         let mut piece = vec![usize::MAX; g.len()];
         let (mut now, mut end) = (usize::MAX, [0usize; 2]);
@@ -786,6 +795,7 @@ fn once(games: &[Vec<Step>], from: usize) -> Once {
             sum = sum.map(|x| x * 0.98f64.powi(long as i32));
             if p < from { sum = [0, 1].map(|i| sum[i] + of[p][i]); next = p; continue }
             pieces += 1;
+            o.flow.push((game, p, s.d, s.lit, [0, 1].map(|i| Going { who: s.who[i], may: s.may[i], dash: s.dash[i], at: s.at[i], begins: if s.begins[i] > 0 { s.nets[i].max(0.01) } else { 0.0 }, ready: s.on_ready[i], hp: of[p][i] })));
             for i in 0..2 {
                 let c = &mut o.begin[s.who[i]][band(s.d)][s.may[i]];
                 let z = if s.on_ready[i] > 0.0 { 2 } else { 0 };
@@ -855,6 +865,16 @@ fn once(games: &[Vec<Step>], from: usize) -> Once {
                 }
             }
         }
+        for (lo, hi) in [(5.0, 8.0), (8.0, 12.0), (12.0, 20.0), (20.0, 99.0)] {
+            for z in 0..3 {
+                let v: Vec<&Piece> = o.setups.iter().filter(|x| x.who == q && x.late && x.alone && x.net >= lo && x.net < hi && x.place.0 == z).collect();
+                let part = |f: &dyn Fn(&Piece) -> bool| v.iter().filter(|x| f(x)).count() as f64 / v.len().max(1) as f64;
+                let mean = |f: &dyn Fn(&Piece) -> f64| v.iter().map(|x| f(x)).sum::<f64>() / v.len().max(1) as f64;
+                let (taken, left): (Vec<&&Piece>, Vec<&&Piece>) = v.iter().partition(|x| x.made);
+                let hp = |v: &[&&Piece]| v.iter().map(|x| (x.hp[0] - x.hp[1]) as f64).sum::<f64>() / v.len().max(1) as f64;
+                println!("  {} setups worth {lo:.0} to {hi:.0}, {} tiles or less: {} times, started {:.2}; its owner got {:.1}, the other {:.1} ({:+.1} where started, {:+.1} where not); sure of {:.1}", ["the others'", "songbird's"][q], BANDS[z], v.len(), part(&|x| x.made), mean(&|x| x.hp[0] as f64), mean(&|x| x.hp[1] as f64), hp(&taken), hp(&left), mean(&|x| x.net as f64));
+            }
+        }
         for z in 0..5 { println!("  {} hold on the other, {} or less: a tick there loses {:.4?} of the time to come, by what he may do", ["our", "their"][q], BANDS[z], (0..MAY).map(|c| { let x = o.lost[q][z][c]; x[1] / x[0].max(1.0) }).collect::<Vec<_>>()); }
         for k in 0..3 {
             for c in 0..MAY {
@@ -900,6 +920,48 @@ fn hot(o: &Once, all: &serde_json::Value) -> serde_json::Value {
         rows
     }).collect()).collect()).collect();
     json!({"begin": begin, "warm": warm, "waits": waits})
+}
+
+/// From places with a weapon owner so far away and the other's dash ready, near or far off: what the next 14 ticks brought him, piece by
+/// piece where the two really went, against what the table pays at these places.
+fn flow(o: &Once, all: &serde_json::Value, rates: &[[[[[f64; 3]; CLASSES]; MAY]; 3]]) {
+    let get = |q: usize, z: usize, c: usize, i: usize| all["of"][q][z * MAY + c][i].as_f64().unwrap();
+    let slope = |q: usize, i: usize| all["slope"][q][i].as_f64().unwrap();
+    let mut v: Vec<_> = o.flow.iter().collect();
+    v.sort_by_key(|x| (x.0, x.1));
+    // (what a piece should bring fighter i: where nothing begins, where a setup does; and how likely one was to begin)
+    let paid = |d: i32, g: &[Going; 2], i: usize| -> [f64; 3] {
+        let (x, y) = (&g[i], &g[1 - i]);
+        let z = band(d);
+        let plain = (0..3).map(|k| x.at[k].map_or(0.0, |(c, z)| rates[x.who][k][c][z][1])).sum::<f64>();
+        let own = if x.begins > 0.0 {
+            let n = x.begins;
+            get(x.who, z, x.may, 4) + slope(x.who, 0) * n.min(slope(x.who, 2)) + slope(x.who, 1) * (n - slope(x.who, 2)).max(0.0)
+        } else if y.begins > 0.0 { get(y.who, z, y.may, 5) } else { plain };
+        [plain, own, get(x.who, z, x.may, if x.ready > 0.0 { 1 } else { 0 })]
+    };
+    const LAGS: [usize; 6] = [1, 3, 6, 9, 14, 20];
+    for q in 0..2 { for (name, dash) in [("ready", 0..1), ("back in 1 to 6", 1..3), ("back in 7 and more", 3..5)] { for (lo, hi) in [(1, 2), (3, 4), (5, 6), (7, 9)] {
+        let (mut n, mut s) = (0.0, [[0f64; 9]; 6]);
+        for (k, (game, t, d, lit, g)) in v.iter().map(|x| (x.0, x.1, x.2, x.3, &x.4)).enumerate() {
+            for i in (0..2).filter(|i| !lit && g[*i].who == q && dash.contains(&g[*i].dash) && g[1 - *i].dash == 0 && (lo..=hi).contains(&d)) {
+                n += 1.0;
+                for (_, u, d, _, h) in v[k..].iter().take_while(|x| x.0 == game && x.1 < t + LAGS[5]) {
+                    let l = LAGS.iter().position(|l| u - t < *l).unwrap();
+                    let (f, p, x) = (0.98f64.powi((u - t) as i32), paid(*d, h, i), &h[i]);
+                    let begun = h[0].begins > 0.0 || h[1].begins > 0.0;
+                    let w = &mut s[l];
+                    w[0] += f * x.hp; w[1] += f * p[1];
+                    if begun { w[2] += f * x.hp; w[3] += f * p[1] } else { w[4] += f * x.hp; w[5] += f * p[0] }
+                    w[6] += (x.begins > 0.0) as u8 as f64; w[7] += p[2]; w[8] += 1.0;
+                }
+            }
+        }
+        let of = |i: usize| s.iter().map(|x| x[i] / n).collect::<Vec<f64>>();
+        let sum = |i: usize, to: usize| of(i)[..to].iter().sum::<f64>();
+        println!("  {} at {lo} to {hi} tiles, the other's dash {name}: {n:.0} times; hp in ticks 0, 1-2, 3-5, 6-8, 9-13: really {:.2} = {:.2?}, paid {:.2} = {:.2?}; setups {:.2} / {:.2}, the rest {:.2} / {:.2}; begun {:.3} / {:.3}", ["the others", "songbird"][q],
+            sum(0, 5), &of(0)[..5], sum(1, 5), &of(1)[..5], sum(2, 5), sum(3, 5), sum(4, 5), sum(5, 5), sum(6, 5), sum(7, 5));
+    } } }
 }
 
 /// The rates against what really came, by how the two stand: whether anyone has a power-up, how much hp is left, how late it is.
@@ -965,6 +1027,13 @@ fn classes(o: &Once) -> serde_json::Value {
                 if u.len() < 20 { continue }
                 let mean = |f: &dyn Fn(&Piece) -> f64| u.iter().map(|x| f(x)).sum::<f64>() / u.len() as f64;
                 println!("    {d} apart, the other may {from} to {to}: {} times, net {:.1}, its owner {:.1} hp, the other {:.1}; {:+.2} off the line", u.len(), mean(&|x| x.net), mean(&|x| x.hp[0]), mean(&|x| x.hp[1]), mean(&|x| left(x) - base[x.place.0][x.place.1]));
+            }
+        }
+        for (lo, hi) in [(5.0, 8.0), (8.0, 12.0), (12.0, 20.0), (20.0, 99.0)] {
+            for d in [1..3, 3..9] {
+                let u: Vec<&&Piece> = v.iter().filter(|x| x.net >= lo && x.net < hi && d.contains(&x.d)).collect();
+                let mean = |f: &dyn Fn(&Piece) -> f64| u.iter().map(|x| f(x)).sum::<f64>() / u.len().max(1) as f64;
+                println!("    worth {lo:.0} to {hi:.0}, {} tiles apart: {} times; its owner really got {:.1} hp, the table pays {:.1}", if d.start == 1 { "1 or 2" } else { "3 to 8" }, u.len(), mean(&|x| x.hp[0]), mean(&|x| x.hp[0] - left(x) + base[x.place.0][x.place.1]));
             }
         }
         for lit in [false, true] { for late in [false, true] {

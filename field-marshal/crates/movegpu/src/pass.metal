@@ -155,8 +155,9 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
     }
     // (four sets: theirs while our dash is ready, theirs while it is not, ours while theirs is ready, ours while it is not)
     const uint SET = PLACES * 4 * PLACES * GOS;
-    device const float* p = odds + (CA & 2 ? 0 : SET) + ((place * 4 + CB) * PLACES + r.b) * GOS;
-    device const float* own = odds + (CB & 2 ? 2 : 3) * SET + ((r.b * 4 + CA) * PLACES + place) * GOS;
+    // (and the fifth and sixth: theirs and ours while that dash is far off)
+    device const float* p = odds + (CA & 2 ? 0 : FAR_OFF >> r.w / WAITS & 1 ? 4 : 1) * SET + ((place * 4 + CB) * PLACES + r.b) * GOS;
+    device const float* own = odds + (CB & 2 ? 2 : FAR_OFF >> r.w % WAITS & 1 ? 5 : 3) * SET + ((r.b * 4 + CA) * PLACES + place) * GOS;
     const float share = answer < 3 ? 1.0f : float(which.pad[1] >> 8) / 1024.0f;
     // (how much oftener than its habit says it makes a move after which our setup is on it, by its dash and how far apart we are)
 #ifdef BY_CLASS
