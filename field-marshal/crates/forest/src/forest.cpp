@@ -95,7 +95,7 @@ template <class F> static void each(uint many, uint threads, F body) {
 
 extern "C" {
 unsigned fo_sizes(int k) {
-    const unsigned z[] = {sizeof(GPos), sizeof(GF), sizeof(GShot), sizeof(GArea), sizeof(GRules), sizeof(GAims), sizeof(FNode), sizeof(FTree), sizeof(FAsk), sizeof(FCount), sizeof(FBoard), sizeof(GFresh), sizeof(GSeen), SC_ALL, sizeof(GRow) * OUT, TURNS_MAX, LINES_MOST, LISTS_ROOM, UNIT};
+    const unsigned z[] = {sizeof(GPos), sizeof(GF), sizeof(GShot), sizeof(GArea), sizeof(GRules), sizeof(GAims), sizeof(FNode), sizeof(FTree), sizeof(FAsk), sizeof(FCount), sizeof(FBoard), sizeof(GFresh), sizeof(GSeen), SC_ALL, sizeof(GRow) * OUT, TURNS_MAX, LINES_MOST, LISTS_ROOM, UNIT, PAIRS_MOST};
     return k < (int)(sizeof z / sizeof z[0]) ? z[k] : 0;
 }
 struct At {  // (as `RawAt` in forest.rs)

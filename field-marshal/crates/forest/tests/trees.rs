@@ -4,6 +4,7 @@
 //! itself with every weight of the network off by up to a part in two thousand, which is what half precision does to a number.)
 
 use std::sync::Arc;
+use victris_engine::mixturn::{How as How2, Table};
 use victris_engine::pvnet::{turns_full, PvNet};
 use victris_engine::pvsearch::{on_ground, PvConfig, Rng, Search, Tree};
 use victris_engine::state::Since;
@@ -23,7 +24,7 @@ fn number(name: &str, or: usize) -> usize { std::env::var(name).map_or(or, |v| v
 /// The settings of the training games.
 fn config(map: &str) -> PvConfig {
     let wide = map != "arena-21";
-    PvConfig { even_root: 0.25, lead_at: 256, lanes: [true; 2], odds: [if wide { 2 } else { 0 }; 2], corner: [if wide { 3 } else { 0 }; 2], reach: true, whole: true, dodge: wide, dodge_into: wide, sum_aims: std::env::var("SUMS").is_ok(), ..PvConfig::default() }
+    PvConfig { even_root: 0.25, lead_at: 256, lanes: [true; 2], odds: [if wide { 2 } else { 0 }; 2], corner: [if wide { 3 } else { 0 }; 2], reach: true, whole: true, dodge: wide, dodge_into: wide, sum_aims: number("SUMS", 0) as u8, ..PvConfig::default() }
 }
 /// Both fighters' turns with their lines.
 type Root = [Vec<(RawTurn, u32, f32)>; 2];
@@ -122,3 +123,97 @@ fn trees_grow_on_columns_as_in_pvsearch() { as_one_by_one("columns-21"); }
 fn trees_grow_on_pillars_as_in_pvsearch() { as_one_by_one("pillars-21"); }
 #[test]
 fn trees_grow_on_arena_as_in_pvsearch() { as_one_by_one("arena-21"); }
+
+/// Lines asked for by pairs of the root's turns (`Search::fill_pairs`, the mixed final move): each pair gets as many as it is to have, no more, and says
+/// the same of itself as in `pvsearch`, as nearly as the yardstick does. The tree goes on with the game afterwards.
+fn pairs_as_one_by_one(map: &str) {
+    let (e, net) = (Engine::shipped(map), Arc::new(net_of(map)));
+    let (cfg, lines, most) = (config(map), number("LINES", 900) as u32, number("MOST", 8));
+    let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
+    let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) };
+    let mind = f.mind(&net).unwrap();
+    let mut rng = Rng::new(5);
+    let mut near = net.widened();
+    near.w.iter_mut().for_each(|w| *w *= 1.0 + (rng.unit() as f32 - 0.5) / 1024.0);
+    let near = near.widened();
+    // by floor: tables, pairs, how far they were off in the forest and by the yardstick, and the table's gain likewise
+    let mut off = [(0u32, 0u32, 0f64, 0f64, 0f64, 0f64); 2];
+    let mut went_on = 0;
+    for g in 0..100 {
+        if off[0].0 >= 6 { break; }
+        let mut s: State = e.new_match(g);
+        let mut buf: Vec<RawTurn> = Vec::new();
+        for t in 0..40 {
+            if s.result.is_some() { break; }
+            if t % 5 == 4 && victris_engine::observe::can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) {
+                let me = t as usize / 5 % 2;
+                let mut all = [0, 1, 2].map(|how| {
+                    on_ground(if how == 1 { Some(mind.ground(g as usize)) } else { None });
+                    let mut a = Search::new(&e, if how == 2 { &near } else { &net }, cfg);
+                    // (in every other one the tree has to move to where there is room)
+                    a.extra = if t % 2 == 0 { 6000 } else { 0 };
+                    a.iterate(&s, lines);
+                    on_ground(None);
+                    a
+                });
+                let lists = [0, 1, 2].map(|k| all[k].root());
+                let how = How2::default();
+                let Some(table) = Table::of(&e, &s, &lists[0], me, &how, &|i, j| all[0].pair(i, j)) else { continue };
+                let turns: Vec<[RawTurn; 2]> = table.pairs().iter().map(|p| [lists[0][0][p.0].0, lists[0][1][p.1].0]).collect();
+                // (which lead shots there are hangs on where the lines went)
+                let at = |k: usize, p: &[RawTurn; 2]| Some((lists[k][0].iter().position(|a| a.0 == p[0])?, lists[k][1].iter().position(|a| a.0 == p[1])?));
+                let turns: Vec<_> = turns.into_iter().filter(|p| (0..3).all(|k| at(k, p).is_some())).collect();
+                if turns.is_empty() { continue; }
+                for (o, floor) in off.iter_mut().zip([50, 400]) {
+                    let said = [0, 1, 2].map(|k| {
+                        let pairs: Vec<(usize, usize)> = turns.iter().map(|p| at(k, p).unwrap()).collect();
+                        let (was, had): (Vec<u32>, u32) = (pairs.iter().map(|p| all[k].pair(p.0, p.1).1).collect(), all[k].visits());
+                        let did = all[k].fill_pairs(&s, &pairs, floor, 100_000, None);
+                        assert_eq!(did, was.iter().map(|n| floor.saturating_sub(*n)).sum::<u32>(), "{map} game {g} tick {t}");
+                        assert_eq!(all[k].visits(), had + did);
+                        pairs.iter().zip(&was).map(|(p, was)| {
+                            let c = all[k].pair(p.0, p.1);
+                            assert_eq!(c.1, floor.max(*was), "{map} game {g} tick {t} search {k}");
+                            c.0
+                        }).collect::<Vec<f32>>()
+                    });
+                    let apart = |k: usize| said[0].iter().zip(&said[k]).map(|(a, b)| (a - b).abs() as f64).sum::<f64>();
+                    let gain = [0, 1, 2].map(|k| {
+                        let find = |i: usize, j: usize| -> Option<(f32, u32)> { Some(all[k].pair(lists[k][0].iter().position(|a| a.0 == lists[0][0][i].0)?, lists[k][1].iter().position(|a| a.0 == lists[0][1][j].0)?)) };
+                        table.solve(&How2 { floor: 1, ..how }, &|i, j| find(i, j).unwrap_or((0.0, 0))).map(|m| m.gain as f64)
+                    });
+                    *o = (o.0 + 1, o.1 + turns.len() as u32, o.2 + apart(1), o.3 + apart(2), o.4, o.5);
+                    if let [Some(a), Some(b), Some(c)] = gain { (o.4, o.5) = (o.4 + (a - b).abs(), o.5 + (a - c).abs()); }
+                }
+                let last = s;
+                let pair = [0, 1].map(|x| lists[0][x].iter().max_by_key(|a| a.1).unwrap().0);
+                e.step(&mut s, &pair);
+                if at(1, &pair).is_some() && s.result.is_none() && all[1].advance_to(&last, &s) {
+                    went_on += 1;
+                    let n = all[1].visits();
+                    on_ground(Some(mind.ground(g as usize)));
+                    all[1].iterate(&s, 100);
+                    on_ground(None);
+                    assert_eq!(all[1].visits(), n + 100);
+                }
+                continue;
+            }
+            let pair = [0, 1].map(|x| { turns_full(&e, &s, x, &[None; 3], 0, &mut buf); buf[rng.below(buf.len())] });
+            e.step(&mut s, &pair);
+        }
+    }
+    f.close();
+    for (o, floor) in off.iter().zip([50, 400]) {
+        println!("{map}: {} tables, {} pairs up to {floor} lines: a pair is {:.4} off its result in pvsearch, by the yardstick {:.4}; the gain of the mix {:.4} and {:.4}; {went_on} went on",
+            o.0, o.1, o.2 / o.1.max(1) as f64, o.3 / o.1.max(1) as f64, o.4 / o.0.max(1) as f64, o.5 / o.0.max(1) as f64);
+        assert!(o.0 > 3 && went_on > 3, "{map}: too few to say");
+        assert!(o.2 < 2.0 * o.3 + 0.01 * o.1 as f64);
+    }
+    assert_eq!(f.used()[0], 0, "some of the store was never given back");
+}
+#[test]
+fn pairs_get_their_lines_on_columns() { pairs_as_one_by_one("columns-21"); }
+#[test]
+fn pairs_get_their_lines_on_pillars() { pairs_as_one_by_one("pillars-21"); }
+#[test]
+fn pairs_get_their_lines_on_arena() { pairs_as_one_by_one("arena-21"); }

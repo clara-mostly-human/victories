@@ -26,6 +26,7 @@
 #define ACT_STEP 8       /* turns a list's room is a multiple of; its place is counted in these */
 #define LISTS_ROOM (2 * (TURNS_MAX / ACT_STEP)) /* what one position's lists take at most, in the same */
 #define LINES_MOST 8192  /* lines of a wave */
+#define PAIRS_MOST 64    /* pairs of the root's turns that lines can be asked for */
 #define UNIT 256         /* bytes that the places in the store are counted in */
 
 struct FNode {
@@ -49,8 +50,10 @@ struct FTree {
     uint max_nodes, max_grown, max_acts;       // what there is room for (acts: in `ACT_STEP`s)
     uint nodes, grown, acts;                   // what is there
     uint full;                                 // 1: no room for the next lines
-    uint dropped, steps, spare;                // lines that were taken back; positions that lines went by
+    uint dropped, steps;                       // lines that were taken back; positions that lines went by
+    uint pairs;                                // not 0: every line begins with one of so many pairs of the root's turns, the one with the fewest lines
     GAims aim;
+    uint pair[PAIRS_MOST], kid[PAIRS_MOST];    // they, and the position that each leads to + 1 (0: none yet)
 };
 struct FPlace { uint slot, stop; };            // a tree of the wave, and the lines its root is to have
 struct FStep { uint node, x, y; float est; };  // x, y: the turns taken there, by their place in the tree's lists
@@ -196,6 +199,17 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
     }
     go = from_one(go);
     ONE_LANE for (uint i = go; i < K; i++) w.lines[g * K + i].state = L_NONE;
+    // (`met`: the lines that each pair has, one kept by every thread; no pair ends the game)
+    uint pairs = T.pairs;
+    vu met[PAIRS_MOST / 32];
+    for (uint p = 0; p < PAIRS_MOST / 32; p++) {
+        vu e = lane + vu(32 * p);
+        met[p] = vu(NONE);
+        LANES(e < vu(pairs)) {
+            uint kid = T.kid[AT(e)];
+            AT(met[p]) = kid == 0 ? 0 : 1 + t.nodes[kid - 1].n;
+        }
+    }
     uint went = 0;
     for (uint i = 0; i < go; i++) {
         uint me = g * K + i, node = 0, len = 0, state = L_NONE, pair = 0, hole = NONE;
@@ -244,13 +258,30 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
             device const uint4* a = (device const uint4*)t.acts;
             h2 = from_one(h2);
             uint len0 = h0.w & 0xffff, len1 = h0.w >> 16, x = 0, y = 0;
+            uint forced = NONE;
+            if (node == 0 && pairs != 0) {
+                uint least = NONE;
+                for (uint p = 0; p < PAIRS_MOST / 32; p++) {
+                    uint low = simd_min(met[p]);
+                    if (low < least) {
+                        least = low;
+                        forced = 32 * p + simd_min(select(vu(NONE), lane, met[p] == vu(low)));
+                    }
+                }
+                uint both = 0;
+                ONE_LANE both = T.pair[forced];
+                both = from_one(both);
+                x = both >> 16;
+                y = both & 0xffff;
+                LANES(lane == vu(forced & 31)) AT(met[forced >> 5]) += 1;
+            }
             // (`near`, `far`: where the list would begin if all of it were with its first turns, or with the others)
             uint near0 = at0 * ACT_STEP, near1 = at1 * ACT_STEP, far0 = (h2.z - 1) * ACT_STEP, far1 = (h2.w - 1) * ACT_STEP;
             uint wide = (h2.z == 0 && len0 > ACT_STEP ? 1u : 0u) | (h2.w == 0 && len1 > ACT_STEP ? 2u : 0u);
             if (wide & 1) len0 = ACT_STEP;
             if (wide & 2) len1 = ACT_STEP;
             float c_root = w.A->c * sqrt((float)max(n, 1u)), un0 = own - w.A->fpu, un1 = -own - w.A->fpu, top0 = -1e30f, top1 = -1e30f;
-            bool on0 = true, on1 = true;
+            bool on0 = forced == NONE, on1 = on0;
             for (uint from = 0; on0 || on1; from += 32) {
                 vu e = lane + vu(from), new0 = vu(0u), new1 = vu(0u);
                 vf u0 = vf(-1e30f), u1 = vf(-1e30f);
@@ -282,7 +313,7 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
                 if (!all0) wide &= ~1u;
                 if (!all1) wide &= ~2u;
             }
-            if (wide != 0) {
+            if (wide != 0 && forced == NONE) {
                 // all that are there were tried: the others have a claim now
                 state = h2.x == W_AWAY ? L_STOP : L_WIDE;
                 pair = wide;
@@ -315,6 +346,7 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
             if (kid == 0) {
                 pair = x << 16 | y;
                 state = L_NEW;
+                if (forced != NONE) ONE_LANE T.kid[forced] = T.nodes + 1;
                 break;
             }
             node = kid - 1;

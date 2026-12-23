@@ -59,9 +59,9 @@ pub struct PvConfig {
     /// With `dodge`: who sees a shot that would miss it where it stands doesn't step or dash into its line either, where it could not get out again in time
     /// (`ways_past`; commit 557731dcf). Without it nearly half of the hits that `dodge` leaves in the lines of the search begin that way.
     pub dodge_into: bool,
-    /// Out of sight one aim often covers several tiles the other can go to. With it the copy for that aim starts with the shares of all of them, else with
-    /// that of the first one alone (`Search::lead`).
-    pub sum_aims: bool,
+    /// Out of sight one aim often covers several tiles the other can go to. Its copy (`Search::lead`) starts with 0: the share of whichever comes first in
+    /// the list, 1: that of the likeliest of them (the scouts' rule), 2: the shares of all of them together.
+    pub sum_aims: u8,
     /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`Search::lines_of_fire`):
     /// the ones that hit for most of the moves the search expects of the other. 0: none.
     pub rays: usize,
@@ -117,7 +117,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, sum_aims: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, sum_aims: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
     }
 }
 
@@ -494,6 +494,10 @@ pub struct Search<'a> {
     /// where its attacks at a fighter out of sight aim
     far_aim: Aims,
     goal: u32,
+    /// `Planted::cells` of the tree as it is, once somebody asked
+    far_cells: std::cell::RefCell<std::collections::HashMap<u32, (f32, u32)>>,
+    /// lines that may be asked for on top of a move's own (`fill_pairs`): there is room for them from the start
+    pub extra: u32,
     /// the lines the next `iterate` will ask for, as far as is known: a tree that moves together on the `Ground` is given room for them
     pub ahead: u32,
     /// `PvConfig::odds`: 32 ways each fighter may go on from the root, if it was asked for
@@ -583,6 +587,10 @@ pub trait Planted {
     fn relist(&mut self, acts: [&[Act]; 2]);
     /// Each pair of turns that has a position after it (fighter 0's << 16 | fighter 1's), and the lines that went on from there.
     fn kids(&self) -> Vec<(u32, u32)>;
+    /// `send`, with every line beginning with one of these pairs of the root's turns (none that ends the game), the one with the fewest lines so far.
+    fn send_pairs(&mut self, pairs: &[u32], stop: u32);
+    /// Each pair of turns that has a position after it and does not end the game, the mean result of its lines for fighter 0, and how many they are.
+    fn cells(&self) -> Vec<(u32, f32, u32)>;
     /// The position after such a pair becomes the root, all that is not under it goes, and there is room for `lines` more. Its value
     /// for fighter 0, the lines through it and its turns; None (and the tree is no more): no line went on from there yet.
     /// (Lists that come without their last turns have to be made whole with `relist` before the next `send`.)
@@ -1201,7 +1209,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge, into: cfg.dodge_into, sharp: cfg.sharp }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false, into: false, sharp: 0.0 }, goal: 0, ahead: 0, onward: Default::default(), hits: Default::default(), model: None, pair: None, told: false, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge, into: cfg.dodge_into, sharp: cfg.sharp }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false, into: false, sharp: 0.0 }, goal: 0, ahead: 0, extra: 0, far_cells: Default::default(), onward: Default::default(), hits: Default::default(), model: None, pair: None, told: false, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1508,9 +1516,11 @@ impl<'a> Search<'a> {
                 }
                 continue;
             }
+            let before = self.nodes[0].acts[x].len();
+            if dark && self.cfg.sum_aims > 0 {
+                aims.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            }
             let mut added = false;
-            // (the copies made in this call begin here)
-            let had = self.nodes[0].acts[x].len();
             let steps: Vec<RawTurn> = if dark && self.cfg.odds[x] > 0 { shots.iter().map(|&i| RawTurn { attack: AttackIn::None, ..self.nodes[0].acts[x][i].turn() }).collect() } else { Vec::new() };
             for i in shots {
                 let a = self.nodes[0].acts[x][i];
@@ -1526,9 +1536,10 @@ impl<'a> Search<'a> {
                         to
                     };
                     let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
-                    if let Some(b) = self.nodes[0].acts[x].iter().position(|b| b.turn() == turn) {
-                        if self.cfg.sum_aims && b >= had {
-                            self.nodes[0].acts[x][b].prior += a.prior * share;
+                    if let Some(i) = self.nodes[0].acts[x].iter().position(|b| b.turn() == turn) {
+                        // (one that was there before this call keeps its own)
+                        if self.cfg.sum_aims > 1 && i >= before {
+                            self.nodes[0].acts[x][i].prior += a.prior * share;
                         }
                         continue;
                     }
@@ -1878,7 +1889,7 @@ impl<'a> Search<'a> {
             }
             self.ready(root);
             let nd = &self.nodes[0];
-            self.far = g.plant(self.net, root, &self.aim.tiles, self.aim.corner.map(|c| c + if self.cfg.dodge { DODGE } else { 0 } + if self.cfg.dodge && self.cfg.dodge_into { INTO } else { 0 }), nd.v, [&nd.acts[0], &nd.acts[1]], count);
+            self.far = g.plant(self.net, root, &self.aim.tiles, self.aim.corner.map(|c| c + if self.cfg.dodge { DODGE } else { 0 } + if self.cfg.dodge && self.cfg.dodge_into { INTO } else { 0 }), nd.v, [&nd.acts[0], &nd.acts[1]], count + self.extra);
             if self.far.is_none() {
                 return false;
             }
@@ -1912,6 +1923,7 @@ impl<'a> Search<'a> {
             return false;
         }
         self.nodes[0].n = far.root(&mut self.nodes[0].acts);
+        self.far_cells.borrow_mut().clear();
         self.far_on(root);
         self.nodes[0].n >= self.goal
     }
@@ -3088,6 +3100,22 @@ impl<'a> Search<'a> {
         if self.nodes.is_empty() || root.result.is_some() {
             return 0;
         }
+        if self.far.is_some() {
+            // (each line is one more for the pair that has the fewest, so this many bring all of them to `floor`)
+            let need = pairs.iter().map(|p| floor.saturating_sub(self.pair(p.0, p.1).1)).sum::<u32>().min(lines);
+            if need > 0 {
+                let few: Vec<u32> = pairs.iter().map(|p| (p.0 as u32) << 16 | p.1 as u32).collect();
+                let far = self.far.as_mut().unwrap();
+                far.send_pairs(&few, self.nodes[0].n + need);
+                while !far.here() {
+                    std::thread::park();
+                }
+                self.nodes[0].n = far.root(&mut self.nodes[0].acts);
+                self.far_cells.borrow_mut().clear();
+                LINES.fetch_add(need as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            return need;
+        }
         let mut have: Vec<u32> = pairs.iter().map(|p| self.pair(p.0, p.1).1).collect();
         let mut done = 0;
         while done < lines && (done % 16 != 0 || until.is_none_or(|u| std::time::Instant::now() < u)) {
@@ -3134,6 +3162,13 @@ impl<'a> Search<'a> {
     /// One cell of `root_cells`: fighter `x`'s turn `i` against the other fighter's turn `j`.
     fn cell(&self, x: usize, i: usize, j: usize) -> (f32, u32) {
         let (i0, i1) = if x == 0 { (i, j) } else { (j, i) };
+        if let Some(far) = &self.far {
+            let mut all = self.far_cells.borrow_mut();
+            if all.is_empty() {
+                all.extend(far.cells().iter().map(|c| (c.0, (c.1, c.2))));
+            }
+            return all.get(&((i0 as u32) << 16 | i1 as u32)).map_or((0.0, 0), |c| (if x == 0 { c.0 } else { -c.0 }, c.1));
+        }
         match self.index.get(&((i0 as u64) << 16 | i1 as u64)) {
             Some(&child) => {
                 let c = &self.nodes[child as usize];
@@ -3412,7 +3447,7 @@ impl<'a> Search<'a> {
                 self.e.step(&mut s, &[nd.acts[0][(pair >> 16) as usize].turn(), nd.acts[1][(pair & 0xffff) as usize].turn()]);
                 s == *now
             });
-            let Some(Stepped { v, n, mut acts, said }) = found.and_then(|k| far.step(k.0, self.ahead)) else {
+            let Some(Stepped { v, n, mut acts, said }) = found.and_then(|k| far.step(k.0, self.ahead + self.extra)) else {
                 self.clear();
                 return found.is_some();
             };

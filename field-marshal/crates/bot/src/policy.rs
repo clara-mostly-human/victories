@@ -284,8 +284,8 @@ pub struct Playbook {
     pub tree_pv_dodge: bool,
     /// With `tree_pv_dodge`: nor does it step or dash into the line of a shot it sees, where it could not get out again in time (`PvConfig::dodge_into`).
     pub tree_pv_dodge_into: bool,
-    /// At a hidden opponent: an aim that covers several of the tiles it can go to starts with the shares of all of them (`PvConfig::sum_aims`).
-    pub tree_pv_sum_aims: bool,
+    /// What a shot at a hidden opponent that covers several tiles it can go to starts with (`PvConfig::sum_aims`; 2: the shares of all of them).
+    pub tree_pv_sum_aims: u8,
     /// Over guesses at a hidden opponent: the search chooses the step, and the gun's aim with that step is the one most likely to hit
     /// (`pvsearch::shot_odds`: an opponent that sees the shot coming gets out of its way if it can). It is fired when its odds are at least this;
     /// a shot the search chose with less isn't fired. 0: off, the most searched turn as it is. Below 0: the search says whether to shoot, the odds
@@ -434,6 +434,14 @@ pub struct Playbook {
     pub tree_pv_mix_gain: f64,
     /// With `tree_pv_mix`: so many lines for the pairs on top of the move's own, in place of a share of them. 0: the share.
     pub tree_pv_mix_more: u32,
+    /// With `tree_pv_mix`: the lines every pair is to have (`mixturn::How::floor`); under a quarter of them for any, the search's own turn is sent.
+    pub tree_pv_mix_lines: u32,
+    /// With `tree_pv_mix`: how far to count on being read, from 0 to 1 (`mixturn::How::read`).
+    pub tree_pv_mix_read: f64,
+    /// With `tree_pv_mix_here`: a first look with a twentieth of the lines a pair is to have; from what gain there on the rest is spent.
+    pub tree_pv_mix_look: f64,
+    /// With `tree_pv_mix_more`: the pairs get their lines in the move's own tree (after its shares and its value are read off), not in a second search that is thrown away.
+    pub tree_pv_mix_here: bool,
     /// With `tree_pv_model_read`: so many more lines on the pairs of turns of the other's search, whose mix is then what it is expected to draw from. 0: not.
     pub tree_pv_model_mix: u32,
     /// The learned search's turn chosen by `pvsearch::Search::weigh`: this share (0 to 0.5) of
@@ -744,7 +752,7 @@ impl Default for Playbook {
             tree_pv_unseen_odds: 0,
             tree_pv_dodge: false,
             tree_pv_dodge_into: false,
-            tree_pv_sum_aims: false,
+            tree_pv_sum_aims: 0,
             tree_pv_unseen_aim: 0.0,
             tree_pv_frost_reach: false,
             tree_pv_whole_list: false,
@@ -780,6 +788,10 @@ impl Default for Playbook {
             tree_pv_ponder: 0,
             tree_pv_mix: 0.0,
             tree_pv_mix_more: 0,
+            tree_pv_mix_here: false,
+            tree_pv_mix_look: 0.02,
+            tree_pv_mix_lines: victris_engine::mixturn::How::default().floor,
+            tree_pv_mix_read: victris_engine::mixturn::How::default().read as f64,
             tree_pv_model_mix: 0,
             tree_pv_mix_gain: victris_engine::mixturn::How::default().gain as f64,
             tree_pv_weigh: 0.0,
@@ -829,6 +841,10 @@ impl Default for Playbook {
 }
 
 impl Playbook {
+    /// How `tree_pv_mix` weighs the pairs of turns.
+    pub fn mix_how(&self) -> victris_engine::mixturn::How {
+        victris_engine::mixturn::How { gain: self.tree_pv_mix_gain as f32, read: self.tree_pv_mix_read as f32, floor: self.tree_pv_mix_lines, ..Default::default() }
+    }
     /// `PvConfig::blind` for a search where we are fighter `me`.
     /// Who has the shots past a corner in a search for fighter `me` on the map `map`.
     pub fn corner_for(&self, me: usize, map: &str) -> [u8; 2] {
@@ -1039,7 +1055,7 @@ impl Playbook {
         p.tree_pv_unseen_odds = v.get("tree_pv_unseen_odds").and_then(Value::as_u64).map_or(p.tree_pv_unseen_odds, |n| n as u32);
         p.tree_pv_unseen_aim = v.get("tree_pv_unseen_aim").and_then(Value::as_f64).map_or(p.tree_pv_unseen_aim, |x| x as f32);
         p.tree_pv_dodge_into = v.get("tree_pv_dodge_into").and_then(Value::as_bool).unwrap_or(p.tree_pv_dodge_into);
-        p.tree_pv_sum_aims = v.get("tree_pv_sum_aims").and_then(Value::as_bool).unwrap_or(p.tree_pv_sum_aims);
+        p.tree_pv_sum_aims = v.get("tree_pv_sum_aims").and_then(Value::as_u64).map_or(p.tree_pv_sum_aims, |n| n as u8);
         p.tree_pv_dodge = v.get("tree_pv_dodge").and_then(Value::as_bool).unwrap_or(p.tree_pv_dodge);
         p.tree_pv_frost_reach = v.get("tree_pv_frost_reach").and_then(Value::as_bool).unwrap_or(p.tree_pv_frost_reach);
         p.tree_pv_whole_list = v.get("tree_pv_whole_list").and_then(Value::as_bool).unwrap_or(p.tree_pv_whole_list);
@@ -1107,6 +1123,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_mix_gain").and_then(Value::as_f64) {
             p.tree_pv_mix_gain = x.clamp(0.0, 2.0);
+        }
+        if let Some(x) = v.get("tree_pv_mix_lines").and_then(Value::as_u64) {
+            p.tree_pv_mix_lines = x.clamp(1, 100_000) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_mix_read").and_then(Value::as_f64) {
+            p.tree_pv_mix_read = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("tree_pv_weigh").and_then(Value::as_f64) {
             p.tree_pv_weigh = x.clamp(0.0, 0.5);
@@ -2415,6 +2437,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 None => search_with(net, pb.tree_pv_nodes),
             };
             pv_model(&mut search, pb, &e.map.name, me);
+            // (on the `Ground`: most first looks of the mix below, a second one makes the tree move to where there is more room)
+            search.extra = if pb.tree_pv_mix > 0.0 && pb.tree_pv_mix_here { 2000 } else { 0 };
             let mut reused = 0u32;
             if let Some(k) = kept {
                 if k.tick + 1 == s.tick && k.big == big {
@@ -2432,7 +2456,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     let root = other.root();
                     let mut mix = None;
                     if pb.tree_pv_model_mix > 0 {
-                        let how = victris_engine::mixturn::How { gain: pb.tree_pv_mix_gain as f32, ..Default::default() };
+                        let how = pb.mix_how();
                         if let Some(table) = victris_engine::mixturn::Table::of(e, &s, &root, 1 - me, &how, &|i, j| other.pair(i, j)) {
                             other.fill_pairs(&s, &table.pairs(), how.floor, pb.tree_pv_model_mix, None);
                             mix = table.solve(&how, &|i, j| other.pair(i, j)).filter(|m| m.shares.len() > 1);
@@ -2496,9 +2520,9 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let (value, earned) = (search.value() as f64, search.root_earned());
             let mut mixed = None;
             if pb.tree_pv_mix > 0.0 {
-                let how = victris_engine::mixturn::How { gain: pb.tree_pv_mix_gain as f32, ..Default::default() };
+                let how = pb.mix_how();
                 let table = victris_engine::mixturn::Table::of(e, &s, &root, me, &how, &|i, j| search.pair(i, j));
-                if pb.tree_pv_mix_more > 0 {
+                if pb.tree_pv_mix_more > 0 && !pb.tree_pv_mix_here {
                     let mut own = search_with(net, pb.tree_pv_nodes);
                     own.iterate(&s, plain_iters.max(1));
                     let seen = own.root();
@@ -2510,9 +2534,20 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                         });
                     }
                 } else if let Some(table) = table {
-                    let (lines, until) = if pb.tree_iters > 0 { (pb.tree_iters.saturating_sub(done), None) } else { (u32::MAX, Some(started + std::time::Duration::from_millis(deadline))) };
-                    done += search.fill_pairs(&s, &table.pairs(), how.floor, lines, until);
-                    mixed = table.solve(&how, &|i, j| search.pair(i, j));
+                    let (lines, until) = if pb.tree_pv_mix_more > 0 { (pb.tree_pv_mix_more, None) } else if pb.tree_iters > 0 { (pb.tree_iters.saturating_sub(done), None) } else { (u32::MAX, Some(started + std::time::Duration::from_millis(deadline))) };
+                    if pb.tree_pv_mix_more > 0 {
+                        // The lesson games. A first look with a twentieth of the lines a pair is to have: three turns in four can't be read, and there the rest is saved
+                        // (`mixlook`: 96% of the turns that a full table draws are kept, with 1,800 lines a turn for 24,000). Then two fifths of them, which settles nearly all the same.
+                        let first = search.fill_pairs(&s, &table.pairs(), how.floor / 20, lines, None);
+                        done += first;
+                        if table.solve(&victris_engine::mixturn::How { floor: 1, ..how }, &|i, j| search.pair(i, j)).is_none_or(|m| m.gain >= pb.tree_pv_mix_look as f32) {
+                            done += search.fill_pairs(&s, &table.pairs(), how.floor * 2 / 5, lines - first, None);
+                            mixed = table.solve(&how, &|i, j| search.pair(i, j));
+                        }
+                    } else {
+                        done += search.fill_pairs(&s, &table.pairs(), how.floor, lines, until);
+                        mixed = table.solve(&how, &|i, j| search.pair(i, j));
+                    }
                 }
                 PV_MIX_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(i) = mixed.as_ref().filter(|m| m.shares.len() > 1).and_then(|m| m.draw(PvDice::new(t.seed, s.tick, pb, me, 0x6d69_7874_7572_6e73).next() as f32)) {

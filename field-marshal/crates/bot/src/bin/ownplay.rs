@@ -84,9 +84,13 @@ static ODDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0)
 static DODGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// With it: nor does one step into the line of a shot one sees (`PvConfig::dodge_into`). A file ROOT/dodge_into, or `--both-dodge-into`; in a match `--dodge-into`: the new side only.
 static INTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// A shot at an opponent out of sight whose aim covers several tiles it can go to starts with the shares of all of them (`PvConfig::sum_aims`). A file ROOT/sum_aims, or
-/// `--both-sum-aims`; in a match `--sum-aims`: the new side only.
-static SUMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What a shot at a hidden opponent starts with (`PvConfig::sum_aims`). A file ROOT/sum_aims.txt with the number, or `--both-sum-aims N`; in a match `--sum-aims N`: the new side only.
+static SUMS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Both sides of the lesson games send the mixed final move, as the bot does on the ladder (`tree_pv_mix`, version 65 on): with the other in sight the turn is drawn where one that is always
+/// sent could be read. At most so many lines more for the pairs of turns (about 2,000 a turn in sight are spent), in the move's own tree once its shares and its value are read off; 0: not. A second number: how far to count on being read (`tree_pv_mix_read`, 1 without it). ROOT/mix.txt with the numbers, or `--both-mix N`.
+/// The lessons hold the search's own shares as before; the odds the turn was drawn by stand in the game's line (`drawn-at`), and `owntrain --mix-odds 1` teaches those.
+static MIX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MIX_READ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
 /// Stretches of 24 ticks in which a side keeps to one habit (`tree_pv_habit`, version 50 on): the share of them in thousandths and which habits. ROOT/habit.txt or `--both-habit SHARE,WHICH`
 /// for both sides of the lesson games; in a match `--habit SHARE,WHICH`: the new side only.
 static HABIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -435,6 +439,8 @@ struct Under {
     net: u32,
     turns: Vec<[RawTurn; 2]>,
     recs: Vec<Rec>,
+    /// where the mixed final move was drawn, and by which odds, for the game's line
+    drawn: Vec<String>,
     /// so many ticks were played before this start
     lived: usize,
     /// and from this one of them on both sides think again, and play what they played: a tree and a side's picture of a hidden opponent
@@ -452,6 +458,13 @@ impl Under {
         for t in turns.as_flattened() { o.write_all(&t.to_le_bytes())?; }
         o.write_all(&(b.len() as u32).to_le_bytes())?;
         o.write_all(&b)?;
+        if !self.drawn.is_empty() {
+            // (no network has this number: a file from before there were any reads as it did)
+            let d = self.drawn.join(";");
+            o.write_all(&u32::MAX.to_le_bytes())?;
+            o.write_all(&(d.len() as u32).to_le_bytes())?;
+            o.write_all(d.as_bytes())?;
+        }
         Ok(true)
     }
     fn read_all(map: &str, b: &[u8]) -> Vec<Under> {
@@ -466,10 +479,17 @@ impl Under {
             let long = number(b)? as usize;
             let (game, rest) = b.split_at_checked(long)?;
             *b = rest;
+            let mut drawn = Vec::new();
+            if b.starts_with(&u32::MAX.to_le_bytes()) {
+                let long = (number(b), number(b)?).1 as usize;
+                let (d, rest) = b.split_at_checked(long)?;
+                *b = rest;
+                drawn = std::str::from_utf8(d).ok()?.split(';').map(String::from).collect();
+            }
             let g = Game::read_all(game).pop().filter(|g| g.map == map)?;
             // a side that sees the other thinks from two ticks before, one that does not from two before it last did
             let sight = |x: u8| g.recs.iter().rev().find(|r| r.me == x).and_then(|r| r.last_seen).map_or(0, |l| l.0);
-            Some(Under { id: g.id, net, lived: turns.len(), think: if std::env::var("FROM_THE_FIRST").is_ok() { 0 } else { sight(0).min(sight(1)) - 2 }, turns, recs: g.recs })
+            Some(Under { id: g.id, net, lived: turns.len(), think: if std::env::var("FROM_THE_FIRST").is_ok() { 0 } else { sight(0).min(sight(1)) - 2 }, turns, recs: g.recs, drawn })
         }
         let mut b = b;
         std::iter::from_fn(|| one(map, &mut b)).collect()
@@ -601,6 +621,7 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
         let mut turns = [RawTurn::IDLE; 2];
         // this tick's lessons, and, of a game that goes on after a stop, what was played
         let mut recs: Vec<Rec> = Vec::with_capacity(2);
+        let mut drawn_at: Vec<String> = Vec::new();
         let was = (s.tick < lived).then(|| under.lock().unwrap().turns[s.tick as usize]);
         // both sides look, then both think, then what each does is written down
         let mut asks: Vec<Ask> = Vec::with_capacity(2);
@@ -733,6 +754,16 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
                     rec.q = Some(r.value as f32);
                     r.acts[i].iter().for_each(|a| rec.offer[class_of(&a.0)] = true);
                 });
+                if rec.kind == SEEN && !as_solved {
+                    // the odds the mixed final move was drawn by, where it was
+                    LAST_ROOT.with(|l| if let Some(m) = l.borrow().as_ref().and_then(|r| Some((r.mixed.as_ref().filter(|m| m.shares.len() > 1)?, &r.acts[i]))) {
+                        let mut by = [0f32; CLASSES];
+                        m.0.shares.iter().for_each(|x| by[class_of(&m.1[x.0].0)] += x.1);
+                        let all: f32 = by.iter().sum();
+                        let odds: Vec<String> = (0..CLASSES).filter(|c| by[*c] > 0.0).map(|c| format!("{c}={}", (by[c] / all * 255.0).round())).collect();
+                        drawn_at.push(format!("{}.{i}:{}", s.tick, odds.join(",")));
+                    });
+                }
                 if as_solved {
                     // (a solved turn teaches the score only)
                     (rec.kind, rec.pol, rec.offer) = (STORED, [0; CLASSES], [false; CLASSES]);
@@ -751,6 +782,7 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
             let mut u = under.lock().unwrap();
             if was.is_none() {
                 u.recs.append(&mut recs);
+                u.drawn.append(&mut drawn_at);
                 u.turns.push(turns);
             }
             let from = u.recs.partition_point(|r| r.tick < s.tick);
@@ -835,7 +867,9 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
         s.tick, kinds[1] + kinds[3], kinds[2], kinds[0], held[0], held[1], held[2], off.map(|o| format!("{},{},{}", o[0], o[1], o[2])).join("/"), held[3], held[4], by[0][0], by[0][1], by[0][2], by[1][0], by[1][1], by[1][2], sum(0), sum(1), sum(2), sum(3), sum(4), sum(5), sum(6), zone[0][0], zone[0][1], zone[1][0], zone[1][1], stay[0][0], stay[1][0], did[0][5], did[0][6], did[1][5], did[1][6], did[0][7], did[1][7], dark[0].map(|n| n.to_string()).join(","), dark[1].map(|n| n.to_string()).join(","),
         begun.elapsed().as_secs_f64(), s.result.map_or("stopped", |r| r.reason.name())
     );
-    let game = Game { map: engine.map.name.clone(), id, seed, z, recs: under.lock().unwrap().recs.clone() };
+    let mut u = under.lock().unwrap().clone();
+    let line = if u.drawn.is_empty() { line } else { format!("{line} drawn-at {}", u.drawn.join(";")) };
+    let game = Game { map: engine.map.name.clone(), id, seed, z, recs: std::mem::take(&mut u.recs) };
     OVER.fetch_add(1, Relaxed);
     if CHECK.load(Relaxed) {
         // what the search was told of how long ago each thing was seen, and what the trainer works out from the lessons
@@ -989,12 +1023,14 @@ fn main() {
     let both_odds: Option<u32> = opt("--both-odds").map(|v| v.parse().unwrap());
     let both_dodge = a.iter().any(|x| x == "--both-dodge");
     let both_into = a.iter().any(|x| x == "--both-dodge-into");
-    let both_sums = a.iter().any(|x| x == "--both-sum-aims");
+    let both_sums: Option<u8> = opt("--both-sum-aims").map(|v| v.parse().unwrap());
     let both_reach = a.iter().any(|x| x == "--both-reach");
     let both_whole = a.iter().any(|x| x == "--both-whole");
     let keep_dash = a.iter().any(|x| x == "--keep-dash");
     let both_habit = opt("--both-habit");
-    let set_odds = || { HABIT.store(both_habit.clone().or_else(|| std::fs::read_to_string(root.join("habit.txt")).ok()).and_then(|t| habit_of(&t)).map_or(0, |(s, w)| ((s * 1000.0) as u32) << 4 | w as u32 & 15), Relaxed); REACH.store(both_reach || root.join("reach").exists(), Relaxed); WHOLE.store(both_whole || root.join("whole").exists(), Relaxed); KEEP.store(keep_dash || root.join("keepdash").exists(), Relaxed); DODGE.store(both_dodge || root.join("dodge").exists(), Relaxed); INTO.store(both_into || root.join("dodge_into").exists(), Relaxed); SUMS.store(both_sums || root.join("sum_aims").exists(), Relaxed); ODDS.store(both_odds.or_else(|| std::fs::read_to_string(root.join("odds.txt")).ok()?.trim().parse().ok()).unwrap_or(0), Relaxed); };
+    let mix_of = |t: &str| { let mut w = t.split_whitespace().flat_map(|w| w.split(',')); (w.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0), w.next().map_or(1000, |v| (v.parse::<f64>().unwrap() * 1000.0) as u32)) };
+    let both_mix: Option<(u32, u32)> = opt("--both-mix").map(|v| mix_of(&v));
+    let set_odds = || { { let m = both_mix.or_else(|| Some(mix_of(&std::fs::read_to_string(root.join("mix.txt")).ok()?))).unwrap_or((0, 1000)); MIX.store(m.0, Relaxed); MIX_READ.store(m.1, Relaxed) }; HABIT.store(both_habit.clone().or_else(|| std::fs::read_to_string(root.join("habit.txt")).ok()).and_then(|t| habit_of(&t)).map_or(0, |(s, w)| ((s * 1000.0) as u32) << 4 | w as u32 & 15), Relaxed); REACH.store(both_reach || root.join("reach").exists(), Relaxed); WHOLE.store(both_whole || root.join("whole").exists(), Relaxed); KEEP.store(keep_dash || root.join("keepdash").exists(), Relaxed); DODGE.store(both_dodge || root.join("dodge").exists(), Relaxed); INTO.store(both_into || root.join("dodge_into").exists(), Relaxed); SUMS.store(both_sums.or_else(|| std::fs::read_to_string(root.join("sum_aims.txt")).ok()?.trim().parse().ok()).unwrap_or(0), Relaxed); ODDS.store(both_odds.or_else(|| std::fs::read_to_string(root.join("odds.txt")).ok()?.trim().parse().ok()).unwrap_or(0), Relaxed); };
     set_odds();
     // a file of this machine's own that ends the run after the games under way
     let stop = std::env::var_os("OWNPLAY_STOP").map(PathBuf::from);
@@ -1048,7 +1084,7 @@ fn main() {
         let frosts: Option<u32> = opt("--frosts").map(|v| v.parse().unwrap());
         let dodge = a.iter().any(|x| x == "--dodge");
         let into = a.iter().any(|x| x == "--dodge-into");
-        let sums = a.iter().any(|x| x == "--sum-aims");
+        let sums: Option<u8> = opt("--sum-aims").map(|v| v.parse().unwrap());
         // (`--aim X`: the new side's shots at a hidden opponent take the aim most likely to hit, and none under X; `Playbook::tree_pv_unseen_aim`)
         let aim: f32 = opt("--aim").map_or(0.0, |v| v.parse().unwrap());
         let habit = opt("--habit").and_then(|t| habit_of(&t));
@@ -1121,7 +1157,7 @@ fn main() {
                         break;
                     }
                     let (seed, seat) = (first + k / 2, (k % 2) as usize);
-                    let (a, b) = ({ let mut b = match_book(&ours, n, seat); b.tree_pv_pull = pull; b.tree_pv_untried = untried; (b.tree_pv_mix, b.tree_pv_mix_gain) = mix; if let Some(f) = follow { b = knowing(b, &model, f, sharp, read); b.tree_pv_model_mix = read_mix; } if let Some(n) = by_odds { b.tree_pv_unseen_odds = n; } if reach { b.tree_pv_frost_reach = true; } if whole { b.tree_pv_whole_list = true; } if dodge { b.tree_pv_dodge = true; } if into { b.tree_pv_dodge_into = true; } if sums { b.tree_pv_sum_aims = true; } b.tree_pv_unseen_aim = aim; if let Some((s, w)) = habit { (b.tree_pv_habit, b.tree_pv_habits) = (s, w); } if let Some(n) = rays { b.tree_pv_rays = n; } if let Some(n) = frosts { b.tree_pv_frosts = n; } b }, if alike { let mut b = match_book(&dir, theirs, 1 - seat); if rays.is_some() { b.tree_pv_rays = 0; } if frosts.is_some() { b.tree_pv_frosts = 0; } if frost { b.tree_pv_unseen_frost = false; b.tree_pv_frost_theirs = known; } if lanes { b.tree_pv_unseen_lanes = false; b.tree_pv_lanes_theirs = known; } b.tree_pv_unseen_group = false; if mix_more > 0 { (b.tree_pv_mix, b.tree_pv_mix_more, b.tree_pv_mix_gain) = (0.5, mix_more, mix.1); } if plain_other { b.name = "own-plain".into(); } if plain_other || only_heard { b.track_heard_shot = false; } if plain_other || only_new { picture(b, false) } else { b } } else { picture(live_book(&dir, theirs), false) });
+                    let (a, b) = ({ let mut b = match_book(&ours, n, seat); b.tree_pv_pull = pull; b.tree_pv_untried = untried; (b.tree_pv_mix, b.tree_pv_mix_gain) = mix; if let Some(f) = follow { b = knowing(b, &model, f, sharp, read); b.tree_pv_model_mix = read_mix; } if let Some(n) = by_odds { b.tree_pv_unseen_odds = n; } if reach { b.tree_pv_frost_reach = true; } if whole { b.tree_pv_whole_list = true; } if dodge { b.tree_pv_dodge = true; } if into { b.tree_pv_dodge_into = true; } if let Some(n) = sums { b.tree_pv_sum_aims = n; } b.tree_pv_unseen_aim = aim; if let Some((s, w)) = habit { (b.tree_pv_habit, b.tree_pv_habits) = (s, w); } if let Some(n) = rays { b.tree_pv_rays = n; } if let Some(n) = frosts { b.tree_pv_frosts = n; } b }, if alike { let mut b = match_book(&dir, theirs, 1 - seat); if rays.is_some() { b.tree_pv_rays = 0; } if frosts.is_some() { b.tree_pv_frosts = 0; } if frost { b.tree_pv_unseen_frost = false; b.tree_pv_frost_theirs = known; } if lanes { b.tree_pv_unseen_lanes = false; b.tree_pv_lanes_theirs = known; } b.tree_pv_unseen_group = false; if mix_more > 0 { (b.tree_pv_mix, b.tree_pv_mix_more, b.tree_pv_mix_gain) = (0.5, mix_more, mix.1); } if plain_other { b.name = "own-plain".into(); } if plain_other || only_heard { b.track_heard_shot = false; } if plain_other || only_new { picture(b, false) } else { b } } else { picture(live_book(&dir, theirs), false) });
                     // (`--forest-new`: only the new side's searches are there, the other's on the processor as ever)
                     let mut on = [ground_of(&ours), if a_new { None } else { ground_of(&dir) }];
                     if seat == 1 { on.swap(0, 1); }
@@ -1375,6 +1411,9 @@ fn main() {
                 let n = lines();
                 set_odds();
                 let mut books = [book(&dir, n, 0, carry), book(&dir, n, 1, carry)];
+                // the mixed final move, for both sides; an attacker's or a frozen network's book, set below, has none
+                let mixing = |b: &mut Playbook| if MIX.load(Relaxed) > 0 { (b.tree_pv_mix, b.tree_pv_mix_more, b.tree_pv_mix_here, b.tree_pv_mix_read) = (0.5, MIX.load(Relaxed), true, MIX_READ.load(Relaxed) as f64 / 1000.0) };
+                books.iter_mut().for_each(mixing);
                 // some games against today's live network, which sees no more than it would in a match either
                 let against = rival().filter(|r| id * 61 % 100 < r.0).map(|r| ((id / 100 + id) as usize % 2, r.1));
                 if let Some((seat, lines)) = against {
@@ -1428,7 +1467,7 @@ fn main() {
                     b.tree_pv_habit = 0.0;
                     books[seat] = if r.how.follow < 0.0 { b } else { knowing(b, &or_newest(&r.how.frozen[mix / 3 % r.how.frozen.len()]), r.how.follow, r.how.sharp, r.how.read) };
                     books[seat].name = "own-rival".into();
-                    if r.mix > 0 {
+                    if r.mix > 0 && MIX.load(Relaxed) == 0 {
                         (books[1 - seat].tree_pv_mix, books[1 - seat].tree_pv_mix_more) = (0.5, r.mix);
                     }
                     against_line = format!(" rival {} {seat} {theirs}{}", r.name, if r.mix > 0 { format!(" mix {}", r.mix) } else { String::new() });
@@ -1446,7 +1485,7 @@ fn main() {
                 if on[0].is_some() { under.lock().unwrap().insert(id, game.clone()); }
                 let mut p = play(&engine, id, begin.map_or(id as i64, |b| b.seed), [&books[0], &books[1]], steady.then_some(&calmer), solved.as_ref(), scramble, control, begin, None, &on, &game);
                 let h = HABIT.load(Relaxed);
-                p.line = format!("{} net {g} lines {n} steady {} set odds{}{}{}{}{}{} habit{}.{}", p.line, if steady { "both" } else { "-" }, ODDS.load(Relaxed), if REACH.load(Relaxed) { "+reach" } else { "" }, if WHOLE.load(Relaxed) { "+whole" } else { "" }, if DODGE.load(Relaxed) { "+dodge" } else { "" }, if INTO.load(Relaxed) { "+into" } else { "" }, if SUMS.load(Relaxed) { "+sums" } else { "" }, h >> 4, h & 15);
+                p.line = format!("{} net {g} lines {n} steady {} set odds{}{}{}{}{}{}{} habit{}.{}", p.line, if steady { "both" } else { "-" }, ODDS.load(Relaxed), if REACH.load(Relaxed) { "+reach" } else { "" }, if WHOLE.load(Relaxed) { "+whole" } else { "" }, if DODGE.load(Relaxed) { "+dodge" } else { "" }, if INTO.load(Relaxed) { "+into" } else { "" }, ["", "+likeliest", "+sums"][SUMS.load(Relaxed) as usize], match MIX.load(Relaxed) { 0 => String::new(), m => format!("+mix{m}{}", match MIX_READ.load(Relaxed) { 1000 => String::new(), r => format!("read{r}") }) }, h >> 4, h & 15);
                 p.line += &against_line;
                 if let Some((seat, lines)) = against {
                     p.line += &format!(" rival live {seat} {lines}");

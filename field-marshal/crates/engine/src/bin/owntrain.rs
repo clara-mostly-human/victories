@@ -21,6 +21,22 @@ use victris_engine::pvnet::{act, act_d, class_of, encode, loss_grad, turns, valu
 use victris_engine::pvsearch::Rng;
 use victris_engine::{Engine, RawTurn};
 
+/// The turns the mixed final move drew, with their odds by kind of turn out of 255: from `drawn-at TICK.SIDE:KIND=ODDS,..;..` in the lines about the games.
+fn drawn_odds(t: &str) -> std::collections::HashMap<(u64, i32, u8), [f32; CLASSES]> {
+    let mut out = std::collections::HashMap::new();
+    for l in t.lines() {
+        let Some((_, rest)) = l.split_once(" drawn-at ") else { continue };
+        let id: u64 = l.split(' ').next().unwrap().parse().unwrap();
+        for d in rest.split(' ').next().unwrap().split(';') {
+            let (at, odds) = d.split_once(':').expect("drawn-at");
+            let (tick, side) = at.split_once('.').expect("drawn-at");
+            let mut o = [0f32; CLASSES];
+            odds.split(',').for_each(|w| { let (c, v) = w.split_once('=').expect("drawn-at"); o[c.parse::<usize>().unwrap()] = v.parse().unwrap() });
+            out.insert((id, tick.parse().unwrap(), side.parse().unwrap()), o);
+        }
+    }
+    out
+}
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -309,10 +325,21 @@ fn main() {
     let mut net = if init.is_empty() { PvNet::blank(&map, h1, h2, seed) } else { PvNet::load(std::path::Path::new(&init)).expect("cannot read --init").widened() };
     net.one_ages();
     assert!(net.n_in == IN && net.h1 <= 1024 && net.h2 <= 1024);
+    // `--mix-odds F`: where the mixed final move drew the turn, the lesson in moves is that draw's odds (a share F of it, the rest the search's own shares): `drawn-at` in the games' lines
+    let mix_odds: f32 = arg(&args, "--mix-odds", 0.0);
+    let mut drawn_turns = 0;
     for f in &files {
+        let drawn = if mix_odds > 0.0 { drawn_odds(&std::fs::read_to_string(f.replace(".own", ".txt")).unwrap_or_default()) } else { Default::default() };
         for mut g in Game::read_all(&std::fs::read(f).unwrap_or_else(|_| panic!("cannot read {f}"))) {
             assert!(g.map == map, "{f} is from {}", g.map);
             games += 1;
+            for r in g.recs.iter_mut().filter(|r| r.kind == victris_engine::ownlog::SEEN) {
+                let Some(o) = drawn.get(&(g.id, r.tick, r.me)) else { continue };
+                let all: f32 = r.pol.iter().map(|v| *v as f32).sum();
+                if all <= 0.0 { continue }
+                r.pol = std::array::from_fn(|c| ((1.0 - mix_odds) * 255.0 * r.pol[c] as f32 / all + mix_odds * o[c]).round() as u8);
+                drawn_turns += 1;
+            }
             // whole games are held out, the same ones whichever generation asks
             let mut h = Rng::new(g.id ^ 0x5bd1);
             let to = if h.unit() < holdout { &mut held } else { &mut train };
@@ -324,6 +351,7 @@ fn main() {
         }
     }
     assert!(!train.is_empty(), "no positions to learn from");
+    if mix_odds > 0.0 { println!("the mix's odds are the lesson in {drawn_turns} turns") }
     let versus: String = arg(&args, "--versus", String::new());
     if !versus.is_empty() {
         let mut f = PvNet::load(std::path::Path::new(&versus)).expect("cannot read --versus").widened();

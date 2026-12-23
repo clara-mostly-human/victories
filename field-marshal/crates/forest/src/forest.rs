@@ -16,6 +16,7 @@ use victris_engine::pvsearch::{Act, Aim, Ground, Planted, Stepped};
 
 pub const LINES_MOST: usize = 8192;
 pub const UNIT: usize = 256;
+const PAIRS_MOST: usize = 64;
 const STEP: usize = 8;
 const KIDS: usize = 4;
 const TAIL: usize = 80;
@@ -29,8 +30,12 @@ const AWAY: u32 = 4;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FNode { pub n: u32, pub w: f32, pub v: f32, pub len: u32, pub parent: u32, pub pair: u32, pub at: [u32; 2], pub state: u32, pub grown: u32, pub more: [u32; 2] }
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FTree { pub base: u32, pub pos_at: u32, pub acts_at: u32, pub kids_at: u32, pub rows_at: u32, pub buckets: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub nodes: u32, pub grown: u32, pub acts: u32, pub full: u32, pub dropped: u32, pub steps: u32, pub spare: u32, pub aim: GAims }
+#[derive(Clone, Copy, Debug)]
+pub struct FTree { pub base: u32, pub pos_at: u32, pub acts_at: u32, pub kids_at: u32, pub rows_at: u32, pub buckets: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub nodes: u32, pub grown: u32, pub acts: u32, pub full: u32, pub dropped: u32, pub steps: u32, pub pairs: u32, pub aim: GAims, pub pair: [u32; PAIRS_MOST], pub kid: [u32; PAIRS_MOST] }
+impl Default for FTree {
+    // (all numbers, 0 each)
+    fn default() -> FTree { unsafe { std::mem::zeroed() } }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FPlace { pub slot: u32, pub stop: u32 }
@@ -57,7 +62,7 @@ pub struct GAct { pub code: u32, pub prior: f32, pub n: u32, pub w: f32 }
 pub fn sizes_agree() -> bool {
     use std::mem::size_of as z;
     let own = [z::<GPos>(), z::<GF>(), z::<GShot>(), z::<GArea>(), z::<GRules>(), z::<GAims>(), z::<FNode>(), z::<FTree>(), z::<FAsk>(), z::<FCount>(), z::<FBoard>(), z::<GFresh>(), z::<GSeen>()];
-    own.iter().enumerate().all(|(k, s)| cpu::size(k as i32) == *s) && [LISTS, LINES_MOST, LISTS_ROOM, UNIT] == [15, 16, 17, 18].map(cpu::size) && z::<GAct>() == z::<Act>()
+    own.iter().enumerate().all(|(k, s)| cpu::size(k as i32) == *s) && [LISTS, LINES_MOST, LISTS_ROOM, UNIT, PAIRS_MOST] == [15, 16, 17, 18, 19].map(cpu::size) && z::<GAct>() == z::<Act>()
 }
 /// bytes of a wave's own memory
 pub fn own_bytes() -> usize { cpu::size(13) }
@@ -288,7 +293,7 @@ impl Ground for Plot {
         let pos = f.tables.pack(root).map_err(|e| eprintln!("forest: {e}")).ok()?;
         let [nodes, grown, room] = room_for(lines as usize);
         let (slot, len, t) = f.make(nodes, grown, room + 1 + 2 * ROOT_LIST / STEP, GAims::new(tiles, corner));
-        let mut tree = Tree { m: self.m.clone(), f: f.clone(), stream: self.stream, slot, len, t, here: Arc::new(AtomicBool::new(true)), stop: 0 };
+        let mut tree = Tree { m: self.m.clone(), f: f.clone(), stream: self.stream, slot, len, t, here: Arc::new(AtomicBool::new(true)), stop: 0, pairs: Vec::new() };
         unsafe {
             *tree.node(0) = FNode { v, parent: NONE, at: [1, 1 + (ROOT_LIST / STEP) as u32], more: [2, 2 + (ROOT_LIST / STEP) as u32], grown: 1, ..FNode::default() };
             *tree.pos(0) = pos;
@@ -329,7 +334,7 @@ pub(crate) unsafe fn numbers(at: *const u8, size: usize, from: usize, n: usize) 
 }
 
 /// A tree in the store. `t` says where it is; what it holds is counted in the store's own copy.
-struct Tree { m: Arc<Mind>, f: Arc<Forest>, stream: usize, slot: u32, len: u32, t: FTree, here: Arc<AtomicBool>, stop: u32 }
+struct Tree { m: Arc<Mind>, f: Arc<Forest>, stream: usize, slot: u32, len: u32, t: FTree, here: Arc<AtomicBool>, stop: u32, pairs: Vec<u32> }
 impl Tree {
     fn part(&self, at: u32) -> *mut u8 { unsafe { self.f.shared.store.add((self.t.base + at) as usize * UNIT) } }
     unsafe fn node(&self, i: usize) -> *mut FNode { (self.part(0) as *mut FNode).add(i) }
@@ -368,7 +373,7 @@ impl Tree {
         }
         let [n, g, a] = room_for(lines);
         let (slot, len, t) = self.f.make(nodes as usize + n, grown + g, acts + a + 1 + 2 * ROOT_LIST / STEP, self.t.aim);
-        let mut to = Tree { m: self.m.clone(), f: self.f.clone(), stream: self.stream, slot, len, t, here: self.here.clone(), stop: 0 };
+        let mut to = Tree { m: self.m.clone(), f: self.f.clone(), stream: self.stream, slot, len, t, here: self.here.clone(), stop: 0, pairs: Vec::new() };
         let (mut g, mut a) = (0u32, 1u32);
         for i in start as usize..old.len() {
             let id = new_of[i];
@@ -416,17 +421,37 @@ impl Planted for Tree {
         b.new.lock().unwrap().jobs.push(Job { net: (self.m.place, self.m.salt), slot: self.slot, stop, had: unsafe { (*self.node(0)).n }, idle: 0, who: std::thread::current(), here: self.here.clone() });
         b.more.notify_one();
     }
+    fn send_pairs(&mut self, pairs: &[u32], stop: u32) {
+        assert!(!pairs.is_empty() && pairs.len() <= PAIRS_MOST, "{} pairs", pairs.len());
+        self.pairs = pairs.to_vec();
+        self.t.pairs = pairs.len() as u32;
+        self.t.pair[..pairs.len()].copy_from_slice(pairs);
+        self.t.kid = [0; PAIRS_MOST];
+        let all = unsafe { std::slice::from_raw_parts(self.node(0), self.t.nodes as usize) };
+        for (i, d) in all.iter().enumerate().filter(|(_, d)| d.parent == 0) {
+            if let Some(k) = pairs.iter().position(|p| *p == d.pair) { self.t.kid[k] = i as u32 + 1; }
+        }
+        self.store();
+        self.send(stop);
+    }
     fn here(&mut self) -> bool {
         if !self.here.load(Ordering::Acquire) { return false; }
         self.load();
         let n = unsafe { (*self.node(0)).n };
         assert!(!self.f.broke.load(Ordering::Relaxed), "the chip broke");
-        if n >= self.stop { return true; }
+        if n >= self.stop {
+            if self.t.pairs > 0 {
+                self.t.pairs = 0;
+                self.pairs.clear();
+                self.store();
+            }
+            return true;
+        }
         // it had no room left
         self.f.full.fetch_add(1, Ordering::Relaxed);
-        let stop = self.stop;
+        let (stop, pairs) = (self.stop, std::mem::take(&mut self.pairs));
         *self = unsafe { self.moved(0, (stop - n) as usize * 3 / 2 + 512) };
-        self.send(stop);
+        if pairs.is_empty() { self.send(stop) } else { self.send_pairs(&pairs, stop) }
         false
     }
     fn root(&self, acts: &mut [Vec<Act>; 2]) -> u32 {
@@ -452,6 +477,10 @@ impl Planted for Tree {
     fn kids(&self) -> Vec<(u32, u32)> {
         let all = unsafe { std::slice::from_raw_parts(self.node(0), self.t.nodes as usize) };
         all.iter().filter(|d| d.parent == 0).map(|d| (d.pair, d.n)).collect()
+    }
+    fn cells(&self) -> Vec<(u32, f32, u32)> {
+        let all = unsafe { std::slice::from_raw_parts(self.node(0), self.t.nodes as usize) };
+        all.iter().filter(|d| d.parent == 0 && d.state == 0).map(|d| (d.pair, (d.v + d.w) / (1 + d.n) as f32, 1 + d.n)).collect()
     }
     fn step(&mut self, pair: u32, lines: u32) -> Option<Stepped> {
         unsafe {
