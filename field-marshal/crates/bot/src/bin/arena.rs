@@ -26,22 +26,41 @@ fn main() {
     };
     let a = load("--a", "A");
     let b = load("--b", "B");
+    // (the ladder bot plays its first moves without the big networks; games here start with them)
+    let trees = [&a, &b].iter().filter(|p| p.tree_pv_flow).count() * threads.max(1);
+    marshal::gpuflow::STORES.store(trees.max(1), std::sync::atomic::Ordering::Relaxed);
+    for p in [&a, &b] {
+        if !p.tree_pv_gpu_dir.is_empty() {
+            marshal::gpu::wait(&p.tree_pv_gpu_dir);
+            if p.tree_pv_flow {
+                marshal::gpuflow::wait(&p.tree_pv_gpu_dir, p.flow_ways());
+            }
+        }
+    }
+    // ARENA_SILENT=EVERY,FOR: every EVERY ms the GPU gives no answers for FOR ms, which shows how the
+    // bot decides on such ticks and after them (with ARENA_THINK=1)
+    if let Some((every, silent)) = std::env::var("ARENA_SILENT").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }) {
+        std::thread::spawn(move || loop {
+            for (on, ms) in [(false, every), (true, silent)] {
+                marshal::gpuflow::SILENT.store(on, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        });
+    }
     let t0 = Instant::now();
     // --b-clone: B is the sparring partner cloned from the ladder's strong bots.
     let clone = args.iter().any(|x| x == "--b-clone");
     let t = marshal::arena::run_match_with(&a, if clone { None } else { Some(&b) }, pairs, seed, threads);
     let dt = t0.elapsed().as_secs_f64();
+    print!("{}", marshal::arena::think_report());
     let (score, half) = t.score();
     println!(
         "A {} - B {} - draws {} of {} games | A scores {:.1}% (95% interval {:.1}% to {:.1}%)",
         t.a_wins, t.b_wins, t.draws, t.games, 100.0 * score, 100.0 * (score - half), 100.0 * (score + half)
     );
-    {
-        let n = marshal::arena::STEPINS.load(std::sync::atomic::Ordering::Relaxed);
-        if n > 0 {
-            println!("step-in shots sent by the test rule: {} ({:.1} a game)", n, n as f64 / t.games.max(1) as f64);
-        }
-    }
     println!(
         "avg {} ticks a game | {:.0} games/s on {threads} threads ({:.0} bot decisions/s, {:.1}M engine ticks/s inside decisions) | tracker mismatches {}",
         t.ticks / t.games.max(1) as u64,

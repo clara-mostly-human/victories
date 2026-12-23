@@ -431,10 +431,12 @@ impl Session {
             let playbook = match assigned {
                 Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
                 None => base,
-            };
+            }
+            .on_map(&map);
             let tracker = match Tracker::new(msg) {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;
+                    t.unseen_deeds |= playbook.track_unseen;
                     Some(t)
                 }
                 Err(e) => {

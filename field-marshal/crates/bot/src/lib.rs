@@ -4,13 +4,9 @@
 //! log and playbook choices; they share this code and the engine.
 
 pub mod arena;
-pub mod endworth;
 pub mod fleet_hook;
-pub mod flight;
-pub mod onetick;
+pub mod gpu;
+pub mod gpuflow;
 pub mod policy;
 pub mod session;
-pub mod situation;
-pub mod store;
 pub mod tracker;
-pub mod window;

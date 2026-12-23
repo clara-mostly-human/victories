@@ -26,30 +26,25 @@ pub struct GameResult {
     pub stats: [[u32; 10]; 2],
 }
 
-/// How many turns ARENA_STEPIN replaced (all games of the process).
-pub static STEPINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// ARENA_THINK=1: how long every decision took and how many lines it ran, by playbook and note,
+/// and the parts of turns the engine refused; `think_report` prints them.
+static THINK: std::sync::Mutex<std::collections::BTreeMap<(String, String), Vec<(f64, u32)>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The shot at the other fighter's own tile that lands this tick if it stands still: fired from
-/// where fighter `i` stands, or after one step. None when there is none (gun not ready, too far).
-pub fn stepin_shot(e: &Engine, s: &victris_engine::State, i: usize) -> Option<RawTurn> {
-    use victris_engine::rules::AttackKind;
-    let o = 1 - i;
-    let ranged = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. }))? as u8;
-    let target = s.fighters[o].pos;
-    // what the tick does to them with nobody acting (zone, shots already in flight)
-    let mut base = *s;
-    e.step(&mut base, &[RawTurn::IDLE; 2]);
-    for mv in std::iter::once(RawTurn::IDLE).chain((0..8u8).map(RawTurn::step)) {
-        let t = mv.with_attack(ranged, target);
-        let mut st = *s;
-        let mut pair = [RawTurn::IDLE; 2];
-        pair[i] = t;
-        e.step(&mut st, &pair);
-        if st.fighters[o].hp < base.fighters[o].hp {
-            return Some(t);
-        }
+fn note_think(book: &str, note: &str, ms: f64, lines: u32) {
+    THINK.lock().unwrap_or_else(|e| e.into_inner()).entry((book.to_string(), note.to_string())).or_default().push((ms, lines));
+}
+
+/// What ARENA_THINK gathered, a line for each playbook and note.
+pub fn think_report() -> String {
+    let mut out = String::new();
+    for ((book, note), v) in THINK.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let mut ms: Vec<f64> = v.iter().map(|x| x.0).collect();
+        ms.sort_by(f64::total_cmp);
+        let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
+        let lines: u64 = v.iter().map(|x| x.1 as u64).sum::<u64>() / v.len() as u64;
+        out.push_str(&format!("{book} {note}: {} times, median {:.1} ms, 99% {:.1} ms, longest {:.1} ms, {lines} lines\n", ms.len(), at(0.5), at(0.99), at(1.0)));
     }
-    None
+    out
 }
 
 /// Plays one game. `books[i]` is the playbook of fighter index `i`.
@@ -90,6 +85,8 @@ fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::
 /// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
 /// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
 pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+    let books = books.map(|b| b.map(|b| b.on_map(&engine.map.name)));
+    let books = [books[0].as_ref(), books[1].as_ref()];
     let pool = if from.is_none() { starts(engine) } else { None };
     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
@@ -115,11 +112,6 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let deep_books: [Option<Playbook>; 2] = [0, 1].map(|i| {
         deep.and_then(|(_, lines)| books[i].map(|b| Playbook { tree_iters: lines, ..b.clone() }))
     });
-    // `tree_pv_snipe_setup`: in a game from a saved position, that playbook with the forced dash shot on
-    // for its first ticks after the start
-    let snipe_books: [Option<(usize, Playbook)>; 2] = [0, 1].map(|i| {
-        books[i].filter(|b| from.is_some() && b.tree_pv_snipe_setup > 0).map(|b| (prefix.len() + b.tree_pv_snipe_setup as usize, Playbook { tree_pv_snipe: 1.0, ..b.clone() }))
-    });
     let mut s = engine.new_match(seed);
     let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
     for i in 0..2 {
@@ -129,6 +121,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
             trackers[i].shot_origin = true;
         }
+        trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
@@ -170,7 +163,13 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     // sight; pv-guess: over guesses at a hidden one; pv-fog, pv-plan). Every "pv" note if unset.
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
-    while s.result.is_none() {
+    let timing = std::env::var_os("ARENA_THINK").is_some();
+    // ARENA_SLOW=MS (with ARENA_THINK=1): the decisions that took longer than this are printed, with their ticks
+    let slow: Option<f64> = std::env::var("ARENA_SLOW").ok().and_then(|v| v.parse().ok());
+    // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
+    // timing decisions, not for scores.
+    let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
+    while s.result.is_none() && s.tick < stop {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
         // where each teaching fighter's search put the other when it could not see it
         let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
@@ -211,28 +210,16 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
                 (Some((until, _)), Some(d)) if (s.tick as usize) < *until => d,
                 _ => book,
             };
-            let book = match &snipe_books[i] {
-                Some((until, b)) if (s.tick as usize) < *until => b,
-                _ => book,
-            };
             let oracle = std::env::var("ARENA_ORACLE").map(|n| n == book.name).unwrap_or(false);
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = if oracle { Some(s) } else { None });
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = Some(s));
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
-            let mut d = decide(&trackers[i], &view, book);
-            // ARENA_STEPIN=name: a TEST / training opponent, never a live bot. Whenever a shot at the
-            // tile the other fighter stands on would land THIS tick if it stood still (from where
-            // we stand, or after one step: movement resolves before attacks), that playbook sends
-            // it in place of its own turn. ARENA_STEPIN_P=0.5: only with that chance.
-            if view.enemy.is_some() && std::env::var("ARENA_STEPIN").map(|n| n == book.name).unwrap_or(false) {
-                if let Some(t) = stepin_shot(engine, &s, i) {
-                    let p: f64 = std::env::var("ARENA_STEPIN_P").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-                    // a cheap draw that differs by game and tick
-                    let u = (((seed as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (s.tick as u64).wrapping_mul(0xBF58476D1CE4E5B9)) >> 11) as f64 / (1u64 << 53) as f64;
-                    if u < p {
-                        d.turn = t;
-                        STEPINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+            let thinking = std::time::Instant::now();
+            let d = decide(&trackers[i], &view, book);
+            if timing {
+                note_think(&book.name, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+                if let Some(over) = slow.filter(|o| thinking.elapsed().as_secs_f64() * 1e3 > *o) {
+                    eprintln!("over {over} ms: {} tick {} {} {:.0} ms, {} lines", book.name, s.tick, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
                 }
             }
             if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
@@ -260,8 +247,12 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
             crate::policy::PV_ORACLE.with(|o| *o.borrow_mut() = None);
             crate::policy::PV_TRUTH.with(|o| *o.borrow_mut() = None);
-            if book.tree_pv_ponder > 0 && d.note == "pv" {
-                crate::policy::pv_ponder(&trackers[i], book, book.tree_pv_ponder, None);
+            if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
+                let thinking = std::time::Instant::now();
+                let n = crate::policy::pv_ponder(&trackers[i], book, book.tree_pv_ponder, None);
+                if timing {
+                    note_think(&book.name, if n > 0 { "(pondered)" } else { "(pondered nothing)" }, thinking.elapsed().as_secs_f64() * 1e3, n);
+                }
             }
             // ARENA_DASHLOG=1: one line for every dash, to see what the dashes are for.
             if matches!(d.turn.dash, victris_engine::turn::DirIn::Dir(_)) && std::env::var_os("ARENA_DASHLOG").is_some() {
@@ -325,6 +316,11 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             use victris_engine::events::Event;
             use victris_engine::rules::AttackKind;
             match ev {
+                Event::Rejected { fighter, part, .. } if timing => {
+                    if let Some(b) = books[*fighter as usize - 1] {
+                        note_think(&b.name, &format!("REJECTED {part}"), 0.0, 0);
+                    }
+                }
                 Event::Hit { attacker, attack, damage, .. } => {
                     let k = match engine.rules.attacks[*attack as usize].kind {
                         AttackKind::Projectile { .. } => 0,
@@ -363,7 +359,10 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
         }
     }
-    let r = s.result.unwrap();
+    let Some(r) = s.result else {
+        out.ticks = s.tick;
+        return out;
+    };
     if let Some(path) = az {
         // saved only when the saved game replays to the same end (the format must carry every turn exactly)
         if let Some(z) = victris_engine::pvsearch::outcome(&s) {
@@ -463,8 +462,19 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
             e.rules.limits.match_budget_ms = (e.rules.limits.match_budget_ms as f64 * clock) as i32;
         }
     }
+    // (as a bot that has been up for a minute; ARENA_COLD=1: as one whose first match comes at once)
+    if std::env::var_os("ARENA_COLD").is_some() {
+        [Some(a), b].into_iter().flatten().for_each(crate::policy::read_ahead);
+    } else {
+        let names: Vec<String> = engines.iter().map(|e| e.map.name.clone()).collect();
+        [Some(a), b].into_iter().flatten().for_each(|p| crate::policy::ready(p, &names));
+    }
+    // ARENA_TWINS=0: each start is played once, the seats by turns. Two bots that search by lines and draw
+    // nothing play the same game again, mirrored, with the seats swapped: it adds a game but tells nothing.
+    let twins = std::env::var("ARENA_TWINS").map(|v| v != "0").unwrap_or(true);
     let jobs: Vec<(usize, i64, bool)> = (0..pairs)
         .flat_map(|k| (0..engines.len()).flat_map(move |m| [(m, first_seed + k as i64, false), (m, first_seed + k as i64, true)]))
+        .filter(|j| twins || j.2 == ((j.1 - first_seed) % 2 == 1))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut total = Tally::default();

@@ -79,9 +79,24 @@ pub struct Dodge<'a> {
 
 impl<'a> Dodge<'a> {
     pub fn new(e: &'a Engine, m: &'a MoveMap) -> Dodge<'a> {
+        let mut d = Dodge::without_aims(e, m);
+        d.aims = parallel(m.tiles.len(), |i| d.aims_from(m.tile(m.tiles[i])));
+        d.across = parallel(m.tiles.len(), |i| {
+            let crosses = |t: &Threat, a: u16| t.hits.iter().any(|b| bit(b, a as usize));
+            m.tiles.iter().map(|a| (0..d.aims[i].len() as u16).filter(|k| crosses(&d.aims[i][*k as usize].1, *a)).collect()).collect()
+        });
+        d
+    }
+
+    /// Without the table of every aim there is: `turn`, `open`, `shots` and `labels` are not to be asked for.
+    pub fn without_aims(e: &'a Engine, m: &'a MoveMap) -> Dodge<'a> {
         let find = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap();
         let frost = find(|k| matches!(k, AttackKind::Area { .. }));
         let AttackKind::Area { slow, .. } = e.rules.attacks[frost].kind else { unreachable!() };
+        Dodge { e, m, gun: find(|k| matches!(k, AttackKind::Projectile { .. })), frost, slow, aims: Vec::new(), across: Vec::new() }
+    }
+
+    fn aims_from(&self, from: P) -> Vec<(P, Threat)> {
         let gcd = |mut a: i32, mut b: i32| {
             while b != 0 {
                 (a, b) = (b, a % b);
@@ -90,22 +105,31 @@ impl<'a> Dodge<'a> {
         };
         let mut dirs: Vec<P> = (-FINEST..=FINEST).flat_map(|y| (-FINEST..=FINEST).map(move |x| [x, y])).filter(|d| gcd(d[0], d[1]) == 1).collect();
         dirs.sort_by_key(|d| d[0] * d[0] + d[1] * d[1]);
-        let mut d = Dodge { e, m, gun: find(|k| matches!(k, AttackKind::Projectile { .. })), frost, slow, aims: Vec::new(), across: Vec::new() };
-        d.aims = parallel(m.tiles.len(), |i| {
-            let (mut known, mut aims) = (std::collections::HashSet::new(), Vec::new());
-            for dir in &dirs {
-                let t = d.aimed(m.tile(m.tiles[i]), *dir);
-                if known.insert(t.hits.clone()) {
-                    aims.push((*dir, t));
+        let (mut known, mut aims) = (std::collections::HashSet::new(), Vec::new());
+        for dir in &dirs {
+            let t = self.aimed(from, *dir);
+            if known.insert(t.hits.clone()) {
+                aims.push((*dir, t));
+            }
+        }
+        aims
+    }
+
+    /// By the shooter's floor tile and the wait of the one who is hit: the tiles on which some shot fired in the turn
+    /// just over hits a fighter that then stands there, at once or whatever it does as soon as the shot comes into
+    /// its sight. `sees`: by floor tile, `seen_from`.
+    pub fn blind_hits(&self, sees: &[Board]) -> Vec<Board> {
+        let (m, n) = (self.m, self.m.waits.len());
+        let homes = parallel(m.homes.len(), |hi| {
+            let (from, mut all) = (m.tile(m.homes[hi]), vec![EMPTY; n]);
+            for (dir, t) in self.aims_from(from) {
+                for (a, b) in all.iter_mut().zip(self.late_hits(from, dir, &t, sees)) {
+                    (0..WORDS).for_each(|k| a[k] |= b[k]);
                 }
             }
-            aims
+            all
         });
-        d.across = parallel(m.tiles.len(), |i| {
-            let crosses = |t: &Threat, a: u16| t.hits.iter().any(|b| bit(b, a as usize));
-            m.tiles.iter().map(|a| (0..d.aims[i].len() as u16).filter(|k| crosses(&d.aims[i][*k as usize].1, *a)).collect()).collect()
-        });
-        d
+        m.home_of.iter().flat_map(|(home, mi)| homes[m.home_nr[*home as usize] as usize].iter().map(|b| m.flipped(b, *mi))).collect()
     }
 
     /// The shot fired from `from` in direction `dir` with nobody in its way, from that tick on.
@@ -168,7 +192,7 @@ impl<'a> Dodge<'a> {
     }
 
     /// The waits after a tick with this kind of go (0 stand still, 1 step, 2 dash). None: it may not.
-    fn waited(&self, (step, dash, held): Waits, kind: usize, slowed: bool) -> Option<Waits> {
+    pub(super) fn waited(&self, (step, dash, held): Waits, kind: usize, slowed: bool) -> Option<Waits> {
         let r = &self.e.rules;
         let (mut step, mut dash, mut then) = (step, dash, (held - 1).max(0));
         match kind {
@@ -224,7 +248,8 @@ impl<'a> Dodge<'a> {
     pub fn outs(&self, t: &Threat) -> Vec<Board> {
         let m = self.m;
         // (step wait up to that of a slowed step, dash wait; the one after a dash is the held one)
-        let steps = (self.e.rules.move_cooldown + self.slow) as usize;
+        let slowed = t.slows.iter().any(|b| *b != EMPTY);
+        let steps = (self.e.rules.move_cooldown + if slowed { self.slow } else { 0 }) as usize;
         let dashes = self.e.rules.dash_cooldown as usize;
         let of = |(s, d, _): Waits| s as usize * dashes + d as usize;
         let mut then = vec![m.floor; steps * dashes];
@@ -238,7 +263,7 @@ impl<'a> Dodge<'a> {
                     let clear = |b: &Board| -> Board { std::array::from_fn(|i| b[i] & !hit[i]) };
                     let stay = clear(&then[of(self.waited(w, 0, false).unwrap())]);
                     (0..WORDS).for_each(|i| out[i] |= stay[i]);
-                    for slowed in [false, true] {
+                    for slowed in [false, true].into_iter().take(1 + slowed as usize) {
                         let Some(w2) = self.waited(w, 1, slowed) else { continue };
                         let b = clear(&then[of(w2)]);
                         for go in 1..9 {
@@ -285,6 +310,51 @@ impl<'a> Dodge<'a> {
     pub fn shots(&self) -> Ways {
         let most = self.aims.iter().map(Vec::len).max().unwrap_or(0);
         parallel(most, |i| self.aims.iter().map(|a| a.get(i).map(|(_, t)| self.shot_hits(t))).collect())
+    }
+
+    /// As `shots`, for a fighter that does not see the shooter: it stands where the turn left it until the shot
+    /// comes into its sight, and only then gets out of the way if it still can.
+    pub fn late_shots(&self) -> Ways {
+        let m = self.m;
+        let sees: Vec<Board> = parallel(m.tiles.len(), |i| self.seen_from(m.tile(m.tiles[i])));
+        let most = self.aims.iter().map(Vec::len).max().unwrap_or(0);
+        parallel(most, |i| self.aims.iter().enumerate().map(|(from, a)| a.get(i).map(|(dir, t)| self.late_hits(m.tile(m.tiles[from]), *dir, t, &sees))).collect())
+    }
+
+    /// The tiles something on `p` is seen from.
+    pub fn seen_from(&self, p: P) -> Board {
+        self.board(self.m.tiles.iter().map(|t| self.m.tile(*t)).filter(|t| crate::observe::can_see(&self.e.rules, &self.e.map, *t, p)))
+    }
+
+    fn late_hits(&self, from: P, dir: P, t: &Threat, sees: &[Board]) -> Vec<Board> {
+        let m = self.m;
+        let mut out = vec![EMPTY; m.waits.len()];
+        // each wait after the ticks it stood still
+        let mut waits: Vec<usize> = (0..m.waits.len()).collect();
+        let (mut p, mut tiles) = (fired(&self.e.rules, self.gun, from, dir).unwrap(), Vec::new());
+        // not in sight yet, and hit before it was
+        let (mut dark, mut struck) = (m.floor, EMPTY);
+        for k in 0..t.hits.len() {
+            let on = fly_on(&self.e.map, &mut p, &mut tiles);
+            (0..WORDS).for_each(|i| struck[i] |= t.hits[k][i] & dark[i]);
+            // (off a wall it can stand on no floor tile for a moment)
+            let seen: Board = if !on { EMPTY } else if m.is_floor(p.pos) { sees[m.place[m.tile_at(p.pos) as usize] as usize] } else { self.seen_from(p.pos) };
+            let now: Board = std::array::from_fn(|i| dark[i] & seen[i]);
+            if now != EMPTY {
+                let outs = self.outs(&Threat { hits: t.hits[k + 1..].to_vec(), slows: Vec::new() });
+                for (o, w) in out.iter_mut().zip(&waits) {
+                    (0..WORDS).for_each(|i| o[i] |= now[i] & !outs[*w][i]);
+                }
+            }
+            (0..WORDS).for_each(|i| dark[i] &= !now[i]);
+            waits.iter_mut().for_each(|w| *w = m.next[*w][0].unwrap() as usize);
+        }
+        // (a dash is over before the shot of its tick flies)
+        for (o, w) in out.iter_mut().zip(&m.waits) {
+            let safe = if w.held > 0 { t.hits[0] } else { EMPTY };
+            (0..WORDS).for_each(|i| o[i] = (o[i] | struck[i] & !safe[i]) & m.floor[i]);
+        }
+        out
     }
 
     /// Every way to throw frost: for each tile of the floor, by the thrower's floor tile.
@@ -349,54 +419,104 @@ impl<'a> Dodge<'a> {
         Labels { lost, safe, ends }
     }
 
-    /// The turn of `s` with the gun of the other ready, for fighter `v` in any state: L it is hit by a shot of
-    /// this turn whatever it does, S it has a go after which none hits, G neither; and which goes are sure.
-    /// Blasts in the air slow it, their hits and other shots are left out. `shots` is `shots()`.
-    pub fn turn(&self, shots: &Ways, s: &State, v: usize) -> (u8, [bool; GOS]) {
+    /// Every shot the other can fire in the turn of `s` that hits fighter `v`, at once or whatever it does
+    /// then: `hit(our go, the other's go, which shot)`. Blasts in the air slow `v`, their hits and other shots
+    /// are left out. Returns the goes of both, `v`'s first; none for the other when it cannot fire.
+    fn each_hit(&self, shots: &Ways, s: &State, v: usize, mut hit: impl FnMut(usize, usize, usize)) -> [Vec<usize>; 2] {
         let m = self.m;
-        let mut sure = [false; GOS];
-        let of = |i: usize| {
-            let f = &s.fighters[i];
-            (m.tile_at(f.pos), (f.cd_move, f.cd_dash, if f.state == FState::Idle { 0 } else { f.state_end - s.tick + 1 }))
-        };
-        let ((a, wa), (b, wb)) = (of(v), of(1 - v));
-        let goes = |i: usize, w: Waits| -> Vec<(usize, Waits)> {
-            let slowed = crate::step::slow_penalty(&self.e.map, s, i, s.tick) > 0;
-            let t = m.tile_at(s.fighters[i].pos);
-            (0..GOS).filter(|g| m.solo[m.place[t as usize] as usize][*g].is_some()).filter_map(|g| Some((g, self.waited(w, kind(g), slowed)?))).collect()
-        };
-        let (ours, theirs) = (goes(v, wa), goes(1 - v, wb));
-        ours.iter().for_each(|g| sure[g.0] = true);
+        let ((a, wa), (b, wb)) = (self.at(s, v), self.at(s, 1 - v));
+        let ours = self.goes(s, v, wa);
+        let list = |l: &[(usize, Waits)]| l.iter().map(|g| g.0).collect();
         if s.fighters[1 - v].cd_attack[self.gun] > 0 || wb.2 > 0 {
-            return (b'S', sure);
+            return [list(&ours), Vec::new()];
         }
+        let theirs = self.goes(s, 1 - v, wb);
         // what slows it from the next tick on
         let slows = s.areas().iter().filter(|x| x.owner as usize != v).map(|x| self.blast(x, s.tick + 1)).fold(Threat::default(), |t, x| t.with(&x)).slows;
         let ends: Vec<(usize, Waits, Option<usize>)> =
             ours.iter().map(|(g, w)| (*g, *w, m.waits.iter().position(|x| (x.step, x.dash, x.held) == *w).filter(|_| slows.is_empty()))).collect();
-        let mut lost = false;
         for (gb, _) in &theirs {
-            // how many of our goes each shot hits
-            let mut hits = vec![0; shots.len()];
             for (ga, w, known) in &ends {
                 let (a2, b2) = m.after(a, b, *ga, *gb);
                 let from = m.place[b2 as usize] as usize;
                 for shot in &self.across[from][m.place[a2 as usize] as usize] {
                     let shot = *shot as usize;
-                    let hit = match known {
+                    let hits = match known {
                         Some(w) => bit(&shots[shot][from].as_ref().unwrap()[*w], a2 as usize),
                         None => {
                             let t = &self.aims[from][shot].1.hits;
                             kind(*ga) != 2 && bit(&t[0], a2 as usize) || !self.out_of_way(a2, *w, &t[1..], &slows)
                         }
                     };
-                    hits[shot] += hit as usize;
-                    sure[*ga] &= !hit;
+                    if hits {
+                        hit(*ga, *gb, shot);
+                    }
                 }
             }
-            lost |= hits.contains(&ends.len());
         }
-        (if lost { b'L' } else if sure.contains(&true) { b'S' } else { b'G' }, sure)
+        [list(&ours), list(&theirs)]
+    }
+
+    fn at(&self, s: &State, i: usize) -> (u16, Waits) {
+        let f = &s.fighters[i];
+        (self.m.tile_at(f.pos), (f.cd_move, f.cd_dash, if f.state == FState::Idle { 0 } else { f.state_end - s.tick + 1 }))
+    }
+
+    /// What fighter `i` with these waits can do with its feet, and its waits after it.
+    fn goes(&self, s: &State, i: usize, w: Waits) -> Vec<(usize, Waits)> {
+        let slowed = crate::step::slow_penalty(&self.e.map, s, i, s.tick) > 0;
+        let t = self.m.tile_at(s.fighters[i].pos);
+        (0..GOS).filter(|g| self.m.solo[self.m.place[t as usize] as usize][*g].is_some()).filter_map(|g| Some((g, self.waited(w, kind(g), slowed)?))).collect()
+    }
+
+    /// The turn of `s` with the gun of the other ready, for fighter `v` in any state: L it is hit by a shot of
+    /// this turn whatever it does, S it has a go after which none hits, G neither; and which goes are sure.
+    /// Blasts in the air slow it, their hits and other shots are left out. `shots` is `shots()`.
+    pub fn turn(&self, shots: &Ways, s: &State, v: usize) -> (u8, [bool; GOS]) {
+        let (mut sure, mut open) = ([false; GOS], [false; GOS]);
+        // how many of our goes a shot hits, by the other's go and the shot
+        let mut hits = vec![0; GOS * shots.len()];
+        let [ours, _] = self.each_hit(shots, s, v, |ga, gb, shot| {
+            hits[gb * shots.len() + shot] += 1;
+            open[ga] = true;
+        });
+        ours.iter().for_each(|g| sure[*g] = !open[*g]);
+        (if hits.contains(&ours.len()) { b'L' } else if sure.contains(&true) { b'S' } else { b'G' }, sure)
+    }
+
+    /// How open each go of fighter `v` in the turn of `s` leaves it to a shot fired in this turn, 0 to 1: of
+    /// the other's goes, the share after which some shot hits it, each counted by how many of `v`'s goes
+    /// the best such shot hits. 0: no shot can hit it (the sure ones of `turn`). None: it may not go there.
+    pub fn open(&self, shots: &Ways, s: &State, v: usize) -> [Option<f32>; GOS] {
+        let n = shots.len();
+        let mut hits = vec![0u32; GOS * n];
+        let mut by = Vec::new();
+        let [ours, theirs] = self.each_hit(shots, s, v, |ga, gb, shot| {
+            hits[gb * n + shot] |= 1 << ga;
+            by.push((ga, gb, shot));
+        });
+        let mut best = [[0u32; GOS]; GOS];
+        for (ga, gb, shot) in by {
+            best[ga][gb] = best[ga][gb].max(hits[gb * n + shot].count_ones());
+        }
+        let mut out = [None; GOS];
+        for g in &ours {
+            out[*g] = Some(best[*g].iter().sum::<u32>() as f32 / (ours.len() * theirs.len().max(1)) as f32);
+        }
+        out
+    }
+
+    /// Of the goes fighter `v` has in the turn of `s`, those after which it can still get out of the way
+    /// of all of `t` (from this tick on). None: it may not go there.
+    pub fn gets_out_after(&self, s: &State, v: usize, t: &Threat) -> [Option<bool>; GOS] {
+        let mut out = [None; GOS];
+        let (a, w) = self.at(s, v);
+        for (g, w2) in self.goes(s, v, w) {
+            let a2 = self.m.solo[self.m.place[a as usize] as usize][g].unwrap();
+            let clear = kind(g) == 2 || !bit(t.hit(0), a2 as usize);
+            out[g] = Some(clear && self.out_of_way(a2, w2, t.hits.get(1..).unwrap_or(&[]), t.slows.get(1..).unwrap_or(&[])));
+        }
+        out
     }
 }
 

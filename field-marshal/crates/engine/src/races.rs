@@ -1,22 +1,29 @@
 //! Who is first to a pad, on the movement map: which moves make sure of it whatever the other does.
 //!
-//! Movement only. A pad is taken by a fighter that ends its turn on it or dashes across it. [`walks`] can also ask that
-//! every turn on the way ends in a given set, such as where no shot of that turn can hit any more. [`Race`] works back
-//! from the turn in which something comes on the pad: most power pads are decided before that.
+//! Movement only. A pad is taken by a fighter that ends its turn on it or dashes across it; which of the two gets it in
+//! a turn, the engine says. [`walks`] can also ask that every turn on the way ends in a given set, such as where no shot
+//! of that turn can hit any more. [`Race`] works back from the turn in which something comes on the pad: most power
+//! pads are decided before that. For one position of a match, slowed and stunned fighters too, ask `facts` instead.
 //!
 //! The way to one pad is not the same from another part of the map, so the map has to be made without mirrors
 //! (`MoveMap::new(&e, |m| !m.x && !m.y)`); other pads are looked up as the mirror image of the one asked for.
 
-use super::{Layer, MoveMap, GOS};
+use super::facts::Taken;
+use super::{bit, Board, Layer, MoveMap, EMPTY, GOS};
 use crate::geom::{add, chebyshev, DIR_VEC, P};
+use crate::Engine;
 
 /// By how many turns it takes at most, then by the wait of the other's gun: the positions from which the pad, with
 /// something on it, is surely ours.
 pub type Walks = Vec<Vec<Layer>>;
 
-/// `clear`: where a turn with the gun of the other ready has to end, `always`: where every turn has to; `waits`: how
+/// The walks to pad `pi`. `clear`: where a turn with the gun of the other ready has to end, `always`: where every turn has to; `waits`: how
 /// many waits of the gun to tell apart (1 when there is no `clear`).
-pub fn walks(m: &MoveMap, pad: P, clear: Option<&Layer>, always: Option<&Layer>, waits: usize, ahead: usize) -> Walks {
+pub fn walks(e: &Engine, m: &MoveMap, pi: usize, clear: Option<&Layer>, always: Option<&Layer>, waits: usize, ahead: usize) -> Walks {
+    walks_by(m, e.map.pads[pi].pos, &Taken::new(e, m, pi), clear, always, waits, ahead)
+}
+
+fn walks_by(m: &MoveMap, pad: P, taken: &Taken, clear: Option<&Layer>, always: Option<&Layer>, waits: usize, ahead: usize) -> Walks {
     assert!(m.mirrors.len() == 1, "one pad needs a map without mirrors");
     let within = |l: &Layer, p: usize| {
         let mut l = l.clone();
@@ -24,12 +31,14 @@ pub fn walks(m: &MoveMap, pad: P, clear: Option<&Layer>, always: Option<&Layer>,
         l
     };
     let there = m.layer(|a, _, _, _| a == pad);
-    let not_theirs = m.layer(|_, b, _, _| b != pad);
     let across = across(m, pad);
+    // a turn in which the other takes it is no good, wherever it ends
+    let theirs: Vec<[Board; 2]> = (0..m.homes.len() * GOS * GOS).map(|i| [EMPTY, taken.at(i / GOS / GOS, i / GOS % GOS, i % GOS)[1]]).collect();
+    let back = |then: &Layer| m.back_by(None, None, |hi, ga, gb| Some(&theirs[(hi * GOS + ga) * GOS + gb]), then);
     let crossing: Vec<Layer> = (0..waits.min(2)).map(|p| {
         let mut all = m.none();
         for (from, _, end) in &across {
-            let mut l = m.back(None, None, &within(&m.layer(|a, _, _, _| a == *end), p));
+            let mut l = back(&within(&m.layer(|a, _, _, _| a == *end), p));
             l.meet(&m.layer(|a, _, wa, _| a == *from && wa.dash == 0));
             all.join(&l);
         }
@@ -40,9 +49,8 @@ pub fn walks(m: &MoveMap, pad: P, clear: Option<&Layer>, always: Option<&Layer>,
         let next = (0..waits).map(|p| {
             // (a gun that is ready can stay so)
             let mut then = out[k - 1][p.saturating_sub(1)].clone();
-            then.meet(&not_theirs);
             then.join(&there);
-            let mut l = m.back(None, None, &within(&then, p));
+            let mut l = back(&within(&then, p));
             l.join(&crossing[p.min(crossing.len() - 1)]);
             l
         }).collect();
@@ -74,48 +82,41 @@ pub struct Race {
     pub sure: Vec<Layer>,
     /// and those from which we can keep the other from being sure of it as it comes
     pub hold: Vec<Layer>,
-    walks: Walks,
-    /// by turns: where a turn has to end to have it in so many more
-    ends: Vec<Layer>,
-    across: Vec<(P, usize, P)>,
+    /// by turns: from where it is ours within so many once something is on it
+    walks: Vec<Layer>,
+    taken: Taken,
 }
 
 impl Race {
     /// From so many turns before something comes on the pad; surely first means there within `ahead` turns after that.
-    pub fn new(m: &MoveMap, pad: P, before: usize, ahead: usize) -> Race {
-        let walks = walks(m, pad, None, None, 1, ahead);
+    pub fn new(e: &Engine, m: &MoveMap, pi: usize, before: usize, ahead: usize) -> Race {
+        let (pad, taken) = (e.map.pads[pi].pos, Taken::new(e, m, pi));
+        let walks: Vec<Layer> = walks_by(m, pad, &taken, None, None, 1, ahead).into_iter().map(|mut k| k.remove(0)).collect();
         let mut first = m.none();
-        walks.iter().skip(1).for_each(|k| first.join(&k[0]));
+        walks.iter().skip(1).for_each(|k| first.join(k));
         let back = |l: Layer| {
             let mut all = vec![l];
             (0..before).for_each(|r| all.push(m.back(None, None, &all[r])));
             all
         };
-        let not_theirs = m.layer(|_, b, _, _| b != pad);
-        let end = |k: &Vec<Layer>| {
-            let mut l = k[0].clone();
-            l.meet(&not_theirs);
-            l.join(&walks[0][0]);
-            l
-        };
-        Race { pad, hold: back(m.outside(&m.swapped(&first))), sure: back(first), ends: walks.iter().map(end).collect(), walks, across: across(m, pad) }
+        Race { pad, hold: back(m.outside(&m.swapped(&first))), sure: back(first), walks, taken }
     }
 
     /// Our moves that keep us sure of being first, with so many turns left (0: it can be taken in this turn). None: we
     /// are not sure of it.
     pub fn moves(&self, m: &MoveMap, left: usize, a: u16, b: u16, wa: usize, wb: usize) -> Vec<usize> {
-        let sure = |then: &Layer| m.choices(then, a, b, wa, wb).filter(|c| c.escapes == 0).map(|c| c.go).collect();
         if left > 0 {
-            return if m.has(&self.sure[left], a, b, wa, wb) { sure(&self.sure[left - 1]) } else { Vec::new() };
+            let keeps = |c: &super::Choice| c.escapes == 0;
+            return if m.has(&self.sure[left], a, b, wa, wb) { m.choices(&self.sure[left - 1], a, b, wa, wb).filter(keeps).map(|c| c.go).collect() } else { Vec::new() };
         }
-        let Some(k) = (1..self.walks.len()).find(|k| m.has(&self.walks[*k][0], a, b, wa, wb)) else { return Vec::new() };
-        let mut goes = sure(&self.ends[k - 1]);
-        if k == 1 && m.waits[wa].dash == 0 {
-            // (nobody can stop it on the way)
-            let gets_there = |go: usize, end: P| (0..GOS).filter(|gb| m.may(b, wb, *gb).is_some()).all(|gb| m.tile(m.after(a, b, go, gb).0) == end);
-            goes.extend(self.across.iter().filter(|x| x.0 == m.tile(a) && gets_there(x.1, x.2)).map(|x| x.1));
-        }
-        goes
+        let Some(k) = (1..self.walks.len()).find(|k| m.has(&self.walks[*k], a, b, wa, wb)) else { return Vec::new() };
+        let good = |ga: usize, wa2: usize, gb: usize, wb2: usize| {
+            let [ours, theirs] = self.taken.at(m.home_nr[a as usize] as usize, ga, gb);
+            let (a2, b2) = m.after(a, b, ga, gb);
+            bit(ours, b as usize) || !bit(theirs, b as usize) && k > 1 && m.has(&self.walks[k - 1], a2, b2, wa2, wb2)
+        };
+        let replies: Vec<(usize, usize)> = (0..GOS).filter_map(|gb| Some((gb, m.may(b, wb, gb)?))).collect();
+        (0..GOS).filter(|ga| m.may(a, wa, *ga).is_some_and(|wa2| replies.iter().all(|(gb, wb2)| good(*ga, wa2, *gb, *wb2)))).collect()
     }
 }
 
@@ -128,23 +129,24 @@ mod tests {
     use crate::Engine;
 
     /// Whoever is sure of the pad gets it when both play it out in the engine, the other with any moves or straight for
-    /// the pad.
+    /// the pad, and taking it as soon as it can, by a step or a dash across it.
     #[test]
     fn who_is_sure_of_a_pad_gets_it() {
         let e = Engine::shipped("columns-21");
         let m = MoveMap::new(&e, |m| !m.x && !m.y);
         let n = e.map.pads.iter().position(|p| p.kind == PadKind::Power).unwrap();
-        let r = Race::new(&m, e.map.pads[n].pos, 20, 14);
+        let r = Race::new(&e, &m, n, 20, 14);
         let mut dice = 7u64;
         let mut below = |n: usize| {
             dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((dice >> 33) % n as u64) as usize
         };
-        let mut seen = 0;
+        let (mut seen, ready) = (0, m.wait(0, 0).unwrap());
         while seen < 3000 {
-            let near = |t: &u16| chebyshev(m.tile(*t), r.pad) <= 6;
-            let (a, b, left) = (m.tiles[below(m.tiles.len())], m.tiles[below(m.tiles.len())], below(21));
-            let (wa, wb) = (below(m.waits.len()), below(m.waits.len()));
+            // (both close to it and ready to dash is where it is easily said wrong)
+            let near = |t: &u16| chebyshev(m.tile(*t), r.pad) <= if seen % 2 == 0 { 3 } else { 6 };
+            let (a, b, left) = (m.tiles[below(m.tiles.len())], m.tiles[below(m.tiles.len())], if below(2) == 0 { 0 } else { below(21) });
+            let (wa, wb) = (below(m.waits.len()), if below(2) == 0 { ready } else { below(m.waits.len()) });
             if a == b || !near(&a) || !near(&b) || !m.has(&r.sure[left], a, b, wa, wb) {
                 continue;
             }
@@ -160,8 +162,14 @@ mod tests {
                 assert!(!goes.is_empty(), "no move after {turn} of {left} turns: {s:?}");
                 let ours = goes[below(goes.len())];
                 let may: Vec<usize> = (0..GOS).filter(|g| m.may(at(1), wait(1), *g).is_some()).collect();
+                // (it takes the pad if it can, by a dash across it as well)
+                let takes = |g: usize| {
+                    let (mut n, mut events) = (s, Vec::new());
+                    e.step_events(&mut n, &[turn_of(ours), turn_of(g)], &mut events);
+                    events.iter().any(|x| matches!(x, Event::Pickup { fighter: 2, .. }))
+                };
                 let ends = |g: usize| chebyshev(m.tile(m.after(at(1), at(0), g, 0).0), r.pad);
-                let theirs = if straight { *may.iter().min_by_key(|g| ends(**g)).unwrap() } else { may[below(may.len())] };
+                let theirs = may.iter().copied().find(|g| takes(*g)).unwrap_or_else(|| if straight { *may.iter().min_by_key(|g| ends(**g)).unwrap() } else { may[below(may.len())] });
                 e.step_events(&mut s, &[turn_of(ours), turn_of(theirs)], &mut events);
                 taken = events.iter().find_map(|x| if let Event::Pickup { fighter, pad, .. } = x { (*pad as usize == n + 1).then_some(*fighter) } else { None });
                 if taken.is_some() {

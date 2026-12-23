@@ -73,7 +73,7 @@ fn a_hidden_opponent_changes_nothing() {
             let mut x = Inputs::default();
             encode_known(&e, &s, 0, &k, &mut x);
             if tried == 0 {
-                first = Inputs { n: x.n, n0: x.n0, n1: x.n1, idx: x.idx, val: x.val };
+                first = Inputs { n: x.n, n0: x.n0, n1: x.n1, n2: x.n2, idx: x.idx, val: x.val };
             }
             assert!(same(&first, &x), "{map}: the inputs changed with the hidden opponent on {b:?}");
             tried += 1;

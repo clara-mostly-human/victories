@@ -12,7 +12,7 @@
 //!
 //! `me_step` to `them_dash` are the least and most ticks still to wait (left out: any). `needs` is
 //! the most our gun, push and frost may still wait, and `"power": true` when we need the power-up;
-//! `theirs` is the least theirs must still wait. What is left out or null doesn't matter. The
+//! `theirs` is the least theirs must still wait, `"them_no_power": true` when they must not have it. What is left out or null doesn't matter. The
 //! position is the one before the first move that cashes the setup in.
 //!
 //! The weapons' waits only run down while nobody attacks, so they need no place in the position:
@@ -53,6 +53,8 @@ pub struct Setup {
     pub needs: [Option<i32>; 3],
     pub power: bool,
     pub theirs: [Option<i32>; 3],
+    /// not when they have the power-up
+    pub no_power: bool,
     pub gain: f64,
     pub ticks: i32,
 }
@@ -94,6 +96,7 @@ impl Setup {
             needs: arms("needs")?,
             power: v.get("needs").and_then(|n| n.get("power")).and_then(Value::as_bool).unwrap_or(false),
             theirs: arms("theirs")?,
+            no_power: v.get("them_no_power").and_then(Value::as_bool).unwrap_or(false),
             gain: v.get("gain").and_then(Value::as_f64).ok_or("has no \"gain\"")?,
             ticks: v.get("ticks").and_then(Value::as_i64).unwrap_or(0) as i32,
         })
@@ -103,6 +106,7 @@ impl Setup {
     pub fn on(&self, ours: &Arms, theirs: &Arms) -> bool {
         (0..3).all(|k| self.needs[k].is_none_or(|most| ours.waits[k] <= most) && self.theirs[k].is_none_or(|least| theirs.waits[k] >= least))
             && (!self.power || ours.power > 0)
+            && !(self.no_power && theirs.power > 0)
     }
 }
 
