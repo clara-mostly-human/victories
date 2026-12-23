@@ -126,7 +126,7 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS]
 }
 
 /// Less hp than this is no reason to play another move.
-const COUNTS: f32 = 0.1;
+const COUNTS: f32 = 0.05;
 
 #[cfg(test)]
 mod tests {
@@ -150,7 +150,7 @@ mod tests {
         // (a shot in the air hits it there)
         air[4] = 12;
         assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(1));
-        risks[1] = 0.09;
+        risks[1] = 0.04;
         assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), None);
     }
 
