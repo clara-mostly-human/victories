@@ -502,7 +502,7 @@ impl<C: Chip> Flow<C> {
     }
 
     fn hand_over(&mut self) -> bool {
-        let slot = self.next;
+        let (from, slot) = (notes::now(), self.next);
         let most = self.chip.batch();
         let n = unsafe { gs_flow_batch(self.f, self.chip.asks(slot).as_mut_ptr(), most as u32) } as usize;
         if n == 0 {
@@ -514,6 +514,10 @@ impl<C: Chip> Flow<C> {
         self.batches += 1;
         self.held += self.holding as u64;
         self.worked += n as u64;
+        if from > 0.0 {
+            let t = self.told();
+            notes::note(notes::MADE, [n as u32, t.0.lines, t.0.stopped, t.2 as u32], from);
+        }
         true
     }
     /// Whether another batch may go when up to `ahead` may be out for their values.
@@ -555,9 +559,11 @@ impl<C: Chip> Flow<C> {
         self.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()))
     }
     fn settle(&mut self) {
+        let from = notes::now();
         let (slot, n) = self.taken();
         let (a, g) = self.chip.answers(slot);
         unsafe { gs_flow_settle(self.f, a.as_ptr(), g.as_ptr(), n as u32, self.came) };
+        if from > 0.0 { notes::note(notes::TAKEN, [slot as u32, n as u32, self.came, self.told().2 as u32], from); }
     }
     /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after
     /// `until`; the lines still under way count with their turns' averages, and whoever goes on with

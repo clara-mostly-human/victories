@@ -54,13 +54,17 @@ static void* nine_serve(void* p) {
         id<MTLSharedEvent> e = a->said[k], next = a->next[k];
         a->said[k] = a->next[k] = nil;
         pthread_mutex_unlock(&a->lock);
+        double took = gm_noting();
         while (e.signaledValue < value && atomic_load(&a->round) == round) [e waitUntilSignaledValue:value timeoutMS:20];
+        double woke = gm_noting();
         uint32_t n = *boards, views = (uint32_t)a->views;
         for (uint32_t i = 0; i * views < n && place + (int)i < a->places && atomic_load(&a->round) == round; i++) {
             NSError* err = nil;
             uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             id<MLFeatureProvider> r = [a->models[map] predictionFromFeatures:a->in[place + i] options:a->o[place + i] error:&err];
             atomic_fetch_add(&a->ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t);
+            Note* seen = woke > 0 ? note(4, place, (int)i, (int)n, 0, (double)t * 1e-9, nil) : NULL;
+            if (seen) seen->there = took, seen->done = woke;
             atomic_fetch_add(&a->runs, 1);
             atomic_fetch_add(&a->boards, n - i * views < views ? n - i * views : views);
             if (!r) {
@@ -198,6 +202,7 @@ void gm_split(void* p, const Cmd* c, int n, int half, int place, void* q, int ma
 void gm_early(void* p, const Cmd* last, int each, const int* of, int many, const Cmd* c, int n, int place, void* q, int map, int from, const uint32_t* boards) {
     Search* g = (__bridge Search*)p;
     if (many + n == 0) return;
+    double wrote = gm_noting();
     @autoreleasepool {
         while (g->begun.count && g->begun[0].status >= MTLCommandBufferStatusCompleted) [g->begun removeObjectAtIndex:0];
         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
@@ -208,6 +213,7 @@ void gm_early(void* p, const Cmd* last, int each, const int* of, int many, const
         }
         for (int k = 0; k < many; k++) [cb encodeSignalEvent:g->events[of[k]] value:++g->sent[of[k]]];
         [cb commit];
+        note(2, n > 0 ? place : -1, many, 0, 0, wrote, cb);
         [g->begun addObject:cb];
         for (int k = 0; k < many; k++) {
             g->places[g->out.count] = of[k];

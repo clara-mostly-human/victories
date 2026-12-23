@@ -3,7 +3,7 @@
 //!   joint NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTH] [ROOM OF THE WAVES] [ROOM OF THE CORE] [MAPS]
 //! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048,batches=2,together=8: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
 //! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
-//! that while it would only wait. JOINT_NEW=1: every move with a new tree and no waiting. JOINT_CHECK=1: after every move
+//! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
 //! runs on the processor, far slower.
 
@@ -15,7 +15,7 @@ use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, Lead};
 use victris_gpusearch::game::game;
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
-use victris_gpusearch::Tables;
+use victris_gpusearch::{notes, Tables};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -49,6 +49,7 @@ fn main() {
     }
     let beside = std::env::var("JOINT_BESIDE").map_or(0, |v| v.parse().unwrap());
     let (new, check) = (std::env::var_os("JOINT_NEW").is_some(), std::env::var_os("JOINT_CHECK").is_some());
+    let notes = std::env::var("JOINT_NOTES").ok();
     let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -90,8 +91,11 @@ fn main() {
             let kept = t > 0 && !new && q.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
             if kept { q.aim(s, &cfg) } else { q.plant_by(m, s, &cfg, None).unwrap(); }
             let (had, was) = (q.visits(), q.waves.told());
+            let file = notes.as_ref().filter(|_| t == 2);
+            if file.is_some() { notes::begin(); }
             let lines = q.run(u32::MAX, Some(begun + think), out, &Lead { e: &engines[m], cfg: &cfg, root: s }).unwrap();
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
+            if let Some(f) = file { println!("{map}: {} notes", notes::write(f)); }
             for (s, v) in nine.iter_mut().zip(q.flow.chip.engine_did()) { *s += v / ticks as f64; }
             let is = q.waves.told();
             let waves = (is.lines - is.lent) as f64 - if kept { (was.lines - was.lent) as f64 } else { 0.0 };

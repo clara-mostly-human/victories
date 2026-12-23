@@ -10,6 +10,7 @@
 //! Who gets what goes by where the core's lines want to go: it is given pairs until about as many of its picks are its own as it can do of
 //! all lines. A pair with more than that is shared, and what comes after it is given out one by one.
 
+use crate::notes;
 use crate::flow::{Chip, Flow, Lead, Lost, Not};
 use crate::share::Part;
 use crate::tree::{GAct, NONE};
@@ -520,6 +521,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.brings = f64::INFINITY;
         // (when the last wave went, and how many had by then)
         let (mut last, mut gone) = (t0, self.waves.waves);
+        let (noted, mut idle) = (notes::now(), 0.0);
         loop {
             let now = Instant::now();
             if until.is_some_and(|u| now >= u) || self.waves.visits() - from >= lines { break; }
@@ -536,8 +538,9 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                     if !self.gather() { break; }
                 }
                 self.waves.lead(Some(lead));
-                let a = Instant::now();
+                let (a, told) = (Instant::now(), notes::now());
                 self.exchange();
+                notes::note(notes::TOLD, [0; 4], told);
                 self.did.took += a.elapsed().as_secs_f64();
                 // (the first ones come sooner after one another: who does what is found then)
                 while next <= t && (k as f64) < 1e6 {
@@ -554,7 +557,12 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 paid = self.flow.batches;
                 self.waves.pays(self.flow.chip.spent());
             }
-            if self.flow.turn(if may { self.how.out } else { 0 })?.is_some() {
+            let some = self.flow.turn(if may { self.how.out } else { 0 })?.is_some();
+            if noted > 0.0 && some == (idle > 0.0) {
+                if some { notes::note(notes::IDLE, [0; 4], idle); }
+                idle = if some { 0.0 } else { notes::now() };
+            }
+            if some {
                 went = now;
             } else if now.duration_since(went).as_secs_f64() > 0.1 {
                 // (nothing came for a long time: whether the GPU is silent is found by who waits for it)
@@ -566,6 +574,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             }
         }
         self.end(until)?;
+        notes::note(notes::SEARCH, [ahead as u32, self.how.out as u32, 0, 0], noted);
         Ok((self.visits()).saturating_sub(from))
     }
     /// Lines that went through the root.

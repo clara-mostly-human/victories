@@ -84,6 +84,50 @@ typedef struct {
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
+// For measuring: what happened when, while somebody wants to know (`notes.rs`, which says what the numbers are). A hand-over's command buffer is kept
+// until all are written out, and only then asked when the GPU worked on it: nobody waits for that meanwhile.
+typedef struct {
+    int32_t what, n[4], pad;
+    double from, to, there, done;
+} Note;
+#define NOTES (1 << 16)
+static Note notes[NOTES];
+static id<MTLCommandBuffer> noted_by[NOTES];
+static _Atomic unsigned noted = NOTES;            // so many are there; NOTES: nobody wants any
+double gm_noting(void) { return atomic_load_explicit(&noted, memory_order_relaxed) < NOTES ? now() : 0; }
+static Note* note(int what, int a, int b, int c, int d, double from, id<MTLCommandBuffer> cb) {
+    if (from == 0 || atomic_load_explicit(&noted, memory_order_relaxed) >= NOTES) return NULL;
+    unsigned k = atomic_fetch_add(&noted, 1);
+    if (k >= NOTES) return NULL;
+    notes[k] = (Note){what, {a, b, c, d}, 0, from, now(), 0, 0};
+    noted_by[k] = cb;
+    return &notes[k];
+}
+void gm_note(int what, const int32_t* n, double from) { note(what, n[0], n[1], n[2], n[3], from, nil); }
+// From now on they are written down, or, with nothing out, all that are there go to the end of the file `path`: microseconds since the first.
+int gm_notes(const char* path) {
+    if (!path) {
+        atomic_store(&noted, 0);
+        return 0;
+    }
+    unsigned n = atomic_exchange(&noted, NOTES);
+    if (n > NOTES) n = NOTES;
+    FILE* f = fopen(path, "a");
+    double first = n > 0 ? notes[0].from : 0;
+    for (unsigned k = 0; k < n; k++) @autoreleasepool {
+        Note* a = &notes[k];
+        if (noted_by[k]) {
+            [noted_by[k] waitUntilCompleted];
+            a->there = noted_by[k].GPUStartTime;
+            a->done = noted_by[k].GPUEndTime;
+            noted_by[k] = nil;
+        }
+        if (f) fprintf(f, "%d %d %d %d %d %.1f %.1f %.1f %.1f\n", a->what, a->n[0], a->n[1], a->n[2], a->n[3], (a->from - first) * 1e6, (a->to - first) * 1e6, a->there == 0 ? 0 : (a->there - first) * 1e6, a->done == 0 ? 0 : (a->done - first) * 1e6);
+    }
+    if (f) fclose(f);
+    return f ? (int)n : -1;
+}
+
 // whether there is a GPU at all
 int gm_there(void) { @autoreleasepool { return MTLCreateSystemDefaultDevice() != nil; } }
 // `side`: see above
@@ -220,6 +264,7 @@ void gm_arm(void* p, const Cmd* c, int n, int ahead) {
 }
 // the word for the next one that waits
 static void say(Search* g, const Cmd* c, int n) {
+    double from = gm_noting();
     os_unfair_lock_lock(&g->voice);
     uint64_t r = atomic_load(&g->given) + 1, made = atomic_load(&g->made);
     if (made < r) {  // (the other thread has not come to it)
@@ -233,6 +278,7 @@ static void say(Search* g, const Cmd* c, int n) {
     atomic_store(&g->given, r);
     g->word.signaledValue = r;
     g->mine[g->many++] = r;
+    note(1, (int)(r % 4), 0, 0, 0, from, g->ring[r % RING]);
     g->spoken = now();
     // (half of them at a time: waking a thread costs a core something too)
     bool wake = g->idle || made == r + g->ahead / 2 || made < r + 2;
@@ -348,11 +394,13 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
         say(g, c, n);
         return;
     }
+    double from = gm_noting();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
         encode(g, cb, c, n, place);
         [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
         [cb commit];
+        note(1, place, 0, 0, 0, from, cb);
         g->places[g->out.count] = place;
         [g->out addObject:cb];
     }
@@ -387,11 +435,13 @@ static void wave_steps(Search* g, id<MTLCommandBuffer> cb, const void* ask, size
 }
 void gm_wave(void* p, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts, int place) {
     Search* g = (__bridge Search*)p;
+    double from = gm_noting();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
         wave_steps(g, cb, ask, len, level_at, s, n, counts);
         [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
         [cb commit];
+        note(3, place, n, 0, 0, from, cb);
         g->places[g->out.count] = place;
         [g->out addObject:cb];
     }

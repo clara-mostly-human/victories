@@ -16,6 +16,7 @@ pub mod corenet;
 pub mod flow;
 pub mod game;
 pub mod joint;
+pub mod notes;
 #[cfg(gpusearch)]
 pub mod gpu;
 #[cfg(gpusearch)]
