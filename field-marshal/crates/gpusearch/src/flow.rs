@@ -119,6 +119,9 @@ extern "C" {
     fn gs_flow_took(f: *mut c_void, core: f32, little: f32, out: *mut u32, most: u32) -> u32;
     fn gs_flow_kid(f: *mut c_void, node: u32, pair: u32, add: bool) -> u32;
     fn gs_flow_cut(f: *mut c_void, node: u32);
+    fn gs_flow_under(f: *const c_void, node: u32, i: *const u32, m: u32, j: *const u32, l: u32, out: *mut [u32; 2], most: u32) -> u32;
+    fn gs_flow_soon(f: *const c_void, node: u32);
+    fn gs_soon(p: *const c_void);
     fn gs_flow_known(f: *mut c_void, from: u32, pair: u32, v: f32, result: u32) -> bool;
     fn gs_flow_put(f: *mut c_void, from: u32, pair: u32, pos: *const GPos, v: f32, n: u32, w: f32, len: u32, a: *const GAct, b: *const GAct) -> u32;
     fn gs_flow_busy(f: *const c_void, out: *mut u32, most: u32) -> u32;
@@ -454,6 +457,9 @@ impl<C: Chip> Drop for Flow<C> {
         }
     }
 }
+
+/// `p` is read or written soon, and comes into the processor's memory meanwhile.
+pub(crate) fn soon<T>(p: &T) { unsafe { gs_soon((p as *const T).cast()) } }
 
 impl<C: Chip> Flow<C> {
     pub fn new(mut chip: C, how: &FlowHow) -> Flow<C> {
@@ -878,6 +884,15 @@ impl<C: Chip> Flow<C> {
         let id = unsafe { gs_flow_kid(self.f, node, pair, add) };
         (id != NONE).then_some(id)
     }
+    /// What comes after position `node`, by pair, when `tried` are the turns that lines took there.
+    pub(crate) fn under(&self, node: u32, tried: &[Vec<u32>; 2], out: &mut Vec<[u32; 2]>) {
+        let most = tried[0].len() * tried[1].len() + 8;
+        out.resize(most, [0; 2]);
+        let n = unsafe { gs_flow_under(self.f, node, tried[0].as_ptr(), tried[0].len() as u32, tried[1].as_ptr(), tried[1].len() as u32, out.as_mut_ptr(), most as u32) };
+        out.truncate(n as usize);
+    }
+    /// Position `node` is looked at soon: its lists come into the processor's memory meanwhile.
+    pub(crate) fn soon(&self, node: u32) { unsafe { gs_flow_soon(self.f, node) } }
     /// Position `node` and what comes after it are forgotten.
     pub(crate) fn cut(&mut self, node: u32) { unsafe { gs_flow_cut(self.f, node) }; }
     /// What the other half found after the position `from` by `pair`: lines, results, value, lists. It counts here too, on top of what is there. None: no room,

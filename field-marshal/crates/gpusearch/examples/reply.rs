@@ -122,7 +122,7 @@ fn main() {
                 let one = FlowHow { most: 2048, kids: 0, together: 8, own: if set('p', 1) != 0 { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(lines + 100_000) };
                 let ms = set('m', 75);
                 w.toll = Some([0.446, 0.000115, ms as f64, 0.0]);
-                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, 1024, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, core: set('l', 97) as f64 / 100.0, thin: set('y', 10) as f64 * 1e5, ends: set('e', 15) as f64 / 10.0, step: set('s', 10) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, 1024, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, core: set('l', 97) as f64 / 100.0, thin: set('y', 10) as f64 * 1e5, ends: set('e', 15) as f64 / 10.0, step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
                 both.plant_by(0, s, &cfg, None).unwrap();
                 both.join(0, s, &cfg, None).unwrap();
                 both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], 2, Some(&lead)).unwrap();

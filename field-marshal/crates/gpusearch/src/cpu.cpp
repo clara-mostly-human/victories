@@ -118,6 +118,36 @@ unsigned gs_flow_kid(Flow* f, unsigned node, unsigned pair, bool add) {
     if (!add || flow_full(*f)) return k != NULL ? k->id - 1 : NONE;
     return k == NULL ? flow_new(*f, node, pair) : f->nodes[k->id - 1].place == NONE ? flow_wake(*f, node, pair, k->id - 1) : k->id - 1;
 }
+// what comes after `node`: the pairs of turns and where they lead, at most `most`. `i` and `j` are the turns that lines took there. Most positions have all of it
+// in one place of the table, which is far quicker than asking for one pair after another
+unsigned gs_flow_under(const Flow* f, unsigned node, const unsigned* i, unsigned m, const unsigned* j, unsigned l, unsigned (*out)[2], unsigned most) {
+    const FlowKid* b = flow_home(*f, node);
+    uint n = 0;
+    for (uint k = 0; k < BUCKET && n < most && !flow_free(*f, b[k]); k++)
+        if ((b[k].from & ((1u << NODE_BITS) - 1)) == node) {
+            out[n][0] = (b[k].acts[0] >> 24) << 16 | b[k].acts[1] >> 24;
+            out[n++][1] = b[k].id - 1;
+        }
+    if (flow_free(*f, b[BUCKET - 1])) return n;
+    for (uint x = 0; x < m; x++)
+        for (uint y = 0; y < l; y++) read_soon(f->table + (size_t)(key_of(node, i[x] << 16 | j[y]) & (f->buckets - 1)) * BUCKET);
+    for (uint x = 0; x < m; x++)
+        for (uint y = 0; y < l && n < most; y++) {
+            const FlowKid* k = flow_next(*f, node, i[x] << 16 | j[y]);
+            if (k == NULL || (k >= b && k < b + BUCKET)) continue;
+            out[n][0] = i[x] << 16 | j[y];
+            out[n++][1] = k->id - 1;
+        }
+    return n;
+}
+// position `node`, its lists and the place of what comes after it are read next
+void gs_flow_soon(const Flow* f, unsigned node) {
+    const GNode& d = f->nodes[node];
+    for (uint x = 0; x < 2; x++) fetch_line(f->acts + d.acts[x]);
+    fetch_line(flow_home(*f, node));
+    fetch_line(f->pos + node);
+}
+void gs_soon(const void* p) { fetch(p); }
 // what comes after `node` is forgotten: the pair that leads there leads nowhere until somebody asks for it anew. (Its lines under way end where they are)
 void gs_flow_cut(Flow* f, unsigned node) {
     GNode& d = f->nodes[node];

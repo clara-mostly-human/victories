@@ -727,6 +727,12 @@ impl<C: Sea> Waves<C> {
         let e = self.sea.store().kids[at];
         (![0, ENDED].contains(&(e.at[0] & 0xff_ffff))).then_some(e.id - 1)
     }
+    /// `kid` is asked for this one soon.
+    pub(crate) fn soon(&mut self, node: u32, i: usize, j: usize) {
+        let k = self.sea.store();
+        let h = crate::cpu::key_of(node, (i as u32) << 16 | j as u32) & k.cfg.kid_mask;
+        crate::flow::soon(&k.kids[h as usize * KIDS]);
+    }
     /// Where in the table of children stands what a pair of turns leads to from position `node`.
     pub(crate) fn kid(&mut self, node: u32, i: usize, j: usize) -> Option<usize> {
         let root = node;
