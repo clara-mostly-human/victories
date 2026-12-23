@@ -682,7 +682,8 @@ pub fn position(e: &Engine, at: [P; 2], waits: [Wait; 2]) -> State {
     s
 }
 
-fn wait_of(s: &State, i: usize) -> Wait {
+/// How long fighter `i` waits, as `position` sets it.
+pub fn wait_of(s: &State, i: usize) -> Wait {
     let f = &s.fighters[i];
     Wait { step: f.cd_move, dash: f.cd_dash, held: if f.state == FState::Idle { 0 } else { f.state_end - s.tick + 1 } }
 }
