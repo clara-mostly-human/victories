@@ -265,8 +265,9 @@ impl Ocean {
         assert!(sizes_agree(), "a struct is laid out otherwise in C++");
         let views = 2 * WMAX;
         let own = own_bytes();
-        let maps = maps.into_iter().enumerate().map(|(i, (net, t))| {
+        let maps = maps.into_iter().enumerate().map(|(i, (net, mut t))| {
             let net = net.widened();
+            t.told = net.reads_since();
             if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
                 return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
             }

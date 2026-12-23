@@ -1177,8 +1177,9 @@ pub struct Slow<'a> {
     half: Option<WAsk>,
 }
 impl<'a> Slow<'a> {
-    pub fn new(maps: Vec<(&'a PvNet, Tables)>, how: &WaveHow) -> Slow<'a> {
+    pub fn new(mut maps: Vec<(&'a PvNet, Tables)>, how: &WaveHow) -> Slow<'a> {
         assert!(sizes_agree(), "a struct is laid out otherwise in C++");
+        maps.iter_mut().for_each(|m| m.1.told = m.0.reads_since());
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         let views = 2 * WMAX;
         Slow {

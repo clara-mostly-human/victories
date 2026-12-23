@@ -5,8 +5,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use victris_engine::pvnet::PvNet;
+use victris_engine::pvnet::{PvNet, IN, IN_SOON};
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
+use victris_engine::state::Since;
 use victris_engine::Engine;
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use victris_gpusearch::joint::{Joint, JointHow};
@@ -340,4 +341,47 @@ fn halves_with_their_turns_in_another_order_fit_together() {
         }
     }
     assert!(handed > 1000 && lost == 0, "{handed} lines went back to the waves, {lost} did not");
+}
+
+// A network that has learned from how long ago one fighter saw the other and each pad reads it in both halves, along every line and from move to move.
+#[test]
+fn both_halves_carry_how_long_ago_things_were_seen() {
+    let mut hidden = [0; 2];
+    for (map, me) in [("columns-21", 0), ("pillars-21", 1)] {
+        let mut net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
+        let (h1, mut rng) = (net.h1, Rng::new(3));
+        net.w[IN_SOON * h1..IN * h1].iter_mut().for_each(|w| *w = rng.unit() as f32 * 0.6 - 0.3);
+        let e = Engine::shipped(map);
+        let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
+        let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(31));
+        while s.tick < 20 { e.step(&mut s, &[victris_engine::RawTurn::IDLE; 2]); }
+        s.since = Since { other: 13, ..Since::new(me) };
+        let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(150_000) };
+        let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(150_000) };
+        let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.004), &wide), JointHow { think: 0.1, ..JointHow::default() });
+        q.plant_by(0, &s, &cfg, None).unwrap();
+        let (first, since) = (s.tick, s.tick - s.since.other as i32);
+        for t in 0..8 {
+            q.run(6000, None, 2, &flow::Lead { e: &e, cfg: &cfg, root: &s }).unwrap();
+            q.agree().unwrap();
+            // seen on the way, or not since the first position of all
+            let good = |p: &GPos| {
+                let on = p.tick as i32 - first;
+                on < 0 || p.result != 0 || (p.who as usize == me && ((p.other as i32) < on || p.other as i32 == (since + on).min(40)))
+            };
+            let all = [q.flow.chip.tree().1.to_vec(), q.waves.sea.store().pos.to_vec()];
+            for (half, all) in all.iter().enumerate() {
+                if let Some(p) = all.iter().find(|p| !good(p)) { panic!("{map}, half {half}: not seen for {} ticks by {} at tick {}, the first position {since} at {first}", p.other, p.who, p.tick); }
+                hidden[half] += all.iter().filter(|p| p.other > 0).count();
+            }
+            let r = q.root();
+            let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
+            let old = s;
+            e.step(&mut s, &best);
+            assert!(q.advance_to(&e, &old, &s, &cfg), "{map}, move {t}: the tree was not kept");
+        }
+    }
+    println!("positions with the other fighter out of sight: {hidden:?}");
+    assert!(hidden.iter().all(|n| *n > 1000), "{hidden:?}");
 }
