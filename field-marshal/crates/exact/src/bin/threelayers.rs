@@ -44,8 +44,7 @@ fn main() {
     let number = |n: &str, or: usize| all(n).first().map_or(or, |v| v.parse().unwrap());
     let (secs, threads, then, shows) = (number("--ms", 400) as f64 / 1e3, number("--threads", 1), number("--then", 60), args.iter().any(|a| a == "--show"));
     let record = all("--record").first().map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
-    let read = |end: &str| std::fs::read(format!("{}/columns{end}", args[0])).unwrap();
-    let mut l = Layers::new(&Engine::shipped("columns-21"), &read("-5hp.pack"), &String::from_utf8(read(".habits.json")).unwrap(), &read(".hot"), &read(".onepass"), std::fs::read(format!("{}/columns.pads", args[0])).ok().as_deref(), number("--deep", 6)).unwrap();
+    let mut l = Layers::open(&Engine::shipped("columns-21"), &args[0], "columns", number("--deep", 6)).unwrap();
     let list = std::fs::read_to_string(&args[1]).unwrap();
     let lines: Vec<&str> = list.lines().collect();
     if let Some(forms) = all("--forms").first() {

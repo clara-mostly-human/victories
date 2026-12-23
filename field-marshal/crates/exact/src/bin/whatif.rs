@@ -1,6 +1,7 @@
-//! whatif DIR LIST NET OUT [--lines 400] [--tries 8] [--ticks 24] [--ms 60] [--at-once 4]: what each move really brings. From positions of recorded
+//! whatif DIR LIST NET OUT [--lines 400] [--tries 8] [--ticks 24] [--ms 60] [--at-once 4] [--deep 6] [--ours MS]: what each move really brings. From positions of recorded
 //! games (LIST: name TAB replay TAB tick TAB seat) every move the three layers offer is made once, then both play on with today's network search, `lines` a
 //! tick, their turns drawn by its shares; everything in sight. The other's first turn and the draws are the same for every move of a position.
+//! `--ours`: our side goes on with the three layers instead, the exact solver having MS milliseconds a tick.
 //! A line of json for each position in OUT: `ways` with what the layers say of each, whether it is the turn of the network's own search ("today") or the
 //! one really played, the hp dealt less those taken after 6, 12 and `ticks` ticks, and what the search says of the position 1, 6, 12 and `ticks` ticks later (from -1 to 1), each as the mean of all tries.
 
@@ -20,8 +21,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |n: &str, or: usize| args.windows(2).find(|a| a[0] == n).map_or(or, |a| a[1].parse().unwrap());
     let (lines, tries, ticks, ms) = (number("--lines", 400) as u32, number("--tries", 8), number("--ticks", 24), number("--ms", 60));
-    let read = |end: &str| std::fs::read(format!("{}/columns{end}", args[0])).unwrap();
-    let l = Layers::new(&Engine::shipped("columns-21"), &read("-5hp.pack"), &String::from_utf8(read(".habits.json")).unwrap(), &read(".hot"), &read(".onepass"), None, 6).unwrap();
+    let l = Layers::open(&Engine::shipped("columns-21"), &args[0], "columns", number("--deep", 6)).unwrap();
+    let ours = number("--ours", 0) as f64 / 1e3;
     let net = PvNet::load(std::path::Path::new(&args[2])).expect("cannot read the network");
     let list = std::fs::read_to_string(&args[1]).unwrap();
     let positions: Vec<&str> = list.lines().collect();
@@ -45,6 +46,9 @@ fn main() {
                 search.iterate(&n, lines);
                 worth = search.value();
                 turns = search.root().map(|v| pick(&v.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), 1.0, rng));
+                if ours > 0.0 {
+                    turns[x] = l.turn(&n, x, ours, 1).map_or(RawTurn::IDLE, |p| p.turn);
+                }
             }
             for k in (0..4).filter(|k| marks[*k] == t) {
                 (hp[k], seen[k]) = (sum as f64, if x == 0 { worth } else { -worth } as f64);

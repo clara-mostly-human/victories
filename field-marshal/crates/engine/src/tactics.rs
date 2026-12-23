@@ -29,6 +29,10 @@ pub struct Weighed {
     /// what the exact solver of the next ticks says it gives up, both playing their best, and the turn it means; false: its
     /// time was over, it gives up that much or more. None: not looked at
     pub gives: Option<(f32, RawTurn, bool)>,
+    /// what it gives up against the one best mix of theirs the solver found
+    pub mixed: f32,
+    /// how much worse the solver says it is where we may not dash in the ticks after it, and how much better where they may not dash at all: what a dash has to save
+    pub saves: [f32; 2],
     pub nudge: f32,
     /// what the tactics make of all that (`settle`)
     pub tactics: f32,
@@ -50,7 +54,8 @@ const MARK: f32 = 0.7;
 
 /// Puts the parts together and the best first. The look many ticks ahead goes by how the other really moves; the exact solver knows the one answer that punishes a
 /// way most, and of what that takes `MARK` counts beside it.
-pub fn settle(list: &mut [Weighed]) {
+/// `dash`: what a dash costs us that only it can save us after a way, and what it is worth to us that one of theirs has to save them.
+pub fn settle(list: &mut [Weighed], dash: [f32; 2]) {
     // (a way the solver had no time to finish counts as giving up what the worst finished one does: it must not come out on
     // top because nobody looked)
     let worst = list.iter().filter_map(|w| w.gives.filter(|g| g.2)).map(|g| g.0).reduce(f32::max);
@@ -60,7 +65,7 @@ pub fn settle(list: &mut [Weighed]) {
             (g, Some(worst)) => g.map_or(worst, |g| g.0.max(worst)),
             (_, None) => 0.0,
         };
-        w.tactics = w.deep() - MARK * gives;
+        w.tactics = w.deep() - MARK * gives - w.saves[0].min(dash[0]) + w.saves[1].min(dash[1]);
     }
     list.sort_by(|a, b| b.total().total_cmp(&a.total()).then((a.attack, a.go).cmp(&(b.attack, b.go))));
 }
@@ -91,7 +96,7 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
     let nudges = mode.nudges(c.facts, e, s, x);
     let habit = by_habit(x);
     let ways = o.ways(e, s, x, &replies, &habit, threads);
-    let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, nudge: nudges[w.go], tactics: 0.0 }).collect();
+    let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], tactics: 0.0 }).collect();
     // a setup of ours that is on (of its turns the likeliest)
     if let Some(on) = c.pack.on(s, x) {
         let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
@@ -99,13 +104,13 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
         let out = c.zone_out(e, s, x, 0).get(c.m.place(c.m.tile_at(s.fighters[x].pos))).copied().unwrap_or(0.0);
         let turn = c.pack.turns(on).into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|t| t.1);
         for w in list.iter_mut().filter(|w| turn.is_some_and(|t| (w.go, w.attack) == (go_of(&t), attack_of(&t)))) {
-            let ([ours, theirs], played) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs - out], o.mean_now(e, s, x), &o.paid);
+            let ([ours, theirs], played) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs - out], o.mean_now(e, s, x), &o.paid, o.started_now(e, s, x));
             if played == First::Ours {
                 (w.ours, w.theirs, w.start) = (ours, theirs + out, turn);
             }
         }
     }
-    settle(&mut list);
+    settle(&mut list, [0.0; 2]);
     Some(Turn { mode, list, replies, habit })
 }
 

@@ -6,18 +6,20 @@ use crate::movemap::facts::Facts;
 use crate::movemap::MoveMap;
 use crate::state::State;
 use crate::Engine;
+use std::borrow::Cow;
 
 /// The ticks until the pads come that there are tables for: 0 (they lie there), 2, 4 to `(TICKS - 1) * EVERY`.
 const TICKS: usize = 8;
 const EVERY: usize = 2;
-/// The numbers of the tables to 1 hp.
-const PER_HP: f32 = 5.0;
+/// The numbers of the tables to 1 hp, with both pads and with one, where the map's file of weights doesn't say.
+pub const PER_HP: [f32; 2] = [5.0; 2];
 
 pub struct PadTables {
-    /// by the ticks: what we get by position as in the settled tables, then what they get, both pads there
-    both: Vec<Vec<i8>>,
-    /// the same with the first pad alone, by our tile in the half of the map left of its middle line
-    one: Vec<Vec<i8>>,
+    /// signed bytes: by the ticks what we get by position as in the settled tables, then what they get, both pads there; then the same with the first pad alone,
+    /// by our tile in the half of the map left of its middle line
+    all: Cow<'static, [u8]>,
+    /// how many numbers a table has, with both and with one
+    sizes: [usize; 2],
     /// by place: its number in that half; none: right of it
     left: Vec<Option<u32>>,
     /// by place: its image left to right, and top to bottom
@@ -25,6 +27,7 @@ pub struct PadTables {
     down: Vec<u16>,
     /// the power pads of the map
     pads: [usize; 2],
+    per_hp: [f32; 2],
     n: usize,
     w: usize,
 }
@@ -33,8 +36,8 @@ pub struct PadTables {
 pub type Coming = (usize, usize);
 
 impl PadTables {
-    /// `b`: the tables with both pads, then those with the first alone, a signed byte a number.
-    pub fn read(e: &Engine, m: &MoveMap, b: &[u8]) -> Result<PadTables, String> {
+    /// `b`: the tables with both pads, then those with the first alone, a signed byte a number, so many to 1 hp.
+    pub fn read(e: &Engine, m: &MoveMap, b: Cow<'static, [u8]>, per_hp: [f32; 2]) -> Result<PadTables, String> {
         let (n, w) = (m.tiles.len(), m.n_waits());
         let at = |k: usize| m.tile(m.tiles[k]);
         let far = e.map.center[0] * 2;
@@ -49,9 +52,7 @@ impl PadTables {
         if b.len() != TICKS * (sizes[0] + sizes[1]) {
             return Err(format!("pads: {} bytes", b.len()));
         }
-        let (both, one) = b.split_at(TICKS * sizes[0]);
-        let read = |b: &[u8], size: usize| b.chunks_exact(size).map(|t| t.iter().map(|x| *x as i8).collect()).collect();
-        Ok(PadTables { both: read(both, sizes[0]), one: read(one, sizes[1]), left, across, down, pads: pads.try_into().map_err(|_| "pads: not two")?, n, w })
+        Ok(PadTables { all: b, sizes, left, across, down, pads: pads.try_into().map_err(|_| "pads: not two")?, per_hp, n, w })
     }
 
     /// The power pads that lie there `ahead` ticks from now, or come soon enough after that.
@@ -67,13 +68,17 @@ impl PadTables {
 
     /// What the pads of `coming` add for us and for them. `settled`: the position's number in the settled tables; our place and wait, theirs.
     pub fn at(&self, coming: &[Coming], settled: usize, (a, wa): (usize, usize), (b, wb): (usize, usize)) -> [f32; 2] {
-        let two = |t: &[i8], k: usize| [t[k] as f32 / PER_HP, t[t.len() / 2 + k] as f32 / PER_HP];
+        // (`one`: 0 both pads, 1 one)
+        let two = |one: usize, ticks: usize, k: usize| {
+            let from = one * TICKS * self.sizes[0] + ticks / EVERY * self.sizes[one] + k;
+            [from, from + self.sizes[one] / 2].map(|k| self.all[k] as i8 as f32 / self.per_hp[one])
+        };
         match coming {
-            [(_, x), (_, y)] if x / EVERY == y / EVERY => two(&self.both[x / EVERY], settled),
+            [(_, x), (_, y)] if x / EVERY == y / EVERY => two(0, *x, settled),
             _ => coming.iter().fold([0.0; 2], |s, (pad, ticks)| {
                 let [a, b] = if *pad == 0 { [a, b] } else { [a, b].map(|k| self.down[k] as usize) };
                 let (home, b) = self.left[a].map_or_else(|| (self.left[self.across[a] as usize].unwrap(), self.across[b] as usize), |h| (h, b));
-                let x = two(&self.one[ticks / EVERY], ((home as usize * self.w + wa) * self.w + wb) * self.n + b);
+                let x = two(1, *ticks, ((home as usize * self.w + wa) * self.w + wb) * self.n + b);
                 [s[0] + x[0], s[1] + x[1]]
             }),
         }

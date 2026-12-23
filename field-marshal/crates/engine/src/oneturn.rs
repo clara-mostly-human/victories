@@ -2,9 +2,10 @@
 //! It is gone through once for each of our own weapons that is ready, with that weapon used, and once with none.
 
 use super::hot::Ready;
+use super::icy::Waiting;
 use super::padtables::Coming;
 use super::settled::Mix;
-use super::{answered, caught, first, more, First, OnePass, SEEN};
+use super::{answered, caught, first, more, First, OnePass, Started, SEEN};
 use crate::crossing::{kind, Cell, Crossing, Feet, Places, Target, FADE, NONE};
 use crate::geom::{chebyshev, DIR_VEC, P};
 use crate::habits::{may, ARMED, FAR, FEET, KINDS};
@@ -115,6 +116,8 @@ struct Pass {
     out: Vec<Vec<f32>>,
     /// what the zone costs them by where they are at the last tick (`Crossing::zone_late`)
     late: Vec<f32>,
+    /// by fighter, tile and wait at the last tick: what the frosts take that go off later (`later_frosts`)
+    frozen: [Vec<f32>; 2],
     /// what the dash waits right after one
     dashed: i32,
 }
@@ -211,7 +214,8 @@ impl OnePass<'_> {
         // (what a frost brings on one that has no dash to leave with)
         let powered = more(e, waits(s, x, &kinds).1 > 0);
         let [a, b] = [x, 1 - x].map(|i| self.c.m.place(self.c.m.tile_at(s.fighters[i].pos)));
-        let caught = self.throws(a, b).map_or(0.0, |d| self.caught[0] * caught(wait_of(s, 1 - x), d, us[4] as usize));
+        let them = waits(s, 1 - x, &kinds).0;
+        let caught = self.caught(0, [a, b], [wait_of(s, x), wait_of(s, 1 - x)], [us, them], 0);
         for (k, attack) in kinds.into_iter().enumerate().filter(|k| us[0] == 0 && us[3 + k.0] == 0) {
             let mut n = *s;
             n.fighters[x].cd_attack[attack] = e.rules.attacks[attack].cooldown;
@@ -225,6 +229,12 @@ impl OnePass<'_> {
         }
         let one = |r: &Run| self.run(e, s, r, x, replies, habit, &strikes);
         if threads > 1 { std::thread::scope(|sc| runs.iter().map(|r| sc.spawn(move || one(r))).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().unwrap()).collect()) } else { runs.iter().flat_map(one).collect() }
+    }
+
+    /// Where setups would be started this turn (`started`).
+    pub fn started_now(&self, e: &Engine, s: &State, x: usize) -> Started {
+        let who = [x, 1 - x];
+        self.started(who.map(|i| self.c.m.place(self.c.m.tile_at(s.fighters[i].pos))), who.map(|i| wait_of(s, i)), who.map(|i| waits(s, i, &weapons(e)).1 > 0))
     }
 
     /// Puts the frost on the board of `s` where it hits likeliest, and says how likely that is.
@@ -271,6 +281,7 @@ impl OnePass<'_> {
         let wb = feet.near[feet.waits.iter().position(|w| *w == wait_of(s, 1 - x)).unwrap()];
         let [gun, push, _] = weapons(e).map(|k| *attack == Some(k));
         let more = more(e, waits(s, x, &weapons(e)).1 > 0);
+        let now = self.started_now(e, s, x);
         let out = c.zone_out(e, s, x, 0).get(a).copied().unwrap_or(0.0);
         let leads = self.leads(e, then, x, icy);
         let answers = self.answers(&leads, replies, habit);
@@ -283,7 +294,7 @@ impl OnePass<'_> {
             } else {
                 // (one that slams us is a setup of theirs)
                 let hit = |x: &After, k: usize, by: (f32, bool)| match by {
-                    (hp, true) => { let [g, l] = self.paid.they_start([0.0, hp], self.paid.rest([x.ours, x.theirs], mean)); (g, l + out) }
+                    (hp, true) => { let [g, l] = self.paid.they_start([0.0, hp], self.paid.rest([x.ours, x.theirs], mean), now); (g, l + out) }
                     (hp, false) => (x.ours, x.theirs + hp - x.keeps[k]),
                 };
                 let habit = answered(0.0, plain());
@@ -440,7 +451,24 @@ impl OnePass<'_> {
         };
         let bit = |k: usize| filled.iter().position(|t| *t as usize == c.m.place(c.m.tile_at(e.map.pads[k].pos))).map(|k| 1 << k);
         let coming = self.pads.as_ref().map_or(Vec::new(), |t| t.coming(s, deep).into_iter().map(|x| (x, bit(t.pad(x.0)))).collect());
-        Pass { power, feet, places, with, settled, on, armed, goes, pads, filled, coming, hits: self.hits_on_board(e, s, x, deep), zone, late: c.zone_late(e, s, deep), out: (0..=deep as i32).map(|t| c.zone_out(e, s, x, t)).collect(), dashed: e.rules.dash_cooldown - 1 }
+        let frozen = [0, 1].map(|who| self.later_frosts.map_or(Vec::new(), |dash| self.frozen(e, s, x, &feet, who, deep, dash)));
+        Pass { frozen, power, feet, places, with, settled, on, armed, goes, pads, filled, coming, hits: self.hits_on_board(e, s, x, deep), zone, late: c.zone_late(e, s, deep), out: (0..=deep as i32).map(|t| c.zone_out(e, s, x, t)).collect(), dashed: e.rules.dash_cooldown - 1 }
+    }
+
+    /// What the frosts on the board that go off after tick `deep` take from fighter `who` (0: us) by its tile and wait at that tick, where it leaves as well as it
+    /// can with nobody in the way; a `dash` on the way out costs so many hp. Empty: there are none.
+    fn frozen(&self, e: &Engine, s: &State, x: usize, feet: &Feet, who: usize, deep: usize, dash: f32) -> Vec<f32> {
+        let (c, w, dashed) = (self.c, feet.n(), e.rules.dash_cooldown - 1);
+        let all: Vec<_> = c.frosts(e, s, x, usize::MAX).into_iter().filter(|f| f.0 > deep && f.1 == who).collect();
+        let last = all.iter().map(|f| f.0).max().unwrap_or(deep);
+        let mut now: Vec<f32> = if last == deep { Vec::new() } else { vec![0.0; c.m.tiles.len() * w] };
+        for t in (deep + 1..=last).rev() {
+            for (_, _, tiles, hp) in all.iter().filter(|f| f.0 == t) {
+                tiles.iter().for_each(|a| (0..w).filter(|k| feet.waits[*k].dash != dashed).for_each(|k| now[*a as usize * w + k] += hp.abs()));
+            }
+            now = (0..now.len()).map(|k| c.moves(feet, who, t - 1, k / w, k % w).map(|(go, wait)| now[c.to[go][k / w] as usize * w + wait] + if kind(go) == 2 { dash } else { 0.0 }).fold(f32::MAX, f32::min)).collect();
+        }
+        now
     }
 
     /// The frosts and the shots on the board.
@@ -664,6 +692,9 @@ impl OnePass<'_> {
                 let k = (row + p.feet.near[*wb as usize]) * n + c.mirrored[mirror][*b as usize] as usize;
                 let (mut g, mut l) = self.settled.at(k, &p.settled);
                 g += p.late.get(*b as usize).copied().unwrap_or(0.0);
+                let frozen = [(a, wa), (b, wb)].map(|(tile, wait)| *tile as usize * p.feet.n() + *wait as usize);
+                l += p.frozen[0].get(frozen[0]).copied().unwrap_or(0.0);
+                g += p.frozen[1].get(frozen[1]).copied().unwrap_or(0.0);
                 if let (Some(pads), false) = (&self.pads, coming.is_empty()) {
                     let more = pads.at(&coming, k, (*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize]));
                     (g, l) = (g + more[0], l + more[1]);
@@ -698,6 +729,21 @@ impl OnePass<'_> {
         (self.kept.class[a * n + b] & 1 != 0 && far <= FROST_FAR).then_some(far)
     }
 
+    /// What a frost thrown now brings fighter `side` (0: us) on one that can't leave: the places of the thrower and the other, what their feet wait for, and all
+    /// their waits `t` ticks ago.
+    fn caught(&self, side: usize, at: [usize; 2], feet: [Wait; 2], with: [Waits; 2], t: u8) -> f32 {
+        let Some(apart) = self.throws(at[0], at[1]).filter(|_| self.caught[side] > 0.0) else { return 0.0 };
+        let arms = with.map(|w| [w[3], w[4], w[5]].map(|x| x.saturating_sub(t)));
+        self.caught[side] * match &self.icy {
+            Some(icy) => {
+                let m = self.c.m;
+                let [a, b] = at.map(|i| m.tile(m.tiles[i]));
+                icy.adds(Waiting { feet: feet[0], arms: arms[0] }, Waiting { feet: feet[1], arms: arms[1] }, at[1], [a[0] - b[0], a[1] - b[1]])
+            }
+            None => caught(feet[1], apart, arms[0][1] as usize),
+        }
+    }
+
     /// How often the other takes the answer that is worst for us at tick `t`.
     fn guard_at(&self, t: usize) -> f32 {
         if t < self.plan { self.guard } else { 0.0 }
@@ -718,6 +764,7 @@ impl OnePass<'_> {
         let (n, w, deep) = (c.m.tiles.len(), c.m.n_waits(), p.places[0].len() - 1);
         let ready = p.with.map(|w| [0, 1, 2].map(|i| w.0[3 + i] as usize <= t));
         let guard = self.guard_at(t);
+        let power = p.with.map(|w| w.1 > t as i32);
         let (ours, theirs) = (&p.places[0][t].list, &p.places[1][t].list);
         for (i, (a, wa0)) in ours.iter().enumerate() {
             let (a, wa) = (*a as usize, p.feet.near[*wa0 as usize]);
@@ -727,7 +774,7 @@ impl OnePass<'_> {
                 let feet = [*wa0, *wb].map(|w| p.feet.waits[w as usize]);
                 let (b, wb, k) = (*b as usize, p.feet.near[*wb as usize], i * theirs.len() + j);
                 let here = &mut now.hp[k];
-                let ([g, l], played) = first([on[0][k], on[1][k]], [ours_of(here), theirs_of(here) - out], mean, &self.paid);
+                let ([g, l], played) = first([on[0][k], on[1][k]], [ours_of(here), theirs_of(here) - out], mean, &self.paid, self.started([a, b], feet, power));
                 now.begun[k] = played == First::Ours;
                 if played != First::None {
                     *here = [g, l + out, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -743,7 +790,8 @@ impl OnePass<'_> {
                         let (x, still) = (self.hot.of(side, i, place), &mut here[2 + 3 * side + i]);
                         let late = (t + self.hot.loads[i] as usize).saturating_sub(deep);
                         let late = self.late(i, x, late);
-                        let caught = if i == 2 { self.throws(a, b).map_or(0.0, |d| self.caught[side] * caught(feet[1 - side], d, (p.with[side].0[4] as usize).saturating_sub(t))) } else { 0.0 };
+                        let other = 1 - side;
+                        let caught = if i == 2 { self.caught(side, [[a, b][side], [a, b][other]], [feet[side], feet[other]], [p.with[side].0, p.with[other].0], t as u8) } else { 0.0 };
                         let shot = x.shot().max(caught);
                         let habit = pay[side] * x.used * (shot + late) + (1.0 - x.used) * *still;
                         // (a best answer of theirs can be to use it)

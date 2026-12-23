@@ -695,7 +695,7 @@ impl Crossing<'_> {
 
     /// The frosts on the board that go off within `deep` ticks: when, whom they can hit (0: the seeker `x`), where, and what that
     /// is worth to the seeker.
-    fn frosts(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<(usize, usize, Vec<u16>, f32)> {
+    pub(crate) fn frosts(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<(usize, usize, Vec<u16>, f32)> {
         let all = s.areas().iter().map(|a| {
             let (t, hits) = ((a.explodes_tick - s.tick + 1).max(1) as usize, 1 - a.owner as usize);
             let power = s.fighters[a.owner as usize].power_until >= a.explodes_tick;

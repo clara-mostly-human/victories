@@ -107,7 +107,7 @@ fn main() {
             let none: Vec<Way> = ways.into_iter().filter(|w| w.attack.is_none()).collect();
             let w1 = best(&none);
             let on = [0, 1].map(|x| pack.on(&s, x).map_or(0.0, |on| pack.win(on).net));
-            let ([g, l], played) = first(on, [w1.ours, w1.theirs], o.mean_now(&e, &s, 0), &o.paid);
+            let ([g, l], played) = first(on, [w1.ours, w1.theirs], o.mean_now(&e, &s, 0), &o.paid, o.started_now(&e, &s, 0));
             let pay = power.map(|p| more(&e, p > 0));
             let pay = if played == First::None { pay } else { [0.0; 2] };
             let (g, l) = (g + pay[0] * o.hot.mean(0, (a * n + b) * w + wb), l + pay[1] * o.hot.mean(1, (b * n + a) * w + wa));

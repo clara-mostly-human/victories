@@ -6,6 +6,7 @@
 //! away goes before a prize ten ticks away, and no prize is counted that we could only run for by standing in that danger.
 
 use super::{kind, Crossing, FADE, PER_HP};
+use crate::geom::chebyshev;
 use crate::habits::Odds;
 use crate::movemap::{parallel, Wait, GOS};
 use crate::rules::AttackKind;
@@ -21,11 +22,14 @@ pub mod pushes;
 pub mod settled;
 #[path = "struck.rs"]
 pub mod struck;
+#[path = "icy.rs"]
+pub mod icy;
 #[path = "padtables.rs"]
 pub mod padtables;
 #[path = "hot.rs"]
 pub mod hot;
 use hot::Hot;
+use icy::Icy;
 use oneturn::Kept;
 use padtables::PadTables;
 use settled::Settled;
@@ -76,6 +80,10 @@ pub struct OnePass<'a> {
     pub uses: [f32; 4],
     /// how much of what a frost brings on one that can't leave counts, for ours and for theirs (`caught`)
     pub caught: [f32; 2],
+    /// what a frost brings there by the place and all waits; none: by `caught`
+    pub icy: Option<Icy>,
+    /// the frosts that go off after the last tick gone through count as well, a dash to leave one as so many hp; none: they don't
+    pub later_frosts: Option<f32>,
     /// what we and they get at an average place, for `work_out` (the live turn has it in `settled`)
     pub mean: [f32; 2],
     /// how often the other takes the answer that is worst for us in place of moving by habit (`GUARD`)
@@ -115,12 +123,56 @@ pub struct Paid {
     pub here: f32,
     /// how much of what ours and theirs change against going on comes in truth
     pub share: [f32; 2],
+    /// all of that by the kind of place, in the place of `ours`, `theirs`, `cost` and `after`
+    kinds: Option<&'static Kinds>,
+}
+
+/// What a setup brings by the kind of place it is started at (`Kinds::of`).
+#[derive(Debug)]
+struct Kinds {
+    /// by whose it is and kind: what its owner gets beside the hp won for sure, and what the other gets
+    of: [Vec<[f32; 2]>; 2],
+    /// how much of the hp won for sure comes, up to `slope[2]` of them and past that
+    slope: [[f32; 3]; 2],
+    /// the share of what its owner and the other get at an average place that is still to come
+    after: [[f32; 2]; 2],
+}
+
+/// Where a setup of each side would be started, for `Kinds`: the kind of place, and whether its owner has a power-up.
+pub type Started = [(usize, bool); 2];
+
+/// Not known (for `Paid` without `kinds`).
+pub const AVERAGE: Started = [(0, false); 2];
+
+/// What the hp that one with a power-up gets are more.
+const POWERED: f32 = 1.5;
+
+impl Kinds {
+    /// The kind of place for one whose other is `apart` tiles away with this wait.
+    fn of(apart: i32, other: Wait) -> usize {
+        let band = match apart { 0 => return 70, 1 => 0, 2 => 1, 3..=4 => 2, 5..=6 => 3, 7..=8 => 4, 9..=12 => 5, _ => 6 };
+        let dash = match other.dash.max(other.held) { ..=0 => 0, 1..=3 => 1, 4..=6 => 2, 7..=9 => 3, _ => 4 };
+        10 * band + 2 * dash + (other.held <= 0 && other.step <= 0) as usize
+    }
+
+    fn read(v: &serde_json::Value) -> Result<Kinds, String> {
+        let of: [Vec<[f32; 8]>; 2] = serde_json::from_value(v["of"].clone()).map_err(|e| format!("paid: of: {e}"))?;
+        let get = |k: &str| v[k].clone();
+        Ok(Kinds { of: of.map(|l| l.iter().map(|x| [x[4], x[5]]).collect()), slope: serde_json::from_value(get("slope")).map_err(|e| format!("paid: slope: {e}"))?, after: serde_json::from_value(get("after")).map_err(|e| format!("paid: after: {e}"))? })
+    }
+
+    /// What its owner and the other get where side `q` starts one that wins `net`, with `rest` what each gets after it (the owner first).
+    fn start(&self, q: usize, net: f32, at: Started, rest: [f32; 2]) -> [f32; 2] {
+        let ([base, cost], [low, high, bend]) = (self.of[q][at[q].0], self.slope[q]);
+        let more = |p: bool| if p { POWERED } else { 1.0 };
+        [more(at[q].1) * base + low * net.min(bend) + high * (net - bend).max(0.0) + self.after[q][0] * rest[0], more(at[1 - q].1) * cost + self.after[q][1] * rest[1]]
+    }
 }
 
 impl Default for Paid {
     /// Columns (7,283 setups in 1,674 games with songbird).
     fn default() -> Paid {
-        Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]], here: 0.0, share: [1.0; 2] }
+        Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]], here: 0.0, share: [1.0; 2], kinds: None }
     }
 }
 
@@ -137,8 +189,12 @@ impl Paid {
             let n: Vec<f32> = v.as_array().into_iter().flatten().filter_map(|x| x.as_f64().map(|x| x as f32)).collect();
             n.try_into().map_err(|_| format!("paid: {k}: {N} numbers are needed"))
         }
+        let here = v["here"].as_f64().unwrap_or(0.0) as f32;
+        if let Some(kinds) = v.get("classes") {
+            return Ok(Paid { here, kinds: Some(Box::leak(Box::new(Kinds::read(kinds)?))), ..Paid::default() });
+        }
         let (ours, theirs, cost, after) = (&v["ours"], &v["theirs"], &v["cost"], &v["after"]);
-        Ok(Paid { ours: of(ours, "ours")?, theirs: of(theirs, "theirs")?, cost: of(cost, "cost")?, after: [of(&after[0], "after")?, of(&after[1], "after")?], here: v["here"].as_f64().unwrap_or(0.0) as f32, share: [1.0; 2] })
+        Ok(Paid { ours: of(ours, "ours")?, theirs: of(theirs, "theirs")?, cost: of(cost, "cost")?, after: [of(&after[0], "after")?, of(&after[1], "after")?], here, share: [1.0; 2], kinds: None })
     }
 
     /// What each gets after a setup: from an average place and the one it is played at, which is worth `then` without it.
@@ -147,14 +203,22 @@ impl Paid {
     }
 
     /// What we and they get where ours is started (`on`: what ours and theirs win for sure), `mean`: what each gets at an average place.
-    fn we_start(&self, on: [f32; 2], mean: [f32; 2]) -> [f32; 2] {
+    fn we_start(&self, on: [f32; 2], mean: [f32; 2], at: Started) -> [f32; 2] {
+        if let Some(kinds) = self.kinds {
+            let [g, l] = kinds.start(0, on[0], at, mean);
+            return [g, if on[1] > 0.0 { self.they_start(on, mean, at)[1] } else { l }];
+        }
         let [a, b, c, d] = self.ours;
-        let l = if on[1] > 0.0 { self.they_start(on, mean)[1] } else { self.cost[0] + self.after[0][1] * mean[1] };
+        let l = if on[1] > 0.0 { self.they_start(on, mean, at)[1] } else { self.cost[0] + self.after[0][1] * mean[1] };
         [f32::min(a + b * on[0], c + d * on[0]) + self.after[0][0] * mean[0], l]
     }
 
     /// The same where only theirs is played.
-    pub(crate) fn they_start(&self, on: [f32; 2], mean: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn they_start(&self, on: [f32; 2], mean: [f32; 2], at: Started) -> [f32; 2] {
+        if let Some(kinds) = self.kinds {
+            let [l, g] = kinds.start(1, on[1], at, [mean[1], mean[0]]);
+            return [g, l];
+        }
         [self.cost[1] + self.after[1][0] * mean[0], self.theirs[0] + self.theirs[1] * on[1] + self.after[1][1] * mean[1]]
     }
 }
@@ -169,11 +233,11 @@ pub enum First {
 }
 
 /// `on`: what our setup and theirs win (0: none is on), `then`: what we and they get if both go on, `mean`: what each gets at an average place, for
-/// the game goes on after a setup. What each gets, and whose setup is first.
-pub fn first(on: [f32; 2], then: [f32; 2], mean: [f32; 2], paid: &Paid) -> ([f32; 2], First) {
+/// the game goes on after a setup, `at`: where they would be started. What each gets, and whose setup is first.
+pub fn first(on: [f32; 2], then: [f32; 2], mean: [f32; 2], paid: &Paid, at: Started) -> ([f32; 2], First) {
     let (go_on, mean) = (then[0] - then[1], paid.rest(then, mean));
     let part = |k: usize, v: [f32; 2]| [0, 1].map(|i| then[i] + paid.share[k] * (v[i] - then[i]));
-    let (ours, theirs) = (|| part(0, paid.we_start(on, mean)), || part(1, paid.they_start(on, mean)));
+    let (ours, theirs) = (|| part(0, paid.we_start(on, mean, at)), || part(1, paid.they_start(on, mean, at)));
     let worth = |p: [f32; 2]| p[0] - p[1];
     match on {
         [g, l] if g > 0.0 && l > 0.0 => (ours(), First::Ours),
@@ -192,13 +256,23 @@ pub fn answered(guard: f32, answers: impl Iterator<Item = (f32, f32, f32)>) -> (
 }
 
 impl<'a> OnePass<'a> {
+    /// Where setups started on tiles `a` (ours) and `b` with these waits are for `Paid`, `power`: who has a power-up then.
+    pub fn started(&self, [a, b]: [usize; 2], waits: [Wait; 2], power: [bool; 2]) -> Started {
+        if self.paid.kinds.is_none() {
+            return AVERAGE;
+        }
+        let m = self.c.m;
+        let apart = chebyshev(m.tile(m.tiles[a]), m.tile(m.tiles[b]));
+        [(Kinds::of(apart, waits[1]), power[0]), (Kinds::of(apart, waits[0]), power[1])]
+    }
+
     /// `c` with the weights "weapons, now": the other's move by where we stand before ours and by the weapons that are ready.
     pub fn new(e: &Engine, c: &'a Crossing<'a>, hot: Hot) -> OnePass<'a> {
         let mut s = super::calm(e);
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], caught: [1.0; 2], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], caught: [1.0; 2], icy: None, later_frosts: None, guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {
@@ -335,7 +409,7 @@ impl<'a> OnePass<'a> {
                     let k = a * row + at + b;
                     let (_, g, l, go) = best[b];
                     // (what the weapons bring is no part of what is to come after a setup, so it is no part of the choice either)
-                    let ([g, l], first) = first([on[0][k], on[1][k]], [FADE * g, FADE * l], self.mean, &self.paid);
+                    let ([g, l], first) = first([on[0][k], on[1][k]], [FADE * g, FADE * l], self.mean, &self.paid, AVERAGE);
                     let shots = if first == First::None { [pay[0] * self.hot.mean(0, (a * n + b) * w + wb), pay[1] * self.hot.mean(1, (b * n + a) * w + wa)] } else { [0.0; 2] };
                     out.ours[at + b] = g + shots[0];
                     out.theirs[at + b] = l + shots[1];
@@ -427,7 +501,8 @@ pub fn gun_hits(e: &Engine, c: &Crossing, odds: &Odds, corners: bool) -> Vec<f32
 
 #[cfg(test)]
 mod tests {
-    use super::{answered, first, First, Paid};
+    use super::{answered, first, First, Kinds, Paid, AVERAGE};
+    use crate::movemap::Wait;
 
     /// The position worked by hand in FORM.md, and the counted setups.
     #[test]
@@ -437,7 +512,7 @@ mod tests {
         let m2 = answered(0.1, [(0.75, 4.0, 0.0), (0.25, 4.0, 1.0)].into_iter());
         [(m1.0, 8.1), (m1.1, 3.9), (m2.0, 4.0), (m2.1, 0.325)].into_iter().for_each(|(x, y)| near(x, y));
         let is = |on: [f32; 2], then: [f32; 2], mean: [f32; 2], y: [f32; 2], w: First| {
-            let x = first(on, then, mean, &Paid::default());
+            let x = first(on, then, mean, &Paid::default(), AVERAGE);
             (near(x.0[0], y[0]), near(x.0[1], y[1]));
             assert_eq!(x.1, w);
         };
@@ -450,5 +525,22 @@ mod tests {
         is([0.0, 10.0], then, mean, [2.2 + 21.3, 3.35 + 10.5 + 21.4], First::Theirs);
         is([0.0, 10.0], [20.0, 35.0], mean, [20.0, 35.0], First::None);
         is([13.0, 10.0], [90.0, 0.0], mean, [18.85 + 20.6, 35.25], First::Ours);
+    }
+
+    /// Setups paid by the kind of place: the rule of the Air's columns-8e.json with numbers of our own.
+    #[test]
+    fn paid_by_kind() {
+        let wait = |held: i32, step: i32, dash: i32| Wait { held, step, dash };
+        // next to it, free with its dash: 1; 3 away, locked, dash back in 8: 20 + 6; both on one tile: 70
+        assert_eq!([Kinds::of(1, wait(0, 0, 0)), Kinds::of(3, wait(0, 1, 8)), Kinds::of(0, wait(0, 0, 0)), Kinds::of(13, wait(2, 0, 11))], [1, 26, 70, 68]);
+        let of = |own: f32| (0..71).map(|k| [0.0, 0.0, 0.0, 0.0, own + k as f32, 2.0, 0.0, 0.0]).collect::<Vec<_>>();
+        let v = serde_json::json!({ "here": 0.25, "classes": { "of": [of(10.0), of(20.0)], "slope": [[0.5, 1.0, 12.0], [0.25, 1.0, 12.0]], "after": [[1.0, 0.5], [0.75, 1.0]] } });
+        let paid = Paid::read(&v).unwrap();
+        // ours wins 14 from kind 1, we have a power-up: 1.5 x 11 + 6 + 2 and what is to come, a quarter of it by the place
+        let at = [(1, true), (26, false)];
+        let (worth, played) = first([14.0, 0.0], [8.0, 4.0], [4.0, 4.0], &paid, at);
+        assert_eq!((worth, played), ([24.5 + 5.0, 2.0 + 0.5 * 4.0], First::Ours));
+        // both have one: each what its owner gets
+        assert_eq!(first([14.0, 8.0], [8.0, 4.0], [4.0, 4.0], &paid, at).0, [29.5, 46.0 + 2.0 + 0.75 * 4.0]);
     }
 }

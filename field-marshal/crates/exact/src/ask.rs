@@ -35,6 +35,8 @@ impl Default for Ask<'_> {
 pub struct Risk {
     /// hp it gives up against best play, with its best attack and aim. 0: some best way to play uses it.
     pub gives: f32,
+    /// what it gives up against the one best mix of theirs that was found
+    pub mixed: f32,
     /// against the best mix of theirs that punishes it most. Else the time was over: against the one best mix that was found,
     /// so it really gives up that much or more.
     pub exact: bool,
@@ -181,7 +183,7 @@ fn cell(c: &mut Ctx, s: &State, r: u32, ours: RawTurn, theirs: RawTurn) -> f64 {
 
 fn one(c: &mut Ctx, s: &State, r: u32, v: f64, q: &Class, worst: bool, theirs: &[(RawTurn, f32)]) -> Risk {
     let (g, t) = q.turns[0];
-    let mut out = Risk { gives: g.max(0.0) as f32, exact: false, turn: t, worst: None };
+    let mut out = Risk { gives: g.max(0.0) as f32, mixed: g.max(0.0) as f32, exact: false, turn: t, worst: None };
     let mut least = f64::MAX;
     for (g, t) in &q.turns {
         // (no turn after it can do better than this)

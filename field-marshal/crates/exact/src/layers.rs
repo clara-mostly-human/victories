@@ -3,9 +3,11 @@
 
 use crate::{Answer, Ask, Exact};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{hot::Hot, padtables::PadTables, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
+use victris_engine::crossing::{onepass::{hot::Hot, icy::Icy, padtables::{self, PadTables}, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
 use victris_engine::geom::chebyshev;
+use victris_engine::mapped;
 use victris_engine::movemap::facts::Facts;
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
@@ -19,7 +21,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 9] = ["share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 14] = ["unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -27,6 +29,22 @@ pub struct Layers {
     exact: Exact,
     /// the weights of the other's move this very turn (`habits::Part::All`)
     now: Vec<f32>,
+    /// hp at most for a dash of ours, and of theirs, that has to save its fighter after a way (`tactics::settle`); 0 and 0: not looked at
+    saves: [f32; 2],
+    /// an attack the solver leaves out because it can't matter within its ticks (a frost goes off after them) gives up what the move alone does
+    unlisted: bool,
+}
+
+/// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
+pub struct Judged {
+    pub as_is: Answer,
+    pub without: [Option<Answer>; 2],
+}
+
+/// What every position is worth (`settled`): as they are made, and as `Settled::pack` puts them down.
+pub enum Tables {
+    Plain(Vec<u8>),
+    Packed(&'static [u8]),
 }
 
 /// A turn worked out.
@@ -38,10 +56,36 @@ pub struct Played {
 }
 
 impl Layers {
+    /// The layers from a folder with a map's files, `map` the beginning of their names: MAP-5hp.pack, MAP.habits.json, MAP.hot, MAP.onepass, and MAP.pads and
+    /// MAP.frost.json where they are there (`new` says what each is). The first time MAP.settled is put beside them: the same as MAP.onepass, ready to be looked up in.
+    pub fn open(e: &Engine, folder: &str, map: &str, deep: usize) -> Result<Layers, String> {
+        let path = |end: &str| std::path::PathBuf::from(format!("{folder}/{map}{end}"));
+        let read = |end: &str| std::fs::read(path(end)).map_err(|e| format!("{}: {e}", path(end).display()));
+        let habits = String::from_utf8(read(".habits.json")?).map_err(|e| e.to_string())?;
+        let changed = |end: &str| std::fs::metadata(path(end)).and_then(|m| m.modified()).ok();
+        let settled = changed(".settled").filter(|t| changed(".onepass").is_none_or(|made| made <= *t)).and_then(|_| mapped::file(&path(".settled")).ok());
+        let tables = match settled {
+            Some(b) => Tables::Packed(b),
+            None => Tables::Plain(read(".onepass")?),
+        };
+        let packed = matches!(tables, Tables::Packed(_));
+        let l = Layers::new(e, &read("-5hp.pack")?, &habits, &read(".hot")?, tables, mapped::file(&path(".pads")).ok().map(Into::into), read(".frost.json").ok().as_deref(), deep)?;
+        if !packed && l.o.settled.running() {
+            // (a folder that can't be written to is no reason not to play)
+            let new = path(&format!(".settled.{}", std::process::id()));
+            let put = std::fs::File::create(&new).and_then(|f| l.o.settled.pack(&mut std::io::BufWriter::new(f))).and_then(|_| std::fs::rename(&new, path(".settled")));
+            if put.is_err() {
+                let _ = std::fs::remove_file(&new);
+            }
+        }
+        Ok(l)
+    }
+
     /// `pack`: the setups of the map (`setuppack`), `habits`: the weights of `bin/habits`, with what we and they get at an average place
     /// ("mean"), what a setup played brings and costs ("paid") and where the tables are those for all states of the power-ups what they were made with ("running"), `hot`: what
-    /// gun, push and frost bring (`bin/hot`), `tables`: what every position is worth once every weapon is ready (`settled`; by `bin/onepass`, or the GPU program), `pads`: what the power pads add to that (`padtables`), `deep`: the ticks gone through with the real waits at most.
-    pub fn new(e: &Engine, pack: &[u8], habits: &str, hot: &[u8], tables: &[u8], pads: Option<&[u8]>, deep: usize) -> Result<Layers, String> {
+    /// gun, push and frost bring (`bin/hot`), `tables`: what every position is worth once every weapon is ready (`settled`; by `bin/onepass`, or the GPU program), `pads`: what the power pads add to that (`padtables`), `icy`: the formula for a frost on someone who can't leave (`icy`), `deep`: the ticks gone through with the real waits at most.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(e: &Engine, pack: &[u8], habits: &str, hot: &[u8], tables: Tables, pads: Option<Cow<'static, [u8]>>, icy: Option<&[u8]>, deep: usize) -> Result<Layers, String> {
         let e: &'static Engine = Box::leak(Box::new(e.clone()));
         let habits: Value = serde_json::from_str(habits).map_err(|e| e.to_string())?;
         let weights = |k: &str| -> Result<Vec<f32>, String> { serde_json::from_value(habits["weights"][k].clone()).map_err(|e| format!("{k}: {e}")) };
@@ -54,11 +98,17 @@ impl Layers {
         o.paid = habits.get("paid").map(Paid::read).transpose()?.unwrap_or_default();
         let mean = serde_json::from_value(habits["mean"].clone()).map_err(|e| format!("mean: {e}"))?;
         let running = habits.get("running").map(Running::read).transpose()?;
-        o.settled = Settled::read(tables, c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits(), mean, running)?;
-        o.pads = pads.map(|b| PadTables::read(e, c.m, b)).transpose()?;
+        let places = c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits();
+        o.settled = match tables {
+            Tables::Plain(b) => Settled::read(&b, places, mean, running)?,
+            Tables::Packed(b) => Settled::packed(b, places, mean, running.ok_or("the packed tables are those for all power-ups")?)?,
+        };
+        let per_hp = habits.get("pads per hp").map(|v| serde_json::from_value(v.clone())).transpose().map_err(|e| format!("pads per hp: {e}"))?.unwrap_or(padtables::PER_HP);
+        o.pads = pads.map(|b| PadTables::read(e, c.m, b, per_hp)).transpose()?;
+        o.icy = icy.map(|b| Icy::read(c.m, b)).transpose()?;
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")? };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, saves: [0.0; 2], unlisted: true };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -76,12 +126,17 @@ impl Layers {
         let o = &mut self.o;
         match k {
             "caught" => o.caught = [v[0], v[1]],
+            "icy" => o.icy = o.icy.take().filter(|_| v[0] != 0.0),
+            "pads" => o.pads = o.pads.take().filter(|_| v[0] != 0.0),
             "here" => o.paid.here = v[0],
             "share" => o.paid.share = [v[0], v[1]],
             "guard" => o.guard = v[0],
             "plan" => o.plan = v[0] as usize,
             "answer" => o.answer = [v[0], v[1]],
             "struck" => o.strikes_ahead = v[0] != 0.0,
+            "blast" => o.later_frosts = Some(v[0]).filter(|x| *x >= 0.0),
+            "unlisted" => self.unlisted = v[0] != 0.0,
+            "saves" => self.saves = [v[0], v[1]],
             "deep" => o.deep = v[0] as usize,
             "uses" => o.uses = [v[0], v[1], v[2], v[3]],
             _ => panic!("no switch {k}"),
@@ -99,15 +154,23 @@ impl Layers {
     }
 
     /// What the exact solver says, and the milliseconds it took.
-    pub fn judge(&self, s: &State, x: usize, secs: f64, threads: usize) -> (Option<Answer>, f64) {
+    pub fn judge(&self, s: &State, x: usize, secs: f64, threads: usize) -> (Option<Judged>, f64) {
         let t0 = Instant::now();
-        let ask = |ticks: u32| self.exact.ask(s, x, &Ask { ticks, secs: secs - t0.elapsed().as_secs_f64(), threads, attacks: true, ..Default::default() });
-        let mut found = ask(EXACT);
+        let ask = |s: &State, ticks: u32| self.exact.ask(s, x, &Ask { ticks, secs: secs - t0.elapsed().as_secs_f64(), threads, attacks: true, ..Default::default() });
+        let (mut found, mut deep) = (ask(s, EXACT), EXACT);
         if let Some(ticks) = self.frost(s, x).filter(|t| *t > EXACT) {
             // (only when it got through in time)
             let whole = |a: &Answer| a.attacks.iter().flatten().flatten().all(|r| r.exact);
-            found = ask(ticks).filter(whole).or(found);
+            if let Some(more) = ask(s, ticks).filter(whole) {
+                (found, deep) = (Some(more), ticks);
+            }
         }
+        let without = [x, 1 - x].map(|i| {
+            let mut n = *s;
+            n.fighters[i].cd_dash = n.fighters[i].cd_dash.max(deep as i32 + 1);
+            (self.saves != [0.0; 2] && found.is_some() && n.fighters[i].cd_dash != s.fighters[i].cd_dash).then(|| ask(&n, deep)).flatten()
+        });
+        let found = found.map(|as_is| Judged { as_is, without });
         (found, t0.elapsed().as_secs_f64() * 1e3)
     }
 
@@ -118,10 +181,20 @@ impl Layers {
     }
 
     /// Both together.
-    pub fn join(&self, s: &State, x: usize, mut found: Turn, exact: Option<&Answer>, ms: [f64; 2]) -> Played {
-        if let Some(a) = exact {
-            found.list.iter_mut().for_each(|w| w.gives = a.attacks[w.go][w.attack.map_or(0, |a| a + 1)].map(|r| (r.gives, r.turn, r.exact)));
-            settle(&mut found.list);
+    pub fn join(&self, s: &State, x: usize, mut found: Turn, exact: Option<&Judged>, ms: [f64; 2]) -> Played {
+        if let Some(all) = exact {
+            let a = &all.as_is;
+            for w in found.list.iter_mut() {
+                let of = |a: &Answer| a.attacks[w.go][w.attack.map_or(0, |a| a + 1)].or(a.attacks[w.go][0].filter(|_| self.unlisted));
+                let risk = of(a);
+                // (what the position itself is worth less without the dash counts too: some way has to pay it)
+                let then = all.without.each_ref().map(|b| Some(b.as_ref()?.worth - of(b.as_ref()?)?.gives));
+                if let Some(now) = risk.map(|r| a.worth - r.gives) {
+                    w.saves = [then[0].map_or(0.0, |x| now - x), then[1].map_or(0.0, |x| x - now)].map(|x| x.max(0.0));
+                }
+                (w.gives, w.mixed) = (risk.map(|r| (r.gives, r.turn, r.exact)), risk.map_or(0.0, |r| r.mixed));
+            }
+            settle(&mut found.list, self.saves);
         }
         let turn = played(&self.o, self.e, s, x, &found.list[0], &found.replies);
         Played { turn, found, ms }
@@ -145,7 +218,7 @@ impl Layers {
         let usual = self.o.usual(self.e, s, x);
         let ways: Vec<Value> = p.found.list.iter().map(|w| {
             json!({ "go": go_name(w.go), "attack": name(w.attack), "total": round(w.total()), "tactics": round(w.tactics), "nudge": round(w.nudge), "ours": round(w.ours), "theirs": round(w.theirs),
-                "gives": w.gives.map(|g| round(g.0)), "gives exactly": w.gives.map(|g| g.2), "start": w.start.is_some(),
+                "gives": w.gives.map(|g| round(g.0)), "mixed": round(w.mixed), "saves": w.saves.map(round), "gives exactly": w.gives.map(|g| g.2), "start": w.start.is_some(),
                 "usual": (usual[w.go] * 1e4).round() / 1e4, "habit": p.found.habit.iter().find(|q| q.0 == w.go).map(|q| (q.1 * 1e4).round() / 1e4) })
         }).collect();
         json!({ "tick": s.tick, "seat": x, "us": side(x), "them": side(1 - x), "mode": format!("{:?}", p.found.mode), "ways": ways,

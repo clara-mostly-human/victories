@@ -9,6 +9,7 @@ use crate::setupbook::{waits, weapons};
 use crate::state::State;
 use crate::Engine;
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// The power-ups looked at: 0, 10 to 50 ticks.
 const BLOCKS: usize = 6;
@@ -75,9 +76,9 @@ pub struct Mix {
 pub struct Settled {
     tables: usize,
     /// by position, then by table: what we get and what they get
-    hp: Vec<[u16; 2]>,
+    hp: Cow<'static, [[u16; 2]]>,
     /// by position, a bit a table: whether we start a setup
-    begun: Vec<u16>,
+    begun: Cow<'static, [u16]>,
     /// none: the one table for all states
     running: Option<Running>,
     mean: [f32; 2],
@@ -104,7 +105,29 @@ impl Settled {
             hp.extend(h);
             begun.extend(b);
         }
-        Ok(Settled { tables, hp, begun, running, mean })
+        Ok(Settled { tables, hp: hp.into(), begun: begun.into(), running, mean })
+    }
+
+    /// The tables for all power-ups as `pack` put them down, looked up where they are.
+    pub fn packed(all: &'static [u8], n: usize, mean: [f32; 2], running: Running) -> Result<Settled, String> {
+        if cfg!(target_endian = "big") || all.len() != n * (4 * TABLES + 2) {
+            return Err(format!("{} bytes for {n} positions with {TABLES} tables", all.len()));
+        }
+        let (hp, begun) = all.split_at(n * 4 * TABLES);
+        let (a, hp, _) = unsafe { hp.align_to::<[u16; 2]>() };
+        let (b, begun, _) = unsafe { begun.align_to::<u16>() };
+        if !a.is_empty() || !b.is_empty() {
+            return Err("the tables are not at an even place in memory".into());
+        }
+        Ok(Settled { tables: TABLES, hp: hp.into(), begun: begun.into(), running: Some(running), mean })
+    }
+
+    /// Puts the tables down for `packed`.
+    pub fn pack(&self, to: &mut impl std::io::Write) -> std::io::Result<()> {
+        for part in self.hp.chunks(1 << 16) {
+            to.write_all(&part.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
+        self.begun.chunks(1 << 16).try_for_each(|part| to.write_all(&part.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
     }
 
     /// Whether the power-ups are in the tables.
@@ -183,5 +206,10 @@ mod tests {
         assert_eq!((s.mean([0, 0]), s.mean([5, 0]), s.mean([10, 10]), s.mean([5, 5])), ([1.0, 2.0], [2.0, 3.0], [7.0, 8.0], [4.0, 5.0]));
         assert!(s.begins(1, &s.mix([10, 0])) && s.begins(0, &s.mix([0, 0])) && s.begins(2, &s.mix([0, 10])) && s.begins(1, &s.mix([10, 30])));
         assert!(Settled::read(&all, n, [0.0; 2], None).is_err());
+        // (the same from the file of all of them)
+        let mut packed = Vec::new();
+        s.pack(&mut packed).unwrap();
+        let p = Settled::packed(Box::leak(packed.into_boxed_slice()), n, [1.0, 2.0], Running { mean, add }).unwrap();
+        assert!((0..n).all(|k| [[0, 0], [15, 0], [5, 30]].iter().all(|l| p.at(k, &p.mix(*l)) == s.at(k, &s.mix(*l)) && p.begins(k, &p.mix(*l)) == s.begins(k, &s.mix(*l)))));
     }
 }

@@ -17,6 +17,7 @@ pub mod goalmodel;
 pub mod habits;
 pub mod hash;
 pub mod map;
+pub mod mapped;
 pub mod mcts;
 pub mod models;
 pub mod modes;
