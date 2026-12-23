@@ -848,5 +848,93 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     }
     s.result = check_end(rules, s, tick);
     s.tick += 1;
+    if let Some(from) = s.fighters.get(s.since.who as usize).map(|f| f.pos) {
+        let other = s.fighters[1 - s.since.who as usize];
+        s.since.look(rules, map, s.tick, from, other.alive.then_some(other.pos));
+    }
     rec.sum
+}
+
+/// What a fighter does with its feet in a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Go {
+    Stay,
+    Step(u8),
+    Dash(u8),
+}
+
+/// Where both stand after the dashes and steps of a tick (phases 2 and 3 of `step`), before any
+/// push. `enter` is told every tile a dash enters.
+pub fn walked(rules: &Rules, map: &MapData, mut pos: [P; 2], go: &[Go; 2], mut enter: impl FnMut(usize, P)) -> [P; 2] {
+    let dash = |i: usize| match go[i] {
+        Go::Dash(d) => Some(d),
+        _ => None,
+    };
+    let mut active = [dash(0).is_some(), dash(1).is_some()];
+    let mut k = 0;
+    while k < rules.dash_distance && (active[0] || active[1]) {
+        let mut to: [Option<P>; 2] = [None, None];
+        for i in 0..2 {
+            if active[i] {
+                let dir = dash(i).unwrap();
+                if map.step_blocked(pos[i], dir) {
+                    active[i] = false;
+                } else {
+                    to[i] = Some(add(pos[i], DIR_VEC[dir as usize]));
+                }
+            }
+        }
+        let ok = resolve_simultaneous(&to, &pos);
+        for i in 0..2 {
+            if let Some(dest) = to[i] {
+                if ok[i] {
+                    pos[i] = dest;
+                    enter(i, dest);
+                } else {
+                    active[i] = false;
+                }
+            }
+        }
+        k += 1;
+    }
+    let step = |i: usize| match go[i] {
+        Go::Step(d) if !map.step_blocked(pos[i], d) => Some(add(pos[i], DIR_VEC[d as usize])),
+        _ => None,
+    };
+    let to = [step(0), step(1)];
+    if to[0].is_some() || to[1].is_some() {
+        let ok = resolve_simultaneous(&to, &pos);
+        for i in 0..2 {
+            if ok[i] {
+                pos[i] = to[i].unwrap();
+            }
+        }
+    }
+    pos
+}
+
+/// The shot of `attack` fired this tick from `from` along `dir` (None: it fires none).
+pub fn fired(rules: &Rules, attack: usize, from: P, dir: P) -> Option<Projectile> {
+    let AttackKind::Projectile { range, speed, bounces } = rules.attacks[attack].kind else { return None };
+    Some(Projectile {
+        origin: from,
+        target: add(from, dir),
+        max_travel: range.map_or(UNLIMITED_TRAVEL as i32, |r| r * SUB as i32),
+        pos: from,
+        exact_pos: [from[0] * SUB as i32, from[1] * SUB as i32],
+        speed,
+        bounces_left: bounces,
+        ..EMPTY_PROJECTILE
+    })
+}
+
+/// `p` flies one tick with nobody in its way; `out`: the open tiles it crosses. False: its
+/// flight ended.
+pub fn fly_on(map: &MapData, p: &mut Projectile, out: &mut Vec<P>) -> bool {
+    out.clear();
+    let f = advance_projectile(map, p, &mut ShotBuf::new(), |t| {
+        out.push(t);
+        false
+    });
+    matches!(f, Flight::Flying | Flight::Bounce(_))
 }

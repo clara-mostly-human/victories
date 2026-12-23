@@ -26,7 +26,10 @@ pub struct Machine {
 fn sysctl_raw(name: &str, buf: *mut libc::c_void, len: usize) -> bool {
     let Ok(c) = std::ffi::CString::new(name) else { return false };
     let mut l = len;
-    unsafe { libc::sysctlbyname(c.as_ptr(), buf, &mut l, std::ptr::null_mut(), 0) == 0 && l == len }
+    #[cfg(target_os = "macos")]
+    { unsafe { libc::sysctlbyname(c.as_ptr(), buf, &mut l, std::ptr::null_mut(), 0) == 0 && l == len } }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (c, buf, &mut l); false }
 }
 
 #[cfg(target_os = "macos")]

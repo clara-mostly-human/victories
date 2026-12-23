@@ -1,0 +1,93 @@
+//! Searches whose trees are in a forest against the same searches in `pvsearch`: over drawn games, with one line at a time in a tree the
+//! same turns must get the same lines, also after lead shots and after the tree has moved on with the game. (Not to the line: the chip keeps
+//! the network's numbers in half precision, and turns as good as each other then share the lines otherwise. The yardstick is `pvsearch`
+//! itself with every weight of the network off by up to a part in two thousand, which is what half precision does to a number.)
+
+use std::sync::Arc;
+use victris_engine::pvnet::{turns_full, PvNet};
+use victris_engine::pvsearch::{on_ground, PvConfig, Rng, Search, Tree};
+use victris_engine::state::Since;
+use victris_engine::{Engine, RawTurn, State};
+use victris_forest::forest::{alone, How};
+use victris_forest::Tables;
+
+fn net_of(map: &str) -> PvNet {
+    let mut n = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened();
+    n.one_ages();
+    n
+}
+/// The settings of the training games.
+fn config(map: &str) -> PvConfig {
+    let wide = map != "arena-21";
+    PvConfig { even_root: 0.25, lead_at: 256, lanes: [true; 2], odds: [if wide { 2 } else { 0 }; 2], corner: [if wide { 3 } else { 0 }; 2], reach: true, whole: true, ..PvConfig::default() }
+}
+/// Both fighters' turns with their lines.
+type Root = [Vec<(RawTurn, u32, f32)>; 2];
+/// The part of the lines that went to other turns, by fighter. (Turns of the same share may stand in either order, and which lead shots there are
+/// hangs on where the lines went.)
+fn apart(a: &Root, b: &Root) -> f32 {
+    let mut worst = 0f32;
+    for x in 0..2 {
+        let part = |l: &[(RawTurn, u32, f32)], t: &RawTurn| l.iter().filter(|a| a.0 == *t).map(|a| a.1).sum::<u32>() as f32 / l.iter().map(|a| a.1).sum::<u32>().max(1) as f32;
+        worst = worst.max(a[x].iter().map(|t| (part(&a[x], &t.0) - part(&b[x], &t.0)).max(0.0)).sum::<f32>());
+    }
+    worst
+}
+
+fn as_one_by_one(map: &str) {
+    let (e, net) = (Engine::shipped(map), Arc::new(net_of(map)));
+    let cfg = config(map);
+    let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most: 1, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
+    let f = alone(how, Tables::new(&e, true).unwrap(), &net, cfg.c, cfg.fpu, cfg.even);
+    let (mut same, mut all, mut worst, mut sum, mut kept, mut yard) = (0, 0, 0f32, 0f32, 0, 0f32);
+    let mut rng = Rng::new(3);
+    let mut near = net.widened();
+    near.w.iter_mut().for_each(|w| *w *= 1.0 + (rng.unit() as f32 - 0.5) / 1024.0);
+    let near = near.widened();
+    for g in 0..6 {
+        let mut s: State = e.new_match(g);
+        if g % 3 > 0 { s.since = Since::new(g as usize % 2); }
+        let (mut buf, mut trees, mut last): (Vec<RawTurn>, [Option<Tree>; 3], State) = (Vec::new(), [None, None, None], s);
+        for t in 0..40 {
+            if s.result.is_some() { break; }
+            // (every tenth tick is searched, and the one after it with the tree kept)
+            if t % 10 < 2 {
+                let now = |kept: Option<Tree>, how: usize| {
+                    on_ground(if how == 1 { Some(f.ground(g as usize)) } else { None });
+                    let mut a = Search::new(&e, if how == 2 { &near } else { &net }, cfg);
+                    a.ahead = 900;
+                    let moved = kept.is_some_and(|t| { a.start_from(t); a.advance_to(&last, &s) });
+                    a.iterate(&s, 900);
+                    on_ground(None);
+                    (moved, a.root(), a.value(), a.visits(), a.into_tree())
+                };
+                let [a, b, c] = [0, 1, 2].map(|how| now(trees[how].take(), how));
+                assert!(a.0 == b.0 && a.0 == (t % 10 == 1), "{map} game {g} tick {t}: only one tree went on");
+                kept += a.0 as u32;
+                let (d, y) = (apart(&a.1, &b.1), apart(&a.1, &c.1));
+                (all, same) = (all + 1, same + (d == 0.0) as u32);
+                (worst, sum, yard) = (worst.max(d), sum + d, yard + y);
+                if std::env::var("SAY").is_ok() { println!("{map} game {g} tick {t}: lines {} {}, value {:.4} {:.4}, apart {d:.4}, yardstick {y:.4}", a.3, b.3, a.2, b.2); }
+                assert!((a.2 - b.2).abs() < 0.05, "{map} game {g} tick {t}: value {} v {}", a.2, b.2);
+                last = s;
+                let pair = [0, 1].map(|x| a.1[x].iter().max_by_key(|a| a.1).unwrap().0);
+                if t % 10 == 0 { trees = [Some(a.4), Some(b.4), Some(c.4)]; }
+                e.step(&mut s, &pair);
+                continue;
+            }
+            let pair = [0, 1].map(|x| { turns_full(&e, &s, x, &[None; 3], 0, &mut buf); buf[rng.below(buf.len())] });
+            e.step(&mut s, &pair);
+        }
+    }
+    f.close();
+    println!("{map}: {all} searches, {same} the very same, apart by {:.4} of their lines in the middle, {worst:.4} at worst; the yardstick {:.4}; {kept} went on from a kept tree; {:?} bytes", sum / all as f32, yard / all as f32, f.used());
+    assert!(kept > 5 && sum < 1.5 * yard + 0.01 * all as f32);
+    assert_eq!(f.used()[0], 0, "some of the store was never given back");
+}
+
+#[test]
+fn trees_grow_on_columns_as_in_pvsearch() { as_one_by_one("columns-21"); }
+#[test]
+fn trees_grow_on_pillars_as_in_pvsearch() { as_one_by_one("pillars-21"); }
+#[test]
+fn trees_grow_on_arena_as_in_pvsearch() { as_one_by_one("arena-21"); }

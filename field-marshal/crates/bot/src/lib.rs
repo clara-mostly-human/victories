@@ -5,6 +5,17 @@
 
 pub mod arena;
 pub mod fleet_hook;
+pub mod family;
+pub mod flight;
+pub mod gpu;
 pub mod policy;
 pub mod session;
+pub mod situation;
+pub mod laidon;
+pub mod narrow;
+pub mod shotmask;
+pub mod worked;
+pub mod solved;
+pub mod store;
 pub mod tracker;
+pub mod window;

@@ -570,7 +570,7 @@ fn stretch(e: &Engine, seed: i64, x: usize, states: &[State], evs: &[Vec<Event>]
         } else if let Some(name) = trace {
             println!("  {name:<10} t{:>3} no learned search this tick ({})", s.tick, d.note);
         }
-        if book.tree_pv_ponder > 0 && d.note == "pv" {
+        if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
             pv_ponder(&tracker, book, book.tree_pv_ponder, None);
         }
         prev = Some(turns[k][x]);

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use victris_engine::geom::{add, chebyshev, DIR_VEC, P};
 use victris_engine::observe::{as_tile, can_see, View};
 use victris_engine::rules::AttackKind;
-use victris_engine::state::{Area, FState, Pad, Projectile, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
+use victris_engine::state::{Area, FState, Pad, Projectile, Since, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
 use victris_engine::step::UNLIMITED_TRAVEL;
 use victris_engine::turn::RawTurn;
 use victris_engine::{shipped, Engine, MapData, Rules};
@@ -86,6 +86,7 @@ impl TrackStats {
     }
 }
 
+#[derive(Clone)]
 pub struct Tracker {
     pub engine: Engine,
     /// our fighter index (0 or 1)
@@ -110,6 +111,24 @@ pub struct Tracker {
     /// its gun as fired. Playbook `track_shot_origin` (off by default), or `VICTRIS_SHOT_FIX`
     /// in the environment for the measuring tools.
     pub shot_origin: bool,
+    /// An opponent that steps into view and fires in the same tick: we are told of its attack, but its shot (or blast)
+    /// can lie on a tile we don't see, behind a pillar. Without this only what lies in view is taken over, and the hit
+    /// comes as a surprise. Playbook `track_heard_shot` (off by default).
+    pub heard_shot: bool,
+    /// Works out what the opponent did out of our sight from what is shown afterwards
+    /// (`work_out`): its weapons' and its step's timers, and the pads it took. For a bot that
+    /// looks positions up, which has to have them right. Playbook `track_unseen` (off by default).
+    pub unseen_deeds: bool,
+    /// What an opponent out of sight can have taken: a pad we see empty and did not take was its doing, and tells what
+    /// it got; every guess of the search carries its own hp and pads (`policy::pv_guess_decide`). Without it a hidden
+    /// opponent has the hp it was last seen with, whatever pad it walks onto. With `unseen_deeds`. Playbook `track_healing`.
+    pub healing: bool,
+    /// (`healing`) the damage of ours it was told to have taken this tick
+    pub told_hurt: i32,
+    /// (`unseen_deeds`) the opponent's hp when last seen (full until it has been), less the damage we were told of since
+    known_hp: i32,
+    /// (`unseen_deeds`) it came into view this tick and nothing shows whether by a step of its own
+    maybe_stepped: bool,
     pub stats: TrackStats,
     /// which parts of the prediction were wrong at the last mismatch, for the log
     pub last_mismatch: Option<String>,
@@ -224,7 +243,7 @@ impl Tracker {
         if !(1..=2).contains(&id) {
             return Err(format!("hello: bot_id {id} is not 1 or 2"));
         }
-        let n = (engine.map.w * engine.map.h) as usize;
+        let (n, full_hp) = ((engine.map.w * engine.map.h) as usize, engine.rules.max_hp);
         Ok(Tracker {
             engine,
             me: (id - 1) as usize,
@@ -237,6 +256,12 @@ impl Tracker {
             possible: vec![false; n],
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
+            heard_shot: false,
+            unseen_deeds: false,
+            healing: false,
+            told_hurt: 0,
+            known_hp: full_hp,
+            maybe_stepped: false,
             stats: TrackStats::default(),
             last_mismatch: None,
             dealt: [0, 0],
@@ -251,7 +276,7 @@ impl Tracker {
 
     /// A tracker for a match run in-process (the arena), where the engine is already built.
     pub fn for_engine(engine: Engine, me: usize, seed: i64) -> Tracker {
-        let n = (engine.map.w * engine.map.h) as usize;
+        let (n, full_hp) = ((engine.map.w * engine.map.h) as usize, engine.rules.max_hp);
         Tracker {
             engine,
             me,
@@ -264,6 +289,12 @@ impl Tracker {
             possible: vec![false; n],
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
+            heard_shot: false,
+            unseen_deeds: false,
+            healing: false,
+            told_hurt: 0,
+            known_hp: full_hp,
+            maybe_stepped: false,
             stats: TrackStats::default(),
             last_mismatch: None,
             dealt: [0, 0],
@@ -349,7 +380,17 @@ impl Tracker {
     /// Takes in the observation for a tick. `my_prev` is the turn we sent for the previous
     /// tick, `events` the observation's event list. Returns how well it was predicted.
     pub fn observe(&mut self, view: &View, events: &[Value], my_prev: Option<RawTurn>) -> Sync {
+        let before = (self.belief, self.enemy_visible, self.enemy_last_seen);
         let sync = self.observe_inner(view, events, my_prev);
+        if self.unseen_deeds {
+            self.work_out(view, events, before);
+        }
+        // when it last saw the other and each pad, for the network's inputs
+        let mut since = before.0.map_or(Since::new(self.me), |b| b.since);
+        since.look(&self.engine.rules, &self.engine.map, view.tick, view.me.pos, view.enemy.as_ref().map(|x| x.pos));
+        if let Some(b) = self.belief.as_mut() {
+            b.since = Since { who: self.me as u8, ..since };
+        }
         self.stats.count(&sync);
         let their_id = self.enemy_id();
         self.enemy_dashes += events
@@ -560,7 +601,19 @@ impl Tracker {
             // The opponent came into view. Where it was is a guess, so take what is visible
             // from the observation and assume its step is ready.
             let mut s = prev;
-            self.engine.step(&mut s, &turns(RawTurn::IDLE));
+            let mut theirs = RawTurn::IDLE;
+            if let (true, Some(x), Some((a, _))) = (self.heard_shot, &view.enemy, attack) {
+                // it fired from the tile it is on (or was pushed off since): its shot flies on in the belief, seen or not
+                let from = events.iter().filter(|e| e.get("kind").and_then(Value::as_str) == Some("projectile_spawn"));
+                let from = from.filter(|e| e.get("owner").and_then(Value::as_i64) == Some(self.enemy_id())).find_map(|e| as_tile(e.get("pos")));
+                let o = &mut s.fighters[1 - me];
+                o.pos = from.unwrap_or(x.pos);
+                (o.alive, o.state) = (true, FState::Idle);
+                o.cd_attack[a as usize] = 0;
+                o.power_until = x.power_ticks_left.map(|l| view.tick + l - 1).unwrap_or(NO_BUFF);
+                theirs = with_attack(RawTurn::IDLE);
+            }
+            self.engine.step(&mut s, &turns(theirs));
             self.overlay(&mut s, view);
             let o = &mut s.fighters[1 - me];
             o.cd_move = 0;
@@ -610,6 +663,172 @@ impl Tracker {
         } else {
             Sync::UnseenCorrected
         }
+    }
+
+    /// `unseen_deeds`: `before` is what was believed a tick ago, whether the opponent was in
+    /// sight then, and when and where it last was.
+    fn work_out(&mut self, view: &View, events: &[Value], before: (Option<State>, bool, Option<(i32, P)>)) {
+        self.maybe_stepped = false;
+        let (Some(mut s), me) = (self.belief, self.me) else { return };
+        let mut maybe_stepped = false;
+        let (e, enemy_no) = (&self.engine, (2 - me) as u8);
+        // Out of sight it is moved on by a guess of its turns. A pad that only the guess has taken
+        // is still there: what it took shows when it is seen again (below).
+        // (`healing`: from the very tick it goes out of sight on, else the pad was gone and what it gave was too)
+        if let (Some(was), true) = (before.0, !before.1 || self.healing && view.enemy.is_none()) {
+            for (i, d) in e.map.pads.iter().enumerate() {
+                if !was.pads[i].available || s.pads[i].available || d.pos == s.fighters[me].pos || view.pickups.iter().any(|p| p.id as usize == i + 1 && p.ready_in > 0) {
+                    continue;
+                }
+                s.pads[i] = was.pads[i];
+                if view.enemy.is_none() {
+                    let o = &mut s.fighters[1 - me];
+                    match d.kind {
+                        victris_engine::map::PadKind::Health => o.hp = o.hp.min(was.fighters[1 - me].hp),
+                        victris_engine::map::PadKind::Power => o.power_until = was.fighters[1 - me].power_until,
+                    }
+                }
+            }
+        }
+        // Its hp too: what it had when last seen, less every hit of ours (we are told of each).
+        let of = |v: &Value, key: &str| v.get(key).and_then(Value::as_i64) == Some(enemy_no as i64);
+        let hurt: i64 = events.iter().filter(|v| of(v, "target") || v.get("kind").and_then(Value::as_str) == Some("collision")).filter_map(|v| v.get("damage").and_then(Value::as_i64)).sum();
+        if let (Some(was), true) = (before.0, before.1) {
+            self.known_hp = was.fighters[1 - me].hp;
+        }
+        self.known_hp -= hurt as i32;
+        self.told_hurt = hurt as i32;
+        // A pad that was there as far as we knew, now seen empty, and we did not take it: it did, and we see how long ago.
+        let mut powered = None;
+        if let (true, Some(was), None, Some(pr)) = (self.healing, before.0, &view.enemy, e.rules.pickups.as_ref()) {
+            for p in view.pickups.iter().filter(|p| p.ready_in > 0 && was.pads[(p.id - 1) as usize].available) {
+                let ours = events.iter().any(|v| {
+                    v.get("kind").and_then(Value::as_str) == Some("pickup") && v.get("pad").and_then(Value::as_i64) == Some(p.id as i64) && v.get("fighter").and_then(Value::as_i64) != Some(enemy_no as i64)
+                });
+                if ours {
+                    continue;
+                }
+                match p.kind {
+                    victris_engine::map::PadKind::Health => {
+                        if let Some(h) = pr.health {
+                            self.known_hp = (self.known_hp + h.amount).min(e.rules.max_hp);
+                        }
+                    }
+                    victris_engine::map::PadKind::Power => {
+                        if let Some(q) = pr.power {
+                            let left = q.duration - (q.respawn - p.ready_in as i32);
+                            powered = (left > 0).then_some(view.tick + left - 1);
+                        }
+                    }
+                }
+            }
+        }
+        let known = self.known_hp;
+        let o = &mut s.fighters[1 - me];
+        if view.enemy.is_none() && before.0.is_some() && known > 0 {
+            o.hp = known;
+        }
+        if let Some(until) = powered {
+            o.power_until = until;
+        }
+        // What we are told it did this tick.
+        for v in events.iter().filter(|v| of(v, "fighter") || of(v, "owner")) {
+            // The zone hurts by how long it has been outside: the damage shown says which step it is on.
+            if let (Some("zone_damage"), Some(d)) = (v.get("kind").and_then(Value::as_str), v.get("damage").and_then(Value::as_i64)) {
+                let z = &e.rules.zone;
+                if z.damage_step > 0 && s.result.is_none() {
+                    let k = ((d as i32 - z.damage_base) / z.damage_step).max(0);
+                    // (believed on another step: it has just come onto this one, as far as we know)
+                    if (o.ticks_outside - 1).div_euclid(z.damage_step_ticks) != k {
+                        o.ticks_outside = k * z.damage_step_ticks + 1;
+                    }
+                }
+            }
+            if let (Some("attack" | "repulse" | "area_spawn" | "projectile_spawn"), Some(a)) = (v.get("kind").and_then(Value::as_str), v.get("attack").and_then(Value::as_str).and_then(|a| e.rules.attack_index(a))) {
+                o.cd_attack[a as usize] = o.cd_attack[a as usize].max(e.rules.attacks[a as usize].cooldown - 1);
+            }
+        }
+        // A shot flies `speed` tiles in each tick from the one it is fired in: how far it has
+        // come says when that was, and the gun has been loading since. (Once it has bounced it is
+        // measured from the wall: then it was fired at least that long ago, which says nothing.)
+        for p in view.projectiles.iter().filter(|p| p.owner == enemy_no && p.speed > 0) {
+            let AttackKind::Projectile { bounces, .. } = e.rules.attacks[p.attack as usize].kind else { continue };
+            if p.bounces_left != bounces {
+                continue;
+            }
+            let axis = if (p.target[0] - p.origin[0]).abs() >= (p.target[1] - p.origin[1]).abs() { 0 } else { 1 };
+            let flown = (p.exact_pos[axis] - p.origin[axis] * 1000).abs();
+            let age = ((flown + p.speed * 1000 - 1) / (p.speed * 1000)).max(1);
+            let cd = &mut o.cd_attack[p.attack as usize];
+            *cd = (*cd).max(e.rules.attacks[p.attack as usize].cooldown - age);
+        }
+        // Frost goes off a fixed time after it is thrown.
+        for b in view.areas.iter().filter(|b| b.owner == enemy_no) {
+            let AttackKind::Area { fuse, .. } = e.rules.attacks[b.attack as usize].kind else { continue };
+            let age = (fuse - b.ticks_left + 1).max(1);
+            let cd = &mut o.cd_attack[b.attack as usize];
+            *cd = (*cd).max(e.rules.attacks[b.attack as usize].cooldown - age);
+        }
+        if let (Some(x), (Some(was), false, seen)) = (&view.enemy, before) {
+            // It was not in sight a tick ago. On a tile we were looking at then, it has come there
+            // since: by a dash, whose timer is shown, or by a step.
+            let dashed = x.dash_cooldown == e.rules.dash_cooldown - 1;
+            if !dashed && x.pos != was.fighters[me].pos && can_see(&e.rules, &e.map, was.fighters[me].pos, x.pos) {
+                o.cd_move = (e.rules.move_cooldown - 1 + x.slow_ticks_left.min(1)).max(0);
+            }
+            maybe_stepped = !dashed && o.cd_move == 0;
+            if let Some(pr) = e.rules.pickups.as_ref() {
+                let since = seen.map_or(view.tick, |l| view.tick - l.0);
+                // the pads it can have taken out of our sight: near enough, and there as far as we knew
+                let near = |power: bool, ago: i32, s: &State| {
+                    let mut l: Vec<(i32, usize)> = e.map.pads.iter().enumerate()
+                        .filter(|(i, p)| matches!(p.kind, victris_engine::map::PadKind::Power) == power && was.pads[*i].available && s.pads[*i].available && !can_see(&e.rules, &e.map, view.me.pos, p.pos))
+                        .map(|(i, p)| (chebyshev(p.pos, x.pos), i)).filter(|p| p.0 <= 2 * ago + 3).collect();
+                    l.sort_unstable();
+                    l.first().map(|p| p.1)
+                };
+                // The pads we now see empty that were there as far as we knew, and that we did not take: it did, and what it
+                // has more is from there. Without this the same pick-up was put on a second pad, which is still full.
+                let seen_empty = |power: bool, ready_in: Option<i32>| {
+                    if !self.healing {
+                        return 0;
+                    }
+                    view.pickups.iter().filter(move |p| p.ready_in > 0 && matches!(p.kind, victris_engine::map::PadKind::Power) == power && was.pads[(p.id - 1) as usize].available)
+                        .filter(move |p| ready_in.is_none_or(|r| (p.ready_in as i32 - r).abs() <= 1))
+                        .filter(|p| !events.iter().any(|v| {
+                            v.get("kind").and_then(Value::as_str) == Some("pickup") && v.get("pad").and_then(Value::as_i64) == Some(p.id as i64) && v.get("fighter").and_then(Value::as_i64) != Some(enemy_no as i64)
+                        }))
+                        .count() as i32
+                };
+                // its power-up runs for a fixed time from the pick-up
+                if let (Some(left), Some(p)) = (x.power_ticks_left, pr.power) {
+                    let ago = p.duration - left;
+                    if (0..=since).contains(&ago) && seen_empty(true, Some(p.respawn - ago)) == 0 {
+                        if let Some(i) = near(true, ago, &s) {
+                            s.pads[i] = Pad { available: false, respawn_tick: view.tick - ago + p.respawn };
+                        }
+                    }
+                }
+                // more hp than it had: a health pad, some time since it was last seen
+                if let Some(h) = pr.health {
+                    for _ in seen_empty(false, None)..(x.hp - known + h.amount - 1) / h.amount {
+                        if let Some(i) = near(false, since, &s) {
+                            s.pads[i] = Pad { available: false, respawn_tick: view.tick - since / 2 + h.respawn };
+                        }
+                    }
+                }
+            }
+        }
+        self.belief = Some(s);
+        self.maybe_stepped = maybe_stepped;
+    }
+
+    /// The belief in the other likely case, when what is shown leaves two: an opponent that came
+    /// into view may have stepped there this tick, and cannot step in the next one then.
+    pub fn other_case(&self) -> Option<State> {
+        let mut s = self.belief.filter(|_| self.maybe_stepped)?;
+        s.fighters[1 - self.me].cd_move = self.engine.rules.move_cooldown - 1;
+        Some(s)
     }
 
     /// Sets the belief up from one observation, with no history.

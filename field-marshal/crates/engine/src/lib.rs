@@ -8,6 +8,9 @@
 //! Everything a bot needs is on [`Engine`]: build one from the rules and map in `hello`,
 //! then `new_match`, `step`, and `state_hash`. [`State`] is flat and `Copy`.
 
+pub mod movemap;
+pub mod padrace;
+pub mod setupbook;
 pub mod azdata;
 pub mod clone;
 pub mod events;
@@ -20,6 +23,7 @@ pub mod models;
 pub mod models_own;
 pub mod movefeat;
 pub mod observe;
+pub mod ownlog;
 pub mod pvnet;
 pub mod pvsearch;
 pub mod rawnet;
@@ -164,6 +168,7 @@ impl Engine {
             result: None,
             seed,
             rng,
+            since: Since::NOBODY,
         }
     }
 
