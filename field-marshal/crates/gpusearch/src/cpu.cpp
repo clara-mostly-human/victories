@@ -159,7 +159,15 @@ void gs_flow_cut(Flow* f, unsigned node) {
     d.same = 0;
 }
 // (`flow_put`)
-unsigned gs_flow_put(Flow* f, unsigned from, unsigned pair, const GPos* pos, float v, unsigned n, float w, unsigned len, const GAct* a, const GAct* b) { return flow_put(*f, from, pair, *pos, v, n, w, len, a, b); }
+unsigned gs_flow_put(Flow* f, unsigned from, unsigned pair, const GPos* pos, float v, unsigned n, float w, unsigned len, const GAct* a, const GAct* b, unsigned link) { return flow_put(*f, from, pair, *pos, v, n, w, len, a, b, link); }
+// where the other half's tree lies from now on (`FlowThere`)
+void gs_flow_there(Flow* f, const WNode* nodes, const GPos* pos, const GAct* acts, const WKid* kids, unsigned round, unsigned mask) {
+    f->there = {nodes, pos, acts, kids, round, mask};
+    if (f->links.empty()) f->links.assign(f->H.max_nodes, 0);
+}
+// the place in the other half's tree that position `node` came over from, + 1, 0: none; and another one
+unsigned gs_flow_link(const Flow* f, unsigned node) { return f->links.empty() ? 0 : f->links[node]; }
+void gs_flow_relink(Flow* f, unsigned node, unsigned link) { if (!f->links.empty()) f->links[node] = link; }
 bool gs_flow_known(Flow* f, unsigned from, unsigned pair, float v, unsigned result) { return flow_known(*f, from, pair, v, result); }
 unsigned gs_flow_busy(const Flow* f, unsigned* out, unsigned most) { return flow_busy(*f, out, most); }
 // for how many lines that were for the other half, position by position: where they ended, the pair they picked. Returns how many there are

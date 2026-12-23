@@ -64,6 +64,8 @@ impl Part {
     }
 }
 
+/// In the word: a router has written it.
+const TOLD: u64 = 1 << 56;
 /// The word itself.
 #[derive(Debug)]
 pub struct Share(AtomicU64);
@@ -76,8 +78,14 @@ impl Share {
     pub fn now(&self) -> Part {
         Part::of(self.0.load(Relaxed))
     }
+    /// Whether a router has said that this search has all of the GPU. (Without one nobody knows who else is there.)
+    pub fn alone(&self) -> bool {
+        let word = self.0.load(Relaxed);
+        let part = Part::of(word);
+        word & TOLD != 0 && part.gpu >= 1.0 && part.first() && part.out >= Part::WHOLE.out
+    }
     pub fn set(&self, part: Part) {
-        self.0.store(part.word(), Relaxed);
+        self.0.store(part.word() | TOLD, Relaxed);
     }
 }
 
@@ -134,6 +142,11 @@ mod tests {
             assert_eq!((p.out, p.ane, p.cores, p.holds()), (q.out, q.ane, q.cores, q.holds()));
         }
         assert!(s.now().holds() && !Part::WHOLE.holds());
+        assert!(!s.alone() && !Share::whole().alone(), "nobody has said so");
+        s.set(Part { cores: 2, ..Part::WHOLE });
+        assert!(s.alone());
+        s.set(Part { gpu: 0.7, out: 1, ..Part::WHOLE });
+        assert!(!s.alone(), "the first of several");
     }
 
     #[test]

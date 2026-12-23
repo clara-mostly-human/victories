@@ -123,7 +123,10 @@ extern "C" {
     fn gs_flow_soon(f: *const c_void, node: u32);
     fn gs_soon(p: *const c_void);
     fn gs_flow_known(f: *mut c_void, from: u32, pair: u32, v: f32, result: u32) -> bool;
-    fn gs_flow_put(f: *mut c_void, from: u32, pair: u32, pos: *const GPos, v: f32, n: u32, w: f32, len: u32, a: *const GAct, b: *const GAct) -> u32;
+    fn gs_flow_put(f: *mut c_void, from: u32, pair: u32, pos: *const GPos, v: f32, n: u32, w: f32, len: u32, a: *const GAct, b: *const GAct, link: u32) -> u32;
+    fn gs_flow_there(f: *mut c_void, nodes: *const crate::wave::WNode, pos: *const GPos, acts: *const GAct, kids: *const crate::wave::WKid, round: u32, mask: u32);
+    fn gs_flow_link(f: *const c_void, node: u32) -> u32;
+    fn gs_flow_relink(f: *mut c_void, node: u32, link: u32);
     fn gs_flow_busy(f: *const c_void, out: *mut u32, most: u32) -> u32;
     fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
     fn gs_flow_recall(f: *mut c_void, most: u32);
@@ -896,12 +899,19 @@ impl<C: Chip> Flow<C> {
     /// Position `node` and what comes after it are forgotten.
     pub(crate) fn cut(&mut self, node: u32) { unsafe { gs_flow_cut(self.f, node) }; }
     /// What the other half found after the position `from` by `pair`: lines, results, value, lists. It counts here too, on top of what is there. None: no room,
-    /// or the answer is out.
-    pub(crate) fn put(&mut self, from: u32, pair: u32, pos: &GPos, v: f32, n: u32, w: f32, lists: [&[GAct]; 2]) -> Option<u32> {
+    /// or the answer is out. `link`: its place there, if what comes after it is to follow when a line comes there.
+    pub(crate) fn put(&mut self, from: u32, pair: u32, pos: &GPos, v: f32, n: u32, w: f32, lists: [&[GAct]; 2], link: Option<u32>) -> Option<u32> {
         let len = lists[0].len() as u32 | (lists[1].len() as u32) << 16;
-        let id = unsafe { gs_flow_put(self.f, from, pair, pos, v, n, w, len, lists[0].as_ptr(), lists[1].as_ptr()) };
+        let id = unsafe { gs_flow_put(self.f, from, pair, pos, v, n, w, len, lists[0].as_ptr(), lists[1].as_ptr(), link.map_or(0, |w| w + 1)) };
         (id != NONE).then_some(id)
     }
+    /// Where the other half's tree lies, for what is to follow (`put`). To be said again whenever that tree was moved.
+    pub(crate) fn there(&mut self, s: &crate::wave::Store<'_>) {
+        unsafe { gs_flow_there(self.f, s.nodes.as_ptr(), s.pos.as_ptr(), s.acts.as_ptr(), s.kids.as_ptr(), s.cfg.round, s.cfg.kid_mask) };
+    }
+    /// The place in the other half's tree that position `node` came over from and still has all that nobody came to here.
+    pub(crate) fn link(&self, node: u32) -> Option<u32> { unsafe { gs_flow_link(self.f, node) }.checked_sub(1) }
+    pub(crate) fn relink(&mut self, node: u32, to: Option<u32>) { unsafe { gs_flow_relink(self.f, node, to.map_or(0, |w| w + 1)) } }
     /// The same for a position that no line went on from there: worth `v`, or the game ended with `result`. false: no room.
     pub(crate) fn known(&mut self, from: u32, pair: u32, v: f32, result: u32) -> bool { unsafe { gs_flow_known(self.f, from, pair, v, result) } }
     /// The positions that this half is to give away (`D_LEAVES`) and that lines are still under way after.

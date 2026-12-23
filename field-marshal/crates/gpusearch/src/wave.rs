@@ -483,6 +483,8 @@ impl<C: Sea> Waves<C> {
         (part, self.purse.may(self.time.now().saturating_duration_since(self.since).as_secs_f64(), &part))
     }
 
+    /// Whether nobody else wants the GPU, as far as a router says so.
+    pub(crate) fn alone(&self) -> bool { self.share.alone() }
     /// `wait`, until the Neural Engine has nothing of the tree's any more.
     fn settle(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         while self.wait(until)? {

@@ -103,6 +103,15 @@ struct FlowName {
 struct FlowWay {
     uint from, at, lines;
 };
+// The other half's tree (`wave.h`), where the core goes on after a pair that it was given: only what comes after a pair of its own is looked at, and the
+// waves write nothing there.
+struct FlowThere {
+    const WNode* nodes;
+    const GPos* pos;
+    const GAct* acts;
+    const WKid* kids;
+    uint round, mask;
+};
 struct Flow {
     FlowHow H;
     GNode* nodes;
@@ -148,6 +157,10 @@ struct Flow {
     std::vector<FlowAbroad> abroad;
     std::vector<uint> shared;                   // the shared positions, and their sums of results
     std::vector<double> exact;
+    // For each position that came over from the other half: its place there + 1, else 0. Its counts here are those it had there and all since then. What
+    // comes after it stays there until a line of the core's comes to it (`flow_over`).
+    std::vector<uint> links;
+    FlowThere there;
 };
 
 // where the lists of part `p` begin
@@ -307,6 +320,7 @@ PART static uint flow_new(Flow& f, uint from, uint pair) {
     memset((void*)&d, 0, sizeof d);
     d.parent = from;
     d.pair = pair;
+    if (!f.links.empty()) f.links[id] = 0;
     if (f.H.join != 0) f.levels[id] = from != NONE ? f.levels[from] + 1 : 0;
     if (from != NONE) {
         FlowKid* k = flow_kid(f, from, pair, true);
@@ -327,6 +341,27 @@ PART static uint flow_wake(Flow& f, uint from, uint pair, uint id) {
     f.nodes[now].hi[0] = 1;
     f.told.asked++;
     return now;
+}
+// The place in the other half's tree that `pair` leads to from its position `node`, + 1; 0: nothing yet. (The waves may be adding others next to it.)
+static inline uint there_kid(const FlowThere& t, uint node, uint pair) {
+    uint own = node | t.round << NODE_BITS_;
+    for (uint h = key_of(node, pair) & t.mask;; h = (h + 1) & t.mask)
+        for (uint k = 0; k < KIDS; k++) {
+            const WKid& e = t.kids[(size_t)h * KIDS + k];
+            if (e.from == own && e.at[0] >> 24 == pair >> 16 && e.at[1] >> 24 == (pair & 0xffff)) return e.id;
+            if (e.from >> NODE_BITS_ != t.round) return 0;
+        }
+}
+static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, uint n, float w, uint len, const GAct* a, const GAct* b, uint link);
+static bool flow_known(Flow& f, uint from, uint pair, float v, uint result);
+// What the other half knows of the position that `pair` leads to from `node`, which came over from there, comes over too. false: it knows nothing, or there is no room.
+PART static bool flow_over(Flow& f, uint node, uint pair) {
+    uint id = there_kid(f.there, f.links[node] - 1, pair);
+    if (id == 0) return false;
+    const WNode& e = f.there.nodes[id - 1];
+    if (e.state == W_READY && e.len != 0 && e.grown != 0)
+        return flow_put(f, node, pair, f.there.pos[e.grown - 1], e.v, e.n, e.w, e.len, f.there.acts + (size_t)e.at[0] * ACT_STEP, f.there.acts + (size_t)e.at[1] * ACT_STEP, id) != NONE;
+    return e.state < W_AWAY && flow_known(f, node, pair, e.v, e.state);
 }
 // `a` more for a position and fighter 0's turn there, and `b` for fighter 1's, where it is shared
 static inline void flow_exact(Flow& f, const FlowStep& s, double a, double b) {
@@ -457,6 +492,7 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     a += i;
     b += j;
     FlowKid* k = flow_next(f, node, pair);
+    if (k == NULL && !f.links.empty() && f.links[node] != 0 && flow_over(f, node, pair)) k = flow_next(f, node, pair);
     bool leads = k != NULL && ((k->acts[0] | k->acts[1]) & 0xffffff) != 0;
     while (GROUP && l.many > 1 && !(leads && std::min(a->n, b->n) >= f.H.heavy * l.many && len + 1 < f.H.depth)) {
         if (f.first >= 0 && node == f.root) {
@@ -658,14 +694,27 @@ static uint flow_busy(const Flow& f, uint* out, uint most) {
     return n;
 }
 // What the other half found at the position that `pair` leads to from `from` counts here too, on top of what is there: `n` lines with results `w`, its lists
-// `a` and `b` of `len` turns with theirs. Returns its place, NONE: there is no room, or its answer is out.
-static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, uint n, float w, uint len, const GAct* a, const GAct* b) {
+// `a` and `b` of `len` turns with theirs. `link`: its place there + 1, if what comes after it is to follow when it is wanted, else 0. Returns its place, NONE:
+// there is no room, or its answer is out.
+static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, uint n, float w, uint len, const GAct* a, const GAct* b, uint link) {
     const GAct* l[2] = {a, b};
     FlowKid* k = flow_kid(f, from, pair, false);
     uint id;
     if (k != NULL && f.nodes[k->id - 1].place != NONE) {
         id = k->id - 1;
         GNode& d = f.nodes[id];
+        // (it counts here already, but for what it got meanwhile)
+        if (link != 0 && f.links[id] == link) {
+            if (n <= d.n || d.len != len) return id;
+            for (uint x = 0; x < 2; x++)
+                for (uint i = 0; i < (len >> (16 * x) & 0xffff); i++) {
+                    f.acts[d.acts[x] + i] = l[x][i];
+                    if (l[x][i].n > 0) d.hi[x] = std::max(d.hi[x], i + 1);
+                }
+            d.n = n;
+            d.w = w;
+            return id;
+        }
         if (d.q != N_SEEN || d.result != 0 || d.len != len) return NONE;
         for (uint x = 0; x < 2; x++)
             for (uint i = 0; i < (len >> (16 * x) & 0xffff); i++) {
@@ -705,6 +754,7 @@ static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, ui
     GNode& d = f.nodes[id];
     d.n += n;
     d.w += w;
+    if (!f.links.empty()) f.links[id] = link;
     return id;
 }
 // The same for a position where no line went on from: the other half knows what it is worth, `v`, or how the game ended there, and has counted that.
@@ -721,6 +771,7 @@ static bool flow_known(Flow& f, uint from, uint pair, float v, uint result) {
     d.result = result;
     d.q = N_SEEN;
     d.place = result == 0 ? NONE : 0;
+    if (!f.links.empty()) f.links[id] = 0;
     FlowKid* k = flow_kid(f, from, pair, true);
     *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24, (pair & 0xffff) << 24}};
     d.spare = (uint)(k - f.table);
@@ -947,6 +998,7 @@ static int flow_keep(Flow& f, int x, uint turn, uint most, double seconds) {
                 d.parent = NONE;
             }
             f.nodes[s] = d;
+            if (!f.links.empty()) f.links[s] = f.links[i];
             if (joined) {
                 f.names[s] = f.names[i];
                 f.levels[s] = f.levels[i];

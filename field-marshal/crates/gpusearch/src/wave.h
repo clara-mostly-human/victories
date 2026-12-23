@@ -53,31 +53,7 @@
 #define TODO_LEVEL (WMAX / 4 * 5) /* what `wave_split` has to do at a level: a position with many lines is there several times, once for each part of its work, but not more often than half its lines */
 #define TODO (LEVELS * TODO_LEVEL)
 #define SEQ_MOST 16      /* lines of a position picked one after another, at most */
-#define NODE_BITS_ 23
-#define KIDS 4           /* places in a bucket of the table of children: 64 bytes */
-#define ACT_STEP 8       /* turns a list's room is a multiple of; its place is counted in these */
 
-struct WNode {
-    uint n;             // lines that went on from here
-    float w;            // their results for fighter 0, added up
-    float v;            // the network's value for fighter 0
-    uint len;           // fighter 0's length | fighter 1's << 16; 0 until there are lists
-    uint parent, pair;  // pair: fighter 0's turn << 16 | fighter 1's
-    uint at[2];         // where its lists are, in `ACT_STEP`s; before that the numbers of its two boards (`WCount::rows`)
-    uint place;         // where it stands in the table of children
-    uint grown;         // its place among the positions + 1, 0: it has none
-    uint state;         // W_READY, 1 to 3 how the game ended, W_AWAY
-    uint spare;
-};
-#define W_READY 0
-#define W_AWAY 4         /* its value is not there yet: its line is still out, or `spare` boards of it are with the Neural Engine */
-#define W_LENT 5         /* the other half of the search does what comes after it (`joint.rs`): it counts like the end of a game with the value `v`, for `spare` lines so far */
-
-struct WKid {
-    uint from, id;      // the position | the round << NODE_BITS_; the child + 1
-    uint at[2];         // where the child's lists are, 0: it has none, ENDED: the game is over there | the pair's turn << 24
-};
-#define ENDED 0xffffffu
 struct WBoard {         // a board the network was asked about: its name, the wave that wrote it, where its numbers are
     uint a, b, now, row;
 };
