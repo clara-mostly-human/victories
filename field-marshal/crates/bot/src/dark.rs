@@ -29,9 +29,11 @@
 
 use crate::policy::Playbook;
 use crate::tracker::Tracker;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::OnceLock;
+use std::time::Instant;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::movemap::{turn_of, GOS};
+use victris_engine::movemap::{turn_of, MoveMap, GOS};
 use victris_engine::stayout::go_of;
 use victris_engine::geom::{DIR_VEC, P};
 use victris_engine::rules::AttackKind;
@@ -41,7 +43,8 @@ use victris_engine::stillworth::Worth;
 use victris_engine::observe::can_see;
 use victris_engine::openings::stands;
 use victris_engine::route::{Parts, Takes, Way};
-use victris_engine::setupbook::weapons;
+use victris_engine::pvsearch::Rank;
+use victris_engine::setupbook::{weapons, Waits};
 use victris_engine::setuppack::Pack;
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
@@ -226,13 +229,76 @@ pub fn parts(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Option
     d.priced(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), TAKES, pb.unseen_goals)
 }
 
+/// How we stand after a turn: where, and what everything waits for (`openings::stands`).
+type Stand = Option<(P, (Waits, i32))>;
+
 /// The cheapest way on over the next turns after each of these turns, with what the way costs (`Unseen::ways`). None: no lists.
 pub fn ways(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn], goals: bool) -> Option<Vec<Option<Way>>> {
     let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
+    d.ways(setups(&t.engine.map.name)?.get()?, s, t.me, &stands(&t.engine, d.t.m, s, t.me, turns), their_waits(d, s, t.me), TAKES, goals)
+}
+
+/// What their push and frost wait for, as far as we know.
+fn their_waits(d: &Unseen, s: &State, me: usize) -> [i32; 2] {
+    let [_, push, frost] = weapons(d.t.e);
+    [push, frost].map(|w| s.fighters[1 - me].cd_attack[w])
+}
+
+/// The ways on for `closed`, worked out beside the search: after it they took 5 to 20 ms more than the move had, now and then 70.
+pub struct Ahead {
+    after: Vec<Stand>,
+    /// each way as soon as it is there, by its place in `after`
+    ways: Receiver<(usize, Way)>,
+}
+
+/// Begins to work out the ways on after every turn there is: each move bare and with each weapon that is ready. (Where a weapon is aimed makes no difference to how we
+/// stand.) None: the rule is off, or no lists.
+pub fn ahead(t: &Tracker, pb: &Playbook, s: &State) -> Option<Ahead> {
+    let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
     let packs = setups(&t.engine.map.name)?.get()?;
-    let [_, push, frost] = weapons(&t.engine);
-    let after = stands(&t.engine, d.t.m, s, t.me, turns);
-    d.ways(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), TAKES, goals)
+    let after = all_stands(&t.engine, d.t.m, s, t.me);
+    let (send, ways) = channel();
+    let (d, s, me, goals, from, rank) = (d.clone(), *s, t.me, pb.unseen_goals, after.clone(), Rank::mine());
+    std::thread::Builder::new().name("ways on".into()).spawn(move || {
+        rank.take();
+        // (it fails when the turn is sent and nobody asks any more)
+        d.ways_told(packs, &s, me, &from, their_waits(&d, &s, me), TAKES, goals, |i, way| drop(send.send((i, way))));
+    }).ok()?;
+    Some(Ahead { after, ways })
+}
+
+/// How we can stand after our turn, each way to stand once: first the bare moves, then those with a shot, a frost and a push.
+fn all_stands(e: &Engine, m: &MoveMap, s: &State, me: usize) -> Vec<Stand> {
+    let bare: Vec<RawTurn> = (0..GOS).map(turn_of).collect();
+    let mut all = stands(e, m, s, me, &bare);
+    let [gun, push, frost] = weapons(e);
+    // (frost needs a tile that it can be thrown to)
+    let armed: Vec<RawTurn> = [gun, frost, push].iter().filter(|a| s.fighters[me].cd_attack[**a] == 0).flat_map(|a| {
+        all.iter().zip(&bare).filter_map(|(x, turn)| Some((x.as_ref()?.0, turn))).flat_map(|(at, turn)| {
+            DIR_VEC.map(|d| RawTurn { attack: AttackIn::Named { attack: *a as u8, target: TargetIn::Tile([at[0] + d[0], at[1] + d[1]]) }, ..*turn })
+        })
+    }).collect();
+    all.extend(stands(e, m, s, me, &armed));
+    let mut out: Vec<Stand> = Vec::new();
+    all.into_iter().filter(Option::is_some).for_each(|x| if !out.contains(&x) { out.push(x) });
+    out
+}
+
+impl Ahead {
+    /// The ways on after these turns, those that are there by `until` (None: however long it takes). A turn after which we stand as it had not thought of has none.
+    fn of(self, t: &Tracker, s: &State, turns: &[RawTurn], until: Option<Instant>) -> Option<Vec<Option<Way>>> {
+        let asked: Vec<Option<usize>> = stands(&t.engine, t.dark.as_ref()?.t.m, s, t.me, turns).iter().map(|x| self.after.iter().position(|a| x.is_some() && a == x)).collect();
+        let mut ways = vec![None; self.after.len()];
+        while asked.iter().flatten().any(|i| ways[*i].is_none()) {
+            let next = match until {
+                Some(u) => self.ways.recv_timeout(u.saturating_duration_since(Instant::now())).ok(),
+                None => self.ways.recv().ok(),
+            };
+            let Some((i, way)) = next else { break };
+            ways[i] = Some(way);
+        }
+        Some(asked.into_iter().map(|i| ways[i?]).collect())
+    }
 }
 
 /// Hp of the best setup that is on for the other on a board. (For checks.)
@@ -252,7 +318,8 @@ pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
 /// what the search says of both. A push of ours stays: what it is to
 /// bring only the search knows, and it goes where it leaves us open. (The first form took these for bad steps and held us back from the closing zone:
 /// 78-103-19 against the bot without it, with 4 pushes from out of sight landed against 27, and 3.4 hp more a game lost to the zone.)
-pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32)], had: &RawTurn) -> Option<usize> {
+/// `ahead`: the ways on where they are worked out already, waited for until the time beside it; else they are worked out here.
+pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32)], had: &RawTurn, ahead: Option<(Ahead, Option<Instant>)>) -> Option<usize> {
     let push = |a: u8| matches!(t.engine.rules.attacks[a as usize].kind, AttackKind::Burst { .. });
     if attack_of(had).is_some_and(push) {
         return None;
@@ -268,7 +335,11 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
             _ => {}
         }
     }
-    let ways = ways(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>(), pb.unseen_goals)?;
+    let asked: Vec<RawTurn> = most.iter().map(|i| turns[*i].0).collect();
+    let ways = match ahead {
+        Some((a, until)) => a.of(t, s, &asked, until)?,
+        None => ways(t, pb, s, &asked, pb.unseen_goals)?,
+    };
     let all: f32 = turns.iter().map(|x| x.1).sum();
     let worth: Vec<Option<(f32, f32)>> = most.iter().zip(ways).map(|(i, way)| {
         let way = way?;
@@ -377,6 +448,35 @@ const COUNTS: f32 = 0.05;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However a turn is aimed, we stand after it as one of `all_stands` says: the ways on are worked out for all there is.
+    #[test]
+    fn every_way_to_stand() {
+        let e = Engine::shipped("columns-21");
+        let m = MoveMap::new(&e, |_| true);
+        let mut s = e.new_match(3);
+        let mut seen = 0;
+        for k in 0..60u32 {
+            let all = all_stands(&e, &m, &s, 0);
+            let mut turns = Vec::new();
+            for g in 0..GOS {
+                turns.push(turn_of(g));
+                for attack in 0..e.rules.attacks.len() as u8 {
+                    for tile in m.tiles.iter().step_by(3) {
+                        turns.push(RawTurn { attack: AttackIn::Named { attack, target: TargetIn::Tile(m.tile(*tile)) }, ..turn_of(g) });
+                    }
+                }
+            }
+            for x in stands(&e, &m, &s, 0, &turns).into_iter().filter(Option::is_some) {
+                assert!(all.contains(&x), "tick {k}: {x:?} is not among {all:?}");
+                seen += 1;
+            }
+            // (each fighter goes on with a move and now and then a weapon)
+            let next = |i: u32| turns[((k * 7919 + i * 104729) as usize * 31) % turns.len()];
+            e.step(&mut s, &[next(1), next(2)]);
+        }
+        assert!(seen > 10_000);
+    }
 
     /// A bot whose setups lists aren't there says which file it is and goes on without them.
     #[test]

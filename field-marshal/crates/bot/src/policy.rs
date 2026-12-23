@@ -4414,6 +4414,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     // (what their shots from out of sight cost each of our moves)
     let blind_shots = crate::dark::shots(t, pb, s);
     let dark = crate::dark::risks(t, pb, blind_shots.as_ref());
+    // (beside the search, for the choice after it)
+    let ahead = crate::dark::ahead(t, pb, s);
     let begun = started.elapsed().as_millis() as u64;
     let mut pooled: Vec<(RawTurn, f32, f32)> = Vec::new();
     let mut earned: Vec<(RawTurn, f32)> = Vec::new();
@@ -4612,7 +4614,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, &crate::dark::in_the_air(t, s), pb.unseen_near as f32, pb.unseen_worth as f32)) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
-    if let Some(i) = crate::dark::closed(t, pb, s, &pooled, &turn) {
+    // (the search ends about when the move's time does: what isn't there a few ms later is left out)
+    let until = (pb.tree_iters == 0).then(|| started + std::time::Duration::from_millis(deadline + 5));
+    if let Some(i) = ahead.and_then(|a| crate::dark::closed(t, pb, s, &pooled, &turn, Some((a, until)))) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some(shot) = blind_shots.as_ref().and_then(|b| b.fired(turn, mine.pos, pb.unseen_fire as f32)) {

@@ -295,7 +295,7 @@ pub trait Reader: Sync {
 /// ordinary one, not its starter's: the bot's search would wait for helpers that anything else
 /// on the machine can push off their cores.
 #[derive(Clone, Copy)]
-struct Rank(u32);
+pub struct Rank(u32);
 #[cfg(target_os = "macos")]
 extern "C" {
     fn qos_class_self() -> u32;
@@ -303,13 +303,13 @@ extern "C" {
 }
 impl Rank {
     #[cfg(target_os = "macos")]
-    fn mine() -> Rank { Rank(unsafe { qos_class_self() }) }
+    pub fn mine() -> Rank { Rank(unsafe { qos_class_self() }) }
     #[cfg(target_os = "macos")]
-    fn take(self) { if self.0 != 0 { unsafe { pthread_set_qos_class_self_np(self.0, 0); } } }
+    pub fn take(self) { if self.0 != 0 { unsafe { pthread_set_qos_class_self_np(self.0, 0); } } }
     #[cfg(not(target_os = "macos"))]
-    fn mine() -> Rank { Rank(0) }
+    pub fn mine() -> Rank { Rank(0) }
     #[cfg(not(target_os = "macos"))]
-    fn take(self) {}
+    pub fn take(self) {}
 }
 
 /// Most chips a `Reader` reads on.

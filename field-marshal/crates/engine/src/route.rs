@@ -137,26 +137,33 @@ impl Unseen<'_> {
     /// all that is in the air is over. `theirs`: what their push and frost wait for now, as far as we know. `s`: for what is in the air. What a way brings is taken
     /// off its price: the pads, with `goals` all that the plan is after (`seek`).
     pub fn ways(&self, packs: &[Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, goals: bool) -> Option<Vec<Option<Way>>> {
-        let all = self.search(packs, s, me, turns, theirs, takes, |deep| self.to_reach(deep, goals), None, false)?;
+        let all = self.search(packs, s, me, turns, theirs, takes, |deep| self.to_reach(deep, goals), None, false, |_, _| ())?;
         Some(all.into_iter().map(|x| x.map(|x| x.0)).collect())
+    }
+
+    /// The same, each way told with the number of its turn as soon as it is there: first all those after which our weapons wait as after the first turn, then as after
+    /// the next one that differs, and so on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ways_told(&self, packs: &[Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, goals: bool, tell: impl FnMut(usize, Way)) {
+        self.search(packs, s, me, turns, theirs, takes, |deep| self.to_reach(deep, goals), None, false, tell);
     }
 
     /// What the prices of [`Unseen::ways`] are made of: to be read, no bot chooses by it.
     pub fn priced(&self, packs: &[Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, goals: bool) -> Option<Vec<Option<(Way, Parts)>>> {
-        let all = self.search(packs, s, me, turns, theirs, takes, |deep| self.to_reach(deep, goals), None, true)?;
+        let all = self.search(packs, s, me, turns, theirs, takes, |deep| self.to_reach(deep, goals), None, true, |_, _| ())?;
         let sum = |on: Vec<(P, Waits, Parts)>| on.iter().fold([0.0; 8], |a: Parts, b| std::array::from_fn(|i| a[i] + b.2[i]));
         Some(all.into_iter().map(|x| x.map(|(way, on)| (way, sum(on)))).collect())
     }
 
     /// The best way after each of `turns` by what the asker says its end is worth. The rest as for [`Unseen::ways`].
     pub fn routes(&self, packs: &[Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, ask: &Ask) -> Option<Vec<Option<Route>>> {
-        let all = self.search(packs, s, me, turns, theirs, takes, |deep| self.pads_only(deep), Some(ask), true)?;
+        let all = self.search(packs, s, me, turns, theirs, takes, |deep| self.pads_only(deep), Some(ask), true, |_, _| ())?;
         let feet = |on: Vec<(P, Waits, Parts)>| on.into_iter().map(|x| (x.0, x.1)).collect();
         Some(all.into_iter().map(|x| x.map(|(w, on)| Route { danger: w.all + w.brings, gain: w.brings, first: w.first, way: feet(on) })).collect())
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn search<'a>(&'a self, packs: &'a [Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, goals: impl Fn(usize) -> Option<Goals>, ask: Option<&'a Ask<'a>>, whole: bool) -> Option<Vec<Option<(Way, Vec<(P, Waits, Parts)>)>>> {
+    fn search<'a>(&'a self, packs: &'a [Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, goals: impl Fn(usize) -> Option<Goals>, ask: Option<&'a Ask<'a>>, whole: bool, mut tell: impl FnMut(usize, Way)) -> Option<Vec<Option<(Way, Vec<(P, Waits, Parts)>)>>> {
         let (t, m) = (self.t, self.t.m);
         let blind = self.blind_by_turn()?;
         let (air, slow) = t.facts.flying(&t.e, s, me);
@@ -173,9 +180,8 @@ impl Unseen<'_> {
         let from = m.place(m.tile_at(s.fighters[me].pos));
         // (what is known of the ways holds for turns after which our weapons wait alike: a shot now leaves more open later)
         let loads = |x: &Option<(P, (Waits, i32))>| x.map(|(_, (w, power))| ([w[3], w[4], w[5]], power));
-        let mut kinds: Vec<_> = turns.iter().filter_map(loads).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
+        let mut kinds: Vec<_> = Vec::new();
+        turns.iter().filter_map(loads).for_each(|x| if !kinds.contains(&x) { kinds.push(x) });
         let mut all: Vec<_> = turns.iter().map(|_| None).collect();
         for (n, kind) in kinds.into_iter().enumerate() {
             if n > 0 {
@@ -186,7 +192,7 @@ impl Unseen<'_> {
                     w.ends.fill(f32::NAN);
                 }
             }
-            for (way, x) in all.iter_mut().zip(turns).filter(|x| loads(x.1) == Some(kind)) {
+            for (i, (way, x)) in all.iter_mut().zip(turns).enumerate().filter(|x| loads(x.1 .1) == Some(kind)) {
                 let (pos, stand) = (*x)?;
                 let to = m.place(m.tile_at(pos));
                 let [held, step, dash, ..] = stand.0.map(|w| w as i32);
@@ -195,6 +201,7 @@ impl Unseen<'_> {
                 let sure = w.hit(0, to, to != from && held > 0) - gain;
                 let [on, brings] = w.from(0, feet, &stand);
                 let price = Way { all: sure + on, brings: gain + brings, first: w.open(0, feet, &stand) };
+                tell(i, price);
                 *way = Some((price, if whole { w.way(from, feet, &stand) } else { Vec::new() }));
             }
         }

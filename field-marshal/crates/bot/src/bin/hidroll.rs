@@ -192,7 +192,7 @@ fn changed(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[P
     let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
     let tried: Vec<(RawTurn, f32, f32)> = root.acts[i].iter().map(|a| (a.0, a.1 as f32, a.2 as f32)).collect();
     let tries: Vec<(&str, RawTurn, Option<&Playbook>)> = if any == 0 {
-        vec![("first", had, None), (rule, tried[marshal::dark::closed(&n.t[i], &then[0], &root.root, &tried, &had)?].0, Some(&then[1]))]
+        vec![("first", had, None), (rule, tried[marshal::dark::closed(&n.t[i], &then[0], &root.root, &tried, &had, None)?].0, Some(&then[1]))]
     } else {
         // (of each other move the most searched turn that fires as the search's own does)
         let mut most: Vec<(RawTurn, f32)> = Vec::new();
