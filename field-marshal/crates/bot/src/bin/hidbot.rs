@@ -23,6 +23,9 @@
 //! and what it takes on the tick; and the search's hp of the other less that of the one. Then for every move the search of the first looked at: the move, its
 //! share of the lines, the search's hp, what it leaves open as said and as it was, the hp of danger and what surely hits it in the air.
 //!
+//! With --claims nothing is searched: for the turns really made out of sight (--who NAME: as in --price) what `unseen_open` says their way on costs, what it brings at the pads and
+//! what the turn itself costs, the same three for the turn it likes best, then hp lost to hits and to the zone in the next 3, 5 and 8 turns of the real game.
+//!
 //! With --seen the same for turns in sight and `seen_open`: game, tick; the move of the search and 1 if it goes with an attack, how open it is over all the other's
 //! moves and the least of the others on foot, how open it was with the other's own turn; the same three of the move `seen_closed` puts in its place (-1: none), the
 //! search's hp of that one less that of its own; milliseconds for it; hp our side lost in the real game's next 8 turns.
@@ -241,6 +244,35 @@ fn seen(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Play
     Some(format!("{g}\t{}\t{:.3}\t{least:.3}\t{:.3}\t{new}\t{took:.2}\t{lost}\n", (had.attack != RawTurn::IDLE.attack) as u8, open.get(g).copied().flatten().unwrap_or(-1.0), real(had)?))
 }
 
+/// The line of `--claims` for the turn really made from board `k`: what `unseen_open` says its way on costs, what the cheapest turn's does, what both ways bring at the
+/// pads, and what hits and the zone really cost us 3, 5 and 8 turns on, with the hits by themselves that came after a setup was open.
+fn claims(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
+    n.told(i);
+    let mut turns = vec![r.ticks[k].turns[i]];
+    turns.extend((0..GOS).map(victris_engine::movemap::turn_of));
+    let ways = marshal::dark::ways(&n.t, pb, &n.s, &turns, false)?;
+    let made = ways[0].as_ref()?;
+    let least = ways.iter().flatten().min_by(|a, b| (a.all - a.brings).total_cmp(&(b.all - b.brings)))?;
+    let (mut s, mut events, mut lost, mut came) = (boards[k], Vec::new(), [0, 0], Vec::new());
+    for on in 0..8 {
+        if let Some(t) = r.ticks.get(k + on).filter(|_| s.result.is_none()) {
+            r.engine.step_events(&mut s, &t.turns, &mut events);
+            for x in &events {
+                match x {
+                    Event::Hit { target, damage, .. } | Event::WallSlam { target, damage, .. } if *target as usize == i + 1 => lost[0] += *damage,
+                    Event::ZoneDamage { fighter, damage } if *fighter as usize == i + 1 => lost[1] += *damage,
+                    _ => {}
+                }
+            }
+        }
+        if [2, 4, 7].contains(&on) {
+            came.push(format!("{}\t{}", lost[0], lost[1]));
+        }
+    }
+    let gone = |x: &victris_engine::route::Way| format!("{:.2}\t{:.2}\t{:.2}", x.all, x.brings, x.first);
+    Some(format!("{}\t{}\t{}\n", gone(made), gone(least), came.join("\t")))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |name: &str, or: usize| args.iter().position(|a| a == name).map_or(or, |i| args[i + 1].parse().unwrap());
@@ -252,6 +284,7 @@ fn main() {
     let opening = args.iter().any(|a| a == "--opens");
     let prices = args.iter().any(|a| a == "--price");
     let sight = args.iter().any(|a| a == "--seen");
+    let said = args.iter().any(|a| a == "--claims");
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().take(games).map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
         let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
         sides.into_iter().map(move |i| (f[0].to_string(), i))
@@ -297,6 +330,10 @@ fn main() {
                         if sight {
                             if let Some(x) = Some(()).filter(|_| since == 0 && k % every == 0).and_then(|_| seen(&r, &boards, i, k, &mut now.clone(), pb)) {
                                 out += &format!("{id}-{i}\t{k}\t{x}");
+                            }
+                        } else if said {
+                            if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| claims(&r, &boards, i, k, &mut now.clone(), pb)) {
+                                out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
                             }
                         } else if opening {
                             if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| opens(&r, i, k, &mut now.clone(), pb)) {
