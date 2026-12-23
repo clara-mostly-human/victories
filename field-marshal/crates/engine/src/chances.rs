@@ -7,7 +7,7 @@
 
 use super::deep::{Deep, NONE};
 #[path = "lanes.rs"]
-mod lanes;
+pub(super) mod lanes;
 use super::{flip_go, kind, Wait, GOS};
 use lanes::Lanes;
 

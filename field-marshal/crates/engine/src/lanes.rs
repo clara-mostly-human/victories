@@ -11,6 +11,8 @@ pub trait Lanes: Copy {
     unsafe fn most(self, o: Self) -> Self;
     /// `self` times `p`, 32768 being one, rounded.
     unsafe fn part(self, p: Self) -> Self;
+    /// This where `m` has all its bits, `o` where it has none.
+    unsafe fn only(self, m: Self, o: Self) -> Self;
     /// The second of the sixteen.
     unsafe fn second(self) -> i16;
 }
@@ -46,6 +48,10 @@ impl Lanes for Plain {
     #[inline(always)]
     unsafe fn part(self, p: Self) -> Self {
         Plain(std::array::from_fn(|i| ((self.0[i] as i32 * p.0[i] as i32 + 0x4000) >> 15) as i16))
+    }
+    #[inline(always)]
+    unsafe fn only(self, m: Self, o: Self) -> Self {
+        Plain(std::array::from_fn(|i| self.0[i] & m.0[i] | o.0[i] & !m.0[i]))
     }
     #[inline(always)]
     unsafe fn second(self) -> i16 {
@@ -89,6 +95,10 @@ mod avx2 {
         #[inline(always)]
         unsafe fn part(self, p: Self) -> Self {
             Avx2(_mm256_mulhrs_epi16(self.0, p.0))
+        }
+        #[inline(always)]
+        unsafe fn only(self, m: Self, o: Self) -> Self {
+            Avx2(_mm256_blendv_epi8(o.0, self.0, m.0))
         }
         #[inline(always)]
         unsafe fn second(self) -> i16 {
@@ -136,6 +146,10 @@ mod neon {
         #[inline(always)]
         unsafe fn part(self, p: Self) -> Self {
             Neon(vqrdmulhq_s16(self.0, p.0), vqrdmulhq_s16(self.1, p.1))
+        }
+        #[inline(always)]
+        unsafe fn only(self, m: Self, o: Self) -> Self {
+            Neon(vbslq_s16(vreinterpretq_u16_s16(m.0), self.0, o.0), vbslq_s16(vreinterpretq_u16_s16(m.1), self.1, o.1))
         }
         #[inline(always)]
         unsafe fn second(self) -> i16 {

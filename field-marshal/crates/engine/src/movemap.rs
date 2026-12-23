@@ -28,6 +28,8 @@ pub mod chances;
 pub mod deep;
 #[path = "facts.rs"]
 pub mod facts;
+#[path = "live.rs"]
+pub mod live;
 #[path = "races.rs"]
 pub mod races;
 
