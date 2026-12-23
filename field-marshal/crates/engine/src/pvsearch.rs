@@ -106,7 +106,7 @@ struct Aims {
     tactics: Option<Tactics>,
 }
 
-/// Winning setups inside the search, in every position of the tree where the two see each other.
+/// Winning setups that are on where the two see each other, in every position of the tree: the network does not know them.
 #[derive(Clone, Copy)]
 pub struct Tactics {
     pub book: &'static Book,

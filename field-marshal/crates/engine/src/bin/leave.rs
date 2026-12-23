@@ -11,6 +11,8 @@
 //! and `spread` the most a move does, `push_cost`, `shot_cost` and `air_cost` what the move played costs in the
 //! map's dangers (`costs`) more than the move that costs least there, `raw` and `oraw` the two setups' hp before
 //! what they spend is taken off, `plays` 1 where the move played is the setup's; all 0 without the two files.
+//! With `--reach N` what the move played leads to in setups within N ticks (`reach`), ours and theirs, for exact play and
+//! with every reply as likely (`_mean`), and the best any move does.
 //! With `--pads` the turns out of sight are in it too, and for the first two power and health pads how many turns are
 //! `left` until something is on it (-1: far off, or outside the zone) and who can make `sure` of it (1 us, -1 them). A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
 
@@ -26,7 +28,8 @@ use victris_engine::pvnet::PvNet;
 use victris_engine::replay::parse_replay;
 use victris_engine::searcher::{setup_costs, Pushes, Spot};
 use victris_engine::map::PadKind;
-use victris_engine::padrace::PadRaces;
+use victris_engine::movemap::facts::{Facts, Stand};
+use victris_engine::reach::{ways, Way};
 use victris_engine::setupbook::Book;
 use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::stayout::{go_of, StayOut};
@@ -34,8 +37,8 @@ use victris_engine::turn::AttackIn;
 use victris_engine::Engine;
 
 const COLUMNS: &str = "game seat tick me them hp ohp step dash gun push frost ostep odash ogun opush ofrost power opower dist out oout \
-shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread push_cost shot_cost air_cost raw oraw plays p1left p1sure p2left p2sure h1left h1sure h2left h2sure";
-const WIDTH: usize = 63;
+shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread push_cost shot_cost air_cost raw oraw plays p1left p1sure p2left p2sure h1left h1sure h2left h2sure go_ours go_ours_mean best_ours go_theirs go_theirs_mean best_theirs best_ours_mean best_theirs_mean";
+const WIDTH: usize = 71;
 
 fn main() {
     assert_eq!(COLUMNS.split_whitespace().count(), WIDTH);
@@ -52,7 +55,8 @@ fn main() {
         eprintln!("{} setups, {} lines not used {:?}", b.lines, refused.len(), refused.first());
         b
     });
-    let races = args.iter().any(|a| a == "--pads").then(|| [PadKind::Power, PadKind::Health].map(|k| PadRaces::new(&e, k)));
+    let races = args.iter().any(|a| a == "--pads").then(|| Facts::of(&e));
+    let reach = args.iter().position(|a| a == "--reach").map(|i| (args[i + 1].parse::<usize>().unwrap(), MoveMap::new(&e, |_| true)));
     let dangers = net.as_ref().and_then(|_| Prices::of(&e));
     let stay = net.as_ref().and_then(|_| StayOut::of(&e));
     let games: Vec<&str> = list.lines().collect();
@@ -105,12 +109,17 @@ fn main() {
                         continue;
                     }
                     let mut pads = [-1.0f32, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0];
-                    for (i, r) in races.iter().flatten().enumerate() {
-                        for t in r.standings(e, s).unwrap_or_default() {
-                            let nth = e.map.pads[..t.pad].iter().filter(|p| p.kind == e.map.pads[t.pad].kind).count();
+                    for (i, kind) in [PadKind::Power, PadKind::Health].into_iter().enumerate() {
+                        let of_kind = (0..e.map.pads.len()).filter(|p| e.map.pads[*p].kind == kind);
+                        for (nth, pad) in of_kind.enumerate() {
+                            let Some(stand) = races.and_then(|r| r.pad(s, 0, pad)) else { continue };
                             let at = 4 * i + 2 * nth.min(1);
-                            pads[at] = t.left as f32;
-                            pads[at + 1] = t.sure.map_or(0.0, |f| if f == 0 { 1.0 } else { -1.0 });
+                            pads[at] = Facts::pad_clock(s, pad) as f32;
+                            pads[at + 1] = match stand {
+                                Stand::Sure => 1.0,
+                                Stand::Open => 0.0,
+                                Stand::Lost => -1.0,
+                            };
                         }
                     }
                     let w = [0, 1].map(|i| m.waits.iter().position(|w| *w == wait_of(s, i)));
@@ -157,6 +166,12 @@ fn main() {
                             (go_of(t) as f32, if let AttackIn::Named { attack, .. } = t.attack { attack as f32 } else { -1.0 })
                         };
                         let side = if x == 0 { 1.0 } else { -1.0 };
+                        let w = reach.as_ref().zip(book.as_ref()).and_then(|((n, m), b)| ways(m, b, e, s, x, *n));
+                        let ways = w.map_or([0.0; 8], |w| {
+                            let all = |l: &[Option<Way>; GOS], f: fn(&Way) -> f32, up: bool| l.iter().flatten().map(f).reduce(|a, b| if up { a.max(b) } else { a.min(b) }).unwrap_or(0.0);
+                            let (o, t) = (w.ours[go_of(played)].unwrap_or_default(), w.theirs[go_of(played)].unwrap_or_default());
+                            [o.hp, o.mean, all(&w.ours, |w| w.hp, true), t.hp, t.mean, all(&w.theirs, |w| w.hp, false), all(&w.ours, |w| w.mean, true), all(&w.theirs, |w| w.mean, false)]
+                        });
                         let row: [f32; WIDTH] = [
                             g as f32, x as f32, k as f32, who[x] as f32, who[o] as f32, me.hp as f32, them.hp as f32,
                             me.cd_move as f32, me.cd_dash as f32, me.cd_attack[gun] as f32, me.cd_attack[burst] as f32, me.cd_attack[frost] as f32,
@@ -170,6 +185,7 @@ fn main() {
                             costs[turn(x).0 as usize], costs.iter().copied().fold(0.0, f32::max),
                             more(&danger.push), more(&danger.shot), more(&danger.air), raw(x), raw(o), plays as u8 as f32,
                             pads[0], pads[1] * side, pads[2], pads[3] * side, pads[4], pads[5] * side, pads[6], pads[7] * side,
+                            ways[0], ways[1], ways[2], ways[3], ways[4], ways[5], ways[6], ways[7],
                         ];
                         if on {
                             a.extend(row);

@@ -9,4 +9,5 @@ pub mod gpu;
 pub mod gpuflow;
 pub mod policy;
 pub mod session;
+pub mod strategy;
 pub mod tracker;
