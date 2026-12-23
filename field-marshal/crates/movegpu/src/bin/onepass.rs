@@ -107,6 +107,19 @@ fn main() {
         Odds::new(facts, &e, &s, 0, w)
     }));
     let habits_at = |power: usize| Habits::new(&m, odds_at(power));
+    // --habits-out PREFIX: the odds of every move as a file, and stops: u16, 65535 is 1, by [who moves: songbird, its opponents][the
+    // other's dash ready, on its way][the other's tile][what it may do: step, dash, both][move][its tile]
+    if let Some(f) = word("--habits-out") {
+        let h = habits_at(0);
+        let n = m.tiles.len();
+        let of: Vec<u8> = (0..4).flat_map(|set| (0..n).flat_map(move |other| (1..4).flat_map(move |can| (0..GOS).map(move |go| (set, other, can, go))))).flat_map(|(set, other, can, go)| {
+            h.sets[set].of(other, can, go).iter().flat_map(|p| ((p.max(0.0) * 65535.0).round() as u16).to_le_bytes()).collect::<Vec<u8>>()
+        }).collect();
+        std::fs::write(format!("{f}.u16"), of).unwrap();
+        let moves: Vec<String> = (0..GOS).map(|g| if g == 0 { "stand".into() } else { let d = victris_engine::geom::DIR_VEC[(g - 1) % 8]; format!("{} {},{}", if g < 9 { "step" } else { "dash" }, d[0], d[1]) }).collect();
+        std::fs::write(format!("{f}.json"), serde_json::json!({ "map": e.map.name, "tiles": m.tiles.iter().map(|t| m.tile(*t)).collect::<Vec<_>>(), "moves": moves, "waits": m.waits.iter().map(|x| [x.step, x.dash, x.held]).collect::<Vec<_>>() }).to_string()).unwrap();
+        return;
+    }
     // --foresee GAMES --them NAME: only how well these odds foresee the moves NAME made there, and stops
     if let Some(d) = word("--foresee") {
         let real = boards(&e, &m, &pack, d, word("--them").unwrap_or("songbird"));
