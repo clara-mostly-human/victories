@@ -70,8 +70,7 @@ fn main() {
     let w: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[0]).unwrap()).unwrap();
     let start = std::time::Instant::now();
     let t = Tables::new(&e, facts, serde_json::from_value(w["weights"][&part].clone()).expect("the weights"));
-    let hits: usize = t.aims.iter().flatten().map(|a| a.hits.len()).sum();
-    println!("tables {:.1} s; {:.0} aims a tile, {:.1} hits an aim", start.elapsed().as_secs_f32(), t.aims.iter().map(Vec::len).sum::<usize>() as f32 / t.n as f32, hits as f32 / t.aims.iter().map(Vec::len).sum::<usize>() as f32);
+    println!("tables {:.1} s; {}", start.elapsed().as_secs_f32(), t.about());
     let list: Vec<String> = std::fs::read_to_string(&args[1]).unwrap().lines().filter(|l| l.contains(&who)).map(|l| l.split('\t').next().unwrap().to_string()).collect();
     let (next, all) = (AtomicUsize::new(0), Mutex::new([[[Sum::default(); 6]; 2]; 2]));
     let out = of("--shots").map(|p| Mutex::new(std::fs::File::create(p).unwrap()));
@@ -226,7 +225,8 @@ fn main() {
                         let at = s.fighters[i].pos;
                         let there = both[i].next();
                         let place = t.m.place(t.m.tile_at(at));
-                        let all: Vec<f32> = t.aims[place].iter().map(|a| t.meets(a, &there[0])).collect();
+                        let table: Vec<Aim> = t.all_aims(place, &there[0]).iter().map(|a| t.aim(at, a.0)).collect();
+                        let all: Vec<f32> = t.all_aims(place, &there[0]).iter().map(|a| a.1).collect();
                         let best = (0..all.len()).max_by(|a, b| all[*a].total_cmp(&all[*b])).unwrap();
                         let shot = events.iter().find_map(|x| match x {
                             Event::ProjectileSpawn { owner, pos, target, .. } if *owner as usize == i + 1 => Some(t.aim(*pos, [target[0] - pos[0], target[1] - pos[1]])),
@@ -236,7 +236,7 @@ fn main() {
                         if let Some(a) = &shot {
                             // which of the table's aims it is most like, and how likely some ways to choose make that one
                             let like = |b: &Aim| a.hits.iter().filter(|h| b.hits.iter().any(|g| g.tick == h.tick && g.tile == h.tile)).count() as i32 * 2 - b.hits.len() as i32;
-                            let k = (0..all.len()).max_by_key(|k| like(&t.aims[place][*k])).unwrap();
+                            let k = (0..all.len()).max_by_key(|k| like(&table[*k])).unwrap();
                             let mut f = fits.lock().unwrap();
                             for (n, x) in f.iter_mut().enumerate() {
                                 let by = |q: f32| if n < 8 { [0.0, 3.0, 6.0, 10.0, 15.0, 25.0, 40.0, 80.0][n] * q } else { [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][n - 8] * q / all[best].max(1e-6) };
@@ -245,7 +245,7 @@ fn main() {
                             }
                             *fired_n.lock().unwrap() += 1;
                         }
-                        let mut aims = vec![t.aims[place][best].clone()];
+                        let mut aims = vec![table[best].clone()];
                         let says = shot.as_ref().map(&once);
                         let better = shot.as_ref().map(|a| t.meets(a, &there[0])).map(|x| all.iter().filter(|y| **y > x).count());
                         aims.extend(shot);
@@ -264,7 +264,7 @@ fn main() {
                                 println!("  really {:?} {:?} (the shooter {:?})", s2.fighters[1 - i].pos, wait_of(&s2, 1 - i), s2.fighters[i].pos);
                             }
                         }
-                        let mut o = Open { i, age: 0, met: vec![false; aims.len()], aims, says: once(&t.aims[place][best]), shot: says, better, ago: both[i].seen.map(|x| before.tick - x), tick: before.tick, step: f.pos != at };
+                        let mut o = Open { i, age: 0, met: vec![false; aims.len()], aims, says: once(&table[best]), shot: says, better, ago: both[i].seen.map(|x| before.tick - x), tick: before.tick, step: f.pos != at };
                         // (its first tick is the turn just played)
                         let g = &s.fighters[1 - i];
                         let there = t.m.place(t.m.tile_at(g.pos));

@@ -50,6 +50,20 @@ pub struct Aim {
     pub hits: Vec<Late>,
 }
 
+/// All aims of a map in one piece: what each hits as places in a [`Sums`].
+struct Aims {
+    /// the sets of waits there are
+    sets: Vec<u32>,
+    /// by the shooter's tile, its first aim; by aim, its direction and its first hit
+    first: Vec<u32>,
+    dir: Vec<P>,
+    from: Vec<u32>,
+    hits: Vec<u32>,
+}
+
+/// Numbers by tick, set of waits and tile: how likely someone is there then with one of these waits.
+type Sums = Vec<f32>;
+
 /// What stays the same for a map.
 pub struct Tables<'a> {
     pub e: &'a Engine,
@@ -70,8 +84,10 @@ pub struct Tables<'a> {
     pub sees: Vec<Vec<bool>>,
     /// by pad, tile and wait: the turns to it
     turns: Vec<Vec<u8>>,
-    /// by the shooter's tile
-    pub aims: Vec<Vec<Aim>>,
+    aims: Aims,
+    /// how much a fighter that waits on a tile sees, and from how many tiles out of its sight one with everything ready can
+    /// come and shoot so that it is hit whatever it does, or dash beside it and push it into a wall
+    pub outlook: Vec<Outlook>,
     dodge: Dodge<'a>,
     seen_from: Vec<Board>,
 }
@@ -97,11 +113,20 @@ impl<'a> Tables<'a> {
         let dodge = Dodge::without_aims(e, m);
         let seen: Vec<Board> = parallel(n, |i| dodge.seen_from(m.tile(m.tiles[i])));
         let at_home = parallel(m.homes.len(), |h| aims(&dodge, m.tile(m.homes[h]), &seen));
-        let aims = parallel(n, |i| {
+        let aims: Vec<Vec<Aim>> = parallel(n, |i| {
             let (home, x) = m.home_of(m.tiles[i]);
             at_home[m.homes.binary_search(&home).unwrap()].iter().map(|a| mirrored(m, a, x)).collect()
         });
-        Tables { e, m, n, w, weights, plain, to, can, next, sees, turns, aims, dodge, seen_from: seen }
+        let aims = Aims::new(n, &aims);
+        let outlook = (0..n).map(|a| Outlook::new(e, facts, a)).collect();
+        Tables { e, m, n, w, weights, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen }
+    }
+
+    /// How big it is.
+    pub fn about(&self) -> String {
+        let a = &self.aims;
+        let bytes = 4 * (a.hits.len() + a.from.len() + self.plain.len()) + 8 * a.dir.len();
+        format!("{:.0} aims a tile, {:.1} hits an aim, {} sets of waits, {:.1} MB", a.dir.len() as f32 / self.n as f32, a.hits.len() as f32 / a.dir.len() as f32, a.sets.len(), bytes as f32 / 1e6)
     }
 
     /// The shot fired from tile `from` in this direction.
@@ -133,8 +158,32 @@ impl<'a> Tables<'a> {
     fn ahead(&self, g: &Guess, from: usize, known: &Known) -> Vec<Guess> {
         let odds = self.odds(from, known);
         let mut out = vec![self.step(g, &odds)];
-        while out.len() < FLIGHT {
+        while out.len() < PLAN {
             out.push(self.step(out.last().unwrap(), &odds));
+        }
+        out
+    }
+
+    /// The guesses of some ticks one after the other as `Aims` asks for them.
+    fn sums(&self, there: &[Guess]) -> Sums {
+        let (n, w, sets) = (self.n, self.w, &self.aims.sets);
+        let mut out = vec![0.0f32; there.len() * sets.len() * n];
+        let on: Vec<[f32; 32]> = sets.iter().map(|s| std::array::from_fn(|x| (s >> x & 1) as f32)).collect();
+        for (g, out) in there.iter().zip(out.chunks_mut(sets.len() * n)) {
+            for (tile, row) in g.0.chunks(w).enumerate() {
+                if row.iter().sum::<f32>() < 1e-6 {
+                    continue;
+                }
+                let mut wide = [0.0f32; 24];
+                wide[..w].copy_from_slice(row);
+                for (k, on) in on.iter().enumerate() {
+                    let mut sum = [0.0f32; 8];
+                    for i in 0..3 {
+                        (0..8).for_each(|j| sum[j] += wide[i * 8 + j] * on[i * 8 + j]);
+                    }
+                    out[k * n + tile] = sum.iter().sum();
+                }
+            }
         }
         out
     }
@@ -147,6 +196,12 @@ impl<'a> Tables<'a> {
             row.iter().enumerate().filter(|x| h.waits >> x.0 & 1 != 0).map(|x| x.1).sum::<f32>()
         };
         a.hits.iter().map(of).sum()
+    }
+
+    /// Every aim from this tile (its place), with how likely it meets someone who is on these places.
+    pub fn all_aims(&self, tile: usize, there: &[Guess]) -> Vec<(P, f32)> {
+        let sums = self.sums(&there[..FLIGHT.min(there.len())]);
+        self.aims.of(tile).map(|a| (self.aims.dir[a], self.aims.meets(a, &sums))).collect()
     }
 
     /// How likely each move is for a fighter on each tile: by what it may do and move, then tile. `from`: the tile of the
@@ -237,6 +292,79 @@ impl<'a> Tables<'a> {
     fn wait(&self, step: i32, dash: i32, held: bool) -> usize {
         let far = |w: &Wait| 100 * (w.held != held as i32) as i32 + 10 * (w.step - step).abs() + (w.dash - dash).abs();
         (0..self.w).min_by_key(|x| far(&self.m.waits[*x])).unwrap()
+    }
+}
+
+impl Aims {
+    fn new(n: usize, aims: &[Vec<Aim>]) -> Aims {
+        let mut sets: Vec<u32> = aims.iter().flatten().flat_map(|a| a.hits.iter().map(|h| h.waits)).collect();
+        sets.sort_unstable();
+        sets.dedup();
+        let mut out = Aims { sets, first: vec![0], dir: Vec::new(), from: vec![0], hits: Vec::new() };
+        for a in aims {
+            for a in a {
+                out.dir.push(a.dir);
+                for h in &a.hits {
+                    let set = out.sets.binary_search(&h.waits).unwrap();
+                    out.hits.push(((h.tick as usize * out.sets.len() + set) * n + h.tile as usize) as u32);
+                }
+                out.from.push(out.hits.len() as u32);
+            }
+            out.first.push(out.dir.len() as u32);
+        }
+        out
+    }
+
+    fn of(&self, tile: usize) -> std::ops::Range<usize> {
+        self.first[tile] as usize..self.first[tile + 1] as usize
+    }
+
+    fn hits(&self, aim: usize) -> &[u32] {
+        &self.hits[self.from[aim] as usize..self.from[aim + 1] as usize]
+    }
+
+    /// How likely this aim meets someone who is there, by its places in `sums` (from the tick on in which it is fired).
+    fn meets(&self, aim: usize, sums: &[f32]) -> f32 {
+        self.hits(aim).iter().filter_map(|h| sums.get(*h as usize)).sum()
+    }
+}
+
+/// What a tile is like to wait on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Outlook {
+    /// tiles in sight
+    pub sees: u16,
+    /// tiles out of sight from which it can be shot at within a step
+    pub shot: u16,
+    /// tiles out of sight from which a dash and a push throw it into a wall
+    pub slam: u16,
+}
+
+impl Outlook {
+    fn new(e: &Engine, facts: &Facts, a: usize) -> Outlook {
+        let m = facts.m;
+        let at = m.tiles[a];
+        let p = m.tile(at);
+        let hidden: Vec<u16> = m.tiles.iter().copied().filter(|b| *b != at && !can_see(&e.rules, &e.map, p, m.tile(*b))).collect();
+        let bit = |b: &Board, t: u16| b[t as usize >> 6] >> (t & 63) & 1 != 0;
+        let blind = facts.hit_from((at, 0));
+        let push = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Burst { push, .. } => Some(push), _ => None }).unwrap_or(0);
+        // from beside it, on the side away from a wall that is near enough
+        let slams = |b: u16| {
+            let q = m.tile(b);
+            let d = [p[0] - q[0], p[1] - q[1]];
+            chebyshev(p, q) == 1 && (1..=push).any(|k| !m.is_floor([p[0] + d[0] * k, p[1] + d[1] * k]))
+        };
+        Outlook {
+            sees: (m.tiles.len() - 1 - hidden.len()) as u16,
+            shot: hidden.iter().filter(|b| (0..9).any(|g| bit(blind, m.alone(**b, g)))).count() as u16,
+            slam: hidden.iter().filter(|b| (9..GOS).any(|g| slams(m.alone(**b, g)))).count() as u16,
+        }
+    }
+
+    /// The better the higher: the share of the map it sees less that from which it can be surprised.
+    pub fn worth(&self, tiles: usize) -> f32 {
+        (self.sees as f32 - self.shot as f32 - self.slam as f32) / tiles as f32
     }
 }
 
@@ -417,27 +545,37 @@ impl<'a> Unseen<'a> {
     /// By our place and wait after each of the next ticks: how many of their shots from out of sight hit there on average.
     fn danger(&self, next: &[Vec<Guess>; 2]) -> Vec<Vec<f32>> {
         let t = self.t;
-        let mut out = vec![vec![0.0f32; t.n * t.w]; TURNS + FLIGHT];
+        let one = t.aims.sets.len() * t.n;
+        let sums = t.sums(&next[1]);
+        let mut hits = vec![0.0f32; PLAN * one];
         // (how likely the gun has not been fired in the turns before)
         let mut ready = 1.0;
+        let mut keen = Vec::new();
         for turn in (self.gun as usize)..TURNS {
-            let there: Vec<f32> = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum()).collect();
-            for (b, p) in there.iter().enumerate().filter(|x| *x.1 > 0.002) {
-                let chances: Vec<f32> = t.aims[b].iter().map(|a| t.meets(a, &next[1][turn..])).collect();
-                let best = chances.iter().copied().fold(1e-6, f32::max);
-                let keen: Vec<f32> = chances.iter().map(|c| (KEEN * c / best).exp()).collect();
+            let there = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum::<f32>());
+            for (b, p) in there.enumerate().filter(|x| x.1 > 0.002) {
+                let aims = t.aims.of(b);
+                keen.clear();
+                keen.extend(aims.clone().map(|a| t.aims.meets(a, &sums[turn * one..])));
+                let best = keen.iter().copied().fold(1e-6, f32::max);
+                keen.iter_mut().for_each(|c| *c = (KEEN * *c / best).exp());
                 let all: f32 = keen.iter().sum();
-                for (a, k) in t.aims[b].iter().zip(&keen) {
+                for (a, k) in aims.clone().zip(&keen) {
                     let p = p * FIRES * ready * ((1.0 - ANY) * k / all + ANY / keen.len() as f32);
-                    for h in &a.hits {
-                        let row = &mut out[turn + h.tick as usize][h.tile as usize * t.w..][..t.w];
-                        row.iter_mut().enumerate().filter(|x| h.waits >> x.0 & 1 != 0).for_each(|x| *x.1 += p);
-                    }
+                    t.aims.hits(a).iter().for_each(|h| if let Some(x) = hits.get_mut(turn * one + *h as usize) { *x += p });
                 }
             }
             ready *= 1.0 - FIRES;
         }
-        out
+        hits.chunks(one).map(|hits| {
+            let mut out = vec![0.0f32; t.n * t.w];
+            for (set, hits) in t.aims.sets.iter().zip(hits.chunks(t.n)) {
+                for (tile, p) in hits.iter().enumerate().filter(|x| *x.1 > 0.0) {
+                    (0..t.w).filter(|x| set >> x & 1 != 0).for_each(|x| out[tile * t.w + x] += p);
+                }
+            }
+            out
+        }).collect()
     }
 
     /// By our move: how many of their shots from out of sight hit us on average, in this turn's tick and in all of the next
@@ -482,12 +620,13 @@ impl<'a> Unseen<'a> {
     pub fn shots(&self, next: &[Vec<Guess>; 2], me: (P, usize)) -> [Option<(P, f32)>; GOS] {
         let t = self.t;
         let a = t.m.place(t.m.tile_at(me.0));
+        let sums = t.sums(&next[0][..FLIGHT]);
         std::array::from_fn(|g| {
             if g > 8 {
                 return None;
             }
             t.m.may(t.m.tiles[a], me.1, g)?;
-            t.aims[t.to[g][a] as usize].iter().map(|x| (x.dir, t.meets(x, &next[0]))).max_by(|x, y| x.1.total_cmp(&y.1))
+            t.aims.of(t.to[g][a] as usize).map(|x| (t.aims.dir[x], t.aims.meets(x, &sums))).max_by(|x, y| x.1.total_cmp(&y.1))
         })
     }
 
