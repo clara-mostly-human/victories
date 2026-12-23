@@ -145,6 +145,8 @@ pub struct MoveGpu<'a> {
     home_of: Vec<(u16, Mirror)>,
     /// by tile and go: the tiles it may end on, whoever stands in the way
     paths: Vec<[Vec<u16>; GOS]>,
+    /// by wait, the wait after standing still, a step and a dash
+    next: Vec<[Option<u8>; 3]>,
     /// which of the two tables is the newest
     at: usize,
     /// how deep the far part is
@@ -215,7 +217,7 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
+        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
         g.buf::<u32>(OPENS, 128);
         g.buf::<[u32; 4]>(GROUPS, 3 * KINDS);
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));

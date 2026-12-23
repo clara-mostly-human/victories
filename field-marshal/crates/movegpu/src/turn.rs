@@ -244,7 +244,7 @@ impl MoveGpu<'_> {
 
     /// By tile, in how many ticks a fighter can be there at the earliest, whatever the other does (255: not in `ticks`).
     fn soonest(&self, tile: u16, wait: usize, ticks: usize) -> Vec<u8> {
-        let next = self.m.parts().next;
+        let next = &self.next;
         let (mut when, mut seen) = (vec![255u8; self.places], vec![0u32; self.places]);
         let mut is = vec![(self.m.place(tile), wait)];
         (when[is[0].0], seen[is[0].0]) = (0, 1 << wait);
