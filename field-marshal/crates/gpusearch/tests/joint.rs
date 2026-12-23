@@ -307,18 +307,19 @@ fn what_stays_with_the_waves_is_found_again() {
 #[test]
 fn halves_with_their_turns_in_another_order_fit_together() {
     let (mut handed, mut lost) = (0, 0);
-    for (map, game) in [("arena-21", 3), ("pillars-21", 4)] {
+    // (and with the values before the lists, as with the Neural Engine, late: the core gives pairs back that no line of its own came to)
+    for (map, game, early) in [("columns-21", 5, true), ("arena-21", 3, false), ("pillars-21", 4, false)] {
         let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
         let e = Engine::shipped(map);
         let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
         let mut s = e.new_match(9100 + game);
         let (wide, how) = (WaveHow { width: 4096, ..WaveHow::with_room(200_000) }, FlowHow { most: 1024, kids: 0, together: 8, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(150_000) });
-        let mut chip = flow::Slow::new(tables(), &how, 512, 2);
-        chip.off = 0.05;
+        let mut chip = flow::Slow::new(tables(), &how, 512, if early { 6 } else { 2 });
+        (chip.off, chip.early) = (0.05, early);
         let mut q = Joint::new(Flow::new(chip, &how), Waves::new(wave::Slow::new(tables(), &wide), &wide), JointHow::default());
         q.plant_by(0, &s, &cfg, None).unwrap();
-        for t in 0..8 {
+        for t in 0..6 {
             let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
             // (slow waves beside a slow core: pairs go from one half to the other and back)
             q.waves.toll = Some([0.446, 0.000115, 60.0, 0.0]);
@@ -330,6 +331,8 @@ fn halves_with_their_turns_in_another_order_fit_together() {
             (handed, lost) = (handed + q.did.handed, lost + q.did.lost);
             let r = q.root();
             let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
+            q.ponder(0, &best[0], 3000, None, 2).unwrap();
+            q.agree().unwrap();
             let old = s;
             e.step(&mut s, &best);
             if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }

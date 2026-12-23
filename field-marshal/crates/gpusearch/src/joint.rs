@@ -66,9 +66,11 @@ pub struct JointHow {
     pub follows: bool,
     /// the core's batches out at once: more of them where the Neural Engine runs their network (`flow::open_beside`), which takes them longer
     pub out: usize,
+    /// at most so many waves go before the halves tell each other because they bring little, where telling each other didn't help the last time
+    pub patient: u32,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.97, less: 0.14, slices: 0, step: 0.2, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 256, given: 2048, little: 0.01, thin: 1e6, pause: 2.0, ends: 1.5, keeps: true, hands: true, follows: true, out: 2 } }
+    fn default() -> JointHow { JointHow { core: 0.97, less: 0.14, slices: 0, step: 0.2, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 256, given: 2048, little: 0.01, thin: 1e6, pause: 2.0, ends: 1.5, keeps: true, hands: true, follows: true, out: 2, patient: 64 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -107,6 +109,8 @@ pub struct Did { pub core: u32, pub abroad: u32, pub times: u32, pub gave: u32, 
     pub brought: u32,
     /// ... and those of the core's that the waves have no such turns for: they count, but nobody goes on from there
     pub lost: u32,
+    /// why they told each other: it was time, the tree had grown, the waves starved, the core ran ahead
+    pub why: [u32; 4],
     /// seconds the halves took to tell each other
     pub took: f64,
     /// every line had its result at the end. Else some were still under way `GRACE` after the time was up, and count with what was expected of them
@@ -158,6 +162,10 @@ pub struct Joint<C: Chip, S: Sea> {
     /// where the core's tree stands, as long as it goes on from there; whether the game went there since the last search
     here: Option<State>,
     went: bool,
+    /// what the next exchange is for (`Did::why`)
+    why: Option<usize>,
+    /// so many waves go before it is asked whether they starve
+    patience: u32,
     /// how often the waves' store had been moved when the core last looked for its places there
     moved: u32,
     /// the core's lines of all searches before this one, since its tree was planted
@@ -185,6 +193,9 @@ const ENDED_MOST: u32 = 3;
 const SPLITS: u32 = 2000;
 /// Lines that go over from one tree to the other at most each time that the halves tell each other something: both wait for as long as that takes.
 const MOVED_AT_ONCE: u32 = 2000;
+/// Waves that have to be back before the halves tell each other because they brought little; its place in `Did::why`.
+const FEWEST: u32 = 2;
+const STARVED: usize = 2;
 /// A pair where the waves did less than one line for so many that were wanted goes to the core.
 const UNMET: f64 = 2.0;
 /// Pairs that are wanted for a smaller part of the lines than this stay where they are.
@@ -211,7 +222,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
         // (nothing is worked out ahead of the core's lines: that would take the waves' time)
         flow.ahead_of(0);
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, told: 0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, moved: 0, base: 0, pays: false }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, told: 0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, why: None, patience: FEWEST, moved: 0, base: 0, pays: false }
     }
     /// The core's half starts at the waves' root, `s`: a position of map `map`. It goes on with its tree if that stands there, else it starts
     /// anew. Nothing of the waves may be out if it goes on (`goes_on`).
@@ -225,7 +236,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.given.clear();
         self.leaving.clear();
         self.moved = self.waves.moved.0;
-        (self.did, self.was, self.base, self.waves.held) = (Did::default(), 0, 0, true);
+        (self.did, self.was, self.base, self.waves.held, self.patience) = (Did::default(), 0, 0, true, FEWEST);
         if let Err(e) = self.flow.plant_by(map, s, cfg, until) {
             self.here = None;
             return Err(e);
@@ -253,7 +264,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.relink_all();
         if self.flow.tight(self.did.core) && !self.flow_gather() { return false; }
         self.base = self.flow.told().0.lines;
-        (self.did, self.was, self.waves.held) = (Did { shared: self.shared.len() as u32 - 1, gave: self.given.len() as u32, ..Did::default() }, self.base, true);
+        (self.did, self.was, self.waves.held, self.patience) = (Did { shared: self.shared.len() as u32 - 1, gave: self.given.len() as u32, ..Did::default() }, self.base, true, FEWEST);
         let told = self.waves.told();
         (self.seen, self.sent) = (self.waves.own_lines(), [told.waves, told.lent.wrapping_add(told.unpaid)]);
         self.flow.apart(self.part, self.how.grain, FEW);
@@ -718,13 +729,18 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 continue;
             }
             Self::open(&mut g, &mut self.waves);
-            let v = self.flow.chip.tree().0[f as usize].v;
-            let at = if self.shared[of].on { self.waves.kid_too(self.shared[of].w, pair.0 as usize, pair.1 as usize, v, 0) } else { None };
+            let d = self.flow.chip.tree().0[f as usize];
+            // (one that no line has come to is only made there by the first that does: it may not even have its value yet)
+            let at = match (self.shared[of].on, d.q) {
+                (true, N_SEEN) => self.waves.kid_too(self.shared[of].w, pair.0 as usize, pair.1 as usize, d.v, d.result),
+                (true, _) => self.waves.kid(self.shared[of].w, pair.0 as usize, pair.1 as usize),
+                _ => None,
+            };
             if let Some(at) = at {
                 let w = self.waves.sea.store().kids[at].id - 1;
                 self.hand_over(f, w);
-            } else if self.flow.link(f).is_some() {
-                // (the waves have what it came from, and go on from that)
+            } else if self.flow.link(f).is_some() || (d.q != N_SEEN && self.shared[of].on) {
+                // (the waves have what it came from, and go on from that; or there is nothing)
                 self.flow.cut(f);
             } else {
                 self.flow.chip.tree().0[f as usize].same = 0;
@@ -1009,13 +1025,15 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     /// Whether a wave went since then. While they rest there is nothing new to tell the core.
     fn went_on(&mut self) -> bool { self.waves.told().waves != self.sent[0] }
     /// Whether the waves come back with next to nothing though few of their lines ended at the core's pairs: they are wanted where they have no room, and the
-    /// core takes that over when the halves tell each other.
-    fn starves(&mut self) -> bool {
+    /// core takes that over when the halves tell each other. Where that didn't help it is only asked again after twice as many waves: in a position with few
+    /// good turns they stay thin, and two waves out of two had to be back for it.
+    fn starves(&mut self) -> bool { self.told_waves() >= self.patience && self.hungry() }
+    fn told_waves(&mut self) -> u32 { self.waves.told().waves.wrapping_sub(self.sent[0]) }
+    fn hungry(&mut self) -> bool {
         let (told, new) = (self.waves.told(), self.waves.own_lines().wrapping_sub(self.seen) as i32);
-        let waves = told.waves.wrapping_sub(self.sent[0]);
-        let begun = waves as f64 * self.waves.wide() as f64;
+        let begun = told.waves.wrapping_sub(self.sent[0]) as f64 * self.waves.wide() as f64;
         let free = begun - told.lent.wrapping_add(told.unpaid).wrapping_sub(self.sent[1]) as f64;
-        waves >= 2 && free > 0.3 * begun && (new as f64) < 0.25 * free
+        free > 0.3 * begun && (new as f64) < 0.25 * free
     }
     /// Whether the core counts far more lines for the waves than they do. It would go on with turns that nobody wants, as if those that are had had enough.
     fn runs_ahead(&mut self) -> bool {
@@ -1024,9 +1042,19 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         let brings = if self.brings.is_finite() { self.brings / self.later() } else { self.waves.wide() as f64 };
         own > 256.0 && self.flow.lent() as f64 > 1.5 * (new + brings) + 0.03 * self.told as f64
     }
+    /// Whether the halves are to tell each other now. `time`: it is time for it, `goes`: the waves don't rest.
+    fn speaks(&mut self, time: bool, goes: bool) -> bool {
+        let why = [time, (goes || self.went_on()) && self.grew(), self.starves(), self.runs_ahead()];
+        let first = why.iter().position(|w| *w);
+        self.why = first.and(self.why.or(first));
+        first.is_some()
+    }
     /// The two halves put their counts together, and who does what is given out anew. Nothing of the waves may be out.
     pub fn exchange(&mut self) {
         self.did.times += 1;
+        let why = self.why.take();
+        if let Some(why) = why { self.did.why[why] += 1; }
+        if !self.hungry() { self.patience = FEWEST } else if why == Some(STARVED) { self.patience = (2 * self.patience).min(self.how.patient.max(FEWEST)) }
         self.take_back();
         self.leave();
         self.give_out();
@@ -1180,7 +1208,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             let rest = self.rest(cost);
             let rests = rest > 0.0 && now < last + Duration::from_secs_f64(cost + rest);
             // (in the last moment of a search it would only make the answers late)
-            let hold = self.waves.full() || ((until.is_none() || whole - t > LAST * longest) && (t >= next || ((!rests || self.went_on()) && self.grew()) || self.starves() || self.runs_ahead()));
+            let hold = self.waves.full() || ((until.is_none() || whole - t > LAST * longest) && self.speaks(t >= next, !rests));
             let out = self.waves.turn(until, if rests { 0 } else if rest > 0.0 { 1 } else { ahead }, hold)?;
             if self.waves.waves != gone { (last, gone) = (now, self.waves.waves); }
             if hold && out == 0 {
@@ -1319,7 +1347,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                     if went.is_none() && self.flow.told().2 == 0 { break; }
                 }
                 let now = time(self);
-                if now >= when(k) || ((done >= rest || self.went_on()) && self.grew()) || self.starves() || self.runs_ahead() {
+                if self.speaks(now >= when(k), done >= rest) {
                     while when(k) <= now { k += 1; }
                     self.next = ((when(k) - now) / (now - told_at).max(1e-6)).clamp(0.1, 10.0);
                     told_at = now;
