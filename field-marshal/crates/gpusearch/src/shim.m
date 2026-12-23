@@ -50,6 +50,12 @@ typedef struct {
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
     double last;
+    // batches that the Neural Engine has a part in (`gm_split`): the second parts' queue, the first parts of those that are out, the
+    // GPU's word that a first part is done and the Neural Engine's that the network is
+    id<MTLCommandQueue> after;
+    id<MTLCommandBuffer> first[PLACES];
+    id<MTLSharedEvent> asked[PLACES], read[PLACES];
+    uint64_t halves[PLACES];
     id<MTLCommandQueue> beside;                   // for `gm_beat`: its last hand-over, and when that was
     id<MTLBuffer> waste;
     id<MTLCommandBuffer> beat;
@@ -77,6 +83,8 @@ typedef struct {
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
+// whether there is a GPU at all
+int gm_there(void) { @autoreleasepool { return MTLCreateSystemDefaultDevice() != nil; } }
 // `side`: see above
 void* gm_open(const char* src, const char** names, int n, int side) {
     @autoreleasepool {
@@ -94,9 +102,15 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         [g->queue addResidencySet:g->set];
         g->beside = [g->dev newCommandQueue];
         [g->beside addResidencySet:g->set];
+        g->after = [g->dev newCommandQueue];
+        [g->after addResidencySet:g->set];
         g->waste = [g->dev newBufferWithLength:256 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
         [g->set addAllocation:g->waste];
-        for (int i = 0; i < PLACES; i++) g->events[i] = [g->dev newSharedEvent];
+        for (int i = 0; i < PLACES; i++) {
+            g->events[i] = [g->dev newSharedEvent];
+            g->asked[i] = [g->dev newSharedEvent];
+            g->read[i] = [g->dev newSharedEvent];
+        }
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
         g->out = [NSMutableArray new];
@@ -340,6 +354,69 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
         [g->out addObject:cb];
     }
 }
+// A wave (ocean.rs): its steps one after another in one encoder, but those with `with` at the same time as the one before them. A step's number of thread groups is in buffer `counts` at `args`,
+// where the steps before it wrote it, or, with `args` below 0, in `groups`. Every kernel sees `ask` in slot 30, with the step's level
+// in it at `level_at`; with several waves there is an `ask` for each, one after another.
+typedef struct {
+    int32_t kernel, args;
+    uint32_t level, wave, groups[3], threads[3], with;
+} Step;
+static void wave_steps(Search* g, id<MTLCommandBuffer> cb, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts) {
+    bool beside = false;
+    for (int i = 0; i < n; i++) beside = beside || s[i].with != 0;
+    id<MTLComputeCommandEncoder> e = beside ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+    char said[512];
+    for (int i = 0; i < 30; i++)
+        if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
+    for (int i = 0; i < n; i++) {
+        if (beside && i > 0 && s[i].with == 0) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (i == 0 || s[i].level != s[i - 1].level || s[i].wave != s[i - 1].wave) {
+            memcpy(said, (const char*)ask + len * s[i].wave, len);
+            memcpy(said + level_at, &s[i].level, 4);
+            [e setBytes:said length:len atIndex:30];
+        }
+        if (i == 0 || s[i].kernel != s[i - 1].kernel) [e setComputePipelineState:g->kernels[s[i].kernel]];
+        MTLSize each = MTLSizeMake(s[i].threads[0], s[i].threads[1], s[i].threads[2]);
+        if (s[i].args >= 0) [e dispatchThreadgroupsWithIndirectBuffer:g->buffers[counts] indirectBufferOffset:s[i].args threadsPerThreadgroup:each];
+        else [e dispatchThreadgroups:MTLSizeMake(s[i].groups[0], s[i].groups[1], s[i].groups[2]) threadsPerThreadgroup:each];
+    }
+    [e endEncoding];
+}
+void gm_wave(void* p, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts, int place) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+        wave_steps(g, cb, ask, len, level_at, s, n, counts);
+        [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
+        [cb commit];
+        g->places[g->out.count] = place;
+        [g->out addObject:cb];
+    }
+}
+// For measuring, with nothing out: the same, each step in a command buffer of its own, together with those that run beside it. t: the
+// seconds the GPU worked on each of these. 0: one broke.
+int gm_wave_time(void* p, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts, double* t) {
+    Search* g = (__bridge Search*)p;
+    @autoreleasepool {
+        NSMutableArray<id<MTLCommandBuffer>>* all = [NSMutableArray new];
+        for (int i = 0, k; i < n; i += k) {
+            for (k = 1; i + k < n && s[i + k].with != 0;) k++;
+            id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+            wave_steps(g, cb, ask, len, level_at, s + i, k, counts);
+            [cb commit];
+            [all addObject:cb];
+        }
+        [all.lastObject waitUntilCompleted];
+        for (int i = 0; i < (int)all.count; i++) {
+            if (all[i].status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "gpu search: step %d: %s\n", i, all[i].error.description.UTF8String);
+                return 0;
+            }
+            t[i] = all[i].GPUEndTime - all[i].GPUStartTime;
+        }
+        return 1;
+    }
+}
 // To be called now and then while nothing else is asked of the GPU: next to no work, but it needs all the buffers at hand, as
 // the batches do. It is not waited for. Returns how long the last one took to come to the GPU, in seconds, 0 when it still is
 // not there, -1 when it broke.
@@ -373,18 +450,25 @@ static void taken(Search* g) {
 }
 // the oldest is out no longer; 1, or -1 when it broke
 static int back(Search* g) {
-    id<MTLCommandBuffer> cb = oldest(g);
+    id<MTLCommandBuffer> cb = oldest(g), first = nil;
     if (g->ahead) {
         taken(g);
     } else {
+        first = g->first[0];
         [g->out removeObjectAtIndex:0];
-        for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
+        for (NSUInteger i = 0; i < g->out.count; i++) {
+            g->places[i] = g->places[i + 1];
+            g->first[i] = g->first[i + 1];
+        }
+        g->first[g->out.count] = nil;
     }
-    if (cb.status == MTLCommandBufferStatusError) {
-        fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
+    id<MTLCommandBuffer> bad = first.status == MTLCommandBufferStatusError ? first : cb.status == MTLCommandBufferStatusError ? cb : nil;
+    if (bad) {
+        fprintf(stderr, "gpu search: %s\n", bad.error.description.UTF8String);
         return -1;
     }
     g->seen = cb;
+    if (first) [g->past addObject:first];
     [g->past addObject:cb];
     return 1;
 }
@@ -405,9 +489,11 @@ int gm_anew(void* p) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
         if (out(g)) return 0;
-        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue];
-        if (!queue || !beside) return 0;
+        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue], after = [g->dev newCommandQueue];
+        if (!queue || !beside || !after) return 0;
         [queue addResidencySet:g->set];
+        [after addResidencySet:g->set];
+        g->after = after;
         [beside addResidencySet:g->set];
         [g->set requestResidency];
         if (g->ahead) {  // (none is left waiting in the old one, and none is written down meanwhile)
@@ -480,19 +566,30 @@ int gm_out(void* p) {
     }
 }
 // seconds the GPU worked on the hand-overs that came back since the last call; the first call only begins to count
-double gm_worked(void* p) {
-    Search* g = (__bridge Search*)p;
+static double worked(Search* g, bool wait, int* n) {
     double sum = 0;
+    *n = 0;
     @autoreleasepool {
         if (!g->past) g->past = [NSMutableArray new];
         for (id<MTLCommandBuffer> cb in g->past) {
-            [cb waitUntilCompleted];
+            if (wait) [cb waitUntilCompleted];
+            else if (cb.status < MTLCommandBufferStatusCompleted) break;
+            ++*n;
             double from = cb.GPUStartTime > g->last ? cb.GPUStartTime : g->last;
             if (cb.GPUEndTime <= from) continue;
             sum += cb.GPUEndTime - from;
             g->last = cb.GPUEndTime;
         }
-        [g->past removeAllObjects];
+        for (int i = 0; i < *n; i++) [g->past removeObjectAtIndex:0];
     }
     return sum;
 }
+double gm_worked(void* p) {
+    int n;
+    return worked((__bridge Search*)p, true, &n);
+}
+// The same without a wait (a hand-over's event is raised some time before its command buffer says it is done, and only then are
+// its times known): the first `n` of them, as many as are done.
+double gm_spent(void* p, int* n) { return worked((__bridge Search*)p, false, n); }
+
+#include "nine.m"

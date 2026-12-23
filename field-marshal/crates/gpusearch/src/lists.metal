@@ -2,14 +2,14 @@
 // a way of moving's number for one of the attacks
 inline float attack_of(float4 z, int attack) { return attack <= 0 ? z.y : (attack == 1 ? z.z : z.w); }
 // A list of turns with its shares, by one SIMD group: a thread for every way of moving (`turns_of`).
-// `logits`: the network's numbers for the kinds of turn, four for each way of moving: the move alone and with each attack. All
+// `z`: the network's four numbers for the thread's way of moving (`way_of`): the move alone and with each attack. All
 // turns of a kind have the same share, so a thread has four shares to work out, whatever it aims at.
 // `codes` and `pool`: room for the turns of the whole list and their shares, which are there for all threads when this returns, in
 // the engine's order. Returns how many. As `turns` and `shares`.
-inline uint listed(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, device const float* logits, float even, uint m, threadgroup uint* codes, threadgroup float* pool) {
-    float4 z = float4(((device const packed_float4*)(logits + 4 * min(m, MOVES - 1u)))[0]);
+inline uint way_of(uint m) { return min(m, MOVES - 1u); }
+inline uint listed(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, float4 z, float even, uint m, threadgroup uint* codes, threadgroup float* pool) {
     uint code[MOVE_TURNS];
-    uint have = turns_of(c, f, o, x, aim, (int)min(m, MOVES - 1u), code);
+    uint have = turns_of(c, f, o, x, aim, (int)way_of(m), code);
     if (m >= MOVES) have = 0;
     uint n = popcount(have), at = simd_prefix_exclusive_sum(n), total = simd_sum(n);
     // (the burst is one turn at most)

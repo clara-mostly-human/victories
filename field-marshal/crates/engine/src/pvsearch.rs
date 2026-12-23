@@ -3004,6 +3004,11 @@ impl<'a> Search<'a> {
         self.back(value);
     }
 
+    /// The root's lists as they stand (for holding trees kept elsewhere against them: `victris_gpusearch`).
+    pub fn root_acts(&self) -> [&[Act]; 2] {
+        self.nodes.first().map_or([&[]; 2], |nd| [&nd.acts[0], &nd.acts[1]])
+    }
+
     /// Each fighter's turns at the root with their visits and mean result (from its own side).
     pub fn root(&self) -> [Vec<(RawTurn, u32, f32)>; 2] {
         let list = |x: usize| match self.nodes.first() {

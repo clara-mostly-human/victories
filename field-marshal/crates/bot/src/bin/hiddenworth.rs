@@ -61,7 +61,7 @@ fn main() {
             Some(r) => r.winner.map_or(0.0, |w| if w == 1 { 1.0 } else { -1.0 }),
             None => loop {
                 if let Some(mut seat) = marshal::gpuflow::seat(&pb.tree_pv_gpu_dir, ways, e, None) {
-                    if let Ok(f) = seat.search(e, s, &cfg, None, judge, None) {
+                    if let Ok(f) = seat.search(e, s, &cfg, None, judge, None, None) {
                         break f.value as f64;
                     }
                 }

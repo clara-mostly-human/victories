@@ -1,6 +1,8 @@
 //! The learned search with everything but its tree on the GPU (`Playbook::tree_pv_flow`, crate
 //! `victris-gpusearch`): one processor core goes down the tree, the GPU plays the turns, reads the
-//! network of `Playbook::tree_pv_gpu_dir` and lists the turns that follow.
+//! network of `Playbook::tree_pv_gpu_dir` and lists the turns that follow. With `Playbook::tree_pv_waves`
+//! the GPU goes down the tree as well (`victris_gpusearch::wave`), and the core has little to do but
+//! what it takes over from the network.
 //!
 //! The tree lies in a store as large as the playbook asks for, which every map and every match of the
 //! process shares: the tree in it is known by its stamp, and whoever kept that stamp may go on from it.
@@ -16,8 +18,10 @@ use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{Guide, PvConfig};
 use victris_engine::{Engine, RawTurn, State};
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Not, Slow, SLOTS};
+use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
+use victris_gpusearch::joint::{Joint, JointHow};
+use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
 use victris_gpusearch::Tables;
 
 /// Stores to open for a folder, one for each search whose tree is to be kept from tick to tick. The
@@ -64,8 +68,8 @@ const SHORT: Duration = Duration::from_millis(100);
 const BUSY: Duration = Duration::from_millis(10);
 
 /// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
-/// folder says how its stores are opened: `nodes`, `side`, `known` and `armed` count from then on for all of them, and
-/// where it did not `join` none does.
+/// folder says how its stores are opened: `nodes`, `side`, `known`, `armed`, `waves` and what belongs to them count from then on for all of
+/// them, and where it did not `join` none does.
 #[derive(Clone, Copy, Debug)]
 pub struct Ways {
     pub nodes: u32,
@@ -81,12 +85,136 @@ pub struct Ways {
     pub heavy: u32,
     /// `FlowHow::armed`, which counts from the first search on like `nodes`
     pub armed: u32,
+    /// lines of a wave at most, 0: not in waves. Of the settings above only `nodes`, `out` and `known` are for a search in waves too.
+    pub waves: u32,
+    /// what works beside the GPU in it (`wave::open`); with `core` 2 is the Neural Engine for the core's half (`flow::open_beside`), 3 for
+    /// both halves
+    pub beside: u32,
+    /// two waves at once, and the part of the lines so far that a wave may have (`WaveHow::both`, `share`)
+    pub both: bool,
+    pub share: f32,
+    /// with `waves`: the core has a half of the search (`victris_gpusearch::joint`), and all of the settings above count for that. The
+    /// waves' tree has room for `wave_nodes` then.
+    pub core: bool,
+    pub wave_nodes: u32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
 }
 
+/// A search and its tree, of any kind.
+#[allow(clippy::large_enum_variant)]
+enum Tree {
+    Flow(Flow<Box<dyn Chip + Send>>),
+    Waves(Waves<Box<dyn Sea + Send>>),
+    Joint(Joint<Box<dyn Chip + Send>, Box<dyn Sea + Send>>),
+}
+/// The same of all.
+macro_rules! any {
+    ($tree:expr, $t:ident => $what:expr) => {
+        match $tree {
+            Tree::Flow($t) => $what,
+            Tree::Waves($t) => $what,
+            Tree::Joint($t) => $what,
+        }
+    };
+}
+impl Tree {
+    fn stay_ready(&mut self) {
+        match self {
+            Tree::Flow(f) => f.chip.stay_ready(),
+            Tree::Waves(w) => w.sea.stay_ready(),
+            Tree::Joint(j) => {
+                j.flow.chip.stay_ready();
+                j.waves.sea.stay_ready();
+            }
+        }
+    }
+    /// For a search that wants it like this. False: it is lost, and not of use again yet.
+    fn like(&mut self, ways: Ways) -> bool {
+        if let Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) = self {
+            f.least = if ways.core { 0.0 } else { ways.least };
+            f.ahead_of(if ways.core { 0 } else { ways.ahead });
+            f.under_way(ways.waiting);
+            f.together(ways.together, ways.heavy);
+            f.joining(ways.join);
+        }
+        !self.lost() || any!(self, t => t.recover())
+    }
+    fn lost(&self) -> bool {
+        any!(self, t => t.lost())
+    }
+    fn sharing(&mut self, how: Option<Sharing>) {
+        // (a search in waves goes by the machine's router alone, `victris_gpusearch::share`)
+        if let Tree::Flow(f) = self {
+            f.sharing = how;
+        }
+    }
+    /// batches or waves so far, and those handed over while it held back
+    fn did(&self) -> (u64, u64) {
+        match self {
+            Tree::Flow(f) => (f.batches as u64, f.held as u64),
+            Tree::Waves(w) => (w.waves, 0),
+            Tree::Joint(j) => (j.batches + j.waves.waves, 0),
+        }
+    }
+    fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, by: Option<Instant>) -> Result<(), Not> {
+        any!(self, t => t.plant_by(map, s, cfg, by))
+    }
+    fn advance_to(&mut self, e: &Engine, old: &State, now: &State, cfg: &PvConfig) -> bool {
+        any!(self, t => t.advance_to(e, old, now, cfg))
+    }
+    fn aim(&mut self, s: &State, cfg: &PvConfig) {
+        any!(self, t => t.aim(s, cfg))
+    }
+    fn run(&mut self, lines: u32, until: Option<Instant>, out: usize, lead: &Lead) -> Result<u32, Lost> {
+        match self {
+            Tree::Flow(f) => f.run(lines, until, out, Some(lead)),
+            Tree::Waves(w) => w.run(lines, until, out, Some(lead)),
+            Tree::Joint(j) => j.run(lines, until, out, lead),
+        }
+    }
+    fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, out: usize) -> Result<Option<u32>, Lost> {
+        any!(self, t => t.ponder(me, ours, lines, until, out))
+    }
+    fn visits(&mut self) -> u32 {
+        any!(self, t => t.visits())
+    }
+    fn root(&mut self) -> [Vec<(RawTurn, u32, f32)>; 2] {
+        any!(self, t => t.root())
+    }
+    fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
+        any!(self, t => t.earned(cfg))
+    }
+    fn value(&mut self) -> f32 {
+        any!(self, t => t.value())
+    }
+    /// The solver at work beside the next search. In two halves the core's half listens to it; a search all in waves hears nothing.
+    fn guided_by(&mut self, guide: Option<std::sync::Arc<Guide>>) {
+        if let Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) = self {
+            f.guide = guide;
+        }
+    }
+    /// What it left standing of the turns of `root`, how many of them it was asked about, and which it ruled out that had the most lines
+    /// by then (`Found`). (The core's half has its turns in an order of its own.)
+    #[allow(clippy::type_complexity)]
+    fn ruled(&mut self, root: &[Vec<(RawTurn, u32, f32)>; 2]) -> ([Option<Vec<bool>>; 2], [usize; 2], [Option<usize>; 2]) {
+        let (Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. })) = self else { return Default::default() };
+        let theirs = f.root();
+        let (mut settled, mut asked, mut turned): ([Option<Vec<bool>>; 2], _, _) = ([None, None], [0; 2], [None; 2]);
+        for x in 0..2 {
+            let place = |t: &RawTurn| theirs[x].iter().position(|a| a.0 == *t);
+            let (stand, known) = (f.settled(x), f.asked(x));
+            settled[x] = stand.map(|l| root[x].iter().map(|a| place(&a.0).is_none_or(|i| l.get(i) != Some(&false))).collect());
+            // (up to the first one it was not asked about)
+            asked[x] = root[x].iter().take_while(|a| place(&a.0).is_some_and(|i| i < known)).count();
+            turned[x] = f.turned(x).and_then(|i| root[x].iter().position(|a| a.0 == theirs[x][i].0));
+        }
+        (settled, asked, turned)
+    }
+}
+
 struct Store {
-    flow: Flow<Box<dyn Chip + Send>>,
+    tree: Tree,
     /// the tree it holds
     stamp: u64,
 }
@@ -137,7 +265,7 @@ fn folder(dir: &str, ways: Ways) -> &'static OnceLock<Folder> {
             std::thread::sleep(Duration::from_millis(500));
             for s in &f.stores {
                 if let Ok(mut s) = s.try_lock() {
-                    s.flow.chip.stay_ready();
+                    s.tree.stay_ready();
                 }
             }
         }
@@ -159,17 +287,48 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
     }
     let how = FlowHow { most: MOST, join: ways.join, known: ways.known, armed: ways.armed, ..FlowHow::with_room(ways.nodes) };
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
+    // (a wave needs room for all its lines, whatever they come to)
+    let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };
+    let wide = WaveHow { width: ways.waves.clamp(1, wave::WIDEST as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(if ways.core { ways.wave_nodes } else { ways.nodes }.max(100_000)) };
+    // (with both halves the Neural Engine has the core's boards, and the waves' only with 3)
+    let nine = ways.waves > 0 && ways.core && ways.beside > 1;
+    let beside = if nine { if ways.beside > 2 { 2 } else { 0 } } else { ways.beside };
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
         let parts = parts.clone();
+        let sea = if ways.waves > 0 {
+            let sea: Box<dyn Sea + Send> = if STAND_IN.load(Relaxed) {
+                let mut slow = wave::Slow::new(parts.clone(), &wide);
+                slow.silent = Some(&SILENT);
+                slow.engine = (beside > 1).then_some((1, 3));
+                Box::new(slow)
+            } else {
+                wave::open(parts.clone(), &wide, beside, dir.as_ref())?
+            };
+            let waves = Waves::new(sea, &wide);
+            if !ways.core {
+                stores.push(Mutex::new(Store { tree: Tree::Waves(waves), stamp: 0 }));
+                continue;
+            }
+            Some(waves)
+        } else {
+            None
+        };
         let chip: Box<dyn Chip + Send> = if STAND_IN.load(Relaxed) {
             let mut slow = Slow::new(parts, &how, 128, 2);
             slow.silent = Some(&SILENT);
             Box::new(slow)
+        } else if nine {
+            open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
         } else {
             open(parts, &how, BATCH, ways.side, &SILENT)?
         };
-        stores.push(Mutex::new(Store { flow: Flow::new(chip, &how), stamp: 0 }));
+        let flow = Flow::new(chip, &how);
+        let tree = match sea {
+            Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow { out: if nine { 4 } else { 2 }, ..JointHow::default() })),
+            None => Tree::Flow(flow),
+        };
+        stores.push(Mutex::new(Store { tree, stamp: 0 }));
     }
     Ok(Folder { maps: maps.iter().map(|(net, e)| (net.map.clone(), rules_of(e))).collect(), stores, rest: Rest::default() })
 }
@@ -285,18 +444,8 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
 fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
     seat.sharing = ways.sharing;
-    seat.store.flow.least = ways.least;
-    seat.store.flow.ahead_of(ways.ahead);
-    seat.store.flow.under_way(ways.waiting);
-    seat.store.flow.together(ways.together, ways.heavy);
-    seat.store.flow.joining(ways.join);
-    if seat.store.flow.lost() {
-        seat.kept = false;
-        if !seat.store.flow.recover() {
-            return None;
-        }
-    }
-    Some(seat)
+    seat.kept &= !seat.store.tree.lost();
+    seat.store.tree.like(ways).then_some(seat)
 }
 
 impl Seat {
@@ -307,22 +456,23 @@ impl Seat {
     }
 
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
-    /// from there when the game went into it. With `Nothing` the search without the setting is next.
-    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
+    /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
+    /// before the first new one. With `Nothing` the search without the setting is next.
+    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
         if let Some(s) = clock.0 {
             s.turns.on_clock(self.weight, until.unwrap_or_else(|| Instant::now() + Duration::from_secs(1)));
         }
-        let flow = &mut self.store.flow;
-        flow.sharing = clock.0;
+        let tree = &mut self.store.tree;
+        tree.sharing(clock.0);
         let mut reused = 0;
-        if from.is_some_and(|old| kept && flow.advance_to(e, old, s, cfg)) {
-            flow.aim(s, cfg);
-            reused = flow.visits();
+        if from.is_some_and(|old| kept && tree.advance_to(e, old, s, cfg)) {
+            tree.aim(s, cfg);
+            reused = tree.visits();
         } else {
-            match flow.plant_by(map, s, cfg, self.by) {
+            match tree.plant_by(map, s, cfg, self.by) {
                 Ok(()) => {}
                 Err(Not::Late) => return Err(Nothing::Late),
                 Err(Not::Lost) => {
@@ -335,26 +485,31 @@ impl Seat {
                 }
             }
         }
-        let (before, was) = (flow.visits(), (flow.batches, flow.held));
-        flow.guide = self.guide.take();
-        let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s })).is_ok();
-        flow.guide = None;
+        if let Some((me, tell)) = begins {
+            tell(&if reused > 0 { std::mem::take(&mut tree.root()[me]) } else { Vec::new() });
+        }
+        let (before, was) = (tree.visits(), tree.did());
+        tree.guided_by(self.guide.take());
+        let whole = tree.run(lines, until, out, &Lead { e, cfg, root: s }).is_ok();
+        tree.guided_by(None);
         drop(clock);
-        count(5, (flow.batches - was.0) as u32);
-        count(6, (flow.held - was.1) as u32);
-        let lines = flow.visits().saturating_sub(before);
+        count(5, (tree.did().0 - was.0) as u32);
+        count(6, (tree.did().1 - was.1) as u32);
+        let lines = tree.visits().saturating_sub(before);
         if !whole {
             self.folder.stalled(&e.map.name);
             // With enough of the time left another search starts afresh; with little left the tree
             // as it stands is worth more (the lines still out count with their turns' averages).
-            if flow.visits() < ENOUGH || until.is_none_or(|u| Instant::now() + SHORT < u) {
+            if tree.visits() < ENOUGH || until.is_none_or(|u| Instant::now() + SHORT < u) {
                 return Err(Nothing::Silent);
             }
         }
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: flow.root(), settled: [flow.settled(0), flow.settled(1)], asked: [flow.asked(0), flow.asked(1)], turned: [flow.turned(0), flow.turned(1)], earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
+        let root = tree.root();
+        let (settled, asked, turned) = tree.ruled(&root);
+        Ok(Found { settled, asked, turned, root, earned: tree.earned(cfg), value: tree.value(), lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how
@@ -364,16 +519,16 @@ impl Seat {
         if !self.kept {
             return None;
         }
-        let flow = &mut self.store.flow;
-        flow.sharing = self.sharing.map(|s| Sharing { weight: None, ..s });
-        let was = (flow.batches, flow.held);
-        let more = flow.ponder(me, ours, lines, until, self.out);
-        count(5, (flow.batches - was.0) as u32);
-        count(6, (flow.held - was.1) as u32);
+        let tree = &mut self.store.tree;
+        tree.sharing(self.sharing.map(|s| Sharing { weight: None, ..s }));
+        let was = tree.did();
+        let more = tree.ponder(me, ours, lines, until, self.out);
+        count(5, (tree.did().0 - was.0) as u32);
+        count(6, (tree.did().1 - was.1) as u32);
         match more {
             Ok(n) => {
                 count(3, n?);
-                Some((n?, flow.root()[1 - me].iter().map(|a| (a.0, a.1)).collect()))
+                Some((n?, tree.root()[1 - me].iter().map(|a| (a.0, a.1)).collect()))
             }
             Err(_) => {
                 self.folder.stalled("the wait for a tick");

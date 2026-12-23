@@ -6,13 +6,14 @@
 //! waits counts as the average of the turns it took, and few may wait below one position.
 
 use crate::tree::{root, GAct, GNode, NONE};
+use crate::share::SHARE;
 use crate::turns::Sharing;
 use crate::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Guide, PvConfig, Ruled};
+use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Guide, Keep, PvConfig, Ruled};
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -111,6 +112,13 @@ pub fn buckets(n: usize) -> usize {
 extern "C" {
     fn gs_flow(how: *const FlowHow, nodes: *mut GNode, pos: *mut GPos, acts: *mut GAct, table: *mut Kid, places: u32) -> *mut c_void;
     fn gs_flow_close(f: *mut c_void);
+    fn gs_flow_apart(f: *mut c_void, core: f32, grain: f32, most: u32);
+    fn gs_flow_share(f: *mut c_void, k: u32, node: u32);
+    fn gs_flow_took(f: *mut c_void, core: f32, little: f32, out: *mut u32, most: u32) -> u32;
+    fn gs_flow_kid(f: *mut c_void, node: u32, pair: u32, add: bool) -> u32;
+    fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
+    fn gs_flow_recall(f: *mut c_void, most: u32);
+    fn gs_flow_far(f: *const c_void) -> u32;
     fn gs_flow_plant(f: *mut c_void);
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
     fn gs_flow_finish(f: *mut c_void);
@@ -195,6 +203,15 @@ pub trait Chip {
     fn worked(&mut self) -> f64 {
         0.0
     }
+    /// The same without a wait for those whose times are not known yet (`gm_spent`).
+    fn spent(&mut self) -> f64 {
+        0.0
+    }
+    /// For measuring: what the Neural Engine did since the last call, if it runs the network (`open_beside`): runs, boards in them, and
+    /// the seconds they took.
+    fn engine_did(&mut self) -> [f64; 3] {
+        [0.0; 3]
+    }
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -249,6 +266,12 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn worked(&mut self) -> f64 {
         (**self).worked()
     }
+    fn spent(&mut self) -> f64 {
+        (**self).spent()
+    }
+    fn engine_did(&mut self) -> [f64; 3] {
+        (**self).engine_did()
+    }
 }
 
 /// For tests: while it is set the GPU gets batches with nothing to do, and says at once that they are done.
@@ -263,6 +286,26 @@ pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool,
     #[cfg(not(gpusearch))]
     {
         let _ = (maps, how, size, side, silent);
+        Err("built without Metal 4".into())
+    }
+}
+
+/// The same with the Neural Engine running the network for the batches (`gpu::Metal::engine`), if its models `MAP.whole.v512.mlmodelc` are in
+/// folder `models`; without them the GPU does that too.
+pub fn open_beside(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, models: &std::path::Path, silent: &'static std::sync::atomic::AtomicBool) -> Result<Box<dyn Chip + Send>, String> {
+    #[cfg(gpusearch)]
+    {
+        let paths: Vec<String> = maps.iter().map(|m| models.join(format!("{}.whole.v{}.mlmodelc", m.0.map, crate::wave::PLACE_VIEWS)).to_string_lossy().to_string()).collect();
+        let mut m = gpu::Metal::open(maps, &FlowHow { armed: 0, ..*how }, size, true)?;
+        match paths.iter().find(|p| !std::path::Path::new(p).exists()) {
+            Some(p) => eprintln!("gpu search: {p} is not there: the Neural Engine is left alone"),
+            None => m.engine(&paths)?,
+        }
+        Ok(Box::new(m.silent_while(silent)))
+    }
+    #[cfg(not(gpusearch))]
+    {
+        let _ = (maps, how, size, models, silent);
         Err("built without Metal 4".into())
     }
 }
@@ -527,6 +570,8 @@ impl<C: Chip> Flow<C> {
         }
         self.settle();
         (self.ruled, self.liked) = (Ruled::default(), [None; 2]);
+        // (a solver beside the next search is shown the lists at its start)
+        self.shown = u32::MAX;
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())
     }
@@ -583,11 +628,38 @@ impl<C: Chip> Flow<C> {
         });
         self.ruled = ruled;
     }
+    /// `listen` for the core's half of a search in two (`joint`), whose root has just been given the shares of the other half's: turns
+    /// that are ruled out get none again. No turns are added, since the two lists have to stay the same.
+    pub(crate) fn listen_as_half(&mut self) {
+        if self.guide.is_none() {
+            return;
+        }
+        if self.ruled.any() {
+            let mut ruled = std::mem::take(&mut self.ruled);
+            self.edit_root(|a| ruled.put(a));
+            self.ruled = ruled;
+        }
+        self.listen_to(false);
+    }
     /// Takes in what the solver beside the search has found since, and tells it of the root's lists and lines.
     #[inline]
     fn listen(&mut self) {
+        self.listen_to(true);
+    }
+    /// `adds`: turns it names that are not in the lists join them.
+    fn listen_to(&mut self, adds: bool) {
         let Some(g) = self.guide.take() else { return };
-        let news = g.heard();
+        let mut news = g.heard();
+        if !adds && !news.is_empty() {
+            let l = self.lists();
+            for t in &mut news {
+                for x in 0..2 {
+                    if let Keep::Open(_, more) = &mut t.keep[x] {
+                        more.retain(|m| l[x].iter().any(|a| a.turn() == *m));
+                    }
+                }
+            }
+        }
         let n = self.visits();
         if !news.is_empty() {
             let mut ruled = std::mem::take(&mut self.ruled);
@@ -714,7 +786,7 @@ impl<C: Chip> Flow<C> {
     /// (`more`: seconds that the tree is searched on after this)
     fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         let r = self.go_on(lines, until, more, ahead, lead);
-        if self.sharing.is_some() {
+        if self.holding {
             unsafe { gs_flow_most(self.f, self.most) };
             self.holding = false;
         }
@@ -747,9 +819,9 @@ impl<C: Chip> Flow<C> {
                 break;
             }
             // (once a batch: the others begin and end their moves in the middle of ours)
-            if let Some(s) = self.sharing.filter(|_| batches != Some(self.batches)) {
+            if batches != Some(self.batches) {
                 batches = Some(self.batches);
-                let less = s.now();
+                let less = self.sharing.and_then(|s| s.now()).or_else(|| SHARE.now().less(self.most));
                 ahead = less.map_or(most, |l| (l.0.max(1) as usize).min(most));
                 unsafe { gs_flow_most(self.f, less.map_or(self.most, |l| l.1.clamp(1, self.most))) };
                 self.holding = less.is_some();
@@ -798,6 +870,68 @@ impl<C: Chip> Flow<C> {
         self.last = Instant::now();
         self.drain(until)?;
         Ok(self.told().0.lines - from)
+    }
+
+    /// From now on this is one half of a search (`joint`), and its root is shared with the other half.
+    /// While less than `core` of its lines go to pairs of its own it takes more (`took`).
+    /// One line for the other half counts as `grain` more of those that went the same way, up to `most` in all: as `recall`.
+    pub(crate) fn apart(&mut self, core: f64, grain: f64, most: u32) {
+        unsafe { gs_flow_apart(self.f, core as f32, grain as f32, most) };
+    }
+    /// Position `node` is the `k`th shared one, and counts there as it stands now. To be said again after every change to its counts.
+    pub(crate) fn share(&mut self, k: usize, node: u32) {
+        unsafe { gs_flow_share(self.f, k as u32, node) };
+    }
+    /// The positions it took since the last call, and the lines they had then. From now on its part is `core`, and it takes only pairs where the other half can't have had more than `little` lines.
+    pub(crate) fn took(&mut self, core: f64, little: f64) -> Vec<[u32; 2]> {
+        let mut all = Vec::new();
+        let mut some = [[0u32; 2]; 256];
+        loop {
+            let n = unsafe { gs_flow_took(self.f, core as f32, little as f32, some.as_mut_ptr().cast(), 256) } as usize;
+            all.extend(&some[..n]);
+            if n < 256 { return all; }
+        }
+    }
+    /// What this pair of turns leads to from position `node`; with `add` it is asked for if it is not there yet.
+    pub(crate) fn kid(&mut self, node: u32, pair: u32, add: bool) -> Option<u32> {
+        let id = unsafe { gs_flow_kid(self.f, node, pair, add) };
+        (id != NONE).then_some(id)
+    }
+    /// The lines since the last `recall` that picked a pair of turns of the other half's: the position, the pair, how many.
+    pub(crate) fn abroad(&mut self) -> Vec<(u32, u32, u32)> {
+        let n = unsafe { gs_flow_abroad(self.f, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) } as usize;
+        let mut v = [vec![0u32; n], vec![0u32; n], vec![0u32; n]];
+        let [a, b, c] = &mut v;
+        unsafe { gs_flow_abroad(self.f, a.as_mut_ptr(), b.as_mut_ptr(), c.as_mut_ptr(), n as u32) };
+        (0..n).map(|i| (v[0][i], v[1][i], v[2][i])).collect()
+    }
+    /// How many positions such lines came by.
+    pub(crate) fn far(&self) -> u32 { unsafe { gs_flow_far(self.f) } }
+    /// They are not counted here any more. Until the next time they count for `most` lines at most, or as many as there are.
+    pub(crate) fn recall(&mut self, most: u32) {
+        unsafe { gs_flow_recall(self.f, most) };
+    }
+    /// One turn of `run`'s loop, for who has other things to do beside it: answers that are there are taken in, a batch goes if one may, a few
+    /// lines go down. Returns how many did; None: there is nothing to do before the next answers.
+    pub(crate) fn turn(&mut self, ahead: usize) -> Result<Option<u32>, Lost> {
+        while !self.out.is_empty() && self.done(0.0)? { self.settle(); }
+        // (only what waits is still worked out then)
+        if unsafe { gs_flow_full(self.f) } { return Ok((self.out.len() < ahead && self.hand_over()).then_some(0)); }
+        if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 && self.hand_over() { return Ok(Some(0)); }
+        match unsafe { gs_flow_walk(self.f, 8) } {
+            0 => Ok((self.out.len() < ahead && self.hand_over()).then_some(0)),
+            n => Ok(Some(n as u32)),
+        }
+    }
+    /// Waits for the oldest batch, if one is out.
+    pub(crate) fn pause(&mut self, until: Option<Instant>) -> Result<(), Lost> {
+        if !self.out.is_empty() && self.done_by(until)? { self.settle(); }
+        Ok(())
+    }
+    /// Every line that is under way gets its result.
+    pub(crate) fn finish(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        unsafe { gs_flow_goal(self.f, u32::MAX) };
+        self.drain(until)
     }
 
     /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come

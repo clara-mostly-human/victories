@@ -34,7 +34,7 @@ fn main() {
         let cfg = PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_flow_nodes as usize, corner: pb.corner_for(me, &e.map.name), even_root: pb.wide_root(), ..Default::default() };
         loop {
             if let Some(mut seat) = marshal::gpuflow::seat(&pb.tree_pv_gpu_dir, ways, e, None) {
-                if let Ok(f) = seat.search(e, s, &cfg, None, lines, None) {
+                if let Ok(f) = seat.search(e, s, &cfg, None, lines, None, None) {
                     return f;
                 }
             }

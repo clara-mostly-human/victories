@@ -1,0 +1,116 @@
+//! One search on the whole chip (`joint`): what a move gets at live speed. The core goes down its half of the tree one line at a time, the GPU
+//! searches the rest in waves, both on the same position.
+//!   joint NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTH] [ROOM OF THE WAVES] [ROOM OF THE CORE] [MAPS]
+//! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048,batches=2,together=8: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
+//! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
+//! that while it would only wait. JOINT_NEW=1: every move with a new tree and no waiting. JOINT_CHECK=1: after every move
+//! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
+//! runs on the processor, far slower.
+
+use std::time::{Duration, Instant};
+use victris_engine::pvnet::PvNet;
+use victris_engine::pvsearch::{PvConfig, Rng};
+use victris_engine::Engine;
+use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, Lead};
+use victris_gpusearch::game::game;
+use victris_gpusearch::joint::{Joint, JointHow};
+use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
+use victris_gpusearch::Tables;
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
+    let (think, wait, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 10));
+    let maps: Vec<String> = a.get(7).map_or("arena-21,columns-21,pillars-21", |v| v).split(',').map(|m| m.to_string()).collect();
+    let nets: Vec<&'static PvNet> = maps.iter().map(|m| &*Box::leak(Box::new(PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened()))).collect();
+    let engines: Vec<_> = maps.iter().map(|m| Engine::shipped(m)).collect();
+    let mut wide = WaveHow { width: number(4, 16384), ..WaveHow::with_room(number(5, 2_000_000)) };
+    let mut how = JointHow::default();
+    let (mut out, mut waiting, mut together) = (2, 2048, 1);
+    for (k, v) in std::env::var("JOINT_SET").unwrap_or_default().split(',').filter_map(|w| w.split_once('=')) {
+        match k {
+            "core" => how.core = v.parse().unwrap(),
+            "slices" => how.slices = v.parse().unwrap(),
+            "grain" => how.grain = v.parse().unwrap(),
+            "shared" => how.shared = v.parse().unwrap(),
+            "less" => how.less = v.parse().unwrap(),
+            "little" => how.little = v.parse().unwrap(),
+            "calm" => how.calm = v.parse().unwrap(),
+            "share" => wide.share = v.parse().unwrap(),
+            "both" => wide.both = v != "0",
+            "out" => out = v.parse().unwrap(),
+            "waiting" => waiting = v.parse().unwrap(),
+            "together" => together = v.parse().unwrap(),
+            "batches" => how.out = v.parse().unwrap(),
+            _ => panic!("no setting {k}"),
+        }
+    }
+    let beside = std::env::var("JOINT_BESIDE").map_or(0, |v| v.parse().unwrap());
+    let (new, check) = (std::env::var_os("JOINT_NEW").is_some(), std::env::var_os("JOINT_CHECK").is_some());
+    let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
+    let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
+    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let one = FlowHow { most: waiting, together, known: 512 << 10, ..FlowHow::with_room(number(6, 1_200_000)) };
+    let chip = if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
+    let chip: Box<dyn Chip + Send> = chip.unwrap_or_else(|why| {
+        println!("on this processor: {why}");
+        Box::new(flow::Slow::new(parts.clone(), &one, 128, 2))
+    });
+    let sea: Box<dyn Sea + Send> = wave::open(parts.clone(), &wide, [0, 1, 0, 2][beside], models.as_ref()).unwrap_or_else(|why| {
+        println!("on this processor: {why}");
+        Box::new(wave::Slow::new(parts, &wide))
+    });
+    let mut core = Flow::new(chip, &one);
+    core.chip.look_up(true);
+    let mut q = Joint::new(core, Waves::new(sea, &wide), how);
+    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+    let games: Vec<_> = std::thread::scope(|t| {
+        let all: Vec<_> = engines.iter().zip(&nets).map(|(e, net)| t.spawn(move || game(e, net, cfg, ticks as usize))).collect();
+        while !all.iter().all(|g| g.is_finished()) {
+            q.flow.chip.stay_ready();
+            q.waves.sea.stay_ready();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        all.into_iter().map(|g| g.join().unwrap()).collect()
+    });
+    #[cfg(target_os = "macos")]
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
+    let mut rng = Rng::new(5);
+    let mut wrong = 0;
+    for (m, map) in maps.iter().enumerate() {
+        // sums over the moves: all lines, the core's, the waves', lines kept, more while waiting, waves, dropped, times told, ms that took, over time
+        let mut sum = [0f64; 10];
+        let (mut late, mut fewest) = (0f64, u32::MAX);
+        q.flow.chip.engine_did();
+        let mut nine = [0f64; 3];
+        for (t, (s, pair)) in games[m].iter().enumerate() {
+            let begun = Instant::now();
+            let kept = t > 0 && !new && q.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
+            if kept { q.aim(s, &cfg) } else { q.plant_by(m, s, &cfg, None).unwrap(); }
+            let (had, was) = (q.visits(), q.waves.told());
+            let lines = q.run(u32::MAX, Some(begun + think), out, &Lead { e: &engines[m], cfg: &cfg, root: s }).unwrap();
+            let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
+            for (s, v) in nine.iter_mut().zip(q.flow.chip.engine_did()) { *s += v / ticks as f64; }
+            let is = q.waves.told();
+            let waves = (is.lines - is.lent) as f64 - if kept { (was.lines - was.lent) as f64 } else { 0.0 };
+            (late, fewest) = (late.max(over), fewest.min(lines));
+            for (s, v) in sum.iter_mut().zip([lines as f64, q.did.core as f64, waves, if kept { had as f64 } else { 0.0 }, 0.0, (is.waves - if kept { was.waves } else { 0 }) as f64, (is.capped - if kept { was.capped } else { 0 }) as f64, q.did.times as f64, q.did.took * 1e3, over]) { *s += v / ticks as f64; }
+            if check {
+                assert!(q.waves.quiet());
+                if let Err(why) = q.waves.adds_up() {
+                    println!("{map}, move {t}: {why}");
+                    wrong += 1;
+                }
+                let a = q.waves.audit(&engines[m], nets[m], &cfg, s, 300, &mut rng);
+                if a.faults > 0 { println!("{map}, move {t}: {} of {} positions wrong: {:?}", a.faults, a.positions, a.first); }
+                wrong += a.faults;
+            }
+            if !new { sum[4] += q.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), out).unwrap().unwrap_or(0) as f64 / ticks as f64; }
+        }
+        println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0}, the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times, {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most",
+            think.as_millis(), sum[0], sum[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], sum[8], sum[9]);
+        if nine[0] > 0.0 { println!("{map}: the Neural Engine read {:.0} boards a move for the core's half in {:.0} runs, {:.0} ms of work", nine[1], nine[0], nine[2] * 1e3); }
+    }
+    if check { println!("{wrong} wrong"); }
+    std::process::exit((wrong > 0) as i32);
+}
