@@ -22,6 +22,16 @@ pub type Waits = [u8; 6];
 /// As a wait of ours in a setup: any.
 const ANY: u8 = u8::MAX;
 
+/// Which attacks are the gun, the push and the frost burst.
+pub fn weapons(e: &Engine) -> [usize; 3] {
+    let kind = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap_or(0);
+    [
+        kind(|k| matches!(k, AttackKind::Projectile { .. })),
+        kind(|k| matches!(k, AttackKind::Burst { .. })),
+        kind(|k| matches!(k, AttackKind::Area { .. })),
+    ]
+}
+
 /// `Waits` of fighter `i` and for how many ticks its power-up still runs, the one to come counted.
 pub fn waits(s: &State, i: usize, weapons: &[usize; 3]) -> (Waits, i32) {
     let f = &s.fighters[i];
@@ -91,12 +101,7 @@ impl Book {
     /// Reads the file's text for the map and rules of `e`. Lines that cannot be used are returned
     /// with the reason.
     pub fn read(e: &Engine, text: &str) -> (Book, Vec<String>) {
-        let kind = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap_or(0);
-        let weapons = [
-            kind(|k| matches!(k, AttackKind::Projectile { .. })),
-            kind(|k| matches!(k, AttackKind::Burst { .. })),
-            kind(|k| matches!(k, AttackKind::Area { .. })),
-        ];
+        let weapons = weapons(e);
         let (w, h) = (e.map.w, e.map.h);
         let floor = |p: P| p[0] >= 0 && p[1] >= 0 && p[0] < w && p[1] < h && !e.map.is_wall(p);
         // a mirror may be used when it takes the map onto itself
@@ -168,7 +173,7 @@ fn flip(p: P, m: (bool, bool), (w, h): (i32, i32)) -> P {
 }
 
 /// One line: our tile, theirs, the turns and the rest.
-fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>, Entry), String> {
+pub(crate) fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>, Entry), String> {
     let pair = |k: &str| -> Option<[i32; 2]> {
         let a = v.get(k)?.as_array()?;
         Some([a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32])
@@ -221,7 +226,7 @@ fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>,
     ))
 }
 
-fn mirrored(t: &RawTurn, m: (bool, bool), w: i32, h: i32) -> RawTurn {
+pub(crate) fn mirrored(t: &RawTurn, m: (bool, bool), w: i32, h: i32) -> RawTurn {
     use crate::geom::DIR_VEC;
     let dir = |d: DirIn| match d {
         DirIn::Dir(d) => {

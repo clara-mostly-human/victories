@@ -31,6 +31,7 @@ pub mod replay;
 pub mod rules;
 pub mod searcher;
 pub mod setupbook;
+pub mod setuppack;
 pub mod setups;
 pub mod costs;
 pub mod stayout;
