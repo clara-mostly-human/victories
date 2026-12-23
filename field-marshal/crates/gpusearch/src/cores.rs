@@ -7,7 +7,7 @@
 //! itself, and only waits meanwhile, so there are a few more threads than cores that are meant to work.
 
 use crate::corenet::{half, whole};
-use crate::flow::{buckets, part_len, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
+use crate::flow::{buckets, part_len, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, PATIENT, SLOTS};
 use crate::tree::{GAct, GNode};
 #[cfg(gpusearch)]
 use crate::wave::PLACE_VIEWS;
@@ -408,6 +408,8 @@ pub struct Cores {
     last: Instant,
     /// for tests: while it is set no batch is ever done
     silent: Option<&'static AtomicBool>,
+    /// (`Chip::hasty`)
+    hasty: bool,
 }
 
 impl Cores {
@@ -436,7 +438,7 @@ impl Cores {
                 }
             }).map_err(|e| e.to_string())
         }).collect::<Result<Vec<_>, _>>()?;
-        let mut c = Cores { work, threads, maps: maps.into_iter().map(|m| m.1).collect(), now: 0, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], max_acts: how.max_acts, even: how.even, look_up: true, each: 1.0, spared: (0, 0), last: Instant::now(), silent: None };
+        let mut c = Cores { work, threads, maps: maps.into_iter().map(|m| m.1).collect(), now: 0, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], max_acts: how.max_acts, even: how.even, look_up: true, each: 1.0, spared: (0, 0), last: Instant::now(), silent: None, hasty: false };
         c.clear();
         Ok(c)
     }
@@ -464,7 +466,9 @@ impl Cores {
     }
     /// Whether the batch in place `slot` is as far as `far`, after a wait of up to `wait` seconds, in which this thread lends a hand.
     fn wait(&mut self, slot: usize, far: u32, wait: f64) -> Result<bool, Lost> {
-        let patience = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+        // (a program that takes all cores for a second holds the threads up, and nothing is wrong with them: who has a time to end by waits until then)
+        let ends = wait < PATIENT && !self.hasty;
+        let patience = || if ends { f64::INFINITY } else if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         if self.is_silent() { return silence(wait, patience()); }
         let state = || self.work.place[slot].state.load(Acquire);
         let mut now = state();
@@ -474,7 +478,7 @@ impl Cores {
             while now < far {
                 let t = from.elapsed().as_secs_f64();
                 if t >= patience {
-                    eprintln!("gpu search: no answer of the slow cores and the Neural Engine in {:.0} ms", t * 1e3);
+                    rank::say(format!("gpu search: no answer of the slow cores and the Neural Engine in {:.0} ms", t * 1e3));
                     return Err(Lost);
                 }
                 if t >= wait { break; }
@@ -483,7 +487,7 @@ impl Cores {
             }
         }
         if now == FAILED {
-            eprintln!("gpu search: the Neural Engine failed");
+            rank::say("gpu search: the Neural Engine failed".into());
             return Err(Lost);
         }
         if now >= far { self.last = Instant::now(); }
@@ -550,6 +554,12 @@ impl Chip for Cores {
         p.lists.close(batch);
         p.make.open(batch, n.div_ceil(PIECE));
         w.ring();
+    }
+    fn hasty(&mut self, on: bool) {
+        self.hasty = on;
+    }
+    fn held_up(&self) -> bool {
+        true
     }
     fn early(&self) -> bool {
         true

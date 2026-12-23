@@ -8,7 +8,7 @@
 //! together still goes by the clock, so on a busy machine some runs play other games than the rest.)
 //! One test, because the counters and the stand-in are the process's.
 
-use marshal::arena::play;
+use marshal::arena::{play, think_report};
 use marshal::gpuflow::{wait, COUNTS, SILENT, STAND_IN, STORES};
 use marshal::policy::{pv_forget, pv_kept, Playbook, PV_GUESS_STATS};
 use serde_json::json;
@@ -131,6 +131,31 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
         let after = counts();
         println!("values first, {cores} threads: {} ticks, {} searches, {} lines", g.ticks, after[0] - before[0], after[2] - before[2]);
         assert!(g.mismatches == 0 && after[4] == before[4] && (after[0] - before[0]) as i32 > g.ticks / 2 && after[1] > before[1] + 10);
+        if cores == 0 { continue; }
+        // another program takes the cores from those threads for a while, again and again: every turn comes on time all the same, most by the tree that is there
+        let held_up = Playbook { name: "held up".into(), tree_iters: 0, tree_ms: 60, ..engine.clone() };
+        let over = AtomicBool::new(false);
+        std::env::set_var("ARENA_THINK", "1");
+        let g = std::thread::scope(|t| {
+            t.spawn(|| {
+                for k in 0.. {
+                    if over.load(Relaxed) { break; }
+                    SILENT.store(k % 2 == 1, Relaxed);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                SILENT.store(false, Relaxed);
+            });
+            let g = play(&Engine::shipped("pillars-21"), 16, [&held_up, &held_up]);
+            over.store(true, Relaxed);
+            g
+        });
+        std::env::remove_var("ARENA_THINK");
+        let said = think_report();
+        println!("held up: {} ticks, given up {} times\n{said}", g.ticks, counts()[4] - after[4]);
+        let longest = |note: &str| said.lines().filter(|l| l.starts_with(&format!("held up {note}"))).map(|l| l.split("longest ").nth(1).unwrap().split(' ').next().unwrap().parse::<f64>().unwrap()).fold(0.0, f64::max);
+        // (without a tree the processor's own search takes over, after a quarter of a second where the threads had slept: a move has 450 ms)
+        let (kept, others) = (longest("pv-gpu-flow"), longest("pv"));
+        assert!(g.mismatches == 0 && kept > 60.0 && kept < 60.0 + 60.0 && others < 60.0 + 260.0, "a turn took {kept} ms by the tree, {others} ms without");
     }
 
     // no more than so many lines from turn to turn, those of the wait for the next tick among them

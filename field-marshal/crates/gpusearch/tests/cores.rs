@@ -2,6 +2,7 @@
 //! after another, in whole searches, and where the network stays silent or fails. Here the network is on the threads' own cores.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn};
@@ -151,6 +152,79 @@ fn it_comes_back_after_a_silence_and_after_a_failure() {
     }
     f.plant(0, &s, &cfg).unwrap();
     assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+}
+
+/// The threads get no core, or the Neural Engine never answers: a move ends on time with the tree it has, and so does the next one, by what the tree knows of the position
+/// after it. What comes in the end is taken in, and nothing is lost by it.
+#[test]
+fn a_move_ends_on_time_when_no_answer_comes() {
+    static SILENT: AtomicBool = AtomicBool::new(false);
+    let how = FlowHow { most: 512, known: 1 << 12, ..FlowHow::with_room(60_000) };
+    let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
+    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(Nets::new([&net], 64)), 2, 0).unwrap().silent_while(&SILENT), &how);
+    let s = e.new_match(5);
+    let ms = Duration::from_millis;
+    for long in [false, true] {
+        f.plant(0, &s, &cfg).unwrap();
+        assert_eq!(f.run(8_000, None, 4, None), Ok(8_000));
+        let begun = Instant::now();
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(ms(20));
+                SILENT.store(true, Relaxed);
+            });
+            let n = f.run(u32::MAX, Some(begun + ms(250)), 4, None);
+            let took = begun.elapsed();
+            assert!(n.is_ok() && !f.lost() && took >= ms(250) && took < ms(250 + 60), "{n:?} after {took:?}");
+        });
+        let (visits, best) = (f.visits(), f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0));
+        assert!(visits >= 8_000);
+        let mut next = s;
+        e.step(&mut next, &best);
+        if !long { SILENT.store(false, Relaxed); }
+        let begun = Instant::now();
+        f.due(Some(begun + ms(250)));
+        assert!(f.advance_to(&e, &s, &next, &cfg));
+        let n = f.run(u32::MAX, Some(begun + ms(250)), 4, None);
+        let took = begun.elapsed();
+        assert!(took < ms(250 + 60), "{took:?}");
+        assert!(f.visits() > 100 && f.root()[0].len() > 1 && f.root()[1].iter().any(|t| t.1 > 0));
+        // (what was out came after all, or the store is of use again once the chip is)
+        assert_eq!((n.is_ok(), f.lost()), (!long, long));
+        SILENT.store(false, Relaxed);
+        assert!(f.recover());
+    }
+    // where the game went on to a position that the tree does not have, the move is not spent on waiting for it
+    f.plant(0, &s, &cfg).unwrap();
+    assert_eq!(f.run(3_000, None, 4, None), Ok(3_000));
+    SILENT.store(true, Relaxed);
+    f.run(u32::MAX, Some(Instant::now() + ms(30)), 4, None).unwrap();
+    let begun = Instant::now();
+    f.due(Some(begun + ms(250)));
+    assert!(!f.advance_to(&e, &s, &e.new_match(6), &cfg) && begun.elapsed() < ms(120), "{:?}", begun.elapsed());
+    // and without a tree the search says at once that nothing comes, however long the move is
+    assert!(f.plant_by(0, &s, &cfg, Some(begun + ms(2_000))).is_err() && begun.elapsed() < ms(1_000));
+    SILENT.store(false, Relaxed);
+    assert!(f.recover());
+    f.plant(0, &s, &cfg).unwrap();
+    assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+}
+
+/// A search on the slow cores that is not done by its time goes before the others from then on; one that is, does not.
+#[test]
+fn a_late_search_goes_first() {
+    use victris_gpusearch::rank;
+    let ms = Duration::from_millis;
+    let was = rank::late();
+    for _ in 0..20 { drop(rank::spare_until(2, Some(Instant::now() + ms(200)))); }
+    std::thread::sleep(ms(260));
+    assert_eq!(rank::late(), was);
+    let held = rank::spare_until(2, Some(Instant::now() + ms(20)));
+    rank::say("a line that another thread writes".into());
+    std::thread::sleep(ms(100));
+    assert_eq!(rank::late(), was + 1);
+    drop(held);
+    assert!(rank::spare_until(0, Some(Instant::now())).is_none());
 }
 
 /// A root whose numbers cannot be true ends the search as a silence does, before a turn is chosen by it.

@@ -6,6 +6,7 @@
 //! waits counts as the average of the turns it took, and few may wait below one position.
 
 use crate::tree::{can_be, root, spoilt, GAct, GNode, NONE};
+use crate::rank;
 use crate::share::SHARE;
 use crate::tops::{self, Tops, Tree};
 use crate::turns::Sharing;
@@ -206,6 +207,13 @@ pub trait Chip {
     /// where the next batch's asks go (one of `SLOTS` places, by turns)
     fn asks(&mut self, slot: usize) -> &mut [GAsk];
     fn start(&mut self, slot: usize, n: usize);
+    /// Its batches are made by threads of this process, which any other program may hold up for a second: a silence is no fault of theirs. While
+    /// `on` is not set, a wait with an end says no more than that nothing is there yet.
+    fn hasty(&mut self, _on: bool) {}
+    /// The same as a question.
+    fn held_up(&self) -> bool {
+        false
+    }
     /// Whether the oldest batch is done, after a wait of up to `wait` seconds. Err: it took longer
     /// than a batch ever should, and was waited for as long as that.
     fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost>;
@@ -297,6 +305,12 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         (**self).answers(slot)
     }
+    fn hasty(&mut self, on: bool) {
+        (**self).hasty(on)
+    }
+    fn held_up(&self) -> bool {
+        (**self).held_up()
+    }
     fn early(&self) -> bool {
         (**self).early()
     }
@@ -378,6 +392,8 @@ const KEEP: f64 = 125_000.0;
 /// How long after its time a search still waits for the answers it asked for, which else takes 1 to
 /// 3 ms. After that it ends without them: a move that is late is worth less than a few lines.
 const GRACE: Duration = Duration::from_millis(15);
+/// How long it waits for batches that other programs may hold up (`Chip::held_up`) while the bot would have something else to do.
+const SHORTLY: Duration = Duration::from_millis(45);
 /// Searches that ended late, of which the first hundred say so.
 static LATE: AtomicU32 = AtomicU32::new(0);
 /// For `Chip::done`: as long as the chip thinks a batch may take.
@@ -442,6 +458,8 @@ pub struct Flow<C: Chip> {
     onward: Onward,
     /// what it and another tree of the same position tell each other (`twin.rs`)
     pub tops: Option<Box<Tops>>,
+    /// when the move that begins with the next `advance_to` has to end
+    due: Option<Instant>,
     /// positions in the store when it was last moved together for the root as it is, 0 not yet
     tidied: u32,
     /// positions and lines a second and seconds of the last search that went by time
@@ -529,7 +547,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= (how.max_acts + how.own) as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, due: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -701,6 +719,13 @@ impl<C: Chip> Flow<C> {
     }
     /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
     pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
+        // (without a tree there is nothing to answer with: after a silence the processor's own search needs the rest of the time)
+        self.chip.hasty(true);
+        let r = self.plant_soon(map, s, cfg, until);
+        self.chip.hasty(false);
+        r
+    }
+    fn plant_soon(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
         (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
         if self.lost {
             return Err(Not::Lost);
@@ -852,7 +877,7 @@ impl<C: Chip> Flow<C> {
         }
         let late = until.map_or(0.0, |u| clock::since(u) * 1e3);
         if late > 8.0 && LATE.fetch_add(1, Relaxed) < 100 {
-            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", clock::since(self.last) * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy() * 1e3);
+            rank::say(format!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", clock::since(self.last) * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy() * 1e3));
         }
         r
     }
@@ -1095,6 +1120,8 @@ impl<C: Chip> Flow<C> {
     /// in the shares they have now (`pvsearch::Search::ponder`). None: that turn is not one of the
     /// root's, or nothing was searched yet.
     pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, mut until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
+        // (a word from the ladder may come while it waits)
+        if until.is_none() && self.chip.held_up() { until = Some(clock::now() + SHORTLY); }
         if !self.closed(until)? {
             return Ok(Some(0));
         }
@@ -1142,10 +1169,24 @@ impl<C: Chip> Flow<C> {
     }
     /// The same when only the position the game came to is known (`pvsearch::Search::advance_to`): of
     /// the pairs of turns that lead to `now`, the one most lines went through.
+    /// With `due` what is still out is waited for until then. If it does not come the root moves on all the same, for a turn to be chosen by what is there: the lines that
+    /// are out count with their turns' averages, and the tree is lost after that.
     pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
-        if self.closed(None).is_err() || !self.sound() {
-            return false;
-        }
+        let due = self.due.take().filter(|_| self.chip.held_up());
+        let Ok(closed) = self.closed(due.map(|d| d.min(clock::now() + SHORTLY))) else { return false };
+        if !self.sound() { return false; }
+        if closed { return self.follow(e, old_root, now, cfg, true); }
+        // (where the game went on to a position that is not there, it is for another search to make use of the time)
+        let there = self.follow(e, old_root, now, cfg, false);
+        if there && self.closed(due) == Ok(true) && self.sound() { return self.follow(e, old_root, now, cfg, true); }
+        let there = there && self.sound() && self.follow(e, old_root, now, cfg, true);
+        self.lost = true;
+        there
+    }
+    /// The next `advance_to` is for a move that has to end by then.
+    pub fn due(&mut self, by: Option<Instant>) { self.due = by; }
+    /// Whether the game went on to a position after the root; with `go` that is the root then.
+    fn follow(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig, go: bool) -> bool {
         let l = self.lists();
         let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
         for i in (0..l[0].len()).filter(|i| l[0][*i].n > 0) {
@@ -1161,7 +1202,7 @@ impl<C: Chip> Flow<C> {
             let mut s = *old_root;
             e.step(&mut s, &[l[0][i].turn(), l[1][j].turn()]);
             if s == *now {
-                return self.move_to(i, j, cfg);
+                return !go || self.move_to(i, j, cfg);
             }
         }
         false

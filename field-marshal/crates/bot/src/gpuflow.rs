@@ -65,6 +65,8 @@ pub const MOST: u32 = 2048;
 /// Lines from which a tree cut short by a silence is worth more than a new search in a tenth of a second.
 const ENOUGH: u32 = 1000;
 const SHORT: Duration = Duration::from_millis(100);
+/// A slice of the wait for a tick takes 1 to 2 ms: one that is not over after so long is held up by another program.
+const A_WHILE: Duration = Duration::from_millis(20);
 /// How long a search waits for a store that another one has.
 const BUSY: Duration = Duration::from_millis(10);
 
@@ -480,7 +482,7 @@ impl Seat {
     /// `net`: the network for the processor, for `PvConfig::odds`.
     #[allow(clippy::too_many_arguments)]
     pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
-        let _spare = rank::spare(self.spare);
+        let _spare = rank::spare_until(self.spare, until);
         if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
         let lines = self.within(lines).max(1);
         let (map, kept, out) = (self.map, self.kept, self.out);
@@ -492,6 +494,7 @@ impl Seat {
         let tree = &mut self.store.tree;
         tree.sharing(clock.0);
         let reused;
+        if let Tree::Flow(f) = tree { f.due(until); }
         if from.is_some_and(|old| kept && tree.advance_to(e, old, s, cfg)) {
             tree.aim(s, cfg);
             reused = tree.visits();
@@ -544,7 +547,8 @@ impl Seat {
         }
         let lines = self.within(lines);
         if lines == 0 { return Some((0, self.store.tree.root()[1 - me].iter().map(|a| (a.0, a.1)).collect())); }
-        let _spare = rank::spare(self.spare);
+        // (a word from the ladder may come meanwhile)
+        let _spare = rank::spare_until(self.spare, Some(until.unwrap_or_else(|| Instant::now() + A_WHILE)));
         let tree = &mut self.store.tree;
         tree.sharing(self.sharing.map(|s| Sharing { weight: None, ..s }));
         let was = tree.did();
