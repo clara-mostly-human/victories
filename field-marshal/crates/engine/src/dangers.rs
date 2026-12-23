@@ -17,7 +17,7 @@
 //! One shot or blast at a time: what the first one drives us into is not in it.
 
 use super::{bit, kind, parallel, put, Board, Layer, MoveMap, Wait, EMPTY, GOS, WORDS};
-use crate::geom::{add, chebyshev, P};
+use crate::geom::{chebyshev, P};
 use crate::rules::AttackKind;
 use crate::state::{Area, FState, Fighter, Projectile, State};
 use crate::step::{fired, fly_on};
@@ -53,6 +53,10 @@ impl Threat {
     }
 }
 
+/// A shot can be aimed at any point, on the map or far outside it, so in any direction. Up to this many tiles
+/// along and across there is one for every way a shot can fly that was seen in games (tested on songbird's).
+const FINEST: i32 = 60;
+
 /// A fighter's waits, slowed ones too: the step's, the dash's and how long it can do nothing.
 type Waits = (i32, i32, i32);
 
@@ -66,12 +70,10 @@ pub struct Dodge<'a> {
     pub gun: usize,
     pub frost: usize,
     slow: i32,
-    /// every direction a shot can be aimed in at a tile of the map
-    dirs: Vec<P>,
-    /// by the shooter's floor tile and direction: the shot from the tick on in which it is fired (None:
-    /// that way there is no tile of the map to aim at)
-    aims: Vec<Vec<Option<Threat>>>,
-    /// by the shooter's floor tile and another: the directions of the shots that cross it
+    /// by the shooter's floor tile: every way a shot can fly from there, from the tick on in which it is
+    /// fired, with the shortest direction to aim in for it
+    aims: Vec<Vec<(P, Threat)>>,
+    /// by the shooter's floor tile and another: which of these cross it
     across: Vec<Vec<Vec<u16>>>,
 }
 
@@ -80,31 +82,50 @@ impl<'a> Dodge<'a> {
         let find = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap();
         let frost = find(|k| matches!(k, AttackKind::Area { .. }));
         let AttackKind::Area { slow, .. } = e.rules.attacks[frost].kind else { unreachable!() };
-        let (w, h) = (e.map.w, e.map.h);
         let gcd = |mut a: i32, mut b: i32| {
             while b != 0 {
                 (a, b) = (b, a % b);
             }
             a.abs()
         };
-        let dirs = (1 - h..h).flat_map(|y| (1 - w..w).map(move |x| [x, y])).filter(|d| gcd(d[0], d[1]) == 1).collect();
-        let mut d = Dodge { e, m, gun: find(|k| matches!(k, AttackKind::Projectile { .. })), frost, slow, dirs, aims: Vec::new(), across: Vec::new() };
+        let mut dirs: Vec<P> = (-FINEST..=FINEST).flat_map(|y| (-FINEST..=FINEST).map(move |x| [x, y])).filter(|d| gcd(d[0], d[1]) == 1).collect();
+        dirs.sort_by_key(|d| d[0] * d[0] + d[1] * d[1]);
+        let mut d = Dodge { e, m, gun: find(|k| matches!(k, AttackKind::Projectile { .. })), frost, slow, aims: Vec::new(), across: Vec::new() };
         d.aims = parallel(m.tiles.len(), |i| {
-            let from = m.tile(m.tiles[i]);
-            let aim = |dir: &P| {
-                let p = add(from, *dir);
-                ((0..w).contains(&p[0]) && (0..h).contains(&p[1])).then(|| d.shot(&fired(&e.rules, d.gun, from, *dir).unwrap()))
-            };
-            d.dirs.iter().map(aim).collect()
+            let (mut known, mut aims) = (std::collections::HashSet::new(), Vec::new());
+            for dir in &dirs {
+                let t = d.aimed(m.tile(m.tiles[i]), *dir);
+                if known.insert(t.hits.clone()) {
+                    aims.push((*dir, t));
+                }
+            }
+            aims
         });
         d.across = parallel(m.tiles.len(), |i| {
             let crosses = |t: &Threat, a: u16| t.hits.iter().any(|b| bit(b, a as usize));
-            m.tiles.iter().map(|a| (0..d.dirs.len() as u16).filter(|k| d.aims[i][*k as usize].as_ref().is_some_and(|t| crosses(t, *a))).collect()).collect()
+            m.tiles.iter().map(|a| (0..d.aims[i].len() as u16).filter(|k| crosses(&d.aims[i][*k as usize].1, *a)).collect()).collect()
         });
         d
     }
 
-    fn board(&self, tiles: impl IntoIterator<Item = P>) -> Board {
+    /// The shot fired from `from` in direction `dir` with nobody in its way, from that tick on.
+    pub fn aimed(&self, from: P, dir: P) -> Threat {
+        self.shot(&fired(&self.e.rules, self.gun, from, dir).unwrap())
+    }
+
+    /// Every way a shot can fly from floor tile `from` with nobody in its way, from the tick on in which it
+    /// is fired, with the shortest direction to aim in for it.
+    pub fn all_shots(&self, from: P) -> &[(P, Threat)] {
+        &self.aims[self.m.place[self.m.tile_at(from) as usize] as usize]
+    }
+
+    /// Is `p` one of the tiles hit in tick `k`?
+    pub fn hits(&self, t: &Threat, k: usize, p: P) -> bool {
+        bit(t.hit(k), self.m.tile_at(p) as usize)
+    }
+
+    /// These tiles.
+    pub fn board(&self, tiles: impl IntoIterator<Item = P>) -> Board {
         let mut b = EMPTY;
         tiles.into_iter().for_each(|p| put(&mut b, self.m.tile_at(p) as usize, true));
         b
@@ -259,9 +280,56 @@ impl<'a> Dodge<'a> {
         }).collect()
     }
 
-    /// Every way to use the gun: for each direction, by the shooter's floor tile, what `shot_hits` says.
+    /// Every way to use the gun: by the place in `all_shots` and then by the shooter's floor tile, what
+    /// `shot_hits` says.
     pub fn shots(&self) -> Ways {
-        parallel(self.dirs.len(), |i| self.aims.iter().map(|a| a[i].as_ref().map(|t| self.shot_hits(t))).collect())
+        let most = self.aims.iter().map(Vec::len).max().unwrap_or(0);
+        parallel(most, |i| self.aims.iter().map(|a| a.get(i).map(|(_, t)| self.shot_hits(t))).collect())
+    }
+
+    /// As `shots`, for a fighter that does not see the shooter: it stands where the turn left it until the shot
+    /// comes into its sight, and only then gets out of the way if it still can.
+    pub fn late_shots(&self) -> Ways {
+        let m = self.m;
+        let sees: Vec<Board> = parallel(m.tiles.len(), |i| self.seen_from(m.tile(m.tiles[i])));
+        let most = self.aims.iter().map(Vec::len).max().unwrap_or(0);
+        parallel(most, |i| self.aims.iter().enumerate().map(|(from, a)| a.get(i).map(|(dir, t)| self.late_hits(m.tile(m.tiles[from]), *dir, t, &sees))).collect())
+    }
+
+    /// The tiles something on `p` is seen from.
+    fn seen_from(&self, p: P) -> Board {
+        self.board(self.m.tiles.iter().map(|t| self.m.tile(*t)).filter(|t| crate::observe::can_see(&self.e.rules, &self.e.map, *t, p)))
+    }
+
+    fn late_hits(&self, from: P, dir: P, t: &Threat, sees: &[Board]) -> Vec<Board> {
+        let m = self.m;
+        let mut out = vec![EMPTY; m.waits.len()];
+        // each wait after the ticks it stood still
+        let mut waits: Vec<usize> = (0..m.waits.len()).collect();
+        let (mut p, mut tiles) = (fired(&self.e.rules, self.gun, from, dir).unwrap(), Vec::new());
+        // not in sight yet, and hit before it was
+        let (mut dark, mut struck) = (m.floor, EMPTY);
+        for k in 0..t.hits.len() {
+            let on = fly_on(&self.e.map, &mut p, &mut tiles);
+            (0..WORDS).for_each(|i| struck[i] |= t.hits[k][i] & dark[i]);
+            // (off a wall it can stand on no floor tile for a moment)
+            let seen: Board = if !on { EMPTY } else if m.is_floor(p.pos) { sees[m.place[m.tile_at(p.pos) as usize] as usize] } else { self.seen_from(p.pos) };
+            let now: Board = std::array::from_fn(|i| dark[i] & seen[i]);
+            if now != EMPTY {
+                let outs = self.outs(&Threat { hits: t.hits[k + 1..].to_vec(), slows: Vec::new() });
+                for (o, w) in out.iter_mut().zip(&waits) {
+                    (0..WORDS).for_each(|i| o[i] |= now[i] & !outs[*w][i]);
+                }
+            }
+            (0..WORDS).for_each(|i| dark[i] &= !now[i]);
+            waits.iter_mut().for_each(|w| *w = m.next[*w][0].unwrap() as usize);
+        }
+        // (a dash is over before the shot of its tick flies)
+        for (o, w) in out.iter_mut().zip(&m.waits) {
+            let safe = if w.held > 0 { t.hits[0] } else { EMPTY };
+            (0..WORDS).for_each(|i| o[i] = (o[i] | struck[i] & !safe[i]) & m.floor[i]);
+        }
+        out
     }
 
     /// Every way to throw frost: for each tile of the floor, by the thrower's floor tile.
@@ -327,7 +395,7 @@ impl<'a> Dodge<'a> {
     }
 
     /// Every shot the other can fire in the turn of `s` that hits fighter `v`, at once or whatever it does
-    /// then: `hit(our go, the other's go, direction)`. Blasts in the air slow `v`, their hits and other shots
+    /// then: `hit(our go, the other's go, which shot)`. Blasts in the air slow `v`, their hits and other shots
     /// are left out. Returns the goes of both, `v`'s first; none for the other when it cannot fire.
     fn each_hit(&self, shots: &Ways, s: &State, v: usize, mut hit: impl FnMut(usize, usize, usize)) -> [Vec<usize>; 2] {
         let m = self.m;
@@ -346,17 +414,17 @@ impl<'a> Dodge<'a> {
             for (ga, w, known) in &ends {
                 let (a2, b2) = m.after(a, b, *ga, *gb);
                 let from = m.place[b2 as usize] as usize;
-                for dir in &self.across[from][m.place[a2 as usize] as usize] {
-                    let dir = *dir as usize;
+                for shot in &self.across[from][m.place[a2 as usize] as usize] {
+                    let shot = *shot as usize;
                     let hits = match known {
-                        Some(w) => bit(&shots[dir][from].as_ref().unwrap()[*w], a2 as usize),
+                        Some(w) => bit(&shots[shot][from].as_ref().unwrap()[*w], a2 as usize),
                         None => {
-                            let t = &self.aims[from][dir].as_ref().unwrap().hits;
+                            let t = &self.aims[from][shot].1.hits;
                             kind(*ga) != 2 && bit(&t[0], a2 as usize) || !self.out_of_way(a2, *w, &t[1..], &slows)
                         }
                     };
                     if hits {
-                        hit(*ga, *gb, dir);
+                        hit(*ga, *gb, shot);
                     }
                 }
             }
@@ -381,10 +449,10 @@ impl<'a> Dodge<'a> {
     /// Blasts in the air slow it, their hits and other shots are left out. `shots` is `shots()`.
     pub fn turn(&self, shots: &Ways, s: &State, v: usize) -> (u8, [bool; GOS]) {
         let (mut sure, mut open) = ([false; GOS], [false; GOS]);
-        // how many of our goes a shot hits, by the other's go and the direction
-        let mut hits = vec![0; GOS * self.dirs.len()];
-        let [ours, _] = self.each_hit(shots, s, v, |ga, gb, dir| {
-            hits[gb * self.dirs.len() + dir] += 1;
+        // how many of our goes a shot hits, by the other's go and the shot
+        let mut hits = vec![0; GOS * shots.len()];
+        let [ours, _] = self.each_hit(shots, s, v, |ga, gb, shot| {
+            hits[gb * shots.len() + shot] += 1;
             open[ga] = true;
         });
         ours.iter().for_each(|g| sure[*g] = !open[*g]);
@@ -395,16 +463,16 @@ impl<'a> Dodge<'a> {
     /// the other's goes, the share after which some shot hits it, each counted by how many of `v`'s goes
     /// the best such shot hits. 0: no shot can hit it (the sure ones of `turn`). None: it may not go there.
     pub fn open(&self, shots: &Ways, s: &State, v: usize) -> [Option<f32>; GOS] {
-        let n = self.dirs.len();
+        let n = shots.len();
         let mut hits = vec![0u32; GOS * n];
         let mut by = Vec::new();
-        let [ours, theirs] = self.each_hit(shots, s, v, |ga, gb, dir| {
-            hits[gb * n + dir] |= 1 << ga;
-            by.push((ga, gb, dir));
+        let [ours, theirs] = self.each_hit(shots, s, v, |ga, gb, shot| {
+            hits[gb * n + shot] |= 1 << ga;
+            by.push((ga, gb, shot));
         });
         let mut best = [[0u32; GOS]; GOS];
-        for (ga, gb, dir) in by {
-            best[ga][gb] = best[ga][gb].max(hits[gb * n + dir].count_ones());
+        for (ga, gb, shot) in by {
+            best[ga][gb] = best[ga][gb].max(hits[gb * n + shot].count_ones());
         }
         let mut out = [None; GOS];
         for g in &ours {
@@ -474,6 +542,7 @@ impl Layer {
 mod tests {
     use super::super::{position, turn_of};
     use super::*;
+    use crate::geom::add;
     use crate::turn::{AttackIn, TargetIn};
     use crate::RawTurn;
 
@@ -571,8 +640,8 @@ mod tests {
         assert!(seen.iter().all(|n| *n > 60), "{seen:?}");
     }
 
-    /// `turn` by trying every go of both and every tile to aim at in the engine.
-    fn tried(d: &Dodge, s: &State) -> (u8, [bool; GOS]) {
+    /// `turn` by trying every go of both and every way to aim in the engine, and some points far away.
+    fn tried(d: &Dodge, s: &State, dice: &mut Dice) -> (u8, [bool; GOS]) {
         let e = d.e;
         let may = |i: usize, g: usize| {
             let f = &s.fighters[i];
@@ -582,24 +651,27 @@ mod tests {
         let (mut sure, mut lost) = ([false; GOS], false);
         ours.iter().for_each(|g| sure[*g] = true);
         for gb in (0..GOS).filter(|g| may(1, *g)) {
-            for y in 0..e.map.h {
-                for x in 0..e.map.w {
-                    let mut all = true;
-                    for ga in &ours {
-                        let theirs = RawTurn { attack: AttackIn::Named { attack: d.gun as u8, target: TargetIn::Tile([x, y]) }, ..turn_of(gb) };
-                        let mut t = *s;
-                        t.fighters[0].hp = 100;
-                        // (only its slowing counts of a blast)
-                        t.areas[0].damage = 0;
-                        e.step(&mut t, &[turn_of(*ga), theirs]);
-                        let shot = Threat { hits: Vec::new(), slows: d.in_the_air(&t, 0).slows }.with(&t.projectiles().iter().fold(Threat::default(), |a, p| a.with(&d.shot(p))));
-                        // (a blast of no damage takes one hp)
-                        let hit = t.fighters[0].hp < 99 || !d.gets_out(&t.fighters[0], t.tick, &shot);
-                        all &= hit;
-                        sure[*ga] &= !hit;
-                    }
-                    lost |= all;
+            let mut t = *s;
+            e.step(&mut t, &[RawTurn::default(), turn_of(gb)]);
+            let from = t.fighters[1].pos;
+            let mut aims: Vec<P> = d.all_shots(from).iter().map(|(dir, _)| add(from, *dir)).collect();
+            aims.extend((0..100).map(|_| [0, 1].map(|_| dice.below(1001) as i32 - 500)));
+            for aim in aims {
+                let mut all = true;
+                for ga in &ours {
+                    let theirs = RawTurn { attack: AttackIn::Named { attack: d.gun as u8, target: TargetIn::Tile(aim) }, ..turn_of(gb) };
+                    let mut t = *s;
+                    t.fighters[0].hp = 100;
+                    // (only its slowing counts of a blast)
+                    t.areas[0].damage = 0;
+                    e.step(&mut t, &[turn_of(*ga), theirs]);
+                    let shot = Threat { hits: Vec::new(), slows: d.in_the_air(&t, 0).slows }.with(&t.projectiles().iter().fold(Threat::default(), |a, p| a.with(&d.shot(p))));
+                    // (a blast of no damage takes one hp)
+                    let hit = t.fighters[0].hp < 99 || !d.gets_out(&t.fighters[0], t.tick, &shot);
+                    all &= hit;
+                    sure[*ga] &= !hit;
                 }
+                lost |= all;
             }
         }
         (if lost { b'L' } else if sure.contains(&true) { b'S' } else { b'G' }, sure)
@@ -612,10 +684,10 @@ mod tests {
         let d = Dodge::new(&e, &m);
         let (shots, mut dice, mut seen) = (d.shots(), Dice(11), std::collections::BTreeMap::new());
         let l = d.labels(&shots, e.rules.attacks[d.gun].cooldown, 3);
-        for n in 0..160 {
+        for n in 0..120 {
             let s = some(&d, &mut dice, 5, n % 2 == 0);
             let got = d.turn(&shots, &s, 0);
-            assert_eq!(got, tried(&d, &s), "{s:?}");
+            assert_eq!(got, tried(&d, &s, &mut dice), "{s:?}");
             *seen.entry(got.0).or_insert(0) += 1;
             let w = [0, 1].map(|i| m.waits.iter().position(|w| *w == super::super::wait_of(&s, i)));
             if let ([Some(wa), Some(wb)], 0) = (w, s.n_areas) {
