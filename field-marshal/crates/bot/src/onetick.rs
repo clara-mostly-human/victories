@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use victris_engine::geom::P;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
+use crate::endworth::{self, room, Arrives, Pads, Share};
 use crate::flight::{flown, Rays};
 use crate::window::counts;
 use victris_engine::step::{fired, walked, Go};
@@ -49,6 +50,10 @@ struct End {
     hp: [i32; 2],
     at: [P; 2],
     powered: [bool; 2],
+    /// where more than hp counts (`endworth`): what the pads bring after the tick, and what the
+    /// moves use up, to side 0
+    pads: Share,
+    spent: i32,
 }
 
 /// `OneTick::taken`: side 0 is the fighter it was asked for.
@@ -60,6 +65,8 @@ struct Taken {
     of: [Vec<usize>; 2],
     /// for every turn and every body of the other side, what its shot takes
     takes: [Vec<i32>; 2],
+    /// and what that shot costs its shooter (`endworth`; empty when only hp count)
+    costs: [Vec<i32>; 2],
     steps: u64,
 }
 
@@ -119,7 +126,29 @@ impl<'a> OneTick<'a> {
         let hp = [s.fighters[x].hp, s.fighters[1 - x].hp];
         let here = counts(hp[0]) - counts(hp[1]);
         let mut gains = Vec::with_capacity(ours.len() * theirs.len());
-        for (i, a) in t.of[0].iter().enumerate() {
+        let (more, unit) = (endworth::on(), endworth::unit());
+        // what the pads bring with the hp that are left before the shots of this tick
+        let rooms: Vec<[i32; 2]> = if more { t.ends.iter().map(|end| end.hp.map(room)).collect() } else { Vec::new() };
+        let by_pads: Vec<i32> = t.ends.iter().zip(&rooms).map(|(end, r)| end.pads.with(*r)).collect();
+        // (the game is over by the clock: nothing is left to count)
+        let last = s.tick + 1 >= self.e.rules.max_ticks;
+        if more {
+            for (i, a) in t.of[0].iter().enumerate() {
+                for (j, b) in t.of[1].iter().enumerate() {
+                    let n = a * nb + b;
+                    let end = &t.ends[n];
+                    let left = [end.hp[0] - t.takes[1][j * na + a], end.hp[1] - t.takes[0][i * nb + b]];
+                    let mut v = unit * (counts(left[0]) - counts(left[1]) - here);
+                    if left[0] > 0 && left[1] > 0 && !last {
+                        let r = left.map(room);
+                        v += if r == rooms[n] { by_pads[n] } else { end.pads.with(r) };
+                        v += end.spent - t.costs[0][i * nb + b] + t.costs[1][j * na + a];
+                    }
+                    gains.push(v);
+                }
+            }
+        }
+        for (i, a) in t.of[0].iter().enumerate().take(if more { 0 } else { usize::MAX }) {
             for (j, b) in t.of[1].iter().enumerate() {
                 let end = &t.ends[a * nb + b];
                 gains.push(counts(end.hp[0] - t.takes[1][j * na + a]) - counts(end.hp[1] - t.takes[0][i * nb + b]) - here);
@@ -245,8 +274,30 @@ impl<'a> OneTick<'a> {
         let (la, lb) = (alone(0, &ba), alone(1, &bb));
         let mut steps = 0;
         let mut ends: Vec<End> = Vec::with_capacity(ba.len() * bb.len());
-        for (a, qa) in ba.iter().zip(&la) {
-            for (b, qb) in bb.iter().zip(&lb) {
+        // where more than hp counts: the pads after the tick if none is taken in it, each body's
+        // waits for a step and a dash then, when it is at the pads if nobody is in its way, and
+        // what it uses up
+        let more = endworth::on();
+        let pads_then = Pads::by(e, s, s.tick + 1);
+        let waits = |z: usize, l: &[Body], alone: &[Alone]| -> Vec<(i32, i32, Arrives, i32)> {
+            if !more {
+                return Vec::new();
+            }
+            let f = &s.fighters[who[z]];
+            let slow = victris_engine::step::slow_penalty(map, s, who[z], s.tick);
+            l.iter().zip(alone).map(|(b, q)| {
+                let step = if matches!(b.go, Go::Step(_)) { e.rules.move_cooldown + slow } else { f.cd_move } - 1;
+                let dash = if dashes(b) { e.rules.dash_cooldown } else { f.cd_dash } - 1;
+                let mut spent = if dashes(b) { endworth::costs(0, e.rules.dash_cooldown, 1) } else { 0 };
+                if let (true, AttackIn::Named { attack, .. }) = (b.burst, b.turn.attack) {
+                    spent += endworth::costs(1 + attack as usize, e.rules.attacks[attack as usize].cooldown, 1);
+                }
+                (step, dash, pads_then.arrives(if plain { q.at } else { start[z] }, step, dash), spent)
+            }).collect()
+        };
+        let (wa, wb) = (waits(0, &ba, &la), waits(1, &bb, &lb));
+        for (na, (a, qa)) in ba.iter().zip(&la).enumerate() {
+            for (nb, (b, qb)) in bb.iter().zip(&lb).enumerate() {
                 let (mut at, mut pad, mut cost) = ([qa.at, qb.at], qa.pad || qb.pad || !plain, [qa.cost, qb.cost]);
                 // they can only be in each other's way on a tile both are on in the tick
                 if plain && qa.path & qb.path != 0 {
@@ -275,28 +326,43 @@ impl<'a> OneTick<'a> {
                     steps += 1;
                     // a buff that ran this tick shows before it or after it
                     let power = |i: usize| s.fighters[i].power_until != NO_BUFF || st.fighters[i].power_until != NO_BUFF;
-                    ends.push(End { hp: [st.fighters[us].hp, st.fighters[them].hp], at: [st.fighters[us].pos, st.fighters[them].pos], powered: [power(us), power(them)] });
+                    let (mut pads, mut spent) = (Share::default(), 0);
+                    if more {
+                        let then = Pads::at_end(e, &st);
+                        let [p, q] = who.map(|i| then.arrives(st.fighters[i].pos, st.fighters[i].cd_move, st.fighters[i].cd_dash));
+                        pads = then.split(&p, &q);
+                        spent = endworth::left_over(s, &st, 1, us);
+                    }
+                    ends.push(End { hp: [st.fighters[us].hp, st.fighters[them].hp], at: [st.fighters[us].pos, st.fighters[them].pos], powered: [power(us), power(them)], pads, spent });
                 } else {
-                    ends.push(End { hp: [hp[0] - cost[0], hp[1] - cost[1]], at, powered: runs });
+                    let (mut pads, mut spent) = (Share::default(), 0);
+                    if more {
+                        let (p, q) = (&wa[na], &wb[nb]);
+                        let arrives = [if at[0] == qa.at { p.2 } else { pads_then.arrives(at[0], p.0, p.1) }, if at[1] == qb.at { q.2 } else { pads_then.arrives(at[1], q.0, q.1) }];
+                        pads = pads_then.split(&arrives[0], &arrives[1]);
+                        spent = q.3 - p.3;
+                    }
+                    ends.push(End { hp: [hp[0] - cost[0], hp[1] - cost[1]], at, powered: runs, pads, spent });
                 }
             }
         }
         // the shots of this tick: aimed from where the shooter's move ended, fired from where a
         // push left it; a dashing fighter cannot be hit. What each takes against every body of
         // the other side; one that takes nothing from any is left out.
-        let mut shots = |z: usize, turns: &mut Vec<RawTurn>, of: &mut Vec<(usize, Shot)>, mine: &[Body], other: &[Body]| -> Vec<i32> {
+        let mut shots = |z: usize, turns: &mut Vec<RawTurn>, of: &mut Vec<(usize, Shot)>, mine: &[Body], other: &[Body]| -> (Vec<i32>, Vec<i32>) {
             let n = other.len();
             let mut takes: Vec<i32> = Vec::with_capacity(of.len() * n);
+            let mut costs: Vec<i32> = Vec::with_capacity(if more { of.len() * n } else { 0 });
             let mut kept = 0;
             for t in 0..of.len() {
                 let (b, shot) = of[t];
                 let from = takes.len();
                 takes.resize(from + n, 0);
                 let mut any = shot.is_none();
+                let cell = |p: usize, q: usize| if z == 0 { p * bb.len() + q } else { q * bb.len() + p };
                 if let Some((k, aim)) = shot {
                     let mut last = None;
                     for (o, body) in other.iter().enumerate() {
-                        let cell = |p: usize, q: usize| if z == 0 { p * bb.len() + q } else { q * bb.len() + p };
                         let end = &ends[cell(b, o)];
                         let (me, you) = (end.at[z], end.at[1 - z]);
                         if dashes(body) || cheb(me, you) > self.fly + 1 {
@@ -322,6 +388,13 @@ impl<'a> OneTick<'a> {
                     }
                 }
                 if any {
+                    if more {
+                        // (one aimed at the tile it is fired from is not fired)
+                        costs.extend(other.iter().map(|body| match shot {
+                            Some((k, aim)) if aim != ends[cell(mine[b].bare, body.bare)].at[z] => endworth::costs(1 + k, e.rules.attacks[k].cooldown, 1),
+                            _ => 0,
+                        }));
+                    }
                     of[kept] = of[t];
                     turns[kept] = turns[t];
                     kept += 1;
@@ -331,13 +404,13 @@ impl<'a> OneTick<'a> {
             }
             of.truncate(kept);
             turns.truncate(kept);
-            takes
+            (takes, costs)
         };
         let ta = shots(0, ours, &mut oa, &ba, &bb);
         let tb = shots(1, theirs, &mut ob, &bb, &ba);
         let far = |l: &[Body]| l.iter().map(|b| dashes(b)).collect::<Vec<bool>>();
         let of = |l: &[(usize, Shot)]| l.iter().map(|t| t.0).collect::<Vec<usize>>();
-        Taken { ends, dashes: [far(&ba), far(&bb)], of: [of(&oa), of(&ob)], takes: [ta, tb], steps }
+        Taken { ends, dashes: [far(&ba), far(&bb)], of: [of(&oa), of(&ob)], takes: [ta.0, tb.0], costs: [ta.1, tb.1], steps }
     }
 }
 
@@ -363,8 +436,23 @@ pub struct Slab {
     /// the same of side 1's turns
     pub cols: Vec<u16>,
     pub took: Vec<i16>,
+    /// where more than hp counts (`endworth`)
+    pub ends: Option<Box<Extra>>,
     /// something this has no room for
     pub bad: bool,
+}
+
+/// What a `Slab` holds besides the hp where more than that counts (`endworth`), to side 0.
+#[derive(PartialEq, Debug)]
+pub struct Extra {
+    /// for every pair of bodies: what the moves use up, and what the pads bring
+    pub pads: Vec<Share>,
+    /// what side 0 loses there without the other's shot, and what that shot costs the other
+    pub bare: Vec<i16>,
+    pub fires: Vec<i16>,
+    /// what each of `rows` and of `cols` costs its side against every body of the other's
+    pub rows: Vec<i16>,
+    pub cols: Vec<i16>,
 }
 
 /// how far a fighter can end from its tile without a dash (a step and a push)
@@ -441,6 +529,20 @@ impl<'a> OneTick<'a> {
                 }
             }
         }
+        if endworth::on() {
+            // (what the pads bring at the end: by the tile, which is in already, and the waits)
+            let place = endworth::matters(e, s, 1, lists.map(|l| l.1));
+            let soon = |v: i32| if place.any { v.clamp(0, 1 + endworth::DASH_SOON) as i64 } else { 0 };
+            let power = e.map.pads.iter().zip(&s.pads).any(|(p, q)| q.available && p.kind == victris_engine::map::PadKind::Power && s.fighters.iter().zip(&lists).any(|(f, l)| cheb(f.pos, p.pos) <= l.1));
+            for i in [x, 1 - x] {
+                let f = &s.fighters[i];
+                let left = if power && f.power_until != NO_BUFF { (f.power_until - s.tick).max(0) as i64 + 1 } else { 0 };
+                let slow = if place.any { victris_engine::step::slow_penalty(&e.map, s, i, s.tick) as i64 } else { 0 };
+                add(soon(f.cd_move) | soon(f.cd_dash) << 8 | slow << 16 | left << 24);
+            }
+            add(place.pads.iter().fold(0i64, |a, q| a << 12 | q.map_or(0, |(wait, open)| 1 << 11 | (wait as i64) << 5 | open as i64)));
+            add((s.tick + 1 >= e.rules.max_ticks) as i64 | (place.zone as i64) << 1 | (place.any as i64) << 16);
+        }
         for a in s.areas().iter().filter(|a| a.explodes_tick == s.tick) {
             let them = 1 - a.owner as usize;
             if cheb(a.pos, s.fighters[them].pos) > a.radius + lists[them].1 {
@@ -483,10 +585,18 @@ impl<'a> OneTick<'a> {
             }
         }
         // against each body the best shot the other can add to it
+        let more = endworth::on() && s.tick + 1 < self.e.rules.max_ticks;
+        let mut fires = vec![0i16; if more { na * nb } else { 0 }];
         let mut loses = vec![0i16; na * nb];
         for (j, b) in t.of[1].iter().enumerate() {
             for a in 0..na {
-                loses[a * nb + b] = loses[a * nb + b].max(t.takes[1][j * na + a] as i16);
+                let took = t.takes[1][j * na + a] as i16;
+                if took > loses[a * nb + b] {
+                    loses[a * nb + b] = took;
+                    if more {
+                        fires[a * nb + b] = t.costs[1][j * na + a] as i16;
+                    }
+                }
             }
         }
         for (l, end) in loses.iter_mut().zip(&t.ends) {
@@ -496,23 +606,31 @@ impl<'a> OneTick<'a> {
         let best = |z: usize| {
             let n = [nb, na][z];
             let (mut rows, mut lost): (Vec<u16>, Vec<i16>) = (Vec::with_capacity(na), Vec::with_capacity(na * nb));
+            let mut costs: Vec<i16> = Vec::new();
             let mut row = vec![0i16; n];
             for (i, a) in t.of[z].iter().enumerate() {
                 for (b, v) in row.iter_mut().enumerate() {
                     *v = (hp[1 - z] - t.ends[if z == 0 { a * nb + b } else { b * nb + a }].hp[1 - z] + t.takes[z][i * n + b]) as i16;
                 }
                 let a = *a as u16;
-                if rows.iter().zip(lost.chunks_exact(n)).any(|(r, l)| *r == a && l.iter().zip(&row).all(|(r, q)| r >= q)) {
+                // (what the turn costs, by body of the other's: a hit that costs more is no better)
+                let cost: Vec<i16> = if more { t.costs[z][i * n..(i + 1) * n].iter().map(|v| *v as i16).collect() } else { Vec::new() };
+                let paid = |costs: &[i16], k: usize| if more { costs[k * n..(k + 1) * n].iter().zip(&cost).all(|(p, q)| p <= q) } else { true };
+                let pays = |costs: &[i16], k: usize| if more { costs[k * n..(k + 1) * n].iter().zip(&cost).all(|(p, q)| p >= q) } else { true };
+                if rows.iter().zip(lost.chunks_exact(n)).enumerate().any(|(k, (r, l))| *r == a && l.iter().zip(&row).all(|(r, q)| r >= q) && paid(&costs, k)) {
                     continue;
                 }
                 let mut kept = 0;
                 for k in 0..rows.len() {
-                    if rows[k] == a && lost[k * n..(k + 1) * n].iter().zip(&row).all(|(p, q)| p <= q) {
+                    if rows[k] == a && lost[k * n..(k + 1) * n].iter().zip(&row).all(|(p, q)| p <= q) && pays(&costs, k) {
                         continue;
                     }
                     if kept < k {
                         rows[kept] = rows[k];
                         lost.copy_within(k * n..(k + 1) * n, kept * n);
+                        if more {
+                            costs.copy_within(k * n..(k + 1) * n, kept * n);
+                        }
                     }
                     kept += 1;
                 }
@@ -520,12 +638,21 @@ impl<'a> OneTick<'a> {
                 lost.truncate(kept * n);
                 rows.push(a);
                 lost.extend_from_slice(&row);
+                if more {
+                    costs.truncate(kept * n);
+                    costs.extend_from_slice(&cost);
+                }
             }
-            (rows, lost)
+            (rows, lost, costs)
         };
-        let ((rows, lost), (cols, took)) = (best(0), best(1));
+        let ((rows, lost, row_costs), (cols, took, col_costs)) = (best(0), best(1));
+        let ends = more.then(|| {
+            let pads = t.ends.iter().map(|end| Share { power: end.pads.power + end.spent, ..end.pads }).collect();
+            let bare = t.ends.iter().map(|end| (hp[0] - end.hp[0]) as i16).collect();
+            Box::new(Extra { pads, bare, fires, rows: row_costs, cols: col_costs })
+        });
         let all = [0, 1].map(|z| at[z].iter().filter(|v| **v != NO).fold(0u128, |a, v| a | 1 << v));
-        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, lost, cols, took, bad }
+        Slab { at, powered: power, bodies: [na, nb], all, loses, rows, lost, cols, took, ends, bad }
     }
 }
 

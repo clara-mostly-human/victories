@@ -410,7 +410,6 @@ pub mod solver {
             }
             let (c, s) = (&mut self.c, &self.s);
             c.depth = d + 1;
-            let here = lead(s, c.x);
             let mut theirs = Vec::with_capacity(256);
             turns(c.e, s, 1 - c.x, d, &mut theirs);
             // the turns that hurt at once first: most turns that fail fail against those
@@ -418,7 +417,7 @@ pub mod solver {
                 .iter()
                 .map(|o| {
                     let st = step(c, s, t, *o);
-                    (lead(&st, c.x) - here, st)
+                    (crate::endworth::gain(c.e, s, &st, d, c.x), st)
                 })
                 .collect();
             met.sort_by_key(|m| m.0);
@@ -465,14 +464,13 @@ pub mod solver {
             let (c, s) = (&mut self.c, self.s);
             c.depth = d;
             let need = if seat == c.x { v } else { -v } - SAME;
-            let here = lead(&s, seat);
             let mut theirs = Vec::with_capacity(256);
             turns(c.e, &s, 1 - seat, d, &mut theirs);
             let mut met: Vec<(i32, State)> = theirs
                 .iter()
                 .map(|o| {
                     let st = if seat == c.x { step(c, &s, t, *o) } else { step(c, &s, *o, t) };
-                    (lead(&st, seat) - here, st)
+                    (crate::endworth::gain(c.e, &s, &st, d, seat), st)
                 })
                 .collect();
             // the replies that hurt at once first: most turns that fail fail against those
@@ -507,7 +505,7 @@ pub mod solver {
         }
 
         /// What each of `turns` of side `z` (0: the one this was made for) leaves at the end of the `d` ticks beside the hp
-        /// (`endworth`), to that side, against the other's best mix over them; after `worth(d)`.
+        /// (`end_worth`), to that side, against the other's best mix over them; after `worth(d)`.
         pub fn ends(&self, d: u32, z: usize, turns: &[RawTurn]) -> Option<Vec<f64>> {
             let mix = &self.best(d)?[1 - z];
             let all: f64 = mix.iter().map(|m| m.1 as f64).sum();
@@ -517,7 +515,7 @@ pub mod solver {
                     .map(|(o, w)| {
                         let mut st = self.s;
                         self.c.e.step(&mut st, &if me == 0 { [*t, *o] } else { [*o, *t] });
-                        *w as f64 / all * crate::endworth::end_worth(self.c.e, &st, me, d as i32 - 1).sum()
+                        *w as f64 / all * crate::end_worth::end_worth(self.c.e, &st, me, d as i32 - 1).sum()
                     })
                     .sum()
             };
@@ -839,6 +837,13 @@ fn drawn(mix: &[(RawTurn, f32)], u: f64) -> Option<RawTurn> {
     mix.last().map(|m| m.0)
 }
 
+/// From now on every solve of this process counts at its end, beside the hp, the pads, the power-up and what still has to load
+/// (`endworth`, `grow3 --left 50,10,40,25,15 --pads-left 100`). Its worths are in hundredths of an hp.
+fn count_all() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::endworth::set([50, 10, 40, 25, 15], 100, 100));
+}
+
 /// What the store (or a live solve) says to play.
 pub struct Said {
     pub turn: RawTurn,
@@ -854,6 +859,9 @@ pub struct Said {
 /// the learned search plays this tick.
 pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Option<&State>) -> Option<Said> {
     let st = &*STATS;
+    if pb.store_count {
+        count_all();
+    }
     let add = |a: &AtomicU64| {
         a.fetch_add(1, Relaxed);
     };
@@ -908,6 +916,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
         let got = live.solve(pb.store_depth).filter(|g| g.depth >= pb.store_least);
         let us = (live.secs() * 1e6) as u64;
         let any = pb.store_ties == "any";
+        let unit = crate::endworth::unit() as f64;
         let quiet = !any && still && got.as_ref().is_some_and(|g| g.worth.abs() < 1e-3);
         st.solve_us.fetch_add(us, Relaxed);
         st.solve_worst_us.fetch_max(us, Relaxed);
@@ -931,7 +940,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
                 live.go_on(pb.store_solve_ms as f64 / 1e3);
                 if let Some((turn, _)) = live.any_of(g.depth, g.worth - 1e-3, |n| draw(seed ^ (n as i64 + 1) << 32, s.tick, me)) {
                     add(if turn == g.mix[0].0 { &st.same } else { &st.other });
-                    return Some(Said { turn, worth: g.worth, note: "solve-any", depth: g.depth, live: None, laid: false });
+                    return Some(Said { turn, worth: g.worth / unit, note: "solve-any", depth: g.depth, live: None, laid: false });
                 }
                 add(&st.unsure);
             }
@@ -939,7 +948,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
                 if g.mix.len() > 1 {
                     add(&st.mixed);
                 }
-                said = Some(Said { turn, worth: g.worth, note: "solve", depth: g.depth, live: Some(live), laid: false });
+                said = Some(Said { turn, worth: g.worth / unit, note: "solve", depth: g.depth, live: Some(live), laid: false });
             }
         }
     } else if let Some(net) = (pb.store_miss == "net-end").then(|| crate::policy::pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name))).flatten() {

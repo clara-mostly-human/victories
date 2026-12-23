@@ -7,6 +7,7 @@
 extern crate self as marshal;
 
 pub mod arena;
+pub mod end_worth;
 pub mod endworth;
 pub mod fleet_hook;
 pub mod flight;

@@ -22,6 +22,7 @@
 //! as far as they can matter in the time: where a fighter can get, and half the way of a shot or
 //! of a throw farther (whatever stands on such a way is that near to one of the two).
 
+use crate::endworth;
 use crate::flight::{flown, Rays};
 use crate::store::{Sym, SYMS};
 use victris_engine::geom::{DIR_VEC, P};
@@ -115,6 +116,7 @@ const PAD: u64 = 4;
 const EDGE: u64 = 5;
 const ZONE: u64 = 6;
 const KILLS: u64 = 7;
+const ENDS: u64 = 8;
 
 /// The three weapons as the key needs them.
 #[derive(Clone, Copy, Default)]
@@ -149,6 +151,8 @@ pub struct Window<'a> {
     still: Vec<i32>,
     rays: Option<&'static Rays>,
     quick: Quick,
+    /// more than the hp counts at the end (`endworth`)
+    ends: bool,
 }
 
 /// What `Window::keys` reads instead of working it out for every position.
@@ -263,6 +267,11 @@ impl Look {
     pub fn act(&self) -> bool {
         self.act
     }
+    /// Whether they can come to do with each other: then the key holds how they stand to each other
+    /// and what lies around both.
+    pub fn touch(&self) -> bool {
+        self.act || self.meet
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +325,10 @@ impl<'a> Window<'a> {
             h.add(b as u64);
         }
         h.add(e.rules.legacy_pickups as u64);
+        // (what is worth something at the end: answers by one count are no use to another)
+        if endworth::on() {
+            endworth::settings().iter().for_each(|v| h.add(*v as u64));
+        }
         let (mut gun, mut burst, mut frost) = (Arm { at: -1, ..Default::default() }, Arm { at: -1, ..Default::default() }, Arm { at: -1, ..Default::default() });
         let mut fuse_ = 0;
         for (i, a) in e.rules.attacks.iter().enumerate() {
@@ -389,6 +402,7 @@ impl<'a> Window<'a> {
             still,
             rays: if gun.at < 0 { None } else { Rays::of(gun.far) },
             quick: Quick { reach: Vec::new(), walls: Vec::new(), zone: Vec::new(), tolls: Vec::new(), powered: Vec::new(), pictures: Vec::new(), shown: [[0; 4]; 8] },
+            ends: endworth::on(),
         };
         w.quick = w.quick();
         w
@@ -505,6 +519,9 @@ impl<'a> Window<'a> {
         if look.act || look.d != 1 || self.fuse < 1 {
             return None;
         }
+        if self.ends && endworth::matters(self.e, s, 1, [look.sides[0].far[1], look.sides[1].far[1]]).any {
+            return None;
+        }
         let map = &self.e.map;
         let mut lost = [0; 2];
         let mut on = [None; 2];
@@ -518,7 +535,9 @@ impl<'a> Window<'a> {
                 return None;
             }
             // a dash cannot be hit, even one that gets nowhere
-            if me.wait.dash < 1 {
+            // (where the end counts it costs something: only a fighter nothing hits is sure to
+            // stay)
+            if me.wait.dash < 1 && !self.ends {
                 continue;
             }
             let runs = s.fighters[1 - i].power_until != NO_BUFF;
@@ -548,6 +567,9 @@ impl<'a> Window<'a> {
                 }
             }
             let stay = cost[4];
+            if stay != 0 && me.wait.dash < 1 {
+                return None;
+            }
             let mut best = stay;
             on[i] = Some(f.pos);
             if stay != 0 && me.wait.step <= 0 {
@@ -578,6 +600,10 @@ impl<'a> Window<'a> {
         let d = (d as usize).min(TICKS);
         let mut h = Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5);
         h.add(d as u64 | ((self.e.rules.max_ticks - s.tick).clamp(0, d as i32) as u64) << 8);
+        if self.ends {
+            // (as `prints` has it when neither the pads nor the power-up can matter)
+            [(self.e.rules.max_ticks - s.tick).clamp(0, d as i32 + 1) as u64, 0, 0].iter().for_each(|v| h.add(*v));
+        }
         h.add(1 << 63);
         h.add(1 << 63);
         ((h.0 as u128) << 64) | h.1 as u128
@@ -1065,6 +1091,8 @@ impl<'a> Window<'a> {
             /// something can change its hp whatever the other does
             stir: bool,
         }
+        // what counts at the end by the place they are on (`endworth`)
+        let place = if self.ends { endworth::matters(e, s, d as u32, [sides[0].far[d], sides[1].far[d]]) } else { Default::default() };
         let gather = |i: usize| -> Around<N> {
             let (f, o) = (&s.fighters[i], 1 - i);
             let me = &sides[i];
@@ -1109,7 +1137,8 @@ impl<'a> Window<'a> {
             }
             // frost already thrown: it hurts when it goes off in time, and slows a step that
             // could be followed by another in time
-            let steps = me.wait.step + e.rules.move_cooldown < di;
+            // (where the pads count at the end, so does every step still to wait for)
+            let steps = if place.any { me.wait.step < di } else { me.wait.step + e.rules.move_cooldown < di };
             for a in s.areas().iter().filter(|a| a.owner as usize == o) {
                 let left = (a.explodes_tick - s.tick).max(0);
                 let (blast, slow) = (left < di, a.slow > 0 && steps);
@@ -1169,7 +1198,7 @@ impl<'a> Window<'a> {
         };
         let both = [gather(x), gather(1 - x)];
         // the ticks, and the game's last one when it is among them
-        let any = look.act || both[0].stir || both[1].stir;
+        let any = look.act || both[0].stir || both[1].stir || place.any;
         let touch = any && (look.act || look.meet);
         for (h, t) in h.iter_mut().zip(&ts) {
             h.add(d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16);
@@ -1179,12 +1208,48 @@ impl<'a> Window<'a> {
                 h.add(((v[0] + 512) as u64) << 16 | (v[1] + 512) as u64);
             }
         }
+        if self.ends {
+            let near = |v: i32, most: i32| v.clamp(0, most) as u64;
+            // whether the game is over by the clock at the end, and the power-up a new one would replace
+            let mut all = [near(e.rules.max_ticks - s.tick, di + 1) | (place.any as u64) << 32, 0, 0];
+            for (v, i) in all[1..].iter_mut().zip([x, 1 - x]) {
+                let (f, me) = (&s.fighters[i], &sides[i]);
+                let power = map.pads.iter().zip(&s.pads).any(|(p, q)| matches!(p.kind, PadKind::Power) && cheb(p.pos, f.pos) <= me.far[d] && (q.available || q.respawn_tick - s.tick < di));
+                *v = if power && f.power_until != NO_BUFF { near(f.power_until - s.tick, 254) + 1 } else { 0 };
+                if place.any {
+                    // when each can step and dash, by when it has recovered, and the hp a health pad
+                    // could still give it
+                    *v |= near(f.cd_move, 15) << 16 | near(f.cd_dash, di + endworth::DASH_SOON) << 20 | (me.wait.step as u64) << 26 | (me.wait.dash as u64) << 31 | (if place.health { endworth::room(f.hp) as u64 } else { 0 }) << 36;
+                }
+            }
+            h.iter_mut().for_each(|h| all.iter().for_each(|v| h.add(*v)));
+            if place.any {
+                // where the pads and the zone lie from each
+                for (h, t) in h.iter_mut().zip(&ts) {
+                    let from = |p: P| {
+                        let [a, b] = [x, 1 - x].map(|i| t.v([p[0] - s.fighters[i].pos[0], p[1] - s.fighters[i].pos[1]]));
+                        [a[0], a[1], b[0], b[1]].iter().fold(ENDS, |h, v| h << 8 | (v + 128) as u64 & 0xFF) << 16
+                    };
+                    let mut sum = Sum::default();
+                    for (p, q) in map.pads.iter().zip(&place.pads) {
+                        if let Some((wait, open)) = q {
+                            sum.put(from(p.pos) | *wait as u64 | (*open as u64) << 6 | (matches!(p.kind, PadKind::Health) as u64) << 12);
+                        }
+                    }
+                    if place.zone > 0 {
+                        sum.put(from(map.center) | place.zone as u64 | 1 << 13);
+                    }
+                    h.add(sum.0);
+                    h.add(sum.1);
+                }
+            }
+        }
         let mut dies = false;
         for (i, Around { mut sum, mut most, hurt, heals, stir }) in [x, 1 - x].into_iter().zip(both) {
             let (f, o) = (&s.fighters[i], 1 - i);
             let (me, it) = (&sides[i], &sides[o]);
             let far = &me.far;
-            if !(touch || stir) {
+            if !(touch || stir || place.any) {
                 // nothing can happen to it, and it can do nothing
                 h.iter_mut().for_each(|h| h.add(1 << 63));
                 continue;

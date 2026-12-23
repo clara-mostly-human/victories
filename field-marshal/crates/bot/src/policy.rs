@@ -504,6 +504,9 @@ pub struct Playbook {
     /// what the network makes of the position it leads to)
     pub store_miss: String,
     pub store_solve_ms: u64,
+    /// Live solves count at their end, beside the hp, the pads, the power-up and what still has to load (`endworth`). For the whole
+    /// process, and never with a store: its answers are for hp alone.
+    pub store_count: bool,
     /// `store_miss` "live" (`solvedplay`): the most ticks the live solve looks ahead
     pub store_live_ticks: u32,
     /// `store_miss` "live": the live solve's turn is held against the exact solver, which solves the
@@ -798,6 +801,7 @@ impl Default for Playbook {
             engine_023: false,
             store_play: false,
             store_mask: true,
+            store_count: false,
             store_path: String::new(),
             store_own: String::new(),
             store_misses: String::new(),
@@ -1028,6 +1032,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_mask").and_then(Value::as_bool) {
             p.store_mask = x;
+        }
+        if let Some(x) = v.get("store_count").and_then(Value::as_bool) {
+            p.store_count = x;
         }
         for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_found", &mut p.store_found), ("store_busy", &mut p.store_busy), ("store_searched", &mut p.store_searched), ("store_worked", &mut p.store_worked), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
             if let Some(x) = v.get(name).and_then(Value::as_str) {
