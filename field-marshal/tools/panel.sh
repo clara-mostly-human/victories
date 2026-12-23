@@ -33,7 +33,7 @@ mkdir -p $D/nets || exit 1
 [ -s $D/nets/$map.json ] || cp $NETS/$map.json $D/nets/$map.json || exit 1
 
 book() {
-  live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_weigh": 0.0, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"], "tree_pv_fog_ticks": 10'
+  live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"], "tree_pv_fog_ticks": 10'
   printf '{"name": "learned", "tree_ms": 9000, "tree_iters": %s, "tree_pv_ponder": 0, "tree_pv_dir": "%s", %s%s}\n' "$lines" "$D/nets" "$live" "${1:+, $1}"
 }
 book "" > $D/live.json

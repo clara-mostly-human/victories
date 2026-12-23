@@ -6,21 +6,14 @@
 //!           [--draw-a 0] [--draw-b 0] [--draw-power 1]
 //!
 //! SPEC is `flag:N` (the flagship's search, the live playbook's settings, N lines a tick),
-//! `pv:NET.json:N` (the network-led search), `pvw:NET.json:N[:SHARE[:TRUST]]` (the same, its
-//! turn chosen by `Search::weigh` with SHARE of the N lines, a fifth unless given, spent
-//! weighing, and TRUST, 1 unless given, in the turns expected of the opponent),
+//! `pv:NET.json:N` (the network-led search),
 //! `pvd:NET.json:N:K` (the network-led search with K times the lines at a standoff: what a
 //! memory of that one situation, searched deep beforehand, could be worth),
 //! `pvt:NET.json:N:K` (the network-led search on K threads, `Search::iterate_threads`;
 //! against `pv` at the same N it shows what a line from several threads is worth),
 //! `pvl:NET.json:N[:AT]` (the network-led search with lead shots, `Search::lead`, from AT
 //! lines on, 256 unless given), `pvn:NET.json:N:NODES` (the network-led search with a tree
-//! of at most NODES positions, `PvConfig::max_nodes`), `pvm:NET.json:N[:SHARE[:EPS]]` (lead
-//! shots as `pvl`; SHARE of the N lines, a quarter unless given, goes to a last step: the
-//! turns the search took seriously and rates within EPS, 0.02 unless given, of its most
-//! visited one are set against the other fighter's answers in a small table, the table is
-//! solved and the turn is drawn by the solved shares, `Search::mixed`; with nothing rated
-//! the same the lines go to the search itself), or
+//! of at most NODES positions, `PvConfig::max_nodes`), or
 //! `flag`/`pv` with `Nms` in place of N for a time limit a tick. Each fighter runs its own search every tick it can act, fresh, and plays its
 //! most visited turn. Both searches are repeatable, so without help every game would be one of
 //! two: each pair of games starts with --open ticks of random steps (no attacks, no dashes),
@@ -63,9 +56,6 @@ enum Limit {
 struct Player {
     net: Option<PvNet>,
     limit: Limit,
-    /// share of the lines spent weighing our turns against theirs (`Search::weigh`); 0: off
-    weigh: f64,
-    trust: f32,
     /// the lines are multiplied by this at a standoff (`standoff`); 1: no difference
     deep: u32,
     /// threads of one search (`Search::iterate_threads`); 1: the plain search
@@ -74,12 +64,6 @@ struct Player {
     lead: u32,
     /// the most positions in the tree (`PvConfig::max_nodes`); 0: the default
     nodes: usize,
-    /// share of the lines spent on the table of the turns the search rates the same and
-    /// the other fighter's answers to them (`Search::mixed`), the turn drawn by its solved
-    /// shares; 0: off
-    mix: f64,
-    /// turns within this of the most visited turn's result count as rated the same
-    mix_eps: f32,
 }
 
 /// The commonest situation of real arena-21 games: the fighters four tiles apart, both free
@@ -98,56 +82,26 @@ fn parse(spec: &str) -> Player {
         None => Limit::Lines(s.parse().expect("bad line count")),
     };
     match parts.as_slice() {
-        ["flag", l] => Player { net: None, limit: limit(l), weigh: 0.0, trust: 1.0, deep: 1, search_threads: 1, lead: 0, nodes: 0, mix: 0.0, mix_eps: 0.0 },
-        ["pv", path, l] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), weigh: 0.0, trust: 1.0, deep: 1, search_threads: 1, lead: 0, nodes: 0, mix: 0.0, mix_eps: 0.0 },
-        ["pvd", path, l, k] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), weigh: 0.0, trust: 1.0, deep: k.parse().expect("bad multiple"), search_threads: 1, lead: 0, nodes: 0, mix: 0.0, mix_eps: 0.0 },
-        ["pvt", path, l, k] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), weigh: 0.0, trust: 1.0, deep: 1, search_threads: k.parse().expect("bad thread count"), lead: 0, nodes: 0, mix: 0.0, mix_eps: 0.0 },
-        ["pvw", path, l, rest @ ..] if rest.len() <= 2 => Player {
-            net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")),
-            limit: limit(l),
-            weigh: rest.first().map(|w| w.parse().expect("bad share")).unwrap_or(0.2),
-            trust: rest.get(1).map(|w| w.parse().expect("bad trust")).unwrap_or(1.0),
-            deep: 1,
-            search_threads: 1,
-            lead: 0,
-            nodes: 0,
-            mix: 0.0,
-            mix_eps: 0.0,
-        },
+        ["flag", l] => Player { net: None, limit: limit(l), deep: 1, search_threads: 1, lead: 0, nodes: 0 },
+        ["pv", path, l] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), deep: 1, search_threads: 1, lead: 0, nodes: 0 },
+        ["pvd", path, l, k] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), deep: k.parse().expect("bad multiple"), search_threads: 1, lead: 0, nodes: 0 },
+        ["pvt", path, l, k] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), deep: 1, search_threads: k.parse().expect("bad thread count"), lead: 0, nodes: 0 },
         ["pvl", path, l, rest @ ..] if rest.len() <= 1 => Player {
             net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")),
             limit: limit(l),
-            weigh: 0.0,
-            trust: 1.0,
             deep: 1,
             search_threads: 1,
             lead: rest.first().map(|w| w.parse().expect("bad line count")).unwrap_or(256),
             nodes: 0,
-            mix: 0.0,
-            mix_eps: 0.0,
         },
-        ["pvm", path, l, rest @ ..] if rest.len() <= 2 => Player {
-            net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")),
-            limit: limit(l),
-            weigh: 0.0,
-            trust: 1.0,
-            deep: 1,
-            search_threads: 1,
-            lead: 256,
-            nodes: 0,
-            mix: rest.first().map(|w| w.parse().expect("bad share")).unwrap_or(0.25),
-            mix_eps: rest.get(1).map(|w| w.parse().expect("bad margin")).unwrap_or(0.02),
-        },
-        ["pvn", path, l, n] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), weigh: 0.0, trust: 1.0, deep: 1, search_threads: 1, lead: 0, nodes: n.parse().expect("bad position count"), mix: 0.0, mix_eps: 0.0 },
+        ["pvn", path, l, n] => Player { net: Some(PvNet::load(std::path::Path::new(path)).expect("cannot read the network")), limit: limit(l), deep: 1, search_threads: 1, lead: 0, nodes: n.parse().expect("bad position count") },
         _ => panic!("bad player: {spec}"),
     }
 }
 
 /// The player's turn for fighter `x` at `s`, the lines it searched, how deep the average line
-/// went, its turns with their visits, and for a `pvm` player whether a table was solved this
-/// tick and whether the turn drawn (by `draw`, a number from 0 to 1) is not the most visited.
-fn think(e: &Engine, p: &Player, flag: mcts::Config, s: &State, x: usize, told: Option<(&RawTurn, u32)>, draw: f64) -> (RawTurn, u64, f64, Vec<(RawTurn, u32)>, [bool; 2]) {
-    let mut mixed = [false; 2];
+/// went, and its turns with their visits.
+fn think(e: &Engine, p: &Player, flag: mcts::Config, s: &State, x: usize, told: Option<(&RawTurn, u32)>) -> (RawTurn, u64, f64, Vec<(RawTurn, u32)>) {
     let started = std::time::Instant::now();
     let mut lines = 0u64;
     match &p.net {
@@ -157,49 +111,24 @@ fn think(e: &Engine, p: &Player, flag: mcts::Config, s: &State, x: usize, told: 
                 cfg.max_nodes = p.nodes;
             }
             let mut search = pvsearch::Search::new(e, net, cfg);
-            let mut held = 0u32;
             match p.limit {
                 Limit::Lines(n) => {
                     let n = if p.deep > 1 && standoff(e, s) { n * p.deep } else { n };
-                    held = (n as f64 * p.weigh.max(p.mix)).round() as u32;
-                    search.iterate_threads(s, n - held, p.search_threads, None);
+                    search.iterate_threads(s, n, p.search_threads, None);
                     lines = n as u64;
                 }
                 Limit::Ms(ms) if p.search_threads > 1 => {
-                    lines = search.iterate_threads(s, u32::MAX, p.search_threads, Some(started + std::time::Duration::from_secs_f64(ms * (1.0 - p.weigh) / 1000.0))) as u64;
+                    lines = search.iterate_threads(s, u32::MAX, p.search_threads, Some(started + std::time::Duration::from_secs_f64(ms / 1000.0))) as u64;
                 }
                 Limit::Ms(ms) => {
-                    while started.elapsed().as_secs_f64() * 1000.0 < ms * (1.0 - p.weigh) {
+                    while started.elapsed().as_secs_f64() * 1000.0 < ms {
                         search.iterate(s, 100);
                         lines += 100;
-                    }
-                    if p.weigh > 0.0 {
-                        held = (lines as f64 * p.weigh / (1.0 - p.weigh)).round() as u32;
-                        lines += held as u64;
                     }
                 }
             }
             let visits: Vec<(RawTurn, u32)> = search.root()[x].iter().map(|v| (v.0, v.1)).collect();
-            let mut turn = if p.weigh > 0.0 { search.weigh(s, x, held.max(1), p.trust)[0].turn } else { search.best(x) };
-            if p.mix > 0.0 && told.is_none() {
-                if search.rated_same(x, p.mix_eps).len() < 2 {
-                    // nothing to compare: the lines held back go to the search itself
-                    search.iterate(s, held);
-                    turn = search.best(x);
-                } else {
-                    let (table, _) = search.mixed(s, x, held.max(1), p.mix_eps);
-                    mixed[0] = table.len() > 1;
-                    let mut at = draw as f32;
-                    for t in table.iter() {
-                        if at < t.share {
-                            mixed[1] = t.turn != turn;
-                            turn = t.turn;
-                            break;
-                        }
-                        at -= t.share;
-                    }
-                }
-            }
+            let mut turn = search.best(x);
             if let Some((theirs, more)) = told {
                 // told the other fighter's turn: the best answer to it
                 let more = if more > 0 { more } else { (lines / 2).max(1) as u32 };
@@ -208,7 +137,7 @@ fn think(e: &Engine, p: &Player, flag: mcts::Config, s: &State, x: usize, told: 
                 }
             }
             let depth: u64 = search.depth_hist.iter().enumerate().map(|(d, n)| d as u64 * n).sum();
-            (turn, lines, depth as f64 / lines.max(1) as f64, visits, mixed)
+            (turn, lines, depth as f64 / lines.max(1) as f64, visits)
         }
         None => {
             let mut search = mcts::Search::new(e, flag);
@@ -227,7 +156,7 @@ fn think(e: &Engine, p: &Player, flag: mcts::Config, s: &State, x: usize, told: 
             }
             let r = search.result();
             let visits: Vec<(RawTurn, u32)> = r.acts[x].iter().map(|a| (a.0, a.1)).collect();
-            (r.acts[x].iter().max_by_key(|a| a.1).map(|a| a.0).unwrap_or(RawTurn::IDLE), lines, 0.0, visits, mixed)
+            (r.acts[x].iter().max_by_key(|a| a.1).map(|a| a.0).unwrap_or(RawTurn::IDLE), lines, 0.0, visits)
         }
     }
 }
@@ -260,11 +189,11 @@ fn main() {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let started = std::time::Instant::now();
     // per thread: a wins, b wins, draws, a's hp at the end, b's hp at the end, ticks, then per player lines, thinks, depth sum
-    let parts: Vec<[f64; 20]> = std::thread::scope(|sc| {
+    let parts: Vec<[f64; 16]> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 sc.spawn(|| {
-                    let mut st = [0.0f64; 20];
+                    let mut st = [0.0f64; 16];
                     loop {
                         let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if g >= games {
@@ -326,12 +255,8 @@ fn main() {
                                 } else if s.fighters[x].alive && s.fighters[x].state == FState::Idle {
                                     let who = if x == side { 0 } else { 1 };
                                     let told = if reader == Some(who) { Some((if read_usual > 0 { usual[1 - x] } else { pair[1 - x] }, read_lines)) } else { None };
-                                    // a mixing player's draw this tick (none taken for the others, so their games are as they were)
-                                    let drawn = if players[who].mix > 0.0 { own.unit() } else { 0.0 };
-                                    let (t, lines, depth, visits, mixed) = think(&e, &players[who], flag, &s, x, told.as_ref().map(|(t, n)| (t, *n)), drawn);
-                                    st[16 + who] += mixed[0] as u8 as f64;
-                                    st[18 + who] += mixed[1] as u8 as f64;
-                                    // the habit: the most visited turn (a mixing player's turn `t` may be another)
+                                    let (t, lines, depth, visits) = think(&e, &players[who], flag, &s, x, told.as_ref().map(|(t, n)| (t, *n)));
+                                    // the habit: the most visited turn
                                     usual[x] = visits.iter().max_by_key(|v| v.1).map(|v| v.0).unwrap_or(t);
                                     pair[x] = if s.tick < soft {
                                         pick(&visits, 1.0, &mut own)
@@ -380,9 +305,9 @@ fn main() {
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let mut st = [0.0f64; 20];
+    let mut st = [0.0f64; 16];
     for p in &parts {
-        for i in 0..20 {
+        for i in 0..16 {
             st[i] += p[i];
         }
     }
@@ -391,7 +316,7 @@ fn main() {
     let elo = if score > 0.0 && score < 1.0 { -400.0 * (1.0 / score - 1.0).log10() } else if score >= 1.0 { 999.0 } else { -999.0 };
     let margin = 1.96 * (score * (1.0 - score) / n).sqrt();
     println!(
-        "azmatch a={sa} b={sb}: a won {} lost {} drew {} of {} ({:.1}% +-{:.1}, {:+.0} Elo); hp at the end a {:.1} b {:.1}; {:.0} ticks a game; lines a tick a {:.0} b {:.0}; average line a {:.1} b {:.1} ticks; dashes a game a {:.1} b {:.1}, repulsors a {:.1} b {:.1}; ticks with a table solved a {:.1}% b {:.1}%, turn other than the most visited a {:.1}% b {:.1}%; {:.0} s",
+        "azmatch a={sa} b={sb}: a won {} lost {} drew {} of {} ({:.1}% +-{:.1}, {:+.0} Elo); hp at the end a {:.1} b {:.1}; {:.0} ticks a game; lines a tick a {:.0} b {:.0}; average line a {:.1} b {:.1} ticks; dashes a game a {:.1} b {:.1}, repulsors a {:.1} b {:.1}; {:.0} s",
         st[0],
         st[1],
         st[2],
@@ -410,10 +335,6 @@ fn main() {
         st[13] / n,
         st[14] / n,
         st[15] / n,
-        100.0 * st[16] / st[7].max(1.0),
-        100.0 * st[17] / st[10].max(1.0),
-        100.0 * st[18] / st[7].max(1.0),
-        100.0 * st[19] / st[10].max(1.0),
         started.elapsed().as_secs_f64()
     );
 }

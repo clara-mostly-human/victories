@@ -2,7 +2,7 @@
 //! time is a turn that can be read. The most searched turns of both sides are set against each other in a small table, the table is solved, and the turn is
 //! drawn from the solution (`Playbook::tree_pv_mix`).
 //!
-//! What sets this apart from the forms that lost in November 2026 (`Search::weigh`, `Search::mixed`): those left the search's own turn wherever another one
+//! What sets this apart from the two forms that lost in November 2026 and were deleted: those left the search's own turn wherever another one
 //! came out ahead by a little, and a pair that few lines went through comes out ahead by a little as a rule, because the price of a spent dash or push shows
 //! only further down. They changed a third of all turns and spent the dash and the push 1.7 times as often. Here
 //!  - every pair has as many lines as it takes for that to pass (`How::floor`),
