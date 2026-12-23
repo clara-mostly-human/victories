@@ -128,11 +128,23 @@ impl Act {
     pub fn turn(&self) -> RawTurn {
         RawTurn::unpack(self.code)
     }
+
+    /// The turn as it is packed, and an entry from its parts (for trees kept elsewhere: `victris_gpusearch`).
+    pub fn code(&self) -> u32 {
+        self.code
+    }
+    pub fn of(code: u32, prior: f32, n: u32, w: f32) -> Act {
+        Act { code, prior, n, w }
+    }
 }
 
 struct Node {
     acts: [Vec<Act>; 2],
     n: u32,
+    /// the results of those lines for fighter 0, added up (as `Act::w` over its turns)
+    sum: f32,
+    /// of those lines, the ones under way
+    fly: u32,
     /// the network's value of this position for fighter 0
     v: f32,
     kids: Vec<(u32, u32)>,
@@ -148,6 +160,311 @@ struct Node {
     rest: Option<Box<[f32]>>,
     /// with `PvConfig::known`: what the fighters know of each other here
     known: Option<Box<Known>>,
+}
+
+/// Reads many positions at once on another part of the chip, the GPU (`Search::iterate_batched`).
+/// A slot holds the views of one batch (two a position) from `put` until its answers are taken.
+pub trait Reader: Sync {
+    fn slots(&self) -> usize;
+    /// positions (two views each) a slot holds
+    fn room(&self) -> usize;
+    fn put(&self, slot: usize, view: usize, x: &Inputs);
+    fn go(&self, slot: usize, views: usize);
+    fn done(&self, slot: usize) -> bool;
+    /// a batch came back broken: its answers never will be
+    fn failed(&self) -> bool;
+    /// chips it reads on, at most `CHIPS`: each has `Batching::deep` batches out at once
+    fn chips(&self) -> usize { 1 }
+    /// the chip a slot belongs to
+    fn chip(&self, _slot: usize) -> usize { 0 }
+    /// positions this slot holds, at most `room`
+    fn fits(&self, _slot: usize) -> usize { self.room() }
+    /// how long a batch takes on a chip, against the others: the next batch goes where it would be back first
+    fn cost(&self, _chip: usize) -> f32 { 1.0 }
+    /// the view's score and its number for each kind of turn
+    fn out(&self, slot: usize, view: usize, to: &mut [f32; 1 + crate::pvnet::CLASSES]);
+}
+
+/// A thread's place in the Mac's queue for the cores. A thread started by another gets the
+/// ordinary one, not its starter's: the bot's search would wait for helpers that anything else
+/// on the machine can push off their cores.
+#[derive(Clone, Copy)]
+struct Rank(u32);
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn qos_class_self() -> u32;
+    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+}
+impl Rank {
+    #[cfg(target_os = "macos")]
+    fn mine() -> Rank { Rank(unsafe { qos_class_self() }) }
+    #[cfg(target_os = "macos")]
+    fn take(self) { if self.0 != 0 { unsafe { pthread_set_qos_class_self_np(self.0, 0); } } }
+    #[cfg(not(target_os = "macos"))]
+    fn mine() -> Rank { Rank(0) }
+    #[cfg(not(target_os = "macos"))]
+    fn take(self) {}
+}
+
+/// Most chips a `Reader` reads on.
+pub const CHIPS: usize = 2;
+
+/// When a chip had a batch out: since when it has, and for how long it had before.
+#[derive(Default)]
+struct Spell { since: Option<std::time::Instant>, had: std::time::Duration }
+
+/// A position waiting in a batch.
+/// (`s`, the position, only when its turn lists are made as soon as its answers are back)
+struct Held { line: u32, key: u64, s: Option<Box<State>>, between: Option<std::sync::Arc<State>> }
+
+/// The batch being filled, the slots free, and the answers back but not yet taken.
+struct Fill { cur: Option<usize>, n: usize, free: Vec<usize>, back: Vec<(usize, usize, usize)> }
+
+struct Batches<'r> {
+    r: &'r dyn Reader,
+    /// send a batch once it has this many positions and the reader has fewer than `deep` under way
+    least: usize,
+    deep: usize,
+    /// the search is over: whoever still waits for a free slot gives its position up
+    over: std::sync::atomic::AtomicBool,
+    fill: std::sync::Mutex<Fill>,
+    items: Vec<Vec<std::cell::UnsafeCell<Option<Held>>>>,
+    written: Vec<std::sync::atomic::AtomicUsize>,
+    closed: Vec<std::sync::atomic::AtomicUsize>,
+    left: Vec<std::sync::atomic::AtomicUsize>,
+    /// 0 filling or free, 1 sent, 2 answers taken up
+    phase: Vec<std::sync::atomic::AtomicUsize>,
+    /// when each slot's batch went to the reader, in nanoseconds from `born`
+    went: Vec<std::sync::atomic::AtomicU64>,
+    born: std::time::Instant,
+    /// batches closed and not back, by chip
+    flying: [std::sync::atomic::AtomicUsize; CHIPS],
+    spells: [std::sync::Mutex<Spell>; CHIPS],
+    sent_to: [std::sync::atomic::AtomicUsize; CHIPS],
+    sent: std::sync::atomic::AtomicUsize,
+    /// groups of answers back, so that a thread with nothing to do need not take the lock to see there are none
+    ready: std::sync::atomic::AtomicUsize,
+}
+unsafe impl Sync for Batches<'_> {}
+
+impl<'r> Batches<'r> {
+    fn new(r: &'r dyn Reader, least: usize, deep: usize) -> Batches<'r> {
+        use std::sync::atomic::AtomicUsize;
+        let k = r.slots();
+        let zeros = || (0..k).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+        Batches {
+            r, least: least.min(r.room()), deep, over: false.into(),
+            fill: std::sync::Mutex::new(Fill { cur: None, n: 0, free: (0..k).collect(), back: Vec::new() }),
+            items: (0..k).map(|_| (0..r.room()).map(|_| std::cell::UnsafeCell::new(None)).collect()).collect(),
+            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), went: (0..k).map(|_| Default::default()).collect(), born: std::time::Instant::now(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
+        }
+    }
+    /// Whether any batch is out.
+    fn any_out(&self) -> bool {
+        self.flying.iter().any(|f| f.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+    /// When the oldest batch the reader has now went to it (None: it has none). A batch closed
+    /// but still waiting for a position from a thread that lost its core has not gone.
+    fn out_since(&self) -> Option<std::time::Instant> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let oldest = (0..self.phase.len()).filter(|&k| self.phase[k].load(SeqCst) == 1).map(|k| self.went[k].load(SeqCst)).min()?;
+        Some(self.born + std::time::Duration::from_nanos(oldest))
+    }
+    /// Batches out on `chip` before and after one more, or one fewer; keeps its spells.
+    fn count(&self, chip: usize, up: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut s = grab(&self.spells[chip]);
+        if up {
+            if self.flying[chip].fetch_add(1, SeqCst) == 0 { s.since = Some(std::time::Instant::now()); }
+        } else if self.flying[chip].fetch_sub(1, SeqCst) == 1 {
+            if let Some(t) = s.since.take() { s.had += t.elapsed(); }
+        }
+    }
+    /// A free slot for the next batch: on the chip where it would be back first.
+    fn pick(&self, f: &mut Fill) -> Option<usize> {
+        if self.r.chips() == 1 { return f.free.pop(); }
+        let when = |c: usize| (self.flying[c].load(std::sync::atomic::Ordering::Relaxed) + 1) as f32 * self.r.cost(c);
+        let i = (0..f.free.len()).min_by(|a, b| when(self.r.chip(f.free[*a])).total_cmp(&when(self.r.chip(f.free[*b]))))?;
+        Some(f.free.swap_remove(i))
+    }
+    /// Sends slot `k` when it is closed and all its positions are written (once).
+    fn send(&self, k: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.closed[k].load(SeqCst);
+        if n > 0 && self.written[k].load(SeqCst) == n && self.closed[k].compare_exchange(n, 0, SeqCst, SeqCst).is_ok() {
+            self.left[k].store(n, SeqCst);
+            self.sent.fetch_add(1, SeqCst);
+            self.sent_to[self.r.chip(k)].fetch_add(1, SeqCst);
+            self.went[k].store(self.born.elapsed().as_nanos() as u64, SeqCst);
+            self.r.go(k, 2 * n);
+            self.phase[k].store(1, SeqCst);
+        }
+    }
+    /// Closes the batch being filled if it is worth sending now.
+    fn close(&self, least: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if (0..self.r.chips()).all(|c| self.flying[c].load(SeqCst) >= self.deep) { return false; }
+        // (a look without the lock would do as well; this one is rare)
+        let mut f = grab(&self.fill);
+        let Some(k) = f.cur else { return false };
+        if f.n < least.min(self.r.fits(k)) || self.flying[self.r.chip(k)].load(SeqCst) >= self.deep { return false; }
+        self.count(self.r.chip(k), true);
+        self.closed[k].store(f.n, SeqCst);
+        f.cur = None;
+        f.n = 0;
+        drop(f);
+        self.send(k);
+        true
+    }
+    /// Takes up answers that are back: at most eight positions, turned into tree positions.
+    fn take(&self, e: &Engine, net: &PvNet, even: f32, aim: Aims, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, pass: &mut Pass, buf: &mut Vec<RawTurn>) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        use crate::pvnet::CLASSES;
+        for k in 0..self.phase.len() {
+            if self.phase[k].load(SeqCst) == 1 && self.r.done(k) && self.phase[k].compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+                self.count(self.r.chip(k), false);
+                let n = self.left[k].load(SeqCst);
+                let mut f = grab(&self.fill);
+                for a in (0..n).step_by(8) { f.back.push((k, a, (a + 8).min(n))); }
+                self.ready.fetch_add(n.div_ceil(8), SeqCst);
+            }
+        }
+        if self.ready.load(SeqCst) == 0 { return false; }
+        let Some((k, a, b)) = grab(&self.fill).back.pop() else { return false };
+        self.ready.fetch_sub(1, SeqCst);
+        let mut o = [[0.0f32; 1 + CLASSES]; 2];
+        let mut rest = [0.0f32; 2 * CLASSES];
+        let mut seen: Vec<Seen> = Vec::with_capacity(8);
+        for i in a..b {
+            let h = unsafe { (*self.items[k][i].get()).take().unwrap() };
+            for f in 0..2 {
+                self.r.out(k, 2 * i + f, &mut o[f]);
+                rest[f * CLASSES..(f + 1) * CLASSES].copy_from_slice(&o[f][1..]);
+            }
+            let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
+            // alone, a thread leaves the turn lists until a line is played on from the position
+            let child = match &h.s {
+                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
+                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
+            };
+            seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
+        }
+        let m = seen.len();
+        grab(outs).append(&mut seen);
+        answered.fetch_add(m, SeqCst);
+        if self.left[k].fetch_sub(m, SeqCst) == m {
+            self.written[k].store(0, SeqCst);
+            self.phase[k].store(0, SeqCst);
+            grab(&self.fill).free.push(k);
+        }
+        true
+    }
+    /// Plays a job out and puts the position it leads to in the batch being filled; with `lists`
+    /// its turn lists are made as soon as its answers are back.
+    fn play(&self, lists: bool, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut s = match &job.base { Some(state) => **state, None => *root };
+        let mut between = None;
+        if job.steps == 2 {
+            e.step(&mut s, &job.pairs[0]);
+            between = Some(std::sync::Arc::new(s));
+        }
+        e.step(&mut s, &job.pairs[1]);
+        if let Some(v) = outcome(&s) {
+            grab(outs).push(Seen { line: job.line, key: job.key, value: v, child: None, between });
+            answered.fetch_add(1, SeqCst);
+            return;
+        }
+        let (k, i) = loop {
+            let mut f = grab(&self.fill);
+            if f.cur.is_none() { f.cur = self.pick(&mut f); f.n = 0; }
+            if let Some(k) = f.cur {
+                let i = f.n;
+                f.n += 1;
+                if f.n == self.r.fits(k) {
+                    self.count(self.r.chip(k), true);
+                    self.closed[k].store(f.n, SeqCst);
+                    f.cur = None;
+                    f.n = 0;
+                }
+                break (k, i);
+            }
+            drop(f);
+            if self.over.load(SeqCst) { return; }
+            if !self.take(e, net, even, aim, outs, answered, pass, buf) { std::hint::spin_loop(); }
+        };
+        for f in 0..2 {
+            encode(e, &s, f, x);
+            self.r.put(k, 2 * i + f, x);
+        }
+        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s: lists.then(|| Box::new(s)), between }) };
+        self.written[k].fetch_add(1, SeqCst);
+        self.send(k);
+    }
+}
+
+/// How a search in batches runs (`Search::iterate_batched`).
+#[derive(Clone, Copy, Debug)]
+pub struct Batching<'a> {
+    /// lines under way at once
+    pub flight: usize,
+    /// a batch goes once it has this many positions and fewer than `deep` are out
+    pub least: usize,
+    pub deep: usize,
+    /// give up on the reader when a batch is out and nothing has come back for this long
+    pub patience: std::time::Duration,
+    /// lines still out this long after `until` are not waited for any longer; zero: `until` is
+    /// kept to the microsecond and the lines out (half a percent of a move's) are always left out
+    pub grace: std::time::Duration,
+    /// what a turn is credited with for a line still under way through it, between two marks:
+    /// 1, a lost game; 0, the turn's result so far, so that only its count goes up. Lost games
+    /// spread the lines wider, and with many under way over turns that are worse.
+    pub loss: f32,
+    /// a line under way counts, at every position above its last pair of turns, as the average
+    /// result of the pair it took there, not of each fighter's turn whatever the other did. Its
+    /// result will be close to that, so the choices made meanwhile hardly miss it. Without it the
+    /// two fighters' choices go in step (`Search::in_step`): each turn meets fewer of the
+    /// other's. (`loss` then holds for a line's last pair only)
+    pub by_pair: bool,
+    /// a line that came to a pair of turns another line is having read starts again from the root
+    /// once that position is there. Otherwise it goes on down from the new position, and the
+    /// lines that waited there spread over its turns by the network's odds alone.
+    pub again: bool,
+    /// the entry limit: no more than 1 + `cap` x its lines so far are under way through a position
+    /// (the root apart). A line that comes to a full one waits, and starts again from the root
+    /// when the next batch is back. 0: no limit.
+    pub cap: f32,
+    /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
+    /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
+    /// and there are never more than the search was started with. None: all of those.
+    pub cores: Option<&'a std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for Batching<'_> {
+    fn default() -> Self {
+        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, cores: None }
+    }
+}
+
+/// What a search in batches did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Batched {
+    pub lines: u32,
+    pub batches: usize,
+    /// the reader was given up on (`Batching::patience`, or a batch came back broken): its slots
+    /// may still be written to, so it must not be used again before all of them are back. The
+    /// tree is whole: the lines that were out are taken back as if they had never started.
+    pub gave_up: bool,
+    /// the time was up and the last lines were not back yet (`Batching::grace`): they were taken
+    /// back in the same way, and the same holds for the slots. Nothing is wrong with the reader.
+    pub cut: bool,
+    /// how long the tree's owner had nothing to do but wait for a batch
+    pub waited: std::time::Duration,
+    /// how often a line had to wait: for a position another line was having read, or at a full one
+    pub waits: u32,
+    /// by chip: how long it had a batch out, and batches sent to it
+    pub had: [std::time::Duration; CHIPS],
+    pub sent_to: [usize; CHIPS],
 }
 
 pub struct Search<'a> {
@@ -260,7 +577,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
         }
     }
-    Node { acts: [Vec::new(), Vec::new()], n: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
+    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
 }
 
 /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
@@ -274,6 +591,12 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
     Aims { tiles, corner: cfg.corner }
 }
 
+/// `aims` as its parts: each fighter's tiles, and whether it has the shots past a corner.
+pub fn aims_of(cfg: &PvConfig, root: &State) -> ([Aim; 2], [u8; 2]) {
+    let a = aims(cfg, root);
+    (a.tiles, a.corner)
+}
+
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
 /// each fighter's turns with the network's shares (`even` of them spread evenly).
 fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Aims, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
@@ -284,6 +607,10 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
             Some((m, _)) => {
                 pass.a2[..m.h2].copy_from_slice(&rest[2 * h2..2 * h2 + m.h2]);
                 m.numbers(pass);
+            }
+            // (a position read in a batch comes with the numbers themselves)
+            None if rest.len() == 2 * crate::pvnet::CLASSES && h2 != crate::pvnet::CLASSES => {
+                pass.logits.copy_from_slice(&rest[f * crate::pvnet::CLASSES..(f + 1) * crate::pvnet::CLASSES]);
             }
             None => {
                 pass.a2[..h2].copy_from_slice(&rest[f * h2..(f + 1) * h2]);
@@ -321,8 +648,133 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
     acts
 }
 
+/// The copies of `Search::lead`, added to a root's lists.
+pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>; 2]) {
+    let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
+    // where fighter `x` stands after the movement of `turn`, the other standing still
+    let after = |x: usize, turn: &RawTurn| -> [i32; 2] {
+        let mut pair = [RawTurn::IDLE; 2];
+        pair[x] = RawTurn { attack: AttackIn::None, ..*turn };
+        let mut s = *root;
+        e.step(&mut s, &pair);
+        s.fighters[x].pos
+    };
+    let moves = |t: &RawTurn| t.mv != RawTurn::IDLE.mv || t.dash != RawTurn::IDLE.dash;
+    for x in 0..2 {
+        let o = 1 - x;
+        let at = root.fighters[o].pos;
+        // the shots at the other fighter's tile, most searched first
+        let mut shots: Vec<usize> = (0..acts[x].len())
+            .filter(|&i| {
+                let a = &acts[x][i];
+                a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
+            })
+            .collect();
+        if shots.is_empty() {
+            continue;
+        }
+        shots.sort_by_key(|&i| std::cmp::Reverse(acts[x][i].n));
+        shots.truncate(cfg.lead_turns);
+        // the tiles the other fighter can be on after its move, each with the share of its lines that went there
+        let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
+        let theirs = &acts[o];
+        let lines: u32 = theirs.iter().map(|a| a.n).sum();
+        let mut done: Vec<(RawTurn, [i32; 2])> = Vec::new();
+        for a in theirs.iter() {
+            let to = if moves(&a.turn()) {
+                let mv = RawTurn { attack: AttackIn::None, ..a.turn() };
+                match done.iter().find(|d| d.0 == mv) {
+                    Some(d) => d.1,
+                    None => {
+                        let to = after(o, &mv);
+                        done.push((mv, to));
+                        to
+                    }
+                }
+            } else {
+                at
+            };
+            let share = a.n as f32 / lines.max(1) as f32;
+            match aims.iter_mut().find(|t| t.0 == to) {
+                Some(t) => t.1 += share,
+                None => aims.push((to, share)),
+            }
+        }
+        let f = &root.fighters[o];
+        if aims.len() == 1 && f.alive && f.state == FState::Idle {
+            // it cannot move this tick but can before a shot from farther off arrives
+            for dir in 0..8u8 {
+                if !e.map.step_blocked(at, dir) {
+                    aims.push((crate::geom::add(at, crate::geom::DIR_VEC[dir as usize]), 0.0));
+                }
+            }
+            aims[0].1 = 0.0;
+            let even = 1.0 / aims.len() as f32;
+            for t in aims.iter_mut() {
+                t.1 = even;
+            }
+        } else {
+            let (wide, flat) = (cfg.even_root, 1.0 / aims.len() as f32);
+            for t in aims.iter_mut() {
+                t.1 = (1.0 - wide) * t.1 + wide * flat;
+            }
+        }
+        if aims.len() == 1 {
+            continue;
+        }
+        let mut added = false;
+        for i in shots {
+            let a = acts[x][i];
+            let from = if moves(&a.turn()) { after(x, &a.turn()) } else { root.fighters[x].pos };
+            for &(to, share) in &aims[1..] {
+                if to == from {
+                    continue;
+                }
+                let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
+                if acts[x].iter().any(|b| b.turn() == turn) {
+                    continue;
+                }
+                let Some(act) = Act::new(&turn, a.prior * share) else { continue };
+                acts[x].push(act);
+                added = true;
+            }
+        }
+        if added {
+            let total: f32 = acts[x].iter().map(|a| a.prior).sum();
+            for a in acts[x].iter_mut() {
+                a.prior /= total.max(1e-9);
+            }
+        }
+    }
+}
+
+/// `Search::root_earned` for one fighter's turns `acts` at a root that `n` lines ran through.
+pub fn earned(cfg: &PvConfig, n: u32, acts: &[Act]) -> Vec<(RawTurn, f32)> {
+    let (even, wide) = (cfg.even, cfg.even_root);
+    let flat = 1.0 / acts.len().max(1) as f32;
+    // the share this turn would have anywhere but at the root
+    let share = |a: &Act| (1.0 - even) * ((a.prior - wide * flat) / (1.0 - wide).max(1e-6)).max(0.0) + even * flat;
+    let root_n = (n.max(1) as f32).sqrt();
+    let top = (0..acts.len()).max_by_key(|i| acts[*i].n).unwrap_or(0);
+    if acts.is_empty() || acts[top].n == 0 {
+        return acts.iter().map(|a| (a.turn(), 0.0)).collect();
+    }
+    let bound = acts[top].w / acts[top].n as f32 + cfg.c * share(&acts[top]) * root_n / (1.0 + acts[top].n as f32);
+    acts.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if i == top || a.n == 0 {
+                return (a.turn(), a.n as f32);
+            }
+            let gap = bound - a.w / a.n as f32;
+            let earned = if gap > 1e-6 { (cfg.c * share(a) * root_n / gap - 1.0).clamp(0.0, a.n as f32) } else { a.n as f32 };
+            (a.turn(), earned)
+        })
+        .collect()
+}
+
 /// A root's lists made as wide as a root's are: from `even` of the shares spread evenly to `wide`.
-fn widen(acts: &mut [Vec<Act>; 2], even: f32, wide: f32) {
+pub fn widen(acts: &mut [Vec<Act>; 2], even: f32, wide: f32) {
     if (wide - even).abs() > 1e-6 {
         for list in acts.iter_mut() {
             let flat = 1.0 / list.len() as f32;
@@ -342,10 +794,60 @@ fn select_in(nd: &Node, x: usize, cfg: &PvConfig) -> usize {
     }
     let root_n = (nd.n.max(1) as f32).sqrt();
     let unseen = if x == 0 { nd.v } else { -nd.v } - cfg.fpu;
+    #[cfg(target_arch = "aarch64")]
+    if list.len() >= 8 {
+        return select_wide(list, cfg.c, root_n, unseen);
+    }
+    select_plain(list, cfg.c, root_n, unseen)
+}
+
+/// `select_in`'s turn, four turns at a time: the same sums in the same order, so the same turn.
+#[cfg(target_arch = "aarch64")]
+fn select_wide(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
+    use std::arch::aarch64::*;
+    const { assert!(std::mem::size_of::<Act>() == 16 && std::mem::offset_of!(Act, prior) == 4 && std::mem::offset_of!(Act, n) == 8 && std::mem::offset_of!(Act, w) == 12) };
+    let whole = list.len() / 4;
+    // (NEON is part of every aarch64 processor)
+    let (top, at) = unsafe {
+        let (one, zero, vc, vr, vu) = (vdupq_n_f32(1.0), vdupq_n_f32(0.0), vdupq_n_f32(c), vdupq_n_f32(root_n), vdupq_n_f32(unseen));
+        let (mut top, mut at) = (vdupq_n_f32(f32::MIN), vdupq_n_u32(0));
+        let mut i = vcombine_u32(vcreate_u32(1 << 32), vcreate_u32(2 | 3 << 32));
+        let four = vdupq_n_u32(4);
+        for k in 0..whole {
+            let v = vld4q_f32(list.as_ptr().add(4 * k) as *const f32);
+            let n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.2));
+            let q = vbslq_f32(vcgtq_f32(n, zero), vdivq_f32(v.3, n), vu);
+            let u = vaddq_f32(q, vdivq_f32(vmulq_f32(vmulq_f32(vc, v.1), vr), vaddq_f32(one, n)));
+            let up = vcgtq_f32(u, top);
+            (top, at) = (vbslq_f32(up, u, top), vbslq_u32(up, i, at));
+            i = vaddq_u32(i, four);
+        }
+        let (mut a, mut b) = ([0.0f32; 4], [0u32; 4]);
+        vst1q_f32(a.as_mut_ptr(), top);
+        vst1q_u32(b.as_mut_ptr(), at);
+        (a, b)
+    };
+    let mut best = (f32::MIN, 0usize);
+    for l in 0..4 {
+        if top[l] > best.0 || (top[l] == best.0 && (at[l] as usize) < best.1) {
+            best = (top[l], at[l] as usize);
+        }
+    }
+    for (i, a) in list.iter().enumerate().skip(4 * whole) {
+        let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
+        if u > best.0 {
+            best = (u, i);
+        }
+    }
+    best.1
+}
+
+fn select_plain(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
     let mut best = (f32::MIN, 0);
     for (i, a) in list.iter().enumerate() {
         let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
-        let u = q + cfg.c * a.prior * root_n / (1.0 + a.n as f32);
+        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
         if u > best.0 {
             best = (u, i);
         }
@@ -381,6 +883,18 @@ struct Seen {
 /// pair meanwhile and wait for its position, and the work not handed out yet.
 struct Flight {
     paths: Vec<Vec<(u32, u16, u16)>>,
+    /// what each step of a path was counted with, for both fighters, until its result is in
+    marks: Vec<Vec<[f32; 2]>>,
+    loss: f32,
+    by_pair: bool,
+    again: bool,
+    cap: f32,
+    /// lines that wait because of `cap`
+    held: Vec<u32>,
+    /// the turns at the root are given (`Batching::again` and `cap` keep them)
+    fixed: bool,
+    /// how often a line had to wait: for a position another line was having read, or at a full one
+    waits: u32,
     free: Vec<u32>,
     waiting: HashMap<u64, Vec<u32>, BuildHasherDefault<KeyHasher>>,
     active: usize,
@@ -572,103 +1086,7 @@ impl<'a> Search<'a> {
             return;
         }
         self.led = self.nodes[0].n.max(1);
-        let e = self.e;
-        let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
-        // where fighter `x` stands after the movement of `turn`, the other standing still
-        let after = |x: usize, turn: &RawTurn| -> [i32; 2] {
-            let mut pair = [RawTurn::IDLE; 2];
-            pair[x] = RawTurn { attack: AttackIn::None, ..*turn };
-            let mut s = *root;
-            e.step(&mut s, &pair);
-            s.fighters[x].pos
-        };
-        let moves = |t: &RawTurn| t.mv != RawTurn::IDLE.mv || t.dash != RawTurn::IDLE.dash;
-        for x in 0..2 {
-            let o = 1 - x;
-            let at = root.fighters[o].pos;
-            // the shots at the other fighter's tile, most searched first
-            let mut shots: Vec<usize> = (0..self.nodes[0].acts[x].len())
-                .filter(|&i| {
-                    let a = &self.nodes[0].acts[x][i];
-                    a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
-                })
-                .collect();
-            if shots.is_empty() {
-                continue;
-            }
-            shots.sort_by_key(|&i| std::cmp::Reverse(self.nodes[0].acts[x][i].n));
-            shots.truncate(self.cfg.lead_turns);
-            // the tiles the other fighter can be on after its move, each with the share of its lines that went there
-            let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
-            let theirs = &self.nodes[0].acts[o];
-            let lines: u32 = theirs.iter().map(|a| a.n).sum();
-            let mut done: Vec<(RawTurn, [i32; 2])> = Vec::new();
-            for a in theirs.iter() {
-                let to = if moves(&a.turn()) {
-                    let mv = RawTurn { attack: AttackIn::None, ..a.turn() };
-                    match done.iter().find(|d| d.0 == mv) {
-                        Some(d) => d.1,
-                        None => {
-                            let to = after(o, &mv);
-                            done.push((mv, to));
-                            to
-                        }
-                    }
-                } else {
-                    at
-                };
-                let share = a.n as f32 / lines.max(1) as f32;
-                match aims.iter_mut().find(|t| t.0 == to) {
-                    Some(t) => t.1 += share,
-                    None => aims.push((to, share)),
-                }
-            }
-            let f = &root.fighters[o];
-            if aims.len() == 1 && f.alive && f.state == FState::Idle {
-                // it cannot move this tick but can before a shot from farther off arrives
-                for dir in 0..8u8 {
-                    if !e.map.step_blocked(at, dir) {
-                        aims.push((crate::geom::add(at, crate::geom::DIR_VEC[dir as usize]), 0.0));
-                    }
-                }
-                aims[0].1 = 0.0;
-                let even = 1.0 / aims.len() as f32;
-                for t in aims.iter_mut() {
-                    t.1 = even;
-                }
-            } else {
-                let (wide, flat) = (self.cfg.even_root, 1.0 / aims.len() as f32);
-                for t in aims.iter_mut() {
-                    t.1 = (1.0 - wide) * t.1 + wide * flat;
-                }
-            }
-            if aims.len() == 1 {
-                continue;
-            }
-            let mut added = false;
-            for i in shots {
-                let a = self.nodes[0].acts[x][i];
-                let from = if moves(&a.turn()) { after(x, &a.turn()) } else { root.fighters[x].pos };
-                for &(to, share) in &aims[1..] {
-                    if to == from {
-                        continue;
-                    }
-                    let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
-                    if self.nodes[0].acts[x].iter().any(|b| b.turn() == turn) {
-                        continue;
-                    }
-                    let Some(act) = Act::new(&turn, a.prior * share) else { continue };
-                    self.nodes[0].acts[x].push(act);
-                    added = true;
-                }
-            }
-            if added {
-                let total: f32 = self.nodes[0].acts[x].iter().map(|a| a.prior).sum();
-                for a in self.nodes[0].acts[x].iter_mut() {
-                    a.prior /= total.max(1e-9);
-                }
-            }
-        }
+        lead_turns(self.e, &self.cfg, root, &mut self.nodes[0].acts);
     }
 
     /// Runs `count` lines from `root`.
@@ -1011,7 +1429,8 @@ impl<'a> Search<'a> {
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
-        let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
+        // (before every line: one that meets tiles for the first time can take 50 ms, `MapData::work_out_shots`)
+        let late = |_: u32| until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
         let mut first = first;
         if threads <= 1 {
             let mut done = 0u32;
@@ -1070,7 +1489,7 @@ impl<'a> Search<'a> {
             // with up to 17 others' results still out lost no more a decision than one
             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
             let limit = 8 * (threads - 1) + 1;
-            let mut fl = Flight { paths: Vec::new(), free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, held: Vec::new(), fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
             let mut taken: Vec<Seen> = Vec::new();
             let (mut started, mut closing) = (0u32, false);
             loop {
@@ -1097,6 +1516,7 @@ impl<'a> Search<'a> {
                         Some(l) => l,
                         None => {
                             fl.paths.push(Vec::new());
+                            fl.marks.push(Vec::new());
                             fl.paths.len() as u32 - 1
                         }
                     };
@@ -1130,21 +1550,224 @@ impl<'a> Search<'a> {
         done
     }
 
-    /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
-    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> State {
-        let (mut s, mut from) = (*root, 0);
-        for k in (1..path.len()).rev() {
-            if let Some(state) = &self.nodes[path[k].0 as usize].state {
-                s = **state;
-                from = k;
-                break;
+    /// `iterate_threads` with the new positions read in batches by `reader`: up to `how.flight`
+    /// lines are under way at once. The owner chooses turns as before; the other threads play
+    /// the last turns, write the network's inputs, and make the turn lists when a batch is back.
+    /// On one thread the owner does it all. Not for a search with `known` or a modelled opponent.
+    pub fn iterate_batched(&mut self, root: &State, count: u32, threads: usize, until: Option<std::time::Instant>, reader: &dyn Reader, how: Batching) -> Batched {
+        self.aim = aims(&self.cfg, root);
+        if root.result.is_some() {
+            return Batched::default();
+        }
+        self.ready(root);
+        self.run_batched(root, count, threads, until, None, reader, how)
+    }
+
+    /// `ponder` in batches; None where `ponder` would return false.
+    pub fn ponder_batched(&mut self, root: &State, me: usize, ours: &RawTurn, count: u32, threads: usize, until: Option<std::time::Instant>, reader: &dyn Reader, how: Batching) -> Option<Batched> {
+        self.aim = aims(&self.cfg, root);
+        if root.result.is_some() || self.nodes.is_empty() {
+            return None;
+        }
+        let mine = self.nodes[0].acts[me].iter().position(|a| a.turn() == *ours)?;
+        let theirs: Vec<f64> = self.nodes[0].acts[1 - me].iter().map(|a| a.n as f64).collect();
+        let total: f64 = theirs.iter().sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let given = vec![0u32; theirs.len()];
+        Some(self.run_batched(root, count, threads, until, Some(FirstTurns { me, mine, theirs, total, given, lines: 0 }), reader, how))
+    }
+
+    fn run_batched(&mut self, root: &State, count: u32, threads: usize, until: Option<std::time::Instant>, first: Option<FirstTurns>, reader: &dyn Reader, how: Batching) -> Batched {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        assert!(!self.cfg.known && self.model.is_none());
+        let mut first = first;
+        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cap, cores } = how;
+        // whether thread `i` (the owner is 0) may work now
+        let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
+        self.room(self.cfg.max_nodes / 4 * 3);
+        let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
+        let (e, net, even, aim) = (self.e, self.net, self.cfg.even, self.aim);
+        let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+        let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+        let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        let b = Batches::new(reader, least, deep);
+        let mut done = 0u32;
+        let (mut gave_up, mut cut) = (false, false);
+        let mut waited = std::time::Duration::ZERO;
+        let mut waits = 0;
+        std::thread::scope(|sc| {
+            let (stop, b, jobs, outs, asked, answered, may) = (&stop, &b, &jobs, &outs, &asked, &answered, &may);
+            let rank = Rank::mine();
+            let others: Vec<_> = (1..threads).map(|i| {
+                sc.spawn(move || {
+                    rank.take();
+                    let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
+                    let mut idle = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        // (nothing of the search is in this thread's hands between two rounds)
+                        if !may(i) { std::thread::park_timeout(std::time::Duration::from_millis(2)); continue; }
+                        if b.take(e, net, even, aim, outs, answered, &mut pass, &mut buf) { idle = 0; continue; }
+                        let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
+                        if let Some(job) = job {
+                            asked.fetch_sub(1, Ordering::Relaxed);
+                            b.play(true, e, net, root, even, aim, job, outs, answered, &mut x, &mut pass, &mut buf);
+                            b.close(b.least);
+                            idle = 0;
+                            continue;
+                        }
+                        // nothing to play: what there is goes off, if the reader has nothing else
+                        idle += 1;
+                        if idle > 64 && !b.any_out() { b.close(1); }
+                        if idle % 4096 == 0 { std::thread::yield_now(); } else { std::hint::spin_loop(); }
+                    }
+                }).thread().clone()
+            }).collect();
+            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, cap, held: Vec::new(), fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+            let mut taken: Vec<Seen> = Vec::new();
+            let (mut started, mut closing) = (0u32, false);
+            // answers since the held lines were last let go
+            let mut landed = 0;
+            let mut idle = 0u32;
+            // the tree is full: no new line until those out are back, then room is made
+            let mut full = false;
+            // when something last came back, or the first batch went out
+            let mut heard = std::time::Instant::now();
+            let (mut strikes, mut struck) = (0u32, heard);
+            // since when there has been nothing to do
+            let mut quiet: Option<std::time::Instant> = None;
+            loop {
+                let helped = threads > 1 && may(1);
+                if answered.load(Ordering::Relaxed) > 0 {
+                    std::mem::swap(&mut *grab(&outs), &mut taken);
+                    answered.fetch_sub(taken.len(), Ordering::Relaxed);
+                    if let Some(t) = quiet.take() { waited += t.elapsed(); }
+                    // (the other threads take the answers up too: this is how the owner hears of those)
+                    if threads > 1 { heard = std::time::Instant::now(); strikes = 0; }
+                    landed += taken.len();
+                    for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
+                }
+                // (once a batch, or when the held ones are all there is: each try costs a walk down)
+                if !fl.held.is_empty() && (landed >= least || fl.held.len() == fl.active) { landed = 0; done += self.let_go(root, &mut fl); }
+                let mut some = 0;
+                if full && fl.active == 0 {
+                    self.room(self.cfg.max_nodes);
+                    full = false;
+                }
+                while !closing && !full && fl.active < flight && some < 16 {
+                    if self.nodes.len() >= self.cfg.max_nodes { full = true; break; }
+                    if started >= count { closing = true; break; }
+                    if late(started) { (closing, cut) = (true, grace.is_zero()); break; }
+                    if first.is_none() { self.lead_when_due(root); }
+                    let pair = first.as_mut().map(|f| f.next());
+                    started += 1;
+                    some += 1;
+                    let line = fl.free.pop().unwrap_or_else(|| { fl.paths.push(Vec::new()); fl.marks.push(Vec::new()); fl.paths.len() as u32 - 1 });
+                    fl.active += 1;
+                    done += self.descend(root, line, 0, pair, &mut fl);
+                }
+                if !fl.out.is_empty() {
+                    let n = fl.out.len();
+                    grab(&jobs).extend(fl.out.drain(..));
+                    asked.fetch_add(n, Ordering::Relaxed);
+                }
+                if closing && fl.active == 0 { cut = false; break; }
+                if cut { break; }
+                if helped && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
+                // nothing to choose and nothing back (or no other thread): this one does the others' work too
+                if b.take(e, net, even, aim, outs, answered, &mut self.pass, &mut self.buf) { if let Some(t) = quiet.take() { waited += t.elapsed(); } idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
+                let mut played = 0;
+                while played < if helped { 1 } else { 16 } {
+                    let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
+                    let Some(job) = job else { break };
+                    asked.fetch_sub(1, Ordering::Relaxed);
+                    b.play(helped, e, net, root, even, aim, job, outs, answered, &mut self.x, &mut self.pass, &mut self.buf);
+                    b.close(b.least);
+                    played += 1;
+                }
+                if played > 0 || some > 0 { if let Some(t) = quiet.take() { waited += t.elapsed(); } idle = 0; continue; }
+                idle += 1;
+                if quiet.is_none() { quiet = Some(std::time::Instant::now()); }
+                if idle > 4 && !b.any_out() && b.close(1) { heard = std::time::Instant::now(); }
+                if idle % 64 == 0 {
+                    let now = std::time::Instant::now();
+                    // (quiet only counts from when a batch went out: making room in a full tree can
+                    // take longer than the patience, with nothing out meanwhile)
+                    let out = b.out_since().is_some_and(|t| now > t.max(heard) + patience);
+                    // (with all lines out nobody looks at the time above, so not only when closing)
+                    let last = until.map(|u| now > u + grace).unwrap_or(false);
+                    let over = out || last;
+                    // (seen twice: this thread itself may just have been kept waiting for its core)
+                    if !over { strikes = 0; } else if last || strikes == 0 || now > struck + std::time::Duration::from_millis(2) { (strikes, struck) = (strikes + 1, now); }
+                    if reader.failed() || strikes >= 2 {
+                        cut = last && !reader.failed() && !out;
+                        gave_up = !cut;
+                        break;
+                    }
+                }
+                std::hint::spin_loop();
+            }
+            b.over.store(true, Ordering::SeqCst);
+            stop.store(true, Ordering::Relaxed);
+            // (one that was not to work may be asleep)
+            for t in &others { t.unpark(); }
+            waits = fl.waits;
+            if gave_up || cut {
+                // the lines still out never started
+                for (path, marks) in fl.paths.iter().zip(fl.marks.iter()) { self.take_back(path, marks); }
+            }
+        });
+        let had = [0, 1].map(|c| { let s = grab(&b.spells[c]); s.had + s.since.map(|t| t.elapsed()).unwrap_or_default() });
+        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut, waited, waits, had, sent_to: [0, 1].map(|c| b.sent_to[c].load(Ordering::Relaxed)) }
+    }
+
+    /// A line under way that did not end was never there.
+    fn take_back(&mut self, path: &[(u32, u16, u16)], marks: &[[f32; 2]]) {
+        for (&(n, i0, i1), m) in path.iter().zip(marks) {
+            let nd = &mut self.nodes[n as usize];
+            nd.n -= 1;
+            nd.fly -= 1;
+            nd.sum = if nd.n == 0 { 0.0 } else { nd.sum - m[0] };
+            for (x, i) in [(0, i0), (1, i1)] {
+                let a = &mut nd.acts[x][i as usize];
+                a.n -= 1;
+                a.w = if a.n == 0 { 0.0 } else { a.w - m[x] };
             }
         }
-        for &(n, i0, i1) in &path[from..] {
+    }
+
+    /// The lines the entry limit stopped start again from the root. Returns the lines that ended.
+    fn let_go(&mut self, root: &State, fl: &mut Flight) -> u32 {
+        let held = std::mem::take(&mut fl.held);
+        // (all of them out of the counts first: they would stop each other)
+        let firsts: Vec<_> = held.iter().map(|&line| {
+            let o = line as usize;
+            let first = fl.fixed.then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
+            self.take_back(&fl.paths[o], &fl.marks[o]);
+            fl.paths[o].clear();
+            fl.marks[o].clear();
+            first
+        }).collect();
+        let mut ended = 0;
+        for (line, first) in held.into_iter().zip(firsts) { ended += self.descend(root, line, 0, first, fl); }
+        ended
+    }
+
+    /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
+    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> std::sync::Arc<State> {
+        let kept = (1..path.len()).rev().find_map(|k| self.nodes[path[k].0 as usize].state.as_deref().map(|s| (s, k)));
+        let (from, k) = kept.unwrap_or((root, 0));
+        // (played out where it will be kept: every copy of a position is 1.4 KB)
+        let mut at = std::sync::Arc::new(*from);
+        let s = std::sync::Arc::get_mut(&mut at).unwrap();
+        for &(n, i0, i1) in &path[k..] {
             let nd = &self.nodes[n as usize];
-            self.e.step(&mut s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
+            self.e.step(s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
         }
-        s
+        at
     }
 
     /// A line under way (`iterate_threads`) goes down the tree from `node`, by the counts
@@ -1160,7 +1783,7 @@ impl<'a> Search<'a> {
                 let s = self.state_at(root, &path);
                 self.lists(node, &s, self.cfg.even);
                 if node > 0 {
-                    self.nodes[node].state = Some(std::sync::Arc::new(s));
+                    self.nodes[node].state = Some(s);
                 }
             }
             let (i0, i1) = match first {
@@ -1170,21 +1793,45 @@ impl<'a> Search<'a> {
             path.push((node as u32, i0 as u16, i1 as u16));
             let nd = &mut self.nodes[node];
             nd.n += 1;
-            nd.acts[0][i0].n += 1;
-            nd.acts[0][i0].w -= ON_ITS_WAY;
-            nd.acts[1][i1].n += 1;
-            nd.acts[1][i1].w -= ON_ITS_WAY;
+            nd.fly += 1;
+            let (v, loss, fpu) = (nd.v, fl.loss, self.cfg.fpu);
+            let mark = |a: &mut Act, unseen: f32| {
+                let so_far = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+                let m = if loss >= 1.0 { -1.0 } else { (1.0 - loss) * so_far - loss };
+                a.n += 1;
+                a.w += m;
+                m
+            };
+            let mut m = [mark(&mut nd.acts[0][i0], v - fpu), mark(&mut nd.acts[1][i1], -v - fpu)];
             let key = (node as u64) << 32 | (i0 as u64) << 16 | i1 as u64;
-            match self.index.get(&key) {
-                Some(&child) => {
+            let child = self.index.get(&key).copied();
+            if let Some(c) = child.filter(|_| fl.by_pair) {
+                let c = &self.nodes[c as usize];
+                let to_come = (c.v + c.sum) / (1 + c.n) as f32;
+                let nd = &mut self.nodes[node];
+                nd.acts[0][i0].w += to_come - m[0];
+                nd.acts[1][i1].w += -to_come - m[1];
+                m = [to_come, -to_come];
+            }
+            self.nodes[node].sum += m[0];
+            fl.marks[line as usize].push(m);
+            match child {
+                Some(child) => {
                     node = child as usize;
                     if path.len() as u32 >= self.cfg.depth {
                         break Some(self.nodes[node].v);
+                    }
+                    let nd = &self.nodes[node];
+                    if fl.cap > 0.0 && nd.fly as f32 >= 1.0 + fl.cap * (nd.n - nd.fly) as f32 {
+                        fl.held.push(line);
+                        fl.waits += 1;
+                        break None;
                     }
                 }
                 None => {
                     if let Some(others) = fl.waiting.get_mut(&key) {
                         others.push(line);
+                        fl.waits += 1;
                     } else {
                         fl.waiting.insert(key, Vec::new());
                         let nd = &self.nodes[node];
@@ -1198,8 +1845,7 @@ impl<'a> Search<'a> {
                             let (above, j0, j1) = path[path.len() - 2];
                             let up = &self.nodes[above as usize];
                             if above > 0 && up.state.is_none() {
-                                let s = self.state_at(root, &path[..path.len() - 1]);
-                                let state = std::sync::Arc::new(s);
+                                let state = self.state_at(root, &path[..path.len() - 1]);
                                 self.nodes[node].state = Some(state.clone());
                                 Job { line, key, base: Some(state), pairs: [last, last], steps: 1, known }
                             } else {
@@ -1226,14 +1872,17 @@ impl<'a> Search<'a> {
     /// A line under way ends with `value` for fighter 0: its turns get the result in place of
     /// the loss they were counted with, and its slot is free.
     fn report(&mut self, line: u32, value: f32, fl: &mut Flight) {
-        let path = &mut fl.paths[line as usize];
+        let (path, marks) = (&mut fl.paths[line as usize], &mut fl.marks[line as usize]);
         self.depth_hist[path.len().min(63)] += 1;
-        for &(n, i0, i1) in path.iter() {
+        for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
             let nd = &mut self.nodes[n as usize];
-            nd.acts[0][i0 as usize].w += ON_ITS_WAY + value;
-            nd.acts[1][i1 as usize].w += ON_ITS_WAY - value;
+            nd.sum += value - m[0];
+            nd.fly -= 1;
+            nd.acts[0][i0 as usize].w += value - m[0];
+            nd.acts[1][i1 as usize].w += -value - m[1];
         }
         path.clear();
+        marks.clear();
         fl.free.push(line);
         fl.active -= 1;
     }
@@ -1263,6 +1912,13 @@ impl<'a> Search<'a> {
         let mut ended = 1;
         for other in fl.waiting.remove(&key).unwrap_or_default() {
             match at {
+                Some(_) if fl.again => {
+                    let first = fl.fixed.then(|| { let t = fl.paths[other as usize][0]; (t.1 as usize, t.2 as usize) });
+                    self.take_back(&fl.paths[other as usize], &fl.marks[other as usize]);
+                    fl.paths[other as usize].clear();
+                    fl.marks[other as usize].clear();
+                    ended += self.descend(root, other, 0, first, fl);
+                }
                 Some(id) if (fl.paths[other as usize].len() as u32) < self.cfg.depth => ended += self.descend(root, other, id as usize, None, fl),
                 Some(id) => {
                     self.report(other, self.nodes[id as usize].v, fl);
@@ -1373,6 +2029,7 @@ impl<'a> Search<'a> {
             let a = &mut nd.acts[0][i0 as usize];
             a.n += 1;
             a.w += value;
+            nd.sum += value;
             let b = &mut nd.acts[1][i1 as usize];
             b.n += 1;
             b.w -= value;
@@ -1389,6 +2046,41 @@ impl<'a> Search<'a> {
         [list(0), list(1)]
     }
 
+    /// Whether every position's lines and results are those of its turns, for both fighters: no
+    /// line is counted twice, or left counted as under way (for tests).
+    pub fn adds_up(&self) -> Result<(), String> {
+        for (i, nd) in self.nodes.iter().enumerate().filter(|x| x.1.n > 0) {
+            for x in 0..2 {
+                let (n, w) = nd.acts[x].iter().fold((0, 0.0f64), |s, a| (s.0 + a.n, s.1 + a.w as f64));
+                let sum = if x == 0 { nd.sum } else { -nd.sum } as f64;
+                if n != nd.n || (w - sum).abs() > 1e-3 + 1e-5 * n as f64 {
+                    return Err(format!("position {i}, fighter {x}: {n} lines worth {w}, but {} worth {sum}", nd.n));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How far the two fighters' turns at the most searched positions go together, in nats: 0 when
+    /// each met the other's turns in the shares those were chosen, more when they went in step.
+    /// (positions with `least` lines or more, weighted by their lines; for tests of the search)
+    pub fn in_step(&self, least: u32) -> f64 {
+        let (mut sum, mut all) = (0.0, 0.0);
+        for nd in self.nodes.iter().filter(|nd| nd.n >= least && !nd.kids.is_empty()) {
+            let n: f64 = nd.kids.iter().map(|k| self.nodes[k.1 as usize].n as f64 + 1.0).sum();
+            let mut by = [HashMap::<u32, f64>::new(), HashMap::new()];
+            for &(pair, child) in &nd.kids {
+                let c = self.nodes[child as usize].n as f64 + 1.0;
+                *by[0].entry(pair >> 16).or_default() += c;
+                *by[1].entry(pair & 0xffff).or_default() += c;
+            }
+            let mi: f64 = nd.kids.iter().map(|&(pair, child)| { let c = self.nodes[child as usize].n as f64 + 1.0; c / n * (c * n / (by[0][&(pair >> 16)] * by[1][&(pair & 0xffff)])).ln() }).sum();
+            sum += n * mi;
+            all += n;
+        }
+        sum / f64::max(all, 1.0)
+    }
+
     /// Each fighter's turns at the root with the visits each one earned: its visits less the
     /// ones it only got because the root was made to look wider than the search looks
     /// anywhere else (`even_root` above `even`, as self-play asks). A turn other than the most
@@ -1397,34 +2089,7 @@ impl<'a> Search<'a> {
     /// what it was told to try: a network taught the plain visits learns the extra width as if
     /// it were a finding, and its shares stay blurred however many generations it trains.
     pub fn root_earned(&self) -> [Vec<(RawTurn, f32)>; 2] {
-        let list = |x: usize| -> Vec<(RawTurn, f32)> {
-            let Some(nd) = self.nodes.first() else {
-                return vec![(RawTurn::IDLE, 0.0)];
-            };
-            let acts = &nd.acts[x];
-            let (even, wide) = (self.cfg.even, self.cfg.even_root);
-            let flat = 1.0 / acts.len().max(1) as f32;
-            // the share this turn would have anywhere but at the root
-            let share = |a: &Act| (1.0 - even) * ((a.prior - wide * flat) / (1.0 - wide).max(1e-6)).max(0.0) + even * flat;
-            let root_n = (nd.n.max(1) as f32).sqrt();
-            let top = (0..acts.len()).max_by_key(|i| acts[*i].n).unwrap_or(0);
-            if acts.is_empty() || acts[top].n == 0 {
-                return acts.iter().map(|a| (a.turn(), 0.0)).collect();
-            }
-            let bound = acts[top].w / acts[top].n as f32 + self.cfg.c * share(&acts[top]) * root_n / (1.0 + acts[top].n as f32);
-            acts.iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    if i == top || a.n == 0 {
-                        return (a.turn(), a.n as f32);
-                    }
-                    let gap = bound - a.w / a.n as f32;
-                    let earned = if gap > 1e-6 { (self.cfg.c * share(a) * root_n / gap - 1.0).clamp(0.0, a.n as f32) } else { a.n as f32 };
-                    (a.turn(), earned)
-                })
-                .collect()
-        };
-        [list(0), list(1)]
+        [0, 1].map(|x| self.nodes.first().map_or(vec![(RawTurn::IDLE, 0.0)], |nd| earned(&self.cfg, nd.n, &nd.acts[x])))
     }
 
     /// The search's value of the root for fighter 0: the mean result of every line.
@@ -1834,6 +2499,13 @@ impl<'a> Search<'a> {
         }
         let mut slots: Vec<Option<Node>> = old.into_iter().map(Some).collect();
         self.nodes = order.iter().filter_map(|id| slots[*id as usize].take()).collect();
+        let_go(slots, order.len());
+    }
+
+    /// Done with this search: a big tree is freed on another thread, since that takes about 15 ms
+    /// for 100,000 positions, all of it the move's.
+    pub fn end(mut self) {
+        let_go(std::mem::take(&mut self.nodes), 0);
     }
 
     /// Room for new positions when the tree holds `full` of them or more: it is cut down to
@@ -1858,6 +2530,15 @@ impl<'a> Search<'a> {
         let (_, first_out, _) = lines.select_nth_unstable_by(target, |a, b| b.cmp(a));
         let least = *first_out + 1;
         self.keep_under(0, least);
+    }
+}
+
+/// Frees what is left of a tree, on another thread when that is a lot (`kept`: how many of its
+/// positions are not in it any more).
+fn let_go<T: Send + 'static>(left: Vec<T>, kept: usize) {
+    if left.len() - kept.min(left.len()) > 20_000 {
+        // (when no thread can be had, what it was given is freed here)
+        let _ = std::thread::Builder::new().spawn(move || drop(left));
     }
 }
 
@@ -1900,4 +2581,28 @@ pub fn pick(visits: &[(RawTurn, u32)], wander: f64, rng: &mut Rng) -> RawTurn {
         }
     }
     visits.iter().max_by_key(|v| v.1).map(|v| v.0).unwrap_or(RawTurn::IDLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// `select_wide` picks the turn `select_plain` picks, with ties and turns never tried among them.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn four_at_a_time_is_one_at_a_time() {
+        let mut rng = Rng::new(5);
+        for round in 0..200_000 {
+            let len = 8 + rng.below(60);
+            let list: Vec<Act> = (0..len)
+                .map(|_| {
+                    let most = 1 << rng.below(16);
+                    let n = if rng.below(3) == 0 { 0 } else { rng.below(most) as u32 };
+                    Act { code: 0, prior: rng.below(12) as f32 / 40.0, n, w: if n == 0 { 0.0 } else { ((rng.below(9) as f32 - 4.0) / 4.0) * n as f32 } }
+                })
+                .collect();
+            let (root_n, unseen) = ((1.0 + rng.below(4000) as f32).sqrt(), rng.unit() as f32 - 0.5);
+            assert_eq!(select_wide(&list, 1.5, root_n, unseen), select_plain(&list, 1.5, root_n, unseen), "round {round}");
+        }
+        println!("Node {} State {} Job {} Seen {} Held {} Inputs {}", std::mem::size_of::<Node>(), std::mem::size_of::<State>(), std::mem::size_of::<Job>(), std::mem::size_of::<Seen>(), std::mem::size_of::<Held>(), std::mem::size_of::<Inputs>());
+    }
 }
