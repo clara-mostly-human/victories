@@ -20,6 +20,9 @@
 //! Where a move leads comes from the engine itself (`step`), and [`MoveMap::check`] plays every
 //! move of every position through the engine again and compares.
 
+#[path = "dangers.rs"]
+pub mod dangers;
+
 use crate::geom::{add, chebyshev, DIR_VEC, P};
 use crate::state::{FState, State};
 use crate::{Engine, RawTurn};
@@ -154,6 +157,19 @@ pub struct Choice {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Layer {
     boards: Vec<Board>,
+}
+
+impl Layer {
+    /// The positions in this set or in the other.
+    pub fn or(&self, other: &Layer) -> Layer {
+        let mut out = self.clone();
+        for (b, c) in out.boards.iter_mut().zip(&other.boards) {
+            for (x, y) in b.iter_mut().zip(c) {
+                *x |= y;
+            }
+        }
+        out
+    }
 }
 
 impl MoveMap {

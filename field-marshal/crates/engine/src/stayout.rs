@@ -1,9 +1,10 @@
 //! Staying out of wall pushes: which moves of a fighter surely keep it where no wall push can be
 //! forced on it, whatever the other does with its feet.
 //!
-//! From the movement map (`movemap`): the positions the pushed side surely stays out from for
-//! [`AHEAD`] ticks, worked backwards with both fighters moving at once, for every wait the other's
-//! push can have. A move is *sure* when every reply of the other leads to such a position again.
+//! From the movement map (`movemap`): the positions the pushed side surely stays out from for good,
+//! worked backwards with both fighters moving at once until nothing changes, for every wait the
+//! other's push can have, also after a push that reaches no wall and throws it somewhere else. A
+//! move is *sure* when every reply of the other leads to such a position again.
 //! Weapons, hp, pads and the zone are not looked at: this is laid over a search, which weighs those.
 
 use crate::geom::{add, chebyshev, octant, DIR_VEC};
@@ -13,10 +14,6 @@ use crate::state::State;
 use crate::Engine;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-
-/// How many ticks ahead of the push coming ready the set is worked out. It stops changing on the
-/// shipped maps well before.
-pub const AHEAD: usize = 40;
 
 /// How many ticks ahead the zone is looked at: about as long as a step out of its first ring to the next takes.
 const ZONE_AHEAD: i32 = 24;
@@ -37,19 +34,99 @@ pub fn go_of(t: &crate::RawTurn) -> usize {
 /// How much more often than after a sure move a wall push landed within 5 ticks after one that was not
 /// sure, by the share of the other's replies that leave the mover lost: 2.3 million turns of 4,187
 /// ladder games on columns-21 (Nov 25 to Dec 22 2026), both sides.
-const CAUGHT: [(f32, f32); 7] = [(0.0, 0.07), (0.08, 0.14), (0.12, 0.23), (0.17, 0.30), (0.25, 0.34), (0.37, 0.36), (1.0, 0.36)];
+const CAUGHT: [(f32, f32); 7] = [(0.0, 0.077), (0.08, 0.142), (0.12, 0.225), (0.17, 0.316), (0.25, 0.40), (0.37, 0.42), (1.0, 0.42)];
 /// What a wall push took in those games, in hp: 5 and 10, half as much again with the power-up.
-const TAKES: f32 = 17.0;
+const TAKES: f32 = 16.4;
+
+/// Between the points of a table, straight.
+pub(crate) fn between(table: &[(f32, f32)], x: f32) -> f32 {
+    let k = table.iter().position(|q| q.0 >= x).unwrap_or(table.len() - 1).max(1);
+    let ((x0, y0), (x1, y1)) = (table[k - 1], table[k]);
+    y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+}
 
 pub struct StayOut {
-    m: MoveMap,
+    pub m: MoveMap,
     /// which attack the push is
     burst: usize,
     /// by the push's wait at the start of a turn, the positions that turn has to end in (the
     /// pushed side first)
     after: Vec<Layer>,
-    /// the same for the positions in which the other can force the push (the pusher first)
+    /// the same for the positions in which the push goes off or the other can force it (the pusher first)
     caught: Vec<Layer>,
+}
+
+/// The dash's wait at the end of a turn that began with the fighter still held by its own dash.
+fn just_dashed(m: &MoveMap) -> Option<i32> {
+    m.waits.iter().filter(|w| w.held > 0).map(|w| w.dash - w.held).max()
+}
+
+/// Where a push in a turn that ends so drives the other into a wall or off the edge (the pusher first).
+/// One that dashed in the turn cannot be hit in it, and one that dashed in the turn before could not push;
+/// a dash and a push in one turn go together.
+fn lands(m: &MoveMap, e: &Engine, tiles: i32) -> Layer {
+    let dashed = just_dashed(m);
+    m.layer(|a, b, wa, wb| {
+        let (d, mut p) = (octant(a, b).unwrap(), b);
+        chebyshev(a, b) == 1 && wb.held == 0 && Some(wa.dash) != dashed && (0..tiles).any(|_| {
+            let wall = e.map.step_blocked(p, d);
+            p = add(p, DIR_VEC[d as usize]);
+            wall
+        })
+    })
+}
+
+/// The positions the pushed side surely stays out from for good, as a turn that starts with the push
+/// ready ends. `clear`: where a push at a turn's end reaches no wall.
+fn stays(m: &MoveMap, clear: &Layer, tiles: i32, cooldown: usize) -> Layer {
+    let settle = |within: &Layer, mut out: Layer| loop {
+        let next = m.back(None, Some(within), &out);
+        if next == out {
+            break out;
+        }
+        out = next;
+    };
+    let dashed = just_dashed(m);
+    let (mut within, mut out) = (clear.clone(), settle(clear, clear.clone()));
+    loop {
+        // a push that reaches no wall still throws it, perhaps into a corner: it may only be hit where it
+        // lands in safety, with the push's whole wait to go
+        let mut then = m.back(None, None, &out);
+        for _ in 1..cooldown {
+            then = m.back(None, None, &then);
+        }
+        let next = m.layer(|a, b, wa, wb| {
+            let (ta, tb) = (m.tile_at(a), m.tile_at(b));
+            let (x, y) = (m.wait(wa.step, wa.dash).unwrap(), m.wait(wb.step, wb.dash).unwrap());
+            m.has(clear, ta, tb, x, y) && (chebyshev(a, b) != 1 || wa.held > 0 || Some(wb.dash) == dashed || {
+                let d = DIR_VEC[octant(b, a).unwrap() as usize];
+                m.has(&then, m.tile_at([a[0] + d[0] * tiles, a[1] + d[1] * tiles]), tb, x, y)
+            })
+        });
+        if next == within {
+            return out;
+        }
+        within = next;
+        out = settle(&within, out);
+    }
+}
+
+/// The positions from which the push can be forced into a wall within `ahead` turns more, before a turn
+/// that starts with it ready. `lands`: where a push at a turn's end reaches a wall (the pusher first).
+///
+/// It is decided on before the reply is seen: a turn forces it when one move leads to `lands` whatever
+/// the other does, or one leads to where it is forced later. Some replies here and some there is a guess.
+fn forced(m: &MoveMap, lands: &Layer, ahead: usize) -> Layer {
+    let first = m.back(None, None, lands);
+    let mut force = first.clone();
+    for _ in 1..ahead {
+        let next = m.back(Some(&first), None, &force);
+        if next == force {
+            break;
+        }
+        force = next;
+    }
+    force
 }
 
 impl StayOut {
@@ -60,27 +137,14 @@ impl StayOut {
             _ => None,
         })?;
         let m = MoveMap::new(e, |_| true);
-        // a tick ends with the other beside it, a wall or the edge within the push's reach behind it.
-        // (one that dashed in the tick cannot be hit in it; the other may dash and push in one turn)
-        let hit = m.layer(|a, b, wa, _| {
-            let (d, mut p) = (octant(b, a).unwrap(), a);
-            chebyshev(a, b) == 1 && wa.held == 0 && (0..tiles).any(|_| {
-                let wall = e.map.step_blocked(p, d);
-                p = add(p, DIR_VEC[d as usize]);
-                wall
-            })
-        });
-        let clear = m.outside(&hit);
-        let lands = m.swapped(&hit);
-        let (mut out, mut force) = (clear.clone(), lands.clone());
-        for _ in 0..AHEAD {
-            out = m.back(None, Some(&clear), &out);
-            force = m.back(Some(&lands), None, &force);
-        }
+        let lands = lands(&m, e, tiles);
+        let clear = m.outside(&m.swapped(&lands));
+        let out = stays(&m, &clear, tiles, cooldown as usize);
+        let force = forced(&m, &lands, usize::MAX);
         // a turn that starts with the push ready ends in `out`, one that starts with it p ticks away
         // in what leads there in p - 1 turns in which nothing can happen
         let mut after = vec![out.clone(), m.back(None, None, &out)];
-        let mut caught = vec![force.clone(), m.back(None, None, &force)];
+        let mut caught = vec![lands.or(&force), force];
         for p in 2..=cooldown as usize {
             after.push(m.back(None, None, &after[p - 1]));
             caught.push(m.back(None, None, &caught[p - 1]));
@@ -88,7 +152,7 @@ impl StayOut {
         Some(StayOut { m, burst, after, caught })
     }
 
-    /// The one for this engine's map and rules, worked out once (about a second) and kept.
+    /// The one for this engine's map and rules, worked out once (a few seconds) and kept.
     pub fn of(e: &Engine) -> Option<&'static StayOut> {
         StayOut::slot(e).get_or_init(|| StayOut::new(e)).as_ref()
     }
@@ -156,9 +220,7 @@ impl StayOut {
                 self.m.has(&self.caught[p], b2, a2, wb2, wa2)
             })).count();
             let x = lost as f32 / c.replies as f32;
-            let k = CAUGHT.iter().position(|q| q.0 >= x).unwrap().max(1);
-            let ((x0, y0), (x1, y1)) = (CAUGHT[k - 1], CAUGHT[k]);
-            out[c.go] = TAKES * (y0 + (y1 - y0) * (x - x0) / (x1 - x0));
+            out[c.go] = TAKES * between(&CAUGHT, x);
         }
         out
     }
@@ -189,32 +251,24 @@ pub struct Labels {
 }
 
 impl Labels {
+    /// For `ahead` ticks after the push comes ready; `usize::MAX`: for good, the sets of `StayOut`.
     pub fn new(e: &Engine, ahead: usize) -> Labels {
         let m = MoveMap::new(e, |_| true);
         let (tiles, cooldown) = e.rules.attacks.iter().find_map(|a| match a.kind {
             AttackKind::Burst { push } => Some((push, a.cooldown)),
             _ => None,
         }).unwrap();
-        let slam = m.layer(|a, b, _, wb| {
-            let (d, mut p) = (octant(a, b).unwrap(), b);
-            chebyshev(a, b) == 1 && wb.held == 0 && (0..tiles).any(|_| {
-                let hit = e.map.step_blocked(p, d);
-                p = add(p, DIR_VEC[d as usize]);
-                hit
-            })
-        });
+        let slam = lands(&m, e, tiles);
         let clear = m.outside(&m.swapped(&slam));
-        let (mut force, mut out) = (slam.clone(), clear.clone());
-        for _ in 0..ahead {
-            force = m.back(Some(&slam), None, &force);
-            out = m.back(None, Some(&clear), &out);
-        }
-        let (mut lost, mut safe) = (vec![m.back(None, None, &force)], vec![m.back(None, None, &out)]);
+        let force = forced(&m, &slam, ahead.saturating_add(1));
+        let out = if ahead == usize::MAX { stays(&m, &clear, tiles, cooldown as usize) } else { (0..ahead).fold(clear.clone(), |out, _| m.back(None, Some(&clear), &out)) };
+        let lost_after = slam.or(&force);
+        let (mut lost, mut safe) = (vec![force], vec![m.back(None, None, &out)]);
         for p in 0..cooldown as usize {
             lost.push(m.back(None, None, &lost[p]));
             safe.push(m.back(None, None, &safe[p]));
         }
-        Labels { m, slam, lost, safe, safe_after: out, lost_after: force }
+        Labels { m, slam, lost, safe, safe_after: out, lost_after }
     }
 
     /// Of the other's replies to the pushed side's go, how many there are, how many lead to where it is
@@ -269,7 +323,7 @@ mod tests {
                 let price = o.price(&s, 0);
                 for go in (0..GOS).filter(|g| o.may(&s, 0).unwrap() >> g & 1 != 0) {
                     assert_eq!(price[go] > 0.0, sure >> go & 1 == 0, "{price:?} {sure:b}");
-                    assert!(price[go] < 6.2);
+                    assert!(price[go] < 7.0);
                 }
                 s.fighters[1].cd_move = 3;
                 assert_eq!(o.sure(&s, 0).unwrap() & sure, sure);

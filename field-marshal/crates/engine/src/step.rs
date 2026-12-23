@@ -854,3 +854,29 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     }
     rec.sum
 }
+
+/// The shot of `attack` fired this tick from `from` along `dir` (None: it fires none).
+pub fn fired(rules: &Rules, attack: usize, from: P, dir: P) -> Option<Projectile> {
+    let AttackKind::Projectile { range, speed, bounces } = rules.attacks[attack].kind else { return None };
+    Some(Projectile {
+        origin: from,
+        target: add(from, dir),
+        max_travel: range.map_or(UNLIMITED_TRAVEL as i32, |r| r * SUB as i32),
+        pos: from,
+        exact_pos: [from[0] * SUB as i32, from[1] * SUB as i32],
+        speed,
+        bounces_left: bounces,
+        ..EMPTY_PROJECTILE
+    })
+}
+
+/// `p` flies one tick with nobody in its way; `out`: the open tiles it crosses. False: its
+/// flight ended.
+pub fn fly_on(map: &MapData, p: &mut Projectile, out: &mut Vec<P>) -> bool {
+    out.clear();
+    let f = advance_projectile(map, p, &mut ShotBuf::new(), |t| {
+        out.push(t);
+        false
+    });
+    matches!(f, Flight::Flying | Flight::Bounce(_))
+}

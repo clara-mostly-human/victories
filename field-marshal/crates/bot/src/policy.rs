@@ -424,6 +424,11 @@ pub struct Playbook {
     /// (the isolation network: 0.01), and the search weighs that against what the move gains.
     /// 0: off.
     pub stay_out_price: f64,
+    /// The same for the shots the opponent may fire in this turn (`Costs::shot`): moves none can hit cost nothing.
+    pub shot_price: f64,
+    /// The same for shots and blasts in the air (`Costs::air`): a move after which there is no way out of
+    /// one any more costs its hp.
+    pub air_price: f64,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -763,6 +768,8 @@ impl Default for Playbook {
             tree_pv_carry: false,
             stay_out: false,
             stay_out_price: 0.0,
+            shot_price: 0.0,
+            air_price: 0.0,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -830,6 +837,11 @@ impl Playbook {
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
         crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known }
     }
+    /// Whether some of our moves carry a price at the root (`dear_gos`).
+    pub fn priced(&self) -> bool {
+        self.stay_out_price > 0.0 || self.shot_price > 0.0 || self.air_price > 0.0
+    }
+
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
     pub fn wide_root(&self) -> f32 {
@@ -1104,6 +1116,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("stay_out_price").and_then(Value::as_f64) {
             p.stay_out_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("shot_price").and_then(Value::as_f64) {
+            p.shot_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("air_price").and_then(Value::as_f64) {
+            p.air_price = x.clamp(0.0, 1.0);
         }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -2255,8 +2273,11 @@ fn read_networks(pb: &Playbook) {
 /// The aims past corners and off walls that the playbook's searches on `map` ask for, all of them.
 fn work_out_shots(pb: &Playbook, map: &str) {
     let on = pb.on_map(map);
-    if on.stay_out || on.stay_out_price > 0.0 {
+    if on.stay_out {
         victris_engine::stayout::StayOut::of(&Engine::shipped(map));
+    }
+    if on.priced() {
+        victris_engine::costs::Prices::of(&Engine::shipped(map));
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
@@ -3692,14 +3713,12 @@ fn held_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [victris_engine:
     gos
 }
 
-/// `stay_out_price`: what each of our moves costs at the root (`PvConfig::root_price`).
+/// What each of our moves costs at the root (`PvConfig::root_price`), wall pushes, shots and frost added up,
+/// each by its own price for an hp (`stay_out_price`, `shot_price`, `air_price`).
 fn dear_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [[f32; victris_engine::movemap::GOS]; 2] {
     let mut out = [[0.0; victris_engine::movemap::GOS]; 2];
-    if pb.stay_out_price > 0.0 {
-        // (where no sure move keeps up with the zone there is nothing to weigh the others against)
-        if let Some(o) = victris_engine::stayout::StayOut::ready(e).filter(|o| o.keeps(e, s, me) != 0) {
-            out[me] = o.price(s, me).map(|hp| hp * pb.stay_out_price as f32);
-        }
+    if let Some(c) = victris_engine::costs::Prices::ready(e).filter(|_| pb.priced()).map(|p| p.costs(e, s, me)) {
+        out[me] = std::array::from_fn(|g| c.push[g] * pb.stay_out_price as f32 + c.shot[g] * pb.shot_price as f32 + c.air[g] * pb.air_price as f32);
     }
     out
 }
