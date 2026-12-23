@@ -32,13 +32,17 @@
 //!   audit shelf --list FILES.txt --r 4 [--least 3]
 //!       solved with a store that holds a part of what the solve itself comes by: the same worth, and
 //!       turns that hold it
-//!   audit ready --list FILES.txt --r 3
+//!   audit ready --list FILES.txt --r 3 [--more 1] [--hold 0]
 //!       waits made longer or shorter at random: is more ready never worse, and do the turns found
-//!       where a fighter is less ready hold as much where it is more ready
+//!       where a fighter is less ready hold as much where it is more ready. --more 1: by a pad, and also with
+//!       frost of its own in the air, a longer power-up and, where nobody can die, more hp missing;
+//!       --hold 0: the worths only; --more 2: also where someone can die, which must break it
 //!   audit held --list FILES.txt --ats FILE --r 7 --store solved.store [--proof 5]
 //!       what the store a bot plays from has for these positions, a line each
 //!   audit insides --list FILES.txt --at GAME:TICK --r 5 [--least 2]
 //!       every position the solve comes by with its worth, as `grow3 --situations` reads them
+//!   audit leaves --list FILES.txt --r 1 --n THREADS --threads THREADS [--near 8]
+//!       where a move can end and its shot leave from, for every two tiles of the first position's map
 //!   audit bounds --list FILES.txt --r 2 --threads 1
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
@@ -105,6 +109,7 @@ use std::sync::Mutex;
 use victris_engine::replay::parse_replay;
 use victris_engine::rules::AttackKind;
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, ShoutIn, TargetIn};
+use victris_engine::state::Area;
 use victris_engine::{Engine, FState, State};
 
 struct Rng(u64);
@@ -355,6 +360,59 @@ fn shove(e: &Engine, s: &mut State, r: i32, g: &mut Rng) {
         f.power_until = if power == z { s.tick + g.below(4) as i32 } else { victris_engine::state::NO_BUFF };
         if z == 1 && g.below(4) > 0 {
             f.cd_attack[push] = g.below(r as usize) as i32;
+        }
+    }
+    s.pads[pad].available = g.below(2) == 0;
+    if !s.pads[pad].available {
+        s.pads[pad].respawn_tick = s.tick + 1 + g.below(r as usize) as i32;
+    }
+}
+
+/// Frost of fighter `i` in the air, thrown up to a few ticks ago, near the other.
+fn frost_near(e: &Engine, s: &mut State, i: usize, g: &mut Rng) {
+    let Some((k, a)) = e.rules.attacks.iter().enumerate().find(|(_, a)| matches!(a.kind, AttackKind::Area { .. })) else { return };
+    let AttackKind::Area { fuse, radius, slow, .. } = a.kind else { return };
+    let (to, n) = (s.fighters[1 - i].pos, s.n_areas as usize);
+    let pos = [to[0] + g.below(5) as i32 - 2, to[1] + g.below(5) as i32 - 2];
+    if n >= s.areas.len() || pos[0] < 0 || pos[1] < 0 || pos[0] >= e.map.w || pos[1] >= e.map.h || e.map.is_wall(pos) {
+        return;
+    }
+    let ago = g.below(fuse as usize) as i32;
+    s.areas[n] = Area { id: s.next_projectile_id, owner: i as u8, attack: k as u8, pos, origin: s.fighters[i].pos, launched_tick: s.tick - 1 - ago, explodes_tick: s.tick - 1 - ago + fuse, radius, damage: a.damage, slow };
+    s.next_projectile_id += 1;
+    s.n_areas += 1;
+}
+
+/// Two fighters near a pad, some hp gone, power-ups running out, frost in the air: where more hp
+/// missing, a longer power-up or a frost more could be worse if they ever are.
+fn by_a_pad(e: &Engine, s: &mut State, r: i32, g: &mut Rng) {
+    let open = |p: [i32; 2]| p[0] >= 0 && p[1] >= 0 && p[0] < e.map.w && p[1] < e.map.h && !e.map.is_wall(p);
+    let pad = g.below(e.map.pads.len());
+    let p = e.map.pads[pad].pos;
+    let mut at = || loop {
+        let q = [p[0] + g.below(9) as i32 - 4, p[1] + g.below(9) as i32 - 4];
+        if open(q) {
+            break q;
+        }
+    };
+    let places = loop {
+        let two = [at(), at()];
+        if two[0] != two[1] {
+            break two;
+        }
+    };
+    let before = [s.fighters[0].pos, s.fighters[1].pos];
+    if cheb(before[0], p) > 5 || cheb(before[1], p) > 5 {
+        (s.n_projectiles, s.n_areas) = (0, 0);
+        (s.fighters[0].pos, s.fighters[1].pos) = (places[0], places[1]);
+    }
+    for f in &mut s.fighters {
+        f.hp = e.rules.max_hp - [0, g.below(45), g.below(105)][g.below(3)] as i32;
+        f.power_until = if g.below(3) == 0 { s.tick + g.below(r as usize + 1) as i32 } else { victris_engine::state::NO_BUFF };
+    }
+    for i in 0..2 {
+        if g.below(3) == 0 {
+            frost_near(e, s, i, g);
         }
     }
     s.pads[pad].available = g.below(2) == 0;
@@ -693,8 +751,8 @@ fn main() {
                 if let Some(f) = opt("--state") {
                     let text = std::fs::read_to_string(f).unwrap();
                     if text.starts_with('{') {
-                        // (a line for `grow3 --situations`)
-                        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+                        // (lines for `grow3 --situations`, all of the list's map: one a job)
+                        let v: serde_json::Value = serde_json::from_str(text.lines().nth(j % text.lines().count()).unwrap()).unwrap();
                         q.s = marshal::situation::from_json(e, &v["state"]).expect("not a position of this map");
                     } else {
                         read_state(&text, &mut q.s);
@@ -1011,8 +1069,48 @@ fn main() {
                     "ready" => {
                         // more ready is never worse: the worth lies between those of the same position
                         // with one fighter's waits longer and the other's shorter, and the reverse
+                        // (--more 1: frost of its own in the air, a longer power-up and, where nobody can die,
+                        // more hp missing too, on positions by a pad)
+                        let wide = num("--more", 0.0) > 0.0;
+                        let mut base = q.s.clone();
+                        if wide {
+                            by_a_pad(e, &mut base, r as i32, &mut g);
+                        }
+                        let q = &Spot { s: base, at: q.at.clone(), real: q.real };
+                        let gap = |s: &State, i: usize| num("--more", 0.0) > 1.0 || s.fighters[i].hp > solver::audit_harm(e, s, i, r);
+                        let mut safe = gap(&q.s, 0) && gap(&q.s, 1);
                         let mut other = |more: usize| {
                             let mut st = q.s.clone();
+                            if wide {
+                                let less = 1 - more;
+                                if g.below(2) == 0 {
+                                    let f = &mut st.fighters[more];
+                                    f.power_until = f.power_until.max(q.s.tick + g.below(r as usize + 2) as i32);
+                                }
+                                if g.below(2) == 0 {
+                                    let f = &mut st.fighters[less];
+                                    let u = q.s.tick + g.below(r as usize + 1) as i32;
+                                    f.power_until = if u == q.s.tick || f.power_until == victris_engine::state::NO_BUFF { victris_engine::state::NO_BUFF } else { f.power_until.min(u) };
+                                }
+                                for i in (0..st.n_areas as usize).rev() {
+                                    if st.areas[i].owner as usize == less && g.below(2) == 0 {
+                                        st.areas.copy_within(i + 1.., i);
+                                        st.n_areas -= 1;
+                                    }
+                                }
+                                if g.below(2) == 0 {
+                                    frost_near(e, &mut st, more, &mut g);
+                                }
+                                if safe && g.below(3) > 0 {
+                                    let had = [st.fighters[0].hp, st.fighters[1].hp];
+                                    st.fighters[more].hp -= g.below(30) as i32;
+                                    let f = &mut st.fighters[less];
+                                    f.hp += g.below((e.rules.max_hp - f.hp) as usize + 1) as i32;
+                                    if !gap(&st, 0) || !gap(&st, 1) {
+                                        (st.fighters[0].hp, st.fighters[1].hp) = (had[0], had[1]);
+                                    }
+                                }
+                            }
                             for (i, f) in st.fighters.iter_mut().enumerate() {
                                 for c in [&mut f.cd_move, &mut f.cd_dash].into_iter().chain(f.cd_attack.iter_mut()) {
                                     if g.below(2) == 0 {
@@ -1023,6 +1121,11 @@ fn main() {
                             st
                         };
                         let (up, down) = (other(0), other(1));
+                        // (each of the three alone tells which rule it is)
+                        safe &= up.fighters.iter().zip(&q.s.fighters).any(|(a, b)| a.hp != b.hp) || down.fighters.iter().zip(&q.s.fighters).any(|(a, b)| a.hp != b.hp);
+                        if safe && wide {
+                            count(&format!("{r} ticks: hp not the same, nobody can die"), 1);
+                        }
                         let new = || solver::audit_shelves(16);
                         let solve = |s: &State| solver::audit_value_in(&desk, &new(), s, 0, r, budget);
                         let (Some(mid), Some(hi), Some(lo)) = (solve(&q.s), solve(&up), solve(&down)) else {
@@ -1038,7 +1141,7 @@ fn main() {
                             println!("DIFF ready r{r} {} {}: {:.4} with fighter 1 less ready, {:.4} as it is, {:.4} with it more ready\n  {}\n  less {}\n  more {}", q.at, e.map.name, lo.0, mid.0, hi.0, describe(e, &q.s), describe(e, &down), describe(e, &up));
                         }
                         // a side's turns where it is less ready hold as much where it is more ready
-                        if r <= 3 {
+                        if r <= num("--hold", 3.0) as u32 {
                             let (t, sum) = (std::time::Instant::now(), lo.1.iter().map(|m| m.1 as f64).sum::<f64>());
                             let mut worst = f64::INFINITY;
                             for o in p.turns(&q.s, 1, r) {
@@ -1095,6 +1198,34 @@ fn main() {
                                     println!("DIFF held turns r{d} {} {}: worth {v:.4} to fighter {}, its turns hold {:.4} against {}\n  {}", q.at, e.map.name, seat + 1, worst.0, show(e, &worst.1), describe(e, &q.s));
                                 } else {
                                     count(&format!("{d} ticks: its turns hold the worth against every reply"), 1);
+                                }
+                            }
+                        }
+                    }
+                    "leaves" => {
+                        // where a move can end and its shot leave from, on every two tiles of the map within
+                        // --near of each other: the solver's list against all 17 moves of the other played
+                        let open = |p: [i32; 2]| p[0] >= 0 && p[1] >= 0 && p[0] < e.map.w && p[1] < e.map.h && !e.map.is_wall(p);
+                        let near = num("--near", 8.0) as i32;
+                        let tiles: Vec<[i32; 2]> = (0..e.map.w * e.map.h).map(|t| [t % e.map.w, t / e.map.w]).filter(|p| open(*p)).collect();
+                        let mut st = q.s.clone();
+                        (st.n_projectiles, st.n_areas, st.result) = (0, 0, None);
+                        for f in &mut st.fighters {
+                            (f.cd_move, f.cd_dash) = (0, 0);
+                            f.cd_attack.iter_mut().for_each(|c| *c = 0);
+                        }
+                        let moves: Vec<RawTurn> = std::iter::once(RawTurn::IDLE).chain((0..8).map(RawTurn::step)).chain((0..8).map(RawTurn::dash)).collect();
+                        for (i, a) in tiles.iter().enumerate().filter(|(i, _)| i % threads == j % threads) {
+                            let far = *tiles.iter().max_by_key(|p| cheb(**p, *a)).unwrap();
+                            for b in tiles.iter().filter(|b| *b != a && cheb(**b, *a) <= near) {
+                                for (seat, mv) in moves.iter().enumerate().map(|(k, m)| ((i + k) % 2, *m)) {
+                                    (st.fighters[seat].pos, st.fighters[1 - seat].pos) = (*a, *b);
+                                    let [mine, all] = solver::audit_leaves(e, &st, seat, mv, far);
+                                    count(&format!("{}: moves", e.map.name), 1);
+                                    if mine != all {
+                                        count(&format!("{}: ANOTHER LIST", e.map.name), 1);
+                                        println!("DIFF leaves {} from {a:?} by {}, the other on {b:?}: solver {mine:?}, played {all:?}", e.map.name, show(e, &mv));
+                                    }
                                 }
                             }
                         }
@@ -1173,6 +1304,15 @@ fn main() {
                         // from nothing; and the turns saved against every turn of the other's
                         let all = solver::audit_inside(&desk, &solver::audit_shelves(18), &q.s, r, least, budget).unwrap();
                         count("answers saved", all.len() as u64);
+                        // --store FILE: what that store says of all these positions
+                        for a in &all {
+                            let Some((v, mix)) = held.as_ref().and_then(|st| solver::audit_look(&desk, st, &a.s, a.seat, a.r)) else { continue };
+                            count(&format!("{} ticks: in the store", a.r), 1);
+                            if (v - a.worth).abs() > 0.0101 {
+                                count(&format!("{} ticks: ANOTHER WORTH IN THE STORE", a.r), 1);
+                                println!("DIFF held inside r{} of {} {}: {v:.4} in the store ({} turns), {:.4} solved now\n  {}", a.r, q.at, e.map.name, mix.len(), a.worth, describe(e, &a.s));
+                            }
+                        }
                         for d in least..=r {
                             let of: Vec<&solver::Saved> = all.iter().filter(|a| a.r == d).collect();
                             for _ in 0..draws.min(of.len()) {

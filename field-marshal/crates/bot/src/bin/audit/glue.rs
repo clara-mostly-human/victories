@@ -197,3 +197,32 @@ pub fn audit_no_more(k: &Desk, sh: &Shelves, s: &State, seat: usize, r: u32, t: 
     let mut c = Ctx { e: k.e, win: &k.win, x: 0, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 50_000_000, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r };
     limit(&mut c, s, r, seat, t, false).is_some() && !c.stop
 }
+/// Where the turn `mv` of fighter `seat` can end and where its shot can leave from, as the solver has
+/// it and found by playing all 17 moves of the other, with and without its repulsor. `far`: a tile where
+/// the other is in nobody's way.
+pub fn audit_leaves(e: &Engine, s: &State, seat: usize, mv: RawTurn, far: P) -> [Leaves; 2] {
+    let burst = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Burst { .. }));
+    let go = |s: &State, t: RawTurn| {
+        let mut n = s.clone();
+        e.step(&mut n, &if seat == 0 { [mv, t] } else { [t, mv] });
+        n.fighters[seat].pos
+    };
+    let mut away = s.clone();
+    away.fighters[1 - seat].pos = far;
+    let from = go(&away, RawTurn::IDLE);
+    let (mut ends, mut origins) = (vec![from], vec![(from, from)]);
+    for t in std::iter::once(RawTurn::IDLE).chain((0..8).map(RawTurn::step)).chain((0..8).map(RawTurn::dash)) {
+        let p = go(s, t);
+        if !ends.contains(&p) {
+            ends.push(p);
+        }
+        for o in std::iter::once(p).chain(burst.map(|b| go(s, t.with_burst(b as u8)))) {
+            if !origins.contains(&(p, o)) {
+                origins.push((p, o));
+            }
+        }
+    }
+    let a = Aim { e: 0, start: s.fighters[seat].pos, from, you: s.fighters[1 - seat].pos, step: 0, dash: 0, burst: [0, 0], dashes: false, r: 1, best: true };
+    let mine = if alone(e, &a) { (vec![from], vec![(from, from)]) } else { leaves_of(e, s, seat, mv, from) };
+    [mine, (ends, origins)]
+}
