@@ -253,10 +253,6 @@ impl MoveMap {
             clashes: self.clashes.iter().map(|c| c.iter().map(|c| (c.b, c.a2, c.b2)).collect()).collect(),
         }
     }
-    pub fn image(&self, t: u16, m: Mirror) -> u16 {
-        flip(self.w, self.h, t as usize, m) as u16
-    }
-
     pub fn tile(&self, t: u16) -> P {
         [t as i32 % self.w as i32, t as i32 / self.w as i32]
     }

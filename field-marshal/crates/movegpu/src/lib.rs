@@ -7,7 +7,7 @@ use victris_engine::movemap::{Mirror, MoveMap, GOS};
 use victris_engine::setuppack::{query, Pack};
 
 const NONE: u32 = u32::MAX;
-const NARGS: usize = 18;
+const NARGS: usize = 20;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -15,7 +15,7 @@ struct Run {
     kernel: u32,
     bufs: [u32; NARGS],
     from: [u32; NARGS],
-    consts: [u32; 8],
+    consts: [u32; 12],
     grid: [u32; 3],
     group: u32,
     by: u32,
@@ -49,8 +49,8 @@ const NEXT: u32 = 4;
 const PAIRS: u32 = 5;
 const ROWS: u32 = 6;
 const HITS: u32 = 7;
-/// The worth of every position with every weapon ready and nobody powered, very many ticks deep.
-const FAR: u32 = 8;
+/// The worth of every position with every weapon ready, very many ticks deep, by who has a power-up (1: we, 2: they).
+const FAR: [u32; 4] = [20, 21, 22, 23];
 const LISTS: u32 = 9;
 const OPEN: u32 = 10;
 const OPENS: u32 = 11;
@@ -59,9 +59,15 @@ const OFF: u32 = 13;
 const STARTS: u32 = 14;
 const NEEDS: u32 = 15;
 const NETS: u32 = 16;
-const ASKS: u32 = 17;
+const HOTS: u32 = 17;
+const MANY: u32 = 18;
+const FEET: u32 = 19;
+/// How many setups there may be.
+const SETUPS: usize = 1 << 21;
 const KINDS: usize = 16;
 const MOST_TICKS: usize = 128;
+/// The longest wait there is for a weapon.
+const LONG: i32 = 14;
 /// What 1 hp is in the tables.
 pub const HP: f32 = 250.0;
 
@@ -85,9 +91,9 @@ impl Arms {
     pub fn after(&self, ticks: i32) -> Arms {
         Arms { waits: self.waits.map(|w| (w - ticks).max(0)), power: (self.power - ticks).max(0) }
     }
-    /// In how many ticks nothing of it changes any more.
+    /// In how many ticks nothing of it changes any more. A power-up that lasts longer than `LONG` is taken to last.
     fn settles(&self) -> i32 {
-        self.waits.iter().copied().max().unwrap().max(self.power)
+        self.waits.iter().copied().max().unwrap().max(if self.power <= LONG { self.power } else { 0 })
     }
 }
 
@@ -111,6 +117,7 @@ pub struct MoveGpu<'a> {
     kinds: Vec<Kind>,
     mix_groups: u32,
     ends: u32,
+    hot: u32,
     homes: usize,
     waits: usize,
     places: usize,
@@ -134,7 +141,7 @@ impl<'a> MoveGpu<'a> {
     /// `off`: keep how far apart the two bounds of every mixed worth are (`mixed`).
     pub fn open(m: &'a MoveMap, off: bool) -> Result<MoveGpu<'a>, String> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n");
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n");
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let src = CString::new(head + file.as_deref().unwrap_or(include_str!("move.metal"))).unwrap();
         let mut err = [0 as c_char; 4096];
@@ -177,8 +184,8 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0 };
-        for v in [V[0], V[1], FAR] {
+        let g = MoveGpu { p, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0 };
+        for v in V.into_iter().chain(FAR) {
             g.buf::<i16>(v, g.rows() * places);
         }
         g.buf::<u32>(OPEN, from as usize);
@@ -186,7 +193,11 @@ impl<'a> MoveGpu<'a> {
         g.buf::<[u32; 4]>(GROUPS, KINDS);
         g.buf::<f32>(OFF, if off { from as usize } else { 1 });
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));
-        g.buf::<[u64; 2]>(ASKS, MOST_TICKS * waits * waits);
+        for (w, x) in g.buf::<[u32; 2]>(FEET, waits * waits).iter_mut().enumerate() {
+            // (the feet's fields of what `asks` gives, which the weapons don't change)
+            *x = g.asks([Arms::default(); 2], w / waits, w % waits).map(|q| (q & 0xfff | (q >> 24 & 0xfff) << 12) as u32);
+        }
+        g.buf::<[u16; 2]>(MANY, homes * places);
         g.buf::<[u32; 4]>(STARTS, homes * places);
         g.buf::<u64>(NEEDS, 1);
         g.buf::<i16>(NETS, 1);
@@ -274,6 +285,8 @@ impl<'a> MoveGpu<'a> {
     /// The setups both sides go for. (`settle` has to run again after it.)
     pub fn setups(&mut self, p: &Pack) {
         let m = self.m;
+        assert!(p.len() <= SETUPS);
+        self.buf::<[u32; 2]>(HOTS, 2 * SETUPS);
         self.buf::<u64>(NEEDS, p.len().max(1))[..p.len()].copy_from_slice(p.asks_for());
         self.buf::<i16>(NETS, p.len().max(1)).iter_mut().zip(p.wins()).for_each(|(n, w)| *n = (w.net * HP).round().clamp(0.0, 32767.0) as i16);
         let starts = self.buf::<[u32; 4]>(STARTS, self.homes * self.places);
@@ -346,7 +359,7 @@ impl<'a> MoveGpu<'a> {
     fn run(&mut self, then: Option<u32>, arms: &[[Arms; 2]], needs: &[Need]) -> Result<f64, String> {
         assert!(arms.len() == needs.len() && arms.len() <= MOST_TICKS);
         let ww = self.waits * self.waits;
-        let (lists, asks) = (self.buf::<u32>(LISTS, MOST_TICKS * (ww + self.m.mirrors.len() * (self.homes + self.places))), self.buf::<[u64; 2]>(ASKS, MOST_TICKS * ww));
+        let lists = self.buf::<u32>(LISTS, MOST_TICKS * (ww + self.m.mirrors.len() * (self.homes + self.places)));
         let (mut runs, mut at, mut then) = (Vec::new(), 0, then);
         let mut put = |v: &[u32]| {
             lists[at..at + v.len()].copy_from_slice(v);
@@ -355,16 +368,20 @@ impl<'a> MoveGpu<'a> {
         };
         let bufs_of = |then: u32, now: u32| {
             let mut bufs: [u32; NARGS] = std::array::from_fn(|b| b as u32);
-            (bufs[0], bufs[1], bufs[FAR as usize]) = (then, now, NONE);
+            (bufs[0], bufs[1], bufs[8]) = (then, now, NONE);
             bufs
         };
-        for (j, (arms, need)) in arms.iter().zip(needs).enumerate().rev() {
-            for w in 0..ww {
-                asks[j * ww + w] = self.asks(*arms, w / self.waits, w % self.waits);
-            }
+        for (j, need) in needs.iter().enumerate().rev() {
+            // (without the feet's fields: at 0 they fit everything)
+            let [ours, theirs] = self.asks(arms[j], 0, 0).map(|q| q & !(0xfff | 0xfff << 24));
+            let with = [ours as u32, (ours >> 32) as u32, theirs as u32, (theirs >> 32) as u32];
+            let consts_of = |c: [u32; 6]| -> [u32; 12] { std::array::from_fn(|i| if i < 6 { c[i] } else if i < 8 { 0 } else { with[i - 8] }) };
             let to = V[1 - self.at];
             let bufs = bufs_of(then.unwrap_or(V[self.at]), to);
             let parts: Vec<_> = need.parts.iter().map(|(h, b)| (put(h), h.len() as u32, put(b), b.len() as u32)).collect();
+            if j + 1 == arms.len() || arms[j] != arms[j + 1] {
+                runs.push(Run { kernel: self.hot, bufs, from: [0; NARGS], consts: consts_of([0; 6]), grid: [(self.homes * self.places) as u32, 1, 1], group: 32, by: NONE, alone: 0 });
+            }
             let mut alone = 0;
             let mut mixes = Vec::new();
             for (k, x) in self.kinds.iter().enumerate() {
@@ -374,17 +391,17 @@ impl<'a> MoveGpu<'a> {
                 }
                 let waits = put(&w);
                 for (homes, n_homes, places, n_places) in &parts {
-                    let consts = [k as u32, x.from, waits, *homes, *n_homes, *places, (j * ww) as u32, 0];
+                    let consts = consts_of([k as u32, x.from, waits, *homes, *n_homes, *places]);
                     let kernel = if then.is_some() { x.back } else { self.ends };
                     runs.push(Run { kernel, bufs, from: [0; NARGS], consts, grid: [*n_places, w.len() as u32 * n_homes, 1], group: 64, by: NONE, alone });
                     alone = 1;
                 }
                 if let (Some(kernel), Some(_)) = (x.mix, then) {
-                    mixes.push(Run { kernel, bufs, from: [0; NARGS], consts: [k as u32, x.from, 0, 0, 0, 0, (j * ww) as u32, 0], grid: [16 * k as u32, 0, 0], group: 32, by: GROUPS, alone: !mixes.is_empty() as u32 });
+                    mixes.push(Run { kernel, bufs, from: [0; NARGS], consts: consts_of([k as u32, x.from, 0, 0, 0, 0]), grid: [16 * k as u32, 0, 0], group: 32, by: GROUPS, alone: !mixes.is_empty() as u32 });
                 }
             }
             if !mixes.is_empty() {
-                runs.push(Run { kernel: self.mix_groups, bufs, from: [0; NARGS], consts: [0; 8], grid: [KINDS as u32, 1, 1], group: KINDS as u32, by: NONE, alone: 0 });
+                runs.push(Run { kernel: self.mix_groups, bufs, from: [0; NARGS], consts: [0; 12], grid: [KINDS as u32, 1, 1], group: KINDS as u32, by: NONE, alone: 0 });
                 runs.extend(mixes);
             }
             self.at = 1 - self.at;
@@ -395,18 +412,41 @@ impl<'a> MoveGpu<'a> {
         if ok != 0 { Err(text(&err)) } else { Ok(ms) }
     }
 
-    /// Works out the far part, the same for every search: every weapon ready, nobody powered, `ticks` deep.
+    /// Works out the far part, the same for every search: every weapon ready, `ticks` deep, for each of the four `powers`.
     pub fn settle(&mut self, ticks: usize) -> Result<f64, String> {
+        let mut ms = 0.0;
+        for power in 0..4 {
+            ms += self.far_part(power, ticks)?;
+            self.buf::<i16>(FAR[power], self.rows() * self.places).copy_from_slice(self.values());
+        }
+        self.far = ticks;
+        Ok(ms)
+    }
+    /// One of the four, left in `values`.
+    pub fn far_part(&mut self, power: usize, ticks: usize) -> Result<f64, String> {
+        let arms = [1, 2].map(|z| Arms { waits: [0; 3], power: if power & z != 0 { 15 } else { 0 } });
         let (mut ms, mut done) = (0.0, 0);
         while done < ticks + 1 {
             let n = (ticks + 1 - done).min(16);
             let needs: Vec<Need> = (0..n).map(|_| self.all()).collect();
-            ms += self.run((done > 0).then_some(V[self.at]), &vec![[Arms::default(); 2]; n], &needs)?;
+            ms += self.run((done > 0).then_some(V[self.at]), &vec![arms; n], &needs)?;
             done += n;
         }
-        self.buf::<i16>(FAR, self.rows() * self.places).copy_from_slice(self.values());
-        self.far = ticks;
         Ok(ms)
+    }
+
+    /// The far part as bytes, and from bytes (for the same map and setups).
+    pub fn far_bytes(&self) -> Vec<u8> {
+        FAR.iter().flat_map(|f| self.buf::<u8>(*f, 2 * self.rows() * self.places).to_vec()).collect()
+    }
+    pub fn read_far(&mut self, bytes: &[u8], ticks: usize) -> Result<(), String> {
+        let n = 2 * self.rows() * self.places;
+        if bytes.len() != 4 * n {
+            return Err(format!("{} bytes for the far part, not {}", bytes.len(), 4 * n));
+        }
+        FAR.iter().zip(bytes.chunks(n)).for_each(|(f, b)| self.buf::<u8>(*f, n).copy_from_slice(b));
+        self.far = ticks;
+        Ok(())
     }
 
     /// The worth of every position that can come up from `now` in `to` ticks (`values`), looking at least `ticks` ticks deep:
@@ -418,7 +458,8 @@ impl<'a> MoveGpu<'a> {
         let last = if far { settled.max(to + 1) - 1 } else { ticks };
         let arms: Vec<[Arms; 2]> = (to..=last).map(|j| now.arms.map(|a| a.after(j as i32))).collect();
         let needs: Vec<Need> = if whole { arms.iter().map(|_| self.all()).collect() } else { self.needs(now, last).drain(to..).collect() };
-        self.run(far.then_some(FAR), &arms, &needs)
+        let power = (0..2).map(|z| ((now.arms[z].power > settled as i32) as usize) << z).sum::<usize>();
+        self.run(far.then_some(FAR[power]), &arms, &needs)
     }
 
     /// What every position is worth to us (in 1/`HP` hp), by our wait, their wait, our home and their place; `older`: a

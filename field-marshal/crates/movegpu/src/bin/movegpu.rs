@@ -1,9 +1,9 @@
 //! The movement search with all setups in it, on the GPU: how long it takes, and whether it is right.
 //!
-//! movegpu [MAP] --setups FILE [--ticks N] [--far N] [--check N] [--boards N] [--again N] [--linger S]
+//! movegpu [MAP] --setups FILE [--ticks N] [--far N] [--anew] [--check N] [--boards N] [--again N] [--linger S]
 //!
 //! FILE: the setups (`setuppack::Pack`), as lines or packed (then it ends in .pack; one is written beside the lines).
-//! --far: how deep the far part is worked out. --check: positions to work out again on the CPU from the tick after, trying
+//! --far: how deep the far part is worked out (kept beside FILE; --anew: not from there). --check: positions to work out again on the CPU from the tick after, trying
 //! every pair of moves. --boards: how many boards to search from.
 
 use std::time::Instant;
@@ -46,17 +46,24 @@ fn main() {
     let mut g = MoveGpu::open(&m, check > 0).unwrap();
     g.setups(&pack);
     println!("ready in {:.0?}", t.elapsed());
-    let mut before = 0;
-    for deep in [5, 10, 20, 30, 40, 50, 60, 80, 100].into_iter().filter(|d| *d < far).chain([far]) {
-        let ms = g.settle(deep).unwrap();
-        let v = g.values();
-        let mean = |f: &dyn Fn(i16) -> f64| v.iter().map(|x| f(*x)).sum::<f64>() / v.len() as f64 / HP as f64;
-        let moved = v.iter().zip(g.older()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
-        println!("far part, {deep} ticks: {ms:.0} ms on the GPU, {:.2} a tick; worth {:.3} hp on average, {:.3} either way, the most {:.1}; in the last tick no worth changed by more than {:.3} hp; both mixed in {} of {} positions", ms / (deep + 1) as f64,
-            mean(&|x| x as f64), mean(&|x| (x as f64).abs()), *v.iter().max().unwrap() as f32 / HP, moved as f32 / HP, g.mixed(false).0, v.len());
-        before = deep;
+    let file = format!("{file}.far{far}");
+    match std::fs::read(&file).ok().filter(|_| args.iter().all(|a| a != "--anew")) {
+        Some(b) => g.read_far(&b, far).unwrap(),
+        None => {
+            for power in 0..4 {
+                let ms = g.far_part(power, far).unwrap();
+                let v = g.values();
+                let mean = |f: &dyn Fn(i16) -> f64| v.iter().map(|x| f(*x)).sum::<f64>() / v.len() as f64 / HP as f64;
+                let moved = v.iter().zip(g.older()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+                println!("far part, {far} ticks, power-ups {power}: {:.2} ms a tick on the GPU; worth {:.3} hp on average, {:.3} either way, the most {:.1}; in the last tick no worth changed by more than {:.3} hp; both mixed in {} of {} positions",
+                    ms / (far + 1) as f64, mean(&|x| x as f64), mean(&|x| (x as f64).abs()), *v.iter().max().unwrap() as f32 / HP, moved as f32 / HP, g.mixed(false).0, v.len());
+            }
+            let t = Instant::now();
+            g.settle(far).unwrap();
+            std::fs::write(&file, g.far_bytes()).unwrap();
+            println!("the far part, all four, {far} ticks deep: {:.1?}", t.elapsed());
+        }
     }
-    println!("the far part is {before} ticks deep");
     let mut dice = Dice(7);
     let n = m.n_waits();
     let (mut wrong, mut worst, mut checked, mut other, mut furthest) = (0, 0f64, 0, 0, 0);

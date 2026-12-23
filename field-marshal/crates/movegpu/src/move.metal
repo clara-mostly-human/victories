@@ -21,9 +21,11 @@ static inline uint kind(uint go) { return go == 0 ? 0 : go < 9 ? 1 : 2; }
 
 
 // One run: which kind of waits it has and where its part of the list of open positions begins; where its pairs of waits,
-// homes and places are in `lists`, how many homes; where this tick's `asks` begin.
+// homes and places are in `lists`, how many homes; and what this tick's weapons and power-ups ask the setups with, for ours
+// (x, y) and for theirs.
 struct Which {
-    uint kind, from, waits, homes, n_homes, places, asks, pad;
+    uint kind, from, waits, homes, n_homes, places, pad[2];
+    uint4 arms;
 };
 
 struct Row {
@@ -50,23 +52,46 @@ static inline Row row_at(uint w, uint h, uint b, constant uchar* next, device co
 // The setups by where the two stand (our home, their place): ours from x to y in `needs` and `nets`, theirs from z to w,
 // the largest first. What a setup needs and what a position has are 14 fields of 4 bits (`setuppack`): a setup is on where
 // no field of the position is larger than its own.
-static inline bool fits(uint2 has, uint2 needs) {
+static inline uint over(uint has, uint needs) {
     constexpr uint HALF = 0x0f0f0f0f, OVER = 0x10101010;
-    const uint2 a = ((needs & HALF) | OVER) - (has & HALF), b = ((needs >> 4 & HALF) | OVER) - (has >> 4 & HALF);
-    const uint2 c = a & b & OVER;
-    return (c.x & c.y) == OVER;
+    return (((needs & HALF) | OVER) - (has & HALF)) & (((needs >> 4 & HALF) | OVER) - (has >> 4 & HALF)) & OVER;
 }
-static inline short best(uint from, uint to, uint2 has, device const uint2* needs, device const short* nets) {
-    for (uint k = from; k < to; k++) {
-        if (fits(has, needs[k])) return nets[k];
+
+// Those the weapons and power-ups of this tick allow, each with what it needs of the feet (6 fields) and its worth; theirs
+// have a part of their own.
+kernel void hot(device const uint4* starts [[buffer(14)]], device const uint2* needs [[buffer(15)]], device const short* nets [[buffer(16)]],
+                device uint2* hots [[buffer(17)]], device ushort2* many [[buffer(18)]], constant Which& which [[buffer(30)]],
+                uint id [[thread_position_in_grid]]) {
+    const uint4 s = starts[id];
+    ushort2 n = 0;
+    for (uint z = 0; z < 2; z++) {
+        const uint2 has = z == 0 ? which.arms.xy : which.arms.zw;
+        const uint from = z == 0 ? s.x : s.z, to = z == 0 ? s.y : s.w, first = from + z * SETUPS;
+        for (uint k = from; k < to; k++) {
+            const uint2 x = needs[k];
+            if ((over(has.x, x.x) & over(has.y, x.y)) != 0x10101010) continue;
+            const uint feet = (x.x & 0xFFF) | (x.x >> 24 | (x.y & 0xF) << 8) << 12;
+            hots[first + n[z]++] = uint2(feet, nets[k]);
+        }
+    }
+    many[id] = n;
+}
+
+static inline short best(uint from, uint n, uint has, device const uint2* hots) {
+    for (uint k = from; k < from + n; k++) {
+        const uint2 x = hots[k];
+        if (over(has, x.x) == 0x10101010) return x.y;
     }
     return 0;
 }
 // x: ours, y: theirs (0: none)
-static inline short2 marks_of(Row r, constant Which& which, device const uint4* starts, device const uint2* needs, device const short* nets,
-                              constant uint4* asks) {
-    const uint4 s = starts[r.h * PLACES + r.b], has = asks[which.asks + r.w];
-    return short2(best(s.x, s.y, has.xy, needs, nets), best(s.z, s.w, has.zw, needs, nets));
+static inline short2 marks_of(Row r, device const uint4* starts, device const uint2* hots, device const ushort2* many, constant uint2* feet) {
+    const uint at = r.h * PLACES + r.b;
+    const ushort2 n = many[at];
+    if (all(n == 0)) return 0;
+    const uint4 s = starts[at];
+    const uint2 has = feet[r.w];
+    return short2(best(s.x, n.x, has.x, hots), best(s.z + SETUPS, n.y, has.y, hots));
 }
 // Whoever has a setup on can take it or play on; with both on it lies between the two.
 static inline short marked(short x, short2 mark) {
@@ -90,11 +115,11 @@ static inline uint ends_at(uint ga, uint gb, uint h, uint b, uint pair, constant
 
 // The far end: nothing but what can be had right there.
 kernel void ends(device short* now [[buffer(1)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
-                 constant uint* lists [[buffer(9)]], device const uint4* starts [[buffer(14)]], device const uint2* needs [[buffer(15)]],
-                 device const short* nets [[buffer(16)]], constant uint4* asks [[buffer(17)]], constant Which& which [[buffer(30)]],
+                 constant uint* lists [[buffer(9)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]],
+                 device const ushort2* many [[buffer(18)]], constant uint2* feet [[buffer(19)]], constant Which& which [[buffer(30)]],
                  uint2 id [[thread_position_in_grid]]) {
     const Row r = row_at(lists[which.waits + id.y / which.n_homes], lists[which.homes + id.y % which.n_homes], lists[which.places + id.x], next, pairs);
-    now[r.at] = r.pair == NONE ? 0 : marked(0, marks_of(r, which, starts, needs, nets, asks));
+    now[r.at] = r.pair == NONE ? 0 : marked(0, marks_of(r, starts, hots, many, feet));
 }
 
 // The worth of a position where a side can choose for certain without losing by it; the others are put on the list with
@@ -103,7 +128,7 @@ kernel void back(device const short* then [[buffer(0)]], device short* now [[buf
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                  device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], constant uint* lists [[buffer(9)]],
                  device uint* open [[buffer(10)]], device atomic_uint* opens [[buffer(11)]], device const uint4* starts [[buffer(14)]],
-                 device const uint2* needs [[buffer(15)]], device const short* nets [[buffer(16)]], constant uint4* asks [[buffer(17)]],
+                 device const uint2* hots [[buffer(17)]], device const ushort2* many [[buffer(18)]], constant uint2* feet [[buffer(19)]],
                  constant Which& which [[buffer(30)]], uint2 id [[thread_position_in_grid]]) {
     const Row r = row_at(lists[which.waits + id.y / which.n_homes], lists[which.homes + id.y % which.n_homes], lists[which.places + id.x], next, pairs);
     bool mixes = false;
@@ -150,7 +175,7 @@ kernel void back(device const short* then [[buffer(0)]], device short* now [[buf
         for (uint j = 0; j < NB; j++) {
             if (b2s[j] != WALL) hi = min(hi, most[j]);
         }
-        const short2 mark = marks_of(r, which, starts, needs, nets, asks);
+        const short2 mark = marks_of(r, starts, hots, many, feet);
         lo = marked(lo, mark);
         hi = marked(hi, mark);
         mixes = lo < hi;
@@ -182,8 +207,8 @@ template <uint NA_MOST, uint NB_MOST>
 [[kernel]] void mix(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                 device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                 device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
-                device float* off [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* needs [[buffer(15)]],
-                device const short* nets [[buffer(16)]], constant uint4* asks [[buffer(17)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
+                device float* off [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]],
+                device const ushort2* many [[buffer(18)]], constant uint2* feet [[buffer(19)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
     if (id >= groups[which.kind].n) return;
     const uint is = open[which.from + id];
     const Row r = row_at(is / (HOMES * PLACES), is / PLACES % HOMES, is % PLACES, next, pairs);
@@ -287,7 +312,7 @@ template <uint NA_MOST, uint NB_MOST>
     for (uint j = 0; j < n; j++) lo = min(lo, up[j]);
     lo = lo / sx + low;
     hi = hi / sy + low;
-    now[r.at] = marked((short)rint((lo + hi) * 0.5f), marks_of(r, which, starts, needs, nets, asks));
+    now[r.at] = marked((short)rint((lo + hi) * 0.5f), marks_of(r, starts, hots, many, feet));
     if (OFF) off[which.from + id] = hi - lo;
 }
 
