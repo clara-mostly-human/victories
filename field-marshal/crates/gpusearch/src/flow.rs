@@ -139,6 +139,7 @@ extern "C" {
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
+    fn gs_flow_pull(f: *mut c_void, c: f32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_together(f: *mut c_void, many: u32, heavy: u32);
     fn gs_flow_weigh(f: *mut c_void, from: u32);
@@ -336,16 +337,17 @@ pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool,
 }
 
 /// The same with the Neural Engine running the network for the batches (`gpu::Metal::engine`), if its models `MAP.whole.v512.mlmodelc` are in
-/// folder `models`; without them the GPU does that too.
+/// folder `models` and it takes them; else the GPU does it all, as `open` has it.
 pub fn open_beside(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, models: &std::path::Path, silent: &'static std::sync::atomic::AtomicBool) -> Result<Box<dyn Chip + Send>, String> {
     #[cfg(gpusearch)]
     {
         let paths: Vec<String> = maps.iter().map(|m| models.join(format!("{}.whole.v{}.mlmodelc", m.0.map, crate::wave::PLACE_VIEWS)).to_string_lossy().to_string()).collect();
-        let mut m = gpu::Metal::open(maps, &FlowHow { armed: 0, ..*how }, size, true)?;
-        match paths.iter().find(|p| !std::path::Path::new(p).exists()) {
-            Some(p) => eprintln!("gpu search: {p} is not there: the Neural Engine is left alone"),
-            None => m.engine(&paths)?,
+        if let Some(p) = paths.iter().find(|p| !std::path::Path::new(p).exists()) {
+            eprintln!("gpu search: {p} is not there: the GPU runs the network, not the Neural Engine");
+            return open(maps, how, size, false, silent);
         }
+        let mut m = gpu::Metal::open(maps, &FlowHow { armed: 0, ..*how }, size, true)?;
+        if let Err(why) = m.engine(&paths) { eprintln!("gpu search: {why}: the GPU runs the network"); }
         Ok(Box::new(m.silent_while(silent)))
     }
     #[cfg(not(gpusearch))]
@@ -500,6 +502,10 @@ impl<C: Chip> Flow<C> {
     /// Position `node` is weighed now, however many lines it has.
     pub fn weigh_now(&mut self, node: u32) {
         unsafe { gs_flow_weigh_now(self.f, node) };
+    }
+    /// How hard the shares of the network pull the search from now on (`FlowHow::c`).
+    pub fn pulling(&mut self, c: f32) {
+        unsafe { gs_flow_pull(self.f, c) };
     }
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {

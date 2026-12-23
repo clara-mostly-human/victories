@@ -15,6 +15,9 @@
 //! lists, which have to be as long as each other, and `-` sits one out. GPUSEARCH_SHIFT=450: this one is so many ms behind the
 //! others, so that its moves fall into their waits. The waits go in slices of 5 ms, as the bot's do. GPUSEARCH_TURNS=FILE: where they
 //! say who is on the clock (`turns`); a way with `s1` holds back for the others by it, and `p` is how much hangs on its moves (0).
+//! GPUSEARCH_MODELS=FOLDER: the Neural Engine runs the network (`flow::open_beside`), by its models of the same networks. With GPUSEARCH_BUSY
+//! it says too how much of the move the Neural Engine was at work, with how many boards a run. (Two runs at once count twice.)
+//! GPUSEARCH_NOTES=FILE: when each batch was handed over, on the GPU and in the Neural Engine, in a move in the middle of each map and way (`notes`).
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
@@ -22,10 +25,10 @@ use std::time::{Duration, Instant, SystemTime};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::Engine;
-use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow};
+use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::game::{game, padded};
 use victris_gpusearch::turns::{Sharing, Turns};
-use victris_gpusearch::Tables;
+use victris_gpusearch::{notes, Tables};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -60,7 +63,11 @@ fn main() {
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&large.as_ref().unwrap_or(&nets)[m], Tables::new(&engines[m], true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let chip: Box<dyn Chip + '_> = match open(parts.clone(), &how, size, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER) {
+    let opened = match std::env::var_os("GPUSEARCH_MODELS") {
+        Some(models) => open_beside(parts.clone(), &how, size, models.as_ref(), &NEVER),
+        None => open(parts.clone(), &how, size, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER),
+    };
+    let chip: Box<dyn Chip + '_> = match opened {
         Ok(c) => c,
         Err(why) => {
             println!("on this processor: {why}");
@@ -88,6 +95,7 @@ fn main() {
         all.into_iter().map(|g| g.join().unwrap()).collect()
     });
     println!("the games played after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    let notes = std::env::var("GPUSEARCH_NOTES").ok();
     let shift = Duration::from_millis(std::env::var("GPUSEARCH_SHIFT").map_or(0, |v| v.parse().expect("milliseconds")));
     let from = std::env::var("GPUSEARCH_FROM").ok().map(|v| SystemTime::UNIX_EPOCH + Duration::from_secs(v.parse().expect("a second of the clock")) + shift);
     let turns: Option<&'static Turns> = std::env::var_os("GPUSEARCH_TURNS").map(|p| &*Box::leak(Box::new(Turns::open(p.as_ref()).expect("the file for the turns"))));
@@ -127,7 +135,7 @@ fn main() {
         f.chip.spared();
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
         let mut sum = [0f64; 9];
-        let (mut late, mut moved, mut at_work, mut fewest, mut held) = (0f64, (0, 0f64), 0f64, u32::MAX, 0f64);
+        let (mut late, mut moved, mut at_work, mut fewest, mut held, mut read) = (0f64, (0, 0f64), 0f64, u32::MAX, 0f64, [0f64; 3]);
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
@@ -142,13 +150,17 @@ fn main() {
             let had = if kept { f.visits() } else { 0 };
             if busy {
                 f.chip.worked();
+                f.chip.engine_did();
             }
             let sharing = |weight| turns.filter(|_| set[6] > 0.0).map(|turns| Sharing { turns, weight, waiting: hold(0), less: hold(1), by: 40 });
             if let Some(t) = turns {
                 t.on_clock(set[7] as u16, begun + think);
             }
             f.sharing = sharing(Some(set[7] as u16));
+            let file = notes.as_ref().filter(|_| t as u32 == ticks / 2);
+            if file.is_some() { notes::begin(); }
             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
+            if let Some(file) = file { println!("{}, {name}: {} notes", maps[m], notes::write(file)); }
             if let Some(t) = turns {
                 t.off();
             }
@@ -158,7 +170,9 @@ fn main() {
             late = late.max(over);
             fewest = fewest.min(lines);
             if busy {
+                let did = f.chip.engine_did();
                 at_work += f.chip.worked() / ticks as f64;
+                read = std::array::from_fn(|i| read[i] + did[i] / ticks as f64);
             }
             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
             let idle = f.idle - idle;
@@ -184,6 +198,9 @@ fn main() {
         );
         if busy {
             println!("{}, {name}: the GPU at work {:.0}% of the move; held back for others with {:.0}% of its batches", maps[m], 100.0 * at_work / think.as_secs_f64(), 100.0 * held / sum[4].max(1.0));
+            if read[0] > 0.0 {
+                println!("{}, {name}: the Neural Engine at work {:.0}% of the move, {:.0} runs of {:.0} boards, {:.3} ms each", maps[m], 100.0 * read[2] / think.as_secs_f64(), read[0], read[1] / read[0], 1e3 * read[2] / read[0]);
+            }
         }
         f.moved = (0, 0.0);
     }

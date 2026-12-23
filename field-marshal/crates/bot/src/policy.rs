@@ -394,6 +394,9 @@ pub struct Playbook {
     /// other fighter could be on after its move, for us to fire and for the opponent to fire
     /// at us. 0 (the default): every shot is aimed at the tile the other stands on.
     pub tree_pv_lead: u32,
+    /// How hard the network's shares pull the learned search away from what it found good so far (`PvConfig::c`). 0: the search's own, 1.5,
+    /// set for networks a tenth as large.
+    pub tree_pv_pull: f64,
     /// With `tree_pv_lead`: so many more aims for each of those shots, along any line it can fly (`PvConfig::rays`). 0: none.
     pub tree_pv_rays: u32,
     /// With `tree_pv_lead`: so many of the most searched frost throws are on offer at the tiles around the opponent too (`PvConfig::frosts`). 0: none.
@@ -425,9 +428,12 @@ pub struct Playbook {
     /// The searches over guesses at a hidden opponent have the shots ahead of a moving target too
     /// (`tree_pv_lead`), as the search at an opponent in sight has.
     pub tree_pv_unseen_lead: bool,
-    /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an eighth of the
-    /// time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot forget them: the next guess
-    /// starts again from where the opponent was last seen.
+    /// With `tree_pv_unseen_lead`: shots at every tile an opponent out of sight can be on after its own turn, past corners and off a wall, however
+    /// far off, also where no line reaches the tile it stands on now (`PvConfig::lanes`).
+    pub tree_pv_unseen_lanes: bool,
+    /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an
+    /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
+    /// forget them: the next guess starts again from where the opponent was last seen.
     pub tree_pv_carry: bool,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
@@ -580,6 +586,10 @@ pub struct Playbook {
     /// that one gives them, and not what their own lines brought (`Flow::weighing`). Lines that want to go where there is no room stop, so a turn whose good
     /// answers have none looks better than it is. 0, the default: off. 250: on.
     pub tree_pv_flow_weigh: u32,
+    /// With `tree_pv_flow` and no waves: the Neural Engine runs the network, and the GPU only works out the positions and their lists of turns. Its models
+    /// `MAP.whole.v512.mlmodelc` lie beside the networks in `tree_pv_gpu_dir` (tools/nine_models.py); where one is missing the GPU does it all, as without this.
+    /// Batches take longer there: `tree_pv_flow_out` 3. false, the default: off.
+    pub tree_pv_flow_engine: bool,
     /// The GPU, the Neural Engine and the fast cores are shared with the machine's other bots: the router
     /// (`fleet chip`) says how much each search may use, by what the bots see (`crate::chip`).
     /// The bot begins every move with all it can use, and goes on so when no router answers. Read from
@@ -805,6 +815,7 @@ impl Default for Playbook {
             tree_pv_trust: 1.0,
             tree_pv_threads: 1,
             tree_pv_lead: 0,
+            tree_pv_pull: 0.0,
             tree_pv_rays: 0,
             tree_pv_frosts: 0,
             tree_pv_blind_shots: false,
@@ -814,6 +825,7 @@ impl Default for Playbook {
             tree_pv_wall_shots: false,
             tree_pv_unseen_frost: false,
             tree_pv_unseen_lead: false,
+            tree_pv_unseen_lanes: false,
             tree_pv_carry: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
@@ -854,6 +866,7 @@ impl Default for Playbook {
             tree_pv_flow_least: 0.0,
             tree_pv_flow_ahead: 1,
             tree_pv_flow_weigh: 0,
+            tree_pv_flow_engine: false,
             chip_router: false,
             tree_iters: 0,
             engine_023: false,
@@ -898,7 +911,11 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, weigh: self.tree_pv_flow_weigh, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, weigh: self.tree_pv_flow_weigh, sharing }
+    }
+    /// `tree_pv_pull`, or the search's own.
+    pub fn pull(&self) -> f32 {
+        if self.tree_pv_pull > 0.0 { self.tree_pv_pull as f32 } else { victris_engine::pvsearch::PvConfig::default().c }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1160,6 +1177,9 @@ impl Playbook {
         if let Some(x) = v.get("tree_pv_lead").and_then(Value::as_u64) {
             p.tree_pv_lead = x as u32;
         }
+        if let Some(x) = v.get("tree_pv_pull").and_then(Value::as_f64) {
+            p.tree_pv_pull = x;
+        }
         if let Some(x) = v.get("tree_pv_rays").and_then(Value::as_u64) {
             p.tree_pv_rays = x as u32;
         }
@@ -1180,6 +1200,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_unseen_frost").and_then(Value::as_bool) {
             p.tree_pv_unseen_frost = x;
+        }
+        if let Some(x) = v.get("tree_pv_unseen_lanes").and_then(Value::as_bool) {
+            p.tree_pv_unseen_lanes = x;
         }
         if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
             p.tree_pv_unseen_lead = x;
@@ -1305,6 +1328,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_weigh").and_then(Value::as_u64) {
             p.tree_pv_flow_weigh = x.min(1 << 20) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_engine").and_then(Value::as_bool) {
+            p.tree_pv_flow_engine = x;
         }
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;
@@ -2593,7 +2619,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let mut done = 0u32;
                 for (j, root) in starts.iter().enumerate() {
                     let until = begun + deadline.saturating_sub(begun) * (j as u64 + 1) / n as u64;
-                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
                     search.root_known = pv_known(t, pb, &s);
                     pv_model(&mut search, pb, &e.map.name, me);
                     let mut mine = 0u32;
@@ -2633,7 +2659,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -3938,7 +3964,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         _ => {
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
-                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() });
+                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() });
                     pv_model(&mut search, pb, &e.map.name, me);
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
@@ -4085,7 +4111,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { lead_at, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let config = PvConfig { lead_at, lanes: pb.tree_pv_unseen_lanes, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
@@ -4293,7 +4319,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         Some(b) => (b.net(), pb.tree_pv_gpu_nodes),
         None => (net, pb.tree_pv_nodes),
     };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() });
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
     pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;

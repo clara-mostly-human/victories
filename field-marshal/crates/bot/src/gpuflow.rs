@@ -97,6 +97,10 @@ pub struct Ways {
     /// waves' tree has room for `wave_nodes` then.
     pub core: bool,
     pub wave_nodes: u32,
+    /// `Flow::pulling`
+    pub pull: f32,
+    /// today's search alone, without waves: the Neural Engine runs its network (`flow::open_beside`), from the first search on like `nodes`
+    pub engine: bool,
     /// `Flow::weighing`
     pub weigh: u32,
     /// how it holds back for the machine's other bots; None: not at all
@@ -141,6 +145,7 @@ impl Tree {
             f.under_way(ways.waiting);
             f.together(ways.together, ways.heavy);
             f.joining(ways.join);
+            f.pulling(ways.pull);
             f.weighing(ways.weigh);
         }
         !self.lost() || any!(self, t => t.recover())
@@ -299,8 +304,9 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
         let chip: Box<dyn Chip + Send> = if STAND_IN.load(Relaxed) {
             let mut slow = Slow::new(parts, &how, 128, 2);
             slow.silent = Some(&SILENT);
+            slow.early = ways.engine;
             Box::new(slow)
-        } else if nine {
+        } else if nine || ways.engine && ways.waves == 0 {
             open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
         } else {
             open(parts, &how, BATCH, ways.side, &SILENT)?

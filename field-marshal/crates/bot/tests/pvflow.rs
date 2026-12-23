@@ -53,7 +53,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
         let before = counts();
         // (on one map with all ways to a position sharing it, and every attack there is at a fighter out of sight)
-        let joined = Playbook { tree_pv_flow_weigh: 50, tree_pv_flow_join: 1, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_frost: true, tree_pv_unseen_lead: true, ..with.clone() };
+        let joined = Playbook { tree_pv_flow_weigh: 50, tree_pv_flow_join: 1, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_frost: true, tree_pv_unseen_lead: true, tree_pv_unseen_lanes: true, ..with.clone() };
         assert_eq!((joined.corner_for(0, map), with.corner_for(0, map)), ([3; 2], [0; 2]));
         let with = if map == "pillars-21" { &joined } else { &with };
         let g = play(&Engine::shipped(map), seed, [with, with]);
@@ -114,6 +114,20 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let searches = counts()[0] - before[0];
     println!("every tick: {} ticks, {searches} searches", g.ticks);
     assert!(g.mismatches == 0 && counts()[4] == before[4] && searches as i32 > 2 * g.ticks, "not every tick was decided by this search");
+
+    // with the Neural Engine's order of things: a batch's values come before its lists of turns
+    let beside = std::env::temp_dir().join(format!("pvflow-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::copy(format!("{nets}/pillars-21.json"), beside.join("pillars-21.json")).unwrap();
+    let engine = Playbook { tree_pv_flow_engine: true, tree_pv_gpu_dir: beside.to_str().unwrap().into(), tree_pv_flow_known: 1 << 14, ..with.clone() };
+    assert!(!Playbook::default().tree_pv_flow_engine);
+    assert_eq!(wait(beside.to_str().unwrap(), engine.flow_ways()), 1);
+    std::fs::remove_dir_all(&beside).unwrap();
+    let before = counts();
+    let g = play(&Engine::shipped("pillars-21"), 16, [&engine, &engine]);
+    let after = counts();
+    println!("values first: {} ticks, {} searches, {} lines", g.ticks, after[0] - before[0], after[2] - before[2]);
+    assert!(g.mismatches == 0 && after[4] == before[4] && (after[0] - before[0]) as i32 > g.ticks / 2 && after[1] > before[1] + 10);
     pv_forget();
     assert_eq!(pv_kept(), (0, 0));
 }
