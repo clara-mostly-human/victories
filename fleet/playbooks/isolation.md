@@ -20,6 +20,7 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_frost_reach` | the frost's range is judged from the tile the turn ends on, as the game judges it. Without it it is judged from the tile the turn begins on: a step that brings an opponent 8 tiles off into range never has the throw on offer, and a dash out of range has one that the game does not take |
 | `tree_pv_whole_list` | two kinds of turn the search never had on its list. A dash that brings a hidden opponent into view with the shot (or frost) at it, and the step onto the opponent's own tile, plain or with the repulsor: if it leaves we follow and push it, if it stays we stay beside it and push it all the same |
 | `tree_pv_dodge` | in the search whoever sees a shot that would hit it where it stands gets out of its way, for either fighter: its shares go to the turns that still get it past every shot it sees, with that turn alone or with one step or dash more, if there are any (5% stay spread over all its turns). Without it the network's shares leave many such hits standing |
+| `tree_pv_dodge_into` | with `tree_pv_dodge`: nor does it step or dash into the line of a shot it sees, where it could not get out again in time. Without it nearly half of the hits that are left in the search begin that way. Not in `isolation.json` |
 
 `isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and
 with `tree_pv_frost_reach`, `tree_pv_whole_list` and `tree_pv_dodge` on columns and pillars.

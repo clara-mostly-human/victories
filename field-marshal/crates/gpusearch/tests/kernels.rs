@@ -1,8 +1,8 @@
 //! The kernels' functions as C++ against the engine: every position after a turn, every input of the
 //! network and every list of turns, over whole games of drawn turns on each map.
 
-use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN};
-use victris_engine::pvsearch::{feet, ways_out, Rng};
+use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN, INTO};
+use victris_engine::pvsearch::{feet, ways_past, Rng};
 use victris_engine::state::Projectile;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::corenet::{half, whole};
@@ -41,9 +41,9 @@ fn as_the_engine(map: &str) {
                 s.zone_radius = victris_engine::step::zone_radius_at(&e.rules, &e.map, s.tick - 1);
             }
         }
-        // what may be aimed at out of sight, how much of the shots past corners, and the bits of `pvnet::REACH`, `pvnet::WHOLE` and `pvnet::DODGE`
+        // what may be aimed at out of sight, how much of the shots past corners, and the bits of `pvnet::REACH`, `pvnet::WHOLE`, `pvnet::DODGE` and `pvnet::INTO`
         let blind = [[Some([rng.below(21) as i32, rng.below(21) as i32]), if g % 2 == 0 { Some(s.fighters[0].pos) } else { None }, None], [None; 3]];
-        let corner = [(g % 4) as u8 + 4 * (g / 4 % 4) as u8 + DODGE * (g % 5 > 0) as u8, 3 - (g % 2) as u8 + 4 * (g / 2 % 4) as u8 + DODGE];
+        let corner = [(g % 4) as u8 + 4 * (g / 4 % 4) as u8 + DODGE * (g % 5 > 0) as u8 + INTO * (g % 3 > 0) as u8, 3 - (g % 2) as u8 + 4 * (g / 2 % 4) as u8 + DODGE + INTO * (g / 2 % 2) as u8];
         let aims = GAims::new(&blind, corner);
         let bold = rng.unit();
         while s.result.is_none() {
@@ -118,7 +118,7 @@ fn as_the_engine(map: &str) {
                 let raw: Vec<f32> = kinds.iter().map(|k| out[f * OUT + 1 + k] - (kinds.iter().filter(|o| *o == k).count() as f32).ln()).collect();
                 let top = raw.iter().copied().fold(f32::MIN, f32::max);
                 let mut raw: Vec<f32> = raw.iter().map(|v| (v - top).exp()).collect();
-                if let Some(out) = if corner[f] & DODGE != 0 { ways_out(&e, &s, f) } else { None } {
+                if let Some(out) = if corner[f] & DODGE != 0 { ways_past(&e, &s, f, corner[f] & INTO != 0) } else { None } {
                     let saved: f32 = lists[f].iter().zip(&raw).filter(|(t, _)| out[feet(t)]).map(|(_, v)| v).sum();
                     if saved > 1e-6 * raw.iter().sum::<f32>() {
                         raw.iter_mut().zip(&lists[f]).filter(|(_, t)| !out[feet(t)]).for_each(|(v, _)| *v = 0.0);
