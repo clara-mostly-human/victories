@@ -23,6 +23,11 @@
 //! and what it takes on the tick; and the search's hp of the other less that of the one. Then for every move the search of the first looked at: the move, its
 //! share of the lines, the search's hp, what it leaves open as said and as it was, the hp of danger and what surely hits it in the air.
 //!
+//! --blind: for the turns out of sight the hp that shots from out of sight take by the picture where we really stood in each of the next five turns, and what shots fired
+//! out of our sight really took by going too late out of their way in it: game and side, turn, turns since last seen, how far apart they really are, for how long it stays so, and five times both.
+//! A line R for each side: the hp of such shots that it could still have got out of the way of. With --aims also a line M for each shot fired out of our sight: game and side, turn, turns since last seen, the hp it took, after how many turns, how far apart, the
+//! number of its aim among all from there, and for each of these how much it meets where they think we are, where they would if they knew, how likely `unseen` has it
+//! and a star if it hits us where we really stood.
 //! With --claims nothing is searched: for the turns really made out of sight (--who NAME: as in --price) what `unseen_open` says their way on costs, what it brings at the pads and
 //! what the turn itself costs, the same three for the turn it likes best, then hp lost to hits and to the zone in the next 3, 5 and 8 turns of the real game.
 //!
@@ -33,13 +38,17 @@
 use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use victris_engine::events::{visible_events, Event};
+use victris_engine::geom::{chebyshev, P};
 use victris_engine::movemap::GOS;
 use victris_engine::observe::View;
 use victris_engine::replay::{parse_replay, Replay};
+use victris_engine::rules::AttackKind;
 use victris_engine::searcher::go_name;
 use victris_engine::seek::Plan;
+use victris_engine::setupbook::{waits, weapons};
 use victris_engine::state::State;
 use victris_engine::stayout::go_of;
 use victris_engine::turn::RawTurn;
@@ -273,6 +282,70 @@ fn claims(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Pl
     Some(format!("{}\t{}\t{}\n", gone(made), gone(least), came.join("\t")))
 }
 
+/// A shot fired out of our sight: in which turn, from where and which way, the hp it took and after how many turns.
+struct Blind {
+    id: u32,
+    turn: usize,
+    from: P,
+    dir: P,
+    took: i32,
+    flew: usize,
+}
+
+/// The lines of `--blind` for the turns out of sight of a game, `every` so many: what the picture says shots from out of sight take where we really stood in each of the
+/// next five turns, and what shots fired out of our sight really took.
+fn blind(r: &Replay, boards: &[State], i: usize, open: &[usize], every: usize, id: &str, pb: &Playbook, aims: bool) -> String {
+    let (mut s, mut events, mut shots) = (boards[0], Vec::new(), Vec::<Blind>::new());
+    for (k, t) in r.ticks.iter().enumerate().take(boards.len() - 1) {
+        r.engine.step_events(&mut s, &t.turns, &mut events);
+        let hit = events.iter().find_map(|x| match x { Event::Hit { target, attack, damage, .. } if *target as usize == i + 1 && matches!(r.engine.rules.attacks[*attack as usize].kind, AttackKind::Projectile { .. }) => Some(*damage), _ => None });
+        for x in &events {
+            match x {
+                Event::ProjectileSpawn { projectile, owner, pos, target, .. } if *owner as usize == 2 - i && open[k] > 0 => {
+                    shots.push(Blind { id: *projectile, turn: k, from: *pos, dir: [target[0] - pos[0], target[1] - pos[1]], took: 0, flew: 0 });
+                }
+                Event::ProjectileEnd { projectile, reason: "hit", .. } if s.fighters[i].hp < boards[k].fighters[i].hp => {
+                    shots.iter_mut().filter(|x| x.id == *projectile).for_each(|x| (x.took, x.flew) = (hit.unwrap_or(0), k - x.turn));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut t = Tracker::for_engine(r.engine.clone(), i, r.seed);
+    (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (pb.track_shot_origin, pb.track_heard_shot, pb.track_unseen, pb.track_healing);
+    t.dark = marshal::dark::begin(pb, &r.engine);
+    let (guns, Some(d)) = (weapons(&r.engine), t.dark.as_ref()) else { return String::new() };
+    let stood = |k: usize| -> Vec<(P, [u8; 3])> { boards[k + 1..].iter().take(5).map(|b| (b.fighters[i].pos, waits(b, i, &guns).0[..3].try_into().unwrap())).collect() };
+    // (a hit counts in the turn from which on it could not be helped: that is what the picture gives the price of)
+    let (mut took, mut rest) = (vec![0; boards.len() + 5], 0);
+    for x in shots.iter().filter(|x| x.took > 0) {
+        *d.t.too_late(x.from, x.dir, &stood(x.turn)).map_or(&mut rest, |j| &mut took[x.turn + j]) += x.took;
+    }
+    let mut out = format!("R\t{id}-{i}\t{rest}\n");
+    let (mut now, mut since) = (Now { s: boards[0], t, prev: None, events: Vec::new() }, 0);
+    for k in 0..boards.len() - 1 {
+        since = if open[k] > 0 { since + 1 } else { 0 };
+        now.told(i);
+        if since > 0 && (since - 1) % every == 0 {
+            let stood = stood(k);
+            if let Some(says) = now.t.dark.as_ref().and_then(|d| d.blind_on(&stood)) {
+                let both: Vec<String> = says.iter().enumerate().map(|(j, hp)| format!("{hp:.3}\t{}", took[k + j])).collect();
+                let apart = chebyshev(boards[k].fighters[0].pos, boards[k].fighters[1].pos);
+                out += &format!("{id}-{i}\t{k}\t{since}\t{apart}\t{}\t{}\n", open[k], both.join("\t"));
+                let d = now.t.dark.as_ref().unwrap();
+                for x in shots.iter().filter(|x| aims && x.turn == k) {
+                    if let Some((found, all)) = d.their_aims(x.from, x.dir, &stood) {
+                        let all: Vec<String> = all.iter().map(|(m, on)| format!("{:.5}/{:.4}/{:.4}{}", m[0], m[1], m[2], if *on { "*" } else { "" })).collect();
+                        out += &format!("M\t{id}-{i}\t{k}\t{since}\t{}\t{}\t{apart}\t{found}\t{}\n", x.took, x.flew, all.join(" "));
+                    }
+                }
+            }
+        }
+        now.step(r, i, &r.ticks[k].turns);
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |name: &str, or: usize| args.iter().position(|a| a == name).map_or(or, |i| args[i + 1].parse().unwrap());
@@ -285,6 +358,7 @@ fn main() {
     let prices = args.iter().any(|a| a == "--price");
     let sight = args.iter().any(|a| a == "--seen");
     let said = args.iter().any(|a| a == "--claims");
+    let [shot, aims] = ["--blind", "--aims"].map(|x| args.iter().any(|a| a == x));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().take(games).map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
         let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
         sides.into_iter().map(move |i| (f[0].to_string(), i))
@@ -312,6 +386,10 @@ fn main() {
                 let mut open = vec![0usize; boards.len() + 1];
                 for k in (0..boards.len()).rev() {
                     open[k] = if hidden(&r, &boards[k], i) { open[k + 1] + 1 } else { 0 };
+                }
+                if shot {
+                    print!("{}", blind(&r, &boards, i, &open, every, id, &books[0].1, aims));
+                    continue;
                 }
                 let mut out = String::new();
                 for (name, pb) in &books {

@@ -31,16 +31,19 @@ const PAST: usize = 48;
 /// Ticks of flight looked at: what a shot meets later than that is not counted.
 pub const FLIGHT: usize = 4;
 
-/// How they shoot at someone out of sight: the share of the turns with the gun ready in which they do, and how much likelier
-/// they take an aim that meets more (`e` to the power of `KEEN` times its share of the best one's chance), all but a part
-/// `ANY` that goes anywhere. Counted from songbird's shots (`bin/unseen`).
+/// How often songbird shoots at someone out of sight: the share of the turns with the gun ready in which it does (`bin/unseen`).
 pub const FIRES: f32 = 0.6;
 /// Songbird does in that many, our own bots in 0.075. So it is learned in the game: what is taken for likely before anything is
 /// known, and how many shots that counts for.
 const FIRES_FIRST: f32 = 0.3;
 const FIRST_COUNTS: f32 = 1.0;
-const KEEN: f32 = 3.5;
-const ANY: f32 = 0.2;
+/// Which aim it takes: how much each meets as a share of the best one, to this power, which grows by the second number for every `e` times the best one meets
+/// more than a tenth; all but a part `ANY` that goes anywhere. In a part `KNOWS` of its shots it goes by where we really were before the turn, not by its picture
+/// of us. Counted from 6,000 of its shots each on columns and pillars, half of the games to fit and half to test: a shot of its is on us 0.09 times on pillars,
+/// said 0.06, and 0.08 on columns, said 0.08 (`hidbot --aims`).
+const KEEN: (f32, f32) = (1.24, 0.19);
+const ANY: f32 = 0.06;
+const KNOWS: f32 = 0.18;
 /// A tile they are on less likely than this is left out.
 const LEAST: f32 = 0.0003;
 /// The turns in which a shot of theirs is reckoned with, and the ticks our own moves are planned for.
@@ -87,11 +90,14 @@ struct Shot {
     chance: f32,
 }
 
-/// Where they are after each of the next ticks, and where they think we are.
-pub type Next = [Vec<Guess>; 2];
+/// Where they are after each of the next ticks, where they think we are, and where they would if they knew where we are now.
+pub type Next = [Vec<Guess>; 3];
 
 /// Numbers by tick, set of waits and tile: how likely someone is there then with one of these waits.
 type Sums = Vec<f32>;
+
+/// The same for where they think we are and where they would if they knew, one after the other as in `Next`.
+type Both = [Sums; 2];
 
 /// What stays the same for a map.
 pub struct Tables<'a> {
@@ -236,6 +242,18 @@ impl<'a> Tables<'a> {
         Aim { dir, hits: self.dodge.late_by_tick(from, dir, &self.dodge.aimed(from, dir), &self.seen_from, FLIGHT).0 }
     }
 
+    /// The tick of its flight from which on a shot from here can't be got out of the way of any more by someone who doesn't see it coming before, and who stands so
+    /// after each of the ticks (place, and what step and dash wait for and how long it is held, as in `setupbook::Waits`). None: it can.
+    pub fn too_late(&self, from: P, dir: P, stood: &[(P, [u8; 3])]) -> Option<usize> {
+        let on = |h: &Late| stood.get(h.tick as usize).is_some_and(|(p, w)| self.m.place(self.m.tile_at(*p)) == h.tile as usize && h.waits >> self.like(*w) & 1 != 0);
+        self.aim(from, dir).hits.iter().filter(|h| on(h)).map(|h| h.tick as usize).min()
+    }
+
+    /// The wait on the list most like this one.
+    fn like(&self, [held, step, dash]: [u8; 3]) -> usize {
+        self.near((step as i32).min(1), dash as i32, held > 0)
+    }
+
     /// As `meets`, with whoever is hit or has seen the shot taken out before the rest moves on.
     pub fn meets_once(&self, from: P, dir: P, g: &Guess, at: usize, tick: i32, pads: &[i32]) -> f32 {
         let (hits, seen) = self.dodge.late_by_tick(from, dir, &self.dodge.aimed(from, dir), &self.seen_from, FLIGHT);
@@ -288,6 +306,27 @@ impl<'a> Tables<'a> {
             }
         }
         out
+    }
+
+    fn both(&self, next: &Next) -> Both {
+        [self.sums(&next[1]), self.sums(&next[2])]
+    }
+
+    /// How likely each aim from this tile is the one of a shot they fire from there out of sight, by where they think we are from then on and where we are.
+    fn aimed(&self, from: usize, sums: [&[f32]; 2], share: &mut Vec<f32>) {
+        let aims = self.aims.of(from);
+        share.clear();
+        share.resize(aims.len(), ANY / aims.len() as f32);
+        for (sums, part) in sums.iter().zip([1.0 - KNOWS, KNOWS]) {
+            let meets: Vec<f32> = aims.clone().map(|a| self.aims.meets(a, sums)).collect();
+            let best = meets.iter().copied().fold(1e-6, f32::max);
+            let keen = (KEEN.0 + KEEN.1 * (best.max(1e-3) / 0.1).ln()).max(0.1);
+            // (most meet nothing: what is left of those keeps a tile from which no aim meets anything from being none)
+            let none = 1e-4f32.powf(keen);
+            let odds = |x: f32| if x > 0.0 { (x / best + 1e-4).powf(keen) } else { none };
+            let all: f32 = meets.iter().map(|x| odds(*x)).sum();
+            share.iter_mut().zip(&meets).for_each(|(s, x)| *s += (1.0 - ANY) * part * odds(*x) / all);
+        }
     }
 
     /// How likely a shot meets someone who is on these places after each tick of its flight.
@@ -571,7 +610,7 @@ pub struct Unseen<'a> {
     came: f32,
     could: f32,
     /// both over the next ticks, worked out when it is asked for
-    then: OnceLock<(Next, Sums)>,
+    then: OnceLock<(Next, Both)>,
     pub(crate) tick: i32,
     pub(crate) past: VecDeque<Tick>,
     shots: Vec<u32>,
@@ -717,10 +756,10 @@ impl<'a> Unseen<'a> {
     }
 
     /// `next` and what of us it puts where a shot hits.
-    fn then(&self) -> &(Next, Sums) {
+    fn then(&self) -> &(Next, Both) {
         self.then.get_or_init(|| {
             let next = self.next();
-            let sums = self.t.sums(&next[1]);
+            let sums = self.t.both(&next);
             (next, sums)
         })
     }
@@ -728,7 +767,10 @@ impl<'a> Unseen<'a> {
     /// Where they are after each of the next ticks, as far as we know, and where they think we are.
     pub fn next(&self) -> Next {
         let now = self.past.back().unwrap();
-        [self.t.ahead(&self.them, now.at, &now.known), self.t.ahead(&self.us, self.likeliest(), &now.known)]
+        let us = |g: &Guess| self.t.ahead(g, self.likeliest(), &now.known);
+        let known = self.nearly().map(|(pos, wait)| us(&self.t.at(pos, wait)));
+        let thought = us(&self.us);
+        [self.t.ahead(&self.them, now.at, &now.known), thought.clone(), known.unwrap_or(thought)]
     }
 
     /// How likely they are on each tile with each wait after turn `k` from now (0: the one to come).
@@ -748,6 +790,31 @@ impl<'a> Unseen<'a> {
         let mut danger = self.danger(next, sums);
         danger.iter_mut().flatten().for_each(|h| *h *= hp);
         Some(danger)
+    }
+
+    /// The same where our feet really stood, turn by turn from the one to come: the place, and what step and dash wait for and how long we are held (`setupbook::Waits`).
+    pub fn blind_on(&self, stood: &[(P, [u8; 3])]) -> Option<Vec<f32>> {
+        let (t, by) = (self.t, self.blind_by_turn()?);
+        let at = |p: P, w: [u8; 3]| t.m.place(t.m.tile_at(p)) * t.w + t.like(w);
+        Some(stood.iter().zip(&by).map(|((p, w), hp)| hp[at(*p, *w)]).collect())
+    }
+
+    /// Every aim they have for a shot they fire in this turn from here: how much it meets where they think we are and where they would if they knew, how likely
+    /// `aimed` has it, and whether it hits us where we really stood, turn by turn as in `blind_on`; and the place of the one in this direction, or of one that hits
+    /// all it does. None: it hits nobody.
+    pub fn their_aims(&self, from: P, dir: P, stood: &[(P, [u8; 3])]) -> Option<(usize, Vec<([f32; 3], bool)>)> {
+        let (t, sums) = (self.t, &self.then().1);
+        let one = t.aims.sets.len() * t.n;
+        let b = t.m.place(t.m.tile_at(from));
+        let parts = |h: u32| (h as usize / one, t.aims.sets[h as usize % one / t.n], h as usize % t.n);
+        let at: Vec<(usize, usize)> = stood.iter().map(|(p, w)| (t.m.place(t.m.tile_at(*p)), t.like(*w))).collect();
+        let on_us = |a: usize| t.aims.hits(a).iter().map(|h| parts(*h)).any(|(k, waits, tile)| at.get(k).is_some_and(|x| x.0 == tile && waits >> x.1 & 1 != 0));
+        let real = t.aim(from, dir).hits;
+        let does = |a: usize, h: &Late| t.aims.hits(a).iter().map(|g| parts(*g)).any(|(k, waits, tile)| k == h.tick as usize && tile == h.tile as usize && h.waits & !waits == 0);
+        let found = t.aims.of(b).position(|a| real.iter().all(|h| does(a, h))).filter(|_| !real.is_empty())?;
+        let mut share = Vec::new();
+        t.aimed(b, [&sums[0], &sums[1]], &mut share);
+        Some((found, t.aims.of(b).zip(share).map(|(a, s)| ([t.aims.meets(a, &sums[0]), t.aims.meets(a, &sums[1]), s], on_us(a))).collect()))
     }
 
     /// The hp one of their shots takes, times how much oftener they hit than said (`REAL`).
@@ -824,22 +891,15 @@ impl<'a> Unseen<'a> {
         }
     }
 
-    /// The shots they fire in this turn from now, how likely each is, times `by`.
-    fn fire(&self, next: &Next, sums: &Sums, turn: usize, ready: f32, mut shot: impl FnMut(usize, f32)) -> f32 {
-        let t = self.t;
-        let one = t.aims.sets.len() * t.n;
-        let mut keen = Vec::new();
+    /// The shots they fire in this turn from now and how likely each is, if their gun is ready with the chance `ready`; how often they fire in all with it ready.
+    fn fire(&self, next: &Next, sums: &Both, turn: usize, ready: f32, mut shot: impl FnMut(usize, f32)) -> f32 {
+        let one = self.t.aims.sets.len() * self.t.n;
+        let sums = [&sums[0][turn * one..], &sums[1][turn * one..]];
+        let mut share = Vec::new();
         let from = self.from(&next[0][turn].0);
         for (b, p) in from.iter().enumerate().filter(|x| *x.1 > LEAST) {
-            let aims = t.aims.of(b);
-            keen.clear();
-            keen.extend(aims.clone().map(|a| t.aims.meets(a, &sums[turn * one..])));
-            let best = keen.iter().copied().fold(1e-6, f32::max);
-            keen.iter_mut().for_each(|c| *c = (KEEN * *c / best).exp());
-            let all: f32 = keen.iter().sum();
-            for (a, k) in aims.clone().zip(&keen) {
-                shot(a, p * ready * ((1.0 - ANY) * k / all + ANY / keen.len() as f32));
-            }
+            self.t.aimed(b, sums, &mut share);
+            self.t.aims.of(b).zip(&share).for_each(|(a, x)| shot(a, p * ready * x));
         }
         from.iter().sum()
     }
@@ -852,7 +912,7 @@ impl<'a> Unseen<'a> {
 
     /// By our place and wait after each of the next ticks: how many of their shots from out of sight hit there on average, those
     /// that may be in the air already with them.
-    fn danger(&self, next: &Next, sums: &Sums) -> Vec<Vec<f32>> {
+    fn danger(&self, next: &Next, sums: &Both) -> Vec<Vec<f32>> {
         let t = self.t;
         let one = t.aims.sets.len() * t.n;
         let mut hits = vec![0.0f32; PLAN * one];
@@ -882,7 +942,7 @@ impl<'a> Unseen<'a> {
     /// By our move: how many of their shots from out of sight hit us on average, in this turn's tick and in all of the next
     /// ones if we then go where the fewest do. None: we can't make it now.
     pub fn risk(&self, next: &Next, me: (P, usize)) -> [Option<(f32, f32)>; GOS] {
-        let (danger, least) = self.safest(next, &self.t.sums(&next[1]));
+        let (danger, least) = self.safest(next, &self.t.both(next));
         let (t, a) = (self.t, self.t.m.place(self.t.m.tile_at(me.0)));
         std::array::from_fn(|g| {
             let to = t.to[g][a] as usize * t.w + t.m.may(t.m.tiles[a], me.1, g)?;
@@ -950,7 +1010,7 @@ impl<'a> Unseen<'a> {
     }
 
     /// The danger by tick and place, and by tick the least of it that is still to come from there.
-    fn safest(&self, next: &Next, sums: &Sums) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    fn safest(&self, next: &Next, sums: &Both) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let t = self.t;
         let danger = self.danger(next, sums);
         let mut least = vec![vec![0.0f32; t.n * t.w]; PLAN + 1];
@@ -967,7 +1027,7 @@ impl<'a> Unseen<'a> {
 
     /// The way of least danger, tick by tick: places and waits.
     pub fn way(&self, next: &Next, me: (P, usize)) -> Vec<(usize, usize)> {
-        let (danger, least) = self.safest(next, &self.t.sums(&next[1]));
+        let (danger, least) = self.safest(next, &self.t.both(next));
         let mut at = self.t.m.place(self.t.m.tile_at(me.0)) * self.t.w + me.1;
         (0..PLAN).map(|k| {
             at = self.goes(at).map(|x| x.1).min_by(|a, b| (danger[k][*a] + least[k + 1][*a]).total_cmp(&(danger[k][*b] + least[k + 1][*b]))).unwrap();
