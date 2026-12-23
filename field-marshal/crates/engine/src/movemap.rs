@@ -22,6 +22,8 @@
 
 #[path = "dangers.rs"]
 pub mod dangers;
+#[path = "facts.rs"]
+pub mod facts;
 #[path = "races.rs"]
 pub mod races;
 
@@ -94,7 +96,7 @@ fn kind(go: usize) -> usize {
 }
 
 /// How long a fighter still waits, in ticks: 0 = now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Wait {
     pub step: i32,
     pub dash: i32,
@@ -118,6 +120,7 @@ struct Clash {
     b2: u16,
 }
 
+#[derive(Clone)]
 pub struct MoveMap {
     w: usize,
     h: usize,
@@ -132,6 +135,8 @@ pub struct MoveMap {
     pub mirrors: Vec<Mirror>,
     /// the floor tiles we are looked at from: one of each set of mirror images
     pub homes: Vec<u16>,
+    /// by tile, the place of a home in `homes`
+    home_nr: Vec<u16>,
     /// per floor tile, its home and the mirror that takes it there
     home_of: Vec<(u16, Mirror)>,
     /// where a move leads with nobody in the way, by tile and go; a blocked step is no move
@@ -195,9 +200,11 @@ impl MoveMap {
         }
         let home_of: Vec<(u16, Mirror)> =
             tiles.iter().map(|t| mirrors.iter().map(|m| (flip(w, h, *t as usize, *m) as u16, *m)).min_by_key(|x| x.0).unwrap()).collect();
-        let homes = tiles.iter().zip(&home_of).filter(|(t, h)| **t == h.0).map(|(t, _)| *t).collect();
+        let homes: Vec<u16> = tiles.iter().zip(&home_of).filter(|(t, h)| **t == h.0).map(|(t, _)| *t).collect();
+        let mut home_nr = vec![u16::MAX; w * h];
+        homes.iter().enumerate().for_each(|(i, t)| home_nr[*t as usize] = i as u16);
         let (waits, next) = learn_waits(e);
-        let mut m = MoveMap { w, h, waits, next, floor, tiles, place, mirrors, homes, home_of, solo: Vec::new(), runs: Vec::new(), steps: Vec::new(), clashes: Vec::new() };
+        let mut m = MoveMap { w, h, waits, next, floor, tiles, place, mirrors, homes, home_nr, home_of, solo: Vec::new(), runs: Vec::new(), steps: Vec::new(), clashes: Vec::new() };
         m.learn_moves(e);
         m
     }
@@ -273,7 +280,7 @@ impl MoveMap {
         let (home, m) = self.home_of[self.place[a as usize] as usize];
         let f = |t: u16| flip(self.w, self.h, t as usize, m) as u16;
         let (hb, hga, hgb) = (f(b), flip_go(ga, m), flip_go(gb, m));
-        let hi = self.homes.binary_search(&home).unwrap();
+        let hi = self.home_nr[home as usize] as usize;
         match self.clashes[(hi * GOS + hga) * GOS + hgb].iter().find(|c| c.b == hb) {
             Some(c) => (f(c.a2), f(c.b2)),
             None => {
@@ -529,6 +536,13 @@ impl MoveMap {
     /// - "we can force it": `now` = the goal, `within` = None, `then` = the tick before's answer.
     /// - "we can make sure of staying out": `now` = None, `within` = everywhere outside.
     pub fn back(&self, now: Option<&Layer>, within: Option<&Layer>, then: &Layer) -> Layer {
+        self.back_by(now, within, |_, _, _| None, then)
+    }
+
+    /// As `back`, where a turn can decide it: `done` says for one of our homes (by its place in `homes`), our
+    /// go and theirs from which of their tiles it is ours as the turn is over, whatever `then` says, and from which it
+    /// is not.
+    fn back_by<'a>(&self, now: Option<&Layer>, within: Option<&Layer>, done: impl Fn(usize, usize, usize) -> Option<&'a [Board; 2]> + Sync, then: &Layer) -> Layer {
         let n = self.waits.len();
         self.spread(parallel(self.homes.len(), |hi| {
             let a = self.homes[hi];
@@ -549,6 +563,9 @@ impl MoveMap {
                             let mut p = self.before(&then.boards[self.at(a2, wa2, wb2)], gb);
                             for c in &self.clashes[(hi * GOS + ga) * GOS + gb] {
                                 put(&mut p, c.b as usize, bit(&then.boards[self.at(c.a2, wa2, wb2)], c.b2 as usize));
+                            }
+                            if let Some([ours, not]) = done(hi, ga, gb) {
+                                (0..WORDS).for_each(|i| p[i] = p[i] & !not[i] | ours[i]);
                             }
                             for i in 0..WORDS {
                                 all[i] &= p[i];

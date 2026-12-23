@@ -18,6 +18,7 @@
 use serde_json::json;
 use victris_engine::events::Event;
 use victris_engine::geom::chebyshev;
+use victris_engine::map::PadKind;
 use victris_engine::movemap::wait_of;
 use victris_engine::observe::can_see;
 use victris_engine::replay::parse_replay;
@@ -43,6 +44,9 @@ struct Side {
     sure: Vec<[i64; 2]>,
     /// hp it lost to shots, frost, pushes, walls and the zone
     took: [i32; 5],
+    /// health pads and power-ups taken, and the hp it got from the first
+    pads: [i32; 2],
+    healed: i32,
     /// (--moves) of the other's replies to the go it played: all, those that leave it lost, and a guess
     risk: Vec<[u32; 3]>,
 }
@@ -113,6 +117,10 @@ fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], us
             };
             sides[who as usize - 1].took[kind] += lost;
             match ev {
+                Event::Pickup { fighter, kind, .. } => {
+                    let x = &mut sides[*fighter as usize - 1];
+                    x.pads[(*kind != PadKind::Health) as usize] += 1;
+                }
                 Event::WallSlam { target, damage, .. } => {
                     let v = *target as usize - 1;
                     let push: i32 = events.iter().map(|x| match x {
@@ -135,6 +143,16 @@ fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], us
                 }
                 _ => {}
             }
+        }
+        // (whatever it has beyond the hits of the tick came from a pad)
+        for v in 0..2 {
+            let lost: i32 = events.iter().map(|x| match x {
+                Event::Hit { target, damage, .. } | Event::WallSlam { target, damage, .. } if *target as usize == v + 1 => *damage,
+                Event::ZoneDamage { fighter, damage } if *fighter as usize == v + 1 => *damage,
+                Event::Collision { fighters, damage, .. } if fighters.contains(&(v as u8 + 1)) => *damage,
+                _ => 0,
+            }).sum();
+            sides[v].healed += (s.fighters[v].hp - hp[v] + lost).max(0) * events.iter().any(|x| matches!(x, Event::Pickup { fighter, kind: PadKind::Health, .. } if *fighter as usize == v + 1)) as i32;
         }
         if t.hash.as_ref().is_some_and(|h| s.result.is_some() && *h != e.state_hash(&s)) {
             return Err("ends differently in this engine".into());
@@ -162,7 +180,7 @@ fn main() {
                     Ok((sides, odd)) => {
                         let side = |x: &Side| {
                             let s = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
-                            json!({ "label": s(&x.label), "played": s(&x.played), "seen": s(&x.seen), "gap": x.gap, "push": x.push, "slams": x.slams, "took": x.took, "knocked": x.knocked, "sure": x.sure, "risk": x.risk })
+                            json!({ "label": s(&x.label), "played": s(&x.played), "seen": s(&x.seen), "gap": x.gap, "push": x.push, "slams": x.slams, "took": x.took, "pads": x.pads, "healed": x.healed, "knocked": x.knocked, "sure": x.sure, "risk": x.risk })
                         };
                         json!({ "id": f[0], "other": f[2], "us": side(&sides[us]), "them": side(&sides[1 - us]), "odd": odd })
                     }
