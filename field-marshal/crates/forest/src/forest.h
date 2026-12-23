@@ -17,8 +17,9 @@
 // grows is `W_AWAY` until then, and a line that comes there meanwhile is dropped: it is taken back wherever it counted.
 //
 // A tree lies in one stretch of the store, `FTree` says where. Its positions have numbers of their own from 0, the root's, on. Each
-// keeps the network's numbers for its two boards until its lists are made from them. The processor makes the root, reads it, adds
-// turns to it and moves a tree together, always while no wave that is out has the tree on its table.
+// keeps the network's numbers for its two boards. The turns of a list stand by their share, and most positions never have more than
+// the first few of them tried: a second line makes room for the first `ACT_STEP` alone, and the line that finds all of those tried asks
+// for the rest (`L_WIDE`; it is taken back, and comes again). The processor makes the root, with whole lists, reads it, adds turns to it and moves a tree together, always while no wave that is out has the tree on its table.
 
 #define TAIL 80          /* positions a line goes by, at most */
 #define KIDS 4           /* places in a bucket of the table of children: 64 bytes */
@@ -33,10 +34,10 @@ struct FNode {
     float v;            // the network's value for fighter 0
     uint len;           // fighter 0's length | fighter 1's << 16; 0 until there are lists
     uint parent, pair;  // pair: fighter 0's turn << 16 | fighter 1's
-    uint at[2];         // where its lists are, in `ACT_STEP`s, 0: it has none
+    uint at[2];         // where the first `ACT_STEP` turns of its lists are, in `ACT_STEP`s, 0: it has none
     uint state;         // W_READY, 1 to 3 how the game ended, W_AWAY
     uint grown;         // its place among the positions + 1, 0: it has none
-    uint spare[2];
+    uint more[2];       // where the others are; 0: they are not there
 };
 #define W_READY 0
 #define W_AWAY 4
@@ -55,11 +56,11 @@ struct FPlace { uint slot, stop; };            // a tree of the wave, and the li
 struct FStep { uint node, x, y; float est; };  // x, y: the turns taken there, by their place in the tree's lists
 struct FLine {
     uint slot, state;
-    uint node, pair;    // the position before the new one, and the turns that lead there
+    uint node, pair;    // the position before the new one, and the turns that lead there (L_WIDE: the position, and whose lists: 1, 2 or both)
     uint len, leaf, id; // steps; its new position's place in the wave + 1, 0 none; and its number in the tree
     float v;
 };
-enum { L_NONE = 0, L_NEW = 1, L_GROW = 2, L_VALUE = 3, L_STOP = 4 };
+enum { L_NONE = 0, L_NEW = 1, L_GROW = 2, L_VALUE = 3, L_STOP = 4, L_WIDE = 5 };
 
 struct FBoard { uint a, b, now, row; };        // a board the network was asked about: its name, the wave that wrote it, where its numbers are
 #define FRESH_ROW 0x40000000u
@@ -154,6 +155,9 @@ inline float worth_of(float x) { return tanh(x); }
 inline float whole(float v) { return floor(v * 4096.0f + 0.5f) * (1.0f / 4096.0f); }
 inline float mean_of(uint n, float w, float v) { return whole((v + w) / (float)(1 + n)); }
 
+// Where turn `i` of fighter `x`'s list at a position is.
+inline uint act_at(device const FNode& d, uint x, uint i) { return (i < ACT_STEP ? d.at[x] : d.more[x] - 1) * ACT_STEP + i; }
+
 // ---------------------------------------------------------------- down the tree
 
 // The child that the pair of turns leads to, + 1; 0: there is none, and `hole` is a place for it.
@@ -236,21 +240,27 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
                 state = L_VALUE;
                 break;
             }
-            device const uint4 *a = (device const uint4*)(t.acts + at0 * ACT_STEP), *b = (device const uint4*)(t.acts + at1 * ACT_STEP);
+            device const uint4* a = (device const uint4*)t.acts;
+            h2 = from_one(h2);
             uint len0 = h0.w & 0xffff, len1 = h0.w >> 16, x = 0, y = 0;
+            // (`near`, `far`: where the list would begin if all of it were with its first turns, or with the others)
+            uint near0 = at0 * ACT_STEP, near1 = at1 * ACT_STEP, far0 = (h2.z - 1) * ACT_STEP, far1 = (h2.w - 1) * ACT_STEP;
+            uint wide = (h2.z == 0 && len0 > ACT_STEP ? 1u : 0u) | (h2.w == 0 && len1 > ACT_STEP ? 2u : 0u);
+            if (wide & 1) len0 = ACT_STEP;
+            if (wide & 2) len1 = ACT_STEP;
             float c_root = w.A->c * sqrt((float)max(n, 1u)), un0 = own - w.A->fpu, un1 = -own - w.A->fpu, top0 = -1e30f, top1 = -1e30f;
             bool on0 = true, on1 = true;
             for (uint from = 0; on0 || on1; from += 32) {
                 vu e = lane + vu(from), new0 = vu(0u), new1 = vu(0u);
                 vf u0 = vf(-1e30f), u1 = vf(-1e30f);
                 LANES(e < vu(len0)) {
-                    uint4 q = a[AT(e)];
+                    uint4 q = a[(AT(e) < ACT_STEP ? near0 : far0) + AT(e)];
                     float k = (float)q.z;
                     AT(u0) = (q.z != 0 ? as_type<float>(q.w) / k : un0) + c_root * as_type<float>(q.y) / (1.0f + k);
                     AT(new0) = q.z == 0 ? 1 : 0;
                 }
                 LANES(e < vu(len1)) {
-                    uint4 q = b[AT(e)];
+                    uint4 q = a[(AT(e) < ACT_STEP ? near1 : far1) + AT(e)];
                     float k = (float)q.z;
                     AT(u1) = (q.z != 0 ? as_type<float>(q.w) / k : un1) + c_root * as_type<float>(q.y) / (1.0f + k);
                     AT(new1) = q.z == 0 ? 1 : 0;
@@ -265,26 +275,37 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
                     y = simd_min(select(vu(NONE), e, u1 == vf(m1)));
                 }
                 // (The turns stand by their share, but for the root's. So past one that was never tried none was, and none has more of a claim.)
-                on0 = from + 32 < len0 && (node == 0 || !lanes_any(new0 != vu(0u)));
-                on1 = from + 32 < len1 && (node == 0 || !lanes_any(new1 != vu(0u)));
+                bool all0 = !lanes_any(new0 != vu(0u)), all1 = !lanes_any(new1 != vu(0u));
+                on0 = from + 32 < len0 && (node == 0 || all0);
+                on1 = from + 32 < len1 && (node == 0 || all1);
+                if (!all0) wide &= ~1u;
+                if (!all1) wide &= ~2u;
             }
+            if (wide != 0) {
+                // all that are there were tried: the others have a claim now
+                state = h2.x == W_AWAY ? L_STOP : L_WIDE;
+                pair = wide;
+                if (state == L_WIDE) ONE_LANE t.nodes[node].state = W_AWAY;
+                break;
+            }
+            uint to0 = (x < ACT_STEP ? near0 : far0) + x, to1 = (y < ACT_STEP ? near1 : far1) + y;
             ONE_LANE {
                 FStep s;
                 s.node = node;
-                s.x = at0 * ACT_STEP + x;
-                s.y = at1 * ACT_STEP + y;
+                s.x = to0;
+                s.y = to1;
                 s.est = est;
                 tail[len] = s;
                 t.nodes[node].n = n + 1;
                 t.nodes[node].w = sum + est;
             }
             LANES(lane == vu(x & 31)) {
-                device GAct& q = t.acts[at0 * ACT_STEP + x];
+                device GAct& q = t.acts[to0];
                 q.n += 1;
                 q.w += est;
             }
             LANES(lane == vu(y & 31)) {
-                device GAct& q = t.acts[at1 * ACT_STEP + y];
+                device GAct& q = t.acts[to1];
                 q.n += 1;
                 q.w -= est;
             }
@@ -323,7 +344,7 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
                 d.at[0] = d.at[1] = 0;
                 d.state = W_AWAY;
                 d.grown = 0;
-                d.spare[0] = d.spare[1] = 0;
+                d.more[0] = d.more[1] = 0;
                 t.nodes[id] = d;
             }
             if (state == L_GROW) {
@@ -331,7 +352,8 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
                 T.grown += 1;
                 w.grow[aadd(&w.N->growing, 1)] = me;
             }
-            if (state == L_STOP) T.dropped += 1;
+            if (state == L_WIDE) w.grow[aadd(&w.N->growing, 1)] = me;
+            if (state == L_STOP || state == L_WIDE) T.dropped += 1;
             L.id = id;
             w.lines[me] = L;
         }
@@ -379,19 +401,36 @@ inline void f_next(thread const Forest& w) {
 
 // the turns `pair` of a position with lists
 inline void codes_of(thread const Grove& t, device const FNode& d, uint pair, thread uint* code) {
-    code[0] = t.acts[d.at[0] * ACT_STEP + (pair >> 16)].code;
-    code[1] = t.acts[d.at[1] * ACT_STEP + (pair & 0xffff)].code;
+    code[0] = t.acts[act_at(d, 0, pair >> 16)].code;
+    code[1] = t.acts[act_at(d, 1, pair & 0xffff)].code;
 }
 // a position where a second line comes gets a place of its own: the game is played on to it from the one before
 inline void f_grow(thread const Forest& w, thread const World& c, uint k) {
     if (k >= w.N->n_growing) return;
     device const FLine& L = w.lines[w.grow[k]];
+    if (L.state == L_WIDE) return;
     Grove t = grove(w, L.slot);
     device const FNode& d = t.nodes[L.node];
     device const FNode& b = t.nodes[d.parent];
     uint code[2];
     codes_of(t, b, d.pair, code);
     step(c, t.pos[b.grown - 1], t.pos[d.grown - 1], code[0], code[1]);
+}
+// Fighter `x`'s list at a position has `total` turns. Which of them get their room now (from `from` to before `to`), and how much of it.
+inline uint room_of(device const FLine& L, uint x, uint total, thread uint& from, thread uint& to) {
+    bool more = L.state == L_WIDE;
+    from = more ? ACT_STEP : 0;
+    to = more ? ((L.pair >> x & 1) != 0 ? total : 0) : min(total, (uint)ACT_STEP);
+    return to > from ? (to - from + ACT_STEP - 1) / ACT_STEP : 0;
+}
+// ... and that they are there: `at` is what `room_of` got, and where turn `from` is.
+inline void lists_at(device FNode& d, device const FLine& L, uint x, uint total, uint at) {
+    if (L.state == L_WIDE) {
+        if ((L.pair >> x & 1) != 0) d.more[x] = at;
+        return;
+    }
+    d.at[x] = at;
+    ((device ushort*)&d.len)[x] = (ushort)total;
 }
 // The turns are played: a line's new position is the first that comes after the one that just got its lists, or the one its turns lead to.
 inline void f_leaf(thread const Forest& w, thread const World& c, uint k) {
@@ -479,6 +518,10 @@ inline void f_back(thread const Forest& w, device const float* out, uint me) {
     if (state == L_NONE) return;
     Grove t = grove(w, L.slot);
     float v = L.v;
+    if (state == L_WIDE) {
+        t.nodes[L.node].state = W_READY;
+        state = L_STOP;
+    }
     if (L.leaf != 0) {
         uint k = 2 * (L.leaf - 1);
         if (w.leaf_row[k] != NONE) {

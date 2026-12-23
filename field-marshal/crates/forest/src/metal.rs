@@ -45,11 +45,6 @@ pub fn half(v: f32) -> u16 {
     let m = (a / (2.0f32).powi(e) * 1024.0).round_ties_even() as i32;
     sign | (((e + 15) << 10) + m - 1024) as u16
 }
-/// A half float as a float.
-fn whole(h: u16) -> f32 {
-    let (sign, e, m) = (if h >> 15 != 0 { -1.0 } else { 1.0 }, (h >> 10 & 31) as i32, (h & 1023) as f32);
-    sign * match e { 0 => m * 2f32.powi(-24), 31 => f32::INFINITY, _ => (1024.0 + m) * 2f32.powi(e - 25) }
-}
 /// A network's weights as the kernels read them: all in one buffer, the biases in another; the score and the kinds of turn side by side.
 fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
     let (l, h1, h2, w) = (net.layout(), net.h1, net.h2, &net.w);
@@ -122,7 +117,7 @@ impl Chip for Line {
     }
     fn busy(&self) -> f64 { unsafe { fm_worked(self.q) } }
     fn count(&self) -> FCount { unsafe { std::ptr::read_volatile(self.count) } }
-    fn told(&self, place: usize, n: usize) -> Vec<f32> { (0..n * OUT).map(|i| whole(unsafe { *self.places[place].answers.1.add(i) })).collect() }
+    fn told(&self, place: usize, n: usize) -> Vec<f32> { unsafe { numbers(self.places[place].answers.1 as *const u8, 2, 0, n * OUT) }.collect() }
     fn time(&mut self, asks: &[FAsk], load: &Load) -> Vec<f64> {
         self.load(0, load);
         let s = self.steps(asks);

@@ -26,21 +26,22 @@ kernel void w_lists(TABLES, FOREST, uint g [[threadgroup_position_in_grid]], uin
     THIS;
     if (g / 2 >= count->n_growing) return;
     device const FLine& L = w.lines[w.grow[g / 2]];
-    uint x = g & 1, node = L.node;
+    uint x = g & 1, node = L.node, from, to;
+    if (L.state == L_WIDE && (L.pair >> x & 1) == 0) return;
     Grove t = grove(w, L.slot);
     device FNode& d = t.nodes[node];
     device const GPos& s = t.pos[d.grown - 1];
     float4 z = float4(((device const packed_half4*)(t.rows + (size_t)(2 * node + x) * OUT + 1))[way_of(m)]);
     GF f = s.f[x], o = s.f[1 - x];
     uint total = listed(c, s, f, o, (int)x, w.told[L.slot].aim, z, ask.even, m, codes, part);
-    uint from = 0;
-    if (simd_is_first()) from = aadd(&t.T->acts, (total + ACT_STEP - 1) / ACT_STEP);
-    from = simd_broadcast_first(from);
-    for (uint i = m; i < total; i += 32) new_act(t.acts[from * ACT_STEP + place_of(pool, total, i)], codes[i], part[i]);
-    if (simd_is_first()) {
-        d.at[x] = from;
-        ((device ushort*)&d.len)[x] = (ushort)total;
+    uint room = room_of(L, x, total, from, to), at = 0;
+    if (simd_is_first()) at = aadd(&t.T->acts, room);
+    at = simd_broadcast_first(at);
+    for (uint i = m; i < total; i += 32) {
+        uint place = place_of(pool, total, i);
+        if (place >= from && place < to) new_act(t.acts[at * ACT_STEP + place - from], codes[i], part[i]);
     }
+    if (simd_is_first()) lists_at(d, L, x, total, at);
 }
 kernel void w_leaf(TABLES, FOREST, NETIN, uint i [[thread_position_in_grid]]) {
     WORLD;

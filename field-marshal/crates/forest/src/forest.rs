@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use victris_engine::pvnet::{PvNet, CLASSES};
-use victris_engine::pvsearch::{Act, Aim, Ground, Planted};
+use victris_engine::pvsearch::{Act, Aim, Ground, Planted, Stepped};
 
 pub const LINES_MOST: usize = 8192;
 pub const UNIT: usize = 256;
@@ -27,7 +27,7 @@ const AWAY: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FNode { pub n: u32, pub w: f32, pub v: f32, pub len: u32, pub parent: u32, pub pair: u32, pub at: [u32; 2], pub state: u32, pub grown: u32, pub spare: [u32; 2] }
+pub struct FNode { pub n: u32, pub w: f32, pub v: f32, pub len: u32, pub parent: u32, pub pair: u32, pub at: [u32; 2], pub state: u32, pub grown: u32, pub more: [u32; 2] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FTree { pub base: u32, pub pos_at: u32, pub acts_at: u32, pub kids_at: u32, pub rows_at: u32, pub buckets: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub nodes: u32, pub grown: u32, pub acts: u32, pub full: u32, pub dropped: u32, pub steps: u32, pub spare: u32, pub aim: GAims }
@@ -152,7 +152,7 @@ struct Inbox { new: Mutex<Post>, more: Condvar }
 #[derive(Default)]
 pub struct Did { pub waves: AtomicU64, pub lines: AtomicU64, pub hands: AtomicU64, pub trees: AtomicU64, pub read: AtomicU64, pub had: AtomicU64, pub idle: AtomicU64, pub busy: AtomicU64, pub bad: AtomicU64, pub steps: Mutex<(u64, Vec<f64>)> }
 
-pub struct Forest { pub how: How, pub tables: Tables, shared: Shared, row: usize, room: Mutex<Room>, inbox: Vec<Arc<Inbox>>, pub did: Vec<Arc<Did>>, pub broke: Arc<AtomicBool>, pub full: AtomicU64, pub dropped: AtomicU64, pub steps: AtomicU64, threads: Mutex<Vec<std::thread::JoinHandle<()>>> }
+pub struct Forest { pub how: How, pub tables: Tables, shared: Shared, row: usize, room: Mutex<Room>, inbox: Vec<Arc<Inbox>>, pub did: Vec<Arc<Did>>, pub broke: Arc<AtomicBool>, pub full: AtomicU64, pub dropped: AtomicU64, pub steps: AtomicU64, fill: [AtomicU64; 7], threads: Mutex<Vec<std::thread::JoinHandle<()>>> }
 
 impl Forest {
     /// `row`: bytes of a board's numbers. `chips`: one a stream.
@@ -169,7 +169,7 @@ impl Forest {
             let ask = FAsk { c, fpu, even, share: how.share, ring: how.ring as u32, known_mask: how.ring as u32 - 1, ..FAsk::default() };
             threads.push(std::thread::Builder::new().name(format!("forest {i}")).spawn(move || run(how, ask, shared, chip, &box_, &d, &b)).unwrap());
         }
-        Arc::new(Forest { how, tables, shared, row, room: Mutex::new(Room { free: BTreeMap::from([(0, units)]), slots: (0..how.trees as u32).rev().collect(), left: units, least: units }), inbox, did, broke, full: AtomicU64::new(0), dropped: AtomicU64::new(0), steps: AtomicU64::new(0), threads: Mutex::new(threads) })
+        Arc::new(Forest { how, tables, shared, row, room: Mutex::new(Room { free: BTreeMap::from([(0, units)]), slots: (0..how.trees as u32).rev().collect(), left: units, least: units }), inbox, did, broke, full: AtomicU64::new(0), dropped: AtomicU64::new(0), steps: AtomicU64::new(0), fill: Default::default(), threads: Mutex::new(threads) })
     }
     /// Bytes of the store in use now, and the most there ever were.
     pub fn used(&self) -> [usize; 2] {
@@ -182,9 +182,11 @@ impl Forest {
         let now = [sum(&|d| &d.lines), sum(&|d| &d.waves), sum(&|d| &d.trees), sum(&|d| &d.read), sum(&|d| &d.had), sum(&|d| &d.busy), sum(&|d| &d.idle)];
         let d: Vec<f64> = now.iter().zip(&*last).map(|(a, b)| (a - b) as f64).collect();
         *last = now;
-        let mut s = format!("{:.0} lines a second, {:.0} waves, {:.0} lines and {:.0} trees each, {:.2} boards read a line ({:.0}% known), chip busy {:.0}% (streams added up), streams without work {:.0}%; store {} MB, at most {}; full {}, bad {}, dropped {} of {} steps",
+        let f = |k: usize| self.fill[k].load(Ordering::Relaxed) as f64;
+        let (fill, room) = (|k: usize| 100.0 * f(k) / f(k + 1).max(1.0), |k: usize| f(k + 1) / f(6).max(1.0));
+        let mut s = format!("{:.0} lines a second, {:.0} waves, {:.0} lines and {:.0} trees each, {:.2} boards read a line ({:.0}% known), chip busy {:.0}% (streams added up), streams without work {:.0}%; store {} MB, at most {}; full {}, bad {}, dropped {} of {} steps; of a tree's room used {:.0}% of {:.0} positions, {:.0}% of {:.0} with lists, {:.0}% of {:.0} for the lists",
             d[0] / secs, d[1] / secs, d[0] / d[1].max(1.0), d[2] * self.how.waves as f64 / d[1].max(1.0), d[3] / d[0].max(1.0), 100.0 * d[4] / (d[3] + d[4]).max(1.0), d[5] / secs / 1e4, d[6] / secs / 1e4 / self.how.streams as f64,
-            self.used()[0] >> 20, self.used()[1] >> 20, self.full.load(Ordering::Relaxed), sum(&|d| &d.bad), self.dropped.load(Ordering::Relaxed), self.steps.load(Ordering::Relaxed));
+            self.used()[0] >> 20, self.used()[1] >> 20, self.full.load(Ordering::Relaxed), sum(&|d| &d.bad), self.dropped.load(Ordering::Relaxed), self.steps.load(Ordering::Relaxed), fill(0), room(0), fill(2), room(2), fill(4), room(4));
         for d in &self.did {
             let t = d.steps.lock().unwrap();
             if t.0 > 0 {
@@ -238,8 +240,9 @@ impl Forest {
 /// `f` for one thread's searches.
 struct Plot { f: Arc<Forest>, stream: usize }
 
-/// Room that lines need: up to three of five make a position's lists, and those of a position take 8 to 13 STEPs. A tree that needs more gets it (`Tree::here`).
-fn room_for(lines: usize) -> [usize; 3] { [lines + 64, lines * 3 / 5 + 64, lines * 6 + 8 * LISTS_ROOM] }
+/// Room that lines need: up to three of five make a position's lists. Those of a position begin with two STEPs, and few ever get the other
+/// 6 to 11. A tree that needs more gets it (`Tree::here`).
+fn room_for(lines: usize) -> [usize; 3] { [lines + 64, lines * 3 / 5 + 64, lines * 2 + 8 * LISTS_ROOM] }
 
 impl Ground for Plot {
     fn plant(&self, _net: &PvNet, root: &State, tiles: &[Aim; 2], corner: [u8; 2], v: f32, acts: [&[Act]; 2], lines: u32) -> Option<Box<dyn Planted>> {
@@ -249,7 +252,7 @@ impl Ground for Plot {
         let (slot, len, t) = self.f.make(nodes, grown, room + 1 + 2 * ROOT_LIST / STEP, GAims::new(tiles, corner));
         let mut tree = Tree { f: self.f.clone(), stream: self.stream, slot, len, t, here: Arc::new(AtomicBool::new(true)), stop: 0 };
         unsafe {
-            *tree.node(0) = FNode { v, parent: NONE, at: [1, 1 + (ROOT_LIST / STEP) as u32], grown: 1, ..FNode::default() };
+            *tree.node(0) = FNode { v, parent: NONE, at: [1, 1 + (ROOT_LIST / STEP) as u32], more: [2, 2 + (ROOT_LIST / STEP) as u32], grown: 1, ..FNode::default() };
             *tree.pos(0) = pos;
         }
         (tree.t.nodes, tree.t.grown, tree.t.acts) = (1, 1, 1 + 2 * (ROOT_LIST / STEP) as u32);
@@ -269,6 +272,21 @@ impl Ground for Plot {
         let rows = to.lock().unwrap();
         Some(rows.chunks_exact(OUT).map(|r| r[1..=CLASSES].try_into().unwrap()).collect())
     }
+}
+
+/// The turns of fighter `x`'s list that have their room at a position with lists.
+fn there(d: &FNode, x: usize) -> usize {
+    let l = (d.len >> (16 * x) & 0xffff) as usize;
+    if d.more[x] == 0 { l.min(STEP) } else { l }
+}
+/// A half float as a float.
+fn whole(h: u16) -> f32 {
+    let (sign, e, m) = (if h >> 15 != 0 { -1.0 } else { 1.0 }, (h >> 10 & 31) as i32, (h & 1023) as f32);
+    sign * match e { 0 => m * 2f32.powi(-24), 31 => f32::INFINITY, _ => (1024.0 + m) * 2f32.powi(e - 25) }
+}
+/// `n` of the network's numbers from the `from`th on, as this machine keeps them: `size` bytes for each.
+pub(crate) unsafe fn numbers(at: *const u8, size: usize, from: usize, n: usize) -> impl Iterator<Item = f32> {
+    (from..from + n).map(move |i| if size == 2 { whole(*(at as *const u16).add(i)) } else { *(at as *const f32).add(i) })
 }
 
 /// A tree in the store. `t` says where it is; what it holds is counted in the store's own copy.
@@ -306,7 +324,7 @@ impl Tree {
                 new_of[i] = nodes;
                 nodes += 1;
                 grown += (old[i].grown != 0) as usize;
-                if old[i].at[0] != 0 { acts += [old[i].len & 0xffff, old[i].len >> 16].map(|l| (l as usize).div_ceil(STEP)).iter().sum::<usize>(); }
+                if old[i].at[0] != 0 { acts += [0, 1].map(|x| there(&old[i], x).div_ceil(STEP)).iter().sum::<usize>(); }
             }
         }
         let [n, g, a] = room_for(lines);
@@ -325,14 +343,15 @@ impl Tree {
             }
             if d.at[0] != 0 {
                 for x in 0..2 {
-                    let l = (d.len >> (16 * x) & 0xffff) as usize;
-                    std::ptr::copy_nonoverlapping(self.acts(d.at[x]), to.acts(a), l);
+                    let l = there(&d, x);
+                    std::ptr::copy_nonoverlapping(self.acts(d.at[x]), to.acts(a), l.min(STEP));
+                    if l > STEP { std::ptr::copy_nonoverlapping(self.acts(d.more[x]), to.acts(a + 1), l - STEP); }
                     d.at[x] = a;
+                    d.more[x] = if l > STEP || id == 0 { a + 1 } else { 0 };
                     a += if id == 0 { ROOT_LIST / STEP } else { l.div_ceil(STEP) } as u32;
                 }
-            } else {
-                std::ptr::copy_nonoverlapping(self.rows(i), to.rows(id as usize), 2 * self.f.row);
             }
+            if d.more.contains(&0) { std::ptr::copy_nonoverlapping(self.rows(i), to.rows(id as usize), 2 * self.f.row); }
             if id == 0 { (d.parent, d.pair) = (NONE, 0) } else {
                 d.parent = new_of[d.parent as usize];
                 to.add_kid(d.parent, d.pair, id);
@@ -395,20 +414,32 @@ impl Planted for Tree {
         let all = unsafe { std::slice::from_raw_parts(self.node(0), self.t.nodes as usize) };
         all.iter().filter(|d| d.parent == 0).map(|d| (d.pair, d.n)).collect()
     }
-    fn step(&mut self, pair: u32, lines: u32) -> Option<(f32, u32, [Vec<Act>; 2])> {
+    fn step(&mut self, pair: u32, lines: u32) -> Option<Stepped> {
         unsafe {
             let all = std::slice::from_raw_parts(self.node(0), self.t.nodes as usize);
             let id = all.iter().position(|d| d.parent == 0 && d.pair == pair)?;
             if all[id].at[0] == 0 { return None; }
             self.f.dropped.fetch_add(self.t.dropped as u64, Ordering::Relaxed);
             self.f.steps.fetch_add(self.t.steps as u64, Ordering::Relaxed);
+            let t = &self.t;
+            for (a, v) in self.f.fill.iter().zip([t.nodes, t.max_nodes, t.grown, t.max_grown, t.acts, t.max_acts, 1]) { a.fetch_add(v as u64, Ordering::Relaxed); }
+            // (a list that has only its first turns yet: what the others are made from goes along)
+            let said = [0, 1].map(|x| {
+                let l = (all[id].len >> (16 * x) & 0xffff) as usize;
+                (there(&all[id], x) < l).then(|| {
+                    let mut to = [0.0; CLASSES];
+                    numbers(self.rows(id).add(x * self.f.row), self.f.row / OUT, 1, CLASSES).zip(&mut to).for_each(|(v, t)| *t = v);
+                    to
+                })
+            });
+            let have = [0, 1].map(|x| there(&all[id], x));
             let mut to = self.moved(id as u32, lines as usize);
             (to.t.steps, to.t.dropped) = (0, 0);
             to.store();
             *self = to;
             let d = *self.node(0);
-            let acts = [0, 1].map(|x| std::slice::from_raw_parts(self.acts(d.at[x]) as *const Act, (d.len >> (16 * x) & 0xffff) as usize).to_vec());
-            Some((d.v, d.n, acts))
+            let acts = [0, 1].map(|x| std::slice::from_raw_parts(self.acts(d.at[x]) as *const Act, have[x]).to_vec());
+            Some(Stepped { v: d.v, n: d.n, acts, said })
         }
     }
 }

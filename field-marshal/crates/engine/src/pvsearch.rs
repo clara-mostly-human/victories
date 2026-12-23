@@ -473,6 +473,8 @@ pub struct Search<'a> {
     led: u32,
     /// the tree, when it is not here (`Ground`), and the lines its root is to have: `nodes` has the root alone then
     far: Option<Box<dyn Planted>>,
+    /// where its attacks at a fighter out of sight aim
+    far_aim: Aims,
     goal: u32,
     /// the lines the next `iterate` will ask for, as far as is known: a tree that moves together on the `Ground` is given room for them
     pub ahead: u32,
@@ -535,6 +537,8 @@ pub struct Tree {
     nodes: Vec<Node>,
     index: Index,
     far: Option<Box<dyn Planted>>,
+    /// where its attacks at a fighter out of sight aim
+    far_aim: Aims,
 }
 
 /// Where the trees of many searches lie together and their lines are played, a few at a time in each: the graphics chip (crate
@@ -559,7 +563,15 @@ pub trait Planted {
     fn kids(&self) -> Vec<(u32, u32)>;
     /// The position after such a pair becomes the root, all that is not under it goes, and there is room for `lines` more. Its value
     /// for fighter 0, the lines through it and its turns; None (and the tree is no more): no line went on from there yet.
-    fn step(&mut self, pair: u32, lines: u32) -> Option<(f32, u32, [Vec<Act>; 2])>;
+    /// (Lists that come without their last turns have to be made whole with `relist` before the next `send`.)
+    fn step(&mut self, pair: u32, lines: u32) -> Option<Stepped>;
+}
+pub struct Stepped {
+    pub v: f32,
+    pub n: u32,
+    pub acts: [Vec<Act>; 2],
+    /// Of a list that has only its first turns, those with the largest shares: what the network says of the kinds of turn there.
+    pub said: [Option<[f32; crate::pvnet::CLASSES]>; 2],
 }
 
 thread_local! {
@@ -1140,7 +1152,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, goal: 0, ahead: 0, onward: Default::default(), hits: Default::default(), model: None, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: cfg.dodge }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), asked: 0, reads: reads_of(cfg.max_nodes, net), left: 0, asks: (0, [0; 2]), shared: Shared::default(), joined: [0; 5], pass: Default::default(), x: Default::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, far: None, far_aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], dodge: false }, goal: 0, ahead: 0, onward: Default::default(), hits: Default::default(), model: None, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1154,7 +1166,7 @@ impl<'a> Search<'a> {
     /// Takes the tree out, to keep while the search itself (which borrows the engine and the
     /// network) is dropped.
     pub fn into_tree(self) -> Tree {
-        Tree { nodes: self.nodes, index: self.index, far: self.far }
+        Tree { nodes: self.nodes, index: self.index, far: self.far, far_aim: self.far_aim }
     }
 
     /// Continues from a kept tree. Follow with `advance` or `advance_to` to move its root to
@@ -1163,6 +1175,7 @@ impl<'a> Search<'a> {
         self.nodes = tree.nodes;
         self.index = tree.index;
         self.far = tree.far;
+        self.far_aim = tree.far_aim;
         self.led = 0;
     }
 
@@ -1743,6 +1756,7 @@ impl<'a> Search<'a> {
             if self.far.is_none() {
                 return false;
             }
+            self.far_aim = self.aim;
         }
         LINES.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
         self.goal = self.visits() + count;
@@ -3237,10 +3251,17 @@ impl<'a> Search<'a> {
                 self.e.step(&mut s, &[nd.acts[0][(pair >> 16) as usize].turn(), nd.acts[1][(pair & 0xffff) as usize].turn()]);
                 s == *now
             });
-            let Some((v, n, acts)) = found.and_then(|k| far.step(k.0, self.ahead)) else {
+            let Some(Stepped { v, n, mut acts, said }) = found.and_then(|k| far.step(k.0, self.ahead)) else {
                 self.clear();
                 return found.is_some();
             };
+            for f in 0..2 {
+                let Some(said) = &said[f] else { continue };
+                let mut all = list_of(self.e, now, f, self.cfg.even, &self.far_aim, said, &mut self.buf);
+                all.retain(|a| !acts[f].iter().any(|b| b.code == a.code));
+                all.sort_by(|a, b| b.prior.total_cmp(&a.prior));
+                acts[f].append(&mut all);
+            }
             self.led = 0;
             self.nodes = vec![Node { acts, n, v, kids: Vec::new(), state: None, rest: None, known: None, w: 0.0, key: 0, ways: 1, read: 0 }];
             widen(&mut self.nodes[0].acts, self.cfg.even, self.cfg.even_root);

@@ -65,7 +65,8 @@ static World world(const Tables* t) { return World{t->R, t->walls, t->free, t->l
 static void f_lists(const Forest& w, const World& c, uint g) {
     if (g / 2 >= w.N->n_growing) return;
     const FLine& L = w.lines[w.grow[g / 2]];
-    uint x = g & 1, node = L.node;
+    uint x = g & 1, node = L.node, from, to;
+    if (L.state == L_WIDE && (L.pair >> x & 1) == 0) return;
     Grove t = grove(w, L.slot);
     FNode& d = t.nodes[node];
     const GPos& s = t.pos[d.grown - 1];
@@ -74,10 +75,9 @@ static void f_lists(const Forest& w, const World& c, uint g) {
     float prior[TURNS_MAX];
     int n = turns(c, s, (int)x, aim, code);
     shares(t.rows + (size_t)(2 * node + x) * OUT + 1, w.A->even, ways_out(c, s, (int)x, aim), n, code, prior);
-    uint at = aadd(&t.T->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
-    for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
-    d.at[x] = at;
-    ((ushort*)&d.len)[x] = (ushort)n;
+    uint at = aadd(&t.T->acts, room_of(L, x, (uint)n, from, to));
+    for (uint i = from; i < to; i++) new_act(t.acts[at * ACT_STEP + i - from], code[i], prior[i]);
+    lists_at(d, L, x, (uint)n, at);
 }
 
 template <class F> static void each(uint many, uint threads, F body) {
