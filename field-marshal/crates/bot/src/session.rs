@@ -129,6 +129,8 @@ struct Match {
     tracker: Option<Tracker>,
     last_turn: Option<(i32, RawTurn)>,
     think_us: Vec<u32>,
+    /// from when the last observation came in until our answer to it went out: its wait behind other frames, and our thinking
+    held: Option<std::time::Duration>,
     sims: u64,
     /// learned-search lines grown between ticks (pondering)
     pondered: u64,
@@ -140,7 +142,7 @@ struct Match {
     searched: u32,
     fresh_sum: u64,
     reused_sum: u64,
-    /// network time (charge minus think) of the last 10 turns, and turns whose think the
+    /// time on the way (what was charged less the time we held it) of the last 10 turns, and turns whose think the
     /// network cut
     recent_wire: std::collections::VecDeque<u32>,
     net_capped: u32,
@@ -353,8 +355,13 @@ impl Session {
         self.log(json!({ "t": kind, "detail": detail }));
     }
 
-    /// Handles one frame from the server.
-    pub fn handle(&mut self, text: &str) -> Vec<Out> {
+    /// The longest that a turn and its observation were on the way together, of the last ten turns, in ms.
+    pub fn worst_trip_ms(&self) -> Option<u32> {
+        self.cur.as_ref().and_then(|m| m.recent_wire.iter().copied().max())
+    }
+
+    /// Handles one frame from the server, which came in at `arrived`.
+    pub fn handle(&mut self, text: &str, arrived: Instant) -> Vec<Out> {
         let received = Instant::now();
         let msg: Value = match serde_json::from_str(text) {
             Ok(v) => v,
@@ -365,7 +372,7 @@ impl Session {
         };
         match msg.get("type").and_then(Value::as_str) {
             Some("hello") => self.on_hello(&msg),
-            Some("observation") => self.on_observation(&msg, received),
+            Some("observation") => self.on_observation(&msg, received, arrived),
             Some("end") => self.on_end(&msg),
             Some("error") => {
                 let code = msg.get("code").and_then(Value::as_str).unwrap_or("?").to_string();
@@ -508,6 +515,7 @@ impl Session {
                 tracker,
                 last_turn: None,
                 think_us: Vec::new(),
+                held: None,
                 sims: 0,
                 pondered: 0,
                 frames_behind: 0,
@@ -532,11 +540,12 @@ impl Session {
         vec![Out::Send(json!({ "type": "ready" }).to_string())]
     }
 
-    fn on_observation(&mut self, msg: &Value, received: Instant) -> Vec<Out> {
+    fn on_observation(&mut self, msg: &Value, received: Instant, arrived: Instant) -> Vec<Out> {
         let tick = msg.get("tick").and_then(Value::as_i64).unwrap_or(0) as i32;
         // The match is taken out while we work on it, so logging can borrow the session.
         let Some(mut m) = self.cur.take() else { return vec![Out::Send(json!({ "tick": tick }).to_string())] };
         let out = self.observe_in(&mut m, msg, tick, received);
+        m.held = Some(arrived.elapsed());
         self.cur = Some(m);
         out
     }
@@ -579,8 +588,8 @@ impl Session {
             if let Some(prev) = m.last_budget {
                 let charge = (prev - b).clamp(0, 60_000) as u32;
                 m.charges.push(charge);
-                if let Some(&think) = m.think_us.last() {
-                    m.recent_wire.push_back(charge.saturating_sub(think / 1000));
+                if let Some(held) = m.held {
+                    m.recent_wire.push_back(charge.saturating_sub(held.as_millis() as u32));
                     if m.recent_wire.len() > 10 {
                         m.recent_wire.pop_front();
                     }
