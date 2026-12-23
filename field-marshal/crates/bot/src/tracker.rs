@@ -576,6 +576,27 @@ impl Tracker {
                 self.belief = Some(s);
                 return Sync::Relaxed;
             }
+            // Or it came to a pad that we can't see, and got nothing: that one had been emptied before.
+            if let Some(pr) = self.engine.rules.pickups.as_ref() {
+                for (i, pad) in self.engine.map.pads.iter().enumerate() {
+                    if !relaxed.pads[i].available || view.pickups.iter().any(|p| p.id as usize == i + 1) {
+                        continue;
+                    }
+                    let left = view.enemy.as_ref().and_then(|x| x.power_ticks_left);
+                    let since = match (pad.kind, &pr.power, &pr.health) {
+                        // (it has the power-up from there, or from one like it)
+                        (victris_engine::map::PadKind::Power, Some(p), _) => p.respawn - left.map_or(p.respawn / 2, |l| p.duration - l),
+                        (victris_engine::map::PadKind::Health, _, Some(h)) => h.respawn / 2,
+                        _ => continue,
+                    };
+                    let mut s = relaxed;
+                    s.pads[i] = Pad { available: false, respawn_tick: view.tick + since };
+                    if let Some(s) = try_all(&s) {
+                        self.belief = Some(s);
+                        return Sync::Relaxed;
+                    }
+                }
+            }
             // Nothing fits. Record which parts of the closest prediction were wrong, then
             // take what the observation shows.
             let mut closest: Option<(usize, String, State)> = None;

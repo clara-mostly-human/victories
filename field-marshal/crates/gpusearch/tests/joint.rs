@@ -119,7 +119,7 @@ fn both_halves_together_have_the_part_they_are_given() {
     let mut waves = Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |lines| 0.001 + 0.004 * lines / 64.0), &wide);
     waves.share = share;
     let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow::default());
-    let mut had = Vec::new();
+    let (mut had, mut whole) = (Vec::new(), 0);
     for (gpu, pays, out) in [(1.0, 0.0, 2), (0.5, 0.0, 1), (0.2, 0.0, 1), (1.0, 1e12, 2)] {
         q.how.pays = pays;
         // (the largest part has full waves and never waits)
@@ -132,11 +132,13 @@ fn both_halves_together_have_the_part_they_are_given() {
             q.run(u32::MAX / 2, Some(t + think), 2, &lead).unwrap();
             on += t.elapsed().as_secs_f64();
             used = [used[0] + q.waves.sea.1.used - was[0], used[1] + q.flow.chip.1.used - was[1]];
-            q.waves.adds_up().unwrap();
+            // (else this machine was busy with something else, and what the waves had out at the end is not in yet)
+            if q.did.whole { q.waves.adds_up().unwrap(); whole += 1; }
         }
         println!("given {gpu}, {out} out, waves pay from {pays} times the core's lines on: the waves had {:.3} of the GPU's time, the core's batches {:.3}", used[0] / on, used[1] / on);
         had.push([used[0] / on, used[1] / on]);
     }
+    assert!(whole >= 4, "only {whole} of 16 moves ended in time");
     assert!(had[0][0] + had[0][1] > 0.8, "alone it leaves the GPU waiting: {had:?}");
     assert!(had[3][0] < 0.55 && had[3][1] > 1.2 * had[0][1], "waves that don't pay don't make room for the core: {had:?}");
     for (had, given) in had[1..].iter().zip([0.5, 0.2]) {

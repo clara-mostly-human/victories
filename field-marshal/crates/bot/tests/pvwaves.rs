@@ -60,7 +60,9 @@ fn whole_games_in_waves() {
     SILENT.store(false, Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let g = play(&Engine::shipped("columns-21"), 14, [&with, &with]);
-    assert!(g.mismatches == 0 && counts()[0] > after[0] + 20 && counts()[4] == after[4], "it was not used again after the silence");
+    let again = counts();
+    println!("after it: {} ticks, {} searches here, given up {} times", g.ticks, again[0] - after[0], again[4] - after[4]);
+    assert!(g.mismatches == 0 && again[0] > after[0] + 20 && again[4] == after[4], "it was not used again after the silence");
     pv_forget();
     assert_eq!(pv_kept(), (0, 0));
 }

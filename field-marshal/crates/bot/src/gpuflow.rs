@@ -438,7 +438,7 @@ impl Seat {
         }
         let tree = &mut self.store.tree;
         tree.sharing(clock.0);
-        let mut reused = 0;
+        let reused;
         if from.is_some_and(|old| kept && tree.advance_to(e, old, s, cfg)) {
             tree.aim(s, cfg);
             reused = tree.visits();
