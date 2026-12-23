@@ -6,6 +6,7 @@ use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::many::{pulls, Guess, Many};
+use victris_gpusearch::tops::TopsHow;
 use victris_gpusearch::Tables;
 
 fn net(map: &str) -> PvNet {
@@ -23,7 +24,7 @@ fn trees<'a>(e: &Engine, net: &'a PvNet, n: usize, apart: f32, early: bool) -> V
     }).collect()
 }
 type Root = [Vec<(RawTurn, u32, f32)>; 2];
-fn lines(r: &Root, x: usize, t: &RawTurn) -> (u32, f64) { r[x].iter().find(|a| a.0 == *t).map_or((0, 0.0), |a| (a.1, a.1 as f64 * a.2 as f64)) }
+fn lines_of(r: &Root, x: usize, t: &RawTurn) -> (u32, f64) { r[x].iter().find(|a| a.0 == *t).map_or((0, 0.0), |a| (a.1, a.1 as f64 * a.2 as f64)) }
 
 /// Some ticks of a game with the trees kept from one to the next, the wait for the next tick and lines for pairs of turns, beside single trees that do the same.
 #[test]
@@ -53,7 +54,7 @@ fn together_they_say_what_each_says_alone() {
                 assert_eq!(many.visits(), alone.iter_mut().map(|f| f.visits()).sum::<u32>());
                 for x in 0..2 {
                     for t in &r[x] {
-                        let sum = of.iter().map(|o| lines(o, x, &t.0)).fold((0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                        let sum = of.iter().map(|o| lines_of(o, x, &t.0)).fold((0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
                         assert_eq!(t.1, sum.0, "{map} tick {}", s.tick);
                         assert!((t.1 as f64 * t.2 as f64 - sum.1).abs() < 1e-3 * (1.0 + sum.0 as f64), "{map} tick {}: {t:?} {sum:?}", s.tick);
                     }
@@ -116,4 +117,61 @@ fn guesses_are_dealt_out() {
     many.plant_by(0, &s, &cfg, None).unwrap();
     many.run(300, None, 2, &Lead { e: &e, cfg: &cfg, root: &s, net: Some(&net) }).unwrap();
     assert_eq!(many.visits(), 300);
+}
+
+/// Trees that tell each other near the root: every line counts in all of them and none twice, in trees that go on from tick to tick, and the lines for pairs of turns too.
+#[test]
+fn told_of_each_other_they_all_say_the_same() {
+    let cfg = PvConfig { lead_at: 256, corner: [2; 2], ..PvConfig::default() };
+    for (map, n) in [("columns-21", 3), ("pillars-21", 4)] {
+        let (e, net) = (Engine::shipped(map), net(map));
+        let mut many = Many::new(trees(&e, &net, n, 0.1, false));
+        many.telling(Some(TopsHow { least: 32, ..TopsHow::default() }));
+        let mut s: State = e.new_match(5);
+        let mut old: Option<State> = None;
+        let (mut kept, mut places) = (0, 0);
+        let same = |many: &mut Many<Slow>, lines: u32, at: String| {
+            let r = many.root();
+            assert_eq!(many.visits(), lines, "{at}");
+            for (k, f) in many.trees.iter_mut().enumerate() {
+                let own = f.root();
+                for x in 0..2 {
+                    assert_eq!(own[x].iter().map(|t| t.1).sum::<u32>(), lines, "{at}: tree {k}");
+                    for t in &r[x] {
+                        let o = lines_of(&own, x, &t.0);
+                        assert!(o.0 == t.1 && (o.1 - t.1 as f64 * t.2 as f64).abs() < 1e-3 * (1.0 + t.1 as f64), "{at}: tree {k}, {t:?} and {o:?}");
+                    }
+                }
+            }
+            r
+        };
+        while s.tick < 24 {
+            let on = old.is_some_and(|o| many.advance_to(&e, &o, &s, &cfg));
+            if on { many.aim(&s, &cfg) } else { many.plant_by(0, &s, &cfg, None).unwrap() }
+            kept += on as u32;
+            let whole = many.trees.iter_mut().all(|f| f.visits() > 0);
+            let had = many.visits();
+            let did = many.run(1500, None, 2, &Lead { e: &e, cfg: &cfg, root: &s, net: Some(&net) }).unwrap();
+            assert_eq!(did, 1500);
+            let all = if whole || !on { had + did } else { many.visits() };
+            let r = same(&mut many, all, format!("{map} tick {}", s.tick));
+            places = places.max(many.trees[0].tops.as_ref().unwrap().places);
+            // the pairs of the two most searched turns of each have their part of the lines, and no more than those turns
+            let best = |x: usize| { let mut v: Vec<usize> = (0..r[x].len()).collect(); v.sort_by_key(|i| std::cmp::Reverse(r[x][*i].1)); v.truncate(2); v };
+            let pairs: Vec<(usize, usize)> = best(0).iter().flat_map(|i| best(1).into_iter().map(|j| (*i, j))).collect();
+            let was: Vec<_> = pairs.iter().map(|p| many.pair(p.0, p.1)).collect();
+            for (p, w) in pairs.iter().zip(&was) { assert!(w.1 <= r[0][p.0].1.min(r[1][p.1].1) + n as u32, "{map} tick {}: {w:?} for {:?} and {:?}", s.tick, r[0][p.0], r[1][p.1]); }
+            let more = many.fill_pairs(&pairs, 300, u32::MAX, None, 2).unwrap();
+            let now: Vec<_> = pairs.iter().map(|p| many.pair(p.0, p.1)).collect();
+            assert!(now.iter().all(|w| w.1 >= 300 && w.0.abs() <= 1.01), "{map} tick {}: {was:?} {now:?}", s.tick);
+            let gave: u32 = now.iter().zip(&was).map(|(a, b)| a.1 - b.1).sum();
+            assert!(gave.abs_diff(more) <= (n * pairs.len()) as u32, "{map} tick {}: {more} lines, {gave} came to the pairs", s.tick);
+            let turns = [0, 1].map(|x| r[x].iter().max_by_key(|t| t.1).unwrap().0);
+            assert_eq!(many.ponder(0, &turns[0], 100, None, 2).unwrap(), Some(100));
+            assert!(many.sound() && !many.lost());
+            old = Some(s);
+            e.step(&mut s, &turns);
+        }
+        assert!(kept > 15 && places > 10, "{map}: {kept} {places}");
+    }
 }
