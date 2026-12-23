@@ -9,7 +9,7 @@ use crate::movemap::dangers::Threat;
 use crate::geom::{chebyshev, P};
 use crate::movemap::{bit, GOS};
 use crate::openings::There;
-use crate::seek::SPENT;
+use crate::seek::{Plan, FADE, FIND, SPENT};
 use crate::setupbook::{Waits, ANY};
 use crate::setuppack::Pack;
 use crate::state::State;
@@ -31,8 +31,25 @@ pub struct Way {
     pub first: f32,
 }
 
-/// How our feet stand: place, step's wait, dash's wait, turns that we can't do anything.
-type Feet = (usize, i32, i32, i32);
+/// How we stand: place, step's wait, dash's wait, turns that we can't do anything, and which of the pads close by we have had on the way.
+type Feet = (usize, i32, i32, i32, usize);
+
+/// What a way is to bring beside keeping clear of all that: the pads, finding the other or looking out by the plan, and meeting it with the better dash. All in hp,
+/// as `seek` has them, a turn later worth `FADE` of it.
+struct Goals {
+    /// by turn from the one to come on and place: how likely the other is seen from there, and that times what the wait of its dash costs it then
+    found: Vec<Vec<[f32; 2]>>,
+    /// what finding it is worth by itself
+    find: f32,
+    /// the pads worth going to: place, turns until it is full, hp; and which of them our feet can reach in the turns looked at (by bit in `Feet`)
+    pads: Vec<(usize, usize, f32)>,
+    near: Vec<usize>,
+    /// by place, what looking out from there is worth
+    looks: Vec<f32>,
+    fades: Vec<f32>,
+    /// by turn, the zone a goal has to be in
+    within: Vec<i32>,
+}
 
 struct Ways<'a, 'b> {
     u: &'a Unseen<'b>,
@@ -47,18 +64,21 @@ struct Ways<'a, 'b> {
     radius: Vec<i32>,
     far: Vec<i32>,
     deep: usize,
-    /// by turn and feet, the price from there on once it is known
-    known: Vec<f32>,
+    goals: Option<Goals>,
+    /// by turn and feet, the price from there on once it is known: without the setups, which is the least it can be, and with them
+    known: [Vec<f32>; 2],
 }
 
-/// Step's waits (a slowed one is the longest) and dash's waits there are.
+/// Step's waits (a slowed one is the longest) and dash's waits there are, and the pads kept apart.
 const STEPS: usize = 4;
 const DASHES: usize = 12;
+const PADS: usize = 2;
 
 impl Unseen<'_> {
     /// The cheapest way after each of `turns` (as [`crate::openings::stands`] has them, None: we can't make it) for as many turns as the picture reaches, or until
-    /// all that is in the air is over. `theirs`: what their push and frost wait for now, as far as we know. `s`: for what is in the air.
-    pub fn ways(&self, packs: &[Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes) -> Option<Vec<Option<Way>>> {
+    /// all that is in the air is over. `theirs`: what their push and frost wait for now, as far as we know. `s`: for what is in the air. `goals`: with what a way brings
+    /// taken off its price, by the plan (`seek`).
+    pub fn ways(&self, packs: &[Pack], s: &State, me: usize, turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2], takes: Takes, goals: bool) -> Option<Vec<Option<Way>>> {
         let (t, m) = (self.t, self.t.m);
         let blind = self.blind_by_turn()?;
         let (air, slow) = t.facts.flying(&t.e, s, me);
@@ -66,16 +86,33 @@ impl Unseen<'_> {
         let there = (0..PLAN).map(|k| self.there(k, theirs)).collect();
         let radius = (0..deep as i32).map(|k| zone_radius_at(&t.e.rules, &t.e.map, self.tick + k - 1)).collect();
         let far = m.tiles.iter().map(|a| chebyshev(m.tile(*a), t.e.map.center)).collect();
-        let mut w = Ways { u: self, packs, takes, there, blind, air, slow, radius, far, deep, known: vec![f32::NAN; deep * t.n * STEPS * DASHES] };
+        let goals = if goals { Some(self.to_reach(deep)?) } else { None };
+        let sets = goals.as_ref().map_or(1, |_| 1 << PADS);
+        let known = [0, 1].map(|_| vec![f32::NAN; deep * t.n * STEPS * DASHES * sets]);
+        let mut w = Ways { u: self, packs, takes, there, blind, air, slow, radius, far, deep, goals, known };
         let from = m.place(m.tile_at(s.fighters[me].pos));
         Some(turns.iter().map(|x| {
             let (pos, stand) = (*x)?;
             let to = m.place(m.tile_at(pos));
             let [held, step, dash, ..] = stand.0.map(|w| w as i32);
-            let feet = (to, step, dash, held);
-            let dashed = to != from && held > 0;
-            Some(Way { all: w.hit(0, to, dashed) + w.from(0, feet, &stand), first: w.open(0, feet, &stand) })
+            let (gain, had) = w.gain(0, None, (to, step, dash, held, 0));
+            let feet = (to, step, dash, held, had);
+            let sure = w.hit(0, to, to != from && held > 0) - gain;
+            Some(Way { all: sure + w.from(0, feet, &stand), first: w.open(0, feet, &stand) })
         }).collect())
+    }
+
+    fn to_reach(&self, deep: usize) -> Option<Goals> {
+        let (t, at) = (self.t, self.nearly()?);
+        let plan = self.reasons()?.plan();
+        let pads: Vec<(usize, usize, f32)> = self.pad_goals().into_iter().filter(|p| p.2 > 0.0).collect();
+        let turns = |p: usize| t.facts.turns_to((t.m.tile_at(at.0), at.1), t.m.tile(t.m.tiles[pads[p].0])).max(pads[p].1);
+        let mut near: Vec<usize> = (0..pads.len()).filter(|p| turns(*p) <= deep).collect();
+        near.sort_by_key(|p| turns(*p));
+        near.truncate(PADS);
+        let looks = if plan == Plan::Explore { self.lookouts() } else { Vec::new() };
+        let within = (0..64).map(|k| zone_radius_at(&t.e.rules, &t.e.map, self.tick + k + 6)).collect();
+        Some(Goals { found: self.found(), find: if plan == Plan::Track { FIND } else { 0.0 }, pads, near, looks, fades: (0..64).map(|k| FADE.powi(k)).collect(), within })
     }
 }
 
@@ -86,17 +123,63 @@ impl Ways<'_, '_> {
         self.air.iter().filter(|a| !dashed && a.0.hits.get(k).is_some_and(|b| bit(b, tile))).map(|a| a.1).sum()
     }
 
+    /// What turn `k` brings that ends so, from place `before` (None: from where we are, out of its sight), and the pads had with it: a pad that is full by then, and
+    /// what of the places it can be comes into our sight.
+    fn gain(&self, k: usize, before: Option<usize>, (at, _, dash, _, had): Feet) -> (f32, usize) {
+        let Some(g) = &self.goals else { return (0.0, 0) };
+        let (mut sum, mut had) = (self.met(g, k, before.map_or(0.0, |b| g.found[k - 1][b][0]), at, dash), had);
+        for (b, p) in g.near.iter().enumerate() {
+            let (place, full, hp) = g.pads[*p];
+            if place == at && full <= k + 1 && had >> b & 1 == 0 {
+                (sum, had) = (sum + hp * g.fades[k + 1], had | 1 << b);
+            }
+        }
+        (sum, had)
+    }
+
+    /// What it brings to come into its sight in turn `k` on this place, `before` of it seen the turn before already.
+    fn met(&self, g: &Goals, k: usize, before: f32, at: usize, dash: i32) -> f32 {
+        let [seen, costs] = g.found[k.min(g.found.len() - 1)][at];
+        if seen <= before { 0.0 } else { (seen - before) * g.fades[k + 1] * (g.find + costs / seen - SPENT[dash.clamp(0, 12) as usize]) }
+    }
+
+    /// What is still to come of the goals from standing so after the last turn looked at.
+    fn left(&self, (at, step, dash, held, had): Feet) -> f32 {
+        let Some(g) = &self.goals else { return 0.0 };
+        let (t, last) = (self.u.t, self.deep - 1);
+        // (as `Unseen::plans`: it comes into sight where we stay, or if that is worth more where we go; a dash is only worth its wait)
+        let (mut stays, mut before) = (0.0, g.found[last][at][0]);
+        for k in self.deep..g.found.len() {
+            stays += self.met(g, k, before, at, (dash - (k - last) as i32).max(0));
+            before = before.max(g.found[k][at][0]);
+        }
+        let then = (t.m.tiles[at], t.near(step.min(1), if held > 0 { dash } else { 12 }, held > 0));
+        let turns = |a: usize| last + 1 + t.facts.turns_to(then, t.m.tile(t.m.tiles[a]));
+        let open = |a: usize, k: usize| k < 64 && self.far[a] <= g.within[k];
+        let goes = (0..t.n).filter(|a| g.find > 0.0 && g.found[g.found.len() - 1][*a][0] > g.found[last][at][0]).filter_map(|a| {
+            let k = turns(a);
+            open(a, k).then(|| self.met(g, (k - 1).min(62), g.found[last][at][0], a, dash - (k - 1 - last) as i32))
+        }).fold(stays, f32::max);
+        let had: u32 = g.near.iter().enumerate().filter(|x| had >> x.0 & 1 != 0).map(|x| 1 << x.1).sum();
+        let round = g.pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, (a, full, hp))| {
+            let k = turns(*a).max(*full);
+            if open(*a, k) { hp * g.fades[k] + self.u.round(&g.pads, had | 1 << p, p, k, &g.fades, &open) } else { 0.0 }
+        });
+        let look = g.looks.iter().enumerate().map(|(a, hp)| (a, hp, turns(a))).filter(|x| open(x.0, x.2)).map(|(_, hp, k)| hp * g.fades[k]);
+        goes + round.chain(look).fold(0.0, f32::max)
+    }
+
     /// The price without the setups of standing so after turn `k`.
-    fn bare(&self, k: usize, (at, step, dash, held): Feet) -> f32 {
-        let t = self.u.t;
+    fn bare(&self, k: usize, feet: Feet) -> f32 {
+        let (t, (at, step, dash, held, _)) = (self.u.t, feet);
         let wait = t.near(step.min(1), dash, held > 0);
-        // (after the last turn what the zone takes from there on at the least)
-        let zone = if k + 1 == self.deep { t.zone_from(self.u.tick + k as i32, at, wait) } else if self.far[at] > self.radius[k] { t.e.rules.zone.damage_base as f32 } else { 0.0 };
+        // (after the last turn what the zone takes from there on at the least, and what is left of the goals)
+        let zone = if k + 1 == self.deep { t.zone_from(self.u.tick + k as i32, at, wait) - self.left(feet) } else if self.far[at] > self.radius[k] { t.e.rules.zone.damage_base as f32 } else { 0.0 };
         zone + self.blind.get(k).map_or(0.0, |b| b[at * t.w + wait])
     }
 
     /// What it opens to stand so after turn `k`. `stand`: how we stood after the first one.
-    fn open(&self, k: usize, (at, step, dash, held): Feet, stand: &(Waits, i32)) -> f32 {
+    fn open(&self, k: usize, (at, step, dash, held, _): Feet, stand: &(Waits, i32)) -> f32 {
         let left = |w: u8| w.saturating_sub(k as u8);
         let mine = ([held.min(ANY as i32 - 1) as u8, step as u8, dash as u8, left(stand.0[3]), left(stand.0[4]), left(stand.0[5])], (stand.1 - k as i32).max(0));
         // (where they are is worked out for `PLAN` turns: from then on as after the last)
@@ -104,31 +187,51 @@ impl Ways<'_, '_> {
         self.takes.seen * seen + if step > 1 { self.takes.slowed } else { self.takes.hidden } * hidden
     }
 
+    fn place(&self, k: usize, (at, step, dash, _, had): Feet) -> usize {
+        let sets = self.goals.as_ref().map_or(1, |_| 1 << PADS);
+        (((k * self.u.t.n + at) * STEPS + step.min(STEPS as i32 - 1) as usize) * DASHES + dash.min(DASHES as i32 - 1) as usize) * sets + had
+    }
+
+    /// Every turn on from standing so after turn `k - 1`: what it surely costs or brings by itself, and how we stand then.
+    fn goes(&self, k: usize, (at, step, dash, held, had): Feet) -> Vec<(f32, Feet)> {
+        let (t, slowed) = (self.u.t, self.slow.slows.get(k).is_some_and(|b| bit(b, self.u.t.m.tiles[at] as usize)));
+        (0..GOS).filter_map(|g| {
+            let kind = (g > 0) as usize + (g > 8) as usize;
+            let to = t.to[g][at] as usize;
+            if g > 0 && to == at {
+                return None;
+            }
+            let (step, dash, held) = t.dodge.waited((step, dash, held), kind, slowed)?;
+            let (gain, had) = self.gain(k, Some(at), (to, step, dash, held, had));
+            let dashes = if kind == 2 && self.goals.is_none() { DASH } else { 0.0 };
+            Some((self.hit(k, to, kind == 2) + dashes - gain, (to, step, dash, held, had)))
+        }).collect()
+    }
+
+    /// The least the way on from standing so after turn `k` can cost, that turn's price with it: as if nothing was open.
+    fn least(&mut self, k: usize, feet: Feet) -> f32 {
+        let place = self.place(k, feet);
+        if self.known[0][place].is_nan() {
+            let on = if k + 1 == self.deep { Vec::new() } else { self.goes(k + 1, feet) };
+            let best = on.into_iter().map(|(sure, feet)| sure + self.least(k + 1, feet)).reduce(f32::min).unwrap_or(0.0);
+            self.known[0][place] = self.bare(k, feet) + best;
+        }
+        self.known[0][place]
+    }
+
     /// The price of the cheapest way on from standing so after turn `k`, that turn's with it.
     fn from(&mut self, k: usize, feet: Feet, stand: &(Waits, i32)) -> f32 {
-        let (at, step, dash, held) = feet;
-        let place = ((k * self.u.t.n + at) * STEPS + step.min(STEPS as i32 - 1) as usize) * DASHES + dash.min(DASHES as i32 - 1) as usize;
-        if !self.known[place].is_nan() {
-            return self.known[place];
+        let place = self.place(k, feet);
+        if !self.known[1][place].is_nan() {
+            return self.known[1][place];
         }
         let mut price = self.bare(k, feet) + self.open(k, feet, stand);
         if k + 1 < self.deep {
-            let (t, slowed) = (self.u.t, self.slow.slows.get(k + 1).is_some_and(|b| bit(b, self.u.t.m.tiles[at] as usize)));
-            let mut on: Vec<(f32, f32, Feet)> = (0..GOS).filter_map(|g| {
-                let kind = (g > 0) as usize + (g > 8) as usize;
-                let to = t.to[g][at] as usize;
-                if g > 0 && to == at {
-                    return None;
-                }
-                let (step, dash, held) = t.dodge.waited((step, dash, held), kind, slowed)?;
-                let feet = (to, step, dash, held);
-                let sure = self.hit(k + 1, to, kind == 2) + if kind == 2 { DASH } else { 0.0 };
-                Some((sure + self.bare(k + 1, feet), sure, feet))
-            }).collect();
+            let mut on: Vec<(f32, f32, Feet)> = self.goes(k + 1, feet).into_iter().map(|(sure, feet)| (sure + self.least(k + 1, feet), sure, feet)).collect();
             on.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut best = f32::MAX;
             for (least, sure, feet) in on {
-                // (nothing costs less than 0: the setups of the rest needn't be looked at)
+                // (setups only add to it: the rest needn't be looked at)
                 if least >= best {
                     break;
                 }
@@ -136,12 +239,13 @@ impl Ways<'_, '_> {
             }
             price += best;
         }
-        self.known[place] = price;
+        self.known[1][place] = price;
         price
     }
 }
 
-/// What a dash later on costs beside where it ends: being without it at the next time in sight, which comes in the ticks it takes in about half of them.
+/// What a dash later on costs beside where it ends, where that is not counted with the goals: being without it at the next time in sight, which comes in the ticks
+/// it takes in about half of them.
 const DASH: f32 = SPENT[11] / 2.0;
 
 #[cfg(test)]
@@ -168,7 +272,7 @@ mod tests {
             u.fires = 0.0;
             let turns: Vec<_> = (0..GOS).map(turn_of).collect();
             let after = stands(&e, t.m, s, 0, &turns);
-            (u.ways(&[], s, 0, &after, [0, 0], none).unwrap(), after)
+            (u.ways(&[], s, 0, &after, [0, 0], none, false).unwrap(), after)
         };
         let mut late = 0;
         for (k, tile) in t.m.tiles.iter().enumerate().step_by(11) {
@@ -205,7 +309,7 @@ mod tests {
         u.fires = 0.0;
         let turns: Vec<_> = (0..GOS).map(turn_of).collect();
         let after = stands(&e, t.m, &s, 0, &turns);
-        let ways = u.ways(&[], &s, 0, &after, [0, 0], none).unwrap();
+        let ways = u.ways(&[], &s, 0, &after, [0, 0], none, false).unwrap();
         // (with the dash ready: now for nothing beside the dash itself, later for what a dash costs)
         assert_eq!(ways[0].unwrap().all, DASH);
         assert!((9..GOS).any(|g| ways[g].is_some_and(|w| w.all == 0.0)));

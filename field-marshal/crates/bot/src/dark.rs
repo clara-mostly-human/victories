@@ -6,6 +6,8 @@
 //!   shots from out of sight, frost and the zone, and it is the better one with all else we know of it, that one is played (`closed`). On 120 songbird games our hidden moves left it 35 hp of such setups a game, it takes
 //!   nearly all it sees (22 hp lost for one of 19), and 1.02 hp was really open for each hp said, over all 204,000 moves there were
 //!   (`bin/hidopen`). Changing a move where it is 1 hp less makes that 19 hp, with 5 other moves a game.
+//! - `unseen_goals`: with `unseen_open`, what a way brings comes off its price: the pads, finding the other or looking out by the plan, and meeting it with the
+//!   better dash (`victris_engine::seek` has them move by move, `victris_engine::route` over whole ways).
 //! - `seen_open`: the same folder, for turns in sight, a switch of its own (`seen_closed`): where the search only wants to step or stand, another step is made if
 //!   it is `SEEN_OPEN` hp less open to these setups and gives nothing up in the exact solver's next 3 turns. On 185 songbird games such a step cost our bots
 //!   3.1 hp in the next 8 turns on pillars (2.4 to 3.7), 1.4 on columns.
@@ -212,13 +214,13 @@ fn hidden_takes(step: i32) -> f32 {
 }
 
 /// The cheapest way on over the next turns after each of these turns, with what the way costs (`Unseen::ways`). None: no lists.
-pub fn ways(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Option<Vec<Option<Way>>> {
+pub fn ways(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn], goals: bool) -> Option<Vec<Option<Way>>> {
     let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
     let packs = setups(&t.engine.map.name)?.get()?;
     let [_, push, frost] = weapons(&t.engine);
     let after = stands(&t.engine, d.t.m, s, t.me, turns);
     let takes = Takes { seen: TAKES, hidden: TAKES_HIDDEN, slowed: TAKES_SLOWED };
-    d.ways(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), takes)
+    d.ways(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), takes, goals)
 }
 
 /// Hp of the best setup that is on for the other on a board. (For checks.)
@@ -254,16 +256,18 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
             _ => {}
         }
     }
-    let ways = ways(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>())?;
-    let map = t.dark.as_ref()?.pads_and_zone()?;
+    let ways = ways(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>(), pb.unseen_goals)?;
+    // (with the goals the pads are in the ways)
+    let map = if pb.unseen_goals { None } else { Some(t.dark.as_ref()?.pads_and_zone()?) };
     let all: f32 = turns.iter().map(|x| x.1).sum();
     let worth: Vec<Option<(f32, f32)>> = most.iter().zip(ways).map(|(i, way)| {
-        let (way, [pads, _]) = (way?.all, map[go_of(&turns[*i].0)]?);
+        let (way, pads) = (way?.all, if let Some(m) = &map { m[go_of(&turns[*i].0)]?[0] } else { 0.0 });
         // (hardly looked at: its result counts as no better than that of the one we had)
         let found = if turns[*i].1 < KNOWN * all { turns[*i].2.min(turns[most[0]].2) } else { turns[*i].2 };
         Some((way, SEARCH * found + pads - way))
     }).collect();
-    less_open(&worth).map(|k| most[k])
+    // (a turn nearer to a goal is worth less than a hp: following the plan through moves this much better won 1.8 hp in 20 ticks a hidden stretch)
+    less_open(&worth, if pb.unseen_goals { COUNTS } else { OPEN }).map(|k| most[k])
 }
 
 /// So many hp less open are a reason for another step in sight, and what of it comes on average (3.1 hp lost in the next 8 turns for a step 5.7 more open).
@@ -333,10 +337,10 @@ pub fn seen_closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, u32
     may.into_iter().find(|i| gives(go_of(&turns[*i].0)).is_some_and(|x| x <= had + FREE))
 }
 
-/// Of turns with what each leaves open and what it is worth with that: the best one that leaves `OPEN` less than the first, if it is better.
-fn less_open(turns: &[Option<(f32, f32)>]) -> Option<usize> {
+/// Of turns with what each leaves open and what it is worth with that: the best one that leaves `by` less than the first, if it is better.
+fn less_open(turns: &[Option<(f32, f32)>], by: f32) -> Option<usize> {
     let (left, worth) = (*turns.first()?)?;
-    let good = turns.iter().enumerate().filter_map(|(k, x)| x.map(|x| (k, x))).filter(|(_, x)| x.0 + OPEN <= left && x.1 > worth);
+    let good = turns.iter().enumerate().filter_map(|(k, x)| x.map(|x| (k, x))).filter(|(_, x)| x.0 + by <= left && x.1 > worth);
     good.max_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|x| x.0)
 }
 
@@ -374,12 +378,12 @@ mod tests {
     #[test]
     fn a_turn_that_leaves_less_open() {
         // (the third is safer still, but far worse by all the rest)
-        assert_eq!(less_open(&[Some((6.0, -6.0)), Some((1.0, -1.5)), Some((0.0, -9.0))]), Some(1));
+        assert_eq!(less_open(&[Some((6.0, -6.0)), Some((1.0, -1.5)), Some((0.0, -9.0))], OPEN), Some(1));
         // less than a hp
-        assert_eq!(less_open(&[Some((1.9, -1.9)), Some((1.0, 0.0))]), None);
+        assert_eq!(less_open(&[Some((1.9, -1.9)), Some((1.0, 0.0))], OPEN), None);
         // nothing better, or no move
-        assert_eq!(less_open(&[Some((6.0, -6.0)), Some((1.0, -13.0)), None]), None);
-        assert_eq!(less_open(&[None, Some((1.0, 0.0))]), None);
+        assert_eq!(less_open(&[Some((6.0, -6.0)), Some((1.0, -13.0)), None], OPEN), None);
+        assert_eq!(less_open(&[None, Some((1.0, 0.0))], OPEN), None);
     }
 
     #[test]

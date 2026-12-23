@@ -464,6 +464,9 @@ pub struct Playbook {
     /// (`crate::dark`) A folder with the setups lists (MAP-12hp.pack, MAP-5hp.pack): on turns out of the other's sight a move is changed where another one
     /// leaves the other at least a hp less of these setups. Works alone, whatever the others are. "": off.
     pub unseen_open: String,
+    /// (`crate::dark`) With `unseen_open`: the ways are priced with what they bring too, the pads, finding the other or looking out by the plan (`seek`), and
+    /// meeting it with the better dash.
+    pub unseen_goals: bool,
     /// (`crate::dark`) The same folder, for turns in sight: a step of the search's own is changed where another one is `SEEN_OPEN` hp less open to the setups on
     /// those lists and gives nothing up. A switch of its own. "": off.
     pub seen_open: String,
@@ -845,6 +848,7 @@ impl Default for Playbook {
             unseen_seek: 0.0,
             unseen_still: String::new(),
             unseen_open: String::new(),
+            unseen_goals: false,
             seen_open: String::new(),
             unseen_fire: 0.0,
             plan_ticks: 3,
@@ -1271,6 +1275,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_open").and_then(Value::as_str) {
             p.unseen_open = x.to_string();
+        }
+        if let Some(x) = v.get("unseen_goals").and_then(Value::as_bool) {
+            p.unseen_goals = x;
         }
         if let Some(x) = v.get("seen_open").and_then(Value::as_str) {
             p.seen_open = x.to_string();

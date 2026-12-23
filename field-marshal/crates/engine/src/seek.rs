@@ -21,9 +21,9 @@ use crate::stillworth::Worth;
 use crate::unseen::Unseen;
 
 /// What a goal a turn further away is worth.
-const FADE: f32 = 0.95;
+pub(crate) const FADE: f32 = 0.95;
 /// Hp for finding the other one, and for the best tile to look out from.
-const FIND: f32 = 4.0;
+pub(crate) const FIND: f32 = 4.0;
 const LOOKOUT: f32 = 2.0;
 /// What a dash that still waits costs when both come into each other's sight again, by the ticks it waits, in hp: the hp less won in the next 10 to 20
 /// ticks than with it ready, on 34,000 such moments of the ladder and 12,000 against songbird (`bin/hidmeet`). 11 and 12: it dashes into their sight.
@@ -106,14 +106,19 @@ impl Unseen<'_> {
 
     /// The goals of exploring: a tile (its place), from which turn on it is one, and its hp.
     fn goals(&self) -> Vec<(usize, usize, f32)> {
-        let t = self.t;
-        let best = t.outlook.iter().map(|o| o.worth(t.n)).fold(1e-6, f32::max);
-        let looks = t.outlook.iter().enumerate().map(|(a, o)| (a, 1, LOOKOUT * o.worth(t.n) / best));
+        let looks = self.lookouts().into_iter().enumerate().map(|(a, hp)| (a, 1, hp));
         self.pad_goals().into_iter().chain(looks).filter(|g| g.2 > 0.0).collect()
     }
 
+    /// By place, what looking out from there is worth.
+    pub(crate) fn lookouts(&self) -> Vec<f32> {
+        let t = self.t;
+        let best = t.outlook.iter().map(|o| o.worth(t.n)).fold(1e-6, f32::max);
+        t.outlook.iter().map(|o| LOOKOUT * o.worth(t.n) / best).collect()
+    }
+
     /// By turn from the next one on and tile, how likely the other is seen from there, and that times what the wait of its dash costs it then.
-    fn found(&self) -> Vec<Vec<[f32; 2]>> {
+    pub(crate) fn found(&self) -> Vec<Vec<[f32; 2]>> {
         let t = self.t;
         let odds = self.their_odds();
         let spent: Vec<f32> = t.m.waits.iter().map(|w| SPENT[(w.dash as usize).min(12)]).collect();
@@ -149,7 +154,7 @@ impl Unseen<'_> {
     }
 
     /// What the best round of the pads left is worth from pad `at` on, there in turn `k`: one after the other, each when it is full.
-    fn round(&self, pads: &[(usize, usize, f32)], had: u32, at: usize, k: usize, fades: &[f32], open: &dyn Fn(usize, usize) -> bool) -> f32 {
+    pub(crate) fn round(&self, pads: &[(usize, usize, f32)], had: u32, at: usize, k: usize, fades: &[f32], open: &dyn Fn(usize, usize) -> bool) -> f32 {
         let (t, from) = (self.t, self.t.m.tiles[pads[at].0]);
         pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, (a, full, hp))| {
             let k = (k + t.facts.turns_to((from, 0), t.m.tile(t.m.tiles[*a]))).max(*full);
@@ -259,7 +264,7 @@ impl Unseen<'_> {
         }))
     }
 
-    fn pad_goals(&self) -> Vec<(usize, usize, f32)> {
+    pub(crate) fn pad_goals(&self) -> Vec<(usize, usize, f32)> {
         let t = self.t;
         t.e.map.pads.iter().enumerate().map(|(p, d)| (t.m.place(t.m.tile_at(d.pos)), self.pads[p].max(1) as usize, self.pad_worth(p))).collect()
     }
