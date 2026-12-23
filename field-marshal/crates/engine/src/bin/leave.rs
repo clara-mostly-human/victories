@@ -10,7 +10,9 @@
 //! what the cheapest move would have; `gave` is what the move played gives up in setups (`searcher::setup_costs`)
 //! and `spread` the most a move does, `push_cost`, `shot_cost` and `air_cost` what the move played costs in the
 //! map's dangers (`costs`) more than the move that costs least there, `raw` and `oraw` the two setups' hp before
-//! what they spend is taken off, `plays` 1 where the move played is the setup's; all 0 without the two files. A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
+//! what they spend is taken off, `plays` 1 where the move played is the setup's; all 0 without the two files.
+//! With `--pads` the turns out of sight are in it too, and for the first two power and health pads how many turns are
+//! `left` until something is on it (-1: far off, or outside the zone) and who can make `sure` of it (1 us, -1 them). A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -23,6 +25,8 @@ use victris_engine::observe::can_see;
 use victris_engine::pvnet::PvNet;
 use victris_engine::replay::parse_replay;
 use victris_engine::searcher::{setup_costs, Pushes, Spot};
+use victris_engine::map::PadKind;
+use victris_engine::padrace::PadRaces;
 use victris_engine::setupbook::Book;
 use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::stayout::{go_of, StayOut};
@@ -30,8 +34,8 @@ use victris_engine::turn::AttackIn;
 use victris_engine::Engine;
 
 const COLUMNS: &str = "game seat tick me them hp ohp step dash gun push frost ostep odash ogun opush ofrost power opower dist out oout \
-shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread push_cost shot_cost air_cost raw oraw plays";
-const WIDTH: usize = 55;
+shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread push_cost shot_cost air_cost raw oraw plays p1left p1sure p2left p2sure h1left h1sure h2left h2sure";
+const WIDTH: usize = 63;
 
 fn main() {
     assert_eq!(COLUMNS.split_whitespace().count(), WIDTH);
@@ -48,6 +52,7 @@ fn main() {
         eprintln!("{} setups, {} lines not used {:?}", b.lines, refused.len(), refused.first());
         b
     });
+    let races = args.iter().any(|a| a == "--pads").then(|| [PadKind::Power, PadKind::Health].map(|k| PadRaces::new(&e, k)));
     let dangers = net.as_ref().and_then(|_| Prices::of(&e));
     let stay = net.as_ref().and_then(|_| StayOut::of(&e));
     let games: Vec<&str> = list.lines().collect();
@@ -95,8 +100,18 @@ fn main() {
                 let (mut a, mut b): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
                 for k in 0..n {
                     let s = &states[k];
-                    if !can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) {
+                    let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
+                    if !sees && races.is_none() {
                         continue;
+                    }
+                    let mut pads = [-1.0f32, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0];
+                    for (i, r) in races.iter().flatten().enumerate() {
+                        for t in r.standings(e, s).unwrap_or_default() {
+                            let nth = e.map.pads[..t.pad].iter().filter(|p| p.kind == e.map.pads[t.pad].kind).count();
+                            let at = 4 * i + 2 * nth.min(1);
+                            pads[at] = t.left as f32;
+                            pads[at + 1] = t.sure.map_or(0.0, |f| if f == 0 { 1.0 } else { -1.0 });
+                        }
                     }
                     let w = [0, 1].map(|i| m.waits.iter().position(|w| *w == wait_of(s, i)));
                     let mut value = None;
@@ -141,6 +156,7 @@ fn main() {
                             let t = &r.ticks[k].turns[i];
                             (go_of(t) as f32, if let AttackIn::Named { attack, .. } = t.attack { attack as f32 } else { -1.0 })
                         };
+                        let side = if x == 0 { 1.0 } else { -1.0 };
                         let row: [f32; WIDTH] = [
                             g as f32, x as f32, k as f32, who[x] as f32, who[o] as f32, me.hp as f32, them.hp as f32,
                             me.cd_move as f32, me.cd_dash as f32, me.cd_attack[gun] as f32, me.cd_attack[burst] as f32, me.cd_attack[frost] as f32,
@@ -149,10 +165,11 @@ fn main() {
                             shots(x) as f32, shots(o) as f32, areas(x) as f32, areas(o) as f32, turn(x).0, turn(x).1,
                             lead(k + 1) - lead(k), lead(k + 3) - lead(k), lead(k + 5) - lead(k), lead(k + 10) - lead(k), lead(k + 20) - lead(k), lead(k + 40) - lead(k),
                             result.map_or(0.0, |w| if w as usize == x + 1 { 1.0 } else { -1.0 }), (n - k) as f32,
-                            1.0, by_step as u8 as f32, by_dash as u8 as f32, slams[k][o] as u8 as f32, turn(o).0, turn(o).1,
+                            sees as u8 as f32, by_step as u8 as f32, by_dash as u8 as f32, slams[k][o] as u8 as f32, turn(o).0, turn(o).1,
                             v0, gain(x), gain(o), price[turn(x).0 as usize], if may == 0 { 0.0 } else { cheapest },
                             costs[turn(x).0 as usize], costs.iter().copied().fold(0.0, f32::max),
                             more(&danger.push), more(&danger.shot), more(&danger.air), raw(x), raw(o), plays as u8 as f32,
+                            pads[0], pads[1] * side, pads[2], pads[3] * side, pads[4], pads[5] * side, pads[6], pads[7] * side,
                         ];
                         if on {
                             a.extend(row);

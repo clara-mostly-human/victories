@@ -21,6 +21,7 @@ pub mod models_own;
 pub mod movefeat;
 pub mod movemap;
 pub mod observe;
+pub mod padrace;
 pub mod pvnet;
 pub mod pvsearch;
 pub mod rawnet;
