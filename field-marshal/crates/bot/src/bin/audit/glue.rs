@@ -44,6 +44,34 @@ pub fn audit_value_in(k: &Desk, sh: &Shelves, s: &State, x: usize, r: u32, budge
     let (xs, ys) = n.map(|n| (n.xs, n.ys)).unwrap_or_default();
     Some((v, xs, ys))
 }
+/// An answer a solve saves on its way: for how many ticks, which fighter's, its worth and turns as
+/// they come out of the store again, whether turns had to be left out of it, and the position.
+pub struct Saved {
+    pub r: u32,
+    pub seat: usize,
+    pub worth: f64,
+    pub mix: Vec<(RawTurn, f32)>,
+    pub cut: bool,
+    pub s: State,
+}
+/// What `grow3 --store P --store-min LEAST` writes when it solves `s` over `r` ticks.
+pub fn audit_inside(k: &Desk, sh: &Shelves, s: &State, r: u32, least: u32, budget: f64) -> Option<Vec<Saved>> {
+    let last = Some(Last { rules: &k.rules, games: &sh.games });
+    let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
+    let mut c = Ctx { e: k.e, win: &k.win, x: 0, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 50_000_000, stop: false, keep: Some(Vec::new()), keep_min: least, keep_states: true, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r };
+    // (as a fill does: every depth in turn, the last one with what those before it left)
+    for d in 1..=r {
+        value(&mut c, s, d);
+    }
+    // (a solve cut short saves what it had finished)
+    let mut all = Vec::new();
+    for (_, a, _, dg, st) in c.keep.take().unwrap() {
+        let (seat, s) = (dg[57] as usize, *st.unwrap());
+        let sym = k.win.key(&s, seat, a.depth as u32).1;
+        all.push(Saved { r: a.depth as u32, seat, worth: a.worth as f64, mix: a.mix(s.fighters[seat].pos, sym), cut: a.cut, s });
+    }
+    Some(all)
+}
 pub fn audit_turns(e: &Engine, s: &State, seat: usize, r: u32) -> Vec<RawTurn> {
     let mut v = Vec::new();
     turns(e, s, seat, r, &mut v);

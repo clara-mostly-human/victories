@@ -26,6 +26,9 @@
 //!   audit proof --list FILES.txt --r 4
 //!       the solver's answer against every turn of this checker's lists, with the solver's own
 //!       worths one tick shallower: for depths and positions `worth` is too slow for
+//!   audit inside --list FILES.txt --r 5 [--least 3] [--draws 4] [--noshots 1]
+//!       what a solve saves on its way (`grow3 --store`): of each depth --draws of them solved again
+//!       from nothing, and up to 4 ticks their turns against every turn of the other's
 //!   audit bounds --list FILES.txt --r 2 --threads 1
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
@@ -525,6 +528,8 @@ fn main() {
     let ice = num("--ice", 0.0) as usize;
     let fuse = num("--fuse", 0.0) as i32;
     let shoved = num("--shove", 0.0) > 0.0;
+    let (least, draws) = (num("--least", 3.0) as u32, num("--draws", 4.0) as usize);
+    let bare = num("--noshots", 0.0) > 0.0;
     // proof: 0: every position after one turn is solved, none only held to so much
     let limits = num("--limits", 1.0) > 0.0;
     let win = num("--win", 0.0) as i32;
@@ -665,6 +670,11 @@ fn main() {
                 if fire > 0 {
                     fire_some(e, &solver::audit_turns, &mut q.s, fire, &mut g);
                     q.at += &format!(" (made up: fired, seed {seed} job {j})");
+                }
+                if bare {
+                    q.s.projectiles.fill(victris_engine::state::EMPTY_PROJECTILE);
+                    q.s.n_projectiles = 0;
+                    q.at += " (made up: no shots)";
                 }
                 if let Some(f) = opt("--state") {
                     read_state(&std::fs::read_to_string(f).unwrap(), &mut q.s);
@@ -975,6 +985,62 @@ fn main() {
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
+                        }
+                    }
+                    "inside" => {
+                        // what a solve saves on its way, some of it drawn at random, each solved again
+                        // from nothing; and the turns saved against every turn of the other's
+                        let all = solver::audit_inside(&desk, &solver::audit_shelves(18), &q.s, r, least, budget).unwrap();
+                        count("answers saved", all.len() as u64);
+                        for d in least..=r {
+                            let of: Vec<&solver::Saved> = all.iter().filter(|a| a.r == d).collect();
+                            for _ in 0..draws.min(of.len()) {
+                                let a = of[g.below(of.len())];
+                                let new = solver::audit_shelves(16);
+                                let Some((v, ..)) = solver::audit_value_in(&desk, &new, &a.s, a.seat, d, budget) else {
+                                    count(&format!("{d} ticks: too big to solve again"), 1);
+                                    continue;
+                                };
+                                // (kept to 0.01 hp)
+                                if (v - a.worth).abs() > 0.0101 {
+                                    count(&format!("{d} ticks: ANOTHER WORTH"), 1);
+                                    println!("DIFF inside r{d} of {} {}: saved {:.4}, solved again {v:.4}\n  {}", q.at, e.map.name, a.worth, describe(e, &a.s));
+                                    continue;
+                                }
+                                count(&format!("{d} ticks: same worth"), 1);
+                                if d > 4 {
+                                    continue;
+                                }
+                                if a.cut || a.mix.is_empty() {
+                                    count(&format!("{d} ticks: no turns or some left out"), 1);
+                                    continue;
+                                }
+                                let sum: f64 = a.mix.iter().map(|m| m.1 as f64).sum();
+                                let sign = if a.seat == 0 { 1.0 } else { -1.0 };
+                                let (t, mut late) = (std::time::Instant::now(), false);
+                                let mut worst = (f64::INFINITY, RawTurn::IDLE);
+                                for o in p.turns(&a.s, 1 - a.seat, d) {
+                                    late |= t.elapsed().as_secs_f64() > budget;
+                                    if late {
+                                        break;
+                                    }
+                                    let got: f64 = a.mix.iter().map(|(m, w)| {
+                                        let st = if a.seat == 0 { p.step(&a.s, *m, o) } else { p.step(&a.s, o, *m) };
+                                        *w as f64 / sum * (sign * (lead(&st) - lead(&a.s)) as f64 + if st.result.is_some() { 0.0 } else { solver::audit_value(&desk, &new, &st, a.seat, d - 1).0 })
+                                    }).sum();
+                                    if got < worst.0 {
+                                        worst = (got, o);
+                                    }
+                                }
+                                if late {
+                                    count(&format!("{d} ticks: too many replies"), 1);
+                                } else if worst.0 < v - 0.05 {
+                                    count(&format!("{d} ticks: ITS TURNS GIVE LESS"), 1);
+                                    println!("DIFF inside turns r{d} of {} {}: worth {v:.4}, its turns hold {:.4} against {}\n  {}", q.at, e.map.name, worst.0, show(e, &worst.1), describe(e, &a.s));
+                                } else {
+                                    count(&format!("{d} ticks: its turns hold the worth against every reply"), 1);
+                                }
+                            }
                         }
                     }
                     "proof" => {
