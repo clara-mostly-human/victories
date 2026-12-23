@@ -41,6 +41,12 @@
 //!       what the store a bot plays from has for these positions, a line each
 //!   audit insides --list FILES.txt --at GAME:TICK --r 5 [--least 2]
 //!       every position the solve comes by with its worth, as `grow3 --situations` reads them
+//!   audit punish --list FILES.txt --r 3 [--maxdist 6] [--sure 1]
+//!       what the turns really played lose to the best mix that is found, and to the best mix that takes most
+//!       from an opponent that errs: a line of JSON for each fighter. --sure 1: that one against EVERY turn, as raw
+//!   audit moves --list FILES.txt --r 4 [--state FILE.jsonl] [--kept 0.5]
+//!       what each move gives up as `grow3 --values` says it, and against the best answer that punishes it most;
+//!       --kept 0.5: only the moves that give up no more than that
 //!   audit leaves --list FILES.txt --r 1 --n THREADS --threads THREADS [--near 8]
 //!       where a move can end and its shot leave from, for every two tiles of the first position's map
 //!   audit bounds --list FILES.txt --r 2 --threads 1
@@ -1064,6 +1070,63 @@ fn main() {
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
+                        }
+                    }
+                    "punish" => {
+                        // of the best mixes one has, some take more from an opponent that errs: what the turns
+                        // really played lose to the mix that is found and to the one that takes most from slips
+                        // spread evenly over the moves, a line of JSON for each fighter that played them
+                        for x in 0..2 {
+                            let moves: Vec<RawTurn> = std::iter::once(RawTurn::IDLE).chain((0..8).map(RawTurn::step)).chain((0..8).map(RawTurn::dash)).collect();
+                            let f = &q.s.fighters[x];
+                            let can: Vec<RawTurn> = moves.iter().enumerate().filter(|(m, _)| *m == 0 || if *m < 9 { f.cd_move <= 0 } else { f.cd_dash <= 0 }).map(|m| *m.1).collect();
+                            let errs: Vec<(RawTurn, f64)> = can.iter().map(|m| (*m, 1.0 / can.len() as f64)).collect();
+                            match solver::audit_punish(&desk, &solver::audit_shelves(18), &q.s, x, r, &errs, q.real[x], budget) {
+                                None => count("too big", 1),
+                                Some((v, mixes, lost, slips, moves, secs)) => {
+                                    // (--sure 1: is the new mix worth as much against EVERY turn the server takes)
+                                    if num("--sure", 0.0) > 0.0 {
+                                        let new: Vec<(RawTurn, f32)> = mixes[1].iter().map(|k| (k.0, k.1 as f32)).collect();
+                                        let mine = solver::audit_value_in(&desk, &solver::audit_shelves(18), &q.s, 0, r, budget).map(|a| if x == 0 { a.1 } else { a.2 }).unwrap_or_default();
+                                        if !mine.is_empty() {
+                                            let (w, xs, ys) = if x == 0 { (v, &mine, &new) } else { (-v, &new, &mine) };
+                                            let (bad, played) = every(e, &desk, p, &q.s, r, (w, xs, ys), num("--far", 1.0) as i32);
+                                            count(&format!("{r} ticks: turns played against the new mix"), played);
+                                            count(&format!("{r} ticks: the new mix {}", if bad.is_empty() { "holds the worth against every turn" } else { "HOLDS LESS" }), 1);
+                                            if !bad.is_empty() {
+                                                println!("DIFF punish r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
+                                            }
+                                        }
+                                    }
+                                    count(&format!("{r} ticks: sides"), 1);
+                                    let say = |m: &Vec<(RawTurn, f64)>| m.iter().map(|k| format!("{} {:.3}", show(e, &k.0), k.1)).collect::<Vec<_>>();
+                                    println!("{}", serde_json::json!({ "at": q.at, "map": e.map.name, "bot": game.bots.get(x), "r": r, "worth": v, "real": show(e, &q.real[x]), "lost": lost, "slips": slips, "moves": moves, "secs": secs, "found": say(&mixes[0]), "new": say(&mixes[1]), "shots": q.s.n_projectiles, "dist": cheb(q.s.fighters[0].pos, q.s.fighters[1].pos) }));
+                                }
+                            }
+                        }
+                    }
+                    "moves" => {
+                        // what each move gives up as `grow3 --values` says it, against the one best mix of the other's
+                        // that was found, and against the best mix that punishes the move most
+                        for x in 0..2 {
+                            let Some((v, all)) = solver::audit_moves(&desk, &solver::audit_shelves(18), &q.s, x, r, 12.0, num("--kept", 12.0), budget) else {
+                                count("too big", 1);
+                                continue;
+                            };
+                            count(&format!("{r} ticks: sides"), 1);
+                            let worst = all.iter().filter(|a| a.1 <= 0.5).map(|a| a.4).fold(0.0, f64::max);
+                            count(&format!("{r} ticks: sides, the worst of the moves up to 0.5 really {}", if worst <= 0.5 { "to 0.5" } else if worst <= 2.0 { "to 2" } else { "over 2" }), 1);
+                            for (_, g, t, its, least) in &all {
+                                count(&format!("{r} ticks: moves"), 1);
+                                let of = |g: f64| if g <= 0.05 { "0" } else if g <= 0.5 { "to 0.5" } else if g <= 2.0 { "to 2" } else { "over 2" };
+                                count(&format!("{r} ticks: number {:6}, really {}", of(*g), of(*least)), 1);
+                                if *least < g - 0.02 {
+                                    count(&format!("{r} ticks: THE NUMBER IS TOO MUCH"), 1);
+                                    println!("DIFF moves r{r} {} {} fighter {}: {} gives up {g:.3}, really {least:.3}\n  {}", q.at, e.map.name, x + 1, show(e, t), describe(e, &q.s));
+                                } else if *g <= 0.5 && *least > g + 1.0 {
+                                    println!("more r{r} {} {} fighter {} (worth {v:.3}): {} gives up {g:.3}, against the best mix that punishes it most {its:.3}, with any shot {least:.3}\n  {}", q.at, e.map.name, x + 1, show(e, t), describe(e, &q.s));
+                                }
+                            }
                         }
                     }
                     "ready" => {
