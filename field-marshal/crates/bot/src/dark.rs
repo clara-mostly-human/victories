@@ -177,6 +177,8 @@ const TAKES_HIDDEN: f32 = 0.5;
 const TAKES_SLOWED: f32 = 0.2;
 /// So many hp less open are a reason for another move.
 const OPEN: f32 = 1.0;
+/// The share of the lines from which on a turn's result is one.
+const KNOWN: f32 = 0.01;
 /// What a hp of the search is worth out of sight, and its value of a hp.
 const SEARCH: f32 = 0.21 * 100.0;
 
@@ -238,7 +240,8 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
     // (of the turns with the same move and weapon the most searched, and the one we had)
     let mut most: Vec<usize> = vec![turns.iter().position(|x| x.0 == *had)?];
     let like = |a: &RawTurn, b: &RawTurn| go_of(a) == go_of(b) && attack_of(a) == attack_of(b);
-    for (i, a) in turns.iter().enumerate() {
+    // (a turn without a line has a result of 0, which is not a level game but nothing known: taken as one, those looked best whenever we were behind)
+    for (i, a) in turns.iter().enumerate().filter(|x| x.1 .1 > 0.0) {
         match most.iter().position(|k| like(&turns[*k].0, &a.0)) {
             None => most.push(i),
             Some(k) if k > 0 && a.1 > turns[most[k]].1 => most[k] = i,
@@ -248,11 +251,14 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
     let open = opened(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>())?;
     let dark = t.dark.as_ref()?;
     let (risk, map, air) = (dark.risk_hp()?, dark.pads_and_zone()?, in_the_air(t, s));
+    let all: f32 = turns.iter().map(|x| x.1).sum();
     let late = put_off(t, pb, s, &most.iter().map(|i| go_of(&turns[*i].0)).collect::<Vec<_>>());
     let worth: Vec<Option<(f32, f32)>> = most.iter().zip(open.iter().zip(late)).map(|(i, (open, late))| {
         let g = go_of(&turns[*i].0);
         let ([pads, zone], open) = (map[g]?, (*open)? + late);
-        Some((open, SEARCH * turns[*i].2 + pads - open - risk[g]? - air[g] as f32 - zone))
+        // (hardly looked at: its result counts as no better than that of the one we had)
+        let found = if turns[*i].1 < KNOWN * all { turns[*i].2.min(turns[most[0]].2) } else { turns[*i].2 };
+        Some((open, SEARCH * found + pads - open - risk[g]? - air[g] as f32 - zone))
     }).collect();
     less_open(&worth).map(|k| most[k])
 }

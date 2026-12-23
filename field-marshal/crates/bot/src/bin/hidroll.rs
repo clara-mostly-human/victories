@@ -97,30 +97,31 @@ fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[
     if may.len() < 3 || !may.contains(&first) {
         return None;
     }
-    let mut tried: Vec<(usize, &str, Option<&Playbook>)> = vec![(first, "first", None)];
+    let mut tried: Vec<(usize, &str, Option<&Playbook>, Option<RawTurn>)> = vec![(first, "first", None, None)];
     if best != first && follow.is_empty() {
-        tried.push((best, "plan", None));
+        tried.push((best, "plan", None, None));
     }
     for (name, pb) in follow {
-        let g = go_of(&plays(&n, i, &views[i], pb));
-        tried.push((if may.contains(&g) { g } else { first }, name, Some(pb)));
+        let turn = plays(&n, i, &views[i], pb);
+        let g = go_of(&turn);
+        tried.push(if may.contains(&g) { (g, name, Some(pb), Some(turn)) } else { (first, name, Some(pb), None) });
     }
     // (by chance, the same for the same position)
     let mut dice = (now.s.tick as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ r.seed as u64;
     let mut left: Vec<usize> = may.iter().copied().filter(|g| *g != first && *g != best).collect();
     while follow.is_empty() && tried.len() < moves + 2 && !left.is_empty() {
         dice = (dice ^ dice >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        tried.push((left.swap_remove((dice >> 33) as usize % left.len()), "any", None));
+        tried.push((left.swap_remove((dice >> 33) as usize % left.len()), "any", None, None));
     }
     // (the other side's turn is the same whatever ours is)
     let theirs = plays(&n, 1 - i, &views[1 - i], &books[1]);
     let mut out = String::new();
-    for (g, why, mut by) in tried {
+    for (g, why, mut by, whole) in tried {
         let mut m = n.clone();
         if by.is_none() {
             m.t[i].dark = None;
         }
-        let ours = if most[g].0 > 0 { most[g].1 } else { turn_of(g) };
+        let ours = whole.unwrap_or(if most[g].0 > 0 { most[g].1 } else { turn_of(g) });
         let mut both = [theirs; 2];
         both[i] = ours;
         let (from, mut came, mut shown) = (m.ahead(i), Vec::new(), String::new());
@@ -175,7 +176,8 @@ fn main() {
         let name = std::path::Path::new(&a[1]).file_stem().unwrap().to_string_lossy().to_string();
         (name, book(&a[1], opt("--iters", 300)))
     }).collect();
-    marshal::policy::ready(&books[0], &[text("--map").unwrap_or("columns-21".into())]);
+    let map = [text("--map").unwrap_or("columns-21".into())];
+    std::iter::once(&books[0]).chain(follow.iter().map(|f| &f.1)).for_each(|b| marshal::policy::ready(b, &map));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
         let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
         sides.into_iter().map(move |i| (f[0].to_string(), i))
