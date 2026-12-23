@@ -44,8 +44,11 @@ const TURNS: usize = 64;
 const DEEP: usize = 12;
 
 /// A pad as a goal: its place, from which turn on something is on it, and by the turn we are there what that is worth: the hp, a turn later worth `FADE` of it, times
-/// how likely the other hasn't been there before. `worth`: that less what the zone takes on the way there and back, where it has closed by then.
+/// how likely the other hasn't been there before. `worth`: that less what the zone takes on the way there and back, where it has closed by then. `pad`: which of the
+/// map's it is, `still`: how likely it is still there by then.
 pub(crate) struct Pad {
+    pub pad: usize,
+    pub still: [f32; TURNS],
     pub place: usize,
     pub full: usize,
     pub brings: Vec<f32>,
@@ -325,7 +328,7 @@ impl Unseen<'_> {
             let brings: Vec<f32> = (0..TURNS).map(|k| hp * FADE.powi(k as i32) * left[k]).collect();
             // (the way in takes about as much as the way out)
             let zone = |k: usize| 2.0 * t.zone_from(self.tick + k as i32, place, t.near(1, 12, false));
-            Pad { place, full, worth: brings.iter().enumerate().map(|(k, hp)| (hp - zone(k)).max(0.0)).collect(), brings }
+            Pad { pad: p, still: left, place, full, worth: brings.iter().enumerate().map(|(k, hp)| (hp - zone(k)).max(0.0)).collect(), brings }
         }).collect();
         let places: Vec<usize> = list.iter().map(|p| p.place).collect();
         Pads::new(list, |a, b| t.facts.turns_to((t.m.tiles[places[a]], 0), t.m.tile(t.m.tiles[places[b]])))

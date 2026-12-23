@@ -72,6 +72,14 @@ impl Worth {
         Worth { n: m.tiles.len(), w: m.n_waits(), net, home, mirrored }
     }
 
+    /// With us at place `a` with wait `wa` and them at `b` with `wb`. `left`: the ticks our power-up and theirs last.
+    pub fn at(&self, (a, wa): (usize, usize), (b, wb): (usize, usize), left: [i32; 2]) -> f32 {
+        let (home, mirror) = self.home[a];
+        let k = ((home * self.w + wa) * self.w + wb) * self.n + self.mirrored[mirror][b] as usize;
+        let plain = self.net[0][k] as f32;
+        (plain + (0..2).filter(|x| left[*x] > 0).map(|x| (left[x] as f32 / LASTS).min(50.0 / LASTS) * (self.net[x + 1][k] as f32 - plain)).sum::<f32>()) / HP
+    }
+
     /// With us on tile `a` (its place) with wait `wa`, over where they are (`them`: by tile and wait, how likely). `left`: the ticks our power-up
     /// and theirs last.
     pub fn over(&self, a: usize, wa: usize, them: &[f32], left: [i32; 2]) -> f32 {

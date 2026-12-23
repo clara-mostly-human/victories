@@ -180,11 +180,8 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS]
     (0..GOS).filter(good).max_by(|a, b| saves(*a).total_cmp(&saves(*b))).and_then(|g| most[g])
 }
 
-/// What the other takes of a setup it has on us right after a turn out of its sight, by whether it sees us then: songbird, 473 games, hp we lost in 5 ticks
-/// more than without one, for each hp of the setup (`bin/hidopen`). Not in its sight and slowed by its frost (`bin/hidfrost`, 260 such steps): less.
-const TAKES: f32 = 1.1;
-const TAKES_HIDDEN: f32 = 0.5;
-const TAKES_SLOWED: f32 = 0.2;
+/// What the other takes of a setup it has on us right after a turn out of its sight.
+const TAKES: Takes = Takes::SONGBIRD;
 /// So many hp less are a reason for another move.
 const OPEN: f32 = 1.0;
 /// The share of the lines from which on a turn's result is one.
@@ -207,12 +204,10 @@ pub fn opened(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Optio
     let [_, push, frost] = weapons(&t.engine);
     let after = stands(&t.engine, d.t.m, s, t.me, turns);
     let open = d.openings(packs, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]));
-    Some(open.iter().zip(after).map(|(o, x)| Some(TAKES * o.as_ref()?.seen + hidden_takes(x?.1 .0[1] as i32) * o.as_ref()?.hidden)).collect())
-}
-
-/// By what our step waits for after the turn: more than a tick is a slowed one.
-fn hidden_takes(step: i32) -> f32 {
-    if step > 1 { TAKES_SLOWED } else { TAKES_HIDDEN }
+    Some(open.iter().zip(after).map(|(o, x)| {
+        let (o, step) = (o.as_ref()?, x?.1 .0[1] as i32);
+        Some(TAKES.of(true, step) * o.seen + TAKES.of(false, step) * o.hidden)
+    }).collect())
 }
 
 /// The cheapest way on over the next turns after each of these turns, with what the way costs (`Unseen::ways`). None: no lists.
@@ -221,8 +216,7 @@ pub fn ways(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn], goals: boo
     let packs = setups(&t.engine.map.name)?.get()?;
     let [_, push, frost] = weapons(&t.engine);
     let after = stands(&t.engine, d.t.m, s, t.me, turns);
-    let takes = Takes { seen: TAKES, hidden: TAKES_HIDDEN, slowed: TAKES_SLOWED };
-    d.ways(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), takes, goals)
+    d.ways(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), TAKES, goals)
 }
 
 /// Hp of the best setup that is on for the other on a board. (For checks.)
@@ -234,7 +228,7 @@ pub fn gain_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
 pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
     let gain = gain_on(e, s, me)?;
     let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
-    Some(gain * if sees { TAKES } else { hidden_takes(s.fighters[me].cd_move) })
+    Some(gain * TAKES.of(sees, s.fighters[me].cd_move))
 }
 
 /// The turn to play in place of `had`, out of the other's sight, if its cheapest way on over the next turns costs `OPEN` hp less (`Unseen::ways`: open setups,
