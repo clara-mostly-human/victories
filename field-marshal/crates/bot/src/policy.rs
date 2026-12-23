@@ -266,6 +266,8 @@ pub struct Playbook {
     pub tree_pv_fog_ticks: u32,
     /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
     pub track_shot_origin: bool,
+    /// `Tracker::heard_shot`: a shot we are told of but cannot see, fired as the opponent stepped into view, flies on in our picture.
+    pub track_heard_shot: bool,
     /// Every guess gets what is known of the hidden opponent's guns and power-up (the tracker's, from its shots and blasts in view
     /// and with `track_unseen`), in place of those of a fighter that has not attacked since it went out of sight.
     pub tree_pv_fog_timers: bool,
@@ -729,6 +731,7 @@ impl Default for Playbook {
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
+            track_heard_shot: false,
             tree_pv_fog_timers: false,
             track_unseen: false,
             track_healing: false,
@@ -1020,6 +1023,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
+        }
+        if let Some(x) = v.get("track_heard_shot").and_then(Value::as_bool) {
+            p.track_heard_shot = x;
         }
         if let Some(x) = v.get("tree_pv_fog_ticks").and_then(Value::as_u64) {
             p.tree_pv_fog_ticks = x as u32;

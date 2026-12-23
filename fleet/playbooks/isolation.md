@@ -11,6 +11,7 @@ the search at an opponent in sight has had since version 10.
 | `track_healing` | a hidden opponent gets what the pads it walks onto give (hp, power-up), in every guess for itself, and a pad seen empty that we did not take tells what it got. Without it an opponent that healed out of sight kept its old hp |
 | `tree_pv_fog_timers` | every guess at a hidden opponent keeps what is known of its guns' reload times and its power-up, from shots and blasts in view; without it its guns count as ready |
 | `track_shot_origin` | a shot that comes into view tells the tile its hidden shooter stood on |
+| `track_heard_shot` | the opponent steps into view and fires, and a pillar covers the shot: we are told of the attack, so the shot flies on in our picture. Without it that hit comes as a surprise (in about one training game of 40 on pillars) |
 | `tree_pv_carry` | the guesses at a hidden opponent go on while we can't act (our own dashes); without it each dash makes the bot forget them |
 | `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
 
@@ -33,7 +34,9 @@ the search at an opponent in sight has had since version 10.
   `22cb9b26d814f2b96f497e1a629bf0b9224684c7a31b2b588a301e2a01052a4c`
 - `arena-21.json`: version 17's own file, a copy out of `scout-nets/big-gpu-v11d`
 
-**The three new settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
+`track_heard_shot` came after version 18 was built: it needs a build of this commit, and an older program passes over it.
+
+**The other three new settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
 two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map 50.0% +-6.9 (160 games).
 
 `scout-nets/wide` stays the folder for the processor on the open map.
