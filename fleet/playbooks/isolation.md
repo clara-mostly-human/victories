@@ -14,39 +14,42 @@ the search at an opponent in sight has had since version 10.
 | `track_heard_shot` | the opponent steps into view and fires, and a pillar covers the shot: we are told of the attack, so the shot flies on in our picture. Without it that hit comes as a surprise (in about one training game of 40 on pillars) |
 | `tree_pv_carry` | the guesses at a hidden opponent go on while we can't act (our own dashes); without it each dash makes the bot forget them |
 | `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
+| `tree_pv_unseen_frost` | frost at an opponent out of sight, thrown at the wall or corner that the shots from cover are aimed at. Needs `tree_pv_corner_shots` and `tree_pv_wall_shots`. Without it the search never throws one there, and real opponents throw 1 to 2 a game at us |
 
-`isolation.json` is shock-trooper's version 18 (Dec 23) with generation 160 on columns in place of 140, 140 on pillars in place of 90, and `track_heard_shot`, which version 18's
-program passes over. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
+`isolation.json` is shock-trooper's version 19 (Dec 23) with generation 200 on columns in place of 160 and with `tree_pv_unseen_frost` on columns
+and pillars, which version 19's program passes over. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
 512x256 from blank). There the search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden
 (`tree_pv_fog_ticks` 1000), as in their lessons. The open map as spy-master, with its network, plus `track_unseen`, `track_healing`,
 `tree_pv_fog_timers`, `track_shot_origin` and `tree_pv_carry`.
 
-**On the GPU:** `tree_pv_flow_out` 2 and `tree_pv_flow_waiting` 2,048, as spy-master and as in versions 17 and 18. Its store is 800,000 positions, about
+**On the GPU:** `tree_pv_flow_out` 2 and `tree_pv_flow_waiting` 2,048, as spy-master and as in versions 17 to 19. Its store is 800,000 positions, about
 0.9 GB.
 
-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c160-p140/`:
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c200-p140/`:
 
-- `columns-21.json`: `isolation/scout/columns-21-g160.json` of the shared folder, generation 160 of the self-play, sha256
-  `19c2acc22d010b1d02f3d60314def2634812dbf39a66a1f5c9f67240f0a0fefd`. Both from their own view and with every mend above, at 800 lines:
-  against generation 120 60.5% +-6.7 (200 games), against 130 61.6% +-7.2 (160 games); 140 (version 18's) had 61.0% +-6.5 against 100. Against
-  the live columns network at 10,000 lines: 90.0% +-7.5 (50 games; 140: 81.0% +-11.1, without the mends)
-- `pillars-21.json`: `isolation/scout/pillars-21-g140.json` of the shared folder, generation 140 of the self-play, sha256
-  `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`. Both from their own view and with every mend above, at 10,000 lines:
-  against generation 90 (versions 17 and 18) 64.5% +-10.3 (76 games, more under way). Against the live pillars network at 800 lines: 78.0% +-9.1
-  (100 games; 130: 66.0% +-9.2)
-- `arena-21.json`: the file of versions 17 and 18, a copy out of `scout-nets/big-gpu-v11d`
+- `columns-21.json`: `isolation/scout/columns-21-g200.json` of the shared folder, generation 200 of the self-play, sha256
+  `99f03c5020885e4b14d343ffcb2fbb9df86ac042ef4158467ebed898f6467e9b`. Taught with frost at an opponent out of sight since generation 177.
+  With that frost against generation 160 (version 19's) without it: 59.8% +-6.4 at 800 lines (200 games), 67.0% +-8.6 at 10,000 lines (100 games).
+  Against the older live columns network at 800 lines: 82.5% +-6.6 (100 games)
+- `pillars-21.json`: `isolation/scout/pillars-21-g140.json` of the shared folder, the file of version 19, sha256
+  `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`. The newer ones are not clearly better: generation 170 against 140, both
+  with the frost 51.2% +-6.7, 170 with it against 140 without it 52.8% +-6.6 (200 games each at 800 lines)
+- `arena-21.json`: the file of versions 17 to 19, a copy out of `scout-nets/big-gpu-v11d`
 
-`track_heard_shot` needs a build of 9890ce307 or later; version 18's program passes over it.
+**Frost at an opponent out of sight**, the same network with it against without it, 800 lines a move, both from their own view: columns 190
+55.5% +-7.0 (200 games), pillars 169 57.8% +-6.6 (200 games), pillars 140 62.7% +-6.5 (200 games). The search on the chip has it as well: its kernels, run on
+the processor, give the same moves as the search it is checked against (`tests/flow.rs`, `tests/kernels.rs`). On a chip it has not run yet: run
+`cargo test --release -p victris-gpusearch --test metal` on the mini first, with these networks.
 
 **The other three settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
 two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map 50.0% +-6.9 (160 games).
 
 `scout-nets/wide` stays the folder for the processor on the open map.
 
-**Build** (on the Mac): commit 9890ce307 or later, for all the settings; an older program passes over those it does not know. Networks with 663 inputs need
+**Build** (on the Mac): commit c0359d23f or later, for all the settings; an older program passes over those it does not know. Networks with 663 inputs need
 249e0e4 or later.
 **Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
-**Way back**: version 18's playbook (5c83a5f25), its folder `isolation-c140-p90` and its release; nothing else is touched.
+**Way back**: version 19's playbook (f528e3da3), its folder `isolation-c160-p140` and its release; nothing else is touched.
 
 **Checked in the cloud, on the processor (no Mac at hand):**
 
