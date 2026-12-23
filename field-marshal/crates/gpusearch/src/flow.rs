@@ -119,6 +119,7 @@ extern "C" {
     fn gs_flow_root(f: *mut c_void, id: u32);
     fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32, seconds: f64, ends: *mut [u32; SLOTS]) -> i32;
     fn gs_flow_first(f: *mut c_void, x: i32, turn: u32);
+    fn gs_flow_pairs(f: *mut c_void, pairs: *const u32, n: u32, floor: u32);
     fn gs_flow_room(f: *const c_void, nodes: *mut u32, acts: *mut u32);
     fn gs_flow_batch(f: *mut c_void, out: *mut GAsk, most: u32) -> u32;
     fn gs_flow_full(f: *const c_void) -> bool;
@@ -714,6 +715,33 @@ impl<C: Chip> Flow<C> {
         let r = self.go(lines, until, self.think, ahead, None);
         unsafe { gs_flow_first(self.f, -1, 0) };
         r.map(Some)
+    }
+
+    /// More lines that begin with given pairs of the root's turns (`pvsearch::Search::fill_pairs`), until each has `floor`, `lines` are run or `until` has
+    /// come. Returns how many it was.
+    pub fn fill_pairs(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>, ahead: usize) -> Result<u32, Lost> {
+        if pairs.is_empty() || !self.closed(until)? || self.visits() == 0 {
+            return Ok(0);
+        }
+        let pairs: Vec<u32> = pairs.iter().map(|p| (p.0 as u32) << 16 | p.1 as u32).collect();
+        unsafe { gs_flow_pairs(self.f, pairs.as_ptr(), pairs.len() as u32, floor) };
+        let r = self.go(lines, until, 0.0, ahead, None);
+        unsafe { gs_flow_first(self.f, -1, 0) };
+        r
+    }
+    /// What the lines that began with this pair of turns brought (`pvsearch::Search::pair`).
+    pub fn pair(&mut self, i: usize, j: usize) -> (f32, u32) {
+        match unsafe { gs_flow_child(self.f, i as u32, j as u32) } {
+            NONE => (0.0, 0),
+            id => {
+                let d = &self.chip.tree().0[id as usize];
+                // (worked out ahead, and no line has been there)
+                if d.q == 1 {
+                    return (0.0, 0);
+                }
+                ((d.w + d.v) / (1 + d.n) as f32, 1 + d.n)
+            }
+        }
     }
 
     /// The position this pair of turns leads to becomes the root, with all that was searched under

@@ -2590,6 +2590,34 @@ impl<'a> Search<'a> {
         out
     }
 
+    /// More lines that begin with given pairs of the root's turns (fighter 0's and fighter 1's, by their places in `root()`), the pair with the fewest
+    /// lines first, until each has `floor` of them, `lines` are run or `until` has come. Returns how many it was. (`mixturn`)
+    pub fn fill_pairs(&mut self, root: &State, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<std::time::Instant>) -> u32 {
+        self.aim = aims(&self.cfg, root);
+        if self.nodes.is_empty() || root.result.is_some() {
+            return 0;
+        }
+        let mut have: Vec<u32> = pairs.iter().map(|p| self.pair(p.0, p.1).1).collect();
+        let mut done = 0;
+        while done < lines && (done % 16 != 0 || until.is_none_or(|u| std::time::Instant::now() < u)) {
+            let Some(k) = (0..pairs.len()).filter(|k| have[*k] < floor).min_by_key(|k| have[*k]) else { break };
+            self.room(self.cfg.max_nodes);
+            self.line(root, Some(pairs[k]));
+            done += 1;
+            // (a pair that ends the game has no position, and one line says all there is to say)
+            have[k] = match self.pair(pairs[k].0, pairs[k].1).1 {
+                0 => u32::MAX,
+                n => n,
+            };
+        }
+        done
+    }
+
+    /// The mean result for fighter 0 of the lines that began with its turn `i` and fighter 1's turn `j`, and how many it was.
+    pub fn pair(&self, i: usize, j: usize) -> (f32, u32) {
+        self.cell(0, i, j)
+    }
+
     /// The root as a table for fighter `x`: its turns down (in the order of `root()`), the
     /// other fighter's across. A cell holds the mean result for `x` of every line that began
     /// with that pair of turns, and how many lines that was (0: the pair was never tried).

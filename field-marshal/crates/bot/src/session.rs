@@ -594,7 +594,7 @@ impl Session {
             // shows none).
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(tracker, &view, &playbook);
-            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused)));
+            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused, r.mixed.clone())));
             (sync, d, seen)
         }));
         self.early = early;
@@ -665,7 +665,11 @@ impl Session {
             "budget_ms": msg.get("self").and_then(|s| s.get("budget_ms_left")),
             "truth_diff": truth_note,
         });
-        if let Some((fresh, reused)) = root_seen {
+        if let Some((fresh, reused, mixed)) = root_seen {
+            // the turn was drawn (`tree_pv_mix`): what for, and how often the turn sent before comes
+            if let Some(x) = mixed.filter(|x| x.shares.len() > 1) {
+                line["mixed"] = json!([(x.gain * 1000.0).round() / 1000.0, (x.shares[0].1 * 100.0).round() / 100.0, x.shares.len()]);
+            }
             line["fresh"] = json!(fresh);
             line["reused"] = json!(reused);
             m.searched += 1;

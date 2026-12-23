@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
+use victris_engine::mixturn::{How, Mixed, Table};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
@@ -180,12 +181,23 @@ pub struct Found {
     pub earned: [Vec<(RawTurn, f32)>; 2],
     /// for fighter 0
     pub value: f32,
+    /// how to draw the turn, where it was asked for
+    pub mixed: Option<Mixed>,
     /// lines run, and lines the kept tree had already
     pub lines: u32,
     pub reused: u32,
     /// where the tree can be found again; None: the GPU fell silent on the way, and it cannot. (Answers
     /// that are only late at the end are waited for before the tree goes on.)
     pub stamp: Option<u64>,
+}
+
+/// The last choice as a game (`mixturn`): fighter `me`'s, with so many of the search's lines, or until so late, for the pairs of turns.
+#[derive(Clone, Copy, Debug)]
+pub struct Mix {
+    pub me: usize,
+    pub how: How,
+    pub lines: u32,
+    pub until: Option<Instant>,
 }
 
 /// Why a search found nothing.
@@ -271,9 +283,9 @@ impl Seat {
 
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. With `Nothing` the search without the setting is next.
-    /// `net`: the network for the processor, for `PvConfig::odds`.
+    /// `net`: the network for the processor, for `PvConfig::odds`. `mix`: what comes after the lines for the final choice.
     #[allow(clippy::too_many_arguments)]
-    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
+    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, mix: Option<Mix>) -> Result<Found, Nothing> {
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let flow = &mut self.store.flow;
@@ -296,7 +308,19 @@ impl Seat {
             }
         }
         let before = flow.visits();
-        let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s, net })).is_ok();
+        let mut whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s, net })).is_ok();
+        // (what the search says of the root is what it says before the lines for the pairs, which go where they are sent)
+        let (root, earned, value) = (flow.root(), flow.earned(cfg), flow.value());
+        let mut mixed = None;
+        if let (true, Some(m)) = (whole, mix) {
+            let flow = std::cell::RefCell::new(&mut *flow);
+            let cell = |i: usize, j: usize| flow.borrow_mut().pair(i, j);
+            if let Some(t) = Table::of(e, s, &root, m.me, &m.how, &cell) {
+                let filled = flow.borrow_mut().fill_pairs(&t.pairs(), m.how.floor, m.lines, m.until, out);
+                whole = filled.is_ok();
+                mixed = t.solve(&m.how, &cell).filter(|_| whole);
+            }
+        }
         let lines = flow.visits().saturating_sub(before);
         if !whole {
             self.folder.stalled(&e.map.name);
@@ -309,7 +333,7 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: flow.root(), earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
+        Ok(Found { root, earned, value, mixed, lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how
