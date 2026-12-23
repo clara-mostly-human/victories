@@ -18,7 +18,8 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_unseen_lanes` | shots at every tile an opponent out of sight can be on after its own turn, past corners and off a wall, however far off. Needs `tree_pv_unseen_lead`. Without it there is only the shot at the tile it is believed to stand on now, and none where no line reaches that tile or it is further off than sight goes; about 40% of songbirdx_com's shots from out of sight are of those kinds |
 | `tree_pv_unseen_odds` | a step's shots at an opponent out of sight are first shared out by each one's odds to hit over the ticks it flies. 1: the opponent goes by the network's shares and never learns of the shot. 2: once the shot comes into its sight it gets out of the way if one step or one dash can. Needs `tree_pv_unseen_lanes`. Without it they are shared out by the tile the opponent goes to in this tick, whether the shot flies one tick or five |
 
-`isolation.json` is spy-master's version 16 (c6cd49c22) with `tree_pv_unseen_odds` 2 on columns and pillars, and nothing else changed. Version 16 was
+`isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own, and nothing else changed.
+(`tree_pv_unseen_odds` is off again: with columns 220 and pillars 140 form 2 was level with none, 46.8% +-6.9 and 50.0% +-6.6 over 200 games each.) Version 16 was
 5c7c8a28c (generation 220 on columns) with the opponent's ages mended in the network of pillars (below), and nothing else changed. 5c7c8a28c was shock-trooper's version 20 (Dec 23: 00434b5f7) with generation 220 on columns in place of 200, and nothing else changed. That was
 spy-master's version 15 (ee898bbaf) with `tree_pv_unseen_lanes` on columns and pillars, which version 15's program
 passes over, and nothing else changed. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
@@ -37,14 +38,19 @@ The same network with it against without it, 200 games each at 800 lines, both f
 columns 220 45.5% +-6.7, columns 240 52.0% +-6.4 (together 48.8% +-4.6). So the scouts play it on pillars and not on columns.
 **Way back:** the unmended pillars file, `isolation/scout/pillars-21-g140.json`.
 
-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-mix/`:
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200/` (version 16 played
+`isolation-c220-p140-mix`, the same but for pillars):
 
 - `columns-21.json`: `isolation/scout/columns-21-g220.json` of the shared folder, generation 220 of the self-play, sha256
   `de314bc7b627895a622757ee1ac0e08fa712e0bb0e34da15d83c76a3d3d0e3df`. Taught with frost at an opponent out of sight since generation 177 and with the
   shots into its lanes since about 218. Against generation 180, both with the same search: 58.0% +-4.7 at 800 lines (400 games). Against the older
   live columns network at 800 lines: 85.0% +-7.0 (100 games). It takes the place of generation 200 (versions 15 of spy-master and 20 of
   shock-trooper), against which it has not played by itself. Generation 230 is level with 190 (52.5% +-4.6, 400 games), so 220 goes on
-- `pillars-21.json`: `isolation/scout/pillars-21-g140-ages.json` of the shared folder, sha256
+- `pillars-21.json`: `isolation/scout/pillars-21-g200.json` of the shared folder, generation 200 of the self-play, sha256
+  `27161cf34a77d3378170eec8bcaded2a1eb17bc776fec7b0a395e4a83bc0a0f7`. The mend of the opponent's ages is already in it (`oneages` gives the same file back).
+  Taught with the shots into the lanes since about generation 186 and from games at 6,400 lines a move since 191. Against the older live pillars
+  network at 800 lines: 76.0% +-8.5 (100 games; generation 140 was in the same range). It has not played generation 140: Mike wants the ladder to tell
+- before that `isolation/scout/pillars-21-g140-ages.json`, sha256
   `6bc0e6b4f830c4a1a895eeb911b15f564605c561d96e220609425988a5c8af46`: the file of version 19 (`pillars-21-g140.json`, sha256
   `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`) with the mend. The newer ones are not clearly better: generation 170 against 140, both
   with the frost 51.2% +-6.7, 170 with it against 140 without it 52.8% +-6.6 (200 games each at 800 lines)
@@ -83,7 +89,7 @@ two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map
 **Build** (on the Mac): the commit that adds `tree_pv_unseen_odds` or later, for all the settings (96a125c30 for all but that one); an older program passes over those it does not know. Networks with 663 inputs need
 249e0e4 or later.
 **Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
-**Way back**: spy-master v16's playbook and release (c6cd49c22); `tree_pv_unseen_lanes` false, or spy-master v15's playbook and release (ee898bbaf); the networks and their folder are the same.
+**Way back**: spy-master v16's playbook and its networks' folder `isolation-c220-p140-mix`; the release stays; `tree_pv_unseen_lanes` false, or spy-master v15's playbook and release (ee898bbaf); the networks and their folder are the same.
 
 **Checked in the cloud, on the processor (no Mac at hand):**
 
