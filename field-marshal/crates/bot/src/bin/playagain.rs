@@ -72,7 +72,7 @@ fn main() {
         // the same with the exact solver beside it (`store_check_ticks` 5), at the least margin: the
         // turns asked about with what they give up say what a wider one would have played
         let check = Playbook { store_check_ticks: 5, store_check_hp: 0.5, store_live_ticks: 5, tree_pv_threads: threads as u32, ..pb.clone() };
-        let k = marshal::solvedplay::checked(e, net, &s, x, &check, Instant::now(), ms, 0.5);
+        let k = marshal::solvedplay::checked(e, net, &s, x, &check, Instant::now(), ms, 0.5, 0);
         let gives: Vec<Value> = k.gives.iter().map(|g| json!([turn_json(s.tick, &g.0, e), g.1])).collect();
         let checked = json!([[turn_json(s.tick, &k.turn, e), 1.0]]);
         let mix = |g: &Option<marshal::netsolve::Solve>| g.as_ref().map(|g| g.mix.iter().map(|m| json!([turn_json(s.tick, &m.0, e), m.1])).collect::<Vec<_>>());

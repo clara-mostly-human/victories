@@ -15,9 +15,11 @@
 //! stands still and the other plays its real next turn (so a shot in flight lands): hp of both,
 //! tiles from X to the nearest power pad. Also what the other really did that tick and, when the
 //! learned search decided, its value and the share of its lines on the other's real turn.
+//! `at`, out of sight: the weight of the guesses the search was made at that have the opponent on its true tile, that have
+//! its gun's timer right, that have both, and whether the likeliest has the tile; missing when fixed rules decided.
 //! Nothing here is a result of a game.
 
-use marshal::policy::{decide, pv_forget, pv_ponder, Playbook, LAST_ROOT};
+use marshal::policy::{decide, pv_forget, pv_ponder, Playbook, LAST_PLACES, LAST_ROOT};
 use marshal::tracker::Tracker;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -180,6 +182,8 @@ fn main() {
                     for (name, book) in books.iter() {
                         pv_forget();
                         let mut tracker = Tracker::for_engine(e.clone(), x, r.seed);
+                        tracker.shot_origin |= book.track_shot_origin;
+                        tracker.unseen_deeds |= book.track_unseen;
                         let mut prev: Option<RawTurn> = None;
                         for k in 0..n {
                             let st = &states[k];
@@ -193,6 +197,7 @@ fn main() {
                                 continue;
                             }
                             LAST_ROOT.with(|l| *l.borrow_mut() = None);
+                            LAST_PLACES.with(|l| l.borrow_mut().clear());
                             let d = decide(&tracker, &view, book);
                             if book.tree_pv_ponder > 0 && (d.note == "pv" || d.note.starts_with("pv-gpu")) {
                                 pv_ponder(&tracker, book, book.tree_pv_ponder, None);
@@ -241,6 +246,13 @@ fn main() {
                                 }
                                 share = Some(on as f64 / all_lines.max(1) as f64);
                             }
+                            let at = LAST_PLACES.with(|l| {
+                                let l = l.borrow();
+                                let of = |right: &dyn Fn(&State) -> bool| l.iter().filter(|g| right(&g.0)).map(|g| g.1 as f64).sum::<f64>();
+                                let gun = |g: &State| shot.map(|i| g.fighters[o].cd_attack[i] == fo.cd_attack[i]).unwrap_or(true);
+                                let top = l.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+                                Some([of(&|g| g.fighters[o].pos == fo.pos), of(&gun), of(&|g| g.fighters[o].pos == fo.pos && gun(g)), (top.0.fighters[o].pos == fo.pos) as i32 as f64])
+                            });
                             let me = st.fighters[x];
                             let pw = |f: &victris_engine::state::Fighter| if f.power_until != NO_BUFF { (f.power_until - st.tick).max(0) } else { 0 };
                             let line = json!({
@@ -249,7 +261,7 @@ fn main() {
                                 "xcd": [me.cd_move, me.cd_dash, shot.map(|i| me.cd_attack[i]).unwrap_or(0), frost.map(|i| me.cd_attack[i]).unwrap_or(0), burst.map(|i| me.cd_attack[i]).unwrap_or(0)],
                                 "sent": marshal::session::turn_json(st.tick, &d.turn, e), "real": marshal::session::turn_json(st.tick, &turns[k][x], e),
                                 "same": phys(b1) == phys(*real_next),
-                                "oreal": marshal::session::turn_json(st.tick, &turns[k][o], e), "okind": okind, "share": share, "listed": listed, "value": value,
+                                "oreal": marshal::session::turn_json(st.tick, &turns[k][o], e), "okind": okind, "at": at, "share": share, "listed": listed, "value": value,
                                 "b1": [b1.fighters[x].hp, b1.fighters[o].hp], "r1": [r1.fighters[x].hp, r1.fighters[o].hp],
                                 "b2": [b2.fighters[x].hp, b2.fighters[o].hp], "r2": [r2.fighters[x].hp, r2.fighters[o].hp],
                                 "bpos": b1.fighters[x].pos, "rpos": r1.fighters[x].pos, "bk": bk, "rk": rk,

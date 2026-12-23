@@ -1545,6 +1545,8 @@ struct Ctx<'a> {
     keep: Option<Vec<(u128, Answer, u128, Digest, Option<Box<State>>)>>,
     keep_states: bool,
     keep_min: u32,
+    /// all that is settled on the way (`Met`), for a bot that keeps what it works out
+    met: Option<Vec<Met>>,
     /// the store to look situations up in before solving them (at least `keep_min` ticks deep)
     shelf: Option<&'a std::sync::RwLock<Store>>,
     store_hits: u64,
@@ -1745,6 +1747,56 @@ fn stepped(c: &mut Ctx) {
 }
 
 const INF: i32 = 1_000_000;
+
+/// What a solve settled on its way, over `r` ticks from `s`.
+struct Met {
+    s: State,
+    r: u8,
+    kind: Kind,
+    /// the fighter `v` is for
+    a: u8,
+    v: f64,
+    /// by fighter: the turns that show it, with their odds
+    mix: [Vec<(RawTurn, f32)>; 2],
+    /// by fighter: where a shot of its own would matter (`Why::hit`), each as the tick times 512 and the tile's number. A fighter's are
+    /// what "it gets no more than this" rests on.
+    tiles: [Vec<u16>; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// `v` is the worth to `a` when both choose without seeing the other's turn
+    Worth,
+    /// `a` gets no more than `v`: the other's turns see to it
+    AtMost,
+    /// `a` cannot guarantee more than `v` when the other answers knowing its turns; no limit on what it is worth
+    Floor,
+}
+
+/// Positions with fewer ticks to go are not handed over: two ticks are solved in a tenth of a millisecond, no longer than an answer
+/// takes to be looked up on a disk, and are five in six of all.
+static MET_LEAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+
+/// Hands `Met` over to a bot that keeps it. `mix`, by side: ours first; `why`, by side.
+fn meet(c: &mut Ctx, s: &State, r: u32, (kind, a, v): (Kind, usize, f64), mix: [&[(RawTurn, f32)]; 2], why: [Option<&Why>; 2]) {
+    let (x, checks) = (c.x, c.kill.checks || r < MET_LEAST.load(std::sync::atomic::Ordering::Relaxed));
+    let Some(l) = c.met.as_mut().filter(|_| !checks) else { return };
+    let tiles = |w: Option<&Why>| {
+        let mut l = Vec::new();
+        for (k, on) in w.iter().flat_map(|w| w.hit.iter().enumerate()) {
+            for (i, word) in on.iter().enumerate() {
+                let mut word = *word;
+                while word != 0 {
+                    l.push((k << 9 | i << 6 | word.trailing_zeros() as usize) as u16);
+                    word &= word - 1;
+                }
+            }
+        }
+        l
+    };
+    let by = |z: usize| if x == 0 { z } else { 1 - z };
+    l.push(Met { s: *s, r: r as u8, kind, a: a as u8, v, mix: [0, 1].map(|f| mix[by(f)].to_vec()), tiles: [0, 1].map(|f| tiles(why[by(f)])) });
+}
 
 /// The store's answer for this situation solved `r` ticks deep, when it has one: nothing is
 /// solved again. Our mix comes from our side's record, theirs from their side's (if stored).
@@ -2311,12 +2363,18 @@ fn pure_held(c: &mut Ctx, seat: usize, s: &State, r: u32, k: Spot, hint: Option<
     BOUNDS_HELD[1][r as usize & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let v = pure_search(c, seat, s, r, k, hint, alpha, alpha + 1);
     if let Some(why) = c.kill.why.clone().filter(|_| !c.stop) {
-        if v > alpha {
-            hold_check(c, s, r, 1 - seat, -v as f64, "a bound");
-            c.kill.hold(&c.e.map, &on, 1 - seat, -v as f64, false, why);
-        } else {
-            c.kill.hold(&c.e.map, &on, seat, v as f64, true, why);
+        let (a, most, kind) = if v > alpha { (1 - seat, -v as f64, Kind::AtMost) } else { (seat, v as f64, Kind::Floor) };
+        if kind == Kind::AtMost {
+            hold_check(c, s, r, a, most, "a bound");
         }
+        if c.met.is_some() {
+            // (the turn of the one who guarantees that much; against a floor each turn has an answer of its own)
+            let best: Vec<(RawTurn, f32)> = k.bound(c, seat, s).filter(|_| kind == Kind::AtMost).and_then(|e| e.best).map(|t| (t, 1.0)).into_iter().collect();
+            let (mut mix, mut rests): ([&[(RawTurn, f32)]; 2], [Option<&Why>; 2]) = ([&[]; 2], [None; 2]);
+            (mix[(seat != c.x) as usize], rests[(a != c.x) as usize]) = (&best, Some(&*why));
+            meet(c, s, r, (kind, a, most), mix, rests);
+        }
+        c.kill.hold(&c.e.map, &on, a, most, kind == Kind::Floor, why);
     }
     v
 }
@@ -6924,6 +6982,10 @@ fn limit(c: &mut Ctx, s: &State, r: u32, seat: usize, t: f64, must: bool) -> Opt
         if !w[z].hit.is_empty() {
             hold_check(c, s, r, a, v, "a limit");
             c.kill.hold(&c.e.map, on, a, v, false, std::rc::Rc::new(w[z].clone()));
+            // (the turns that hold it down are the other's)
+            let (mut mix, mut why): ([&[(RawTurn, f32)]; 2], [Option<&Why>; 2]) = ([&[]; 2], [None; 2]);
+            (mix[1 - z], why[z]) = (if z == 0 { &n.ys } else { &n.xs }, Some(&w[z]));
+            meet(c, s, r, (Kind::AtMost, a, v), mix, why);
         }
     }
     let q = c.kill.limits.entry(k).or_insert_with(Limit::new);
@@ -7252,6 +7314,9 @@ fn value(c: &mut Ctx, s: &State, r: u32) -> f64 {
                 }
             }
         }
+        if let Some(w) = whole.as_ref().filter(|w| !w[0].hit.is_empty() && !w[1].hit.is_empty()) {
+            meet(c, s, r, (Kind::Worth, c.x, v), [&n.xs, &n.ys], [Some(&w[0]), Some(&w[1])]);
+        }
         keep(c, s, r, v, &n.xs, &n.ys);
         if let Some((near, wk)) = shared {
             near.worths.put(wk, Worth { v, floor: [0; 2] });
@@ -7578,7 +7643,7 @@ fn next_turns(c: &mut Ctx, s: &State, r: u32, check: u64) -> Vec<serde_json::Val
 /// A next position's answer against a search of that position alone: the worth said, and what
 /// each of its turns gives up.
 fn check_next(c: &Ctx, s: &State, r: u32, seat: usize, a: &Answer, whole: bool) {
-    let mut o = Ctx { e: c.e, win: c.win, x: seat, full: false, merge: c.merge, waste: c.waste, bound: c.bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: c.budget, max_entries: c.max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: c.last, kill: Default::default(), near: None, depth: r };
+    let mut o = Ctx { e: c.e, win: c.win, x: seat, full: false, merge: c.merge, waste: c.waste, bound: c.bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: c.budget, max_entries: c.max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, met: None, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: c.last, kill: Default::default(), near: None, depth: r };
     let v = value(&mut o, s, r);
     if o.stop {
         eprintln!("NEXT not checked: out of time");
@@ -7824,7 +7889,7 @@ fn clear(e: &Engine, s: &State) -> [i32; 3] {
 /// (moved along with the change) holds there; `loss` 0 means the same answer is still right.
 fn vary(e: &Engine, x: usize, start: &State, d: u32, budget: f64, max_entries: usize, small: bool) -> serde_json::Value {
     let win = Window::new(e);
-    let mut c = Ctx { e, win: &win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
+    let mut c = Ctx { e, win: &win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, met: None, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
     let v0 = value(&mut c, start, d);
     if c.stop {
         return json!({ "stopped": true });
@@ -8533,7 +8598,7 @@ fn main() {
                     let mut line = json!({ "g": stem, "t": start.tick, "x": x, "hp": [start.fighters[x].hp, start.fighters[1 - x].hp], "dist": dist, "found": 0 });
                     if let Some((a, sym)) = hit {
                         let d = a.depth as u32;
-                        let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
+                        let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, met: None, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last: None, kill: Default::default(), near: None, depth: 0 };
                         let v = value(&mut c, &start, d);
                         let mix = a.mix(start.fighters[x].pos, sym);
                         let held = if c.stop { None } else { holds(&mut c, &start, d, &mix) };
@@ -8581,7 +8646,7 @@ fn main() {
                             }
                         }
                     }
-                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: max };
+                    let mut c = Ctx { e, win: &win, x, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, met: None, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: max };
                     if merge_checks {
                         for line in merge_check(&mut c, &s, max) {
                             eprintln!("{stem} tick {}: {line}", start.tick);
@@ -8601,7 +8666,7 @@ fn main() {
                 }
                 let run = |full: bool, max: u32| -> Vec<serde_json::Value> {
                     MEMORY_BASE.store(memory_now(), std::sync::atomic::Ordering::Relaxed);
-                    let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
+                    let mut c = Ctx { e, win: &win, x, full, merge, waste, bound: bound && !full, plain: plain && !full, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: if shelf.is_some() && !full { Some(Vec::new()) } else { None }, keep_min: store_min, keep_states: pairs_full, met: None, shelf: if stack && !full { shelf.as_ref() } else { None }, store_hits: 0, fold: fold && !full, fresh: HashMap::new(), fold_hits: 0, gpu: link, last, kill: Default::default(), near: if full { None } else { near }, depth: 0 };
                     let mut rows = Vec::new();
                     let ends = last;
                     let mut last = (0.0, Count::default());
@@ -8726,7 +8791,7 @@ fn main() {
                         // --grade N: what the turns both really played give up, at the deepest
                         if grade > 0 && start.tick % grade == 0 && d == max && d > 1 && !full {
                             let us = gives_up(&mut c, &start, d, both[x], v);
-                            let mut o = Ctx { e, win: &win, x: 1 - x, full, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: link, last: ends, kill: Default::default(), near, depth: d };
+                            let mut o = Ctx { e, win: &win, x: 1 - x, full, merge, waste, bound, plain, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries, stop: false, keep: None, keep_min: 0, keep_states: false, met: None, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: link, last: ends, kill: Default::default(), near, depth: d };
                             let w = value(&mut o, &start, d);
                             let them = if o.stop { None } else { gives_up(&mut o, &start, d, both[1 - x], w) };
                             // a real turn that does better than the best one is a turn the lists lack

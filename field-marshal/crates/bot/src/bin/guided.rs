@@ -102,7 +102,7 @@ fn main() {
                 s.fighters[1 - x].pos = [0, 1].map(|k| g[0][k].as_i64().expect("a tile") as i32);
                 s
             }).collect());
-            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, ends: pb.store_guide_end, sum: pb.store_guide_hidden_sum, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
+            let asked = marshal::guide::Asked { ticks: pb.store_guide_ticks, margin, ahead: pb.store_guide_ahead, ends: pb.store_guide_end, sum: pb.store_guide_hidden_sum, saver: None, end: Instant::now() + std::time::Duration::from_millis(ms), after: Default::default() };
             let r = marshal::guide::refuse(e, n as i64, at, l.iter().map(|g| g[1].as_f64().unwrap_or(1.0) as f32).collect(), x, asked);
             std::thread::sleep(std::time::Duration::from_millis(ms + 20));
             let words: Vec<_> = r.words().iter().map(|w| json!([w.ticks, w.open, w.at, w.cost])).collect();
@@ -164,7 +164,7 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_millis(30));
                     if ms > 0 {
                         let end = Instant::now() + std::time::Duration::from_millis(ms);
-                        let _b = marshal::guide::between(e, &s, x, ours, &replies, pb.store_guide_ticks.max(pb.store_guide_further), on, end);
+                        let _b = marshal::guide::between(e, &s, x, ours, &replies, pb.store_guide_ticks.max(pb.store_guide_further), on, end, None);
                         std::thread::sleep(std::time::Duration::from_millis(ms));
                     }
                     (s, view) = (n, View::from_state(e, &n, x));

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
+use crate::worked::Saver;
 use victris_engine::pvsearch::{same_position, shares, Guide, Keep, Look, PvConfig, Rank, Recall, Told};
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
@@ -157,6 +158,8 @@ pub struct How {
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
     pub shelf: Option<&'static crate::searched::Searched>,
+    /// where all that is settled goes
+    pub saver: Option<Saver>,
     pub started: Instant,
     pub end: Instant,
 }
@@ -191,7 +194,7 @@ const SLICE: f64 = 0.015;
 /// Starts `threads` solvers on what follows from `s` when `me` plays `ours` and the other one of
 /// `replies` (with how likely each is), up to `ticks` ticks, until the time `end` at the latest.
 #[allow(clippy::too_many_arguments)]
-pub fn between(e: &Engine, s: &State, me: usize, ours: RawTurn, replies: &[(RawTurn, f32)], ticks: u32, threads: usize, end: Instant) -> Between {
+pub fn between(e: &Engine, s: &State, me: usize, ours: RawTurn, replies: &[(RawTurn, f32)], ticks: u32, threads: usize, end: Instant, saver: Option<Saver>) -> Between {
     let e = solver::lasting(e);
     let over = Arc::new(AtomicBool::new(false));
     let all: f32 = replies.iter().map(|r| r.1).sum::<f32>().max(1e-9);
@@ -209,7 +212,7 @@ pub fn between(e: &Engine, s: &State, me: usize, ours: RawTurn, replies: &[(RawT
     let list = Arc::new(Mutex::new(list));
     let rank = Rank::mine();
     for _ in 0..threads {
-        let (list, over) = (list.clone(), over.clone());
+        let (list, over, saver) = (list.clone(), over.clone(), saver.clone());
         std::thread::spawn(move || {
             rank.take();
             let late = || over.load(Relaxed) || Instant::now() >= end;
@@ -226,7 +229,7 @@ pub fn between(e: &Engine, s: &State, me: usize, ours: RawTurn, replies: &[(RawT
                 }) else { return };
                 let live = match &mut live {
                     Some(l) if !l.full() => l,
-                    l => l.insert(Live::new(e, &at, me, SLICE, None, false)),
+                    l => l.insert(Live::new(e, &at, me, SLICE, None, false).save_to(&saver)),
                 };
                 live.turn_to(&at);
                 let done = loop {
@@ -277,7 +280,7 @@ pub struct Word {
 }
 
 /// What is asked of the solver at the guesses.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Asked {
     pub ticks: u32,
     pub margin: f64,
@@ -287,6 +290,8 @@ pub struct Asked {
     /// what a way to move costs is added up over the guesses by how likely each is (`likely`), and that sum has the margin; not: one guess
     /// where it costs more is enough
     pub sum: bool,
+    /// where all that is settled goes
+    pub saver: Option<Saver>,
     /// when our turn is chosen; it goes on for `after` longer, with what the next tick's guesses come from
     pub end: Instant,
     pub after: Duration,
@@ -350,7 +355,7 @@ pub fn refuse(e: &Engine, game: i64, guesses: Vec<State>, likely: Vec<f32>, me: 
                 live = None;
             }
             if let Some(s) = r.guesses.first() {
-                let live = live.get_or_insert_with(|| Live::new(e, s, r.me, 1.0, None, false));
+                let live = live.get_or_insert_with(|| Live::new(e, s, r.me, 1.0, None, false).save_to(&r.asked.saver));
                 at_guesses(live, &r);
             }
         }
@@ -360,7 +365,7 @@ pub fn refuse(e: &Engine, game: i64, guesses: Vec<State>, likely: Vec<f32>, me: 
 
 /// One tick of `refuse`.
 fn at_guesses(live: &mut Live, r: &Round) {
-    let Asked { ticks, margin, ahead, ends, sum, end, after } = r.asked;
+    let Asked { ticks, margin, ahead, ends, sum, end, after, .. } = r.asked;
     let left = || (end + after).saturating_duration_since(Instant::now()).as_secs_f64();
     let from = Instant::now();
     let mut worths: Vec<Vec<f64>> = vec![Vec::new(); r.guesses.len()];
@@ -513,7 +518,7 @@ fn left(how: &How) -> f64 {
 }
 
 fn work(e: &'static Engine, s: State, me: usize, by: (&'static PvNet, PvConfig), how: How, sh: &Shared, root: bool) {
-    let new = |s: &State| Live::new(e, s, me, left(&how), None, false);
+    let new = |s: &State| Live::new(e, s, me, left(&how), None, false).save_to(&how.saver);
     let mut top = root.then(|| Top::new(new(&s)));
     let mut live = new(&s);
     while left(&how) > 0.001 {

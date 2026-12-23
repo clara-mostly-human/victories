@@ -33,6 +33,7 @@ use victris_engine::{Engine, State};
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 pub mod solver {
     include!(concat!(env!("OUT_DIR"), "/grow3_solver.rs"));
+    use crate::worked::{spot, Record, Said, Saver};
 
     /// What the solves of one process share: per map its rules, for all maps the tables.
     struct Kit {
@@ -193,6 +194,102 @@ pub mod solver {
         c: Ctx<'static>,
         s: State,
         comparing: bool,
+        /// where what it settles goes (`save_to`)
+        saver: Option<Saver>,
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.hand_over();
+        }
+    }
+
+    /// Whether the record's answer is that of `s` (see `worked`), and then which fighter is its first.
+    pub fn fits(e: &Engine, s: &State, w: &Record) -> Option<usize> {
+        let (k, r) = (kit(e), w.ticks as u32);
+        let of = |s: &State| {
+            let look = k.win.look(s, r);
+            [0, 1].map(|f| k.win.key_of(s, f, &look)).into_iter().enumerate().find(|(_, q)| q.0 == w.key).map(|(f, q)| (f, q.1))
+        };
+        if let Some((first, _)) = of(s) {
+            return Some(first);
+        }
+        let n = s.n_projectiles as usize;
+        // all shots left out, or one
+        (0..=if n > 1 { n } else { 0 }).filter(|_| n > 0).find_map(|i| {
+            let mut t = *s;
+            if i == 0 {
+                t.n_projectiles = 0;
+            } else {
+                t.projectiles[i - 1..n].rotate_left(1);
+                t.n_projectiles -= 1;
+            }
+            let (first, sym) = of(&t)?;
+            let left = |j: usize| i == 0 || j == i - 1;
+            let crosses = s.projectiles().iter().enumerate().filter(|(j, _)| left(*j)).any(|(_, p)| {
+                let (whose, you) = (p.owner as usize, 1 - p.owner as usize);
+                let (l, from) = (&w.tiles[whose ^ first], s.fighters[you].pos);
+                let mut on = false;
+                k.win.flight(p, r as i32, |n, t| on |= l.binary_search(&spot(n as usize, sym.v([t[0] - from[0], t[1] - from[1]]))).is_ok());
+                on
+            });
+            // more in the air against the one held down can end the game sooner, and with it what the other would still have got from a pad
+            let held: &[usize] = match w.said {
+                Said::Worth => &[0, 1],
+                Said::First | Said::FloorFirst => &[0],
+                Said::Second | Said::FloorSecond => &[1],
+            };
+            let sooner = held.iter().map(|z| first ^ z).any(|a| s.fighters[a].hp <= harm(k.e, s, 1 - a, r).1 && pads_near(k.e, s, 1 - a, r, PadKind::Health) > 0);
+            (!crosses && !sooner).then_some(first)
+        })
+    }
+
+    /// The worth of `s` over `r` ticks to fighter `x`, solved afresh within `secs`; what is settled on the way goes to `to`.
+    pub fn afresh(e: &Engine, s: &State, x: usize, r: u32, secs: f64, to: &Option<Saver>) -> Option<f64> {
+        Live::new(e, s, x, secs, None, false).save_to(to).worth(r)
+    }
+
+    /// Whether fighter `x` can guarantee more than `v` over `r` ticks when the other answers knowing its turns, found afresh.
+    pub fn guarantees(e: &Engine, s: &State, x: usize, r: u32, v: i32, secs: f64) -> Option<bool> {
+        let mut l = Live::new(e, s, x, secs, None, false);
+        l.c.depth = r;
+        let w = floor_by_itself(&mut l.c, s, r, x, v);
+        (!l.c.stop).then_some(w > v)
+    }
+
+    /// `m` as it is kept (`worked`). None: a turn that has no place in a record.
+    fn record(k: &Kit, m: &Met) -> Option<Record> {
+        let (w, s) = (k.e.map.w, &m.s);
+        let look = k.win.look(s, m.r as u32);
+        let keys = [0, 1].map(|f| k.win.key_of(s, f, &look));
+        let first = (keys[1].0 < keys[0].0) as usize;
+        let (key, sym) = keys[first];
+        let mut tiles: [Vec<u16>; 2] = [0, 1].map(|z| {
+            // (they are on the way of the other)
+            let from = s.fighters[first ^ z ^ 1].pos;
+            let place = |n: i32| sym.v([n % w - from[0], n / w - from[1]]);
+            m.tiles[first ^ z].iter().map(|t| spot((t >> 9) as usize, place((t & 511) as i32))).collect()
+        });
+        tiles.iter_mut().for_each(|t| t.sort_unstable());
+        let mut mix: [Vec<(u32, f32)>; 2] = Default::default();
+        for z in 0..2 {
+            for (t, p) in &m.mix[first ^ z] {
+                mix[z].push((store::pack(t, s.fighters[first ^ z].pos, sym)?, *p));
+            }
+            mix[z].sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            mix[z].truncate(255);
+        }
+        let a_first = m.a as usize == first;
+        let (said, v) = match (m.kind, a_first) {
+            (Kind::Worth, _) => (Said::Worth, if a_first { m.v } else { -m.v }),
+            (Kind::AtMost, true) => (Said::First, m.v),
+            (Kind::AtMost, false) => (Said::Second, m.v),
+            (Kind::Floor, true) => (Said::FloorFirst, m.v),
+            (Kind::Floor, false) => (Said::FloorSecond, m.v),
+        };
+        // (a limit never gets lower by the rounding)
+        let v = if said != Said::Worth && ((v as f32) as f64) < v { (v as f32).next_up() } else { v as f32 };
+        Some(Record { key, ticks: m.r, said, v, mix, tiles })
     }
 
     /// `Live::judge` for one fighter.
@@ -254,10 +351,29 @@ pub mod solver {
             let c = Ctx {
                 e: k.e, win: &k.win, x, full: false, merge: true, waste: true, bound: true, plain: false,
                 pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 1_500_000, stop: false,
-                keep: keep.then(Vec::new), keep_min: 2, keep_states: false, shelf, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None,
+                keep: keep.then(Vec::new), keep_min: 2, keep_states: false, met: None, shelf, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None,
                 last: Some(Last { rules: &k.rules, games: &t.games }), kill: Default::default(), near: Some(Near { worths: &t.worths, bounds: &t.bounds }), depth: 0,
             };
-            Live { c, s: *s, comparing: false }
+            Live { c, s: *s, comparing: false, saver: None }
+        }
+
+        /// Positions with at least this many ticks to go are kept (as built: 3), in all solves of the process.
+        pub fn keep_from(ticks: u32) {
+            MET_LEAST.store(ticks.max(2), std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// All it settles from now on goes to `to`: what it has whenever it turns to another position, and the rest when it is dropped.
+        pub fn save_to(mut self, to: &Option<Saver>) -> Live {
+            self.c.met = to.as_ref().map(|_| Vec::new());
+            self.saver = to.clone();
+            self
+        }
+
+        fn hand_over(&mut self) {
+            if let (Some(to), Some(met)) = (&self.saver, self.c.met.as_mut().filter(|m| !m.is_empty())) {
+                let (met, e) = (std::mem::take(met), self.c.e);
+                to.take(met.len(), Box::new(move |put| met.iter().for_each(|m| if let Some(r) = record(kit(e), m) { put(r, &m.s) })));
+            }
         }
 
         /// Solves one tick deeper at a time up to `max`; the deepest answer finished in time.
@@ -394,6 +510,7 @@ pub mod solver {
         /// The same solver on another position of the same game, seen by the same fighter: what was
         /// found so far stays.
         pub fn turn_to(&mut self, s: &State) {
+            self.hand_over();
             self.s = *s;
             self.comparing = false;
         }
