@@ -17,7 +17,8 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_unseen_frost` | frost at an opponent out of sight, thrown at the wall or corner that the shots from cover are aimed at. Needs `tree_pv_corner_shots` and `tree_pv_wall_shots`. Without it the search never throws one there, and real opponents throw 1 to 2 a game at us |
 | `tree_pv_unseen_lanes` | shots at every tile an opponent out of sight can be on after its own turn, past corners and off a wall, however far off. Needs `tree_pv_unseen_lead`. Without it there is only the shot at the tile it is believed to stand on now, and none where no line reaches that tile or it is further off than sight goes; about 40% of songbirdx_com's shots from out of sight are of those kinds |
 
-`isolation.json` is spy-master's version 15 (Dec 23: ee898bbaf) with `tree_pv_unseen_lanes` on columns and pillars, which version 15's program
+`isolation.json` is shock-trooper's version 20 (Dec 23: 00434b5f7) with generation 220 on columns in place of 200, and nothing else changed. That was
+spy-master's version 15 (ee898bbaf) with `tree_pv_unseen_lanes` on columns and pillars, which version 15's program
 passes over, and nothing else changed. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
 512x256 from blank). There the search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden
 (`tree_pv_fog_ticks` 1000), as in their lessons. The open map as spy-master, with its network, plus `track_unseen`, `track_healing`,
@@ -26,12 +27,13 @@ passes over, and nothing else changed. Columns and pillars have the networks tha
 **On the GPU:** `tree_pv_flow_out` 2 and `tree_pv_flow_waiting` 2,048, as spy-master and as in versions 17 to 19. Its store is 800,000 positions, about
 0.9 GB.
 
-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c200-p140/`:
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140/`:
 
-- `columns-21.json`: `isolation/scout/columns-21-g200.json` of the shared folder, generation 200 of the self-play, sha256
-  `99f03c5020885e4b14d343ffcb2fbb9df86ac042ef4158467ebed898f6467e9b`. Taught with frost at an opponent out of sight since generation 177.
-  With that frost against generation 160 (version 19's) without it: 59.8% +-6.4 at 800 lines (200 games), 67.0% +-8.6 at 10,000 lines (100 games).
-  Against the older live columns network at 800 lines: 82.5% +-6.6 (100 games)
+- `columns-21.json`: `isolation/scout/columns-21-g220.json` of the shared folder, generation 220 of the self-play, sha256
+  `de314bc7b627895a622757ee1ac0e08fa712e0bb0e34da15d83c76a3d3d0e3df`. Taught with frost at an opponent out of sight since generation 177 and with the
+  shots into its lanes since about 218. Against generation 180, both with the same search: 58.0% +-4.7 at 800 lines (400 games). Against the older
+  live columns network at 800 lines: 85.0% +-7.0 (100 games). It takes the place of generation 200 (versions 15 of spy-master and 20 of
+  shock-trooper), against which it has not played by itself. Generation 230 is level with 190 (52.5% +-4.6, 400 games), so 220 goes on
 - `pillars-21.json`: `isolation/scout/pillars-21-g140.json` of the shared folder, the file of version 19, sha256
   `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`. The newer ones are not clearly better: generation 170 against 140, both
   with the frost 51.2% +-6.7, 170 with it against 140 without it 52.8% +-6.6 (200 games each at 800 lines)
@@ -44,7 +46,8 @@ the processor, give the same moves as the search it is checked against (`tests/f
 
 **Shots into the lanes of an opponent out of sight**, the same network with them against without them, 800 lines a move, both from their own view:
 columns 200 55.2% +-6.7, pillars 170 59.8% +-7.2 (200 games each). The networks were never taught with them; the training games have them since
-Dec 23 12:07Z. Against an opponent that has none but whose search expects them of us: columns 55.8% +-6.3 (200 games).
+Dec 23 12:07Z. Against an opponent that has none but whose search expects them of us: columns 55.8% +-6.3, pillars 170 51.7% +-6.3,
+hp +5.0 a game (200 games each).
 The shots are added to the root's list by the same code for the processor and the chip (`pvsearch::lead_turns`), so nothing new runs on the
 chip; with its kernels run on the processor it makes the same choices as the ordinary search, line for line, in 40 of 40 positions on columns
 and 36 of 40 on pillars (39 of 40 there without them). In the engine every one of 12,609 such shots hits a fighter that stands where its turn takes it (`tests/pvnet.rs`).
