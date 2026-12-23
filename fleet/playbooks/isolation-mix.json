@@ -57,7 +57,7 @@
         "tree_pv_frost_reach": true,
         "tree_pv_whole_list": true,
         "tree_pv_dodge": true,
-        "tree_pv_mix": 0.08
+        "tree_pv_mix": 0.07
       },
       "pillars-21": {
         "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
@@ -69,7 +69,7 @@
         "tree_pv_frost_reach": true,
         "tree_pv_whole_list": true,
         "tree_pv_dodge": true,
-        "tree_pv_mix": 0.08
+        "tree_pv_mix": 0.07
       }
     }
   },

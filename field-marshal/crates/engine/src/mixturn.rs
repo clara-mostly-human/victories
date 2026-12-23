@@ -24,15 +24,19 @@ pub struct How {
     pub answers: usize,
     /// ours with a smaller part of the most searched turn's lines are not
     pub least: f32,
-    /// every pair of the table gets this many lines
+    /// every pair of the table gets this many lines; where one has not even a quarter of them the search's own turn is sent. (With 25 lines a pair the mix
+    /// lost to the same bot without it, 29% of 40 games on pillars; with up to 1,000 it was level.)
     pub floor: u32,
     pub handicap: f32,
     pub gain: f32,
+    /// how far to count on being read, from 0 to 1. The rest of the time the opponent is taken to send what its own lines say, the most searched turn most
+    /// of all (their squares): there a turn has to do well too, or the mix pays every opponent for what only a reader could take. 1: a reader always.
+    pub read: f32,
 }
 
 impl Default for How {
     fn default() -> How {
-        How { most: 6, answers: 3, least: 0.02, floor: 1000, handicap: 0.02, gain: 0.05 }
+        How { most: 6, answers: 3, least: 0.02, floor: 1000, handicap: 0.02, gain: 0.05, read: 1.0 }
     }
 }
 
@@ -46,6 +50,8 @@ pub struct Table {
     me: usize,
     pub ours: Vec<usize>,
     pub theirs: Vec<usize>,
+    /// how often the other sends each of them when it doesn't read us
+    odds: Vec<f32>,
     /// pairs that end the game: their result for `me`
     known: Vec<Option<f32>>,
 }
@@ -100,7 +106,10 @@ impl Table {
                 known.push(outcome(&s).map(|v| if me == 0 { v } else { -v }));
             }
         }
-        Some(Table { me, ours, theirs, known })
+        let square = |j: &usize| (lists[1 - me][*j].1 as f32).powi(2);
+        let all: f32 = theirs.iter().map(square).sum();
+        let odds = theirs.iter().map(|j| square(j) / all).collect();
+        Some(Table { me, ours, theirs, odds, known })
     }
 
     /// The pairs that need lines, fighter 0's turn first.
@@ -109,7 +118,7 @@ impl Table {
         all.zip(&self.known).filter(|p| p.1.is_none()).map(|p| p.0).collect()
     }
 
-    /// Solves it. None: a pair was never met, so the table has a hole.
+    /// Solves it. None: a pair is not known well enough.
     pub fn solve(&self, how: &How, cell: Cell) -> Option<Mixed> {
         let (rows, cols) = (self.ours.len(), self.theirs.len());
         let mut m = Vec::with_capacity(rows * cols);
@@ -117,11 +126,14 @@ impl Table {
             for (c, &j) in self.theirs.iter().enumerate() {
                 let v = match (self.known[r * cols + c], seen_by(self.me, i, j, cell)) {
                     (Some(v), _) => v,
-                    (None, (_, 0)) => return None,
+                    (None, (_, n)) if n == 0 || n < how.floor / 4 => return None,
                     (None, (v, _)) => v,
                 };
                 m.push(if r == 0 { v } else { v - how.handicap });
             }
+            let row = &mut m[r * cols..];
+            let usual: f32 = row.iter().zip(&self.odds).map(|(v, o)| v * o).sum();
+            row.iter_mut().for_each(|v| *v = how.read * *v + (1.0 - how.read) * usual);
         }
         // what a mix is sure of: the other answers it as well as it can
         let sure = |x: &[f32]| (0..cols).map(|c| (0..rows).map(|r| x[r] * m[r * cols + c]).sum::<f32>()).fold(f32::MAX, f32::min);
@@ -230,7 +242,7 @@ mod tests {
     }
 
     fn table(rows: usize, cols: usize) -> Table {
-        Table { me: 0, ours: (0..rows).collect(), theirs: (0..cols).collect(), known: vec![None; rows * cols] }
+        Table { me: 0, ours: (0..rows).collect(), theirs: (0..cols).collect(), odds: (0..cols).map(|c| if c == 0 { 1.0 } else { 0.0 }).collect(), known: vec![None; rows * cols] }
     }
 
     #[test]
@@ -245,8 +257,22 @@ mod tests {
         let got = table(2, 2).solve(&how, &|i, j| (m[i][j], 1000)).unwrap();
         assert!(got.shares.len() == 2 && got.gain > 0.2, "{got:?}");
         assert!((got.shares.iter().map(|s| s.1).sum::<f32>() - 1.0).abs() < 1e-5);
-        // and a pair nobody has met leaves the choice to the search
+        // and a pair nobody has met, or hardly anybody, leaves the choice to the search
         assert!(table(2, 2).solve(&how, &|i, j| (m[i][j], (i + j) as u32)).is_none());
+        assert!(table(2, 2).solve(&how, &|i, j| (m[i][j], if i + j == 2 { 100 } else { 1000 })).is_none());
+    }
+
+    #[test]
+    fn it_sends_what_beats_the_usual_turn_once_it_hardly_counts_on_a_reader() {
+        // (the opponent's usual turn is its first one: against that our second does better, against its other one our first)
+        let m = [[-0.6, 0.1], [0.0, -0.3]];
+        let share = |read: f32| {
+            let got = table(2, 2).solve(&How { read, ..How::default() }, &|i, j| (m[i][j], 1000)).unwrap();
+            got.shares.iter().filter(|s| s.0 == 1).map(|s| s.1).sum::<f32>()
+        };
+        // (what the reader takes from more of our second turn grows .42 as fast as what it brings against the usual turn grows .58)
+        let got = [0.0, 0.5, 0.7, 1.0].map(share);
+        assert!(got[0] == 1.0 && got[1] == 1.0 && got[2] < 0.75 && (got[2] - got[3]).abs() < 0.01, "{got:?}");
     }
 
     #[test]

@@ -162,3 +162,27 @@ Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p2
 It is the network for the processor there too (`tree_pv_dir` in the map's section). Checked in the cloud with this playbook as it is, the processor in the chip's place and without the chip:
 whole games on the open map, every tick decided by the search, no turn the engine did not take (`tests/pvflow.rs` has such a game now).
 **Way back:** `isolation.json`.
+
+## The mixed final move (`isolation-mix.json`)
+
+`isolation.json` with `tree_pv_mix` 0.07 on columns and pillars, for the build of claude/project-thread-a6xzov. Both sides move at once, so a turn that is always sent can be
+read. With the opponent in sight the last 7% of the move (31 ms) go to the pairs of our six most searched turns and the opponent's six, and the best answers to our first three.
+The small table is solved as a game. Where an opponent that knew our most searched turn could take 0.05 or more (results run from -1 to 1, so 2.5 points of the chance to win), the
+turn is drawn from the solution; elsewhere the most searched one is sent as before. A turn is never drawn where a pair has fewer than 250 lines.
+
+- An opponent with our own network that works out our next turn (columns 220, 800 lines of reading, same starts with and without the mix): it wins 81.3% of 75 games against us without it
+  and 39.3% with it at 3,200 lines a move, 83.0% and 65.5% of 100 at 800
+- Against the same bot without it: level, 52.2% +-10.1 over 90 games on columns and pillars at 3,200 lines. With only 25 lines a pair it lost (29% of 40 games on pillars): hence the 250
+- On the mini beside five bots (mix-and-lists-43e5fcf3b.txt in the shared folder): 5% fills 77 to 90% of the pairs to 1,000 lines, 10% all of them; latest move 4 and 10 ms over time
+- The open map: not played, so off there
+
+| playbook key | what it does |
+|---|---|
+| `tree_pv_mix` | the share of the move's time or lines held back for the pairs; 0: off |
+| `tree_pv_mix_gain` | drawn from what gain on (0.05) |
+| `tree_pv_mix_lines` | lines for each pair (1,000); under a quarter of them for any, nothing is drawn |
+| `tree_pv_mix_read` | how far to count on being read (1: always). Below 1 a drawn turn has to do well against the opponent's usual turns too |
+
+**Look at after the start:** the tick log's `"mixed": [gain, share of the most searched turn, turns to choose from]`, there only where a turn was drawn: about 5 to 15% of the ticks in
+sight; and dashes and repulsors a game, which should stay where they were.
+**Way back:** `isolation.json`.

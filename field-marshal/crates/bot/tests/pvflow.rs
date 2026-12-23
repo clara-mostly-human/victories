@@ -91,7 +91,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
 
     // the last choice as a game (`tree_pv_mix`): turns are drawn in sight, by this search, and the engine takes them all; without the setting none is
     assert_eq!(PV_MIX_STATS[0].load(Relaxed), 0);
-    let mix = Playbook { tree_pv_mix: 0.3, tree_pv_mix_gain: 0.01, ..own };
+    let mix = Playbook { tree_pv_mix: 0.3, tree_pv_mix_gain: 0.01, tree_pv_mix_lines: 4, ..own };
     for (map, seed) in [("columns-21", 17), ("pillars-21", 18)] {
         let before = (counts(), [0, 1].map(|i| PV_MIX_STATS[i].load(Relaxed)));
         let g = play(&Engine::shipped(map), seed, [&mix, &mix]);

@@ -375,6 +375,10 @@ pub struct Playbook {
     pub tree_pv_mix: f64,
     /// With `tree_pv_mix`: from what gain on (a result from -1 to 1: .05 is two and a half points of the chance to win).
     pub tree_pv_mix_gain: f64,
+    /// With `tree_pv_mix`: the lines every pair is to have (`mixturn::How::floor`).
+    pub tree_pv_mix_lines: u32,
+    /// With `tree_pv_mix`: how far to count on being read, from 0 to 1 (`mixturn::How::read`).
+    pub tree_pv_mix_read: f64,
     /// The learned search's turn chosen by `pvsearch::Search::weigh`: this share (0 to 0.5) of
     /// each tick's search is held back and spent setting our likely turns against the
     /// opponent's turns, pair by pair; the turn that does best is sent in place of the most
@@ -785,6 +789,8 @@ impl Default for Playbook {
             tree_pv_ponder: 0,
             tree_pv_mix: 0.0,
             tree_pv_mix_gain: victris_engine::mixturn::How::default().gain as f64,
+            tree_pv_mix_lines: victris_engine::mixturn::How::default().floor,
+            tree_pv_mix_read: victris_engine::mixturn::How::default().read as f64,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
             tree_pv_threads: 1,
@@ -874,7 +880,7 @@ impl Playbook {
     }
     /// How `tree_pv_mix` weighs the pairs of turns.
     pub fn mix_how(&self) -> victris_engine::mixturn::How {
-        victris_engine::mixturn::How { gain: self.tree_pv_mix_gain as f32, ..Default::default() }
+        victris_engine::mixturn::How { gain: self.tree_pv_mix_gain as f32, read: self.tree_pv_mix_read as f32, floor: self.tree_pv_mix_lines, ..Default::default() }
     }
     /// `tree_pv_pull`, or the search's own.
     pub fn pull(&self) -> f32 {
@@ -1133,6 +1139,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_mix_gain").and_then(Value::as_f64) {
             p.tree_pv_mix_gain = x.clamp(0.0, 2.0);
+        }
+        if let Some(x) = v.get("tree_pv_mix_lines").and_then(Value::as_u64) {
+            p.tree_pv_mix_lines = x.clamp(1, 100_000) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_mix_read").and_then(Value::as_f64) {
+            p.tree_pv_mix_read = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("tree_pv_weigh").and_then(Value::as_f64) {
             p.tree_pv_weigh = x.clamp(0.0, 0.5);
