@@ -1,7 +1,7 @@
 // The searches of `forest.h` on the graphics chip: a kernel for every step, each a thin cover over the function there.
 // `Stream` (forest.rs) has the order of the steps. Some take their number of thread groups from `FCount::args`.
-#define FOREST constant FTree* told [[buffer(9)]], device const FPlace* table [[buffer(10)]], device FCount* count [[buffer(11)]], device GFresh* fresh [[buffer(12)]], device GSeen* seen [[buffer(13)]], device char* store [[buffer(14)]], device FTree* trees [[buffer(15)]], device char* own [[buffer(16)]], device GRow* ring [[buffer(19)]], device FBoard* boards [[buffer(20)]], constant FAsk& ask [[buffer(30)]]
-#define THIS Forest w; w.A = &ask; w.N = count; w.fresh = fresh; w.seen = seen; w.store = store; w.trees = trees; w.told = told; w.table = table; w.ring = ring; w.boards = boards; \
+#define FOREST constant FTree* told [[buffer(9)]], device const FPlace* table [[buffer(10)]], device FCount* count [[buffer(11)]], device GFresh* fresh [[buffer(12)]], device GSeen* seen [[buffer(13)]], device char* store [[buffer(14)]], device FTree* trees [[buffer(15)]], device char* own [[buffer(16)]], device GRow* ring [[buffer(19)]], device FBoard* boards [[buffer(20)]], device const GPos* asked [[buffer(17)]], device const uint* asked_view [[buffer(18)]], device GRow* answers [[buffer(21)]], constant FAsk& ask [[buffer(30)]]
+#define THIS Forest w; w.A = &ask; w.N = count; w.fresh = fresh; w.seen = seen; w.store = store; w.trees = trees; w.told = told; w.table = table; w.ring = ring; w.boards = boards; w.asked = asked; w.asked_view = asked_view; w.answers = answers; \
     w.lines = (device FLine*)(own + SC_LINES); w.tails = (device FStep*)(own + SC_TAILS); w.leaf = (device uint*)(own + SC_LEAF); w.grow = (device uint*)(own + SC_GROW); w.leaf_row = (device uint*)(own + SC_ROW); w.leaf_pos = (device GPos*)(own + SC_POS)
 
 kernel void w_walk(FOREST, uint g [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
@@ -51,4 +51,8 @@ kernel void w_leaf(TABLES, FOREST, NETIN, uint i [[thread_position_in_grid]]) {
 kernel void w_back(FOREST, device const float* out [[buffer(29)]], uint i [[thread_position_in_grid]]) {
     THIS;
     f_back(w, out, i);
+}
+kernel void w_answer(FOREST, device const float* out [[buffer(29)]], uint i [[thread_position_in_grid]]) {
+    THIS;
+    f_answer(w, out, i);
 }

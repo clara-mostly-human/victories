@@ -107,6 +107,9 @@ struct At {  // (as `RawAt` in forest.rs)
     const FPlace* table;
     GRow* ring;
     FBoard* boards;
+    const GPos* asked;
+    const uint* asked_view;
+    GRow* answers;
     char* own;
     ushort* idx;
     float* val;
@@ -114,7 +117,7 @@ struct At {  // (as `RawAt` in forest.rs)
 };
 static Forest forest_at(const At* a, const FAsk* ask) {
     char* o = a->own;
-    return Forest{ask, a->N, a->fresh, a->seen, a->store, a->trees, a->trees, a->table, a->ring, a->boards, (FLine*)(o + SC_LINES), (FStep*)(o + SC_TAILS), (uint*)(o + SC_LEAF), (uint*)(o + SC_GROW), (GPos*)(o + SC_POS), (uint*)(o + SC_ROW)};
+    return Forest{ask, a->N, a->fresh, a->seen, a->store, a->trees, a->trees, a->table, a->ring, a->boards, a->asked, a->asked_view, a->answers, (FLine*)(o + SC_LINES), (FStep*)(o + SC_TAILS), (uint*)(o + SC_LEAF), (uint*)(o + SC_GROW), (GPos*)(o + SC_POS), (uint*)(o + SC_ROW)};
 }
 // a wave as far as the network
 void fo_down(const Tables* tab, const At* at, const FAsk* ask, unsigned threads) {
@@ -133,6 +136,7 @@ void fo_down(const Tables* tab, const At* at, const FAsk* ask, unsigned threads)
 void fo_up(const At* at, const FAsk* ask, const float* out, unsigned threads) {
     Forest w = forest_at(at, ask);
     each(ask->trees * ask->k, threads, [&](uint i) { f_back(w, out, i); });
+    for (uint i = 0; i < ask->reads; i++) f_answer(w, out, i);
 }
 // The kernels' functions one by one, for holding them against the engine.
 void fo_step(const Tables* t, const GPos* s, const uint* codes, GPos* out, int n) {

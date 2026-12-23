@@ -1,7 +1,7 @@
 //! A forest on a Mac's GPU: its memory, its kernels, and the waves as command buffers (`shim.m`).
 
 use crate::forest::*;
-use crate::{Tables, CAPIN, OUT};
+use crate::{GPos, Tables, CAPIN, OUT};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::Arc;
 use victris_engine::pvnet::{PvNet, CLASSES, IN};
@@ -25,8 +25,8 @@ extern "C" {
 
 const KERNELS: &str = concat!(include_str!("head.metal"), "\n#define H1 512\n#define H2 256\n#define OUT 72\n", "FOREST_DEFINES\n", include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("forest.h"), "\n", include_str!("forest.metal"));
 /// The steps of a wave, in their order, and where in `FCount::args` their numbers of thread groups are (-1: `Line::steps` says).
-pub const STEPS: [(&str, i32); 10] = [("w_walk", -1), ("w_next", -1), ("w_grow", 0), ("w_lists", 1), ("w_leaf", 2), ("first", 3), ("second", 4), ("third", 5), ("w_back", -1), ("", 0)];
-const N: usize = STEPS.len() - 1;
+pub const STEPS: [(&str, i32); 10] = [("w_walk", -1), ("w_next", -1), ("w_grow", 0), ("w_lists", 1), ("w_leaf", 2), ("first", 3), ("second", 4), ("third", 5), ("w_back", -1), ("w_answer", -1)];
+const N: usize = STEPS.len();
 /// where `FCount::args` begins
 const ARGS: i32 = 32;
 const VIEWS: usize = 2 * LINES_MOST;
@@ -44,6 +44,11 @@ pub fn half(v: f32) -> u16 {
     let e = ((b >> 23) & 255) as i32 - 127;
     let m = (a / (2.0f32).powi(e) * 1024.0).round_ties_even() as i32;
     sign | (((e + 15) << 10) + m - 1024) as u16
+}
+/// A half float as a float.
+fn whole(h: u16) -> f32 {
+    let (sign, e, m) = (if h >> 15 != 0 { -1.0 } else { 1.0 }, (h >> 10 & 31) as i32, (h & 1023) as f32);
+    sign * match e { 0 => m * 2f32.powi(-24), 31 => f32::INFINITY, _ => (1024.0 + m) * 2f32.powi(e - 25) }
 }
 /// A network's weights as the kernels read them: all in one buffer, the biases in another; the score and the kinds of turn side by side.
 fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
@@ -71,8 +76,10 @@ impl Gpu {
         Ok(b)
     }
 }
+/// What the processor writes for a hand-over and reads after it, one for each that may be out: buffers and where they are.
+struct Place { table: (i32, *mut FPlace), asked: (i32, *mut GPos), views: (i32, *mut u32), answers: (i32, *const u16) }
 /// A stream's part of it.
-struct Line { q: *mut c_void, counts: i32, count: *mut FCount, tables: Vec<(i32, *mut FPlace)> }
+struct Line { q: *mut c_void, counts: i32, count: *mut FCount, places: Vec<Place> }
 unsafe impl Send for Line {}
 impl Line {
     fn steps(&self, asks: &[FAsk]) -> Vec<Step> {
@@ -83,24 +90,30 @@ impl Line {
                     0 => (a.trees, 32),
                     1 => (1, 1),
                     8 => ((a.trees * a.k).div_ceil(32), 32),
+                    9 => (a.reads.div_ceil(32), 32),
                     _ => (0, 32),
                 };
+                if *args < 0 && groups == 0 { continue; }
                 s.push(Step { kernel: kernel as i32, args: if *args < 0 { -1 } else { ARGS + 12 * args }, wave: wave as u32, groups: [groups, 1, 1], threads: [threads, if kernel == 5 { 4 } else { 1 }, 1] });
             }
         }
         s
     }
-    fn table(&self, place: usize, table: &[FPlace]) {
-        let (b, p) = self.tables[place];
+    fn load(&self, place: usize, l: &Load) {
+        let p = &self.places[place];
         unsafe {
-            std::ptr::copy_nonoverlapping(table.as_ptr(), p, table.len());
-            fm_bind(self.q, 10, b, 0);
+            std::ptr::copy_nonoverlapping(l.table.as_ptr(), p.table.1, l.table.len());
+            std::ptr::copy_nonoverlapping(l.asked.as_ptr(), p.asked.1, l.asked.len());
+            std::ptr::copy_nonoverlapping(l.views.as_ptr(), p.views.1, l.views.len());
+            for (slot, b) in [(10, p.table.0), (17, p.asked.0), (18, p.views.0), (21, p.answers.0)] {
+                fm_bind(self.q, slot, b, 0);
+            }
         }
     }
 }
 impl Chip for Line {
-    fn hand(&mut self, place: usize, asks: &[FAsk], table: &[FPlace]) {
-        self.table(place, table);
+    fn hand(&mut self, place: usize, asks: &[FAsk], load: &Load) {
+        self.load(place, load);
         let s = self.steps(asks);
         unsafe { fm_hand(self.q, asks.as_ptr() as *const c_void, size_of::<FAsk>(), s.as_ptr(), s.len() as i32, self.counts) };
     }
@@ -109,12 +122,13 @@ impl Chip for Line {
     }
     fn busy(&self) -> f64 { unsafe { fm_worked(self.q) } }
     fn count(&self) -> FCount { unsafe { std::ptr::read_volatile(self.count) } }
-    fn time(&mut self, asks: &[FAsk], table: &[FPlace]) -> Vec<f64> {
-        self.table(0, table);
+    fn told(&self, place: usize, n: usize) -> Vec<f32> { (0..n * OUT).map(|i| whole(unsafe { *self.places[place].answers.1.add(i) })).collect() }
+    fn time(&mut self, asks: &[FAsk], load: &Load) -> Vec<f64> {
+        self.load(0, load);
         let s = self.steps(asks);
         let mut t = vec![0.0; s.len()];
         let ok = unsafe { fm_time(self.q, asks.as_ptr() as *const c_void, size_of::<FAsk>(), s.as_ptr(), s.len() as i32, self.counts, t.as_mut_ptr()) };
-        if ok == 0 { Vec::new() } else { (0..N).map(|k| t.iter().skip(k).step_by(N).sum()).collect() }
+        if ok == 0 { Vec::new() } else { (0..N).map(|k| s.iter().zip(&t).filter(|s| s.0.kernel == k as i32).map(|s| s.1).sum()).collect() }
     }
 }
 
@@ -147,8 +161,14 @@ pub fn open(how: How, mut tables: Tables, nets: &[&PvNet], c: f32, fpu: f32, eve
         for (slot, b) in all.iter().chain(&mine) {
             unsafe { fm_bind(q, *slot, *b, 0) };
         }
-        let tables = (0..how.out).map(|_| g.buffer(LINES_MOST * size_of::<FPlace>(), false, false).map(|b| (b, ptr(b) as *mut FPlace))).collect::<Result<_, _>>()?;
-        chips.push(Box::new(Line { q, counts, count: ptr(counts) as *mut FCount, tables }));
+        let mut places = Vec::new();
+        for _ in 0..how.out {
+            let b = [LINES_MOST * size_of::<FPlace>(), READS_MOST * size_of::<GPos>(), READS_MOST * 4, READS_MOST * OUT * 2].map(|n| g.buffer(n, false, false));
+            let [t, a, v, w] = b;
+            let (t, a, v, w) = (t?, a?, v?, w?);
+            places.push(Place { table: (t, ptr(t) as *mut FPlace), asked: (a, ptr(a) as *mut GPos), views: (v, ptr(v) as *mut u32), answers: (w, ptr(w) as *const u16) });
+        }
+        chips.push(Box::new(Line { q, counts, count: ptr(counts) as *mut FCount, places }));
     }
     unsafe { fm_ready(g.0) };
     let room = unsafe { fm_room(g.0) } as usize;

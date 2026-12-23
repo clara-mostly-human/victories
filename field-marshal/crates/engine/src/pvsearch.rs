@@ -543,6 +543,8 @@ pub trait Ground {
     /// A tree that has only a root yet: the position, where blind attacks aim and `corner` (as `pvnet::turns_full` takes them), the
     /// network's value and both fighters' turns; with room for `lines` lines. None: it can not hold this position.
     fn plant(&self, net: &PvNet, root: &State, tiles: &[Aim; 2], corner: [u8; 2], v: f32, acts: [&[Act]; 2], lines: u32) -> Option<Box<dyn Planted>>;
+    /// What the network says of the kinds of turn at each of these positions for this fighter there. None: it is not read there.
+    fn read(&self, _at: &[(State, usize)]) -> Option<Vec<[f32; crate::pvnet::CLASSES]>> { None }
 }
 pub trait Planted {
     /// Lines are played until this many went through the root. The thread that asks is unparked when they are done.
@@ -752,6 +754,43 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
 
 /// The turn lists of the position `s` whose second hidden layers `sight_at` left in `rest`:
 /// each fighter's turns with the network's shares (`even` of them spread evenly).
+/// One fighter's turns at a position with their shares, from what the network says of each kind.
+fn list_of(e: &Engine, s: &State, f: usize, even: f32, aim: &Aims, logits: &[f32; crate::pvnet::CLASSES], buf: &mut Vec<RawTurn>) -> Vec<Act> {
+    turns_full(e, s, f, &aim.tiles[f], aim.corner[f], buf);
+    let mut top = f32::MIN;
+    let mut list: Vec<Act> = Vec::with_capacity(buf.len());
+    // Turns of one kind (`class_of`) that differ only in their aim (blind attacks at more
+    // than one tile) share that kind's share, rather than each getting all of it.
+    let mut same = [0u16; 256];
+    for t in buf.iter() {
+        same[class_of(t) & 255] += 1;
+    }
+    for t in buf.iter() {
+        let c = class_of(t);
+        let number = logits[c] - (same[c & 255].max(1) as f32).ln();
+        let Some(act) = Act::new(t, number) else { continue };
+        top = top.max(number);
+        list.push(act);
+    }
+    let out = if aim.dodge && list.len() > 1 { ways_out(e, s, f) } else { None };
+    let mut total = 0.0f32;
+    for a in list.iter_mut() {
+        a.prior = (a.prior - top).exp();
+        total += a.prior;
+    }
+    if let Some(out) = out {
+        let saved: f32 = list.iter().filter(|a| out[feet(&a.turn())]).map(|a| a.prior).sum();
+        if saved > 1e-6 * total {
+            list.iter_mut().filter(|a| !out[feet(&a.turn())]).for_each(|a| a.prior = 0.0);
+            total = saved;
+        }
+    }
+    let flat = 1.0 / list.len() as f32;
+    for a in list.iter_mut() {
+        a.prior = (1.0 - even) * a.prior / total.max(1e-9) + even * flat;
+    }
+    list
+}
 fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Aims, rest: &[f32], pass: &mut Pass, buf: &mut Vec<RawTurn>) -> [Vec<Act>; 2] {
     let h2 = net.h2;
     let mut acts: [Vec<Act>; 2] = [Vec::new(), Vec::new()];
@@ -770,41 +809,7 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
                 net.numbers(pass);
             }
         }
-        turns_full(e, s, f, &aim.tiles[f], aim.corner[f], buf);
-        let logits = &pass.logits;
-        let mut top = f32::MIN;
-        let mut list: Vec<Act> = Vec::with_capacity(buf.len());
-        // Turns of one kind (`class_of`) that differ only in their aim (blind attacks at more
-        // than one tile) share that kind's share, rather than each getting all of it.
-        let mut same = [0u16; 256];
-        for t in buf.iter() {
-            same[class_of(t) & 255] += 1;
-        }
-        for t in buf.iter() {
-            let c = class_of(t);
-            let number = logits[c] - (same[c & 255].max(1) as f32).ln();
-            let Some(act) = Act::new(t, number) else { continue };
-            top = top.max(number);
-            list.push(act);
-        }
-        let out = if aim.dodge && list.len() > 1 { ways_out(e, s, f) } else { None };
-        let mut total = 0.0f32;
-        for a in list.iter_mut() {
-            a.prior = (a.prior - top).exp();
-            total += a.prior;
-        }
-        if let Some(out) = out {
-            let saved: f32 = list.iter().filter(|a| out[feet(&a.turn())]).map(|a| a.prior).sum();
-            if saved > 1e-6 * total {
-                list.iter_mut().filter(|a| !out[feet(&a.turn())]).for_each(|a| a.prior = 0.0);
-                total = saved;
-            }
-        }
-        let flat = 1.0 / list.len() as f32;
-        for a in list.iter_mut() {
-            a.prior = (1.0 - even) * a.prior / total.max(1e-9) + even * flat;
-        }
-        acts[f] = list;
+        acts[f] = list_of(e, s, f, even, &aim, &pass.logits, buf);
     }
     acts
 }
@@ -1430,15 +1435,37 @@ impl<'a> Search<'a> {
             let mut ways: Vec<Vec<RawTurn>> = vec![Vec::new(); WAYS];
             for k in 0..DEEP {
                 let mut read: Vec<(crate::state::Fighter, Vec<(RawTurn, f32)>, f32)> = Vec::new();
+                // (where the trees are elsewhere all of them are read there, together)
+                let ground = GROUND.with(|a| a.borrow().clone()).filter(|_| self.far.is_some());
+                let there = ground.and_then(|g| {
+                    let mut new: Vec<(State, usize)> = Vec::new();
+                    for s in at.iter().filter(|s| s.result.is_none()) {
+                        if !new.iter().any(|a| a.0.fighters[o] == s.fighters[o]) {
+                            new.push((*s, o));
+                        }
+                    }
+                    let said = g.read(&new)?;
+                    Some((new, said))
+                });
                 for (n, s) in at.iter_mut().enumerate() {
                     if s.result.is_some() {
                         continue;
                     }
                     let i = read.iter().position(|r| r.0 == s.fighters[o]).unwrap_or_else(|| {
-                        let mut se = Search::new(e, self.net, PvConfig::default());
-                        se.iterate(s, 0);
+                        let shares = match &there {
+                            Some((at, said)) => {
+                                let n = at.iter().position(|a| a.0.fighters[o] == s.fighters[o]).unwrap();
+                                let d = PvConfig::default();
+                                list_of(e, s, o, d.even_root, &aims(&d, s), &said[n], &mut self.buf).iter().map(|a| (a.turn(), a.prior)).collect()
+                            }
+                            None => {
+                                let mut se = Search::new(e, self.net, PvConfig::default());
+                                se.iterate(s, 0);
+                                std::mem::take(&mut se.root_shares()[o])
+                            }
+                        };
                         let mut l: Vec<(RawTurn, f32)> = Vec::new();
-                        for (t, p) in se.root_shares()[o].iter() {
+                        for (t, p) in shares.iter() {
                             let t = RawTurn { attack: AttackIn::None, ..*t };
                             match l.iter_mut().find(|a| a.0 == t) {
                                 Some(a) => a.1 += p.max(0.0),

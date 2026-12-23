@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use victris_engine::pvnet::PvNet;
+use victris_engine::pvnet::{PvNet, CLASSES};
 use victris_engine::pvsearch::{Act, Aim, Ground, Planted};
 
 pub const LINES_MOST: usize = 8192;
@@ -36,7 +36,7 @@ pub struct FTree { pub base: u32, pub pos_at: u32, pub acts_at: u32, pub kids_at
 pub struct FPlace { pub slot: u32, pub stop: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FAsk { pub value: u32, pub trees: u32, pub k: u32, pub now: u32, pub c: f32, pub fpu: f32, pub even: f32, pub share: f32, pub ring: u32, pub known_mask: u32, pub spare: [u32; 2] }
+pub struct FAsk { pub value: u32, pub trees: u32, pub k: u32, pub now: u32, pub c: f32, pub fpu: f32, pub even: f32, pub share: f32, pub ring: u32, pub known_mask: u32, pub reads: u32, pub spare: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FCount { pub leaves: u32, pub growing: u32, pub n_leaves: u32, pub n_growing: u32, pub rows: u32, pub had: u32, pub bad: u32, pub begun: u32, pub args: [[u32; 3]; 6] }
@@ -89,15 +89,23 @@ impl Default for How {
     fn default() -> How { How { store: 1 << 30, trees: 2048, streams: 2, lines: 4096, most: 8, waves: 2, out: 2, share: 1.0 / 16.0, ring: 1 << 20, threads: 1, time: 0 } }
 }
 
+/// Positions that a hand-over reads beside the lines' own, at most.
+pub const READS_MOST: usize = 2048;
+/// What a hand-over is about: the trees, and the positions that somebody wants read (`FAsk::reads` of its first wave) with whose sight.
+pub struct Load<'a> { pub table: &'a [FPlace], pub asked: &'a [GPos], pub views: &'a [u32] }
+
 /// What plays the waves: a part of the graphics chip, or the processor.
 pub trait Chip: Send {
     /// `asks`: some waves with the same table, one after another. Into place `place`, where nothing is out.
-    fn hand(&mut self, place: usize, asks: &[FAsk], table: &[FPlace]);
+    fn hand(&mut self, place: usize, asks: &[FAsk], load: &Load);
+    /// What the network said of the `n` positions that the hand-over in this place had, once that is back: `OUT` numbers each, [1..] the
+    /// kinds of turn.
+    fn told(&self, place: usize, n: usize) -> Vec<f32>;
     /// The oldest hand-over that is out is done. False: it broke.
     fn wait(&mut self) -> bool;
     fn count(&self) -> FCount;
     /// For measuring, with nothing out: the seconds that each step of these waves took by itself.
-    fn time(&mut self, _asks: &[FAsk], _table: &[FPlace]) -> Vec<f64> { Vec::new() }
+    fn time(&mut self, _asks: &[FAsk], _load: &Load) -> Vec<f64> { Vec::new() }
     /// Seconds that the chip was busy with these waves so far.
     fn busy(&self) -> f64 { 0.0 }
 }
@@ -131,8 +139,12 @@ impl Room {
 /// A tree that waits for its lines.
 /// (`idle`: how often it came back without one more)
 struct Job { slot: u32, stop: u32, had: u32, idle: u32, who: std::thread::Thread, here: Arc<AtomicBool> }
+/// Positions that somebody waits to have read.
+struct Read { at: Vec<GPos>, views: Vec<u32>, who: std::thread::Thread, here: Arc<AtomicBool>, to: Arc<Mutex<Vec<f32>>> }
 #[derive(Default)]
-struct Inbox { new: Mutex<(Vec<Job>, bool)>, more: Condvar }
+struct Post { jobs: Vec<Job>, reads: Vec<Read>, over: bool }
+#[derive(Default)]
+struct Inbox { new: Mutex<Post>, more: Condvar }
 
 /// What a stream did so far: waves, lines, hand-overs, trees on their tables; boards the network read, and those it had read lately;
 /// positions that did not fit (`GPos::flags`: a shot too many is left out); microseconds with nothing to do, and those that the chip was busy with it; what each step took of the hand-overs that were timed, and
@@ -184,7 +196,7 @@ impl Forest {
     /// The streams end once nothing waits.
     pub fn close(&self) {
         for i in &self.inbox {
-            i.new.lock().unwrap().1 = true;
+            i.new.lock().unwrap().over = true;
             i.more.notify_all();
         }
         for t in self.threads.lock().unwrap().drain(..) { let _ = t.join(); }
@@ -244,6 +256,18 @@ impl Ground for Plot {
         tree.store();
         tree.relist(acts);
         Some(Box::new(tree))
+    }
+    fn read(&self, at: &[(State, usize)]) -> Option<Vec<[f32; CLASSES]>> {
+        let pos: Vec<GPos> = at.iter().map(|(s, _)| self.f.tables.pack(s).ok()).collect::<Option<_>>()?;
+        if pos.is_empty() || pos.len() > READS_MOST { return None; }
+        let (here, to) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+        let b = &self.f.inbox[self.stream];
+        b.new.lock().unwrap().reads.push(Read { at: pos, views: at.iter().map(|a| a.1 as u32).collect(), who: std::thread::current(), here: here.clone(), to: to.clone() });
+        b.more.notify_one();
+        while !here.load(Ordering::Acquire) { std::thread::park(); }
+        assert!(!self.f.broke.load(Ordering::Relaxed), "the chip broke");
+        let rows = to.lock().unwrap();
+        Some(rows.chunks_exact(OUT).map(|r| r[1..=CLASSES].try_into().unwrap()).collect())
     }
 }
 
@@ -331,7 +355,7 @@ impl Planted for Tree {
         self.stop = stop;
         self.here.store(false, Ordering::Release);
         let b = &self.f.inbox[self.stream];
-        b.new.lock().unwrap().0.push(Job { slot: self.slot, stop, had: unsafe { (*self.node(0)).n }, idle: 0, who: std::thread::current(), here: self.here.clone() });
+        b.new.lock().unwrap().jobs.push(Job { slot: self.slot, stop, had: unsafe { (*self.node(0)).n }, idle: 0, who: std::thread::current(), here: self.here.clone() });
         b.more.notify_one();
     }
     fn here(&mut self) -> bool {
@@ -410,50 +434,61 @@ fn run(how: How, base: FAsk, at: Shared, mut chip: Box<dyn Chip>, inbox: &Inbox,
     // then, at most, and the hand-overs that are out with it
     let mut jobs: Vec<Job> = Vec::new();
     let mut under: Vec<(u32, u32)> = vec![(0, 0); how.trees];
-    let mut out: VecDeque<Vec<FPlace>> = VecDeque::new();
+    let mut out: VecDeque<(usize, Vec<FPlace>, Vec<Read>)> = VecDeque::new();
+    let mut asking: VecDeque<Read> = VecDeque::new();
     let (mut now, mut turn, mut from, mut stepped, mut seen) = (0u32, 0usize, 0usize, false, (0u32, 0u32));
     loop {
         {
             let mut q = inbox.new.lock().unwrap();
-            while q.0.is_empty() && jobs.is_empty() && out.is_empty() {
-                if q.1 { return; }
+            while q.jobs.is_empty() && q.reads.is_empty() && jobs.is_empty() && asking.is_empty() && out.is_empty() {
+                if q.over { return; }
                 let t = std::time::Instant::now();
                 q = inbox.more.wait(q).unwrap();
                 did.idle.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            jobs.append(&mut q.0);
+            jobs.append(&mut q.jobs);
+            asking.extend(q.reads.drain(..));
         }
         let timed = how.time > 0 && turn as u64 % how.time == how.time - 1;
         if out.len() < how.out && (!timed || out.is_empty()) {
             // those that will not have their lines from what is out already, by turns if there are more than a wave holds
             let want: Vec<usize> = (0..jobs.len()).filter(|i| jobs[*i].had + under[jobs[*i].slot as usize].0 < jobs[*i].stop).collect();
-            if !want.is_empty() {
+            if !want.is_empty() || !asking.is_empty() {
                 let k = how.most;
                 let trees = want.len().min(how.lines / k);
                 from = if trees < want.len() { (from + trees) % want.len() } else { 0 };
+                let (mut reads, mut n) = (Vec::new(), 0);
+                while asking.front().is_some_and(|r| n + r.at.len() <= READS_MOST.min(LINES_MOST - trees * k)) {
+                    let r = asking.pop_front().unwrap();
+                    n += r.at.len();
+                    reads.push(r);
+                }
+                let (asked, views): (Vec<GPos>, Vec<u32>) = (reads.iter().flat_map(|r| r.at.iter().copied()).collect(), reads.iter().flat_map(|r| r.views.iter().copied()).collect());
+                let load = |table| Load { table, asked: &asked, views: &views };
+                let waves = if trees > 0 { how.waves } else { 1 };
                 let table: Vec<FPlace> = (0..trees).map(|i| { let j = &jobs[want[(from + i) % want.len()]]; FPlace { slot: j.slot, stop: j.stop } }).collect();
                 let each = (k * how.waves) as u32;
                 table.iter().for_each(|p| { let u = &mut under[p.slot as usize]; *u = (u.0 + each, u.1 + 1); });
-                let asks: Vec<FAsk> = (0..how.waves).map(|_| { now = if now == u32::MAX { 1 } else { now + 1 }; FAsk { trees: trees as u32, k: k as u32, now, ..base } }).collect();
+                let asks: Vec<FAsk> = (0..waves).map(|w| { now = if now == u32::MAX { 1 } else { now + 1 }; FAsk { trees: trees as u32, k: k as u32, now, reads: if w == 0 { n as u32 } else { 0 }, ..base } }).collect();
                 if timed {
-                    let t = chip.time(&asks, &table);
+                    let t = chip.time(&asks, &load(&table));
                     let mut s = did.steps.lock().unwrap();
-                    s.0 += how.waves as u64;
+                    s.0 += waves as u64;
                     s.1.resize(t.len(), 0.0);
                     s.1.iter_mut().zip(&t).for_each(|(a, b)| *a += b);
                 } else {
-                    chip.hand(turn % how.out, &asks, &table);
+                    chip.hand(turn % how.out, &asks, &load(&table));
                 }
-                turn += 1;
                 stepped = timed;
-                out.push_back(table);
-                did.waves.fetch_add(how.waves as u64, Ordering::Relaxed);
+                out.push_back((turn % how.out, table, reads));
+                turn += 1;
+                did.waves.fetch_add(waves as u64, Ordering::Relaxed);
                 did.hands.fetch_add(1, Ordering::Relaxed);
                 did.trees.fetch_add(trees as u64, Ordering::Relaxed);
                 if !timed { continue; }
             }
         }
-        let Some(done) = out.pop_front() else { continue };
+        let Some((place, done, reads)) = out.pop_front() else { continue };
         if !std::mem::take(&mut stepped) && !chip.wait() {
             // (nothing can be trusted any more: every search that waits, now or later, is told so)
             broke.store(true, Ordering::SeqCst);
@@ -466,6 +501,24 @@ fn run(how: How, base: FAsk, at: Shared, mut chip: Box<dyn Chip>, inbox: &Inbox,
         did.busy.store((chip.busy() * 1e6) as u64, Ordering::Relaxed);
         done.iter().for_each(|p| under[p.slot as usize].1 -= 1);
         let lost = broke.load(Ordering::Relaxed);
+        if !reads.is_empty() {
+            let rows = chip.told(place, reads.iter().map(|r| r.at.len()).sum());
+            let mut rows = &rows[..];
+            for r in reads {
+                let (mine, rest) = rows.split_at(r.at.len() * OUT);
+                rows = rest;
+                *r.to.lock().unwrap() = mine.to_vec();
+                r.here.store(true, Ordering::Release);
+                r.who.unpark();
+            }
+        }
+        if lost {
+            // (those that are not handed over yet neither)
+            for r in asking.drain(..) {
+                r.here.store(true, Ordering::Release);
+                r.who.unpark();
+            }
+        }
         jobs.retain_mut(|j| {
             let u = &mut under[j.slot as usize];
             if u.1 > 0 && !lost {
@@ -495,19 +548,19 @@ extern "C" {
     fn fo_up(at: *const RawAt, ask: *const FAsk, out: *const f32, threads: u32);
 }
 #[repr(C)]
-struct RawAt { count: *mut FCount, fresh: *mut GFresh, seen: *mut GSeen, store: *mut u8, trees: *mut FTree, table: *const FPlace, ring: *mut f32, boards: *mut FBoard, own: *mut u8, idx: *mut u16, val: *mut f32, cnt: *mut u16 }
+struct RawAt { count: *mut FCount, fresh: *mut GFresh, seen: *mut GSeen, store: *mut u8, trees: *mut FTree, table: *const FPlace, ring: *mut f32, boards: *mut FBoard, asked: *const GPos, views: *const u32, answers: *mut f32, own: *mut u8, idx: *mut u16, val: *mut f32, cnt: *mut u16 }
 unsafe impl Send for RawAt {}
 
 /// The waves on the processor, for tests on any machine.
-struct Alone { t: Tables, net: Arc<PvNet>, at: RawAt, _held: Held, threads: u32, back: usize }
+struct Alone { t: Tables, net: Arc<PvNet>, at: RawAt, _held: Held, threads: u32, back: usize, answers: Vec<Vec<f32>> }
 struct Held { _count: Box<UnsafeCell<FCount>>, _fresh: Box<UnsafeCell<GFresh>>, _seen: Vec<GSeen>, _ring: Vec<f32>, _boards: Vec<FBoard>, _own: Vec<u64>, _idx: Vec<u16>, _val: Vec<f32>, _cnt: Vec<u16> }
 unsafe impl Send for Held {}
 impl Alone {
     fn new(t: &Tables, net: Arc<PvNet>, shared: Shared, how: &How) -> Alone {
         let views = 2 * LINES_MOST;
         let mut h = Held { _count: Default::default(), _fresh: Default::default(), _seen: vec![GSeen::default(); views], _ring: vec![0.0; how.ring * OUT], _boards: vec![FBoard::default(); how.ring], _own: vec![0; own_bytes() / 8 + 1], _idx: vec![0; views * CAPIN], _val: vec![0.0; views * CAPIN], _cnt: vec![0; views] };
-        let at = RawAt { count: h._count.get(), fresh: h._fresh.get(), seen: h._seen.as_mut_ptr(), store: shared.store, trees: shared.trees, table: std::ptr::null(), ring: h._ring.as_mut_ptr(), boards: h._boards.as_mut_ptr(), own: h._own.as_mut_ptr() as *mut u8, idx: h._idx.as_mut_ptr(), val: h._val.as_mut_ptr(), cnt: h._cnt.as_mut_ptr() };
-        Alone { t: t.clone(), net, at, _held: h, threads: how.threads as u32, back: 0 }
+        let at = RawAt { count: h._count.get(), fresh: h._fresh.get(), seen: h._seen.as_mut_ptr(), store: shared.store, trees: shared.trees, table: std::ptr::null(), ring: h._ring.as_mut_ptr(), boards: h._boards.as_mut_ptr(), asked: std::ptr::null(), views: std::ptr::null(), answers: std::ptr::null_mut(), own: h._own.as_mut_ptr() as *mut u8, idx: h._idx.as_mut_ptr(), val: h._val.as_mut_ptr(), cnt: h._cnt.as_mut_ptr() };
+        Alone { t: t.clone(), net, at, _held: h, threads: how.threads as u32, back: 0, answers: vec![Vec::new(); how.out] }
     }
     /// The network reads the boards that are new.
     fn read(&self) -> Vec<f32> {
@@ -549,8 +602,10 @@ impl Alone {
     }
 }
 impl Chip for Alone {
-    fn hand(&mut self, _place: usize, asks: &[FAsk], table: &[FPlace]) {
-        self.at.table = table.as_ptr();
+    fn hand(&mut self, place: usize, asks: &[FAsk], load: &Load) {
+        (self.at.table, self.at.asked, self.at.views) = (load.table.as_ptr(), load.asked.as_ptr(), load.views.as_ptr());
+        self.answers[place].resize(load.asked.len() * OUT, 0.0);
+        self.at.answers = self.answers[place].as_mut_ptr();
         for a in asks {
             unsafe {
                 fo_down(&self.t.raw(), &self.at, a, self.threads);
@@ -564,6 +619,7 @@ impl Chip for Alone {
         self.back -= 1;
         true
     }
+    fn told(&self, place: usize, n: usize) -> Vec<f32> { self.answers[place][..n * OUT].to_vec() }
     fn count(&self) -> FCount { unsafe { *self.at.count } }
 }
 /// A forest on the processor. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
