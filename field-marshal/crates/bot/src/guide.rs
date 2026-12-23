@@ -170,6 +170,12 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
     Beside { guide, shared }
 }
 
+/// The position without the note of what a fighter last saw when (`State::since`): the solver has no use for it, and the engine
+/// keeps it up to date in every step it plays.
+fn plain(s: &State) -> State {
+    State { since: victris_engine::state::Since::NOBODY, ..*s }
+}
+
 /// The same for the positions the board may be in while the opponent is out of sight, likeliest first, each with its likelihood and
 /// a search of its own that may begin later. A thread goes round them: all are solved for a tick more before any goes on. With more
 /// (`How::threads`) the first has the likeliest to itself and the others share the rest.
@@ -178,12 +184,13 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
 /// ticks nothing is said.
 pub fn start_round(e: &Engine, at: &[(State, f32)], me: usize, how: How) -> Vec<Beside> {
     let e = solver::lasting(e);
+    let at: Vec<(State, f32)> = at.iter().map(|(s, w)| (plain(s), *w)).collect();
     let shared: Vec<Arc<Shared>> = at.iter().map(|_| Arc::new(Shared { guide: Arc::new(Guide::new(u32::MAX, 0, None)), view: None, waiting: Default::default(), said: Default::default() })).collect();
     let all = Arc::new(Mutex::new(Round { ours: Vec::new(), found: at.iter().map(|_| None).collect() }));
     let threads = how.threads.clamp(1, at.len().max(1));
     for n in 0..threads {
         let of = move |i: &usize| threads == 1 || (*i == 0) == (n == 0) && (n == 0 || (i - 1) % (threads - 1) == n - 1);
-        let (sh, at, how, all) = (shared.clone(), at.to_vec(), how.clone(), all.clone());
+        let (sh, at, how, all) = (shared.clone(), at.clone(), how.clone(), all.clone());
         std::thread::spawn(move || round(e, &at, me, &how, &sh, &(0..at.len()).filter(of).collect::<Vec<_>>(), &all));
     }
     shared.into_iter().map(|shared| Beside { guide: shared.guide.clone(), shared }).collect()

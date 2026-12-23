@@ -76,7 +76,14 @@ pub const IN_RING: usize = B_RING_T + N_RING_T;
 const B_SOON: usize = IN_RING;
 const N_SOON: usize = 2 * PADS;
 /// Number of inputs of one view.
-pub const IN: usize = B_SOON + N_SOON;
+pub const IN_SOON: usize = B_SOON + N_SOON;
+// how long ago the side whose knowledge the position is (`State::since`) last saw the other fighter and each pad that may have been taken
+// since: two numbers each, up to 10 and up to 40 ticks. First for the view of that side itself, then the same for the other fighter's view.
+// Nobody's knowledge, or seen now: none of them.
+const B_SINCE: usize = IN_SOON;
+const N_SINCE: usize = 2 * (1 + PADS);
+/// Inputs in all. Networks made before the ones above read the first `IN_SOON`.
+pub const IN: usize = B_SINCE + 2 * N_SINCE;
 /// The most inputs that can be other than zero at once.
 pub const CAP: usize = 192;
 
@@ -88,13 +95,15 @@ pub struct Inputs {
     pub n0: usize,
     /// how many of them, the first, are inputs an `IN_RING` network has
     pub n1: usize,
+    /// how many of them, the first, are inputs an `IN_SOON` network has
+    pub n2: usize,
     pub idx: [u16; CAP],
     pub val: [f32; CAP],
 }
 
 impl Default for Inputs {
     fn default() -> Inputs {
-        Inputs { n: 0, n0: 0, n1: 0, idx: [0; CAP], val: [0.0; CAP] }
+        Inputs { n: 0, n0: 0, n1: 0, n2: 0, idx: [0; CAP], val: [0.0; CAP] }
     }
 }
 
@@ -390,6 +399,18 @@ fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs
         let left = (s.pads[i].respawn_tick - s.tick).max(0);
         out.put(B_SOON + 2 * i, (10 - left).max(0) as f32 / 10.0);
         out.put(B_SOON + 2 * i + 1, (40 - left).max(0) as f32 / 40.0);
+    }
+    out.n2 = out.n;
+    if s.since.who < 2 {
+        let b = B_SINCE + if s.since.who as usize == x { 0 } else { N_SINCE };
+        let mut ago = |k: usize, seen: i16| {
+            let n = (s.tick - seen as i32).max(0);
+            out.put(b + 2 * k, n.min(10) as f32 / 10.0);
+            out.put(b + 2 * k + 1, n.min(40) as f32 / 40.0);
+        };
+        ago(0, s.since.other);
+        // (an empty pad can't be taken)
+        (0..PADS.min(e.map.pads.len())).filter(|i| s.pads[*i].available).for_each(|i| ago(1 + i, s.since.pads[i]));
     }
 }
 
@@ -936,6 +957,8 @@ impl PvNet {
     fn count(&self, x: &Inputs) -> usize {
         if self.n_in == IN {
             x.n
+        } else if self.n_in == IN_SOON {
+            x.n2
         } else if self.n_in == IN_RING {
             x.n1
         } else {
@@ -955,6 +978,11 @@ impl PvNet {
         w.resize(IN * self.h1, 0.0);
         w.extend_from_slice(&self.w[old.b1..]);
         PvNet { map: self.map.clone(), n_in: IN, h1: self.h1, h2: self.h2, w, pack: Default::default(), first: Default::default() }
+    }
+
+    /// Whether it has learned anything from how long ago things were seen (`State::since`).
+    pub fn reads_since(&self) -> bool {
+        self.n_in == IN && self.w[B_SINCE * self.h1..IN * self.h1].iter().any(|w| *w != 0.0)
     }
 
     /// One pass over one view's inputs.
@@ -1211,7 +1239,7 @@ impl PvNet {
         let h1 = v.get("h1")?.as_u64()? as usize;
         let h2 = v.get("h2")?.as_u64()? as usize;
         let n_in = v.get("in")?.as_u64()? as usize;
-        if (n_in != IN && n_in != IN_RING && n_in != IN_OLD) || v.get("classes")?.as_u64()? as usize != CLASSES || h1 > MAX_H || h2 > MAX_H {
+        if (n_in != IN && n_in != IN_SOON && n_in != IN_RING && n_in != IN_OLD) || v.get("classes")?.as_u64()? as usize != CLASSES || h1 > MAX_H || h2 > MAX_H {
             return None;
         }
         let w: Vec<f32> = v.get("w")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
@@ -1453,6 +1481,7 @@ impl Sym {
         }
         for (i, j) in self.pad[k].iter().enumerate() {
             t.pads[i] = s.pads[*j];
+            t.since.pads[i] = s.since.pads[*j];
         }
         t
     }

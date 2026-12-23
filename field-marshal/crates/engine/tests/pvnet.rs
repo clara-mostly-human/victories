@@ -446,7 +446,10 @@ fn weighing_compares_our_turns_against_what_is_expected_and_their_best_answer() 
             let top = before[0].iter().max_by_key(|a| a.1).unwrap().0;
             assert!(w.iter().any(|a| a.turn == top));
             // the turn to play is the search's own choice, unless another did better against the mix
-            assert!(w[0].turn == top || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
+            // (turns with equally many visits: any of them can be its choice)
+            let most = before[0].iter().map(|a| a.1).max().unwrap();
+            let chosen = before[0].iter().any(|a| a.0 == w[0].turn && a.1 == most);
+            assert!(chosen || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
             // it spent lines, and no more than it was given
             let after: u32 = search.root()[0].iter().map(|a| a.1).sum();
             assert!(after > total && after <= total + 400, "{} lines spent of 400", after - total);
@@ -605,9 +608,13 @@ fn a_position_no_line_was_played_on_from_is_searched_like_a_fresh_one() {
     let net = random_net(23);
     let mut s = e.new_match(11);
     let mut tried = 0;
-    for _ in 0..30 {
-        if s.result.is_some() {
+    // (how often such a position turns up hangs on the made-up network: as many ticks as it takes, 30 at least)
+    for n in 0..200 {
+        if n >= 30 && tried >= 5 {
             break;
+        }
+        if s.result.is_some() {
+            s = e.new_match(11 + n);
         }
         let mut kept = Search::new(&e, &net, PvConfig::default());
         kept.iterate(&s, 400);

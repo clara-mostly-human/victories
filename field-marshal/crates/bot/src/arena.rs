@@ -101,6 +101,8 @@ fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::
 /// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
 /// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
 pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+    let books = books.map(|b| b.map(|b| b.on_map(&engine.map.name)));
+    let books = [books[0].as_ref(), books[1].as_ref()];
     let pool = if from.is_none() { starts(engine) } else { None };
     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
@@ -179,6 +181,8 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
     let changed = std::env::var_os("ARENA_CHANGED").is_some();
+    // ARENA_SLOW=MS (with ARENA_THINK=1): the decisions that took longer than this are printed, with their ticks
+    let slow: Option<f64> = std::env::var("ARENA_SLOW").ok().and_then(|v| v.parse().ok());
     // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
     // timing decisions, not for scores.
     let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
@@ -241,6 +245,9 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
             if timing {
                 note_think(&book.name, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+                if let Some(over) = slow.filter(|o| thinking.elapsed().as_secs_f64() * 1e3 > *o) {
+                    eprintln!("over {over} ms: {} tick {} {} {:.0} ms, {} lines", book.name, s.tick, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+                }
             }
             if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
                 && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
@@ -481,6 +488,13 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
             e.rules.limits.tick_ms = (e.rules.limits.tick_ms as f64 * clock) as i32;
             e.rules.limits.match_budget_ms = (e.rules.limits.match_budget_ms as f64 * clock) as i32;
         }
+    }
+    // (as a bot that has been up for a minute; ARENA_COLD=1: as one whose first match comes at once)
+    if std::env::var_os("ARENA_COLD").is_some() {
+        [Some(a), b].into_iter().flatten().for_each(crate::policy::read_ahead);
+    } else {
+        let names: Vec<String> = engines.iter().map(|e| e.map.name.clone()).collect();
+        [Some(a), b].into_iter().flatten().for_each(|p| crate::policy::ready(p, &names));
     }
     let jobs: Vec<(usize, i64, bool)> = (0..pairs)
         .flat_map(|k| (0..engines.len()).flat_map(move |m| [(m, first_seed + k as i64, false), (m, first_seed + k as i64, true)]))

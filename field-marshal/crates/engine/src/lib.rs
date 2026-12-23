@@ -164,6 +164,7 @@ impl Engine {
             result: None,
             seed,
             rng,
+            since: Since::NOBODY,
         }
     }
 

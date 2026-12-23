@@ -2313,7 +2313,8 @@ impl<'a> Search<'a> {
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
-        let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
+        // (before every line: one that meets tiles for the first time can take 50 ms, `MapData::work_out_shots`)
+        let late = |_: u32| until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
         let mut first = first;
         self.show_root();
         if threads <= 1 {

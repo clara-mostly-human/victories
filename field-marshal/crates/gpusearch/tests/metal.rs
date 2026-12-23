@@ -4,8 +4,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
+use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES, IN_SOON};
 use victris_engine::pvsearch::PvConfig;
+use victris_engine::state::Since;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lost};
 use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, NONE};
@@ -41,7 +42,16 @@ fn check(side: bool) {
         // (from the start of a match, and from ticks on, where its own search has led it)
         let mut s = e.new_match(5);
         let (mut looked, mut ends, mut worst) = (0, 0, [0f32; 2]);
+        // positions with those inputs, and the most that they change a value
+        let (mut told_since, mut moved) = (0, 0f32);
         for turn in 0..6 {
+            // (half of the searches begin with one fighter's knowledge, by turns, so the network is told how long ago it saw things)
+            if turn % 2 == 1 {
+                s.since = Since { other: s.tick as i16 - 7, ..Since::new(turn / 2 % 2) };
+                s.since.pads[turn / 2] = s.tick as i16 - 23;
+            } else {
+                s.since = Since::NOBODY;
+            }
             let cfg = PvConfig { corner: [3, 1], blind: [true, false], ..PvConfig::default() };
             f.joining(0);
             f.plant(m, &s, &cfg).unwrap();
@@ -69,17 +79,29 @@ fn check(side: bool) {
                 }
                 let (idx, val, cnt) = cpu::encode(&check, &[pos[i]]);
                 let mut out = vec![0f32; 2 * OUT];
+                let mut without = [0f32; 2];
                 for v in 0..2 {
                     let k = cnt[v] as usize;
-                    (x.n, x.n0, x.n1) = (k, k, k);
+                    (x.n, x.n0, x.n1, x.n2) = (k, k, k, k);
                     x.idx[..k].copy_from_slice(&idx[v * CAPIN..][..k]);
                     x.val[..k].copy_from_slice(&val[v * CAPIN..][..k]);
                     net.forward(&x, &mut p);
                     out[v * OUT] = p.g;
                     out[v * OUT + 1..][..CLASSES].copy_from_slice(&p.logits);
+                    without[v] = p.g;
+                    let old = (0..k).filter(|i| (x.idx[*i] as usize) < IN_SOON).count();
+                    if old < k {
+                        // (those inputs come last)
+                        assert!(x.idx[old..k].iter().all(|i| *i as usize >= IN_SOON));
+                        (x.n, x.n0, x.n1, x.n2) = (old, old, old, old);
+                        net.hidden(&x, &mut p);
+                        without[v] = p.g;
+                        told_since += v;
+                    }
                 }
                 // half floats on the GPU, whole ones here
                 worst[0] = worst[0].max((((out[0] - out[OUT]) * 0.5).tanh() - d.v).abs());
+                moved = moved.max((((out[0] - out[OUT]) * 0.5).tanh() - ((without[0] - without[1]) * 0.5).tanh()).abs());
                 if i == 0 {
                     continue; // (the root's shares are made more even)
                 }
@@ -107,6 +129,8 @@ fn check(side: bool) {
         println!("{}: {:.0}% of the boards were known to the network", maps[m], 100.0 * spared);
         assert!(spared > 0.02, "{}: next to no board skipped the network", maps[m]);
         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);
+        println!("{}: {told_since} of them with how long ago things were seen, which changes a value by up to {moved:.4}", maps[m]);
+        assert_eq!(told_since > 0, net.reads_since());
         assert!(worst[0] < 0.01 && worst[1] < 0.01, "{}: values off by up to {}, shares by {}", maps[m], worst[0], worst[1]);
         // all ways to a position share it, by the names that the GPU gives them
         for join in [1, 2, 0] {

@@ -947,7 +947,8 @@ pub struct Slow<'a> {
 }
 
 impl<'a> Slow<'a> {
-    pub fn new(maps: Vec<(&'a PvNet, Tables)>, how: &FlowHow, size: usize, lag: usize) -> Slow<'a> {
+    pub fn new(mut maps: Vec<(&'a PvNet, Tables)>, how: &FlowHow, size: usize, lag: usize) -> Slow<'a> {
+        maps.iter_mut().for_each(|m| m.1.told = m.0.reads_since());
         let (n, views) = (how.max_nodes as usize, 2 * size);
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
