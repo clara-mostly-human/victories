@@ -737,7 +737,7 @@ impl<C: Chip> Flow<C> {
         self.quick = self.quick.min(took);
         self.moved = (self.moved.0 + 1, self.moved.1 + took);
         self.stayed = self.told().1;
-        if kept && !unsafe { gs_flow_full(self.f) } { Room::Made } else { Room::Full }
+        if kept && !self.full() { Room::Made } else { Room::Full }
     }
     /// Seconds that it takes as a rule. (Not the longest of the last ones: whatever held that one up is no part of the next.)
     fn tidy(&self) -> f64 {
@@ -818,7 +818,7 @@ impl<C: Chip> Flow<C> {
                     self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
                 }
             }
-            if unsafe { gs_flow_full(self.f) } {
+            if self.full() {
                 // (not so late that it would end after `until`, and only for as long a search after it as it takes)
                 let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
                 if left.zip(whole).is_some_and(|(left, whole)| self.too_late(left, whole)) {
@@ -867,6 +867,8 @@ impl<C: Chip> Flow<C> {
         (self.batches, self.worked, self.idle, self.led) = (0, 0, 0.0, 0);
         unsafe { gs_flow_goal(self.f, u32::MAX) };
     }
+    /// Whether no more lines go down because the store has no room.
+    pub(crate) fn full(&self) -> bool { unsafe { gs_flow_full(self.f) } }
     /// Whether the store may have no room for `lines` more and half as many again.
     pub(crate) fn tight(&self, lines: u32) -> bool {
         let (mut n, mut acts) = (0, 0);
@@ -953,7 +955,7 @@ impl<C: Chip> Flow<C> {
     pub(crate) fn turn(&mut self, ahead: usize) -> Result<Option<u32>, Lost> {
         while !self.out.is_empty() && self.done(0.0)? { self.settle(); }
         // (only what waits is still worked out then)
-        if unsafe { gs_flow_full(self.f) } { return Ok(self.last_ones(ahead)); }
+        if self.full() { return Ok(self.last_ones(ahead)); }
         if self.may(ahead) && unsafe { gs_flow_wants(self.f) } > 0 && self.hand_over() { return Ok(Some(0)); }
         match unsafe { gs_flow_walk(self.f, 8) } {
             0 => Ok(self.last_ones(ahead)),

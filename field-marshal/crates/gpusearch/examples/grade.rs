@@ -12,6 +12,11 @@
 //! from the two judges', and for each fighter that can act whether it chose as the judges did, what it gives up by each, and the part of its lines at
 //! other turns than theirs. GRADE lines every 20 positions and at the end: the same on average, and what it gives up, the lines elsewhere and the
 //! value's error less those of the first way on the same turns.
+//! GRADE_LONG=0: no judges, only what each way did, 0.6 s a position for two ways of 150 ms: a line for each, NEW position game tick way, new lines, those it kept
+//! and its ms late, and of both halves the core's own lines, how many stopped, its ms with nothing to do, waves, the lines they brought, how often they were
+//! called and how often the halves told each other something. At the end how many positions had fewer lines than by the first way, and how many times as many
+//! at these and at the others. An average hides such places.
+//! LOST: the GPU gave no answer in time, and the position was thought over again with a new tree.
 //! Without a GPU it runs on the processor, far slower.
 
 use std::time::{Duration, Instant};
@@ -64,23 +69,39 @@ struct Kit<'a> {
 }
 impl Kit<'_> {
     /// Its tree goes on from `old` if it can. Returns the new lines.
-    fn ask(&mut self, w: &Way, old: Option<&State>, s: &State, begun: Instant) -> u32 {
+    fn ask(&mut self, w: &Way, old: Option<&State>, s: &State) -> (u32, f64) {
+        for again in 0..5 {
+            let begun = Instant::now();
+            match self.once(w, if again == 0 { old } else { None }, s, begun) {
+                Ok(lines) => return (lines, if w.most < u32::MAX { 0.0 } else { (begun.elapsed().as_secs_f64() - w.think.as_secs_f64()) * 1e3 }),
+                Err(why) => println!("LOST tick {}: {}, {why} after {:.0} ms", s.tick, w.name, begun.elapsed().as_secs_f64() * 1e3),
+            }
+            let from = Instant::now();
+            while !match &mut self.sides[w.side].1 { Side::Flow(f) => f.recover(), Side::Joint(j) => j.recover() } {
+                assert!(from.elapsed().as_secs() < 30, "the GPU has not ended what it was given for 30 s");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("the GPU gave no answer five times in a row")
+    }
+    fn once(&mut self, w: &Way, old: Option<&State>, s: &State, begun: Instant) -> Result<u32, String> {
         let (e, cfg, until) = (self.e, &self.cfg, Some(begun + w.think));
+        let lost = |_| "the GPU gave no answer".to_string();
         let lead = Lead { e, cfg, root: s };
         match &mut self.sides[w.side].1 {
             Side::Flow(f) => {
-                if old.is_some_and(|o| f.advance_to(e, o, s, cfg)) { f.aim(s, cfg) } else { f.plant(0, s, cfg).unwrap() }
-                f.run(w.most, until, w.out, Some(&lead)).expect("the GPU answers")
+                if old.is_some_and(|o| f.advance_to(e, o, s, cfg)) { f.aim(s, cfg) } else { f.plant(0, s, cfg).map_err(|why| format!("{why:?}"))? }
+                f.run(w.most, until, w.out, Some(&lead)).map_err(lost)
             }
             Side::Joint(j) if w.alone => {
                 let q = &mut j.waves;
-                if old.is_some_and(|o| q.advance_to(e, o, s, cfg)) { q.aim(s, cfg) } else { q.plant(0, s, cfg).unwrap() }
-                q.run(w.most, until, w.out, Some(&lead)).expect("the GPU answers")
+                if old.is_some_and(|o| q.advance_to(e, o, s, cfg)) { q.aim(s, cfg) } else { q.plant(0, s, cfg).map_err(|why| format!("{why:?}"))? }
+                q.run(w.most, until, w.out, Some(&lead)).map_err(lost)
             }
             Side::Joint(j) => {
                 j.how = w.how;
-                if old.is_some_and(|o| j.advance_to(e, o, s, cfg)) { j.aim(s, cfg) } else { j.plant_by(0, s, cfg, None).unwrap() }
-                j.run(w.most, until, w.out, &lead).expect("the GPU answers")
+                if old.is_some_and(|o| j.advance_to(e, o, s, cfg)) { j.aim(s, cfg) } else { j.plant_by(0, s, cfg, None).map_err(|why| format!("{why:?}"))? }
+                j.run(w.most, until, w.out, &lead).map_err(lost)
             }
         }
     }
@@ -98,6 +119,10 @@ impl Kit<'_> {
             Side::Joint(j) if w.alone => j.waves.ponder(x, t, u32::MAX, until, w.out),
             Side::Joint(j) => j.ponder(x, t, u32::MAX, until, w.out),
         }.expect("the GPU answers");
+    }
+    /// Waves that went since the tree was new.
+    fn waves(&mut self, w: &Way) -> u32 {
+        match &mut self.sides[w.side].1 { Side::Joint(j) => j.waves.told().waves, _ => 0 }
     }
     fn stay_ready(&mut self) {
         for (_, s) in &mut self.sides {
@@ -125,7 +150,7 @@ fn main() {
         let most = limit.strip_suffix('l').map_or(u32::MAX, |v| v.parse().expect("lines"));
         let think = if most < u32::MAX { Duration::from_secs(still) } else if limit.is_empty() { Duration::from_millis(ms) } else { Duration::from_millis(limit.parse().expect("ms")) };
         let (kind, d) = (w.chars().next().unwrap(), JointHow::default());
-        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, ends: set(w, 'l', (d.ends * 10.0) as u32) as f64 / 10.0, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
+        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, pays: set(w, 'u', (d.pays * 100.0) as u32) as f64 / 100.0, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
         let room = WaveHow::with_room(rooms[0]);
         let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };
@@ -170,7 +195,7 @@ fn main() {
             let some = can_act(&s, 0) || can_act(&s, 1);
             if some {
                 if let (Some(o), true) = (old, (s.tick as usize + 20 * g) % every == 0) { places.push((g, o, s)); }
-                kit.ask(&quick, old.as_ref(), &s, Instant::now());
+                kit.ask(&quick, old.as_ref(), &s);
                 let root = kit.root(&quick);
                 for x in 0..2 { pair[x] = pick(&root[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng); }
             }
@@ -188,22 +213,34 @@ fn main() {
         kit.stay_ready();
         let mut chose = Vec::new();
         for (i, w) in ways.iter().enumerate() {
-            if !w.anew { kit.ask(w, None, old, Instant::now()); }
-            let begun = Instant::now();
-            let l = kit.ask(w, (!w.anew).then_some(old), s, begun);
-            let late = if w.most < u32::MAX { 0.0 } else { (begun.elapsed().as_secs_f64() - w.think.as_secs_f64()) * 1e3 };
+            if !w.anew { kit.ask(w, None, old); }
+            let had = kit.waves(w);
+            let (l, late) = kit.ask(w, (!w.anew).then_some(old), s);
             let root = kit.root(w);
             let kept = root[0].iter().map(|t| t.1).sum::<u32>().saturating_sub(l);
             sums[i][0].push(l as f64);
             sums[i][1].push(kept as f64);
+            if long == 0 {
+                let more = match &mut kit.sides[w.side].1 {
+                    Side::Joint(j) if !w.alone => {
+                        let (d, t) = (j.did, j.waves.told());
+                        // (with a new tree they are counted from nothing)
+                        let had = if t.waves < had { 0 } else { had };
+                        format!(" | {} {} {:.0} {} {} {} {}", d.core, d.stops, d.idle * 1e3, t.waves - had, l.saturating_sub(d.core), d.called, d.times)
+                    }
+                    _ => String::new(),
+                };
+                println!("NEW {k} {g} {} {} | {l} {kept} {late:.1}{more}", s.tick, w.name);
+            }
             chose.push((l, kept, late, kit.value(w), root));
         }
+        if long == 0 { continue; }
         let mut gave = vec![[[0f64; 2]; 2]; ways.len()];
         let mut same = vec![[0f64; 2]; ways.len()];
         let mut away = vec![[0f64; 2]; ways.len()];
         let mut off = vec![0f64; ways.len()];
         for (j, w) in judges.iter().enumerate() {
-            kit.ask(w, None, s, Instant::now());
+            kit.ask(w, None, s);
             let (root, v) = (kit.root(w), kit.value(w));
             for i in 0..ways.len() { off[i] += (chose[i].3 - v).abs() / 2.0; }
             for x in (0..2).filter(|x| can_act(s, *x)) {
@@ -252,5 +289,14 @@ fn main() {
                     k + 1, w.name, of(&sums[i][0]).0, of(&sums[i][1]).0, 100.0 * s.0, g.0, d.0, d.1, one[0], one[1], e.0, f.0, f.1, v.0, u.0, u.1);
             }
         }
+    }
+    if long > 0 { return; }
+    let mean = |v: &[f64]| (0.0 + v.iter().sum::<f64>()) / v.len().max(1) as f64;
+    for (i, w) in ways.iter().enumerate() {
+        // (where the first way has next to nothing to search, as when neither can act, it says nothing)
+        let times: Vec<f64> = sums[i][0].iter().zip(&sums[0][0]).filter(|(_, b)| **b >= 5e3).map(|(a, b)| a / b).collect();
+        let (fewer, more): (Vec<f64>, Vec<f64>) = times.iter().partition(|t| **t < 1.0);
+        println!("LINES {map} {} {}: {:.0} new lines on {:.0}; fewer than {} at {} positions, {:.2} times as many there, {:.2} times at the other {}",
+            times.len(), w.name, mean(&sums[i][0]), mean(&sums[i][1]), ways[0].name, fewer.len(), mean(&fewer), mean(&more), more.len());
     }
 }

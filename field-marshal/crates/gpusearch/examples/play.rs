@@ -4,7 +4,7 @@
 //! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `b1`: two at once (`WaveHow::both`);
 //!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
-//!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u20p1`: `JointHow::thin` 2.0 million a second and `pause` 1, `l15`: `ends` 1.5, `e4`: the
+//!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go), `l15`: `ends` 1.5 million, `e4`: the
 //!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS);
 //!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one; `@250000l`: so many
 //!          new lines a move, however long they take.
@@ -12,6 +12,7 @@
 //! PLAY_MOVES=1: a line for every move of a search in waves: STORE game tick, new lines on top of the kept ones, positions in the store
 //! (and with lists) and its room, how often it was moved together in this move and how many ms that took, waves, dropped lines, ms late.
 //! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
+//! LOST: the GPU gave no answer in time; the move was thought over again.
 //! A line a game as it ends (GAME, twice its start's number and one more with the seats swapped, A's points, how much more hp A had
 //! left, ticks, lines a move of A and of B, the latest move of each in ms), the score at the end.
 
@@ -64,7 +65,7 @@ fn main() {
             f.chip.look_up(how.known > 0);
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
-            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, ends: set(w, 'l', (d.ends * 10.0) as u32) as f64 / 10.0, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
+            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, pays: set(w, 'u', (d.pays * 100.0) as u32) as f64 / 100.0, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
             Side::Joint(Box::new(Joint::new(f, waves(w, 'j'), how)), set(w, 'o', 2) as usize)
         }
         _ => {
@@ -81,27 +82,43 @@ fn main() {
     }).collect();
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
     // The most tried turns of both fighters after `think` at `s`, the lines and how many ms late; the tree goes on from `old` if it can.
-    let ask = |by: &mut Side, old: Option<&State>, s: &State, think: Duration, most: u32| -> ([Vec<(RawTurn, u32)>; 2], u32, f64) {
-        let begun = Instant::now();
+    let once = |by: &mut Side, old: Option<&State>, s: &State, begun: Instant, think: Duration, most: u32| -> Result<([Vec<(RawTurn, u32)>; 2], u32), String> {
         let (until, lead) = (Some(begun + think), Lead { e: &e, cfg: &cfg, root: s });
-        let (root, lines) = match by {
+        let lost = |_| "the GPU gave no answer".to_string();
+        Ok(match by {
             Side::Waves(w) => {
-                if old.is_some_and(|o| w.advance_to(&e, o, s, &cfg)) { w.aim(s, &cfg) } else { w.plant(0, s, &cfg).unwrap() }
-                let lines = w.run(most, until, 2, Some(&lead)).expect("the GPU answers");
+                if old.is_some_and(|o| w.advance_to(&e, o, s, &cfg)) { w.aim(s, &cfg) } else { w.plant(0, s, &cfg).map_err(|why| format!("{why:?}"))? }
+                let lines = w.run(most, until, 2, Some(&lead)).map_err(lost)?;
                 (w.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
             }
             Side::Joint(j, out) => {
-                if old.is_some_and(|o| j.advance_to(&e, o, s, &cfg)) { j.aim(s, &cfg) } else { j.plant_by(0, s, &cfg, None).unwrap() }
-                let lines = j.run(most, until, *out, &lead).expect("the GPU answers");
+                if old.is_some_and(|o| j.advance_to(&e, o, s, &cfg)) { j.aim(s, &cfg) } else { j.plant_by(0, s, &cfg, None).map_err(|why| format!("{why:?}"))? }
+                let lines = j.run(most, until, *out, &lead).map_err(lost)?;
                 (j.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
             }
             Side::Flow(f, out) => {
-                if old.is_some_and(|o| f.advance_to(&e, o, s, &cfg)) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).unwrap() }
-                let lines = f.run(most, until, *out, Some(&lead)).expect("the GPU answers");
+                if old.is_some_and(|o| f.advance_to(&e, o, s, &cfg)) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).map_err(|why| format!("{why:?}"))? }
+                let lines = f.run(most, until, *out, Some(&lead)).map_err(lost)?;
                 (f.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
             }
-        };
-        (root, lines, (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3)
+        })
+    };
+    // (Where the GPU falls silent a bot searches without it for the rest of the move. Here the move is thought over again, with a new tree and all of its time,
+    // and told: a busy Mac says nothing about the two searches.)
+    let ask = |by: &mut Side, old: Option<&State>, s: &State, think: Duration, most: u32| -> ([Vec<(RawTurn, u32)>; 2], u32, f64) {
+        for again in 0..5 {
+            let begun = Instant::now();
+            match once(by, if again == 0 { old } else { None }, s, begun, think, most) {
+                Ok((root, lines)) => return (root, lines, (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3),
+                Err(why) => println!("LOST tick {}: {why} after {:.0} ms; the move is thought over again", s.tick, begun.elapsed().as_secs_f64() * 1e3),
+            }
+            let from = Instant::now();
+            while !match by { Side::Waves(w) => w.recover(), Side::Joint(j, _) => j.recover(), Side::Flow(f, _) => f.recover() } {
+                assert!(from.elapsed().as_secs() < 30, "the GPU has not ended what it was given for 30 s");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("the GPU gave no answer five times in a row")
     };
     // PLAY_SEATS=40:300: no games, but what each search thinks of so many positions after so many ms, and of the same ones with the two
     // fighters exchanged. The two have to be opposite: what they come to together is how much the search leans to the first fighter.

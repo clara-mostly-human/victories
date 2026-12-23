@@ -120,8 +120,8 @@ fn both_halves_together_have_the_part_they_are_given() {
     waves.share = share;
     let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow::default());
     let mut had = Vec::new();
-    for (gpu, thin, out) in [(1.0, 0.0, 2), (0.5, 0.0, 1), (0.2, 0.0, 1), (1.0, 1e12, 1), (1.0, 1e12, 2)] {
-        q.how.thin = thin;
+    for (gpu, pays, out) in [(1.0, 0.0, 2), (0.5, 0.0, 1), (0.2, 0.0, 1), (1.0, 1e12, 2)] {
+        q.how.pays = pays;
         // (the largest part has full waves and never waits)
         share.set(Part { gpu, wave: if gpu == 1.0 { 1.0 } else { 0.6 }, out, ..Part::WHOLE });
         let (mut on, mut used) = (0.0, [0.0; 2]);
@@ -134,12 +134,11 @@ fn both_halves_together_have_the_part_they_are_given() {
             used = [used[0] + q.waves.sea.1.used - was[0], used[1] + q.flow.chip.1.used - was[1]];
             q.waves.adds_up().unwrap();
         }
-        println!("given {gpu}, {out} out, waves thin under {thin} lines a second: the waves had {:.3} of the GPU's time, the core's batches {:.3}", used[0] / on, used[1] / on);
+        println!("given {gpu}, {out} out, waves pay from {pays} times the core's lines on: the waves had {:.3} of the GPU's time, the core's batches {:.3}", used[0] / on, used[1] / on);
         had.push([used[0] / on, used[1] / on]);
     }
     assert!(had[0][0] + had[0][1] > 0.8, "alone it leaves the GPU waiting: {had:?}");
-    assert!(had[3][0] < 0.55 && had[3][1] > 1.2 * had[0][1], "beside others thin waves don't make room: {had:?}");
-    assert!(had[4][0] > 0.8 * had[0][0] && had[4][0] + had[4][1] > 0.8, "nobody else wants the time that is left: {had:?}");
+    assert!(had[3][0] < 0.55 && had[3][1] > 1.2 * had[0][1], "waves that don't pay don't make room for the core: {had:?}");
     for (had, given) in had[1..].iter().zip([0.5, 0.2]) {
         assert!(had[0] > 0.02 && had[1] > 0.02 && (had[0] + had[1] - given).abs() < 0.05, "given {given}: {had:?}");
     }

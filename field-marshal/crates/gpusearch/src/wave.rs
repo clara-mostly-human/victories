@@ -473,8 +473,6 @@ impl<C: Sea> Waves<C> {
         // (some never tell: `worked` asked for them)
         while self.paid.len() > self.out + 8 { self.paid.pop_front(); }
     }
-    /// What a wave cost the GPU lately, in seconds; 0: it doesn't tell.
-    pub(crate) fn costs(&self) -> f64 { self.cost }
     /// It pays for work of the GPU's that was not a wave (the other half's, `joint`).
     pub(crate) fn pays(&mut self, seconds: f64) { self.purse.pays(seconds) }
     /// Its part of the chip now, and whether a wave may go.
@@ -483,8 +481,6 @@ impl<C: Sea> Waves<C> {
         (part, self.purse.may(self.time.now().saturating_duration_since(self.since).as_secs_f64(), &part))
     }
 
-    /// Whether nobody else wants the GPU, as far as a router says so.
-    pub(crate) fn alone(&self) -> bool { self.share.alone() }
     /// `wait`, until the Neural Engine has nothing of the tree's any more.
     fn settle(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         while self.wait(until)? {

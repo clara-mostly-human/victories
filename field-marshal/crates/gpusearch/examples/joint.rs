@@ -3,9 +3,9 @@
 //!   joint NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTH] [ROOM OF THE WAVES] [ROOM OF THE CORE] [MAPS]
 //! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048,batches=2,together=8: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
 //! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
-//! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_AS_IF=1100: as if the time passed as on a Mac where the core does so many lines a ms (`Joint::as_if`), JOINT_COSTS=0.19,0.00027: and a wave costs that many ms, and that many for each new line, JOINT_TAKES=0.15,0.0004: a batch of the core's comes back after so many ms, and so many for each position; JOINT_OFF=0.01: with the network's numbers off by up to that much for the core's half. JOINT_LINES=400000: so many lines a move, and a fifth of that between two, whatever time they take. JOINT_CHECK=1: after every move
+//! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_AS_IF=1100: as if the time passed as on a Mac where the core does so many lines a ms (`Joint::as_if`; `1100,1900`: and so many while no wave goes), JOINT_COSTS=0.19,0.00027: and a wave costs that many ms, and that many for each new line, JOINT_TAKES=0.15,0.0004: a batch of the core's comes back after so many ms, and so many for each position; JOINT_OFF=0.01: with the network's numbers off by up to that much for the core's half. JOINT_LINES=400000: so many lines a move, and a fifth of that between two, whatever time they take. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
-//! runs on the processor, far slower.
+//! runs on the processor, far slower. JOINT_EACH=1: a line for every move.
 
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
@@ -36,8 +36,10 @@ fn main() {
             "less" => how.less = v.parse().unwrap(),
             "keeps" => how.keeps = v != "0",
             "little" => how.little = v.parse().unwrap(),
-            "thin" => how.thin = v.parse().unwrap(),
-            "pause" => how.pause = v.parse().unwrap(),
+            "pays" => how.pays = v.parse().unwrap(),
+            "tries" => how.tries = v.parse().unwrap(),
+            "rests" => how.rests = v.parse().unwrap(),
+            "ahead" => how.ahead = v.parse().unwrap(),
             "patient" => how.patient = v.parse().unwrap(),
             "guess" => how.guess = v.parse().unwrap(),
             "calm" => how.calm = v.parse().unwrap(),
@@ -53,10 +55,11 @@ fn main() {
     let beside = std::env::var("JOINT_BESIDE").map_or(0, |v| v.parse().unwrap());
     let (new, check) = (std::env::var_os("JOINT_NEW").is_some(), std::env::var_os("JOINT_CHECK").is_some());
     let notes = std::env::var("JOINT_NOTES").ok();
+    let each = std::env::var_os("JOINT_EACH").is_some();
     let by_lines: Option<u32> = std::env::var("JOINT_LINES").ok().map(|v| v.parse().unwrap());
     // (ms a wave costs, and each new line of it: an M1 Max's)
     let costs: Vec<f64> = std::env::var("JOINT_COSTS").map_or(vec![0.446, 0.000115], |v| v.split(',').map(|c| c.parse().unwrap()).collect());
-    let as_if: Option<f64> = std::env::var("JOINT_AS_IF").ok().map(|v| v.parse().unwrap());
+    let as_if: Option<[f64; 2]> = std::env::var("JOINT_AS_IF").ok().map(|v| { let v: Vec<f64> = v.split(',').map(|x| x.parse().unwrap()).collect(); [v[0], *v.get(1).unwrap_or(&2000.0)] });
     let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -109,7 +112,7 @@ fn main() {
             let lines = if let Some(rate) = as_if {
                 q.waves.toll = Some([costs[0], costs[1], think.as_secs_f64() * 1e3, 0.0]);
                 q.join(m, s, &cfg, None).unwrap();
-                q.as_if(60, [rate, 2000.0], 2, Some(&lead)).unwrap();
+                q.as_if(60, rate, 2, Some(&lead)).unwrap();
                 q.waves.toll = None;
                 q.visits() - had
             } else if let Some(n) = by_lines {
@@ -123,6 +126,7 @@ fn main() {
             let waves = (is.lines - is.lent) as f64 - if kept { (was.lines - was.lent) as f64 } else { 0.0 };
             (late, fewest) = (late.max(over), fewest.min(lines));
             for (s, v) in sum.iter_mut().zip([lines as f64, q.did.core as f64, waves, if kept { had as f64 } else { 0.0 }, 0.0, (is.waves - if kept { was.waves } else { 0 }) as f64, (is.capped - if kept { was.capped } else { 0 }) as f64, q.did.times as f64, q.did.took * 1e3, over]) { *s += v / ticks as f64; }
+            if each { println!("BOTH {map}, move {t}: {lines} lines, core {} waves {waves:.0} in {} waves, stops {}, stood {:.0} ms, {} exchanges, waves called {} times, {} kept", q.did.core, is.waves - if kept { was.waves } else { 0 }, q.did.stops, q.did.idle * 1e3, q.did.times, q.did.called, if kept { had } else { 0 }); }
             for (s, n) in stood.iter_mut().zip([q.did.stops as f64, q.did.idle * 1e3]) { *s += n / ticks as f64; }
             for (s, n) in why.iter_mut().zip(q.did.why) { *s += n as f64 / ticks as f64; }
             if check {
@@ -135,7 +139,7 @@ fn main() {
                 if a.faults > 0 { println!("{map}, move {t}: {} of {} positions wrong: {:?}", a.faults, a.positions, a.first); }
                 wrong += a.faults;
             }
-            if !new { sum[4] += q.ponder(0, &pair[0], by_lines.map_or(u32::MAX, |n| n / 5), if by_lines.is_some() { None } else { Some(Instant::now() + wait) }, out).unwrap().unwrap_or(0) as f64 / ticks as f64; }
+            if !new && !wait.is_zero() { sum[4] += q.ponder(0, &pair[0], by_lines.map_or(u32::MAX, |n| n / 5), if by_lines.is_some() { None } else { Some(Instant::now() + wait) }, out).unwrap().unwrap_or(0) as f64 / ticks as f64; }
         }
         println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0} ({:.0} more stopped, and it stood idle for {:.0} ms), the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times ({:.0} by the clock, {:.0} as the tree grew, {:.0} as the waves starved, {:.0} as the core ran ahead), {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most",
             think.as_millis(), sum[0], sum[1], stood[0], stood[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], why[0], why[1], why[2], why[3], sum[8], sum[9]);
