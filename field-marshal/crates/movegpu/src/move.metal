@@ -6,6 +6,23 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// A worth is a short, or with FINE a float in the same units; WIDE is what sums of it are made in. A tick later leaves
+// FADE of it.
+#ifdef FINE
+typedef float WORTH;
+typedef float WIDE;
+#else
+typedef short WORTH;
+typedef int WIDE;
+#endif
+static inline WORTH later(float x) {
+#ifdef FINE
+    return x * FADE;
+#else
+    return (short)rint(x * FADE);
+#endif
+}
+
 constant uint NONE = 0xFFFFFFFF;
 constant uint WALL = 0xFFFF;
 // What the waits of this run allow each side (ours, theirs): 0 stands still, 1 may step, 2 may dash, 3 both.
@@ -94,9 +111,10 @@ static inline short2 marks_of(Row r, device const uint4* starts, device const ui
     return short2(best(s.x, n.x, has.x, hots), best(s.z + SETUPS, n.y, has.y, hots));
 }
 // Whoever has a setup on can take it or play on; with both on it lies between the two.
-static inline short marked(short x, short2 mark) {
-    if (mark.x > 0 && mark.y > 0) return clamp(x, (short)-mark.y, mark.x);
-    return mark.x > 0 ? max(x, mark.x) : mark.y > 0 ? min(x, (short)-mark.y) : x;
+static inline WORTH marked(WORTH x, short2 mark) {
+    const WORTH ours = mark.x, theirs = -mark.y;
+    if (mark.x > 0 && mark.y > 0) return clamp(x, theirs, ours);
+    return mark.x > 0 ? max(x, ours) : mark.y > 0 ? min(x, theirs) : x;
 }
 
 // Where a pair of moves leads: in `then`, without the part of the waits.
@@ -114,7 +132,7 @@ static inline uint ends_at(uint ga, uint gb, uint h, uint b, uint pair, constant
 }
 
 // The far end: nothing but what can be had right there.
-kernel void ends(device short* now [[buffer(1)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+kernel void ends(device WORTH* now [[buffer(1)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                  constant uint* lists [[buffer(9)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]],
                  device const ushort2* many [[buffer(18)]], constant uint2* feet [[buffer(19)]], constant Which& which [[buffer(30)]],
                  uint2 id [[thread_position_in_grid]]) {
@@ -124,7 +142,7 @@ kernel void ends(device short* now [[buffer(1)]], constant uchar* next [[buffer(
 
 // The worth of a position where a side can choose for certain without losing by it; the others are put on the list with
 // the middle of their floor and ceiling.
-kernel void back(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
+kernel void back(device const WORTH* then [[buffer(0)]], device WORTH* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                  device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], constant uint* lists [[buffer(9)]],
                  device uint* open [[buffer(10)]], device atomic_uint* opens [[buffer(11)]], device const uint4* starts [[buffer(14)]],
@@ -136,25 +154,25 @@ kernel void back(device const short* then [[buffer(0)]], device short* now [[buf
         now[r.at] = 0;
     } else {
         uint b2s[GOS];
-        short most[GOS];
+        WORTH most[GOS];
 #pragma unroll
         for (uint j = 0; j < NB; j++) {
             b2s[j] = theirs[r.b * GOS + go_b(j)];
             most[j] = -32767;
         }
         // (a go that is blocked reads the value of standing still, and is left out)
-        short lo = -32767;
+        WORTH lo = -32767;
         for (uint i = 0; i < NA; i++) {
             const uint ga = go_a(i), to = ours[r.h * GOS + ga];
             if (to == NONE) continue;
             const uint home = (to & 0xFFFF) * PLACES, mirror = to >> 16, wa = r.wa[kind(ga)];
             const uint2 way = r.pair == 0 ? uint2(0) : rows[(r.pair - 1) * GOS + ga];
-            short least = 32767;
+            WORTH least = 32767;
             if (mirror == 0 && !simd_any((way.x & BGOES) != 0)) {
 #pragma unroll
                 for (uint j = 0; j < NB; j++) {
                     const bool can = b2s[j] != WALL;
-                    const short v = then[wa + r.wb[kind(go_b(j))] + home + (can ? b2s[j] : b2s[0])];
+                    const WORTH v = then[wa + r.wb[kind(go_b(j))] + home + (can ? b2s[j] : b2s[0])];
                     least = can ? min(least, v) : least;
                     most[j] = max(most[j], v);
                 }
@@ -163,23 +181,23 @@ kernel void back(device const short* then [[buffer(0)]], device short* now [[buf
                 for (uint j = 0; j < NB; j++) {
                     const uint gb = go_b(j);
                     if (b2s[j] == WALL) continue;
-                    const short v = then[wa + r.wb[kind(gb)] + ends_at(ga, gb, r.h, r.b, r.pair, ours, theirs, rows, hits)];
+                    const WORTH v = then[wa + r.wb[kind(gb)] + ends_at(ga, gb, r.h, r.b, r.pair, ours, theirs, rows, hits)];
                     least = min(least, v);
                     most[j] = max(most[j], v);
                 }
             }
             lo = max(lo, least);
         }
-        short hi = 32767;
+        WORTH hi = 32767;
 #pragma unroll
         for (uint j = 0; j < NB; j++) {
             if (b2s[j] != WALL) hi = min(hi, most[j]);
         }
         const short2 mark = marks_of(r, starts, hots, many, feet);
-        lo = marked(lo, mark);
-        hi = marked(hi, mark);
+        lo = marked(later(lo), mark);
+        hi = marked(later(hi), mark);
         mixes = lo < hi;
-        now[r.at] = (short)((int(lo) + int(hi)) / 2);
+        now[r.at] = (WORTH)((WIDE(lo) + WIDE(hi)) / 2);
     }
     if (CA != 0 && CB != 0) {
         const uint n = simd_sum(uint(mixes)), mine = simd_prefix_exclusive_sum(uint(mixes));
@@ -204,7 +222,7 @@ kernel void mix_groups(device uint* opens [[buffer(11)]], device Groups* groups 
 // Both sides mix: the simplex on the small table of the game, then what both mixes are sure of against every answer (after
 // `by_lane` in crates/gpu/games, branch claude/many-games).
 template <uint NA_MOST, uint NB_MOST>
-[[kernel]] void mix(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
+[[kernel]] void mix(device const WORTH* then [[buffer(0)]], device WORTH* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                 device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                 device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
                 device float* off [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]],
@@ -213,21 +231,21 @@ template <uint NA_MOST, uint NB_MOST>
     const uint is = open[which.from + id];
     const Row r = row_at(is / (HOMES * PLACES), is / PLACES % HOMES, is % PLACES, next, pairs);
     constexpr float NUDGE = 1e-5f;
-    short a[NA_MOST * NB_MOST];
+    WORTH a[NA_MOST * NB_MOST];
     uint m = 0, n = 0;
     uchar gbs[NB_MOST];
     for (uint j = 0; j < NB; j++) {
         if (theirs[r.b * GOS + go_b(j)] != WALL) gbs[n++] = go_b(j);
     }
-    int low = 32767, top = -32767;
+    WIDE low = 32767, top = -32767;
     for (uint i = 0; i < NA; i++) {
         const uint ga = go_a(i);
         if (ours[r.h * GOS + ga] == NONE) continue;
         for (uint j = 0; j < n; j++) {
-            const short v = then[r.wa[kind(ga)] + r.wb[kind(gbs[j])] + ends_at(ga, gbs[j], r.h, r.b, r.pair, ours, theirs, rows, hits)];
+            const WORTH v = then[r.wa[kind(ga)] + r.wb[kind(gbs[j])] + ends_at(ga, gbs[j], r.h, r.b, r.pair, ours, theirs, rows, hits)];
             a[m * NB_MOST + j] = v;
-            low = min(low, int(v));
-            top = max(top, int(v));
+            low = min(low, WIDE(v));
+            top = max(top, WIDE(v));
         }
         m++;
     }
@@ -312,7 +330,7 @@ template <uint NA_MOST, uint NB_MOST>
     for (uint j = 0; j < n; j++) lo = min(lo, up[j]);
     lo = lo / sx + low;
     hi = hi / sy + low;
-    now[r.at] = marked((short)rint((lo + hi) * 0.5f), marks_of(r, starts, hots, many, feet));
+    now[r.at] = marked(later((lo + hi) * 0.5f), marks_of(r, starts, hots, many, feet));
     if (OFF) off[which.from + id] = hi - lo;
 }
 

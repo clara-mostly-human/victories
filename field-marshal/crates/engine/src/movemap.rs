@@ -835,7 +835,7 @@ fn learn_waits(e: &Engine) -> (Vec<Wait>, Vec<[Option<u8>; 3]>) {
 }
 
 /// `f(0), f(1), ...` worked out on every core.
-pub(crate) fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |x| x.get()).min(n.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();

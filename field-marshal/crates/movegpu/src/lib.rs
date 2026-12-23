@@ -80,6 +80,24 @@ struct Kind {
     from: u32,
 }
 
+/// What a search looks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Form {
+    /// only we go for setups; the other side only sees to it that we don't get there
+    pub alone: bool,
+    /// what a tick more on the way leaves of a worth
+    pub fade: f32,
+    /// 1 hp in the tables
+    pub hp: f32,
+    /// tables of floats (`fine`) in place of 16 bits (`values`), only for `far_part`
+    pub fine: bool,
+}
+impl Default for Form {
+    fn default() -> Form {
+        Form { alone: false, fade: 1.0, hp: HP, fine: false }
+    }
+}
+
 /// What a fighter has beside its feet: in how many ticks gun, push and frost are ready, and for how many ticks its
 /// power-up still runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +131,7 @@ struct Need {
 
 pub struct MoveGpu<'a> {
     p: *mut c_void,
+    pub form: Form,
     pub m: &'a MoveMap,
     kinds: Vec<Kind>,
     mix_groups: u32,
@@ -142,8 +161,11 @@ impl Drop for MoveGpu<'_> {
 impl<'a> MoveGpu<'a> {
     /// `off`: keep how far apart the two bounds of every mixed worth are (`mixed`).
     pub fn open(m: &'a MoveMap, off: bool) -> Result<MoveGpu<'a>, String> {
+        MoveGpu::open_as(m, off, Form::default())
+    }
+    pub fn open_as(m: &'a MoveMap, off: bool, form: Form) -> Result<MoveGpu<'a>, String> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n");
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n{}", form.fade, if form.fine { "#define FINE\n" } else { "" });
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let src = CString::new(head + file.as_deref().unwrap_or(include_str!("move.metal"))).unwrap();
         let mut err = [0 as c_char; 4096];
@@ -186,9 +208,13 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0, went: (0, 0) };
+        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0, went: (0, 0) };
         for v in V.into_iter().chain(FAR) {
-            g.buf::<i16>(v, g.rows() * places);
+            if !form.fine {
+                g.buf::<i16>(v, g.rows() * places);
+            } else if V.contains(&v) {
+                g.buf::<f32>(v, g.rows() * places);
+            }
         }
         g.buf::<u32>(OPEN, from as usize);
         g.buf::<u32>(OPENS, KINDS);
@@ -290,11 +316,11 @@ impl<'a> MoveGpu<'a> {
         assert!(p.len() <= SETUPS);
         self.buf::<[u32; 2]>(HOTS, 2 * SETUPS);
         self.buf::<u64>(NEEDS, p.len().max(1))[..p.len()].copy_from_slice(p.asks_for());
-        self.buf::<i16>(NETS, p.len().max(1)).iter_mut().zip(p.wins()).for_each(|(n, w)| *n = (w.net * HP).round().clamp(0.0, 32767.0) as i16);
+        self.buf::<i16>(NETS, p.len().max(1)).iter_mut().zip(p.wins()).for_each(|(n, w)| *n = (w.net * self.form.hp).round().clamp(0.0, 32767.0) as i16);
         let starts = self.buf::<[u32; 4]>(STARTS, self.homes * self.places);
         for (h, a) in m.homes.iter().enumerate() {
             for (i, b) in m.tiles.iter().enumerate() {
-                let (x, y) = (p.lies(*a as usize, *b as usize), p.lies(*b as usize, *a as usize));
+                let (x, y) = (p.lies(*a as usize, *b as usize), if self.form.alone { (0, 0) } else { p.lies(*b as usize, *a as usize) });
                 starts[h * self.places + i] = if a == b { [0; 4] } else { [x.0 as u32, x.1 as u32, y.0 as u32, y.1 as u32] };
             }
         }
@@ -418,6 +444,7 @@ impl<'a> MoveGpu<'a> {
 
     /// Works out the far part, the same for every search: every weapon ready, `ticks` deep, for each of the four `powers`.
     pub fn settle(&mut self, ticks: usize) -> Result<f64, String> {
+        assert!(!self.form.fine);
         let mut ms = 0.0;
         for power in 0..4 {
             ms += self.far_part(power, ticks)?;
@@ -475,7 +502,7 @@ impl<'a> MoveGpu<'a> {
         let v = self.values();
         let worth: Vec<Vec<f64>> = goes[0].iter().map(|ga| goes[1].iter().map(|gb| {
             let (a2, b2) = self.m.after(a, b, *ga, *gb);
-            v[self.place(a2, b2, self.m.may(a, wa, *ga).unwrap(), self.m.may(b, wb, *gb).unwrap())] as f64 / HP as f64
+            v[self.place(a2, b2, self.m.may(a, wa, *ga).unwrap(), self.m.may(b, wb, *gb).unwrap())] as f64 / self.form.hp as f64
         }).collect()).collect();
         let (value, x, y) = solve(&worth);
         Ok(Turn { goes, worth, mix: [x, y], value })
@@ -485,6 +512,14 @@ impl<'a> MoveGpu<'a> {
     /// tick later.
     pub fn values(&self) -> &[i16] {
         self.buf(V[self.at], self.rows() * self.places)
+    }
+    pub fn fine(&self) -> &[f32] {
+        assert!(self.form.fine);
+        self.buf(V[self.at], self.rows() * self.places)
+    }
+    pub fn older_fine(&self) -> &[f32] {
+        assert!(self.form.fine);
+        self.buf(V[1 - self.at], self.rows() * self.places)
     }
     pub fn older(&self) -> &[i16] {
         self.buf(V[1 - self.at], self.rows() * self.places)
@@ -502,7 +537,7 @@ impl<'a> MoveGpu<'a> {
                 w.iter().for_each(|w| (sum, most) = (sum + *w as f64, most.max(*w as f64)));
             }
         }
-        (many, sum / many.max(1) as f64 / HP as f64, most / HP as f64)
+        (many, sum / many.max(1) as f64 / self.form.hp as f64, most / self.form.hp as f64)
     }
 
     /// Where a position is in `values`, seen from any of our tiles.
