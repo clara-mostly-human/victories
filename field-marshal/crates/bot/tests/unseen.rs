@@ -1,6 +1,6 @@
 //! `Tracker::unseen_deeds`: what the tracker makes of an opponent that comes into view.
 
-use marshal::tracker::Tracker;
+use marshal::tracker::{Sync, Tracker};
 use serde_json::Value;
 use victris_engine::events::visible_events;
 use victris_engine::map::PadKind;
@@ -112,5 +112,42 @@ fn what_a_pad_gives_out_of_sight_is_not_lost() {
         t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
         let b = t.belief.unwrap();
         assert_eq!((b.fighters[1].hp, b.pads[n].available), (91, false), "{map}: a pad seen empty");
+    }
+}
+
+/// The opponent steps into view and fires in the same tick, and a pillar covers the shot: we are told of the attack, so
+/// the hit a tick later is no surprise. (Training game 995032, tick 9.)
+#[test]
+fn a_shot_heard_but_not_seen_flies_on() {
+    const S: u8 = 4;
+    const SW: u8 = 5;
+    let e = Engine::shipped("pillars-21");
+    let gun = e.rules.attack_index("ranged").unwrap();
+    for heard in [false, true] {
+        let mut t = Tracker::for_engine(e.clone(), 1, 7);
+        t.heard_shot = heard;
+        let mut s = e.new_match(7);
+        s.fighters[0].pos = [11, 12];
+        s.fighters[1].pos = [9, 8];
+        let (mut events, mut last, mut found) = (Vec::new(), None, Vec::new());
+        let plan = [
+            [RawTurn::step(SW).with_attack(gun, [9, 8]), RawTurn::step(S)],
+            [RawTurn::IDLE; 2],
+        ];
+        for k in 0..=plan.len() {
+            let view = View::from_state(&e, &s, 1);
+            let told: Vec<Value> = visible_events(&e, &s, 1, &events).iter().map(|v| v.to_json(&e)).collect();
+            found.push(t.observe(&view, &told, last));
+            if k == 1 {
+                assert!(view.enemy.is_some() && view.projectiles.is_empty(), "the shot is to be out of sight");
+                assert_eq!(t.belief.unwrap().projectiles(), if heard { s.projectiles() } else { &[] });
+            }
+            if let Some(turns) = plan.get(k) {
+                last = Some(turns[1]);
+                e.step_events(&mut s, turns, &mut events);
+            }
+        }
+        assert!(s.fighters[1].hp < e.rules.max_hp, "the shot is to hit");
+        assert_eq!(found[2] == Sync::Mismatch, !heard);
     }
 }

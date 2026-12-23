@@ -266,6 +266,8 @@ pub struct Playbook {
     pub tree_pv_fog_ticks: u32,
     /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
     pub track_shot_origin: bool,
+    /// `Tracker::heard_shot`: a shot we are told of but cannot see, fired as the opponent stepped into view, flies on in our picture.
+    pub track_heard_shot: bool,
     /// Every guess gets what is known of the hidden opponent's guns and power-up (the tracker's, from its shots and blasts in view
     /// and with `track_unseen`), in place of those of a fighter that has not attacked since it went out of sight.
     pub tree_pv_fog_timers: bool,
@@ -392,6 +394,10 @@ pub struct Playbook {
     /// other fighter could be on after its move, for us to fire and for the opponent to fire
     /// at us. 0 (the default): every shot is aimed at the tile the other stands on.
     pub tree_pv_lead: u32,
+    /// With `tree_pv_lead`: so many more aims for each of those shots, along any line it can fly (`PvConfig::rays`). 0: none.
+    pub tree_pv_rays: u32,
+    /// With `tree_pv_lead`: so many of the most searched frost throws are on offer at the tiles around the opponent too (`PvConfig::frosts`). 0: none.
+    pub tree_pv_frosts: u32,
     /// The learned search offers shots and frost bursts at a fighter out of sight too
     /// (`pvsearch::PvConfig::blind`), for us and for the opponent: it may fire at where a
     /// hidden opponent stands or steps out, and it sees the opponent may do the same to us
@@ -772,6 +778,7 @@ impl Default for Playbook {
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
+            track_heard_shot: false,
             tree_pv_fog_timers: false,
             track_unseen: false,
             track_healing: false,
@@ -794,6 +801,8 @@ impl Default for Playbook {
             tree_pv_trust: 1.0,
             tree_pv_threads: 1,
             tree_pv_lead: 0,
+            tree_pv_rays: 0,
+            tree_pv_frosts: 0,
             tree_pv_blind_shots: false,
             tree_pv_blind_theirs: None,
             tree_pv_corner_shots: false,
@@ -1082,6 +1091,9 @@ impl Playbook {
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
         }
+        if let Some(x) = v.get("track_heard_shot").and_then(Value::as_bool) {
+            p.track_heard_shot = x;
+        }
         if let Some(x) = v.get("tree_pv_fog_ticks").and_then(Value::as_u64) {
             p.tree_pv_fog_ticks = x as u32;
         }
@@ -1142,6 +1154,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_lead").and_then(Value::as_u64) {
             p.tree_pv_lead = x as u32;
+        }
+        if let Some(x) = v.get("tree_pv_rays").and_then(Value::as_u64) {
+            p.tree_pv_rays = x as u32;
+        }
+        if let Some(x) = v.get("tree_pv_frosts").and_then(Value::as_u64) {
+            p.tree_pv_frosts = x as u32;
         }
         if let Some(x) = v.get("tree_pv_blind_shots").and_then(Value::as_bool) {
             p.tree_pv_blind_shots = x;
@@ -2607,7 +2625,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -4059,7 +4077,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let config = PvConfig { lead_at, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
