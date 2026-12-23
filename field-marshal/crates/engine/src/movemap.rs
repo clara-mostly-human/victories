@@ -22,6 +22,10 @@
 
 #[path = "dangers.rs"]
 pub mod dangers;
+#[path = "chances.rs"]
+pub mod chances;
+#[path = "deep.rs"]
+pub mod deep;
 #[path = "facts.rs"]
 pub mod facts;
 #[path = "races.rs"]
