@@ -150,13 +150,18 @@ the lines they had, and spy-master's own lines a move while both play.
 
 ## The open map's own network (`isolation-open.json`)
 
-`isolation.json` with the network that taught itself on the open map (arena-21, generation 80, from blank since Dec 23 13:36Z, each side taught from its own view only)
+`isolation.json` with the network that taught itself on the open map (arena-21, generation 90, from blank since Dec 23 13:36Z, each side taught from its own view only)
 in place of the big network of version 11, and the settings of its lessons on that map: `tree_pv_open`, `tree_pv_unseen_lead`, `tree_pv_fog_ticks` 1000, `tree_pv_unseen_frost`,
 `tree_pv_unseen_lanes`, `tree_pv_frost_reach`, `tree_pv_whole_list`, and `tree_pv_fog_maps` with arena-21 in it (without that line the hand rules decide out of sight there).
 `tree_pv_dodge` is not on there: neither measured nor taught on that map. Shots past corners stay off there (`tree_pv_corner_maps`), as in its lessons.
-Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-a80/`, with the columns and pillars files of `isolation-c220-p200` and
+Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-a90/`, with the columns and pillars files of `isolation-c220-p200` and
 
-- `arena-21.json`: `isolation/scout/arena-21-g080.json` of the shared folder, sha256 `557d41476b1649408a4ef0da31f439e36736ee02796ab906c4ed9e1b8ba8c7d1`. `oneages` gives the same file back.
+- `arena-21.json`: `isolation/scout/arena-21-g090.json` of the shared folder, sha256 `f48075e0c687d60b49a84027c91f51bd7e84f1fcac6d74f476d9198f5ea10a2c`. `oneages` gives the same file back.
+  800 lines a move, each from its own view: against generation 60 67.4% +-4.0 (400 games, the settings of its lessons), against the network of version 11 67.0% +-8.7 (100 games; 80 had
+  62.5% +-9.1 in as many). Against 80, as the scouts play, 51.5% +-9.4 (100 games): ten generations apart is less than so few games can show.
+- the same three networks for the Neural Engine (only read with `tree_pv_flow_engine`, which this playbook does not have): the three folders `MAP.whole.v512.mlmodelc` of
+  `gpu-search/engine/ane-c220-p200-a90` of the shared folder go beside the `.json` files. Made with `tools/nine_models.py` from `ane-c220-p200`; columns and pillars are the same files as there.
+- Before it generation 80 (`isolation-c220-p200-a80`): `isolation/scout/arena-21-g080.json`, sha256 `557d41476b1649408a4ef0da31f439e36736ee02796ab906c4ed9e1b8ba8c7d1`. `oneages` gives the same file back.
   800 lines a move, each from its own view, as the scouts play: against generation 70 54.5% +-5.6 (300 games), against 50 60.5% +-4.6 (400 games), against the network of version 11
   62.3% +-4.9 (300 games).
 - Before it generation 70 (`isolation-c220-p200-a70`): `isolation/scout/arena-21-g070.json`, sha256 `80066c95db0b2f84e698f23663f48387316df770562573763cf4faacf7081940`. The mend of the opponent's
