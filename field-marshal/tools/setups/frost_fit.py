@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """A formula for what a ready frost adds, fitted to the solved frost turns, for turns that are not in MAP-frost.jsonl.
 
-  frost_fit.py MAP-frost.jsonl GAME.jsonl OUT.json
+  frost_fit.py MAP-frost.jsonl MAP.json OUT.json
 
-GAME.jsonl: any game on that map (its first line holds the map's tiles). Needs scikit-learn.
+MAP.json: the map from crates/engine/data. Needs scikit-learn.
 OUT.json: {"features", "base", "rate", "trees", "examples", "off_by", ...}. A tree is a list of nodes [feature, threshold, left, right, value]:
 start at node 0, go left when x[feature] <= threshold, else right, until feature is -1. adds = base + rate * sum of the leaves' values.
 Only for turns in which the other is stunned, has just dashed, or needs 7 or more ticks to its next dash, within 7 tiles and in sight.
@@ -46,7 +46,7 @@ def value(fit, x):
 def main():
     lines = [json.loads(l) for l in open(sys.argv[1])]
     with open(sys.argv[2]) as f:
-        tiles = json.loads(f.readline())["map_data"]["tiles"]
+        tiles = json.load(f)["tiles"]
     x = np.array([features(tiles, l) for l in lines])
     y = np.array([l["adds"] for l in lines])
     w = np.array([l["real_turns"] for l in lines], float)
