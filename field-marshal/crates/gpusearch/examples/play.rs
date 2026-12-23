@@ -1,7 +1,7 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `K30`: `keen` 3.0, `b1`: two at once (`WaveHow::both`);
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `K30`: `keen` 3.0, `E5`: `sink` 0.005, `b1`: two at once (`WaveHow::both`);
 //!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
 //!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go, `u9999`: they are never called), `l15`: `ends` 1.5 million, `e4`: the
@@ -51,7 +51,7 @@ fn main() {
     let waves = |w: &str, letter: char| {
             let d = WaveHow::with_room(rooms[0]);
             let part = |c: char, of: f32, or: f32| set(w, c, (or * of).round() as u32) as f32 / of;
-            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), keen: part('K', 10.0, d.keen), ..d };
+            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), keen: part('K', 10.0, d.keen), sink: part('E', 1000.0, d.sink), ..d };
             Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)
     };
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.chars().next() {
@@ -161,6 +161,64 @@ fn main() {
                 + q[x].iter().filter(|u| !r[x].iter().any(|t| t.0 == u.0)).map(|u| u.1 as f64 / b).sum::<f64>())
         });
         let value = |by: &mut Side| match by { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value(), Side::Joint(j, _) => j.value() };
+        // (PLAY_LOOK=60:1500 and PLAY_JUDGES=2: any number of ways, and the last two are the judges. The trees of the others are all kept through the whole game,
+        // and every eighth position is judged: `off` the part of the lines at other turns, `gives` how much less a judge thinks of the turn that a way tried most
+        // than of its own, both fighters together, `value` how far off that is; the mean of the judges. `uneven`: how much better its best turn is than all its lines on
+        // average, both fighters together: near 0 for a search that goes where it is best.)
+        if let Some(judges) = std::env::var("PLAY_JUDGES").ok().map(|v| v.parse::<usize>().unwrap()) {
+            let long_game = victris_gpusearch::game::game(&e, &net, cfg, 8 * ticks);
+            let ways = by.len() - judges;
+            let mut all = vec![Vec::<[f64; 5]>::new(); ways];
+            let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f64) { match by { Side::Waves(w) => (w.root(), w.value() as f64), Side::Flow(f, _) => (f.root(), f.value() as f64), Side::Joint(j, _) => (j.root(), j.value() as f64) } };
+            // more lines for a turn that a judge had few for, so that it doesn't look worse than it is
+            let more = |by: &mut Side, x: usize, t: &RawTurn, s: &State| for _ in 0..5 {
+                let until = Some(Instant::now() + Duration::from_millis(250));
+                if match by { Side::Waves(w) => w.ponder(x, t, u32::MAX, until, 2).is_ok(), Side::Flow(f, out) => f.ponder(x, t, u32::MAX, until, *out).is_ok(), Side::Joint(j, out) => j.ponder(x, t, u32::MAX, until, *out).is_ok() } { return; }
+                println!("LOST tick {}: no answer for a closer look", s.tick);
+                while !match by { Side::Waves(w) => w.recover(), Side::Joint(j, _) => j.recover(), Side::Flow(f, _) => f.recover() } { std::thread::sleep(Duration::from_millis(5)); }
+                ask(by, None, s, Duration::from_millis(long), u32::MAX);
+            };
+            let mut old: Option<State> = None;
+            for k in 0..8 * ticks {
+                let now = &long_game[k].0;
+                let truth: Vec<_> = if k % 8 == 7 { by[ways..].iter_mut().map(|q| { ask(q, None, now, Duration::from_millis(long), u32::MAX); worth(q) }).collect() } else { Vec::new() };
+                // the turns that the ways would play, worked out closer by the judges where they had few lines: how much less they are worth than the judge's own
+                let mut line = format!("{k}: tick {}, value{};", now.tick, truth.iter().map(|t| format!(" {:.4}", t.1)).collect::<String>());
+                for p in 0..ways {
+                    let (_, l, _) = ask(&mut by[p], old.as_ref(), now, think, u32::MAX);
+                    if truth.is_empty() { continue; }
+                    let (root, v) = worth(&mut by[p]);
+                    let uneven: f64 = [0, 1].map(|x| {
+                        let all = root[x].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                        root[x].iter().filter(|t| t.1 as f64 >= 0.02 * all).map(|t| t.2 as f64).fold(-9.0, f64::max) - root[x].iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / all
+                    }).iter().sum();
+                    let mut r = [0.0, 0.0, 0.0, l as f64, uneven];
+                    for (j, (t, w)) in truth.iter().enumerate() {
+                        r[2] += (v - w).abs() / judges as f64;
+                        for x in 0..2 {
+                            let sum = |l: &[(RawTurn, u32, f32)]| l.iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                            let (a, b) = (sum(&root[x]), sum(&t[x]));
+                            let of = |turn: &RawTurn| t[x].iter().find(|u| u.0 == *turn && u.1 > 0);
+                            let (own, best) = (root[x].iter().max_by_key(|t| t.1).unwrap(), t[x].iter().max_by_key(|t| t.1).unwrap());
+                            r[0] += 0.5 * (1.0 - root[x].iter().map(|t| (t.1 as f64 / a).min(of(&t.0).map_or(0.0, |u| u.1 as f64 / b))).sum::<f64>()) / judges as f64;
+                            if own.0 != best.0 && of(&own.0).is_none_or(|u| (u.1 as f64) < 0.1 * b) { more(&mut by[ways + j], x, &own.0, now); }
+                            let now_worth = worth(&mut by[ways + j]).0[x].iter().find(|u| u.0 == own.0).map_or(-1.0, |u| u.2);
+                            r[1] += if own.0 == best.0 { 0.0 } else { (best.2 - now_worth) as f64 / judges as f64 };
+                        }
+                    }
+                    line += &format!("  {} {l} lines, off {:.3} gives {:.4} value {:.4} uneven {:.4};", a[5 + p], r[0], r[1], r[2], r[4]);
+                    all[p].push(r);
+                }
+                if !truth.is_empty() { println!("LOOK {line}"); }
+                old = Some(*now);
+            }
+            for (p, r) in all.iter().enumerate() {
+                let n = r.len() as f64;
+                let f = |i: usize| { let m = r.iter().map(|r| r[i]).sum::<f64>() / n; (m, 1.96 * r.iter().map(|r| (r[i] - m).powi(2)).sum::<f64>().sqrt() / n) };
+                println!("KEPT {}: off {:.3} +-{:.3}, gives {:.5} +-{:.5}, value {:.4} +-{:.4}, uneven {:.4} +-{:.4}, {:.0} lines", a[5 + p], f(0).0, f(0).1, f(1).0, f(1).1, f(2).0, f(2).1, f(4).0, f(4).1, f(3).0);
+            }
+            return;
+        }
         // (PLAY_LOOK=20:2000 with a third search named after B: it is the judge, and both trees are kept through the whole game)
         if by.len() > 2 {
             let long_game = victris_gpusearch::game::game(&e, &net, cfg, 8 * ticks);

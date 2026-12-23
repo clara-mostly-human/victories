@@ -173,13 +173,13 @@ fn small_groups_go_to_the_best_turns() {
                 let c = how.c * (visits as f32 + 0.5 * q as f32).sqrt();
                 for x in 0..2 {
                     let un = if x == 0 { value } else { -value } - how.fpu;
-                    // what the turn's line number `more` from here on is worth
+                    // what the turn's line number `more` from here on is worth (each one before it counts for `sink` less than the average)
                     let worth = |i: usize, more: u32| {
                         let (_, had, mean) = before[x][i];
-                        (if had > 0 { mean } else { un }) + c * priors[x][i] / (had + more) as f32
+                        (if had > 0 { mean } else { un }) + (c * priors[x][i] - how.sink * (more - 1) as f32) / (had + more) as f32
                     };
-                    // (none gets more than `keen` times the part of them that it had of all lines so far, and one)
-                    let most = |i: usize| 1 + (how.keen * q as f32 / visits as f32 * before[x][i].1 as f32) as u32;
+                    // (with `keen` none gets more than so many times the part of them that it had of all lines so far, and one)
+                    let most = |i: usize| if how.keen > 0.0 { 1 + (how.keen * q as f32 / visits as f32 * before[x][i].1 as f32) as u32 } else { q };
                     let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q.min(most(i))).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
                     all.sort_by(|a, b| b.total_cmp(a));
                     let (last, top) = (all[(q as usize).min(all.len()) - 1], all[0]);

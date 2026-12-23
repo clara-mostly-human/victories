@@ -76,13 +76,17 @@ impl Kit<'_> {
                 Ok(lines) => return (lines, if w.most < u32::MAX { 0.0 } else { (begun.elapsed().as_secs_f64() - w.think.as_secs_f64()) * 1e3 }),
                 Err(why) => println!("LOST tick {}: {}, {why} after {:.0} ms", s.tick, w.name, begun.elapsed().as_secs_f64() * 1e3),
             }
-            let from = Instant::now();
-            while !match &mut self.sides[w.side].1 { Side::Flow(f) => f.recover(), Side::Joint(j) => j.recover() } {
-                assert!(from.elapsed().as_secs() < 30, "the GPU has not ended what it was given for 30 s");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            self.recover(w);
         }
         panic!("the GPU gave no answer five times in a row")
+    }
+    /// Waits until the GPU has ended what it was given and gave no answer to in time.
+    fn recover(&mut self, w: &Way) {
+        let from = Instant::now();
+        while !match &mut self.sides[w.side].1 { Side::Flow(f) => f.recover(), Side::Joint(j) => j.recover() } {
+            assert!(from.elapsed().as_secs() < 30, "the GPU has not ended what it was given for 30 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     fn once(&mut self, w: &Way, old: Option<&State>, s: &State, begun: Instant) -> Result<u32, String> {
         let (e, cfg, until) = (self.e, &self.cfg, Some(begun + w.think));
@@ -111,14 +115,20 @@ impl Kit<'_> {
     fn value(&mut self, w: &Way) -> f64 {
         (match &mut self.sides[w.side].1 { Side::Flow(f) => f.value(), Side::Joint(j) if w.alone => j.waves.value(), Side::Joint(j) => j.value() }) as f64
     }
-    /// More lines for turn `t` of fighter `x`, against what the other one does so far.
-    fn more(&mut self, w: &Way, x: usize, t: &RawTurn) {
-        let until = Some(Instant::now() + Duration::from_millis(250));
-        match &mut self.sides[w.side].1 {
-            Side::Flow(f) => f.ponder(x, t, u32::MAX, until, w.out),
-            Side::Joint(j) if w.alone => j.waves.ponder(x, t, u32::MAX, until, w.out),
-            Side::Joint(j) => j.ponder(x, t, u32::MAX, until, w.out),
-        }.expect("the GPU answers");
+    /// More lines for turn `t` of fighter `x` at `s`, against what the other one does so far. Where the GPU gives no answer the position is thought over again first.
+    fn more(&mut self, w: &Way, x: usize, t: &RawTurn, s: &State) {
+        for _ in 0..5 {
+            let until = Some(Instant::now() + Duration::from_millis(250));
+            if match &mut self.sides[w.side].1 {
+                Side::Flow(f) => f.ponder(x, t, u32::MAX, until, w.out),
+                Side::Joint(j) if w.alone => j.waves.ponder(x, t, u32::MAX, until, w.out),
+                Side::Joint(j) => j.ponder(x, t, u32::MAX, until, w.out),
+            }.is_ok() { return; }
+            println!("LOST tick {}: {}, no answer for a closer look", s.tick, w.name);
+            self.recover(w);
+            self.ask(w, None, s);
+        }
+        panic!("the GPU gave no answer to a closer look five times in a row")
     }
     /// Waves that went since the tree was new.
     fn waves(&mut self, w: &Way) -> u32 {
@@ -154,7 +164,7 @@ fn main() {
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
         let room = WaveHow::with_room(rooms[0]);
         let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };
-        let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: part('s', 100.0, room.share), cap: part('c', 10.0, room.cap), grow: part('g', 10.0, room.grow), bold: part('v', 10.0, room.bold), keen: part('K', 10.0, room.keen), ..room };
+        let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: part('s', 100.0, room.share), cap: part('c', 10.0, room.cap), grow: part('g', 10.0, room.grow), bold: part('v', 10.0, room.bold), keen: part('K', 10.0, room.keen), sink: part('E', 1000.0, room.sink), ..room };
         let (known, together) = (set(w, 'n', 512), set(w, 't', if alone { 8 } else { 1 }));
         let waiting = if kind == 'j' { set(w, 'w', 2048) } else { 2048 };
         let key = if both { format!("{wide:?} {known} {together} {waiting}") } else { w.to_string() };
@@ -249,7 +259,7 @@ fn main() {
                 for i in 0..ways.len() {
                     let t = chose[i].4[x].iter().max_by_key(|t| t.1).map_or(RawTurn::IDLE, |t| t.0);
                     if !known.iter().any(|u| u.0 == t) {
-                        if root[x].iter().find(|u| u.0 == t).is_none_or(|u| (u.1 as f64) < 0.1 * sum) { kit.more(w, x, &t); }
+                        if root[x].iter().find(|u| u.0 == t).is_none_or(|u| (u.1 as f64) < 0.1 * sum) { kit.more(w, x, &t, s); }
                         let now = kit.root(w)[x].iter().find(|u| u.0 == t).map_or(-1.0, |u| u.2 as f64);
                         known.push((t, now));
                     }

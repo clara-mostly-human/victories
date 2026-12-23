@@ -107,6 +107,7 @@ struct WCfg {
     uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
     uint fill;                    // lines that a turn or a pair has no room for: 2: there are fewer, 0: those of a turn go to the next best ones, 1: and those of a pair to other pairs
     float keen;                   // a turn gets at most so many times the part of a wave's lines that it had of all lines so far, and one more; 0: no such limit
+    float sink;                   // what a line of a wave that is under way counts for less than its turn's average, for those that come after it
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -632,7 +633,9 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
     // With `keen` no turn gets more than so many times the part of the wave that it had of all lines so far. One after another they would
     // go to all the turns that a fighter mixes, since each line moves the averages. Here all of them see the same ones, and went to the
     // one turn that was best at the moment, on down to a few positions that had no room for them.
-    float c_root = c * sqrt((float)max(n, 1u) + 0.5f * (float)q), most = (float)q;
+    // With `sink` each line that a turn gets makes it look worse to the next ones of the wave, as if it had come back with so much less than the average.
+    // Turns that are as good as each other then share the wave as they shared the lines before it, and one that is clearly better gets it all.
+    float c_root = c * sqrt((float)max(n, 1u) + 0.5f * (float)q), most = (float)q, sink = t.C->sink;
     vf worth[2 * R], pull[2 * R], room[2 * R], add[2 * R];
     uint got[2];
     float salt = 0.754878f * (float)((t.N->now + I.way) & 1023);
@@ -648,12 +651,12 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             pull[a] = select(vf(0.0f), vf(c_root) * prior[a], in);
             room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * lines), 0.0f, most), in);
             if (t.C->keen > 0.0f) room[a] = min_of(room[a], floor(vf(1.0f) + vf(t.C->keen * most / (float)max(n, 1u)) * lines));
-            lo = max(lo, simd_max(worth[a] + pull[a] / (lines + vf(most))));
+            lo = max(lo, simd_max(worth[a] + (pull[a] - vf(sink * (most - 1.0f))) / (lines + vf(most))));
             up = max(up, simd_max(worth[a] + pull[a] / (lines + vf(1.0f))));
-            least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - pull[a] / (lines + room[a]), in)));
+            least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - (pull[a] - vf(sink) * (room[a] - vf(1.0f))) / (lines + room[a]), in)));
         }
         // how many lines all turns get until none is worth more than `level`
-#define UNTIL(level, a) select(min_of(floor(pull[a] / (vf(level) - worth[a])) - to_f(had[a]), room[a]), room[a], vf(level) <= worth[a])
+#define UNTIL(level, a) select(min_of(floor((pull[a] + vf(sink) + (worth[a] - vf(level)) * to_f(had[a])) / (vf(level) - worth[a] + vf(sink))), room[a]), room[a], vf(level) <= worth[a] - vf(sink))
         // (more than q lines above `lo`, no more than q above `over`)
         float over = up + 1.0f;
         for (uint k = 0; k < 16; k++) {
