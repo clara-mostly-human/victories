@@ -18,7 +18,7 @@ play() { # NAME SECONDS MAP GAMES STORE_GB SLICE more...
     n=$1; s=$2; m=$3; g=$4; st=$5; k=$6; shift 6
     echo "== $n: $m, $g games at once, store $st GB, $k lines at a time, $*"
     "$bin" "$m" "$here/root/$m" 90 "$g" --games 100000 --first 1 --net "$here/nets/$m.json" --no-store --forest "$st,$k" --memory "$limit" --seconds "$s" "$@" --out "$here/out/$n.own" > "out/$n.txt" 2> "out/$n.log"
-    grep -v "^forest," "out/$n.log" | head -5; grep "^forest," "out/$n.log" | tail -n 2; grep ENDED "out/$n.log" && exit 3
+    grep -v "^forest," "out/$n.log" | head -5; grep "^forest," "out/$n.log" | tail -n 2; if grep ENDED "out/$n.log"; then exit 3; fi
 }
 case ${1:-} in
 build)

@@ -1,0 +1,101 @@
+#!/bin/bash
+# Lesson games on this Mac's GPU, for hours, beside other work.
+#   ./run.sh          starts, or says that it runs already; returns at once
+#   ./run.sh status   what it does now, games made and waiting to be sent
+#   ./run.sh stop     ends: the games under way are given up, all others are packed
+#   ./run.sh build    builds (once, and after a new package)
+# in/   put here: a newer network as pillars-21-n0211.json (or .json.gz); a setting as pillars-21-NAME (pillars-21-habit.txt). It is taken within seconds.
+# out/  fetch from here and delete: gpu-pillars-21-TIME.txz, the games as `take.sh` on the training's side wants them. A name with .part is not finished.
+# Without a newer network it plays on with the one it has. Sizes: STORE, LIMIT (GB: it ends itself there, and when macOS is short of memory), GAMES.
+cd "$(dirname "$0")" || exit 1
+H=$PWD; map=${MAP:-pillars-21}; R=$H/root/$map; bin=$H/field-marshal/target/release
+gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 34359738368) / 1073741824 ))
+store=${STORE:-$(( gb >= 60 ? 12 : 5 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : 9 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 256 ))}
+every=${EVERY:-420}   # seconds between two packages, at least
+mkdir -p in out held run "$R/nets" "$R/lessons"
+now() { date -u +%H:%M:%SZ; }
+say() { echo "$(now) $*" >> run/log; }
+alive() { [ -s "run/$1" ] && kill -0 "$(cat "run/$1")" 2>/dev/null; }
+# what came in goes to its place
+take_in() {
+    local f n
+    for f in in/$map-*; do
+        [ -f "$f" ] || continue
+        case $f in *.part|*.tmp) continue ;; esac
+        # (not one that is still being written)
+        [ "$(wc -c < "$f")" = "$(sleep 2; wc -c < "$f")" ] || continue
+        n=${f#in/$map-}
+        case $n in
+        *.gz) gunzip -c "$f" > run/new && n=${n%.gz} || { say "$f does not unpack"; mv "$f" held/; continue; } ;;
+        *) cp "$f" run/new ;;
+        esac
+        case $n in n[0-9]*.json) mv run/new "$R/nets/$n" ;; *) mv run/new "$R/$n" ;; esac
+        rm -f "$f"; say "took $n"
+    done
+    # (the newest three networks stay)
+    ls "$R/nets" | grep '^n[0-9]*\.json$' | sort -r | tail -n +4 | while read -r n; do rm -f "$R/nets/$n"; done
+}
+# all games that are written go into one file. The leak check runs first: a sign of a leak keeps them here
+pack() {
+    local own have t name
+    own=$(cd "$R/lessons" && for f in n*/*.own; do [ -s "$f" ] && [ -s "${f%.own}.txt" ] && echo "$f"; done)
+    [ -n "$own" ] || return
+    have=$(cd "$R/lessons" && for f in $own; do cat "${f%.own}.txt"; done | wc -l | tr -d ' ')
+    [ "$1" = all ] || [ "$have" -ge "${LEAST:-100}" ] || return
+    name=gpu-$map-$(date -u +%Y%m%dT%H%M%SZ).txz; t=run/pack; rm -rf $t; mkdir $t
+    (cd "$R/lessons" && "$bin/ownleak" "$map" $own) > $t/leak.txt 2>&1
+    if grep "^LEAK?" $t/leak.txt | grep -qv "right too often"; then
+        mkdir -p "held/$name.d"; cp $t/leak.txt "held/$name.d/"
+        for f in $own; do mkdir -p "held/$name.d/$(dirname "$f")"; mv "$R/lessons/$f" "$R/lessons/${f%.own}.txt" "held/$name.d/$(dirname "$f")/"; done
+        say "LEAK? $have games are held back in held/$name.d: $(grep '^LEAK?' $t/leak.txt | head -2 | tr '\n' ' ')"; return
+    fi
+    cp $t/leak.txt "$R/lessons/leak.txt"
+    if (cd "$R/lessons" && tar cJf "$H/out/$name.part" leak.txt $(for f in $own; do echo "$f ${f%.own}.txt"; done)) && [ "$(tar tJf "out/$name.part" | wc -l)" -gt 2 ]; then
+        mv "out/$name.part" "out/$name"
+        (cd "$R/lessons" && for f in $own; do rm -f "$f" "${f%.own}.txt"; done; find . -type d -empty -name 'n*' -mmin +60 -delete)
+        echo "$(date +%s) $have" >> run/packed; say "$have games in out/$name, $(( $(wc -c < "out/$name") / 1000 )) KB"
+    else say "NOT packed: $have games stay for the next time"; rm -f "out/$name.part"; fi
+}
+main() {
+    echo $$ > run/main; local last=0 p= code wait_=0
+    trap 'rm -f run/main' EXIT
+    say "begins: $map, $games games at once, store $store GB, limit $limit GB"
+    while [ ! -e run/stop ]; do
+        take_in
+        if ! alive game && [ "$(date +%s)" -ge $wait_ ]; then
+            if [ -n "$p" ]; then
+                wait "$p"; code=$?; p=; say "the program ended ($code): $(grep -v '^forest' run/game.log | tail -1 | cut -c1-200)"; cp run/game.log run/game.last.log
+                # (short of memory: others need it now)
+                wait_=$(( $(date +%s) + (code == 3 ? 600 : 30) ))
+                rm -f run/game; continue
+            fi
+            # (a program that was killed leaves its copies of the store and the networks)
+            rm -rf "$H/run/tmp"; mkdir -p "$H/run/tmp"
+            TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "${WORKER:-90}" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> run/game.log & p=$!
+            echo $p > run/game; say "the program runs, process $p"
+        fi
+        if [ $(( $(date +%s) - last )) -ge "$every" ]; then pack; last=$(date +%s); fi
+        sleep 5
+    done
+    [ -n "$p" ] && kill "$p" 2>/dev/null; sleep 1; pack all; rm -f run/game run/stop; say stopped
+}
+case ${1:-start} in
+main) main ;;
+build)
+    (cd field-marshal && cargo build --release -p marshal --bin ownplay && cargo build --release -p victris-engine --bin ownleak) > run/build.log 2>&1
+    grep -E "^error|GPU|Finished" run/build.log; ls -l "$bin/ownplay" "$bin/ownleak" ;;
+start)
+    alive main && { echo "it runs already"; exit 0; }
+    [ -x "$bin/ownplay" ] && [ -x "$bin/ownleak" ] || { echo "first: ./run.sh build"; exit 1; }
+    ls "$R/nets" | grep -q '^n[0-9]*\.json$' || ls in/$map-n*.json* > /dev/null 2>&1 || { echo "no network in $R/nets or in/"; exit 1; }
+    [ -s root/store/solved.store ] || { echo "root/store/solved.store is missing: the games would lack the solved positions"; exit 1; }
+    rm -f run/stop; awake=$(command -v caffeinate); nohup ${awake:+$awake -i} /bin/bash "$H/run.sh" main > run/err 2>&1 < /dev/null &
+    sleep 2; alive main && echo "started" || { echo "did not start:"; cat run/err; } ;;
+stop) touch run/stop; for i in $(seq 60); do alive main || break; sleep 1; done; tail -3 run/log ;;
+status)
+    alive main && echo "runs" || echo "does NOT run"
+    tail -5 run/log; grep "^forest" run/game.log 2>/dev/null | tail -1
+    awk -v t="$(date +%s)" '{n += $2; if ($1 > t - 3600) h += $2} END {print n + 0, "games packed so far,", h + 0, "of them in the last hour"}' run/packed 2>/dev/null
+    echo "in out/: $(ls out | grep -c 'txz$') files, $(du -sh out | cut -f1)"; ls "$R/nets" | tail -1 ;;
+*) sed -n 2,9p "$0" ;;
+esac
