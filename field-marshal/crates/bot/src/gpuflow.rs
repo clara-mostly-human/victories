@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::PvConfig;
+use victris_engine::pvsearch::{Guide, PvConfig};
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Not, Slow, SLOTS};
+use victris_gpusearch::turns::{Sharing, Turns};
 use victris_gpusearch::Tables;
 
 /// Stores to open for a folder, one for each search whose tree is to be kept from tick to tick. The
@@ -28,10 +29,28 @@ pub static STAND_IN: AtomicBool = AtomicBool::new(false);
 pub static SILENT: AtomicBool = AtomicBool::new(false);
 
 /// What the process's searches here did: searches that found something, the ones that went on from a
-/// kept tree, lines run in them, lines run while waiting for the next tick, times the GPU fell silent.
-pub static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// kept tree, lines run in them, lines run while waiting for the next tick, times the GPU fell silent,
+/// batches, and those of them handed over while the search held back for others (`Ways::sharing`).
+pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 fn count(what: usize, n: u32) {
     COUNTS[what].fetch_add(n as u64, Relaxed);
+}
+
+/// The file in which the machine's bots say who is on the clock (`Playbook::tree_pv_flow_turns`): one for the
+/// process, the first that is asked for. None, with a line in the log: it cannot be had, and nobody holds back.
+pub fn turns(path: &str) -> Option<&'static Turns> {
+    static TURNS: OnceLock<Option<Turns>> = OnceLock::new();
+    TURNS.get_or_init(|| Turns::open(path.as_ref()).map_err(|e| eprintln!("gpu search: {path}, where the bots say who is on the clock: {e}")).ok()).as_ref()
+}
+
+/// The search is on the clock for as long as this lives.
+struct OnClock(Option<Sharing>);
+impl Drop for OnClock {
+    fn drop(&mut self) {
+        if let Some(s) = self.0 {
+            s.turns.off();
+        }
+    }
 }
 
 /// Most positions of a batch; about 600 come together at a thousand lines waiting.
@@ -45,7 +64,7 @@ const SHORT: Duration = Duration::from_millis(100);
 const BUSY: Duration = Duration::from_millis(10);
 
 /// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
-/// folder says how its stores are opened: `nodes`, `side` and `known` count from then on for all of them, and
+/// folder says how its stores are opened: `nodes`, `side`, `known` and `armed` count from then on for all of them, and
 /// where it did not `join` none does.
 #[derive(Clone, Copy, Debug)]
 pub struct Ways {
@@ -57,6 +76,13 @@ pub struct Ways {
     pub ahead: u32,
     pub join: u32,
     pub known: u32,
+    /// `FlowHow::together` and `heavy`
+    pub together: u32,
+    pub heavy: u32,
+    /// `FlowHow::armed`, which counts from the first search on like `nodes`
+    pub armed: u32,
+    /// how it holds back for the machine's other bots; None: not at all
+    pub sharing: Option<Sharing>,
 }
 
 struct Store {
@@ -131,7 +157,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             _ => eprintln!("gpu search: {} is not a network of a map this release knows", path.display()),
         }
     }
-    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, ..FlowHow::with_room(ways.nodes) };
+    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, armed: ways.armed, ..FlowHow::with_room(ways.nodes) };
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
@@ -169,6 +195,11 @@ pub struct Seat {
     out: usize,
     /// when the move ends that the search is only a part of: a new tree is not waited for much longer
     pub by: Option<Instant>,
+    /// how much hangs on the move, for `Ways::sharing`
+    pub weight: u16,
+    /// a solver at work beside the next search (`guide`)
+    pub guide: Option<std::sync::Arc<Guide>>,
+    sharing: Option<Sharing>,
 }
 
 /// What a search found at its root.
@@ -177,6 +208,12 @@ pub struct Found {
     /// (`pvsearch::Search::root`, `root_earned`)
     pub root: [Vec<(RawTurn, u32, f32)>; 2],
     pub earned: [Vec<(RawTurn, f32)>; 2],
+    /// the turns a solver beside the search has left standing, in the same order (`Flow::settled`)
+    pub settled: [Option<Vec<bool>>; 2],
+    /// how many of them, from the list's start, it was asked about
+    pub asked: [usize; 2],
+    /// whether it ruled out the turn of each that had the most lines by then (`Flow::turned`)
+    pub turned: [Option<usize>; 2],
     /// for fighter 0
     pub value: f32,
     /// lines run, and lines the kept tree had already
@@ -227,7 +264,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
                 Err(TryLockError::WouldBlock) => continue,
             };
             if kept == Some(store.stamp) {
-                return ready(Seat { folder, store, map, kept: true, out: 0, by: None }, ways);
+                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, guide: None, sharing: None }, ways);
             }
             // (of two free ones the tree that was left alone the longest goes)
             if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
@@ -241,15 +278,17 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
             std::thread::sleep(Duration::from_micros(50));
         }
     }
-    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None }, ways)
+    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, guide: None, sharing: None }, ways)
 }
 
 /// After a silence the store is of use again once the GPU has ended all it was given, and empty then.
 fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
+    seat.sharing = ways.sharing;
     seat.store.flow.least = ways.least;
     seat.store.flow.ahead_of(ways.ahead);
     seat.store.flow.under_way(ways.waiting);
+    seat.store.flow.together(ways.together, ways.heavy);
     seat.store.flow.joining(ways.join);
     if seat.store.flow.lost() {
         seat.kept = false;
@@ -272,7 +311,12 @@ impl Seat {
     pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
+        let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
+        if let Some(s) = clock.0 {
+            s.turns.on_clock(self.weight, until.unwrap_or_else(|| Instant::now() + Duration::from_secs(1)));
+        }
         let flow = &mut self.store.flow;
+        flow.sharing = clock.0;
         let mut reused = 0;
         if from.is_some_and(|old| kept && flow.advance_to(e, old, s, cfg)) {
             flow.aim(s, cfg);
@@ -291,8 +335,13 @@ impl Seat {
                 }
             }
         }
-        let before = flow.visits();
+        let (before, was) = (flow.visits(), (flow.batches, flow.held));
+        flow.guide = self.guide.take();
         let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s })).is_ok();
+        flow.guide = None;
+        drop(clock);
+        count(5, (flow.batches - was.0) as u32);
+        count(6, (flow.held - was.1) as u32);
         let lines = flow.visits().saturating_sub(before);
         if !whole {
             self.folder.stalled(&e.map.name);
@@ -305,7 +354,7 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: flow.root(), earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
+        Ok(Found { root: flow.root(), settled: [flow.settled(0), flow.settled(1)], asked: [flow.asked(0), flow.asked(1)], turned: [flow.turned(0), flow.turned(1)], earned: flow.earned(cfg), value: flow.value(), lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how
@@ -316,7 +365,12 @@ impl Seat {
             return None;
         }
         let flow = &mut self.store.flow;
-        match flow.ponder(me, ours, lines, until, self.out) {
+        flow.sharing = self.sharing.map(|s| Sharing { weight: None, ..s });
+        let was = (flow.batches, flow.held);
+        let more = flow.ponder(me, ours, lines, until, self.out);
+        count(5, (flow.batches - was.0) as u32);
+        count(6, (flow.held - was.1) as u32);
+        match more {
             Ok(n) => {
                 count(3, n?);
                 Some((n?, flow.root()[1 - me].iter().map(|a| (a.0, a.1)).collect()))

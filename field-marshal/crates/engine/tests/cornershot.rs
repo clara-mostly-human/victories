@@ -144,3 +144,46 @@ fn the_turn_list_offers_it_only_when_asked() {
     }
     assert!(offered > 500 && stepped > 100 && walled > 100, "{offered} shots offered, {stepped} after a step, {walled} off a wall");
 }
+
+/// With `corner` 3 the list also has the frost burst at a fighter out of sight, at most one for each
+/// tile it is thrown from: the rules take it, and its blast takes in the fighter.
+#[test]
+fn a_frost_burst_beside_a_fighter_out_of_sight_takes_it_in() {
+    for map in ["columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let open = open_tiles(&e);
+        let (mut more, mut fewer) = (Vec::new(), Vec::new());
+        let (mut standing, mut stepped, mut beside) = (0, 0, 0);
+        for a in open.iter().step_by(3) {
+            for b in open.iter().filter(|b| *b != a && chebyshev(*a, **b) <= 9) {
+                let mut s = e.new_match(1);
+                (s.fighters[0].pos, s.fighters[1].pos) = (*a, *b);
+                turns_full(&e, &s, 0, &[None; 3], 3, &mut more);
+                turns_full(&e, &s, 0, &[None; 3], 2, &mut fewer);
+                let thrown: Vec<RawTurn> = more.iter().filter(|t| !fewer.contains(t)).copied().collect();
+                assert_eq!(more.len(), fewer.len() + thrown.len());
+                if can_see(&e.rules, &e.map, *a, *b) {
+                    assert!(thrown.is_empty(), "{map}: {a:?} sees {b:?}");
+                    continue;
+                }
+                let mut from_all = Vec::new();
+                for t in thrown {
+                    let AttackIn::Named { attack, target: victris_engine::turn::TargetIn::Tile(aim) } = t.attack else { panic!("{t:?} has no aim") };
+                    assert!(matches!(e.rules.attacks[attack as usize].kind, AttackKind::Area { .. }));
+                    let mut next = s;
+                    e.step(&mut next, &[t, RawTurn::IDLE]);
+                    let from = next.fighters[0].pos;
+                    assert!(next.n_areas == 1 && next.areas[0].pos == aim, "{map}: the engine does not take {t:?} at {b:?}");
+                    assert!(e.map.has_line_of_sight(from, aim) && e.map.in_blast(aim, 1, *b), "{map}: from {from:?} at {aim:?} for {b:?}");
+                    assert!(aim == *b || !e.map.has_line_of_sight(from, *b) || chebyshev(from, *b) > 7, "{map}: {b:?} itself is in view from {from:?}");
+                    assert!(!from_all.contains(&from));
+                    from_all.push(from);
+                    if from == *a { standing += 1 } else { stepped += 1 }
+                    beside += (aim != *b) as u32;
+                }
+            }
+        }
+        println!("{map}: {standing} thrown standing, {stepped} after a step, {beside} beside the other's tile");
+        assert!(standing > 300 && stepped > 300 && beside > 300);
+    }
+}

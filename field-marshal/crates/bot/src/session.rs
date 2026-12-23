@@ -671,6 +671,13 @@ impl Session {
             m.fresh_sum += fresh as u64;
             m.reused_sum += reused as u64;
         }
+        // `store_guide`: what the exact solver beside the search came to
+        if let Some(b) = crate::policy::SOLVER_SAID.with(|l| l.take()) {
+            line["solver"] = match b.last {
+                Some((ticks, ms, worth, [ours, theirs, left, left_theirs])) => json!({ "ticks": ticks, "ms": ms.round(), "worth": (worth * 100.0).round() / 100.0, "turns": [ours, theirs], "left": [left, left_theirs], "changed": b.changed, "answer": b.answer, "unasked": b.unasked, "gives": b.gives.map(|g| (g * 100.0).round() / 100.0), "depths": b.depths }),
+                None => json!({ "ticks": 0, "changed": b.changed, "gives": b.gives.map(|g| (g * 100.0).round() / 100.0), "depths": b.depths }),
+            };
+        }
         let net_cap = tracker.net_cap_ms.get();
         if net_cap > 0 {
             line["net_cap_ms"] = json!(net_cap);

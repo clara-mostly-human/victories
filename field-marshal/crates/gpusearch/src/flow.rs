@@ -6,12 +6,13 @@
 //! waits counts as the average of the turns it took, and few may wait below one position.
 
 use crate::tree::{root, GAct, GNode, NONE};
+use crate::turns::Sharing;
 use crate::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
+use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Guide, PvConfig, Ruled};
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -40,6 +41,13 @@ pub struct FlowHow {
     /// boards whose numbers from the network the GPU keeps, so that one that looks the same again skips the network: a power
     /// of two, 160 bytes of its memory each. 0: none. Only with batches one after another
     pub known: u32,
+    /// Up to so many lines go down as one, one for every `heavy` lines that both turns have had: where that many have been, a
+    /// few that start together take the same turns anyway, or nearly so. 1: each by itself
+    pub together: u32,
+    pub heavy: u32,
+    /// So many batches (24 at most) wait on the GPU before anybody knows what will be in them, written down by a thread of
+    /// their own, and the core only gives the word: 10,000 cycles of its time a batch and not 50,000. 0: it writes each down
+    pub armed: u32,
 }
 
 impl FlowHow {
@@ -47,7 +55,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0 }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 128, armed: 0 }
     }
 }
 
@@ -110,6 +118,7 @@ extern "C" {
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
+    fn gs_flow_together(f: *mut c_void, many: u32, heavy: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
     fn gs_flow_at(f: *const c_void) -> u32;
@@ -180,6 +189,12 @@ pub trait Chip {
     fn spared(&mut self) -> f64 {
         0.0
     }
+    /// For measuring: the seconds the GPU worked on the batches that came back since the last call; the first call only begins
+    /// to count, and from then on every batch costs the core a little more. (Of one that waited there for the core's word
+    /// (`FlowHow::armed`) the wait may be in it.)
+    fn worked(&mut self) -> f64 {
+        0.0
+    }
 }
 
 impl<C: Chip + ?Sized> Chip for Box<C> {
@@ -231,7 +246,13 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn spared(&mut self) -> f64 {
         (**self).spared()
     }
+    fn worked(&mut self) -> f64 {
+        (**self).worked()
+    }
 }
+
+/// For tests: while it is set the GPU gets batches with nothing to do, and says at once that they are done.
+pub static HOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The GPU, for the maps of `maps`, with batches of up to `size` positions, side by side or one after
 /// another. Err: this machine or this build cannot, in words. `silent`, for tests: while it is set no
@@ -308,6 +329,13 @@ pub struct Flow<C: Chip> {
     lost: bool,
     /// lines through the root when it last got shots ahead
     led: u32,
+    /// A solver at work beside the next search (`pvsearch::Guide`), its word on the root, and the root's lines when it was last
+    /// told of them.
+    pub guide: Option<std::sync::Arc<Guide>>,
+    ruled: Ruled,
+    /// each fighter's turn that had the most lines when it was ruled out
+    liked: [Option<usize>; 2],
+    shown: u32,
     /// positions in the store when it was last moved together for the root as it is, 0 not yet
     tidied: u32,
     /// positions and lines a second and seconds of the last search that went by time
@@ -332,6 +360,13 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// Holds back while others have the GPU's time before it.
+    pub sharing: Option<Sharing>,
+    /// batches handed over while it did (part of `batches`)
+    pub held: u64,
+    holding: bool,
+    /// lines that may wait at once when it does not (`under_way`)
+    most: u32,
     /// for tests: so many times from now on the store is not moved together, as if the time had run out
     pub cut: u32,
 }
@@ -360,7 +395,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, guide: None, ruled: Ruled::default(), liked: [None; 2], shown: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -372,9 +407,14 @@ impl<C: Chip> Flow<C> {
     pub fn ahead_of(&mut self, kids: u32) {
         unsafe { gs_flow_kids(self.f, kids) };
     }
+    /// `FlowHow::together` and `heavy` from now on.
+    pub fn together(&mut self, many: u32, heavy: u32) {
+        unsafe { gs_flow_together(self.f, many, heavy.max(1)) };
+    }
     /// How many lines may wait at once from now on, up to `FlowHow::most`.
     pub fn under_way(&mut self, most: u32) {
-        unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
+        self.most = most.clamp(1, self.how.most);
+        unsafe { gs_flow_most(self.f, self.most) };
     }
 
     /// Whether the GPU fell silent. Nothing runs then until `recover`; the root can still be read.
@@ -390,6 +430,12 @@ impl<C: Chip> Flow<C> {
         }
         !self.lost
     }
+    /// The search ends as after a loss, whatever is out, and the boards that were kept are forgotten:
+    /// `recover` until it can be used, then `plant`. (`Chip::back` by itself would take batches from
+    /// the GPU's list that this one goes on waiting for.)
+    pub fn forget(&mut self) {
+        self.lost = true;
+    }
 
     fn hand_over(&mut self) -> bool {
         let slot = self.next;
@@ -402,6 +448,7 @@ impl<C: Chip> Flow<C> {
         self.out.push_back((slot, n));
         self.next = (slot + 1) % SLOTS;
         self.batches += 1;
+        self.held += self.holding as u64;
         self.worked += n as u64;
         true
     }
@@ -456,6 +503,7 @@ impl<C: Chip> Flow<C> {
     }
     /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
     pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
+        (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
         if self.lost {
             return Err(Not::Lost);
         }
@@ -473,12 +521,12 @@ impl<C: Chip> Flow<C> {
         self.chip.tree().1[0] = p;
         self.chip.clear();
         unsafe { gs_flow_plant(self.f) };
-        (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
         self.hand_over();
         if !self.done_by(until)? {
             return Err(Not::Late);
         }
         self.settle();
+        (self.ruled, self.liked) = (Ruled::default(), [None; 2]);
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())
     }
@@ -516,6 +564,71 @@ impl<C: Chip> Flow<C> {
                 d.hi[x] = n as u32;
             }
         }
+    }
+    /// Shots ahead for the root, as `pvsearch::Search::lead` has them: none of turns that are ruled out.
+    fn lead(&mut self, l: &Lead) {
+        let mut ruled = std::mem::take(&mut self.ruled);
+        self.edit_root(|a| {
+            ruled.lift(a);
+            let mut lines = Vec::new();
+            for x in 0..2 {
+                for i in (0..a[x].len()).filter(|i| ruled.out(x, *i)) {
+                    lines.push((x, i, a[x][i].n));
+                    a[x][i].n = 0;
+                }
+            }
+            lead_turns(l.e, l.cfg, l.root, a);
+            lines.into_iter().for_each(|(x, i, n)| a[x][i].n = n);
+            ruled.put(a);
+        });
+        self.ruled = ruled;
+    }
+    /// Takes in what the solver beside the search has found since, and tells it of the root's lists and lines.
+    #[inline]
+    fn listen(&mut self) {
+        let Some(g) = self.guide.take() else { return };
+        let news = g.heard();
+        let n = self.visits();
+        if !news.is_empty() {
+            let mut ruled = std::mem::take(&mut self.ruled);
+            let mut liked = self.liked;
+            self.edit_root(|a| {
+                for t in news.iter().filter(|t| t.node == 0) {
+                    let most = [0, 1].map(|x| (0..a[x].len()).filter(|i| !ruled.out(x, *i)).max_by_key(|i| a[x][*i].n));
+                    ruled.hold(a, t);
+                    for x in 0..2 {
+                        if liked[x].is_none_or(|i| !ruled.out(x, i)) {
+                            liked[x] = most[x].filter(|i| ruled.out(x, *i));
+                        }
+                    }
+                }
+            });
+            (self.ruled, self.liked) = (ruled, liked);
+            // (a turn that is ruled out stands before others that no line has been to yet: all of them are looked at)
+            let at = self.root_at();
+            let d = &mut self.chip.tree().0[at];
+            d.hi = [d.len & 0xffff, d.len >> 16];
+        }
+        if !news.is_empty() || self.shown == u32::MAX || n.abs_diff(self.shown) >= 512 {
+            let l = self.lists();
+            g.show([0, 1].map(|x| l[x].iter().map(|a| a.turn()).collect()));
+            g.went([0, 1].map(|x| l[x].iter().enumerate().map(|(i, a)| if self.ruled.out(x, i) { 0 } else { a.n }).collect()));
+            self.shown = n;
+        }
+        self.guide = Some(g);
+    }
+    /// Whether the solver beside the search has ruled out the turn of fighter `x` that had the most lines by then.
+    pub fn turned(&self, x: usize) -> Option<usize> {
+        self.liked[x].filter(|i| self.ruled.out(x, *i))
+    }
+    /// The root's turns of fighter `x` that the solver beside the search has left standing (`pvsearch::Search::settled`).
+    pub fn settled(&mut self, x: usize) -> Option<Vec<bool>> {
+        let len = self.lists()[x].len();
+        self.ruled.settled(x, len)
+    }
+    /// How many of the root's turns of fighter `x` the solver was asked about (`Ruled::asked`).
+    pub fn asked(&self, x: usize) -> usize {
+        self.ruled.asked(x)
     }
     /// What the search did since the tree was planted, positions in the store, lines waiting.
     pub fn told(&self) -> (Told, usize, usize) {
@@ -600,7 +713,16 @@ impl<C: Chip> Flow<C> {
     }
     /// (`more`: seconds that the tree is searched on after this)
     fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
-        assert!((1..=SLOTS).contains(&ahead));
+        let r = self.go_on(lines, until, more, ahead, lead);
+        if self.sharing.is_some() {
+            unsafe { gs_flow_most(self.f, self.most) };
+            self.holding = false;
+        }
+        r
+    }
+    fn go_on(&mut self, lines: u32, until: Option<Instant>, more: f64, most: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+        assert!((1..=SLOTS).contains(&most));
+        let (mut ahead, mut batches) = (most, None);
         if !self.closed(until)? {
             return Ok(0);
         }
@@ -613,6 +735,7 @@ impl<C: Chip> Flow<C> {
             return Ok(0);
         }
         let whole = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        self.shown = u32::MAX;
         // the oldest batch has been waited for: its word is taken, and it is not asked again
         let mut waited = false;
         loop {
@@ -623,13 +746,22 @@ impl<C: Chip> Flow<C> {
             if until.is_some_and(|u| Instant::now() >= u) || self.told().0.lines >= to {
                 break;
             }
+            // (once a batch: the others begin and end their moves in the middle of ours)
+            if let Some(s) = self.sharing.filter(|_| batches != Some(self.batches)) {
+                batches = Some(self.batches);
+                let less = s.now();
+                ahead = less.map_or(most, |l| (l.0.max(1) as usize).min(most));
+                unsafe { gs_flow_most(self.f, less.map_or(self.most, |l| l.1.clamp(1, self.most))) };
+                self.holding = less.is_some();
+            }
             if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
                     self.led = n;
-                    self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+                    self.lead(l);
                 }
             }
+            self.listen();
             if unsafe { gs_flow_full(self.f) } {
                 // (not so late that it would end after `until`, and only for as long a search after it as it takes)
                 let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
@@ -741,6 +873,7 @@ impl<C: Chip> Flow<C> {
         }
         unsafe { gs_flow_root(self.f, id) };
         (self.led, self.tidied) = (0, 0);
+        (self.ruled, self.liked) = (Ruled::default(), [None; 2]);
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         true
     }
@@ -764,7 +897,11 @@ impl<C: Chip> Flow<C> {
     }
     /// The lines each turn at the root earned (`pvsearch::Search::root_earned`).
     pub fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
-        let (n, l) = (self.visits(), self.lists());
+        let (n, mut l) = (self.visits(), self.lists());
+        self.ruled.lift(&mut l);
+        for x in 0..2 {
+            (0..l[x].len()).filter(|i| self.ruled.out(x, *i)).for_each(|i| l[x][i].n = 0);
+        }
         l.map(|a| earned(cfg, n, &a))
     }
 }

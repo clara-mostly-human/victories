@@ -62,13 +62,16 @@ struct FlowHow {
     uint max_nodes, max_acts;
     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
     uint known;           // boards whose numbers from the network the chip keeps, a power of two; 0: none (`net.metal`)
+    uint together, heavy; // up to so many lines go down as one, one for every `heavy` lines that both turns have had; 1: each by itself
+    uint armed;           // hand-overs written down ahead (the chip's part, `shim.m`)
 };
 struct FlowStep {
-    uint at, pair;
+    uint at, x, y;        // the position, and where the two turns taken there lie in the store of lists
     float a, b;           // what the line counts as here now, for fighter 0's turn (and the position) and for fighter 1's
 };
 struct FlowLine {
-    uint len, stopped, node, acts[2], spare[3];
+    uint len, node, acts[2];
+    uint many;            // lines that go this way together so far (`flow_split`)
     FlowStep step[80];
 };
 struct FlowTold {
@@ -144,25 +147,34 @@ static inline void fetch_line(const void* p) {
 #endif
 }
 
-// the best turn of a list. Turns stand by their share, so no untried one but the first can win: that is at `hi` at the latest
+// The best turn of a list. Turns stand by their share, so no untried one but the first can win: that is at `hi` at the latest.
+// Eight at a time, which most lists end with: a jump whose way nobody can guess costs as much as another eight.
 PART static inline uint flow_best(const GAct* a, uint len, uint hi, float c_root, float unseen) {
     uint most = hi < len ? hi + 1 : len;
 #ifdef __ARM_NEON
-    float32x4_t top = vdupq_n_f32(-1e30f), cr = vdupq_n_f32(c_root), un = vdupq_n_f32(unseen), one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
-    uint32x4_t at = vdupq_n_u32(0), i = {0, 1, 2, 3}, four = vdupq_n_u32(4), last = vdupq_n_u32(most);
-    for (uint k = 0; k < most; k += 4) {
-        // (a list has room for a multiple of eight turns, so the last four may be read whole)
-        float32x4x4_t v = vld4q_f32((const float*)(a + k));
-        float32x4_t n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.val[2]));
-        float32x4_t q = vbslq_f32(vcgtq_f32(n, zero), vdivq_f32(v.val[3], n), un);
-        float32x4_t u = vaddq_f32(q, vdivq_f32(vmulq_f32(cr, v.val[1]), vaddq_f32(one, n)));
-        uint32x4_t up = vandq_u32(vcgtq_f32(u, top), vcltq_u32(i, last));
-        top = vbslq_f32(up, u, top);
-        at = vbslq_u32(up, i, at);
-        i = vaddq_u32(i, four);
+    float32x4_t un = vdupq_n_f32(unseen), one = vdupq_n_f32(1.0f), none = vdupq_n_f32(-1e30f);
+    uint32x4_t last = vdupq_n_u32(most), i = {0, 1, 2, 3}, four = vdupq_n_u32(4);
+    float top = -1e30f;
+    uint at = 0;
+    for (uint k = 0;;) {
+        // (a list has room for a multiple of eight turns, so the last eight may be read whole)
+        float32x4_t u[2];
+        for (uint h = 0; h < 2; h++) {
+            float32x4x4_t v = vld4q_f32((const float*)(a + k + 4 * h));
+            uint32x4_t lines = vreinterpretq_u32_f32(v.val[2]);
+            float32x4_t n = vcvtq_f32_u32(lines);
+            float32x4_t q = vbslq_f32(vtstq_u32(lines, lines), vdivq_f32(v.val[3], n), un);
+            u[h] = vbslq_f32(vcltq_u32(i, last), vaddq_f32(q, vdivq_f32(vmulq_n_f32(v.val[1], c_root), vaddq_f32(one, n))), none);
+            i = vaddq_u32(i, four);
+        }
+        float t = vmaxvq_f32(vmaxq_f32(u[0], u[1]));
+        float32x4_t all = vdupq_n_f32(t);
+        uint8x8_t is = vmovn_u16(vuzp1q_u16(vreinterpretq_u16_u32(vceqq_f32(u[0], all)), vreinterpretq_u16_u32(vceqq_f32(u[1], all))));
+        uint first = k + (uint)__builtin_ctzll(vget_lane_u64(vreinterpret_u64_u8(is), 0)) / 8;
+        at = t > top ? first : at;
+        top = t > top ? t : top;
+        if ((k += 8) >= most) return at;
     }
-    float t = vmaxvq_f32(top);
-    return vminvq_u32(vorrq_u32(at, vmvnq_u32(vceqq_f32(top, vdupq_n_f32(t)))));
 #else
     float top = -1e30f;
     uint at = 0;
@@ -176,17 +188,19 @@ PART static inline uint flow_best(const GAct* a, uint len, uint hi, float c_root
     return at;
 #endif
 }
-static inline FlowKid* flow_home(const Flow& f, uint node) { return f.table + (size_t)(mix(node + 1) & (f.buckets - 1)) * BUCKET; }
+// (one after the other: that way no bucket is the first one of more positions than another)
+static inline FlowKid* flow_home(const Flow& f, uint node) { return f.table + (size_t)(node & (f.buckets - 1)) * BUCKET; }
 static inline bool flow_free(const Flow& f, const FlowKid& k) { return k.from >> NODE_BITS != f.round; }
 static inline bool flow_is(const Flow& f, const FlowKid& k, uint node, uint pair) { return k.from == (node | f.round << NODE_BITS) && (k.acts[0] >> 24) == pair >> 16 && (k.acts[1] >> 24) == (pair & 0xffff); }
 // where the child stands in a bucket, BUCKET when it does not: all eight places at once, with no jump on where it is
 static inline uint flow_look(const Flow& f, const FlowKid* b, uint node, uint pair) {
 #ifdef __ARM_NEON
-    uint32x4_t from = vdupq_n_u32(node | f.round << NODE_BITS), i = vdupq_n_u32(pair >> 16), j = vdupq_n_u32(pair & 0xffff);
+    uint32x4_t from = vdupq_n_u32(node | f.round << NODE_BITS), turns = vdupq_n_u32(pair >> 8 | (pair & 0xff));
     uint32x4x4_t v = vld4q_u32((const uint32_t*)b), w = vld4q_u32((const uint32_t*)(b + 4));
-    uint32x4_t x = vandq_u32(vceqq_u32(v.val[0], from), vandq_u32(vceqq_u32(vshrq_n_u32(v.val[2], 24), i), vceqq_u32(vshrq_n_u32(v.val[3], 24), j)));
-    uint32x4_t y = vandq_u32(vceqq_u32(w.val[0], from), vandq_u32(vceqq_u32(vshrq_n_u32(w.val[2], 24), i), vceqq_u32(vshrq_n_u32(w.val[3], 24), j)));
-    uint64_t at = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vcombine_u16(vmovn_u32(x), vmovn_u32(y)))), 0);
+    // (each turn stands in the top byte of its number)
+    uint32x4_t x = vandq_u32(vceqq_u32(v.val[0], from), vceqq_u32(vshrq_n_u32(vsriq_n_u32(v.val[2], v.val[3], 8), 16), turns));
+    uint32x4_t y = vandq_u32(vceqq_u32(w.val[0], from), vceqq_u32(vshrq_n_u32(vsriq_n_u32(w.val[2], w.val[3], 8), 16), turns));
+    uint64_t at = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vuzp1q_u16(vreinterpretq_u16_u32(x), vreinterpretq_u16_u32(y)))), 0);
     return at ? (uint)__builtin_ctzll(at) / 8 : BUCKET;
 #else
     for (uint k = 0; k < BUCKET; k++)
@@ -197,11 +211,14 @@ static inline uint flow_look(const Flow& f, const FlowKid* b, uint node, uint pa
 // the child's place in the table, NULL: none
 PART static inline FlowKid* flow_next(const Flow& f, uint node, uint pair) {
     FlowKid* b = flow_home(f, node);
+    uint k = flow_look(f, b, node, pair);
+    if (k < BUCKET) return b + k;
+    if (flow_free(f, b[BUCKET - 1])) return NULL;  // (a bucket fills from the front)
     for (uint h = key_of(node, pair);; h++) {
-        uint k = flow_look(f, b, node, pair);
-        if (k < BUCKET) return b + k;
-        if (flow_free(f, b[BUCKET - 1])) return NULL;  // (a bucket fills from the front)
         b = f.table + (size_t)(h & (f.buckets - 1)) * BUCKET;
+        k = flow_look(f, b, node, pair);
+        if (k < BUCKET) return b + k;
+        if (flow_free(f, b[BUCKET - 1])) return NULL;
     }
 }
 // the child's place in the table; with `add`, a free place for it. NULL: none
@@ -274,23 +291,25 @@ PART static uint flow_new(Flow& f, uint from, uint pair) {
     }
     return id;
 }
-// the line counts as (a, b) at step `s` from now on
-static inline void flow_as(Flow& f, FlowStep& s, float a, float b) {
+// the line counts as (a, b) at step `s` from now on (`many`: and so do as many as go with it)
+static inline void flow_as(Flow& f, FlowStep& s, float a, float b, float many = 1.0f) {
     GNode& d = f.nodes[s.at];
-    GAct &x = f.acts[d.acts[0] + (s.pair >> 16)], &y = f.acts[d.acts[1] + (s.pair & 0xffff)];
-    d.w += a - s.a;
-    x.w += a - s.a;
-    y.w += b - s.b;
+    GAct &x = f.acts[s.x], &y = f.acts[s.y];
+    d.w += (a - s.a) * many;
+    x.w += (a - s.a) * many;
+    y.w += (b - s.b) * many;
     s.a = a;
     s.b = b;
 }
 // the line's result is `v`: every position on its way counts it. With `join` 2 a position that several ways lead to hands on
 // the average of all its lines instead of this one's result, so that the ones before it hear of the lines that came by others.
-PART static inline void flow_count(Flow& f, FlowLine& l, float v) {
+PART static inline void flow_count(Flow& f, FlowLine& l, float v, uint waited) {
+    bool hears = f.H.join > 1;
     for (uint k = l.len; k-- > 0;) {
         flow_as(f, l.step[k], v, -v);
-        const GNode& d = f.nodes[l.step[k].at];
-        if (d.same != 0 && f.H.join > 1) v = (d.w + d.v) / (float)(d.n + 1);
+        GNode& d = f.nodes[l.step[k].at];
+        d.weave -= waited;
+        if (hears && d.same != 0) v = (d.w + d.v) / (float)(d.n + 1);
     }
 }
 static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) {
@@ -304,24 +323,27 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) 
 }
 // a line from the top, when one may start
 PART static bool flow_begin(Flow& f) {
-    if (f.waiting + f.walking >= f.H.most || f.tired >= 256 || f.room.empty() || f.told.lines + f.waiting + f.walking >= f.goal) return false;
+    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[f.root].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking;
+    size_t kept = f.walking - f.walk.size();  // (places for the lines that go down as part of another one)
+    if (on + many > f.H.most || f.told.lines + on + many > f.goal || f.room.size() < kept + many) many = 1;
+    if (on >= f.H.most || f.tired >= 256 || f.room.size() <= kept || f.told.lines + on >= f.goal) return false;
     uint slot = f.room.back();
     f.room.pop_back();
     FlowLine& l = f.lines[slot];
     l.len = 0;
-    l.stopped = 0;
+    l.many = many;
     flow_enter(f, l, f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1]);
     f.walk.push_back(slot);
-    f.walking++;
-    f.told.walks++;
+    f.walking += many;
+    f.told.walks += many;
     return true;
 }
 enum { L_ON, L_DONE, L_WAITS, L_FULL };
 // the other fighter's turn for the next line that begins with the given one: the one furthest behind its share
-static uint flow_reply(Flow& f) {
+static uint flow_reply(Flow& f, uint many) {
     double best = -1e300;
     uint at = 0;
-    f.started++;
+    f.started += many;
     for (uint i = 0; i < f.odds.size(); i++) {
         double behind = f.odds[i] * (double)f.started - (double)f.given[i];
         if (f.odds[i] > 0.0 && behind > best) {
@@ -329,22 +351,57 @@ static uint flow_reply(Flow& f) {
             at = i;
         }
     }
-    f.given[at]++;
+    f.given[at] += many;
     return at;
 }
-// one position on; `v`: the result when the line is done
-PART static inline int flow_on(Flow& f, uint slot, float& v) {
+// Where many lines have been, a few that start together pick the same turns anyway, or nearly so: up to `together` of them go
+// down as one, and each counts, one for every `heavy` lines that both turns have had. Where that is not enough for all of them
+// half of them stay behind, and pick again after the others.
+static void flow_split(Flow& f, FlowLine& l) {
+    uint slot = f.room.back();
+    f.room.pop_back();
+    FlowLine& t = f.lines[slot];
+    t.len = l.len;
+    t.node = l.node;
+    t.acts[0] = l.acts[0];
+    t.acts[1] = l.acts[1];
+    t.many = l.many / 2;
+    l.many -= t.many;
+    std::copy(l.step, l.step + l.len, t.step);
+    f.walk.push_back(slot);
+}
+// One position on; `v`: the result when the line is done.
+// The line counts as one that waits, at every position on its way from the moment it comes by. Until it has its result it counts
+// with the average of the pair of turns it took, without itself: that is known at the position they lead to.
+// (`GROUP`: the line may stand for several. The others take the same way without all that is about groups)
+template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool alone, float& v) {
     FlowLine& l = f.lines[slot];
-    uint node = l.node;
+    uint node = l.node, len = l.len;
     GNode& d = f.nodes[node];
+    // (a pair of turns may be new where each of them is not)
+    while (GROUP && l.many > 1 && d.n < f.H.heavy * l.many) flow_split(f, l);
+    if (len > 0) {
+        if ((d.q == N_READY) | (len >= f.H.depth)) {
+            // (the line ends here after all)
+            if (d.q == N_READY) {
+                if (f.H.kids > 0) f.kids.push_back({node, 0});
+                d.q = N_SEEN;
+            }
+            v = d.v;
+            return L_DONE;
+        }
+        float m = (d.v + d.w) / (float)(1 + d.n);
+        // (a line by itself is seen by nobody before it ends, and without the averages the sums stay exact)
+        if (!alone) flow_as(f, l.step[len - 1], m, -m, GROUP ? (float)l.many : 1.0f);
+    }
     uint n = d.n;
     if (node != f.root && d.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(n - d.weave))) return L_FULL;
     GAct *a = f.acts + l.acts[0], *b = f.acts + l.acts[1];
     float c_root = f.H.c * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;
     uint i, j;
     if (f.first >= 0 && node == f.root) {
-        i = f.first == 0 ? f.first_turn : flow_reply(f);
-        j = f.first == 0 ? flow_reply(f) : f.first_turn;
+        i = f.first == 0 ? f.first_turn : flow_reply(f, GROUP ? l.many : 1);
+        j = f.first == 0 ? flow_reply(f, GROUP ? l.many : 1) : f.first_turn;
     } else {
         i = flow_best(a, d.len & 0xffff, d.hi[0], c_root, un0);
         j = flow_best(b, d.len >> 16, d.hi[1], c_root, un1);
@@ -352,19 +409,30 @@ PART static inline int flow_on(Flow& f, uint slot, float& v) {
     uint pair = i << 16 | j;
     a += i;
     b += j;
-    // (a line by itself is seen by nobody before it ends, and without the averages the sums stay exact)
-    bool alone = f.H.walkers == 1 && f.H.most == 1;
-    float ga = alone ? 0.0f : (a->n > 0 ? a->w / (float)a->n : un0), gb = alone ? 0.0f : (b->n > 0 ? b->w / (float)b->n : un1);
-    l.step[l.len++] = {node, pair, ga, gb};
-    d.n++;
-    d.w += ga;
-    a->n++;
-    a->w += ga;
-    b->n++;
-    b->w += gb;
-    if (d.hi[0] <= i) d.hi[0] = i + 1;
-    if (d.hi[1] <= j) d.hi[1] = j + 1;
     FlowKid* k = flow_next(f, node, pair);
+    bool leads = k != NULL && ((k->acts[0] | k->acts[1]) & 0xffffff) != 0;
+    while (GROUP && l.many > 1 && !(leads && std::min(a->n, b->n) >= f.H.heavy * l.many && len + 1 < f.H.depth)) {
+        if (f.first >= 0 && node == f.root) {
+            // (the others ask again)
+            f.given[f.first == 0 ? j : i] -= l.many / 2;
+            f.started -= l.many / 2;
+        }
+        flow_split(f, l);
+    }
+    uint many = GROUP ? l.many : 1;
+    // (which of the two it is nobody can guess, so both are worked out)
+    float qa = a->w / (float)a->n, qb = b->w / (float)b->n;
+    float ga = alone ? 0.0f : (a->n > 0 ? qa : un0), gb = alone ? 0.0f : (b->n > 0 ? qb : un1);
+    l.step[len] = {node, (uint)(a - f.acts), (uint)(b - f.acts), ga, gb};
+    l.len = len + 1;
+    d.n = n + many;
+    d.w += ga * (float)many;
+    a->n += many;
+    a->w += ga * (float)many;
+    b->n += many;
+    b->w += gb * (float)many;
+    d.hi[0] = std::max(d.hi[0], i + 1);
+    d.hi[1] = std::max(d.hi[1], j + 1);
     if (k == NULL) {
         if (flow_full(f)) return L_FULL;
         uint to = flow_new(f, node, pair);
@@ -373,7 +441,7 @@ PART static inline int flow_on(Flow& f, uint slot, float& v) {
         return L_WAITS;
     }
     uint to = k->id - 1;
-    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
+    if (!leads) {
         // no lists: its answer is not there, or the game ends there
         GNode& t = f.nodes[to];
         if (t.q == N_AWAY) {
@@ -388,26 +456,10 @@ PART static inline int flow_on(Flow& f, uint slot, float& v) {
     flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
     return L_ON;
 }
-// the line that `flow_on` has brought to a position with lists: whether it ends there after all
-PART static inline int flow_there(Flow& f, uint slot, float& v) {
-    FlowLine& l = f.lines[slot];
-    GNode& t = f.nodes[l.node];
-    if (t.q == N_READY) {
-        if (f.H.kids > 0) f.kids.push_back({l.node, 0});
-        t.q = N_SEEN;
-        v = t.v;
-        return L_DONE;
-    }
-    if (l.len >= f.H.depth) {
-        v = t.v;
-        return L_DONE;
-    }
-    return L_ON;
-}
 PART static void flow_end(Flow& f, uint slot, int how, float v) {
     FlowLine& l = f.lines[slot];
     if (how == L_DONE) {
-        flow_count(f, l, v);
+        flow_count(f, l, v, 0);
         f.told.lines++;
         f.told.at_once++;
         if (l.len > f.told.deep) f.told.deep = l.len;
@@ -415,26 +467,13 @@ PART static void flow_end(Flow& f, uint slot, int how, float v) {
         f.room.push_back(slot);
         return;
     }
-    // it counts with the averages of the pairs of turns it took, without itself
-    l.stopped = how == L_FULL;
-    for (uint k = 0; k < l.len; k++) {
-        FlowStep& s = l.step[k];
-        if (k + 1 < l.len) {
-            const GNode& t = f.nodes[l.step[k + 1].at];
-            float m = (t.v + t.w - l.step[k + 1].a) / (float)t.n;
-            if (f.H.walkers > 1 || f.H.most > 1) flow_as(f, s, m, -m);
-        } else if (l.stopped && l.node != s.at) {
-            const GNode& t = f.nodes[l.node];
-            float m = (t.v + t.w) / (float)(1 + t.n);
-            flow_as(f, s, m, -m);
-        }
-        f.nodes[s.at].weave += 1 - l.stopped;
-    }
-    if (l.stopped) {
+    if (how == L_FULL) {
+        // (it keeps its visits until the next answers)
         f.told.stopped++;
         f.tired++;
         f.ghosts.push_back(slot);
     } else {
+        for (uint k = 0; k < l.len; k++) f.nodes[l.step[k].at].weave++;
         f.tired = 0;
         f.waiting++;
     }
@@ -442,27 +481,26 @@ PART static void flow_end(Flow& f, uint slot, int how, float v) {
 // lines until `lines` have gone down or nothing can be done before the next answers. Returns how many went down
 static int flow_walk(Flow& f, int lines) {
     int ended = 0;
+    bool alone = f.H.walkers == 1 && f.H.most == 1;
     while (ended < lines) {
         while (f.walk.size() < f.H.walkers && flow_begin(f)) {}
         if (f.walk.empty()) break;
         for (size_t k = 0; k < f.walk.size();) {
             uint slot = f.walk[k];
-            FlowLine& l = f.lines[slot];
             float v = 0.0f;
-            int how = l.len > 0 ? flow_there(f, slot, v) : L_ON;
-            if (how == L_ON) how = flow_on(f, slot, v);
+            int how = f.lines[slot].many > 1 ? flow_on<true>(f, slot, alone, v) : flow_on<false>(f, slot, alone, v);
             if (how == L_ON) {
                 k++;
                 continue;
             }
-            f.walking--;
+            f.walking -= f.lines[slot].many;
             flow_end(f, slot, how, v);
             ended++;
             // the next line takes its place, and goes on when the others have (where every line ends after one turn there
             // is no end of next lines)
             f.walk[k] = f.walk.back();
             f.walk.pop_back();
-            if (flow_begin(f)) std::swap(f.walk[k++], f.walk.back());
+            if (f.walk.size() < f.H.walkers && flow_begin(f)) std::swap(f.walk[k++], f.walk.back());
         }
     }
     return ended;
@@ -475,10 +513,10 @@ PART static void flow_unstop(Flow& f) {
         for (uint k = 0; k < l.len; k++) {
             FlowStep& s = l.step[k];
             GNode& d = f.nodes[s.at];
-            flow_as(f, s, 0.0f, 0.0f);
-            d.n--;
-            f.acts[d.acts[0] + (s.pair >> 16)].n--;
-            f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
+            flow_as(f, s, 0.0f, 0.0f, (float)l.many);
+            d.n -= l.many;
+            f.acts[s.x].n -= l.many;
+            f.acts[s.y].n -= l.many;
         }
         f.room.push_back(slot);
     }
@@ -750,8 +788,7 @@ PART static void flow_result(Flow& f, uint id, float v) {
     uint slot = f.nodes[id].place - 1;
     FlowLine& l = f.lines[slot];
     f.nodes[id].place = 0;
-    flow_count(f, l, v);
-    for (uint k = 0; k < l.len; k++) f.nodes[l.step[k].at].weave--;
+    flow_count(f, l, v, 1);
     f.told.lines++;
     if (l.len > f.told.deep) f.told.deep = l.len;
     f.waiting--;
@@ -820,9 +857,8 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
         if (i + 2 < n && f.nodes[asks[i + 2].id].place != 0) {
             const FlowLine& t = f.lines[f.nodes[asks[i + 2].id].place - 1];
             for (uint k = 1; k < t.len; k++) {
-                const GNode& u = f.nodes[t.step[k].at];
-                fetch(f.acts + u.acts[0] + (t.step[k].pair >> 16));
-                fetch(f.acts + u.acts[1] + (t.step[k].pair & 0xffff));
+                fetch(f.acts + t.step[k].x);
+                fetch(f.acts + t.step[k].y);
             }
         }
         uint id = asks[i].id;

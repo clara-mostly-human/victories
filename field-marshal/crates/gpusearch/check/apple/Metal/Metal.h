@@ -34,6 +34,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p;
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t;
 - (void)endEncoding;
 @end
 @protocol MTLCommandBuffer
