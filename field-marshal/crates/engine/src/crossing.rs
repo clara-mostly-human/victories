@@ -187,6 +187,12 @@ impl<'a> Crossing<'a> {
         self.m.homes.len() * self.m.tiles.len() * self.m.n_waits() * self.m.n_waits()
     }
 
+    /// The home of place `a`, and place `b` in the mirror image that takes `a` there.
+    pub(crate) fn in_its_home(&self, a: usize, b: usize) -> (usize, usize) {
+        let (home, mirror) = self.home[a];
+        (home, self.mirrored[mirror][b] as usize)
+    }
+
     /// The number of a position in the settled tables: our tile and wait, theirs.
     pub(crate) fn number(&self, (a, wa): (usize, usize), (b, wb): (usize, usize)) -> usize {
         let (n, w, (home, mirror)) = (self.m.tiles.len(), self.m.n_waits(), self.home[a]);

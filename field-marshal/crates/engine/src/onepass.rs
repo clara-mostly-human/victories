@@ -7,6 +7,8 @@
 
 use super::{kind, Crossing, FADE, PER_HP};
 use crate::cooling::Cooling;
+use crate::healths::Healths;
+use crate::late::Late;
 use crate::geom::chebyshev;
 use crate::habits::Odds;
 use crate::movemap::{parallel, Wait, GOS};
@@ -27,6 +29,7 @@ pub mod settled;
 pub mod struck;
 #[path = "icy.rs"]
 pub mod icy;
+pub mod ring;
 #[path = "padtables.rs"]
 pub mod padtables;
 #[path = "hot.rs"]
@@ -84,16 +87,30 @@ pub struct OnePass<'a> {
     /// how much of the nudge towards the other counts while our dash loads: with it ready the nudge brought 0.25 hp a turn in 12 ticks (258 real turns ahead in
     /// hp), without it it cost 0.6 to 0.8 (125 turns)
     pub press: f32,
+    /// who is pushed is where the push throws it, and held there; without it the place is taken to be the same
+    pub thrown: bool,
+    /// a push of theirs that brings much is used as often as counted in games (`oneturn::taken`): 1 in this very turn, 2 in the ticks ahead too
+    pub taken: u8,
+    /// a setup of theirs that is on now is played, whatever we do
+    pub played: bool,
     /// the way to a pad is counted in steps (`modes`)
     pub walk: bool,
     /// how much of what a frost brings on one that can't leave counts, for ours and for theirs (`caught`)
     pub caught: [f32; 2],
     /// what a push that isn't ready changes, or one that is; none: by what it hits (`OnePass::late`)
     pub cooling: Option<Cooling>,
+    /// what the zone takes, exactly; none: by the rules of thumb of `Crossing::zone`
+    pub ring: Option<ring::Ring>,
+    /// what positions near the middle are worth at the end of the game
+    pub closing: Option<Late>,
+    /// what the health pads that lie there add to the settled tables
+    pub healths: Option<Healths>,
     /// what a frost brings there by the place and all waits; none: by `caught`
     pub icy: Option<Icy>,
     /// the frosts that go off after the last tick gone through count as well, a dash to leave one as so many hp; none: they don't
     pub later_frosts: Option<f32>,
+    /// up to how many ticks are gone through to see a frost go off that one of the two is in
+    pub follow: [usize; 2],
     /// what we and they get at an average place, for `work_out` (the live turn has it in `settled`)
     pub mean: [f32; 2],
     /// how often the other takes the answer that is worst for us in place of moving by habit (`GUARD`)
@@ -282,7 +299,7 @@ impl<'a> OnePass<'a> {
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, walk: true, caught: [1.0; 2], cooling: None, icy: None, later_frosts: None, guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {

@@ -109,7 +109,7 @@ fn main() {
 
 /// Every turn of the list in many forms: `forms` has a line for each, its name and what it changes ("NAME switch=value ...", `Layers::set`; what one
 /// changes stays for the next). Of each form a file OUT/NAME.rec as `--record` makes it, and on the screen how long its look ahead took. The exact solver
-/// is asked once a turn.
+/// is asked once a turn, with `--ms 0` not at all.
 fn in_forms(l: &mut Layers, lines: &[&str], forms: &str, out: &str, secs: f64, threads: usize) {
     let each = |n: usize, one: &(dyn Fn(usize) + Sync)| {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -127,7 +127,7 @@ fn in_forms(l: &mut Layers, lines: &[&str], forms: &str, out: &str, secs: f64, t
             while s.tick < tick && s.result.is_none() {
                 l.e.step(&mut s, &turns_of.next().unwrap());
             }
-            *turns[i].lock().unwrap() = Some((s, x, l.judge(&s, x, secs, 1)));
+            *turns[i].lock().unwrap() = Some((s, x, if secs > 0.0 { l.judge(&s, x, secs, 1) } else { (None, 0.0) }));
         });
     }
     for form in forms.lines().filter(|f| !f.trim().is_empty()) {

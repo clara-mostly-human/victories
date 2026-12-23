@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::time::Instant;
 use victris_engine::cooling::Cooling;
-use victris_engine::crossing::{onepass::{hot::Hot, icy::Icy, padtables::{self, PadTables}, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
+use victris_engine::healths::Healths;
+use victris_engine::late::Late;
+use victris_engine::crossing::{onepass::{hot::Hot, icy::Icy, padtables::{self, PadTables}, ring::Ring, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
 use victris_engine::geom::chebyshev;
 use victris_engine::mapped;
 use victris_engine::movemap::facts::Facts;
@@ -23,7 +25,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 21] = ["walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 28] = ["healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -80,6 +82,12 @@ impl Layers {
         };
         let packed = matches!(tables, Tables::Packed(_));
         let mut l = Layers::new(e, &read("-5hp.pack")?, &habits, &read(".hot")?, tables, mapped::file(&path(".pads")).ok().map(Into::into), read(".frost.json").ok().as_deref(), deep)?;
+        if let (Ok(b), Some(about)) = (mapped::file(&path(".late")), read(".late.json").ok()) {
+            l.o.closing = Some(Late::read(l.o.c, b.into(), &serde_json::from_slice(&about).map_err(|e| e.to_string())?)?);
+        }
+        if let Ok(b) = mapped::file(&path(".health")) {
+            l.o.healths = Some(Healths::read(e, l.o.c, b.into())?);
+        }
         if let Ok(b) = mapped::file(&path(".cooling")) {
             l.o.cooling = Some(Cooling::read(b.into(), l.o.c.places())?);
         }
@@ -121,7 +129,8 @@ impl Layers {
         o.icy = icy.map(|b| Icy::read(c.m, b)).transpose()?;
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT, ends: false };
+        o.ring = Some(Ring::of(e, c));
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -139,7 +148,17 @@ impl Layers {
         let o = &mut self.o;
         match k {
             "caught" => o.caught = [v[0], v[1]],
-            "cooling" => o.cooling = o.cooling.take().filter(|_| v[0] != 0.0),
+            "thrown" => o.thrown = v[0] != 0.0,
+            "taken" => o.taken = v[0] as u8,
+            "played" => o.played = v[0] != 0.0,
+            "follow" => o.follow = [v[0] as usize, v.get(1).map_or(o.follow[1], |x| *x as usize)],
+            "ring" => o.ring = (v[0] != 0.0).then(|| Ring::of(self.e, o.c)),
+            "healths" if v[0] != 0.0 => assert!(o.healths.is_some(), "no tables of the health pads, or they were put out before"),
+            "healths" => o.healths = None,
+            "closing" if v[0] != 0.0 => assert!(o.closing.is_some(), "no table of closing, or it was put out before"),
+            "closing" => o.closing = None,
+            "cooling" if v[0] != 0.0 => assert!(o.cooling.is_some(), "no table of cooling, or it was put out before"),
+            "cooling" => o.cooling = None,
             "icy" => o.icy = o.icy.take().filter(|_| v[0] != 0.0),
             "pads" => o.pads = o.pads.take().filter(|_| v[0] != 0.0),
             "here" => o.paid.here = v[0],

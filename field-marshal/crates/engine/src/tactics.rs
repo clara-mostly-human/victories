@@ -118,17 +118,26 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
     let habit = by_habit(o, e, s, x, all);
     let ways = o.ways(e, s, x, &replies, &habit, threads);
     let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], tactics: 0.0 }).collect();
+    let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
+    // (a setup doesn't stop the zone)
+    let out = c.zone_out(e, s, x, 0).get(c.m.place(c.m.tile_at(s.fighters[x].pos))).copied().unwrap_or(0.0);
     // a setup of ours that is on (of its turns the likeliest)
+    let mut ours_now = None;
     if let Some(on) = c.pack.on(s, x) {
-        let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
-        // (a setup doesn't stop the zone)
-        let out = c.zone_out(e, s, x, 0).get(c.m.place(c.m.tile_at(s.fighters[x].pos))).copied().unwrap_or(0.0);
         let turn = c.pack.turns(on).into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|t| t.1);
         for w in list.iter_mut().filter(|w| turn.is_some_and(|t| (w.go, w.attack) == (go_of(&t), attack_of(&t)))) {
             let ([ours, theirs], played) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs - out], o.mean_now(e, s, x), &o.paid, o.started_now(e, s, x));
             if played == First::Ours {
                 (w.ours, w.theirs, w.start) = (ours, theirs + out, turn);
+                ours_now = turn;
             }
+        }
+    }
+    // one of theirs that is on, and nothing of ours to come first: what the tables pay for it, with the rest by our move
+    if theirs > 0.0 && ours_now.is_none() && o.played {
+        for w in &mut list {
+            let [ours, theirs] = first([0.0, theirs], [w.ours, w.theirs - out], o.mean_now(e, s, x), &o.paid, o.started_now(e, s, x)).0;
+            (w.ours, w.theirs) = (ours, theirs + out);
         }
     }
     settle(&mut list, &Shares::default());

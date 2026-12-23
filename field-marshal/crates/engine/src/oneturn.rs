@@ -1,6 +1,7 @@
 //! The one pass on the board: from what is there now, with the real waits of both, to the settled tables (`onepass`).
 //! It is gone through once for each of our own weapons that is ready, with that weapon used, and once with none.
 
+use std::cell::OnceCell;
 use super::hot::Ready;
 use super::icy::Waiting;
 use super::padtables::Coming;
@@ -8,6 +9,7 @@ use super::settled::Mix;
 use super::{answered, caught, first, more, First, OnePass, Started, SEEN};
 use crate::crossing::{kind, Cell, Crossing, Feet, Places, Target, FADE, NONE};
 use crate::geom::{chebyshev, DIR_VEC, P};
+use crate::healths::Missing;
 use crate::habits::{may, ARMED, FAR, FEET, KINDS};
 use crate::map::PadKind;
 use crate::movemap::facts::Facts;
@@ -56,15 +58,33 @@ pub struct After {
     pub keeps: [f32; 2],
 }
 
+/// How often a push that is ready is used in a turn in which it brings so many hp by how the one it hits usually moves: counted in 400 columns games (songbird's
+/// share is the same).
+fn taken(brings: f32) -> f32 {
+    const COUNTED: [(f32, f32); 6] = [(0.0, 0.0), (6.5, 0.06), (10.0, 0.16), (14.5, 0.42), (20.0, 0.5), (25.0, 0.56)];
+    let k = COUNTED.iter().skip(1).position(|x| brings < x.0).map_or(COUNTED.len() - 2, |k| k);
+    let ((a, x), (b, y)) = (COUNTED[k], COUNTED[k + 1]);
+    x + (y - x) * ((brings - a) / (b - a)).clamp(0.0, 1.0)
+}
+
+/// What a gun or a push does to the one it is used on in this very turn.
+#[derive(Clone, Copy, Default)]
+struct Blow {
+    hp: f32,
+    /// into a wall
+    slam: bool,
+    /// what the place it is thrown to and being held there changes in what we get and what they get, by the settled tables
+    thrown: [f32; 2],
+}
+
 /// The other's gun or push in this very turn.
 struct Strike {
-    /// how often it is used by habit, the move it goes with then, and by our move what it takes from us and whether it slams us into a wall: the move and
-    /// the aim that hit most by how we move
+    /// how often it is used, the move it goes with then, and what it does to us by our move: the move and the aim that hit most by how we move
     used: f32,
     with: usize,
-    habit: [(f32, bool); GOS],
+    habit: [Blow; GOS],
     /// by our move and theirs: the same with the aim that hits just that move
-    hits: [[(f32, bool); GOS]; GOS],
+    hits: [[Blow; GOS]; GOS],
 }
 
 /// A weapon of theirs that is ready at one of the ticks ahead, for one pair of places.
@@ -107,6 +127,10 @@ struct Pass {
     filled: Vec<u16>,
     /// the power pads that are there after the last tick gone through or come later, if nobody takes them before, and their bit if one can
     coming: Vec<(Coming, Option<usize>)>,
+    /// the health pads that lie there then, if nobody takes them before (as `Healths` has them), and their bit if one can
+    lying: Vec<(usize, Option<usize>)>,
+    /// how much hp the two miss, for what the health pads add
+    missing: Option<Missing>,
     /// by tick: how the settled tables are read with the power-ups as they are, with one just taken by us, by them
     power: Vec<[Mix; 3]>,
     hits: Vec<Hit>,
@@ -114,12 +138,20 @@ struct Pass {
     zone: Vec<[Vec<f32>; 2]>,
     /// what it takes where a setup is played at each tick (`Crossing::zone_out`)
     out: Vec<Vec<f32>>,
+    /// with `OnePass::ring`: by tick from 1 on, by place and wait of `feet`, what the zone takes on that tick, on the last one with all it
+    /// takes later; and by place what it takes from one held there by a setup from then on
+    ring: Option<Vec<Vec<f32>>>,
+    /// the tick of the position
+    begins: i32,
+    held: Vec<Vec<f32>>,
     /// what the zone costs them by where they are at the last tick (`Crossing::zone_late`)
     late: Vec<f32>,
     /// by fighter, tile and wait at the last tick: what the frosts take that go off later (`later_frosts`)
     frozen: [Vec<f32>; 2],
     /// what the dash waits right after one
     dashed: i32,
+    /// by tick, side and pair of places: `OnePass::caught`, worked out where it is first asked for (the same whichever pads are there)
+    caught: Vec<[Vec<OnceCell<f32>>; 2]>,
 }
 
 /// What a pair of places is worth, in hp: what we get and what they get by setups, pads, what is on the board and the settled tables, then what our
@@ -235,12 +267,16 @@ fn near_waits(m: &MoveMap) -> Vec<u8> {
     (0..WAITS * WAITS * WAITS).map(one).collect()
 }
 
+/// The place of a fighter that stands there and waits so. `waits`: `near_waits`.
+fn near_place(m: &MoveMap, waits: &[u8], at: P, w: Wait) -> (u16, u8) {
+    let k = [w.step, w.dash, w.held].iter().fold(0, |k, v| k * WAITS + (*v).clamp(0, WAITS as i32 - 1) as usize);
+    (m.place(m.tile_at(at)) as u16, waits[k])
+}
+
 impl Ends<'_> {
     /// The place of a fighter that stands there and waits so.
     pub fn place(&self, at: P, w: Wait) -> (u16, u8) {
-        let m = self.o.c.m;
-        let k = [w.step, w.dash, w.held].iter().fold(0, |k, v| k * WAITS + (*v).clamp(0, WAITS as i32 - 1) as usize);
-        (m.place(m.tile_at(at)) as u16, self.waits[k])
+        near_place(self.o.c.m, &self.waits, at, w)
     }
 
     /// What our place and theirs are worth, `there`: the pads still there.
@@ -297,15 +333,20 @@ impl OnePass<'_> {
         self.started(who.map(|i| self.c.m.place(self.c.m.tile_at(s.fighters[i].pos))), who.map(|i| wait_of(s, i)), who.map(|i| waits(s, i, &weapons(e)).1 > 0))
     }
 
+    /// The tiles a frost can be thrown at now, and how likely it hits there.
+    pub fn throws_at(&self, e: &Engine, s: &State, x: usize, attack: usize, replies: &[(usize, f32)]) -> Vec<(P, f32)> {
+        let AttackKind::Area { fuse, .. } = e.rules.attacks[attack].kind else { return Vec::new() };
+        let (c, from) = (self.c, s.fighters[x].pos);
+        let t = c.target(e, s, 1 - x, fuse as usize + 1);
+        let odds = c.odds_from(e, s, 1 - x, c.m.place(c.m.tile_at(from)), &t);
+        c.aims(e, attack, from, &t).iter().map(|a| (a.0, c.risk(&t, &a.1, &odds, Some(replies), ICY))).collect()
+    }
+
     /// Puts the frost on the board of `s` where it hits likeliest, and says how likely that is.
     fn throw(&self, e: &Engine, s: &mut State, x: usize, attack: usize, replies: &[(usize, f32)]) -> Option<(P, f32)> {
         let AttackKind::Area { fuse, radius, slow, .. } = e.rules.attacks[attack].kind else { return None };
-        let c = self.c;
         let from = s.fighters[x].pos;
-        let t = c.target(e, s, 1 - x, fuse as usize + 1);
-        let odds = c.odds_from(e, s, 1 - x, c.m.place(c.m.tile_at(from)), &t);
-        let aims = c.aims(e, attack, from, &t);
-        let (at, hits) = aims.iter().map(|a| (a.0, c.risk(&t, &a.1, &odds, Some(replies), ICY))).max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let (at, hits) = self.throws_at(e, s, x, attack, replies).into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
         let n = s.n_areas as usize;
         if n == s.areas.len() {
             return None;
@@ -364,10 +405,11 @@ impl OnePass<'_> {
         let [gun, push, _] = weapons(e).map(|k| *attack == Some(k));
         let more = more(e, waits(s, x, &weapons(e)).1 > 0);
         let now = self.started_now(e, s, x);
-        let out = c.zone_out(e, s, x, 0).get(a).copied().unwrap_or(0.0);
+        let out = self.ring.as_ref().map_or_else(|| c.zone_out(e, s, x, 0).get(a).copied().unwrap_or(0.0), |r| r.held(s.tick, a));
         let leads = self.leads(e, then, x, icy);
         let answers = self.answers(&leads, replies, habit);
         let replies = &answers[..];
+        let leads = if push && self.thrown { self.after_push(e, s, x, leads) } else { leads };
         leads.into_iter().map(|(go, after)| {
             let odds = |h: usize| if after.len() == 1 { 1.0 } else { replies.iter().find(|r| r.0 == h).map_or(0.0, |r| r.1) };
             let plain = || after.iter().map(|x| (odds(x.go) * x.often, x.ours, x.theirs));
@@ -375,9 +417,11 @@ impl OnePass<'_> {
                 answered(self.guard, plain())
             } else {
                 // (one that slams us is a setup of theirs)
-                let hit = |x: &After, k: usize, by: (f32, bool)| match by {
-                    (hp, true) => { let [g, l] = self.paid.they_start([0.0, hp], self.paid.rest([x.ours, x.theirs], mean), now); (g, l + out) }
-                    (hp, false) => (x.ours, x.theirs + hp - x.keeps[k]),
+                let hit = |x: &After, k: usize, by: Blow| if by.slam && !self.thrown {
+                    let [g, l] = self.paid.they_start([0.0, by.hp], self.paid.rest([x.ours, x.theirs], mean), now);
+                    (g, l + out)
+                } else {
+                    (x.ours + by.thrown[0], x.theirs + by.hp + by.thrown[1] - x.keeps[k])
                 };
                 let habit = answered(0.0, plain());
                 let (mut by_habit, mut left) = ((0.0, 0.0), 1.0f32);
@@ -426,6 +470,7 @@ impl OnePass<'_> {
             e.step(&mut n, &turns);
             n
         };
+        let thrown = self.throws_to(e, s, x);
         let bare: Vec<State> = ours.iter().flat_map(|(go, _)| theirs.iter().map(|(h, _)| after(*go, *h, AttackIn::None))).collect();
         [0, 1].map(|k| {
             let attack = weapons(e)[k];
@@ -439,16 +484,16 @@ impl OnePass<'_> {
             // (a push needs no aim)
             let mut aims: Vec<TargetIn> = if k == 0 { ours.iter().map(|x| TargetIn::Tile(x.1)).collect() } else { vec![TargetIn::Missing] };
             aims.dedup();
-            let (mut hits, mut with, mut most) = ([[(0.0f32, false); GOS]; GOS], (0, [(0.0, false); GOS]), 0.0);
+            let (mut hits, mut with, mut most) = ([[Blow::default(); GOS]; GOS], (0, [Blow::default(); GOS]), 0.0);
             for (j, (h, from)) in theirs.iter().enumerate() {
                 for aim in &aims {
-                    let (mut one, mut brings) = ([(0.0, false); GOS], 0.0);
+                    let (mut one, mut brings) = ([Blow::default(); GOS], 0.0);
                     for (i, (go, _)) in ours.iter().enumerate().filter(|x| chebyshev(x.1 .1, *from) <= reach) {
                         let (without, n) = (&bare[i * theirs.len() + j], after(*go, *h, AttackIn::Named { attack: attack as u8, target: *aim }));
                         let hp = (without.fighters[x].hp - n.fighters[x].hp) as f32;
-                        one[*go] = (hp, hp > 0.0 && wait_of(&n, x).held > wait_of(without, x).held);
+                        one[*go] = Blow { hp, slam: hp > 0.0 && wait_of(&n, x).held > wait_of(without, x).held, thrown: thrown(without, &n) };
                         brings += hp * habit.iter().find(|q| q.0 == *go).map_or(0.0, |q| q.1);
-                        if hp > hits[*go][*h].0 {
+                        if hp > hits[*go][*h].hp {
                             hits[*go][*h] = one[*go];
                         }
                     }
@@ -457,17 +502,66 @@ impl OnePass<'_> {
                     }
                 }
             }
-            hits.iter().flatten().any(|h| h.0 > 0.0).then(|| Strike { used: self.hot.of(1, k, at).used, with: with.0, habit: with.1, hits })
+            let used = self.hot.of(1, k, at).used;
+            let used = if k == 1 && self.taken > 0 { used.max(taken(most)) } else { used };
+            hits.iter().flatten().any(|h| h.hp > 0.0).then_some(Strike { used, with: with.0, habit: with.1, hits })
         })
+    }
+
+    /// What a push that throws one of the two somewhere else, and holds it there, changes in what we (`x` of `s`) get and what they get, by the settled tables of the
+    /// next tick: from the board without it and the one with it.
+    fn throws_to<'t>(&'t self, e: &'t Engine, s: &State, x: usize) -> impl Fn(&State, &State) -> [f32; 2] + 't {
+        let mix = self.settled.mix(left(&[x, 1 - x].map(|i| waits(s, i, &weapons(e))), 1));
+        let near = if self.thrown { near_waits(self.c.m) } else { Vec::new() };
+        move |without, with| {
+            let at = |s: &State, i: usize| (s.fighters[i].pos, wait_of(s, i));
+            if !self.thrown || (0..2).all(|i| at(without, i) == at(with, i)) {
+                return [0.0; 2];
+            }
+            // (the weapons as they are after the push at both places)
+            let with_now = [x, 1 - x].map(|i| waits(with, i, &weapons(e)));
+            let pay = with_now.map(|w| more(e, w.1 > 0));
+            let (n, w) = (self.c.m.tiles.len(), self.c.m.n_waits());
+            let worth = |s: &State| {
+                let [(a, wa), (b, wb)] = [x, 1 - x].map(|i| near_place(self.c.m, &near, s.fighters[i].pos, wait_of(s, i))).map(|(p, w)| (p as usize, w as usize));
+                let (g, l) = self.settled(&mix, a, wa, b, wb);
+                let late = |side: usize, place: usize| (0..3).map(|i| self.late(side, i, self.hot.of(side, i, place), with_now[side].0[3 + i] as usize, [(a, wa), (b, wb)])).sum::<f32>() * pay[side];
+                (g + late(0, (a * n + b) * w + wb), l + late(1, (b * n + a) * w + wa))
+            };
+            let ((g0, l0), (g1, l1)) = (worth(without), worth(with));
+            [FADE * (g1 - g0), FADE * (l1 - l0)]
+        }
     }
 
     /// Their gun and push of this very turn, for programs that count: how often each is used by habit, the move it goes with then, what that brings by our
     /// habit, and the most hp it can take from us by our move and theirs.
     pub fn strikes_now(&self, e: &Engine, s: &State, x: usize, habit: &[(usize, f32)]) -> [Option<(f32, usize, f32, [[f32; GOS]; GOS])>; 2] {
         self.strikes(e, s, x, habit).map(|x| x.map(|x| {
-            let brings = habit.iter().map(|(go, q)| q * x.habit[*go].0).sum();
-            (x.used, x.with, brings, x.hits.map(|row| row.map(|h| h.0)))
+            let brings = habit.iter().map(|(go, q)| q * x.habit[*go].hp).sum();
+            (x.used, x.with, brings, x.hits.map(|row| row.map(|h| h.hp)))
         }))
+    }
+
+    /// `leads` with those our push hits where it throws them, and held.
+    fn after_push(&self, e: &Engine, s: &State, x: usize, mut leads: Vec<(usize, Vec<After>)>) -> Vec<(usize, Vec<After>)> {
+        if chebyshev(s.fighters[x].pos, s.fighters[1 - x].pos) > STRIKE_NEAR {
+            return leads;
+        }
+        let thrown = self.throws_to(e, s, x);
+        let push = AttackIn::Named { attack: weapons(e)[1] as u8, target: TargetIn::Missing };
+        for (go, after) in &mut leads {
+            for one in after {
+                let [without, with] = [AttackIn::None, push].map(|attack| {
+                    let (mut n, mut turns) = (*s, [turn_of(one.go); 2]);
+                    turns[x] = RawTurn { attack, ..turn_of(*go) };
+                    e.step(&mut n, &turns);
+                    n
+                });
+                let [g, l] = thrown(&without, &with);
+                (one.ours, one.theirs) = (one.ours + g, one.theirs + l);
+            }
+        }
+        leads
     }
 
     /// What our push brings in this very turn, with our move `go`, where the other moves by `replies`.
@@ -528,10 +622,19 @@ impl OnePass<'_> {
         pads.iter_mut().for_each(|l| l.retain(|d| filled.contains(&d.tile)));
         // (as many ticks for every weapon used or not, for they are held against each other; longer where one of the two is slowed or stunned)
         let deep = [x, 1 - x].iter().map(|i| wait_of(s, *i)).fold(self.steady.unwrap_or(self.deep), |d, w| d.max(w.held.max(w.step - 1).max(0) as usize));
+        // (and up to the tick a frost goes off that one of the two is in or a step from without a dash: past the last tick it is taken to walk out with nobody in the way)
+        let deep = s.areas().iter().filter(|a| s.fighters.iter().any(|f| f.cd_dash > 1 && chebyshev(f.pos, a.pos) <= a.radius + 1)).map(|a| ((a.explodes_tick - s.tick + 1).max(1) as usize).min(self.follow[0])).fold(deep, usize::max);
         let at = |i: usize| (c.m.place(c.m.tile_at(s.fighters[i].pos)), feet.waits.iter().position(|w| *w == wait_of(s, i)).unwrap());
         let ((a, wa), (b, wb)) = (at(x), at(1 - x));
-        let places = [c.ahead(&feet, 0, a, wa, deep), c.ahead(&feet, 1, b, wb, deep)];
-        let zone = c.zone(e, s, x, deep);
+        // (and up to the tick a frost goes off that one of the two is in or a step from without a dash: past the last tick it is taken to walk out with nobody
+        // in the way. Not where that would take too long.)
+        let blast = s.areas().iter().filter(|a| s.fighters.iter().any(|f| f.cd_dash > 1 && chebyshev(f.pos, a.pos) <= a.radius + 1)).map(|a| ((a.explodes_tick - s.tick + 1).max(1) as usize).min(self.follow[0])).fold(deep, usize::max);
+        let mut places = [c.ahead(&feet, 0, a, wa, blast), c.ahead(&feet, 1, b, wb, blast)];
+        let ways = |who: usize, t: usize| places[who][t].list.iter().map(|(a, w)| c.moves(&feet, who, t, *a as usize, *w as usize).count()).sum::<usize>();
+        let mut sum = 0;
+        let deep = (1..blast).take_while(|t| { sum += (ways(0, *t) * ways(1, *t)) << filled.len(); *t < deep || sum <= self.follow[1] }).last().map_or(1, |t| t + 1).max(deep);
+        places.iter_mut().for_each(|p| p.truncate(deep + 1));
+        let zone = if self.ring.is_none() { c.zone(e, s, x, deep) } else { Vec::new() };
         let settled = self.settled.mix(left(&with, deep));
         let on = self.on_board(&feet, &places, &with);
         let lead = (s.fighters[1 - x].hp - s.fighters[x].hp) as f32 / 30.0;
@@ -544,8 +647,29 @@ impl OnePass<'_> {
         };
         let bit = |k: usize| filled.iter().position(|t| *t as usize == c.m.place(c.m.tile_at(e.map.pads[k].pos))).map(|k| 1 << k);
         let coming = self.pads.as_ref().map_or(Vec::new(), |t| t.coming(s, deep).into_iter().map(|x| (x, bit(t.pad(x.0)))).collect());
+        let lying = self.healths.as_ref().map_or(Vec::new(), |t| t.lying(s, deep).into_iter().map(|x| (x.0, bit(x.1))).collect());
+        let missing = self.healths.as_ref().map(|t| t.missing([x, 1 - x].map(|i| s.fighters[i].hp)));
         let frozen = [0, 1].map(|who| self.later_frosts.map_or(Vec::new(), |dash| self.frozen(e, s, x, &feet, who, deep, dash)));
-        Pass { frozen, power, feet, places, with, settled, on, armed, goes, pads, filled, coming, hits: self.hits_on_board(e, s, x, deep), zone, late: c.zone_late(e, s, deep), out: (0..=deep as i32).map(|t| c.zone_out(e, s, x, t)).collect(), dashed: e.rules.dash_cooldown - 1 }
+        let hits = self.hits_on_board(e, s, x, deep);
+        let caught = (0..deep).map(|t| [0, 1].map(|side| if with[side].0[5] as usize <= t { vec![OnceCell::new(); places[0][t].list.len() * places[1][t].list.len()] } else { Vec::new() })).collect();
+        let dashed = e.rules.dash_cooldown - 1;
+        let Some(r) = &self.ring else {
+            let out = (0..=deep as i32).map(|t| c.zone_out(e, s, x, t)).collect();
+            return Pass { frozen, power, places, with, settled, on, armed, goes, pads, filled, coming, lying, missing, hits, zone, late: c.zone_late(e, s, deep), out, ring: None, held: Vec::new(), begins: s.tick, dashed, caught, feet };
+        };
+        let (n, w) = (c.m.tiles.len(), feet.n());
+        let last = s.tick + deep as i32 - 1;
+        let (ring, held) = if r.on(last + 1) {
+            // (the place at tick t is the one after the turn on tick `s.tick` + t - 1)
+            let by_tick = (0..=deep).map(|t| {
+                let tick = s.tick + t as i32 - 1;
+                (0..n * w).map(|k| if t == 0 { 0.0 } else if t == deep { r.from(tick, k / w, feet.near[k % w]) } else { r.now(tick, k / w) }).collect()
+            }).collect::<Vec<Vec<f32>>>();
+            (Some(by_tick), (0..=deep as i32).map(|t| (0..n).map(|a| r.held(s.tick + t, a)).collect()).collect())
+        } else {
+            (None, Vec::new())
+        };
+        Pass { frozen, power, places, with, settled, on, armed, goes, pads, filled, coming, lying, missing, hits, zone: Vec::new(), late: Vec::new(), out: Vec::new(), ring, held, begins: s.tick, dashed, caught, feet }
     }
 
     /// What the frosts on the board that go off after tick `deep` take from fighter `who` (0: us) by its tile and wait at that tick, where it leaves as well as it
@@ -596,7 +720,7 @@ impl OnePass<'_> {
                     self.come_first(p, t, &p.on[t - 1], pay(t), self.settled.mean(left(&p.with, t)), &mut here);
                     self.beside(p, t, &mut here);
                     here
-                } else if let (Some(end), true) = (now.first(), p.coming.is_empty()) {
+                } else if let (Some(end), true) = (now.first(), p.coming.is_empty() && p.lying.is_empty()) {
                     // (nothing taken yet)
                     end.clone()
                 } else {
@@ -774,14 +898,23 @@ impl OnePass<'_> {
     fn end(&self, p: &Pass, t: usize, pay: [f32; 2], there: usize) -> Tick {
         let c = self.c;
         let coming: Vec<Coming> = p.coming.iter().filter(|x| x.1.is_none_or(|bit| there & bit != 0)).map(|x| x.0).collect();
+        let lying: Vec<usize> = p.lying.iter().filter(|x| x.1.is_none_or(|bit| there & bit != 0)).map(|x| x.0).collect();
         let (n, w) = (c.m.tiles.len(), c.m.n_waits());
         let mut out = Tick::default();
+        let closing = self.closing.as_ref().filter(|x| x.on(p.begins + t as i32)).map(|x| (x, self.settled.mix([0, 0])));
         for (a, wa) in &p.places[0][t].list {
             let (home, mirror) = c.home[*a as usize];
             let row = (home * w + p.feet.near[*wa as usize]) * w;
             for (b, wb) in &p.places[1][t].list {
                 let k = (row + p.feet.near[*wb as usize]) * n + c.mirrored[mirror][*b as usize] as usize;
                 let (mut g, mut l) = self.settled.at(k, &p.settled);
+                let seats = [(*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize])];
+                if let Some([late, theirs]) = closing.as_ref().and_then(|(x, _)| Some([x.at(c, p.begins + t as i32, seats[0], seats[1])?, x.at(c, p.begins + t as i32, seats[1], seats[0])?])) {
+                    // (what a power-up changes comes on top; what the zone takes after this tick is in these tables, and `beside` adds it to every place)
+                    let plain = self.settled.at(k, &closing.as_ref().unwrap().1);
+                    let zone = seats.map(|x| self.ring.as_ref().map_or(0.0, |r| r.after(p.begins + t as i32 - 1, x.0, x.1)));
+                    (g, l) = ((late + g - plain.0).max(0.0) - zone[1], (theirs + l - plain.1).max(0.0) - zone[0]);
+                }
                 g += p.late.get(*b as usize).copied().unwrap_or(0.0);
                 let frozen = [(a, wa), (b, wb)].map(|(tile, wait)| *tile as usize * p.feet.n() + *wait as usize);
                 l += p.frozen[0].get(frozen[0]).copied().unwrap_or(0.0);
@@ -790,9 +923,12 @@ impl OnePass<'_> {
                     let more = pads.at(&coming, k, (*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize]));
                     (g, l) = (g + more[0], l + more[1]);
                 }
+                if let (Some(healths), Some(missing), false) = (&self.healths, &p.missing, lying.is_empty()) {
+                    let more = healths.at(&lying, missing, |side| if side == 0 { k } else { c.number(seats[1], seats[0]) }, seats);
+                    (g, l) = (g + more[0], l + more[1]);
+                }
                 let mut here = [g, l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
                 if self.steady.is_none() {
-                    let seats = [(*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize])];
                     let places = [(*a as usize * n + *b as usize) * w + p.feet.near[*wb as usize], (*b as usize * n + *a as usize) * w + p.feet.near[*wa as usize]];
                     for (side, i) in (0..2).flat_map(|s| (0..3).map(move |i| (s, i))) {
                         let late = (p.with[side].0[3 + i] as usize).saturating_sub(t);
@@ -865,15 +1001,16 @@ impl OnePass<'_> {
         for (i, (a, wa0)) in ours.iter().enumerate() {
             let (a, wa) = (*a as usize, p.feet.near[*wa0 as usize]);
             // (a setup doesn't stop the zone)
-            let out = p.out[t].get(a).copied().unwrap_or(0.0);
+            let held = |place: usize| p.held.get(t).map_or(0.0, |x| x[place]);
+            let out = p.out.get(t).and_then(|x| x.get(a)).copied().unwrap_or_else(|| held(a));
             for (j, (b, wb)) in theirs.iter().enumerate() {
                 let feet = [*wa0, *wb].map(|w| p.feet.waits[w as usize]);
                 let (b, wb, k) = (*b as usize, p.feet.near[*wb as usize], i * theirs.len() + j);
-                let here = &mut now.hp[k];
-                let ([g, l], played) = first([on[0][k], on[1][k]], [ours_of(here), theirs_of(here) - out], mean, &self.paid, self.started([a, b], feet, power));
+                let (back, here) = (held(b), &mut now.hp[k]);
+                let ([g, l], played) = first([on[0][k], on[1][k]], [ours_of(here) - back, theirs_of(here) - out], mean, &self.paid, self.started([a, b], feet, power));
                 now.begun[k] = played == First::Ours;
                 if played != First::None {
-                    *here = [g, l + out, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                    *here = [g + back, l + out, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
                     continue;
                 }
                 for (side, place) in [(a * n + b) * w + wb, (b * n + a) * w + wa].into_iter().enumerate() {
@@ -887,7 +1024,7 @@ impl OnePass<'_> {
                         let late = (t + self.hot.loads[i] as usize).saturating_sub(deep);
                         let late = self.late(side, i, x, late, [(a, wa), (b, wb)]);
                         let other = 1 - side;
-                        let caught = if i == 2 { self.caught(side, [[a, b][side], [a, b][other]], [feet[side], feet[other]], [p.with[side].0, p.with[other].0], t as u8) } else { 0.0 };
+                        let caught = if i == 2 { *p.caught[t][side][k].get_or_init(|| self.caught(side, [[a, b][side], [a, b][other]], [feet[side], feet[other]], [p.with[side].0, p.with[other].0], t as u8)) } else { 0.0 };
                         let shot = x.shot().max(caught);
                         let habit = pay[side] * x.used * (shot + late) + (1.0 - x.used) * *still;
                         // (a best answer of theirs can be to use it)
@@ -902,9 +1039,11 @@ impl OnePass<'_> {
     fn beside(&self, p: &Pass, t: usize, now: &mut Tick) {
         let (ours, theirs) = (&p.places[0][t].list, &p.places[1][t].list);
         let wide = theirs.len();
-        let cost: Vec<f32> = ours.iter().map(|a| p.zone[t - 1][(p.feet.can[a.1 as usize] & 1 == 0) as usize][a.0 as usize] + p.hit(0, t, *a).map(|h| h.hp).sum::<f32>()).collect();
+        let ring = |(a, w): &(u16, u8)| p.ring.as_ref().map_or(0.0, |r| r[t][*a as usize * p.feet.n() + *w as usize]);
+        let zone = |a: &(u16, u8)| p.zone.get(t - 1).map_or_else(|| ring(a), |z| z[(p.feet.can[a.1 as usize] & 1 == 0) as usize][a.0 as usize]);
+        let cost: Vec<f32> = ours.iter().map(|a| zone(a) + p.hit(0, t, *a).map(|h| h.hp).sum::<f32>()).collect();
         cost.iter().enumerate().filter(|c| *c.1 != 0.0).for_each(|(i, c)| now.hp[i * wide..][..wide].iter_mut().for_each(|x| x[1] += c));
-        let gain: Vec<f32> = theirs.iter().map(|b| p.hit(1, t, *b).map(|h| h.hp).sum::<f32>()).collect();
+        let gain: Vec<f32> = theirs.iter().map(|b| ring(b) + p.hit(1, t, *b).map(|h| h.hp).sum::<f32>()).collect();
         gain.iter().enumerate().filter(|c| *c.1 != 0.0).for_each(|(j, c)| (0..ours.len()).for_each(|i| now.hp[i * wide + j][0] += c));
     }
 
@@ -923,11 +1062,14 @@ impl OnePass<'_> {
             (x.map(|x| q * x), [q, ours_of(x) - theirs_of(x)])
         };
         let leads: Vec<(Worth, [f32; 2])> = then.hp.iter().enumerate().map(|(k, x)| lead(k, x, then)).collect();
-        // (a dash over a pad leads to the place with that pad gone, and to what the pad is worth)
-        let took = |k: usize, (side, pad): (usize, &Target)| { let gone = &all[there & !p.bit(pad)]; lead(k, &self.took(p, side, pad, t + 1, k, gone), gone) };
-        let over = |side: usize, a: usize, go: usize, to: usize| self.over(p, there, side, t, a, go, to).map(|d| (side, d));
-        // by each of their moves as they are in `goes`: the pad it takes on its way
-        let mut theirs_over: Vec<Option<(usize, &Target)>> = Vec::new();
+        // (a dash over a pad leads to the place with that pad gone, and to what the pad is worth: the same as `leads`, by pad, worked out where it is first asked for)
+        let gone: [Vec<OnceCell<Vec<(Worth, [f32; 2])>>>; 2] = [0, 1].map(|side| p.pads[side].iter().map(|_| OnceCell::new()).collect());
+        let over = |side: usize, a: usize, go: usize, to: usize| self.over(p, there, side, t, a, go, to).map(|pad| {
+            let gone = &gone[side][p.pads[side].iter().position(|x| x.tile == pad.tile).unwrap()];
+            &gone.get_or_init(|| { let gone = &all[there & !p.bit(pad)]; (0..then.hp.len()).map(|k| lead(k, &self.took(p, side, pad, t + 1, k, gone), gone)).collect() })[..]
+        });
+        // by each of their moves as they are in `goes`: what the places are worth with the pad gone that it takes on its way
+        let mut theirs_over: Vec<Option<&[(Worth, [f32; 2])]>> = Vec::new();
         if there != 0 {
             for (j, (b, _)) in theirs.list.iter().enumerate() {
                 theirs_over.extend((goes.from[j]..goes.from[j + 1]).map(|k| { let g = goes.go[k as usize] as usize; over(1, *b as usize, g, c.to[g][*b as usize] as usize) }));
@@ -988,7 +1130,8 @@ impl OnePass<'_> {
                 let (here, place) = (struck.of_places((a, f.can[wa] as usize), (*b as usize, f.can[*wb as usize] as usize)), (*b as usize * n + a) * w0 + f.near[wa]);
                 [0, 1].map(|k| (ready[k] && self.steady.is_none()).then(|| {
                     let x = self.hot.of(1, k, place);
-                    Arm { used: x.used, later: pay[1] * (x.shot() - here.map_or(0.0, |h| h.1[k])).max(0.0), late: pay[1] * self.late(1, k, x, late[k], [(a, f.near[wa]), (*b as usize, f.near[*wb as usize])]), hits: here.map(|h| &h.0[k]) }
+                    let used = here.filter(|_| k == 1 && self.taken > 1).map_or(x.used, |h| x.used.max(taken(h.1[k])));
+                    Arm { used, later: pay[1] * (x.shot() - here.map_or(0.0, |h| h.1[k])).max(0.0), late: pay[1] * self.late(1, k, x, late[k], [(a, f.near[wa]), (*b as usize, f.near[*wb as usize])]), hits: here.map(|h| &h.0[k]) }
                 }))
             }).collect());
             let hp = &mut out.hp[i * wide..][..wide];
@@ -1000,22 +1143,21 @@ impl OnePass<'_> {
                 if pull != 0.0 { q.powf(bend) } else { q }
             };
             // (what our move over a pad leads to)
-            let ways: Vec<(usize, usize, usize, bool, Vec<(Worth, [f32; 2])>)> = c.moves(f, 0, t, a, wa).map(|(go, wa2)| {
+            let ways: Vec<(usize, usize, usize, bool, &[(Worth, [f32; 2])])> = c.moves(f, 0, t, a, wa).map(|(go, wa2)| {
                 let at2 = ours2.at[c.to[go][a] as usize * w + wa2] as usize;
                 let mine = over(0, a, go, c.to[go][a] as usize);
-                (go, wa2, at2, mine.is_some(), mine.map_or(Vec::new(), |pad| (at2 * wide2..(at2 + 1) * wide2).map(|k| took(k, pad)).collect()))
+                (go, wa2, at2, mine.is_some(), &mine.unwrap_or(&leads)[at2 * wide2..][..wide2])
             }).collect();
             let shares: Vec<f32> = if pull != 0.0 || t >= self.plan { ways.iter().flat_map(|x| (0..wide).map(|j| usual(x.0, j)).collect::<Vec<_>>()).collect() } else { Vec::new() };
             let odds = if pull != 0.0 {
                 // each of their moves by what it brings them against our usual ones
                 answers.iter_mut().for_each(|x| *x = 0.0);
-                for ((_, _, at2, over_pad, took_mine), shares) in ways.iter().zip(shares.chunks(wide)) {
+                for ((_, _, at2, over_pad, leads2), shares) in ways.iter().zip(shares.chunks(wide)) {
                     let row2 = at2 * wide2;
-                    let leads2 = if *over_pad { &took_mine[..] } else { &leads[row2..][..wide2] };
                     for (j, share) in shares.iter().enumerate() {
                         for k in goes.from[j] as usize..goes.from[j + 1] as usize {
                             let to = goes.to[k] as usize;
-                            let lead = theirs_over.get(k).copied().flatten().filter(|_| !over_pad).map_or(leads2[to].1[1], |pad| took(row2 + to, pad).1[1]);
+                            let lead = theirs_over.get(k).copied().flatten().filter(|_| !over_pad).map_or(leads2[to].1[1], |gone| gone[row2 + to].1[1]);
                             answers[k] -= share * lead;
                         }
                     }
@@ -1033,9 +1175,8 @@ impl OnePass<'_> {
             let mut all = vec![0.0f32; wide];
             // what our first move is worth, which the others are held against
             let mut first = vec![0.0f32; wide];
-            for (i, (go, wa2, at2, over_pad, took_mine)) in ways.iter().enumerate() {
+            for (i, (go, wa2, at2, over_pad, leads2)) in ways.iter().enumerate() {
                 let (go, wa2, at2, row2) = (*go, *wa2, *at2, at2 * wide2);
-                let leads2 = if *over_pad { &took_mine[..] } else { &leads[row2..][..wide2] };
                 for (j, one) in one.iter_mut().enumerate().filter(|_| !over_pad) {
                     let (mut sum, mut all): (Worth, _) = ([0.0; 8], 0.0f32);
                     let (from, to) = (goes.from[j] as usize, goes.from[j + 1] as usize);
@@ -1064,13 +1205,13 @@ impl OnePass<'_> {
                 if *over_pad {
                     (0..wide).for_each(|j| by_hand(j, &|k| leads2[goes.to[k] as usize]));
                 } else {
-                    (0..wide).filter(|j| takes[*j]).for_each(|j| by_hand(j, &|k| theirs_over[k].map_or(leads2[goes.to[k] as usize], |pad| took(row2 + goes.to[k] as usize, pad))));
+                    (0..wide).filter(|j| takes[*j]).for_each(|j| by_hand(j, &|k| theirs_over[k].map_or(leads2[goes.to[k] as usize], |gone| gone[row2 + goes.to[k] as usize])));
                 }
                 for (j, _, cell) in near.iter().filter(|x| x.1 >> go & 1 != 0) {
                     by_hand(*j, &|k| {
                         let (a2, b2) = cell[go][goes.go[k] as usize];
                         let to = ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + goes.wait[k] as usize] as usize;
-                        over(0, a, go, a2 as usize).or_else(|| over(1, theirs.list[*j].0 as usize, goes.go[k] as usize, b2 as usize)).map_or(leads[to], |pad| took(to, pad))
+                        over(0, a, go, a2 as usize).or_else(|| over(1, theirs.list[*j].0 as usize, goes.go[k] as usize, b2 as usize)).map_or(leads[to], |gone| gone[to])
                     });
                 }
                 one.iter_mut().flatten().for_each(|x| *x *= FADE);
