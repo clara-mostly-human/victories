@@ -16,6 +16,8 @@ use crate::Engine;
 
 #[path = "oneturn.rs"]
 pub mod oneturn;
+#[path = "pushes.rs"]
+pub mod pushes;
 use oneturn::Kept;
 
 /// How often a move into a shot it sees is made, as a share of what habit says (17,411 real gun shots, `bin/shots`).
@@ -35,12 +37,12 @@ pub struct Worths {
 
 pub struct OnePass<'a> {
     pub c: &'a Crossing<'a>,
-    /// how likely a gun shot hits with the best aim: by the shooter's tile, the other's, the other's wait
-    pub hits: Vec<f32>,
+    /// what gun and frost bring a tick with nobody powered, in hp, ours and theirs: by the shooter's tile, the other's, the other's wait
+    pub rates: [Vec<f32>; 2],
     /// the odds of the other's moves with every weapon ready, by whether our dash is
     pub odds: [Odds; 2],
     pub(crate) kept: Kept,
-    /// nobody has the power-up, we have, they have, both
+    /// nobody has the power-up, we have, they have, both; or the first alone
     pub worths: Vec<Worths>,
     /// what is still to come for both once a setup is played: the game goes on
     pub after: [f32; 2],
@@ -54,6 +56,7 @@ pub struct OnePass<'a> {
 struct Now {
     ours: Vec<f32>,
     theirs: Vec<f32>,
+    /// (on a tile that is not a home only `BEGIN` holds: the moves are those of its home)
     go: Vec<u8>,
 }
 
@@ -79,23 +82,30 @@ pub fn answered(guard: f32, answers: impl Iterator<Item = (f32, f32, f32)>) -> (
 }
 
 impl<'a> OnePass<'a> {
-    /// `c` with the weights "weapons, now": the other's move by where we stand before ours and by the weapons that are ready. `shots`: `shots` of the same map and weights, some seconds of work.
-    pub fn new(e: &Engine, c: &'a Crossing<'a>, shots: Option<&[u8]>) -> OnePass<'a> {
-        let read = |b: &[u8]| b.chunks(2).map(|x| u16::from_le_bytes([x[0], x[1]]) as f32 / 65535.0).collect();
-        let hits = shots.map_or_else(|| gun_hits(e, c, &Odds::from_sums(c.m.tiles.len(), &c.plain)), read);
+    /// `c` with the weights "weapons, now": the other's move by where we stand before ours and by the weapons that are ready. `rates`: `rates` as
+    /// f32, ours first, counted in real games; none: what the best aim brings where the other moves by its odds (some seconds of work).
+    pub fn new(e: &Engine, c: &'a Crossing<'a>, rates: Option<&[u8]>) -> Result<OnePass<'a>, String> {
+        let size = c.m.tiles.len() * c.m.tiles.len() * c.m.n_waits();
+        let rates = match rates {
+            Some(b) if b.len() != 8 * size => return Err(format!("rates: {} bytes, not {}", b.len(), 8 * size)),
+            Some(b) => {
+                let all: Vec<f32> = b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
+                [all[..size].to_vec(), all[size..].to_vec()]
+            }
+            None => {
+                let gun = &e.rules.attacks[crate::shots::far(e)[0]];
+                let one: Vec<f32> = gun_hits(e, c, &Odds::from_sums(c.m.tiles.len(), &c.plain)).iter().map(|h| h * gun.damage as f32 / gun.cooldown as f32).collect();
+                [one.clone(), one]
+            }
+        };
         let mut s = super::calm(e);
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hits, odds, kept: Kept::new(e, c), after: [0.0; 2], worths: Vec::new(), guard: GUARD, least: 1 }
+        Ok(OnePass { c, rates, odds, kept: Kept::new(e, c), after: [0.0; 2], worths: Vec::new(), guard: GUARD, least: 1 })
     }
 
-    /// `hits` as u16, 65535: for sure.
-    pub fn shots(&self) -> Vec<u8> {
-        self.hits.iter().flat_map(|x| ((x * 65535.0).round() as u16).to_le_bytes()).collect()
-    }
-
-    fn spread(&self, homes: &[f32], a: usize, stride: usize) -> Vec<f32> {
+    fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {
         let n = self.c.m.tiles.len();
         let (home, mirror) = self.c.home[a];
         let from = &homes[home * stride * n..][..stride * n];
@@ -112,8 +122,8 @@ impl<'a> OnePass<'a> {
         l.hp
     }
 
-    /// The table for one power-up case, gone back until nothing changes by more than `least` hp or for `most` ticks; the ticks it took.
-    pub fn work_out(&self, e: &Engine, power: [bool; 2], least: f32, most: usize) -> (Worths, usize) {
+    /// The table for one power-up case, begun at `from` (or nothing) and gone back until nothing changes by more than `least` hp or for `most` ticks; the ticks it took.
+    pub fn work_out(&self, e: &Engine, power: [bool; 2], from: Option<&Worths>, least: f32, most: usize) -> (Worths, usize) {
         let (c, n, w) = (self.c, self.c.m.tiles.len(), self.c.m.n_waits());
         let row = n * w * w;
         let ours_on = self.on(power);
@@ -133,9 +143,16 @@ impl<'a> OnePass<'a> {
             })
             .concat()
         };
-        let pay = [power[0], power[1]].map(|p| shot_pay(e, p));
+        let pay = power.map(|p| more(e, p));
         let homes: Vec<usize> = c.m.homes.iter().map(|h| c.m.place(*h)).collect();
         let mut now = Now { ours: vec![0.0; n * row], theirs: vec![0.0; n * row], go: vec![0; n * row] };
+        if let Some(x) = from {
+            for (to, from) in [(&mut now.ours, &x.ours), (&mut now.theirs, &x.theirs)] {
+                let from: Vec<f32> = from.iter().map(|x| *x as f32 / PER_HP).collect();
+                *to = parallel(n, |a| self.spread(&from, a, w * w)).concat();
+            }
+            now.go = parallel(n, |a| self.spread(&x.go, a, w * w)).concat();
+        }
         let mut ticks = 0;
         for t in 1..=most {
             let rows: Vec<Now> = parallel(homes.len(), |h| self.row(homes[h], &now, [&ours_on, &theirs_on], pay));
@@ -144,12 +161,13 @@ impl<'a> OnePass<'a> {
                 r.ours.iter().zip(was[0]).chain(r.theirs.iter().zip(was[1])).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
             }).fold(0.0, f32::max);
             let all = [0, 1].map(|k| rows.iter().flat_map(|r| [&r.ours, &r.theirs][k].iter().copied()).collect::<Vec<f32>>());
-            let full = parallel(n, |a| [self.spread(&all[0], a, w * w), self.spread(&all[1], a, w * w)]);
-            for (a, [g, l]) in full.into_iter().enumerate() {
+            let go: Vec<u8> = rows.iter().flat_map(|r| r.go.iter().copied()).collect();
+            let full = parallel(n, |a| (self.spread(&all[0], a, w * w), self.spread(&all[1], a, w * w), self.spread(&go, a, w * w)));
+            for (a, (g, l, go)) in full.into_iter().enumerate() {
                 now.ours[a * row..][..row].copy_from_slice(&g);
                 now.theirs[a * row..][..row].copy_from_slice(&l);
+                now.go[a * row..][..row].copy_from_slice(&go);
             }
-            rows.iter().zip(&homes).for_each(|(r, a)| now.go[a * row..][..row].copy_from_slice(&r.go));
             ticks = t;
             if far < least {
                 break;
@@ -188,14 +206,14 @@ impl<'a> OnePass<'a> {
                     worst.fill(f32::MAX);
                     for h in (0..GOS).filter(|h| *h == 0 || can >> (kind(*h) - 1) & 1 != 0) {
                         let k = from + c.next[wb][kind(h)] * n;
-                        let (go2, lo2, st2) = (&then.ours[k..][..n], &then.theirs[k..][..n], &on[0][k..][..n]);
+                        let (go2, lo2, st2) = (&then.ours[k..][..n], &then.theirs[k..][..n], &then.go[k..][..n]);
                         let (p, to) = (odds.of(a, can, h), &c.to[h]);
                         for b in 0..n {
                             let b2 = to[b] as usize;
                             let q = if can == 0 { 1.0 } else { p[b] };
                             // (a move it does not have has no odds)
                             if q > 0.0 {
-                                let q = if st2[b2] > 0.0 { q * c.clear } else { q };
+                                let q = if st2[b2] == BEGIN { q * c.clear } else { q };
                                 (g[b], l[b], all[b]) = (g[b] + q * go2[b2], l[b] + q * lo2[b2], all[b] + q);
                                 if go2[b2] - lo2[b2] < worst[b] {
                                     (worst[b], gw[b], lw[b]) = (go2[b2] - lo2[b2], go2[b2], lo2[b2]);
@@ -211,7 +229,7 @@ impl<'a> OnePass<'a> {
                             let (a2, b2) = cell[go][h];
                             let k = ((a2 as usize * w + wa2) * w + wb2) * n + b2 as usize;
                             let q = if can == 0 { 1.0 } else { odds.of(a, can, h)[*b] };
-                            (if on[0][k] > 0.0 { q * c.clear } else { q }, then.ours[k], then.theirs[k])
+                            (if then.go[k] == BEGIN { q * c.clear } else { q }, then.ours[k], then.theirs[k])
                         });
                         let (g, l) = answered(guard, answers);
                         take(*b, go, g, l);
@@ -221,8 +239,8 @@ impl<'a> OnePass<'a> {
                     let k = a * row + at + b;
                     let (_, g, l, go) = best[b];
                     let ([g, l], begin) = first([on[0][k], on[1][k]], [FADE * g, FADE * l], self.after);
-                    out.ours[at + b] = g + pay[0] * self.hits[(a * n + b) * w + wb];
-                    out.theirs[at + b] = l + pay[1] * self.hits[(b * n + a) * w + wa];
+                    out.ours[at + b] = g + pay[0] * self.rates[0][(a * n + b) * w + wb];
+                    out.theirs[at + b] = l + pay[1] * self.rates[1][(b * n + a) * w + wa];
                     out.go[at + b] = if begin { BEGIN } else { go };
                 }
             }
@@ -231,11 +249,9 @@ impl<'a> OnePass<'a> {
     }
 }
 
-/// What a tick with the gun ready is worth where a shot hits for sure: its damage over the ticks it reloads.
-pub fn shot_pay(e: &Engine, power: bool) -> f32 {
-    let gun = &e.rules.attacks[crate::shots::far(e)[0]];
-    let more = e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| power).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
-    gun.damage as f32 * more / gun.cooldown as f32
+/// What a power-up makes of the damage.
+pub fn more(e: &Engine, power: bool) -> f32 {
+    e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| power).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32)
 }
 
 /// How likely the best shot hits, by both tiles and the other's wait (0 where the two don't see each other).

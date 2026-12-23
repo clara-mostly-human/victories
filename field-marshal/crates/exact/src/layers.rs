@@ -32,18 +32,20 @@ pub struct Played {
 }
 
 impl Layers {
-    /// `pack`: the setups of the map (`setuppack`), `habits`: the weights of `bin/habits`, `tables`: what every position is worth once every
-    /// weapon is ready (`bin/onepass`, or the GPU program), `deep`: the ticks gone through with the real waits at most.
-    pub fn new(e: &Engine, pack: &[u8], habits: &str, tables: &[u8], deep: usize) -> Result<Layers, String> {
+    /// `pack`: the setups of the map (`setuppack`), `habits`: the weights of `bin/habits`, with what is still to come for both after a setup
+    /// ("after"), `rates`: `OnePass::rates`, `tables`: what every position is worth once every weapon is ready (`bin/onepass`, or the GPU
+    /// program), `deep`: the ticks gone through with the real waits at most.
+    pub fn new(e: &Engine, pack: &[u8], habits: &str, rates: &[u8], tables: &[u8], deep: usize) -> Result<Layers, String> {
         let e: &'static Engine = Box::leak(Box::new(e.clone()));
         let habits: Value = serde_json::from_str(habits).map_err(|e| e.to_string())?;
         let weights = |k: &str| -> Result<Vec<f32>, String> { serde_json::from_value(habits["weights"][k].clone()).map_err(|e| format!("{k}: {e}")) };
         let pack: &'static Pack = Box::leak(Box::new(Pack::from_bytes(e, pack)?));
         let facts: &'static Facts = Box::leak(Box::new(Facts::of(e)));
-        let mut c = Crossing::new(e, facts, pack, weights("map, now")?);
+        let mut c = Crossing::new(e, facts, pack, weights("weapons, now")?);
         c.real = deep;
         let c: &'static Crossing<'static> = Box::leak(Box::new(c));
-        let mut o = OnePass::new(e, c);
+        let mut o = OnePass::new(e, c, Some(rates))?;
+        o.after = serde_json::from_value(habits["after"].clone()).map_err(|e| format!("after: {e}"))?;
         o.worths = Worths::read(tables, c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits())?;
         Ok(Layers { e, o, exact: Exact::new(e), now: weights("all, now")? })
     }
