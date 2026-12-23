@@ -22,11 +22,11 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
     states[n].pic = (cells[from].where >> 16) & 7;
     keys[n] = ulong2(m.k[0], m.k[1]);
     float2 v = float2(-1000, 1000);
+    WLook k;
+    look(c, W, (int)r - 1, k);
+    int pic;
+    win_key(c, W, x, k, pic);
     if (r > 2) {
-        WLook k;
-        look(c, W, (int)r - 1, k);
-        int pic;
-        win_key(c, W, x, k, pic);
         states[n].pic = pic;
         float loss[2], more[2];
         for (int z = 0; z < 2; z++) {
@@ -46,6 +46,7 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         nodes[n].veil = nodes[n].opened = nodes[n].next = 0;
         for (int z = 0; z < 2; z++) fl_first(c, k, fields, h, n, z, z == 0 ? x : 1 - x, (int)r - 1, states[n].pic);
     }
+    for (int z = 0; z < 2; z++) fl_side(fields, h, n, z)[FLAGS] = (c.idle >> z & 1) | (c.idle >> (1 + z) & 2);
     bounds[n] = v;
     // (nobody has tried it; as if both had done well so far: what the position before was asked for, less what came of it already)
     ests[n] = float2(-UNTRIED, UNTRIED);
@@ -202,15 +203,19 @@ inline void kin_lift(uint id, int d, device const WvState* states, device const 
         // (and the plan, as this one's picture has it)
         device const Chance* from = fl_side(fields, h, by[z], z);
         device Chance* on = fl_side(fields, h, id, z);
+        if ((on[FLAGS] & 1) != 0) continue;
+        device const WvState& s = states[id];
+        const bool more = (from[FLAGS] & 2) != 0 && (on[FLAGS] & 2) == 0 && s.f[z == 0 ? 1 - s.x : s.x].power != -32768;
         const int mine = states[id].pic, its = states[by[z]].pic, a = q.kin_pic, b = nodes[by[z]].kin_pic;
         for (int k = 0; k < d; k++) {
             for (int t = 0; t < FW * FW; t++) {
                 int2 at = turned_back(mine, t % FW - FW / 2, t / FW - FW / 2);
                 at = turned(a, at.x, at.y);
                 at = turned_back(b, at.x, at.y);
-                on[k * FT + t] = from[k * FT + fl_tile(turned(its, at.x, at.y))];
+                on[k * FT + t] = with_power(from[k * FT + fl_tile(turned(its, at.x, at.y))], more);
             }
             on[k * FT + FFAR] = from[k * FT + FFAR];
+            on[k * FT + FDASH] = from[k * FT + FDASH];
         }
     }
     if (v.x > v.y) v = 0.5f * (v.x + v.y);
@@ -233,10 +238,12 @@ inline int veil_tile(int2 v, uint veil, uint p, device const WvState* states, de
 }
 // What the shots of the other side can take from side `z` at most, if it does what is behind the floor of `plan`, with `d` ticks to go.
 inline float veil_cost(thread const Ctx& c, thread const Win& W, device const WvState& s, device const WvNode& q, uint plan, int z, int d, device const WvState* states,
-                       device const WvNode* nodes, device Chance* fields, device const WvHead& h) {
+                       device const WvNode* nodes, device Chance* fields, device const WvHead& h, thread float& slowed) {
     const int i = z == 0 ? s.x : 1 - s.x;
+    slowed = 0;
     const int2 me = int2(s.f[i].px, s.f[i].py);
     device const Chance* on = fl_side(fields, h, plan, z);
+    const bool more = (on[FLAGS] & 2) != 0 && s.f[1 - i].power != -32768;
     float is = 0;
     for (int j = 0; j < s.n_proj; j++) {
         device const WvP& p = s.p[j];
@@ -251,7 +258,7 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
             for (int y = 0; y < n; y++) {
                 const int2 v = at[y] - me;
                 const int t = veil_tile(v, q.veil, plan, states, nodes);
-                hurt += t >= 0 ? (int)on[(k - 1) * FT + t] : max(abs(v.x), abs(v.y)) <= on[(k - 1) * FT + FFAR] ? TWICE : 0;
+                hurt += t >= 0 ? with_power(on[(k - 1) * FT + t], more) : max(abs(v.x), abs(v.y)) <= on[(k - 1) * FT + FFAR] ? TWICE : 0;
             }
             if (end != 0) break;
         }
@@ -270,7 +277,7 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
             const int t = veil_tile(v, q.veil, plan, states, nodes);
             for (int k = 1; k <= min(off, d); k++) {
                 device const Chance* now = on + (k - 1) * FT;
-                if (k == off) hurt += t >= 0 ? (int)now[t] : max(abs(v.x), abs(v.y)) <= now[FFAR] ? TWICE : 0;
+                if (k == off) hurt += t >= 0 ? with_power(now[t], more) : max(abs(v.x), abs(v.y)) <= now[FFAR] ? TWICE : 0;
                 // (no other step before the end: it does not matter)
                 if (k + c.R->move_cooldown > d) continue;
                 int there = k == 1 ? (all(v == 0) ? ONCE : 0) : t >= 0 ? (int)(now - FT)[t] : max(abs(v.x), abs(v.y)) <= (now - FT)[FFAR] ? TWICE : 0;
@@ -288,9 +295,28 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
                 slow += there;
             }
         }
-        const float by = min(hurt, TWICE) * (1.0f / ONCE);
+        // (it can have dashed there in the tick before, where no tile says so. Then it is next to it when it has stepped away, if it has
+        // not been pushed on or stopped)
+        const int2 mid = int2(b.px, b.py) - me;
+        for (int k = 2; k <= min(off, d) && k + c.R->move_cooldown <= d; k++) {
+            device const Chance* now = on + (k - 1) * FT;
+            int there = (now - FT)[FDASH];
+            if (there == 0 || max(abs(mid.x), abs(mid.y)) - wide > (int)(now - FT)[FFAR]) continue;
+            if ((q.veil & 32) == 0) {
+                int gone = 0;
+                for (int y = -wide - 1; y <= wide + 1; y++) for (int x = -wide - 1; x <= wide + 1; x++) {
+                    const int2 w = mid + int2(x, y);
+                    const int to = veil_tile(w, q.veil, plan, states, nodes);
+                    gone += to >= 0 ? (int)now[to] : max(abs(w.x), abs(w.y)) <= now[FFAR] ? TWICE : 0;
+                }
+                there = min(there, gone);
+            }
+            slow += there;
+        }
+        const float by = min(hurt, TWICE) * (1.0f / ONCE), late = min(slow * (1.0f / ONCE), 1.0f);
         is += by;
-        cost += hit_damage(c.R->atk_damage[b.attack], c.R->armor) * by + q.wide * min(slow * (1.0f / ONCE), 1.0f);
+        slowed += late;
+        cost += hit_damage(c.R->atk_damage[b.attack], c.R->armor) * by + q.wide * late;
     }
     if (cost == 0) return 0;
     return cost + ((q.veil >> (3 + z)) & 1 ? c.R->kill * min(is, 1.0f) : 0.0f) + 1e-4f;
@@ -303,13 +329,15 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
     const float2 b = bounds[q.base], e = ests[q.base];
     float2 v = bounds[id], is = ests[id];
     for (int z = 0; z < 2; z++) {
-        const float cost = veil_cost(c, W, s, q, q.base, z, d, states, nodes, fields, h);
+        float slowed;
+        const float cost = veil_cost(c, W, s, q, q.base, z, d, states, nodes, fields, h, slowed);
         const float had = z == 0 ? v.x : -v.y;
         float to = (z == 0 ? b.x : -b.y) - cost;
         uint plan = q.base;
         // Or by the plan of another that has a shot in the air: against it that plan has been made. (Not if its side's own shots
         // are part of it.)
         uint p = (h.veils & 2) != 0 ? nodes[q.base].next : 0;
+        const uint loose = (fl_side(fields, h, q.base, 0)[FLAGS] & 1) | (fl_side(fields, h, q.base, 1)[FLAGS] & 1) << 1;
         for (int tried = 0; p != 0 && tried < 24; p = nodes[p - 1].next) {
             const float is = z == 0 ? bounds[p - 1].x : -bounds[p - 1].y;
             if (p - 1 == id || is <= max(to, had) + 0.05f * wv_eps(h, d)) continue;
@@ -318,6 +346,14 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             const int me = z == 0 ? o.x : 1 - o.x;
             // (but if this one has them too it is as good. Only where both are seen from the same side)
             const bool alike = o.x == s.x && o.f[me].px == s.f[me].px && o.f[me].py == s.f[me].py && o.f[1 - me].px == s.f[1 - me].px && o.f[1 - me].py == s.f[1 - me].py;
+            // (the key of the one without shots may say nothing of a side: then here it can do what it could not there)
+            for (int y = 0; y < 2 && !own; y++) {
+                if ((loose >> y & 1) == 0) continue;
+                device const WvF& m = s.f[y == 0 ? s.x : 1 - s.x];
+                device const WvF& t = o.f[y == 0 ? o.x : 1 - o.x];
+                const int push = max(W.w->burst_at, 0);
+                own = !(o.x == s.x && m.px == t.px && m.py == t.py && m.step == t.step && m.dash == t.dash && m.state == t.state && m.state_end == t.state_end && m.cd[push] == t.cd[push]);
+            }
             for (int j = 0; j < o.n_proj && !own; j++) {
                 device const WvP& a = o.p[j];
                 if (a.owner != me) continue;
@@ -338,9 +374,11 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             }
             if (own) continue;
             tried++;
-            const float by = is - veil_cost(c, W, s, q, p - 1, z, d, states, nodes, fields, h);
+            float late;
+            const float by = is - veil_cost(c, W, s, q, p - 1, z, d, states, nodes, fields, h, late);
             if (by > to) {
                 to = by;
+                slowed = late;
                 plan = p - 1;
             }
         }
@@ -349,12 +387,21 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             // (and the plan, as this one's picture has it)
             device const Chance* from = fl_side(fields, h, plan, z);
             device Chance* on = fl_side(fields, h, id, z);
-            for (int k = 0; k < d; k++) {
+            const bool stronger = (from[FLAGS] & 2) != 0 && (on[FLAGS] & 2) == 0 && s.f[z == 0 ? 1 - s.x : s.x].power != -32768;
+            // (made slower it can be anywhere that it could have got to, or where it is pushed from there)
+            const int late = (int)ceil(min(slowed, 1.0f) * TWICE), push = (q.veil & 32) != 0 && W.w->burst_at >= 0 ? c.R->atk_push[W.w->burst_at] : 0;
+            int far = 0;
+            for (int k = 0; k < ((on[FLAGS] & 1) != 0 ? 0 : d); k++) {
+                far = max(far, (int)from[k * FT + FFAR]);
+                const bool more = late > 0 && k > 0;
+                const int reach = more ? far + push : (int)from[k * FT + FFAR];
                 for (int t = 0; t < FW * FW; t++) {
                     const int2 at = turned_back(s.pic, t % FW - FW / 2, t / FW - FW / 2);
-                    on[k * FT + t] = from[k * FT + veil_tile(at, q.veil, plan, states, nodes)];
+                    const int is = with_power(from[k * FT + veil_tile(at, q.veil, plan, states, nodes)], stronger);
+                    on[k * FT + t] = more && max(abs(at.x), abs(at.y)) <= reach ? min(is + late, TWICE) : is;
                 }
-                on[k * FT + FFAR] = from[k * FT + FFAR];
+                on[k * FT + FFAR] = reach;
+                on[k * FT + FDASH] = more ? min((int)from[k * FT + FDASH] + late, ONCE) : (int)from[k * FT + FDASH];
             }
         }
         // (nobody has tried it: with the shots a side can hope for what it has without them)
@@ -1036,7 +1083,7 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         likely = min(simd_min(likely), all_else.likely);
         // Better than what is known: then the chances are those of this mix.
         if (sure < (z == 0 ? out.x : -out.y) + 0.05f * wv_eps(h, r)) sure = -INFINITY;     // (not worth it)
-        if (r < h.depth && sure > (z == 0 ? out.x : -out.y)) {
+        if (r < h.depth && sure > (z == 0 ? out.x : -out.y) && (fl_side(fields, h, id, z)[FLAGS] & 1) == 0) {
             // How far off it can be tick by tick, and the groups for the tiles in between.
             device const uint* ex = extras + q.xat[1 - z];
             int far[8], box[8];

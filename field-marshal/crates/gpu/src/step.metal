@@ -248,6 +248,7 @@ struct Ctx {
     thread const Win* win;
     int loss[2], heal[2];
     bool quiet;
+    uint idle;         // sides whose timers and place the last key says nothing of (bits 0, 1), or not whether the other has power (bits 2, 3)
     int2 moved_to[2];   // where both are when they have moved: aims are judged from there, before anything is pushed
 #endif
 };

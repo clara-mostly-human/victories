@@ -51,6 +51,11 @@ inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uin
 // air costs that plan its damage times the sum along its path at most: against all that the other can do, so the floor less
 // that much is a floor of the position with the shot.
 #define FFAR 225   // (in a tick's 228 the place that says how far off it can be)
+#define FDASH 226  // (and the one that says how likely at most it dashes in that tick, of ONCE: where it is then no shot can hit it, so
+                   // the tiles do not say that it is there)
+#define FLAGS 227  // (of the first tick) All positions with one key share one entry, and the key leaves out what cannot matter to its worth.
+                   // It can to where a plan stands, with another shot in the air: 1: neither this side's timers nor its place are in the
+                   // key (nothing it does matters: then the plan is to stay, which all of them can), 2: nor if the other has power
 #define ONCE 43690
 #define TWICE 65535   // (with power)
 typedef ushort Chance;
@@ -65,6 +70,7 @@ inline int2 wv_come(uint where, int z) {
     uint v = where >> (8 * z);
     return int2((int)(v & 15) - 8, (int)((v >> 4) & 15) - 8);
 }
+inline int with_power(int c, bool more) { return more ? min((c * 3 + 1) / 2, TWICE) : c; }
 // of the position a cell leads to, with `d` ticks to go there: `v` from where side `z` stands
 inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device Chance* fields, device const WvHead& h) {
     if (k > d) return 0;
@@ -76,10 +82,18 @@ inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device Chance* field
     }
     if (o.child >= LATER) return TWICE;
     const int t = fl_tile(turned((int)(o.where >> 16) & 7, v.x, v.y));
-    device const Chance* on = fl_side(fields, h, o.child, z) + (k - 1) * FT;
+    device const Chance* on = fl_side(fields, h, o.child, z);
+    const bool more = (on[FLAGS] & 2) != 0 && ((o.where >> (23 - z)) & 1) != 0;
+    on += (k - 1) * FT;
     // (so far off it is only if it can come there at all: in one tick it can not)
     if (t < 0) return d > 1 && max(abs(v.x), abs(v.y)) <= on[FFAR] ? TWICE : 0;
-    return on[t];
+    return with_power(on[t], more);
+}
+// how likely it dashes in tick `k`
+inline int wv_dashes(WvCell o, int z, int k, int d, device Chance* fields, device const WvHead& h) {
+    if (k > d || o.child == NONE) return 0;   // (in a last tick it leads nowhere)
+    if (o.child >= LATER) return ONCE;
+    return d == 1 ? 0 : (int)fl_side(fields, h, o.child, z)[(k - 1) * FT + FDASH];
 }
 // how far off a side can be after `k` ticks, by the plan that stands behind what is known
 inline int wv_far(WvCell o, int z, int k, int d, device Chance* fields, device const WvHead& h) {
@@ -162,9 +176,11 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
     const int box = jobs[tid].bites, wide = 2 * box + 1;
     if (lane == 0 && part == 0) to[FFAR] = jobs[tid].near;
     const uint t = part * 32 + lane;
-    if (t >= (uint)(wide * wide)) return;
-    int2 v = int2((int)t % wide - box, (int)t / wide - box);
-    device Chance& out = to[fl_tile(v)];
+    // (there is always a lane left for the one that counts the dashes: no odd square is a multiple of 32)
+    if (t > (uint)(wide * wide)) return;
+    const bool dash = t == (uint)(wide * wide);
+    int2 v = dash ? int2(0) : int2((int)t % wide - box, (int)t / wide - box);
+    device Chance& out = to[dash ? FDASH : fl_tile(v)];
     v = turned_back(pic, v.x, v.y);
     float most = 0;
     for (uint j = 0; j < few; j++) {
@@ -176,14 +192,16 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
             const WvCell o = cells[strip[i] + j];
             const int2 come = wv_come(o.where, z);
             if (k == 1) {
-                w += all(come == v) && !((o.where >> (20 + z)) & 1) ? p[i] * ((o.where >> (23 - z)) & 1 ? TWICE : ONCE) : 0;
+                const bool off = (o.where >> (20 + z)) & 1;
+                if (dash) w += off ? p[i] * ONCE : 0;
+                else w += all(come == v) && !off ? p[i] * ((o.where >> (23 - z)) & 1 ? TWICE : ONCE) : 0;
                 continue;
             }
-            int c = wv_chance(o, z, k - 1, r - 1, v - come, fields, h);
+            int c = dash ? wv_dashes(o, z, k - 1, r - 1, fields, h) : wv_chance(o, z, k - 1, r - 1, v - come, fields, h);
             for (int x = first; x >= 0 && c < TWICE; x = next[x]) {
                 const WvCell a = cells[strip[i] + few + rest[x]];
                 if (a.child != NONE && a.child >= LATER) continue;
-                c = max(c, wv_chance(a, z, k - 1, r - 1, v - wv_come(a.where, z), fields, h));
+                c = max(c, dash ? wv_dashes(a, z, k - 1, r - 1, fields, h) : wv_chance(a, z, k - 1, r - 1, v - wv_come(a.where, z), fields, h));
             }
             w += p[i] * c;
         }

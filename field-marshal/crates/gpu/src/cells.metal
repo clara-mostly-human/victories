@@ -468,6 +468,7 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
     bool any_ = l.act || both[0].stir || both[1].stir;
 #ifdef WAVE
     c.quiet = !any_;
+    c.idle = 0;
     c.loss[0] = c.loss[1] = 0;
     c.heal[0] = c.heal[1] = 0;
 #endif
@@ -485,6 +486,9 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
         thread const WSide& me = l.s[i];
         thread const WSide& it = l.s[o];
         if (!(touch || a.stir)) {
+#ifdef WAVE
+            c.idle |= 5u << z;
+#endif
             hadd(h, (long)(1UL << 63));
             continue;
         }
@@ -521,6 +525,7 @@ inline Hsh print(thread Ctx& c, thread const Win& W, int x, thread const WLook& 
         }
         int most = runs > 0 || gets ? a.most[1] : a.most[0];
 #ifdef WAVE
+        if (!hits) c.idle |= 4u << z;
         c.loss[z] = most;
         c.heal[z] = a.heals;
 #endif

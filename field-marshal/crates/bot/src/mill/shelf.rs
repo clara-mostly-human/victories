@@ -13,7 +13,7 @@ use victris_engine::geom::P;
 use victris_engine::Engine;
 use victris_gpu::wave::{code, turn, Known, Plan};
 
-const MAGIC: &[u8; 8] = b"VSHELF03";
+const MAGIC: &[u8; 8] = b"VSHELF04";
 
 #[derive(Default)]
 pub struct Shelf {
@@ -104,7 +104,7 @@ pub fn repicture(k: &mut Known, from: usize, to: usize) {
         return;
     }
     for (_, on) in k.plans.iter_mut().flatten().flat_map(|p| &mut p.on) {
-        for c in on {
+        for c in on.iter_mut().filter(|c| c.0 < 225) {
             let v = SYMS[to].v(SYMS[from].back().v([c.0 as i32 % 15 - 7, c.0 as i32 / 15 - 7]));
             c.0 = ((v[1] + 7) * 15 + v[0] + 7) as u8;
         }

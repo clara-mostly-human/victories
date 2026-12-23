@@ -360,7 +360,7 @@ pub struct Plan {
     pub turns: Vec<(u32, u16)>,
     /// How likely at most it stands on a tile when the shots of each tick fly: for each tick how far off it can be, and tiles of 15 x 15
     /// around where it stands now, as the picture of the position's key shows them, with their chance: 170 is for sure, more if the
-    /// other hits with power then.
+    /// other hits with power then. (226: how likely it dashes in that tick.)
     pub on: Vec<(u8, Vec<(u8, u8)>)>,
 }
 
@@ -622,7 +622,14 @@ impl LastGpu {
         let at = 2 * h.nmid as usize * h.fs as usize + 2 * (h.nmax - 1 - i) as usize * TILES;
         let to = &mut self.buf_of::<u16>(0, V_FIELDS, at + 2 * TILES)[at..];
         for ((to, on), power) in to.chunks_mut(TILES).zip(on).zip(power) {
+            // (`FLAGS` in field.metal: nothing it does matters, so it stays)
+            let flags = to[227];
             to.fill(0);
+            to[227] = flags;
+            if flags & 1 != 0 {
+                to[7 * 15 + 7] = 43690;
+                continue;
+            }
             for (b, p) in on.iter().enumerate().filter(|p| *p.1 > 0) {
                 let (x, y) = (b as i32 % 11 - 5, b as i32 / 11 - 5);
                 to[((m[2] * x + m[3] * y + 7) * 15 + m[0] * x + m[1] * y + 7) as usize] = if power { *p } else { (*p as u32 * 2).div_ceil(3) as u16 };
@@ -741,6 +748,29 @@ impl LastGpu {
         let at = (2 * i as usize + z) * h.fs as usize;
         at..at + r as usize * TILES
     }
+    /// Where what is known of a position can come from, to look at.
+    pub fn wave_about(&self, i: u32) -> String {
+        let q = |i: u32| &self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        let n = q(i);
+        let timers = |t: [u32; 2]| t.map(|t| [0, 5, 10, 15, 20].map(|b| t >> b & 31));
+        let mut kin = Vec::new();
+        if n.kin != u32::MAX {
+            let mut p = q(n.kin).kin_first;
+            while p != 0 {
+                let o = q(p - 1);
+                kin.push(format!("{} {:?} {:?} {:?}", p - 1, timers(o.timers), self.wave_bounds(p - 1), self.wave_state(p - 1).n_areas));
+                p = o.kin_next;
+            }
+        }
+        let fs = self.buf_of::<Head>(0, HEAD, 1)[0].fs as usize / TILES;
+        let on = [0, 1].map(|z| {
+            let f = self.field(i, z, fs as u32);
+            self.buf_of::<u16>(0, V_FIELDS, f.end)[f].chunks(TILES).map(|t| t.iter().enumerate().filter(|c| *c.1 > 0).map(|c| if c.0 < 225 { format!("{},{}:{:.4}", c.0 as i32 % 15 - 7, c.0 as i32 / 15 - 7, *c.1 as f32 / 43690.0) } else { format!("#{}:{}", c.0, c.1) }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+        });
+        let s = self.wave_state(i);
+        let base = if n.base == u32::MAX { String::new() } else { self.wave_about(n.base) };
+        format!("[{i} {:?} state {:?} pic {} made {} opened {} base {} timers {:?} odds {:?} fields {on:?} kin {kin:?}\n BASE {base}]", self.wave_bounds(i), s.f, s.pic, n.made, n.opened, n.base as i32, timers(n.timers), n.odds)
+    }
     pub fn wave_key(&self, i: u32) -> u128 {
         let k = self.buf_of::<[u64; 2]>(0, V_KEYS, i as usize + 1)[i as usize];
         (k[0] as u128) << 64 | k[1] as u128
@@ -760,7 +790,7 @@ impl LastGpu {
                 turns: (0..BEST).filter(|k| q.odds[z][*k] > 0).map(|k| (self.buf_of::<u32>(0, V_TURNS, (q.list[z] + q.best[z][k] as u32) as usize + 1)[(q.list[z] + q.best[z][k] as u32) as usize], q.odds[z][k])).collect(),
                 on: if root { Vec::new() } else {
                     let f = self.field(i, z, r);
-                    self.buf_of::<u16>(0, V_FIELDS, f.end)[f].chunks(TILES).map(|t| (t[225].min(255) as u8, t[..225].iter().enumerate().filter(|c| *c.1 > 0).map(|c| (c.0 as u8, (*c.1 as u32).div_ceil(257) as u8)).collect())).collect()
+                    self.buf_of::<u16>(0, V_FIELDS, f.end)[f].chunks(TILES).map(|t| (t[225].min(255) as u8, t[..227].iter().enumerate().filter(|c| c.0 != 225 && *c.1 > 0).map(|c| (c.0 as u8, (*c.1 as u32).div_ceil(257) as u8)).collect())).collect()
                 },
             })
         });
@@ -777,12 +807,17 @@ impl LastGpu {
             }
             v[z] = k.v[z];
             let f = if root { 0..0 } else { self.field(i, z, r) };
-            for (to, (far, on)) in self.buf_of::<u16>(0, V_FIELDS, f.end)[f].chunks_mut(TILES).zip(&p.on) {
+            let f = &mut self.buf_of::<u16>(0, V_FIELDS, f.end)[f];
+            let flags = f.get(227).copied().unwrap_or(0);
+            for (to, (far, on)) in f.chunks_mut(TILES).zip(&p.on).take(if flags & 1 != 0 { 0 } else { 99 }) {
                 to.fill(0);
                 to[225] = *far as u16;
                 for (t, c) in on {
                     to[*t as usize] = *c as u16 * 257;
                 }
+            }
+            if let Some(v) = f.get_mut(227) {
+                *v = flags;
             }
             let q = &mut self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
             q.odds[z] = [0; BEST];

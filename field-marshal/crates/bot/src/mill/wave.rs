@@ -465,6 +465,22 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
         std::fs::write(format!("{to}/lasts_world_x.bin"), raw(w.as_ptr() as *const u8, 4 * w.len())).unwrap();
         gpu.wave_tree(&to).unwrap();
     }
+    // (WAVE_PROVE=FILE:R:N : up to N positions with R ticks to go that more is known of than what holds for every plan, with that; R 0:
+    // any. To be solved by the CPU, `prove.sh`)
+    if let Ok(v) = std::env::var("WAVE_PROVE") {
+        let v: Vec<&str> = v.split(':').collect();
+        let (want, most): (u32, usize) = (v[1].parse().unwrap(), v[2].parse().unwrap());
+        let mut found: Vec<(u32, usize, State, u32, [f32; 2])> = seen.iter().map(|(n, (i, s))| (*n, *i, *s, depth - (s.tick - all[*i].s.tick) as u32, gpu.wave_bounds(*n))).filter(|f| f.0 >= all.len() as u32 && f.3 >= 2 && (want == 0 || f.3 == want) && gpu.wave_known(f.0, f.3).is_some()).collect();
+        // (some of everywhere)
+        found.sort_by_key(|f| f.0.wrapping_mul(0x9E37_79B9));
+        found.truncate(most);
+        let (mut out, mut one) = (String::new(), String::new());
+        for (n, i, s, r, b) in found {
+            all[i].e.state_json(&s, &mut one);
+            out += &format!("{{\"state\":{one},\"us\":{},\"game\":\"n{n}\",\"r\":{r},\"lo\":{},\"hi\":{},\"about\":{:?}}}\n", all[i].x, b[0], b[1], gpu.wave_about(n));
+        }
+        std::fs::write(v[0], out).unwrap();
+    }
     went.told = gpu.wave_told();
     went.secs = t0.elapsed().as_secs_f64();
     Ok(((0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect(), went))
