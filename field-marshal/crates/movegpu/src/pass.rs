@@ -26,6 +26,25 @@ pub enum Answer {
     MixesFor(f32),
     /// both move by the odds, we by the other's: no choice of ours, to hold the numbers against real games
     Habit,
+    /// both begin with their odds (as `all_habits` has them) and answer each other so many times: a move is likelier by
+    /// e^(the first number) for every hp it leaves the one who makes it against the odds the other had before
+    Answers(f32, u32),
+}
+impl Answer {
+    /// Neither of the two picks one move.
+    pub fn by_odds(&self) -> bool {
+        matches!(self, Answer::Habit | Answer::Answers(..))
+    }
+
+    /// `Answers`: by how much the logarithm of a move's odds goes up for one of the tables' numbers, as the GPU counts it.
+    pub fn slope(&self, hp: f32) -> f64 {
+        match self { Answer::Answers(x, _) => bits(*x, hp) as f64 / (1u64 << 32) as f64, _ => 0.0 }
+    }
+}
+fn bits(x: f32, hp: f32) -> u32 {
+    let k = (x as f64 / hp as f64 * (1u64 << 32) as f64).round();
+    assert!((0.0..(1 << 24) as f64).contains(&k), "{x} a hp");
+    k as u32
 }
 
 /// The nearest number of 16 bits (0 to 65,504; nothing below 0, and what is under 0.00006 is 0).
@@ -96,8 +115,9 @@ impl MoveGpu<'_> {
         let arms = [0, 1].map(|z| Arms { waits: [0; 3], power: if power >> z & 1 != 0 { self.running[z] } else { 0 } });
         let [ours, theirs] = self.asks(arms, 0, 0).map(|q| q & !(0xfff | 0xfff << 24));
         let homes = self.homes as u32;
-        let (answer, share) = match answer { Answer::Sees => (0, 0.0), Answer::Mixes => (1, 0.0), Answer::Odds => (2, 0.0), Answer::SeesFor(x) => (3, x), Answer::MixesFor(x) => (4, x), Answer::Habit => (5, 0.0) };
-        [0, 0, waits, 0, homes, homes, answer, power as u32 | self.there << 4 | ((share * 1024.0) as u32) << 8, ours as u32, (ours >> 32) as u32, theirs as u32, (theirs >> 32) as u32]
+        let kept = answer;
+        let (answer, share) = match answer { Answer::Sees => (0, 0.0), Answer::Mixes => (1, 0.0), Answer::Odds => (2, 0.0), Answer::SeesFor(x) => (3, x), Answer::MixesFor(x) => (4, x), Answer::Habit => (5, 0.0), Answer::Answers(_, n) => (6 | n << 8, 0.0) };
+        [0, 0, waits, 0, homes, homes, answer, power as u32 | self.there << 4 | (if let Answer::Answers(x, _) = kept { bits(x, self.form.hp) } else { (share * 1024.0) as u32 }) << 8, ours as u32, (ours >> 32) as u32, theirs as u32, (theirs >> 32) as u32]
     }
 
     fn go(&self, runs: &[Run]) -> Result<f64, String> {
@@ -120,7 +140,7 @@ impl MoveGpu<'_> {
             lists[at as usize..][..x.waits.len()].copy_from_slice(&x.waits);
             at += x.waits.len() as u32;
             let mixing = matches!(answer, Answer::Mixes | Answer::MixesFor(_)) && x.pass[1] != NONE;
-            (x.pass[if held { 2 } else { mixing as usize }], at - x.waits.len() as u32, x.waits.len() as u32)
+            (x.pass[if held { 2 } else if matches!(answer, Answer::Answers(..)) { 3 } else { mixing as usize }], at - x.waits.len() as u32, x.waits.len() as u32)
         }).collect();
         let mut runs = Vec::new();
         for _ in 0..ticks {

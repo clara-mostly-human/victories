@@ -4,7 +4,9 @@
 // They move by odds in x (from where we stand now); in y they answer: 0 the best move against ours, 1 the best move against our
 // mix, which is chosen against that, 2 by the same odds. 3 and 4 are 0 and 1 with one and the same other in both numbers: a share
 // of the time it takes the answer that leaves us worst off (x - y), else it moves by its odds. 5: both move by the odds, we as the
-// other would. A position in which we start a setup has -1 - x in place of x.
+// other would. 6 (ANSWERS): both begin with their odds (as flat as `all_habits` was given them) and then answer each other `answer >> 8`
+// times: a move is likelier by e^(so much a hp) for what it leaves the one who makes it against the odds the other had before.
+// A position in which we start a setup has -1 - x in place of x.
 
 #ifdef FINE
 // In place of our move: we start a setup; they do, whatever we do.
@@ -79,6 +81,20 @@ static inline float2 played(float2 net, float2 mean, bool bare) {
     return float2(bare ? 0 : THEIRS_COST, bare ? 0 : theirs) + THEIRS_AFTER * mean;
 }
 
+#ifdef BY_CLASS
+// The same by the kind of place (`Classes`): `c` ours and theirs, `up` what a power-up makes of each one's hits. The rows of CLASS: how
+// often a setup begins as a weapon waits, how often one with every weapon ready, what the first brings its owner and the other, the
+// second its owner on top of the net and the other, what a tick without one costs of what is to come.
+static inline float brings(uint q, constant float* c, float net, float up) {
+    const float3 s = SLOPE[q];
+    return up * c[4] + s.x * min(net, s.z) + s.y * max(net - s.z, 0.0f);
+}
+static inline float2 played_at(constant float* c, constant float* d, float2 net, float2 mean, bool bare, float2 up) {
+    if (net.x > 0) return (bare ? 0 : float2(brings(0, c, net.x, up.x), net.y > 0 ? brings(1, d, net.y, up.y) : up.y * c[5])) + float2(AFTER[0].x, net.y > 0 ? AFTER[1].x : AFTER[0].y) * mean;
+    return (bare ? 0 : float2(up.x * d[5], brings(1, d, net.y, up.y))) + AFTER[1].yx * mean;
+}
+#endif
+
 // Power-ups that lie on the board (`Form::pads`; bit 4 and 5 of `Which::pad[1]`: which of the two are there). `on_pads` and the
 // like: which of them a move enters, as seen from the home where it ends, 1 the first and 2 the second for us, 4 and 8 for them.
 // (Bits 2 to 4: when, the first tile of a dash 1 and so on, 7 a step: that comes after the dashes. Where both enter the same one it is
@@ -109,7 +125,7 @@ static inline float2 taken(uint at, uint who, uint there, device const float2* t
     return v;
 }
 
-template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
+template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
 [[kernel]] void pass(device const float2* then [[buffer(0)]], device float2* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                  device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], constant uint* lists [[buffer(9)]],
@@ -126,7 +142,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         went[r.at] = 0;
         return;
     }
-    const uint answer = which.pad[0], place = seen[r.h * GOS];
+    const uint answer = which.pad[0] & 255, place = seen[r.h * GOS];
     const uint there = PADS ? which.pad[1] >> 4 & 3 : 0;
     if (PADS && there != 0) {
         // (whoever stands on one as the tick begins has it, whatever it does then)
@@ -143,7 +159,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     device const float* own = odds + (CB & 2 ? 2 : 3) * SET + ((r.b * 4 + CA) * PLACES + place) * GOS;
     const float share = answer < 3 ? 1.0f : float(which.pad[1] >> 8) / 1024.0f;
     // (the pairs of moves are only kept to mix)
-    float a[MIXING ? NA_MOST * NB_MOST : 1], b[MIXING ? NA_MOST * NB_MOST : 1], get[NA_MOST], lose[NA_MOST];
+    float a[MIXING || ANSWERS ? NA_MOST * NB_MOST : 1], b[MIXING || ANSWERS ? NA_MOST * NB_MOST : 1], get[NA_MOST], lose[NA_MOST];
     uchar gas[NA_MOST];
     uint m = 0, n = 0;
     uchar gbs[NB_MOST];
@@ -177,6 +193,11 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
             const bool on = after.x < 0;
             const float q = CB == 0 ? 1.0f : on ? p[gb] * (CB & 2 ? CLEAR : CLEAR_WAITING) : p[gb];
             const float x = on ? -1 - after.x : after.x;
+            if (ANSWERS) {
+                a[m * NB_MOST + j] = after.y;
+                b[m * NB_MOST + j] = x;
+                continue;
+            }
             if (HELD ? gb == said >> 5 : x - after.y < bad.x - bad.y) {
                 bad = float2(x, after.y);
                 worst_go = gb;
@@ -187,6 +208,10 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
             worst = max(worst, after.y);
             mean = fma(q, after.y, mean);
             if (MIXING) a[m * NB_MOST + j] = after.y;
+        }
+        if (ANSWERS) {
+            gas[m++] = ga;
+            continue;
         }
         get[m] = all > 0 ? sum / all : 0;
         lose[m] = all > 0 ? mean / all : 0;
@@ -202,6 +227,50 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         m++;
     }
     if (answer == 5) v = both.xy / both.z;
+    // (ANSWERS: how much more than on average the best move of each leaves it)
+    float ours_more = 0, theirs_more = 0;
+    if (ANSWERS) {
+        const float slope = float(which.pad[1] >> 8) * 0x1p-32f;
+        float ps[NA_MOST], qs[NB_MOST], us[NA_MOST], ts[NB_MOST];
+        const uint rounds = which.pad[0] >> 8;
+        uint worst = 0;
+        for (uint round = 0; round <= rounds; round++) {
+            // (the odds by what each move left against the odds of the round before)
+            const float up = most, down = top;
+            float all = 0;
+            for (uint i = 0; i < m; i++) all += ps[i] = (CA == 0 ? 1.0f : own[gas[i]]) * (round == 0 ? 1.0f : exp(slope * (us[i] - up)));
+            for (uint i = 0; i < m; i++) ps[i] /= all;
+            all = 0;
+            for (uint j = 0; j < n; j++) all += qs[j] = (CB == 0 ? 1.0f : p[gbs[j]]) * (round == 0 ? 1.0f : exp(slope * (ts[j] - down)));
+            for (uint j = 0; j < n; j++) qs[j] /= all;
+            for (uint j = 0; j < n; j++) ts[j] = 0;
+            most = top = -INFINITY;
+            v = 0;
+            for (uint i = 0; i < m; i++) {
+                float2 row = 0;
+                for (uint j = 0; j < n; j++) {
+                    const float2 is = float2(b[i * NB_MOST + j], a[i * NB_MOST + j]);
+                    row += qs[j] * is;
+                    ts[j] = fma(ps[i], is.y - is.x, ts[j]);
+                }
+                v += ps[i] * row;
+                us[i] = row.x - row.y;
+                if (us[i] > most) {
+                    most = us[i];
+                    best = i;
+                }
+            }
+            for (uint j = 0; j < n; j++) {
+                if (ts[j] > top) {
+                    top = ts[j];
+                    worst = j;
+                }
+            }
+        }
+        ours_more = most - (v.x - v.y);
+        theirs_more = top - (v.y - v.x);
+        answered = gbs[worst];
+    }
     uint go = gas[best];
     // (what is left of the game: what we get by each pair of moves less what they get)
     if (MIXING && m > 1 && n > 1) {
@@ -257,34 +326,52 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     const float2 our_shots = float2(shots[(place * PLACES + r.b) * WAITS + r.w % WAITS]), their_shots = float2(shots[((PLACES + r.b) * PLACES + place) * WAITS + r.w / WAITS]);
     const float s = our_shots.x * (which.pad[1] & 1 ? 18.0f : 12.0f) * SHOT, z = their_shots.x * (which.pad[1] & 2 ? 18.0f : 12.0f) * SHOT;
     // (`Which::kind` and `from`: both numbers at a place like any other; 4: what a setup brings is not counted)
+#ifdef BY_CLASS
+    constant float* c = CLASS[uint(our_shots.y)];
+    constant float* d = CLASS[KINDS + uint(their_shots.y)];
+    const float keep = 1 - c[6] - d[6];
+    const bool bare = which.pad[1] & 4;
+    const float2 up = float2(which.pad[1] & 1 ? 1.5f : 1.0f, which.pad[1] & 2 ? 1.5f : 1.0f), ready = float2(c[1], d[1]);
+    const float2 waiting = float2(c[0], d[0]);
+    const float2 usual = mix(float2(as_type<float>(which.kind), as_type<float>(which.from)), v * keep + float2(s, z), HERE);
+    const float2 paid = played_at(c, d, float2(g, l), usual, bare, up);
+    const float2 on = (v * keep + float2(s, z)) * (1 - waiting.x - waiting.y) + waiting.x * ((bare ? 0 : up * float2(c[2], c[3])) + AFTER[0] * usual)
+                      + waiting.y * ((bare ? 0 : up * float2(d[3], d[2])) + AFTER[1].yx * usual);
+#else
+    const float keep = 1;
+    const float2 ready = float2(OURS_READY, THEIRS_READY);
     const float2 usual = mix(float2(as_type<float>(which.kind), as_type<float>(which.from)), v + float2(s, z), HERE);
     const float2 paid = played(float2(g, l), usual, which.pad[1] & 4);
     const float2 waiting = float2(our_shots.y, their_shots.y);
     const float2 on = (v + float2(s, z)) * (1 - waiting.x - waiting.y) + waiting.x * played(float2(OTHER_NET.x * (which.pad[1] & 1 ? 1.5f : 1.0f), 0), usual, which.pad[1] & 4)
                       + waiting.y * played(float2(0, OTHER_NET.y * (which.pad[1] & 2 ? 1.5f : 1.0f)), usual, which.pad[1] & 4);
+#endif
     if (HELD) {
         const uint first = went[r.at];
         const bool start = first == START_IT;
-        v = start || first == ENDS_IT ? mix(on, paid, start ? OURS_READY : THEIRS_READY) : on;
+        v = start || first == ENDS_IT ? mix(on, paid, start ? ready.x : ready.y) : on;
         now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
         return;
     }
     // (the gun, push and frost beside setups count only where none is started)
+    // (`rest`: what is left of the best move's worth when a setup may be on only because a weapon waits)
+    const float rest = FADE * keep * (1 - waiting.x - waiting.y);
     bool start = false, ends = false;
     if (g > 0 && l > 0) {
         start = true;
     } else if (l > 0) {
-        ends = answer == 5 || paid.y - paid.x >= (answer >= 3 ? on.y - on.x : on.y);
+        ends = answer == 5 || paid.y - paid.x >= (answer >= 3 ? on.y - on.x + theirs_more * rest : on.y);
     } else if (g > 0) {
-        start = answer == 5 || paid.x - paid.y >= on.x - on.y;
+        start = answer == 5 || paid.x - paid.y >= on.x - on.y + ours_more * rest;
     }
     // (it is there with every weapon ready: this often it really is, else the turn goes on as any other)
-    v = start || ends ? mix(on, paid, start ? OURS_READY : THEIRS_READY) : on;
+    v = start || ends ? mix(on, paid, start ? ready.x : ready.y) : on;
     now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
     went[r.at] = start ? START_IT : ends ? ENDS_IT : go;
     if (!MIXING) reply[r.at] = go | answered << 5;
 }
-#define PASS(name, m, n, x, y) template [[host_name(name)]] [[kernel]] decltype(pass<m, n, x, y>) pass<m, n, x, y>
+#define PASS(name, m, n, x, y) template [[host_name(name)]] [[kernel]] decltype(pass<m, n, x, y, false>) pass<m, n, x, y, false>
+#define ANSWER(name, m, n) template [[host_name(name)]] [[kernel]] decltype(pass<m, n, false, false, true>) pass<m, n, false, false, true>
 PASS("pass_1_1", 1, 1, false, false);
 PASS("pass_1_9", 1, 9, false, false);
 PASS("pass_1_17", 1, 17, false, false);
@@ -307,4 +394,13 @@ PASS("pass_9_17_held", 9, 17, false, true);
 PASS("pass_17_1_held", 17, 1, false, true);
 PASS("pass_17_9_held", 17, 9, false, true);
 PASS("pass_17_17_held", 17, 17, false, true);
+ANSWER("pass_1_1_answers", 1, 1);
+ANSWER("pass_1_9_answers", 1, 9);
+ANSWER("pass_1_17_answers", 1, 17);
+ANSWER("pass_9_1_answers", 9, 1);
+ANSWER("pass_9_9_answers", 9, 9);
+ANSWER("pass_9_17_answers", 9, 17);
+ANSWER("pass_17_1_answers", 17, 1);
+ANSWER("pass_17_9_answers", 17, 9);
+ANSWER("pass_17_17_answers", 17, 17);
 #endif

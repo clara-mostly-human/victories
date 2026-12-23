@@ -91,8 +91,9 @@ struct Kind {
     back: u32,
     /// one seeker, the other by odds (only with `Form::fine`)
     seek: u32,
-    /// one move of ours for what we get and what they get (`pass`); the second where both mix, the third with the moves held
-    pass: [u32; 3],
+    /// one move of ours for what we get and what they get (`pass`); the second where both mix, the third with the moves held, the fourth
+    /// where both answer each other
+    pass: [u32; 4],
     mix: Option<u32>,
     waits: Vec<u32>,
     /// where their part of the list of open positions begins
@@ -137,15 +138,57 @@ pub struct Paid {
     /// after a setup the game goes on from where they stood: so much of what comes after is what that place is worth without it, the
     /// rest what any place is worth
     pub here: f32,
+    /// all of it by place in place of the numbers above (`rates3 --once`); `MoveGpu::waiting` is given the class of the place then
+    pub classes: Option<&'static Classes>,
+}
+
+/// What a tick brings by the kind of place, ours and theirs, in hp: `Classes::P` and so on. The last kind is where there is nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Classes {
+    pub of: [[[f32; 8]; Classes::KINDS]; 2],
+    /// what a hp more of a setup's net brings, up to `[2]` and over it
+    pub slope: [[f32; 3]; 2],
+    /// what comes after a setup to its owner and to the other, as a share of what is usual
+    pub after: [[f32; 2]; 2],
+}
+impl Classes {
+    pub const KINDS: usize = 71;
+    /// how often a setup begins in a tick because a weapon waits, and how often one that is there with every weapon ready
+    pub const P: usize = 0;
+    pub const READY: usize = 1;
+    /// what the first brings its owner and the other; the second's owner on top of its net, and the other
+    pub const OWN: usize = 2;
+    pub const COST: usize = 3;
+    pub const BASE: usize = 4;
+    pub const READY_COST: usize = 5;
+    /// how much of what is to come a tick without a setup costs, as the one here holds the other after it
+    pub const LOST: usize = 6;
+    /// how many ticks a setup takes until both are free again
+    pub const LONG: usize = 7;
+
+    fn lines(&self, hp: f32) -> String {
+        let rows: Vec<String> = self.of.iter().flatten().map(|r| format!("{{{}}}", r.iter().enumerate().map(|(i, x)| format!("{:?}f", if (2..6).contains(&i) { x * hp } else { *x })).collect::<Vec<_>>().join(","))).collect();
+        let two = |v: &[f32]| v.iter().map(|x| format!("{x:?}f")).collect::<Vec<_>>().join(",");
+        format!("#define BY_CLASS\n#define KINDS {}u\nconstant float CLASS[{}][8] = {{{}}};\nconstant float3 SLOPE[2] = {{float3({}), float3({})}};\nconstant float2 AFTER[2] = {{float2({}), float2({})}};\n", Self::KINDS, 2 * Self::KINDS, rows.join(",\n"),
+            two(&[self.slope[0][0], self.slope[0][1], self.slope[0][2] * hp]), two(&[self.slope[1][0], self.slope[1][1], self.slope[1][2] * hp]), two(&self.after[0]), two(&self.after[1]))
+    }
+    fn at(&self, q: usize, c: [f64; 2], i: usize) -> f64 {
+        self.of[q][c[q] as usize][i] as f64
+    }
+    /// what a setup there with every weapon ready brings its owner
+    fn brings(&self, q: usize, c: [f64; 2], net: f64) -> f64 {
+        let s = self.slope[q].map(|x| x as f64);
+        s[0] * net.min(s[2]) + s[1] * (net - s[2]).max(0.0)
+    }
 }
 impl Paid {
     /// from 1,835 setups songbird's opponents started on columns and 5,448 that songbird had on (it does as well with those it
     /// doesn't start)
-    pub const COLUMNS: Paid = Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]], ready: [1.0; 2], other: [0.0; 2], here: 0.0 };
+    pub const COLUMNS: Paid = Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]], ready: [1.0; 2], other: [0.0; 2], here: 0.0, classes: None };
 
     fn lines(&self, hp: f32) -> String {
-        let Paid { ours: o, theirs: t, cost: c, after: [a, b], ready: r, other: w, here } = self;
-        format!("#define OURS_BRING float4({:?}f, {:?}f, {:?}f, {:?}f)\n#define THEIRS_BRING float2({:?}f, {:?}f)\n#define OURS_COST {:?}f\n#define THEIRS_COST {:?}f\n#define OURS_AFTER float2({:?}f, {:?}f)\n#define THEIRS_AFTER float2({:?}f, {:?}f)\n#define OURS_READY {:?}f\n#define THEIRS_READY {:?}f\n#define OTHER_NET float2({:?}f, {:?}f)\n#define HERE {:?}f\n",
+        let Paid { ours: o, theirs: t, cost: c, after: [a, b], ready: r, other: w, here, classes } = self;
+        classes.map_or(String::new(), |c| c.lines(hp)) + &format!("#define OURS_BRING float4({:?}f, {:?}f, {:?}f, {:?}f)\n#define THEIRS_BRING float2({:?}f, {:?}f)\n#define OURS_COST {:?}f\n#define THEIRS_COST {:?}f\n#define OURS_AFTER float2({:?}f, {:?}f)\n#define THEIRS_AFTER float2({:?}f, {:?}f)\n#define OURS_READY {:?}f\n#define THEIRS_READY {:?}f\n#define OTHER_NET float2({:?}f, {:?}f)\n#define HERE {:?}f\n",
             o[0] * hp, o[1], o[2] * hp, o[3], t[0] * hp, t[1], c[0] * hp, c[1] * hp, a[0], a[1], b[0], b[1], r[0], r[1], w[0] * hp, w[1] * hp, here)
     }
 
@@ -160,6 +203,41 @@ impl Paid {
         } else {
             [self.cost[1] as f64 + k(1, 0), theirs + k(1, 1)]
         }
+    }
+
+    /// The same by what `MoveGpu::waiting` holds for both here (`c`), `lit`: who has a power-up.
+    pub fn played_at(&self, c: [f64; 2], net: [f64; 2], mean: [f64; 2], lit: [bool; 2]) -> [f64; 2] {
+        let Some(x) = self.classes else { return self.played(net, mean) };
+        let up = lit.map(|x| if x { 1.5 } else { 1.0 });
+        let q = if net[0] > 0.0 { 0 } else { 1 };
+        let mut v = [0.0; 2];
+        v[q] = up[q] * x.at(q, c, Classes::BASE) + x.brings(q, c, net[q]) + x.after[q][0] as f64 * mean[q];
+        v[1 - q] = if net[1 - q] > 0.0 { up[1 - q] * x.at(1 - q, c, Classes::BASE) + x.brings(1 - q, c, net[1 - q]) + x.after[1 - q][0] as f64 * mean[1 - q] } else { up[1 - q] * x.at(q, c, Classes::READY_COST) + x.after[q][1] as f64 * mean[1 - q] };
+        v
+    }
+    /// Both numbers once a setup of `q` begins that is only on because a weapon waits.
+    pub fn other_at(&self, q: usize, c: [f64; 2], mean: [f64; 2], lit: [bool; 2]) -> [f64; 2] {
+        let up = lit.map(|x| if x { 1.5 } else { 1.0 });
+        let mut v = [0.0; 2];
+        let Some(x) = self.classes else { v[q] = self.other[q] as f64 * up[q]; return self.played(v, mean) };
+        v[q] = up[q] * x.at(q, c, Classes::OWN) + x.after[q][0] as f64 * mean[q];
+        v[1 - q] = up[1 - q] * x.at(q, c, Classes::COST) + x.after[q][1] as f64 * mean[1 - q];
+        v
+    }
+    /// how often such a one begins in a tick, ours and theirs
+    pub fn waits(&self, c: [f64; 2]) -> [f64; 2] {
+        self.classes.map_or(c, |x| [0, 1].map(|q| x.at(q, c, Classes::P)))
+    }
+    pub fn ready_at(&self, q: usize, c: [f64; 2]) -> f64 {
+        self.classes.map_or(self.ready[q] as f64, |x| x.at(q, c, Classes::READY))
+    }
+    /// what a tick without a setup leaves of what is to come
+    pub fn keeps(&self, c: [f64; 2]) -> f64 {
+        self.classes.map_or(1.0, |x| 1.0 - x.at(0, c, Classes::LOST) - x.at(1, c, Classes::LOST))
+    }
+    /// how many ticks a setup takes
+    pub fn long(&self, q: usize, c: [f64; 2]) -> f64 {
+        self.classes.map_or(1.0, |x| x.at(q, c, Classes::LONG))
     }
 }
 impl Default for Form {
@@ -274,7 +352,7 @@ impl<'a> MoveGpu<'a> {
             let mix = if ca > 0 && cb > 0 { Some(kernel(&format!("mix_{}_{}", many(ca), many(cb)), [ca, cb])?) } else { None };
             let n = v.len();
             is.push(([ca, cb], n * homes * places));
-            kinds.push(Kind { back: kernel("back", [ca, cb])?, seek: if form.fine { kernel("seek", [ca, cb])? } else { NONE }, pass: if form.fine { let x = format!("pass_{}_{}", few(ca), few(cb)); [kernel(&x, [ca, cb])?, if mix.is_some() { kernel(&(x.clone() + "_mixing"), [ca, cb])? } else { NONE }, kernel(&format!("pass_{}_{}_held", few(ca), few(cb)), [ca, cb])?] } else { [NONE; 3] }, mix, waits: v, from });
+            kinds.push(Kind { back: kernel("back", [ca, cb])?, seek: if form.fine { kernel("seek", [ca, cb])? } else { NONE }, pass: if form.fine { let x = format!("pass_{}_{}", few(ca), few(cb)); [kernel(&x, [ca, cb])?, if mix.is_some() { kernel(&(x.clone() + "_mixing"), [ca, cb])? } else { NONE }, kernel(&(x.clone() + "_held"), [ca, cb])?, kernel(&(x + "_answers"), [ca, cb])?] } else { [NONE; 4] }, mix, waits: v, from });
             from += if mix.is_some() { (n * homes * places) as u32 } else { 0 };
         }
         let paths = (0..m.tiles.len()).map(|i| std::array::from_fn(|go| {

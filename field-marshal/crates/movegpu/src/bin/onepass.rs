@@ -35,12 +35,31 @@ fn spread(mut v: Vec<f32>) -> String {
 /// How both move, by where they stand; the odds of one with the weapons in them also hang on whether the other's dash is ready.
 struct Habits {
     /// as `MoveGpu::all_habits` has them
-    sets: [Odds; 4],
+    sets: [Moves; 4],
+}
+
+/// `Odds`, each to the power of --flat X.
+struct Moves {
+    tiles: usize,
+    p: Vec<f32>,
+}
+impl Moves {
+    fn new(m: &MoveMap, odds: Odds, flat: f32) -> Moves {
+        let tiles = m.tiles.len();
+        Moves { tiles, p: (0..tiles * 4 * GOS).flat_map(|i| { let v = odds.of(i / GOS / 4, i / GOS % 4, i % GOS); assert_eq!(v.len(), tiles); v.iter().map(|x| if flat == 1.0 { *x } else { x.powf(flat) }).collect::<Vec<f32>>() }).collect() }
+    }
+    fn of(&self, other: usize, can: usize, go: usize) -> &[f32] {
+        &self.p[((other * 4 + can) * GOS + go) * self.tiles..][..self.tiles]
+    }
 }
 
 impl Habits {
-    fn new(by: [[Odds; 2]; 2]) -> Habits {
-        let [[a, b], [c, d]] = by;
+    fn new(m: &MoveMap, by: [[Odds; 2]; 2]) -> Habits {
+        let args: Vec<String> = std::env::args().collect();
+        Habits::as_flat(m, by, args.iter().position(|a| a == "--flat").map_or(1.0, |i| args[i + 1].parse::<f32>().unwrap()))
+    }
+    fn as_flat(m: &MoveMap, by: [[Odds; 2]; 2], flat: f32) -> Habits {
+        let [[a, b], [c, d]] = by.map(|x| x.map(|x| Moves::new(m, x, flat)));
         Habits { sets: [a, b, c, d] }
     }
 
@@ -73,7 +92,7 @@ fn main() {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
         serde_json::from_value(v["weights"][word("--weights").unwrap_or("map, now")].clone()).unwrap()
     });
-    let habits_at = |power: usize| Habits::new([&weights, &own].map(|w| [0, 5].map(|dash| {
+    let odds_at = |power: usize| [&weights, &own].map(|w| [0, 5].map(|dash| {
         let mut s = s;
         let mover = if std::ptr::eq(w, &weights) { 1 } else { 0 };
         // (fighter 0 is the one that moves here)
@@ -81,7 +100,8 @@ fn main() {
         s.fighters[1].power_until = if power >> (1 - mover) & 1 != 0 { s.tick + 50 } else { 0 };
         s.fighters[1].cd_dash = dash;
         Odds::new(facts, &e, &s, 0, w)
-    })));
+    }));
+    let habits_at = |power: usize| Habits::new(&m, odds_at(power));
     // --foresee GAMES --them NAME: only how well these odds foresee the moves NAME made there, and stops
     if let Some(d) = word("--foresee") {
         let real = boards(&e, &m, &pack, d, word("--them").unwrap_or("songbird"));
@@ -108,7 +128,7 @@ fn main() {
         let heals = e.rules.pickups.as_ref().and_then(|p| p.health.as_ref()).map_or(0, |h| h.amount) as f32;
         let gain = [0, 1].map(|i| word("--unit").map_or(heals.min(missing[i] * e.rules.max_hp as f32), |x| x.parse().unwrap()));
         let what = if has("--health") { victris_engine::map::PadKind::Health } else { victris_engine::map::PadKind::Power };
-        let odds = |there: u32, power: usize| Habits::new([&weights, &own].map(|w| [0, 5].map(|dash| {
+        let odds = |there: u32, power: usize| Habits::new(&m, [&weights, &own].map(|w| [0, 5].map(|dash| {
             let mut s = s;
             let mut pads = e.map.pads.iter().enumerate().filter(|(_, d)| d.kind == what).map(|(i, _)| i);
             (0..2).for_each(|k| { let i = pads.next().unwrap(); if there >> k & 1 != 0 { (s.pads[i].available, s.pads[i].respawn_tick) = (true, 0) } });
@@ -123,6 +143,17 @@ fn main() {
         })));
         let three: Vec<f32> = std::fs::read(word("--three").unwrap()).unwrap().chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
         pads(&e, &m, &pack, what, gain, &missing, odds, &three, &real, &args[i + 1], &args[i + 2], match word("--share").unwrap_or("0.35") { "habit" => Answer::Habit, x => Answer::SeesFor(x.parse().unwrap()) }, read_paid(word("--paid")));
+        return;
+    }
+    // --table FILE (a block, 1/512 hp): how well it goes with the real moves by the first of --forms, and how well its odds foresee
+    // them; and stops
+    if let Some(f) = word("--table") {
+        let answer = match word("--forms").unwrap() { "habit" => Answer::Habit, x => { let v: Vec<&str> = x.split(':').collect(); Answer::Answers(v[1].parse().unwrap(), v[2].parse().unwrap()) } };
+        let (now, real) = (from_block(&m, &std::fs::read(f).unwrap()), boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")));
+        let of = |a: u16, b: u16, wa: usize, wb: usize| { let (h, by) = m.home_of(a); now[((wa * m.n_waits() + wb) * m.homes.len() + m.homes.binary_search(&h).unwrap()) * m.tiles.len() + m.place(m.image(b, by))] };
+        let ready: i32 = word("--ready").map_or(0, |x| x.parse().unwrap());
+        on_boards(&real, 0, ready, |a, b, wa, wb| { let x = of(a, b, wa, wb); [get(x[0]) / PER_HP, x[1] / PER_HP] });
+        answered_well(&m, &pack, &habits_at(0), &Habits::as_flat(&m, odds_at(0), 1.0), &real, ready, answer, of);
         return;
     }
     let mut odds = habits_at(0);
@@ -186,6 +217,8 @@ fn main() {
         "mixes" => Answer::Mixes,
         "odds" => Answer::Odds,
         "habit" => Answer::Habit,
+        // (answers:0.15:2: so much a hp, so many rounds; with --flat 0.6)
+        x if x.starts_with("answers") => { let v: Vec<&str> = x.split(':').collect(); Answer::Answers(v[1].parse().unwrap(), v[2].parse().unwrap()) }
         x if x.starts_with("seesfor") => Answer::SeesFor(share(x)),
         x if x.starts_with("mixesfor") => Answer::MixesFor(share(x)),
         _ => panic!("{x}?"),
@@ -235,8 +268,9 @@ fn main() {
                 // both can jump for ever otherwise)
                 let was = std::mem::replace(&mut after, later(now));
                 let moved = (after[0] - was[0]).abs().max((after[1] - was[1]).abs()) / PER_HP;
-                let rests = !held && moved <= least && large[2] <= least && answer != Answer::Habit;
-                let done = moved <= least && (held || answer == Answer::Habit) && large.iter().all(|x| *x <= least);
+                // (a handful whose difference still goes to and fro by a few hundredths of a hp are held too)
+                let rests = !held && moved <= least && (large[2] <= least || ticks >= 400 && many[2] < 100) && !answer.by_odds();
+                let done = moved <= least && (held || answer.by_odds()) && large.iter().all(|x| *x <= least);
                 if ticks % 40 == 0 || done || rests {
                     println!("  {ticks} ticks: the last one changed what we get by {:.3} hp at most (by more than {least} in {}), what they get by {:.3} ({}), the difference by {:.3} ({})", large[0], many[0], large[1], many[1], large[2], many[2]);
                 }
@@ -246,7 +280,7 @@ fn main() {
                 }
             }
             let now = g.both()[0];
-            if let (Some(_), Answer::SeesFor(_) | Answer::Habit) = (word("--out"), answer) {
+            if let (Some(_), Answer::SeesFor(_) | Answer::Habit | Answer::Answers(..)) = (word("--out"), answer) {
                 let [now, then] = g.both();
                 println!("  what comes after a setup counts {} and {}", after[0] / PER_HP, after[1] / PER_HP);
                 once_more(&m, &pack, &odds, &hits_by, now, then, g.best_goes(), g.answers(), power, 15, answer, after);
@@ -314,7 +348,7 @@ fn main() {
                 continue;
             }
             // power-ups that run out: from the table for nobody back, one tick at a time, for us and for them; a block every tenth tick
-            if let (0, Some(to), Some(share)) = (power, word("--running"), match answer { Answer::SeesFor(x) => Some(x), Answer::Habit => Some(0.0), _ => None }) {
+            if let (0, Some(to), Some(share)) = (power, word("--running"), match answer { Answer::SeesFor(x) => Some(x), Answer::Habit | Answer::Answers(..) => Some(0.0), _ => None }) {
                 let nobody = now.to_vec();
                 for whose in [1, 2] {
                     odds = habits_at(whose);
@@ -472,7 +506,8 @@ fn once_more(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usi
 /// place of the tables, standing still for a tick that is over before it begins (`usize::MAX`) included.
 fn once_more_by(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, usize, usize) -> f32 + Sync), now: &[[f32; 2]], then: &[[f32; 2]], went: &[u8], said: &[u16], power: usize, runs: i32, answer: Answer, after: [f32; 2], turn: impl Fn([u16; 2], [u16; 2], [usize; 2], usize, bool) -> Option<[f32; 2]> + Sync) {
     let (t, on) = (Instant::now(), after.map(|x| x as f64));
-    let (e, habit) = match answer { Answer::SeesFor(x) => (x as f64, false), Answer::Habit => (0.0, true), _ => panic!("no check for {answer:?}") };
+    let (e, habit) = match answer { Answer::SeesFor(x) => (x as f64, false), Answer::Habit | Answer::Answers(..) => (0.0, true), _ => panic!("no check for {answer:?}") };
+    let answers = match answer { Answer::Answers(_, n) => Some((answer.slope(PER_HP), n)), _ => None };
     let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
     let place = |a: u16, b: u16, wa: usize, wb: usize| {
         let (h, by) = m.home_of(a);
@@ -501,7 +536,21 @@ fn once_more_by(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, 
                         continue;
                     }
                     let chances: Vec<f64> = theirs.iter().map(|(y, _)| if cans[wb] == 0 { 1.0 } else { odds.them(cans[wa], from, cans[wb], *y)[i] as f64 }).collect();
-                    let each: Vec<[f64; 2]> = ours.iter().map(|(x, wa2)| {
+                    let mut more = [0.0; 2];
+                    let mut answered = None;
+                    if let Some((slope, rounds)) = answers {
+                        let after: Vec<Vec<[f64; 2]>> = ours.iter().map(|(x, wa2)| theirs.iter().map(|(y, wb2)| {
+                            let (a2, b2) = m.after(a, b, *x, *y);
+                            let to = place(a2, b2, *wa2, *wb2);
+                            let [g, l] = turn([a, b], [a2, b2], [*x, *y], to, false).unwrap_or(then[to]);
+                            [get(g) as f64, l as f64]
+                        }).collect()).collect();
+                        let ps: Vec<f64> = ours.iter().map(|(x, _)| if cans[wa] == 0 { 1.0 } else { odds.us(cans[wb], i, cans[wa], *x)[from] as f64 }).collect();
+                        let x = answering(&after, &ps, &chances, slope, rounds);
+                        more = x.more;
+                        answered = Some(x);
+                    }
+                    let each: Vec<[f64; 2]> = if let Some(x) = &answered { x.each.clone() } else { ours.iter().map(|(x, wa2)| {
                         let after: Vec<(f64, f64, f64)> = theirs.iter().zip(&chances).map(|((y, wb2), p)| {
                             let (a2, b2) = m.after(a, b, *x, *y);
                             let to = place(a2, b2, *wa2, *wb2);
@@ -511,9 +560,9 @@ fn once_more_by(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, 
                         let all: f64 = after.iter().map(|x| x.0).sum();
                         let bad = after.iter().fold(None::<&(f64, f64, f64)>, |x, y| if x.is_none_or(|x| y.1 - y.2 < x.1 - x.2) { Some(y) } else { x }).unwrap();
                         [(1.0 - e) * after.iter().map(|x| x.0 * x.1).sum::<f64>() / all + e * bad.1, (1.0 - e) * after.iter().map(|x| x.0 * x.2).sum::<f64>() / all + e * bad.2]
-                    }).collect();
+                    }).collect() };
                     let best = (0..each.len()).fold(0, |x, y| if each[y][0] - each[y][1] > each[x][0] - each[x][1] { y } else { x });
-                    let [gc, lc] = if habit {
+                    let [gc, lc] = if let Some(x) = &answered { x.mean.map(|x| 0.98 * x) } else if habit {
                         let ps: Vec<f64> = ours.iter().map(|(x, _)| if cans[wa] == 0 { 1.0 } else { odds.us(cans[wb], i, cans[wa], *x)[from] as f64 }).collect();
                         let all: f64 = ps.iter().sum();
                         [0, 1].map(|z| 0.98 * ps.iter().zip(&each).map(|(p, v)| p * v[z]).sum::<f64>() / all)
@@ -524,21 +573,27 @@ fn once_more_by(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, 
                     let v = [gc + (hits(0, from, i, wb) * damage[0] * PER_HP) as f64, lc + (hits(1, i, from, wa) * damage[1] * PER_HP) as f64];
                     let one = PER_HP as f64;
                     let here = PAID.get().unwrap().here as f64;
+                    let c = WAITING.get().map_or([0.0; 2], |c| [c[(from * n + i) * w + wb], c[((n + i) * n + from) * w + wa]].map(|x| x as f64));
+                    let lit = [power & 1 != 0, power & 2 != 0];
+                    let keep = PAID.get().unwrap().keeps(c);
+                    let v = [v[0] - gc * (1.0 - keep), v[1] - lc * (1.0 - keep)];
+                    more = more.map(|x| x * keep);
                     let on = [0, 1].map(|z| on[z] + here * (v[z] - on[z]));
-                    let v = WAITING.get().map_or(v, |c| {
+                    let v = WAITING.get().map_or(v, |_| {
                         let paid = PAID.get().unwrap();
-                        let p = [c[(from * n + i) * w + wb], c[((n + i) * n + from) * w + wa]].map(|x| x as f64);
-                        let after = |q: usize| { let mut net = [0.0; 2]; net[q] = paid.other[q] as f64 * if power & (q + 1) != 0 { 1.5 } else { 1.0 }; paid.played(net, on.map(|x| x / one)) };
-                        let (x, y) = (after(0), after(1));
+                        let p = paid.waits(c);
+                        more = more.map(|x| x * (1.0 - p[0] - p[1]));
+                        let [x, y] = [0, 1].map(|q| paid.other_at(q, c, on.map(|x| x / one), lit));
                         [0, 1].map(|z| v[z] * (1.0 - p[0] - p[1]) + (p[0] * x[z] + p[1] * y[z]) * one)
                     });
-                    let paid = PAID.get().unwrap().played([mine / one, his / one], on.map(|x| x / one)).map(|x| x * one);
-                    let better = paid[0] - paid[1] >= v[0] - v[1];
-                    let ready = PAID.get().unwrap().ready;
-                    let some = |q: usize| [0, 1].map(|z| v[z] + ready[q] as f64 * (paid[z] - v[z]));
+                    let paid = PAID.get().unwrap().played_at(c, [mine / one, his / one], on.map(|x| x / one), lit).map(|x| x * one);
+                    let habit = habit && answers.is_none();
+                    let better = paid[0] - paid[1] >= v[0] - v[1] + 0.98 * more[0];
+                    let ready = [0, 1].map(|q| PAID.get().unwrap().ready_at(q, c));
+                    let some = |q: usize| [0, 1].map(|z| v[z] + ready[q] * (paid[z] - v[z]));
                     let (v, start) = match (mine > 0.0, his > 0.0) {
                         (true, true) => (some(0), true),
-                        (false, true) if habit || paid[1] - paid[0] >= v[1] - v[0] => (some(1), false),
+                        (false, true) if habit || paid[1] - paid[0] >= v[1] - v[0] + 0.98 * more[1] => (some(1), false),
                         (true, false) if habit || better => (some(0), true),
                         _ => (v, false),
                     };
@@ -561,6 +616,34 @@ fn once_more_by(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, 
     let most = |k: usize| parts.iter().map(|p| p.1[k]).fold(0.0, f64::max);
     println!("  on the cores ({:.1?}), of {} entries off by more than 0.01 hp: what we get {} (at most {:.4}), what they get {} ({:.4}), the difference {} ({:.4}); another move in {}",
         t.elapsed(), homes * w * w * n, sum(0), most(0), sum(1), most(1), sum(2), most(2), parts.iter().map(|p| p.2).sum::<u64>());
+}
+
+/// `Answer::Answers` for one position: what each pair of moves leads to (ours, theirs), how likely each is to begin with.
+struct Answered {
+    /// for each move of ours what we get and what they get against their last odds; the same over all of them
+    each: Vec<[f64; 2]>,
+    mean: [f64; 2],
+    /// how much more than that the best move leaves us, and theirs them
+    more: [f64; 2],
+    odds: [Vec<f64>; 2],
+}
+fn answering(after: &[Vec<[f64; 2]>], ps: &[f64], qs: &[f64], slope: f64, rounds: u32) -> Answered {
+    let one = |v: Vec<f64>| { let all: f64 = v.iter().sum(); v.into_iter().map(|x| x / all).collect::<Vec<f64>>() };
+    let left = |p: &[f64], q: &[f64]| -> [Vec<f64>; 2] {
+        [after.iter().map(|row| row.iter().zip(q).map(|(v, q)| q * (v[0] - v[1])).sum()).collect(),
+         (0..q.len()).map(|j| after.iter().zip(p).map(|(row, p)| p * (row[j][1] - row[j][0])).sum()).collect()]
+    };
+    let (mut p, mut q) = (one(ps.to_vec()), one(qs.to_vec()));
+    for _ in 0..rounds {
+        let [u, t] = left(&p, &q);
+        let next = |habit: &[f64], v: &[f64]| { let top = v.iter().copied().fold(f64::MIN, f64::max); one(habit.iter().zip(v).map(|(h, v)| h * (slope * (v - top)).exp()).collect()) };
+        (p, q) = (next(ps, &u), next(qs, &t));
+    }
+    let [u, t] = left(&p, &q);
+    let each: Vec<[f64; 2]> = after.iter().map(|row| [0, 1].map(|z| row.iter().zip(&q).map(|(v, q)| q * v[z]).sum())).collect();
+    let mean = [0, 1].map(|z| each.iter().zip(&p).map(|(v, p)| p * v[z]).sum::<f64>());
+    let top = |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max);
+    Answered { more: [top(&u) - mean[0] + mean[1], top(&t) - mean[1] + mean[0]], each, mean, odds: [p, q] }
 }
 
 /// A turn of theirs: the game it is from, for each of their moves how likely it is by habit, what is left for us less what is
@@ -701,15 +784,14 @@ fn roll(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, u
         let (p, q) = (m.place(a), m.place(c));
         let net = nets(a, c, wa, wc);
         let v = WAITING.get().unwrap();
-        let wait = [v[(p * n + q) * w + wc], v[((n + q) * n + p) * w + wa]].map(|x| x as f64);
+        let c = [v[(p * n + q) * w + wc], v[((n + q) * n + p) * w + wa]].map(|x| x as f64);
+        let wait = paid.waits(c);
         let first = if net[0] > 0.0 { 0 } else { 1 };
-        let on = if net[0].max(net[1]) > 0.0 { paid.ready[first] as f64 } else { 0.0 };
-        let hp = paid.played(net, [0.0; 2]);
+        let on = if net[0].max(net[1]) > 0.0 { paid.ready_at(first, c) } else { 0.0 };
+        let hp = paid.played_at(c, net, [0.0; 2], [false; 2]);
         (0..2).for_each(|z| s[2 + z] = on * hp[z]);
         for z in 0..2 {
-            let mut net = [0.0; 2];
-            net[z] = paid.other[z] as f64;
-            let hp = paid.played(net, [0.0; 2]);
+            let hp = paid.other_at(z, c, [0.0; 2], [false; 2]);
             (0..2).for_each(|y| s[4 + y] += (1.0 - on) * wait[z] * hp[y]);
         }
         let none = (1.0 - on) * (1.0 - wait[0] - wait[1]).max(0.0);
@@ -718,9 +800,11 @@ fn roll(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, u
         s
     };
     let slot: Vec<usize> = (0..SOON.len()).filter(|z| SOON[*z] <= ahead).collect();
+    // (--from TICK: only boards from then on: at first every weapon is ready)
+    let from_tick = { let v: Vec<String> = std::env::args().collect(); v.iter().position(|a| a == "--from").map_or(0, |i| v[i + 1].parse().unwrap()) };
     for far in 0..3 {
         for (from, to) in [(0, 0), (1, 3), (4, 6), (7, 9), (10, 12)] {
-            let of: Vec<&Board> = real.iter().filter(|b| b.power == 0 && b.songbird && !b.inside && b.tiles[0] != b.tiles[1] && b.hp[0].min(b.hp[1]) >= 70.0 && near(chebyshev(m.tile(b.tiles[0]), m.tile(b.tiles[1]))) == far && (from..=to).contains(&(m.waits[b.waits[0]].dash as i32))).collect();
+            let of: Vec<&Board> = real.iter().filter(|b| b.when.0 as usize >= from_tick && b.power == 0 && b.songbird && !b.inside && b.tiles[0] != b.tiles[1] && b.hp[0].min(b.hp[1]) >= 70.0 && near(chebyshev(m.tile(b.tiles[0]), m.tile(b.tiles[1]))) == far && (from..=to).contains(&(m.waits[b.waits[0]].dash as i32))).collect();
             let times = (60_000 / of.len().max(1)).clamp(1, 400);
             // singles, ready setups, waiting setups (hp to us, to them), their number, then the places after each of `SOON`
             let sums = parallel(of.len(), |i| {
@@ -730,23 +814,27 @@ fn roll(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, u
                 for _ in 0..times {
                     let ([mut a, mut b], [mut wa, mut wb]) = (of[i].tiles, of[i].waits);
                     let mut gone = false;
-                    for t in 0..ahead {
+                    let mut t = 0;
+                    while t < ahead {
                         let by = 0.98f64.powi(t as i32);
                         let (p, q) = (m.place(a), m.place(b));
                         let net = nets(a, b, wa, wb);
                         let c = WAITING.get().unwrap();
-                        let wait = [c[(p * n + q) * w + wb], c[((n + q) * n + p) * w + wa]].map(|x| x as f64);
+                        let c = [c[(p * n + q) * w + wb], c[((n + q) * n + p) * w + wa]].map(|x| x as f64);
+                        let wait = paid.waits(c);
                         let first = if net[0] > 0.0 { 0 } else { 1 };
-                        let (mut hp, mut kind) = ([0.0; 2], 0);
-                        if net[0].max(net[1]) > 0.0 && any() < paid.ready[first] as f64 {
-                            (hp, kind) = (paid.played(net, [0.0; 2]), 1);
+                        let (mut hp, mut kind, mut whose) = ([0.0; 2], 0, first);
+                        if net[0].max(net[1]) > 0.0 && any() < paid.ready_at(first, c) {
+                            (hp, kind) = (paid.played_at(c, net, [0.0; 2], [false; 2]), 1);
                         } else {
                             let x = any();
-                            for q in 0..2 { if (if q == 0 { 0.0..wait[0] } else { wait[0]..wait[0] + wait[1] }).contains(&x) { let mut net = [0.0; 2]; net[q] = paid.other[q] as f64; (hp, kind) = (paid.played(net, [0.0; 2]), 2) } }
+                            for q in 0..2 { if (if q == 0 { 0.0..wait[0] } else { wait[0]..wait[0] + wait[1] }).contains(&x) { (hp, kind, whose) = (paid.other_at(q, c, [0.0; 2], [false; 2]), 2, q) } }
                         }
                         if kind == 0 { hp = [2.0 * hits(0, p, q, wb) as f64, 2.0 * hits(1, q, p, wa) as f64] }
                         (0..2).for_each(|z| s[2 * kind + z] += by * hp[z]);
                         s[6 + kind] += 1.0;
+                        // (a setup takes some ticks, and so does a tick after which one holds the other: 6 on average)
+                        t += if kind > 0 { (paid.long(whose, c) + any()) as usize } else if any() < (1.0 - paid.keeps(c)) / 0.114 { 7 } else { 1 };
                         if kind > 0 && any() > paid.here as f64 {
                             let x = typical[(any() * typical.len() as f64) as usize];
                             ((a, b), (wa, wb)) = (x.tiles.into(), x.waits.into());
@@ -767,7 +855,7 @@ fn roll(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, u
                             if a2 != b2 && nets(a2, b2, wa2, to)[0] > 0.0 { habit * clears()[(cans[wb] & 2 == 0) as usize] as f64 } else { habit }
                         }, &mut any);
                         ((a, b), (wa, wb)) = (m.after(a, b, x, y), (wa2, wb2));
-                        if let Some(z) = SOON.iter().position(|x| *x == t + 1).filter(|_| !gone) { at[z][0] += 1.0; at[z][1 + near(chebyshev(m.tile(a), m.tile(b))).min(2)] += 1.0 }
+                        if let Some(z) = SOON.iter().position(|x| *x == t).filter(|_| !gone) { at[z][0] += 1.0; at[z][1 + near(chebyshev(m.tile(a), m.tile(b))).min(2)] += 1.0 }
                     }
                 }
                 (s, at)
@@ -777,6 +865,31 @@ fn roll(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, u
             let really = |q: usize| { let z = SOON.iter().position(|x| *x == ahead).unwrap(); let v: Vec<f64> = of.iter().filter_map(|b| b.soon[z].map(|t| t.took[q] as f64)).collect(); v.iter().sum::<f64>() / v.len().max(1) as f64 };
             println!("{} apart, our dash {from} to {to}: {} boards; off us by the rule {:.2} (single shots {:.2}, setups ready {:.2}, waiting {:.2}), really {:.2}; off songbird {:.2} ({:.2}, {:.2}, {:.2}), really {:.2}; setups begun {:.2} ready, {:.2} waiting",
                 ["1 to 2", "3 to 4", "5 to 7"][far], of.len(), s[1] + s[3] + s[5], s[1], s[3], s[5], really(1), s[0] + s[2] + s[4], s[0], s[2], s[4], really(0), s[7], s[8]);
+            // (the moves in the first tick: by habit and really, where no setup is on)
+            let (mut k, mut said, mut did) = (0.0, [[0f64; 5]; 2], [[0f64; 5]; 2]);
+            for b in of.iter().filter(|b| nets(b.tiles[0], b.tiles[1], b.waits[0], b.waits[1]) == [0.0; 2]) {
+                k += 1.0;
+                let (p, q) = (m.place(b.tiles[0]), m.place(b.tiles[1]));
+                let d = |a: u16, c: u16| chebyshev(m.tile(a), m.tile(c));
+                for z in 0..2 {
+                    let (from, other, x) = (b.tiles[z], b.tiles[1 - z], b.waits[z]);
+                    let v: Vec<(usize, f64, i32)> = (0..GOS).filter(|g| m.may(from, x, *g).is_some()).map(|g| {
+                        let p = if cans[x] == 0 { 1.0 } else if z == 0 { odds.us(cans[b.waits[1]], q, cans[x], g)[p] as f64 } else { odds.them(cans[b.waits[0]], p, cans[x], g)[q] as f64 };
+                        (g, p, d(m.after(from, other, g, 0).0, other) - d(from, other))
+                    }).collect();
+                    let all: f64 = v.iter().map(|x| x.1).sum();
+                    for (g, p, far) in v {
+                        for (to, p) in [(&mut said, p / all), (&mut did, (g == b.made[z]) as u8 as f64)] {
+                            to[z][0] += if g == 0 { p } else { 0.0 };
+                            to[z][1] += if g > 8 { p } else { 0.0 };
+                            to[z][2] += if far > 0 { p } else { 0.0 };
+                            to[z][3] += if far < 0 { p } else { 0.0 };
+                            to[z][4] += p * far as f64;
+                        }
+                    }
+                }
+            }
+            for z in 0..2 { println!("      {} move, {k:.0} boards without a setup, by habit / really: stands {:.3} / {:.3}, dashes {:.3} / {:.3}, away {:.3} / {:.3}, nearer {:.3} / {:.3}, tiles further {:+.3} / {:+.3}", ["our", "their"][z], said[z][0] / k, did[z][0] / k, said[z][1] / k, did[z][1] / k, said[z][2] / k, did[z][2] / k, said[z][3] / k, did[z][3] / k, said[z][4] / k, did[z][4] / k) }
             let way = of.iter().fold([0f64; 9], |mut s, b| {
                 for t in 0..ahead {
                     if let Some(i) = by_tick.get(&(b.game, b.when.1, b.when.0 + t)) {
@@ -800,6 +913,11 @@ fn roll(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usize, u
     }
 }
 
+fn classes_of(v: &serde_json::Value) -> victris_movegpu::Classes {
+    let of: Vec<Vec<Vec<f32>>> = serde_json::from_value(v["of"].clone()).unwrap();
+    victris_movegpu::Classes { of: [0, 1].map(|q| std::array::from_fn(|c| std::array::from_fn(|i| of[q][c][i]))), slope: serde_json::from_value(v["slope"].clone()).unwrap(), after: serde_json::from_value(v["after"].clone()).unwrap() }
+}
+
 fn read_paid(file: Option<&str>) -> Paid {
     *PAID.get_or_init(|| file.map_or(Paid::COLUMNS, |f| {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
@@ -811,13 +929,13 @@ fn read_paid(file: Option<&str>) -> Paid {
             v["paid"]["after"] = serde_json::json!([[1.0, 1.0], [1.0, 1.0]]);
         }
         let get = |k: &str| v["paid"][k].clone();
-        Paid { ours: serde_json::from_value(get("ours")).unwrap(), theirs: serde_json::from_value(get("theirs")).unwrap(), cost: serde_json::from_value(get("cost")).unwrap(), after: serde_json::from_value(get("after")).unwrap(), ready: serde_json::from_value(get("ready")).unwrap_or([1.0; 2]), other: serde_json::from_value(get("other")).unwrap_or([0.0; 2]), here: serde_json::from_value(get("here")).unwrap_or(0.0) }
+        Paid { ours: serde_json::from_value(get("ours")).unwrap(), theirs: serde_json::from_value(get("theirs")).unwrap(), cost: serde_json::from_value(get("cost")).unwrap(), after: serde_json::from_value(get("after")).unwrap(), ready: serde_json::from_value(get("ready")).unwrap_or([1.0; 2]), other: serde_json::from_value(get("other")).unwrap_or([0.0; 2]), here: serde_json::from_value(get("here")).unwrap_or(0.0), classes: (!get("classes").is_null()).then(|| &*Box::leak(Box::new(classes_of(&get("classes"))))) }
     }))
 }
 
 /// Both numbers with power-ups on the board: first with one there (on a map that only knows the left-right mirror), then with both.
 /// Each then goes back 20 ticks: they come in so many. Written as OUT-one-K and OUT-both-K: by position (as `block` has them) what
-/// it adds to the table for nobody, what we get and what they get, i8, 1/5 hp.
+/// it adds to the table for nobody, what we get and what they get, i8, 1/4 hp (one) or 1/2 hp (both).
 #[allow(clippy::too_many_arguments)]
 fn pads(e: &Engine, m: &MoveMap, pack: &Pack, what: victris_engine::map::PadKind, gain: [f32; 2], missing: &[f32], odds_at: impl Fn(u32, usize) -> Habits, three: &[f32], real: &[Board], from: &str, to: &str, answer: Answer, paid: Paid) {
     let (w, n) = (m.n_waits(), m.tiles.len());
@@ -929,9 +1047,14 @@ fn pads(e: &Engine, m: &MoveMap, pack: &Pack, what: victris_engine::map::PadKind
         once_more_by(m, pack, &odds, &hits, now, then, g.best_goes(), g.answers(), 0, 15, answer, after, turn);
         let add = |now: &[[f32; 2]]| -> Vec<[f32; 2]> { now.iter().zip(nobody).map(|(x, y)| { let (x, y) = (plain(*x), plain(*y)); [x[0] - y[0], x[1] - y[1]] }).collect() };
         let homes = m.homes.len();
+        // (in a byte: a quarter of a hp a step for one, a half for both: health is worth up to 32 hp, two of them more)
+        let steps = if both { 2.0 } else { 4.0 };
         let write = |k: usize, add: &[[f32; 2]]| {
+            let over = add.iter().flatten().filter(|x| (*x / PER_HP * steps).abs() > 127.5).count();
+            let most = add.iter().flatten().fold(0f32, |x, y| x.max(y.abs())) / PER_HP;
+            println!("  in the file {} hp a step; the most {most:.2} hp{}", 1.0 / steps, if over > 0 { format!("; {over} numbers don't fit in a byte") } else { String::new() });
             let every = || (0..homes).flat_map(|h| (0..w * w).flat_map(move |x| (0..n).map(move |b| (x * homes + h) * n + b)));
-            let bytes: Vec<u8> = (0..2).flat_map(|z| every().map(move |i| (i, z))).flat_map(|(i, z)| ((add[i][z] / PER_HP * 5.0).round().clamp(-127.0, 127.0) as i8).to_le_bytes()).collect();
+            let bytes: Vec<u8> = (0..2).flat_map(|z| every().map(move |i| (i, z))).flat_map(|(i, z)| ((add[i][z] / PER_HP * steps).round().clamp(-127.0, 127.0) as i8).to_le_bytes()).collect();
             std::fs::write(format!("{to}-{}-{k}.add", if both { "both" } else { "one" }), bytes).unwrap();
         };
         let mut news = add(now);
@@ -1416,6 +1539,108 @@ fn slopes(half: usize, rows: &[(usize, f64, [Option<[f64; 5]>; SOON.len()], f64)
         println!("    {name}: {}", (0..SOON.len()).map(|z| format!("{} ticks {}", SOON[z], slope(&|x| x.2[z].map(|y| y[k])))).collect::<Vec<_>>().join(", "));
     }
     println!("  is what the table likes better really better? half {half}: {} real moves, {spread:.2} hp apart by the table; a hp more in the table is so much more in the game after {}; all that was taken after {}", rows.len(), line.join(", "), slope(&|x| Some(x.3)));
+}
+
+/// `block` the other way round.
+fn from_block(m: &MoveMap, b: &[u8]) -> Vec<[f32; 2]> {
+    let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
+    let k = homes * w * w * n;
+    assert_eq!(b.len(), 5 * k);
+    let mut now = vec![[0.0; 2]; k];
+    for i in 0..k {
+        let (h, x, t) = (i / n / w / w, i / n % (w * w), i % n);
+        let [g, l] = [0, 1].map(|z| u16::from_le_bytes([b[2 * (z * k + i)], b[2 * (z * k + i) + 1]]) as f32);
+        now[(x * homes + h) * n + t] = [if b[4 * k + i] == 255 { -1.0 - g } else { g }, l];
+    }
+    now
+}
+
+/// The real moves against songbird by a table and the odds that go with it: how likely it made each move of both (habit alone, the
+/// answers of 1 to 8 rounds), and whether a move of ours that is worth more by the table was worth more in the games.
+#[allow(clippy::too_many_arguments)]
+fn answered_well(m: &MoveMap, pack: &Pack, flat: &Habits, raw: &Habits, real: &[Board], ready: i32, answer: Answer, of: impl Fn(u16, u16, usize, usize) -> [f32; 2] + Sync) {
+    let open = *m.tiles.iter().find(|t| (0..GOS).all(|g| m.may(**t, 0, g).is_some())).unwrap();
+    let cans: Vec<usize> = (0..m.n_waits()).map(|x| m.may(open, x, 1).is_some() as usize + 2 * m.may(open, x, 9).is_some() as usize).collect();
+    let boards: Vec<&Board> = real.iter().filter(|b| b.power == 0 && b.tiles[0] != b.tiles[1] && b.songbird && b.ready <= ready && !b.inside && b.hp[0].min(b.hp[1]) >= 60.0).collect();
+    const ROUNDS: [u32; 5] = [0, 1, 2, 3, 8];
+    const FLATS: [f64; 5] = [0.4, 0.6, 0.8, 1.0, 1.2];
+    const SLOPES: [f64; 6] = [0.0, 0.05, 0.1, 0.15, 0.2, 0.3];
+    // for each board: what the move we made is worth more than ours by habit, that; and by whose move how unlikely it was: by habit,
+    // even odds, then for `ROUNDS`; whether a setup is near
+    let rows = parallel(boards.len(), |i| {
+        let b = boards[i];
+        let ([a, t], [wa, wb]) = (b.tiles, b.waits);
+        let (from, to) = (m.place(a), m.place(t));
+        let ours: Vec<(usize, usize)> = (0..GOS).filter_map(|x| Some((x, m.may(a, wa, x)?))).collect();
+        let theirs: Vec<(usize, usize)> = (0..GOS).filter_map(|x| Some((x, m.may(t, wb, x)?))).collect();
+        let (x, y) = (ours.iter().position(|x| x.0 == b.made[0])?, theirs.iter().position(|x| x.0 == b.made[1])?);
+        let by = |h: &Habits| [ours.iter().map(|x| if cans[wa] == 0 { 1.0 } else { h.us(cans[wb], to, cans[wa], x.0)[from] as f64 }).collect::<Vec<f64>>(), theirs.iter().map(|x| if cans[wb] == 0 { 1.0 } else { h.them(cans[wa], from, cans[wb], x.0)[to] as f64 }).collect::<Vec<f64>>()];
+        let ([ps, qs], [pr, qr]) = (by(flat), by(raw));
+        let mut sure = vec![vec![1.0; theirs.len()]; ours.len()];
+        let after: Vec<Vec<[f64; 2]>> = ours.iter().enumerate().map(|(i, (x, wa2))| theirs.iter().enumerate().map(|(j, (y, wb2))| {
+            let (a2, b2) = m.after(a, t, *x, *y);
+            let [g, l] = of(a2, b2, *wa2, *wb2);
+            if g < 0.0 { sure[i][j] = clears()[(cans[wb] & 2 == 0) as usize] as f64 }
+            [(get(g) / PER_HP) as f64, (l / PER_HP) as f64]
+        }).collect()).collect();
+        let slope = answer.slope(PER_HP) * PER_HP as f64;
+        let worth: Vec<f64> = match answer {
+            Answer::Answers(_, n) => answering(&after, &ps, &qs, slope, n).each.iter().map(|v| 0.98 * (v[0] - v[1])).collect(),
+            _ => after.iter().zip(&sure).map(|(row, s)| { let q: Vec<f64> = qs.iter().zip(s).map(|(q, s)| q * s).collect(); 0.98 * row.iter().zip(&q).map(|(v, q)| q * (v[0] - v[1])).sum::<f64>() / q.iter().sum::<f64>() }).collect(),
+        };
+        let plain = worth.iter().zip(&pr).map(|(v, p)| v * p).sum::<f64>() / pr.iter().sum::<f64>();
+        let came = std::array::from_fn(|z| b.soon[z].map(|x| {
+            let end = x.at.filter(|x| x.0[0] != x.0[1]).map_or([0.0; 2], |(t, w)| { let [g, l] = of(t[0], t[1], w[0], w[1]); [get(g), l].map(|x| (x / PER_HP) as f64 * 0.98f64.powi(b.ticks[z] as i32)) });
+            let took = x.took.map(|x| x as f64);
+            [took[0] - took[1] + end[0] - end[1] - plain, took[0], took[1], end[0], end[1]]
+        }));
+        let mut miss = [[f64::NAN; 2 + ROUNDS.len()]; 2];
+        for (z, (h, k)) in [(&pr, x), (&qr, y)].into_iter().enumerate() {
+            if h.len() > 1 { (miss[z][0], miss[z][1]) = (-(h[k] / h.iter().sum::<f64>()).ln(), (h.len() as f64).ln()) }
+        }
+        if slope > 0.0 {
+            for (r, n) in ROUNDS.iter().enumerate() {
+                let [p, q] = answering(&after, &ps, &qs, slope, *n).odds;
+                for (z, (h, k)) in [(&p, x), (&q, y)].into_iter().enumerate() { if h.len() > 1 { miss[z][2 + r] = -h[k].ln() } }
+            }
+        }
+        // (songbird's moves by other powers and slopes, two rounds)
+        let mut grid = [[f64::NAN; SLOPES.len()]; FLATS.len()];
+        let mut stake = 0.0;
+        if qr.len() > 1 {
+            for (i, f) in FLATS.iter().enumerate() {
+                let [ps, qs] = [&pr, &qr].map(|h| h.iter().map(|x| x.powf(*f)).collect::<Vec<f64>>());
+                for (j, s) in SLOPES.iter().enumerate() { grid[i][j] = -answering(&after, &ps, &qs, *s, 2).odds[1][y].ln() }
+            }
+            // (how far apart its moves are, by our habit and its own)
+            let all: f64 = pr.iter().sum();
+            let left: Vec<f64> = (0..qr.len()).map(|j| after.iter().zip(&pr).map(|(row, p)| p * (row[j][1] - row[j][0])).sum::<f64>() / all).collect();
+            let every: f64 = qr.iter().sum();
+            let mean = left.iter().zip(&qr).map(|(v, q)| q * v).sum::<f64>() / every;
+            stake = (left.iter().zip(&qr).map(|(v, q)| q * (v - mean).powi(2)).sum::<f64>() / every).sqrt();
+        }
+        let set = { let ask = asks(m, b.arms.map(|a| Arms { waits: [0; 3], ..a }), wa, wb); [pack.best(a as usize, t as usize, ask[0]), pack.best(t as usize, a as usize, ask[1])].iter().flatten().any(|on| pack.win(*on).net > 0.0) };
+        Some((b.game + (b.fired * 8 + far_class(chebyshev(m.tile(a), m.tile(t)))) * 100_000, worth[x] - plain, came, (b.dealt[0] - b.dealt[1]) as f64, ours.len() > 1, miss, set, grid, stake, b.calm))
+    });
+    let rows: Vec<_> = rows.into_iter().flatten().collect();
+    for half in 0..2 {
+        slopes(half, &rows.iter().filter(|x| x.4 && x.0 % 100_000 % 2 == half).map(|x| (x.0, x.1, x.2, x.3)).collect::<Vec<_>>());
+    }
+    for (z, who) in ["the others", "songbird"].iter().enumerate() {
+        for (name, of) in [("all", None), ("2 or less apart", Some(0)), ("3 to 4", Some(1)), ("5 to 6", Some(2))] {
+            let v: Vec<&[f64; 2 + ROUNDS.len()]> = rows.iter().filter(|x| of.is_none_or(|k| x.0 / 100_000 % 8 == k)).map(|x| &x.5[z]).filter(|x| !x[0].is_nan()).collect();
+            let mean = |k: usize| v.iter().map(|x| x[k]).sum::<f64>() / v.len() as f64;
+            println!("  {who}, {name}: {} moves; they miss by: habit {:.4}, even odds {:.4}; {}", v.len(), mean(0), mean(1), ROUNDS.iter().enumerate().map(|(r, n)| format!("{n} rounds {:.4}", mean(2 + r))).collect::<Vec<_>>().join(", "));
+        }
+    }
+    let kinds: [(&str, &dyn Fn(bool, f64, bool, usize) -> bool); 8] = [("all", &|_, _, _, _| true), ("nothing on its way", &|calm, _, _, _| calm), ("a shot or a frost on its way", &|calm, _, _, _| !calm), ("a setup is on with every weapon ready", &|_, _, set, _| set),
+        ("its moves under 0.5 hp apart", &|_, s, _, _| s < 0.5), ("0.5 to 1", &|_, s, _, _| (0.5..1.0).contains(&s)), ("1 to 2", &|_, s, _, _| (1.0..2.0).contains(&s)), ("2 and more", &|_, s, _, _| s >= 2.0)];
+    for (name, of) in kinds {
+        let v: Vec<_> = rows.iter().filter(|x| !x.5[1][0].is_nan() && of(x.9, x.8, x.6, x.0 / 100_000 % 8)).collect();
+        let mean = |f: &dyn Fn(usize) -> f64| (0..v.len()).map(f).sum::<f64>() / v.len() as f64;
+        println!("  songbird, {name}: {} moves, habit {:.4}, even odds {:.4}; habit to the power of {FLATS:?} (a line each), so much a hp {SLOPES:?}", v.len(), mean(&|i| v[i].5[1][0]), mean(&|i| v[i].5[1][1]));
+        for i in 0..FLATS.len() { println!("      {:.4?}", [0, 1, 2, 3, 4, 5].map(|j| mean(&|k| v[k].7[i][j]))) }
+    }
 }
 
 fn on_boards(real: &[Board], power: usize, ready: i32, of: impl Fn(u16, u16, usize, usize) -> [f32; 2]) {

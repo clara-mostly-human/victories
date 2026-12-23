@@ -9,6 +9,10 @@
 //! With --frost FILE (the frost setups, a line of JSON a kind) a frost thrown at another whose dash is 7 or more ticks away is
 //! counted by what the solver says it adds there, where the file has the place. With --follow what gun and push take off one
 //! slowed by a frost goes to where that frost was thrown.
+//! With --self what one hits while it is itself slowed or stunned, no setup under way, goes to where it last stood free.
+//! With --once (and --chains) every hp of the games counts in one place only (`once`): OUT-mean and `paid` are from that count, and
+//! what setups bring is by the kind of place (`classes` in OUT.json; OUT-waiting.f32 says which kind each place is).
+//! With --from TICK only from then on: at first every weapon is ready, and more is hit from any place.
 //! With --nets what such a setup brings there more or less than on average is part of OUT-mean.f32.
 //! With --waiting OUT-waiting.f32, in the same order: how often in a tick a setup is on that would not be with every weapon ready.
 //! OUT-used.f32: the same, the share of these ready ticks in which it was used.
@@ -43,6 +47,12 @@ fn may_class(step: bool, dash: i32) -> usize {
 
 /// what the solver says a frost adds
 const ADDS: [f32; 5] = [1.5, 4.0, 7.0, 10.0, 999.0];
+
+/// how far for the setups: beside each other they bring more than two tiles apart
+const BANDS: [i32; 7] = [1, 2, 4, 6, 8, 12, 99];
+fn band(d: i32) -> usize {
+    BANDS.iter().position(|x| d <= *x).unwrap()
+}
 
 fn far(d: i32) -> usize {
     FAR.iter().position(|x| d <= *x).unwrap()
@@ -150,6 +160,8 @@ fn main() {
         println!("{} places with a frost setup", kinds_of.len());
     }
     let follow = args.iter().any(|a| a == "--follow");
+    let chains = args.iter().any(|a| a == "--chains");
+    let itself = args.iter().any(|a| a == "--self");
     // the class a place is in for a weapon
     let class_at = |q: usize, k: usize, a: usize, t: usize, x: usize, d: i32| {
         if k == 2 && m.waits[x].dash >= 7 {
@@ -178,6 +190,9 @@ fn main() {
     let mut else_on = [[[[0f64; 3]; MAY]; 6]; 2];
     let mut by_place = [[[[0f64; 7]; MAY]; 6]; 2];
     let mut usual: HashMap<(usize, usize, bool, bool), [f64; 3]> = HashMap::new();
+    let ways = args.iter().any(|a| a == "--ways");
+    let once_only = args.iter().any(|a| a == "--once");
+    let mut every_way: Vec<Vec<Step>> = Vec::new();
     let (mut games, mut events, mut wrong) = (0usize, Vec::new(), 0);
     for f in files {
         let Ok(r) = parse_replay(&std::fs::read_to_string(&f).unwrap()) else { continue };
@@ -196,6 +211,13 @@ fn main() {
         let mut was = [false; 2];
         let mut shots: HashMap<u32, Option<Where>> = HashMap::new();
         let mut thrown: [Option<Option<Where>>; 2] = [None; 2];
+        // (where each last stood free of everything, and when)
+        let mut stood: [([Option<Where>; 3], i32); 2] = [([None; 3], -99); 2];
+        // (--ways: tick by tick; the tick a shot was fired in, and the frost of each)
+        let mut way: Vec<Step> = Vec::new();
+        let (mut fired, mut cast): (HashMap<u32, (usize, usize)>, [usize; 2]) = (HashMap::new(), [0; 2]);
+        let mut raw_fired: HashMap<u32, usize> = HashMap::new();
+        let mut cause: [Option<(usize, usize)>; 2] = [None; 2];
         let mut line: Vec<([f64; 2], Option<Vec<Start>>, Option<(usize, usize, bool, bool)>)> = Vec::new();
         for turn in &r.ticks {
             let feet = [0, 1].map(|i| { let w = wait_of(&s, i); m.waits.iter().position(|x| *x == w) });
@@ -203,6 +225,7 @@ fn main() {
             let d = chebyshev(s.fighters[0].pos, s.fighters[1].pos);
             let arms = [0, 1].map(|i| waits(&s, i, &kinds));
             let mut starts = Vec::new();
+            let (mut begins, mut nets, mut made_it, mut on_ready) = ([0; 2], [0.0f64; 2], [false; 2], [0.0f64; 2]);
             if let ([Some(x), Some(y)], true) = (feet, (0..2).all(|i| s.tick > until[i]) && at[0] != at[1]) {
                 for i in 0..2 {
                     let lit = [0, 1].map(|j| Arms { waits: [0; 3], power: if arms[j].1 > 0 { 15 } else { 0 } });
@@ -213,6 +236,7 @@ fn main() {
                     let z = if said <= 0.0 { 0 } else { 1 + [6.0, 9.0, 13.0, 18.0, 999.0].iter().position(|t| said < *t).unwrap() };
                     let c = &mut there[who[i]][z][was[i] as usize];
                     *c = [c[0] + 1.0, c[1] + said, c[2] + (is > 0.0) as u8 as f64, c[3] + is.max(0.0), c[4] + (arms[i].0[3] == 0) as u8 as f64, c[5] + (arms[i].0[4] == 0) as u8 as f64, c[6] + (arms[i].0[5] == 0) as u8 as f64];
+                    on_ready[i] = said;
                     let c = &mut by_place[who[i]][far(d)][may[wb]];
                     *c = [c[0] + 1.0, c[1] + (z > 0) as u8 as f64, c[2] + (z > 0 && is > 0.0) as u8 as f64, c[3] + if z > 0 { said } else { 0.0 }, c[4] + if z > 0 { is.max(0.0) } else { 0.0 }, c[5] + (z == 0 && is > 0.0) as u8 as f64, c[6] + if z == 0 { is.max(0.0) } else { 0.0 }];
                     if z == 0 {
@@ -229,11 +253,15 @@ fn main() {
                 if let Some(on) = pack.on(&s, i).filter(|on| feet[i].is_some() && pack.win(*on).net > 0.0) {
                     let win = *pack.win(on);
                     if s.tick > until[i] {
+                        begins[i] = win.ticks as usize;
+                        nets[i] = win.net as f64;
                         let did = |t: &RawTurn| (go_of(t), if let AttackIn::Named { attack, .. } = t.attack { attack as usize + 1 } else { 0 });
                         let made = pack.turns(on).iter().any(|(_, t)| did(t) == did(&turn.turns[i]));
+                        made_it[i] = made;
                         starts.push(Start { place: (far(d), may[feet[1 - i].unwrap_or(0)]), who: who[i], half: (games - 1) % 2, net: win.net as f64, gain: win.gain as f64, ticks: win.ticks, made, took: [0.0; 2], early: [0.0; 2], usual: [0.0; 2], cell: (0, 0, false, false) });
                     }
-                    until[i] = until[i].max(s.tick + win.ticks as i32);
+                    // (--chains: one that is on when the last is over begins anew; else the two are one, and only the first counts as paid)
+                    if !chains || s.tick > until[i] { until[i] = until[i].max(s.tick + win.ticks as i32) }
                 }
             }
             let places: [[Option<Where>; 3]; 2] = [0, 1].map(|i| [0, 1, 2].map(|k| {
@@ -245,11 +273,16 @@ fn main() {
                 Some(Where::At(who[i], k, may[x], class_at(who[i], k, a, t, x, d), (arms[i].1 > 0) as usize + 2 * (arms[1 - i].1 > 0) as usize))
             }));
             // (one slowed by a frost, its feet as the map has no wait for: what gun and push take goes to that frost)
-            let goes = [0, 1].map(|i| [0, 1].map(|k| {
+            let lost = [0, 1].map(|i| itself && feet[i].is_none() && (0..2).all(|z| s.tick > until[z]) && s.tick - stood[i].1 <= 10);
+            let goes = [0, 1].map(|i| [0, 1, 2].map(|k| {
+                if k == 2 { return if lost[i] { stood[i].0[2] } else { places[i][2] } }
                 let o = &s.fighters[1 - i];
                 let slowed = follow && feet[i].is_some() && feet[1 - i].is_none() && o.state == victris_engine::state::FState::Idle && s.tick > until[i];
-                if slowed { thrown[i].flatten() } else { places[i][k] }
+                if slowed { thrown[i].flatten() } else if lost[i] { stood[i].0[k] } else { places[i][k] }
             }));
+            for i in 0..2 {
+                if matches!(places[i][0], Some(Where::At(..))) { stood[i] = (places[i], s.tick) }
+            }
             let mut on = |x: Option<Where>, f: &dyn Fn(&mut Cell)| match x {
                 Some(Where::At(q, k, c, z, lit)) => {
                     f(&mut all[half][q][k][c][z]);
@@ -264,28 +297,59 @@ fn main() {
                 }
             }
             let before = [0, 1].map(|i| s.fighters[i].hp as f64);
+            let now = way.len();
+            way.push(Step {
+                who, both: (0..2).all(|i| places[i][0].is_some_and(|x| matches!(x, Where::At(..)))), far: far(d), lit: arms.iter().any(|x| x.1 > 0), hp: before,
+                dash: [0, 1].map(|i| feet[1 - i].map_or(0, |x| may[x] / 2)),
+                may: [0, 1].map(|i| feet[1 - i].map_or(0, |x| may[x])),
+                at: [0, 1].map(|i| [0, 1, 2].map(|k| match places[i][k] { Some(Where::At(_, _, c, z, _)) => Some((c, z)), _ => None })),
+                state: [0, 1].map(|i| if at[0] == at[1] || feet[i].is_none() { 3 } else if s.tick <= until[i] { 1 } else if feet[1 - i].is_none() { 2 } else { 0 }),
+                ready: [0, 1].map(|i| [0, 1, 2].map(|k| arms[i].0[3 + k] == 0)), used: [[false; 3]; 2], begins, took: [[[0.0; 3]; 4]; 2], hits: [Vec::new(), Vec::new()],
+                able: feet[0].is_some() && feet[1].is_some() && at[0] != at[1], feet: feet.map(|x| x.is_some()), cause, raw: [Vec::new(), Vec::new()], nets, half, d,
+                made: made_it, on_ready,
+            });
             r.engine.step_events(&mut s, &turn.turns, &mut events);
             for x in &events {
                 match x {
                     Event::ProjectileSpawn { owner, projectile, .. } => {
                         let i = *owner as usize - 1;
                         on(places[i][0], &|c| c.used += 1.0);
+                        way[now].used[i][0] = true;
                         shots.insert(*projectile, goes[i][0]);
+                        raw_fired.insert(*projectile, now);
+                        fired.insert(*projectile, (i, if way[now].state[i] == 2 && follow && goes[i][0].is_some() { cast[i] } else { now }));
                     }
                     Event::ProjectileEnd { projectile, reason: "hit", .. } => {
                         if let Some(x) = shots.remove(projectile) {
                             on(x, &|c| c.hp += 12.0);
+                            let (i, f) = fired[projectile];
+                            way[now].hits[i].push((f, 0, 12.0));
+                            way[now].raw[i].push((raw_fired[projectile], 0, 12.0));
                         }
                     }
-                    Event::Repulse { owner, .. } => on(places[*owner as usize - 1][1], &|c| c.used += 1.0),
+                    Event::Repulse { owner, .. } => { way[now].used[*owner as usize - 1][1] = true; on(places[*owner as usize - 1][1], &|c| c.used += 1.0) }
                     Event::AreaSpawn { owner, .. } => {
                         let i = *owner as usize - 1;
                         on(places[i][2], &|c| c.used += 1.0);
-                        thrown[i] = Some(places[i][2]);
+                        way[now].used[i][2] = true;
+                        thrown[i] = Some(goes[i][2]);
+                        cast[i] = now;
                     }
                     Event::Hit { attacker, attack, .. } if *attack as usize == kinds[2] => if let Some(x) = thrown[*attacker as usize - 1] { on(x, &|c| c.hp += 14.0) },
                     Event::Hit { attacker, attack, .. } if *attack as usize == kinds[1] => on(goes[*attacker as usize - 1][1], &|c| c.hp += 5.0),
                     Event::WallSlam { attacker, .. } => on(goes[*attacker as usize - 1][1], &|c| c.hp += 15.0),
+                    _ => {}
+                }
+                match x {
+                    Event::Hit { attacker, attack, .. } if *attack as usize == kinds[2] => { let i = *attacker as usize - 1; let f = cast[i]; way[now].hits[i].push((f, 2, 14.0)) }
+                    Event::Hit { attacker, attack, .. } if *attack as usize == kinds[1] => { let i = *attacker as usize - 1; let f = if way[now].state[i] == 2 && follow && goes[i][1].is_some() { cast[i] } else { now }; way[now].hits[i].push((f, 1, 5.0)) }
+                    Event::WallSlam { attacker, .. } => { let i = *attacker as usize - 1; let f = if way[now].state[i] == 2 && follow && goes[i][1].is_some() { cast[i] } else { now }; way[now].hits[i].push((f, 1, 15.0)) }
+                    _ => {}
+                }
+                match x {
+                    Event::Hit { attacker, attack, .. } if *attack as usize == kinds[2] => { let i = *attacker as usize - 1; way[now].raw[i].push((cast[i], 2, 14.0)); cause[1 - i] = Some((cast[i], 2)) }
+                    Event::Hit { attacker, attack, .. } if *attack as usize == kinds[1] => { let i = *attacker as usize - 1; way[now].raw[i].push((now, 1, 5.0)); cause[1 - i] = Some((now, 1)) }
+                    Event::WallSlam { attacker, .. } => { let i = *attacker as usize - 1; way[now].raw[i].push((now, 1, 15.0)); cause[1 - i] = Some((now, 1)) }
                     _ => {}
                 }
                 if let Event::Hit { attacker, attack, damage, .. } = x {
@@ -307,6 +371,7 @@ fn main() {
             let cell = (hp(0), hp(1), lit(0), lit(1));
             line.push((took, (!starts.is_empty()).then_some(starts), (feet[0].is_some() && feet[1].is_some()).then_some(cell)));
         }
+        if ways || once_only { every_way.push(way) }
         let mut sum = [0f64; 2];
         let hits: Vec<[f64; 2]> = line.iter().map(|x| x.0).collect();
         for (i, (took, starts, cell)) in line.into_iter().enumerate().rev() {
@@ -330,6 +395,12 @@ fn main() {
             let line: Vec<String> = [0, 1].iter().map(|k| { let c = there[q][z][*k]; let n = c[0].max(1.0); format!("{:.0} ticks, {:.1} net, really on {:.3}, {:.2} net; gun, push, frost ready {:.2} {:.2} {:.2}", c[0], c[1] / n, c[2] / n, c[3] / n, c[4] / n, c[5] / n, c[6] / n) }).collect();
             println!("  {} setup with every weapon ready, {name}: new {} | since a tick {}", ["our", "their"][q], line[0], line[1]);
         }
+    }
+
+    for q in 0..2 {
+        let v: Vec<&Start> = started.iter().filter(|x| x.who == q).collect();
+        println!("  {} setups: {:.2} begin a game, {:.1} ticks long; in these ticks and one more ours {:.1} and theirs {:.1} hp a game", ["our", "their"][q], v.len() as f64 / games as f64, v.iter().map(|x| x.ticks as f64).sum::<f64>() / v.len() as f64,
+            v.iter().map(|x| x.early[0]).sum::<f64>() / games as f64, v.iter().map(|x| x.early[1]).sum::<f64>() / games as f64);
     }
 
     // the rates, each drawn to the one for whatever the other may do by as much as 20 ready ticks
@@ -369,6 +440,32 @@ fn main() {
         for k in 0..3 {
             println!("  {} {} with the other stunned, by how far: {}", ["ours", "theirs"][q], NAMES[k], (0..4).map(|z| { let x = stunned[q][k][z]; format!("{} or less {:.2} hp a ready tick ({:.0})", FAR[z], x.hp / x.ready.max(1.0), x.ready) }).collect::<Vec<_>>().join(", "));
         }
+    }
+
+    // (--rows FILE: every tick in which both are free, for each fighter: game, tick, who, how far, both dashes, both steps' classes,
+    // what is ready, both hp, power-ups, hp each takes in the next 12 ticks, in how many of these it was hit at all)
+    if let Some(f) = word("--rows") {
+        let mut v = String::new();
+        for (n, g) in every_way.iter().enumerate() {
+            let took = |t: usize, i: usize| g[t..].iter().take(12).enumerate().map(|(k, x)| 0.98f64.powi(k as i32) * x.raw[1 - i].iter().map(|h| h.2).sum::<f64>()).sum::<f64>();
+            // (what was fired before this tick and hits later: seen on the board)
+            let air = |t: usize, i: usize| g[t..].iter().take(12).enumerate().map(|(k, x)| 0.98f64.powi(k as i32) * x.raw[1 - i].iter().filter(|h| h.0 < t).map(|h| h.2).sum::<f64>()).sum::<f64>();
+            for (t, s) in g.iter().enumerate().filter(|(_, s)| s.able && s.state == [0, 0]) {
+                for i in 0..2 {
+                    let bits = |i: usize| s.ready[i].iter().map(|x| if *x { "1" } else { "0" }).collect::<Vec<_>>().join(",");
+                    v += &format!("{n},{t},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2}\n", s.who[i], s.d, s.may[1 - i], s.may[i], bits(i), bits(1 - i), s.hp[i], s.hp[1 - i], s.lit as u8, took(t, i), took(t, 1 - i), air(t, i), air(t, 1 - i));
+                }
+            }
+        }
+        std::fs::write(f, v).unwrap();
+        return;
+    }
+    let counted = once_only.then(|| once(&every_way, word("--from").map_or(0, |x| x.parse().unwrap()), &usual));
+    if ways {
+        along(&mut every_way, &rates);
+        used(&every_way);
+        account(&every_way);
+        return;
     }
 
     // what comes of a setup that is started
@@ -442,9 +539,18 @@ fn main() {
     let more: Vec<Vec<Vec<f64>>> = (0..2).map(|q| (0..6).map(|z| (0..MAY).map(|c| {
         let x = else_on[q][z][c];
         let p = extra[q][z][c];
-        if elsewhere && args.iter().any(|a| a == "--nets") { p * (bring(q, (x[2] + HOLD * nets[q]) / (x[1] + HOLD)) - bring(q, nets[q])) / (1.0 - p) } else { 0.0 }
+        if elsewhere && counted.is_none() && args.iter().any(|a| a == "--nets") { p * (bring(q, (x[2] + HOLD * nets[q]) / (x[1] + HOLD)) - bring(q, nets[q])) / (1.0 - p) } else { 0.0 }
     }).collect()).collect()).collect();
     let mut paid = paid;
+    if let Some(o) = &counted {
+        paid["classes"] = classes(o);
+        for q in 0..2 { for k in 0..3 { for z in 0..CLASSES {
+            let row = (0..MAY).fold([0f64; 2], |s, c| { let x = o.plain[q][k][c][z]; [s[0] + x[0], s[1] + x[1]] });
+            // (`one` and `used` as before; the mean of a tick from the count of every hp)
+            for c in 0..MAY { let x = o.plain[q][k][c][z]; rates[q][k][c][z][1] = (x[1] + 40.0 * row[1] / row[0].max(1.0)) / (x[0] + 40.0) }
+        } } }
+        by_state(o, &rates);
+    }
     paid["other"] = json!(if elsewhere { nets } else { [0.0; 2] });
     for q in 0..2 {
         for z in 0..3 {
@@ -491,7 +597,7 @@ fn main() {
         (0..3).for_each(|k| one.extend(bytes(&fill(q, k, 0))));
         (0..3).for_each(|k| used.extend(bytes(&fill(q, k, 2))));
         let three = [0, 1, 2].map(|k| fill(q, k, 1));
-        let extra = |i: usize| if i / w / n == i / w % n { 0.0 } else { extra[q][far(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n])))][may[i % w]] as f32 };
+        let extra = |i: usize| if counted.is_some() { if i / w / n == i / w % n { 70.0 } else { (band(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n]))) * MAY + may[i % w]) as f32 } } else if i / w / n == i / w % n { 0.0 } else { extra[q][far(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n])))][may[i % w]] as f32 };
         let more = |i: usize| if i / w / n == i / w % n { 0.0 } else { more[q][far(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n])))][may[i % w]] as f32 };
         mean.extend(bytes(&(0..n * n * w).map(|i| (three[0][i] + three[1][i] + three[2][i] + more(i)).max(0.0)).collect::<Vec<f32>>()));
         chance.extend(bytes(&(0..n * n * w).map(extra).collect::<Vec<f32>>()));
@@ -507,6 +613,405 @@ fn main() {
 
 fn ready_of(there: &[[[[f64; 7]; 2]; 6]; 2]) -> [f64; 2] {
     [0, 1].map(|q| { let c = (1..6).flat_map(|z| there[q][z]).fold([0.0; 2], |s, c| [s[0] + c[0], s[1] + c[2]]); c[1] / c[0] })
+}
+
+/// A tick of a game, each by the fighter who shoots.
+struct Step {
+    who: [usize; 2],
+    /// both free, neither in a setup nor stunned
+    both: bool,
+    far: usize,
+    lit: bool,
+    hp: [f64; 2],
+    /// how long the other's dash still takes, as `may_class`
+    dash: [usize; 2],
+    may: [usize; 2],
+    at: [[Option<(usize, usize)>; 3]; 2],
+    /// 0 free, 1 in a setup of its own, 2 the other can't move as it likes, 3 it can't itself
+    state: [usize; 2],
+    ready: [[bool; 3]; 2],
+    used: [[bool; 3]; 2],
+    /// how many ticks a setup of its own that begins here takes (0: none begins)
+    begins: [usize; 2],
+    /// by the state in which it was fired, and by the weapon
+    took: [[[f64; 3]; 4]; 2],
+    /// what hits in this tick: when it was fired, the weapon, the hp
+    hits: [Vec<(usize, usize, f64)>; 2],
+    /// both can move as the map has it, on two tiles; and by fighter
+    able: bool,
+    feet: [bool; 2],
+    /// what slowed or stunned each last: when that was fired, the weapon
+    cause: [Option<(usize, usize)>; 2],
+    /// `hits`, each at the tick it was really fired
+    raw: [Vec<(usize, usize, f64)>; 2],
+    /// of a setup that begins here: its net, whether it was started
+    nets: [f64; 2],
+    made: [bool; 2],
+    /// the net of the one that would be on with every weapon ready
+    on_ready: [f64; 2],
+    half: usize,
+    d: i32,
+}
+
+/// Every hp in one place. The ticks of a game are cut into pieces: each begins where both can move as the map has it and no setup is
+/// under way, with a setup or without one, and goes on to the next such tick. What was fired in a setup's piece is that setup's; what
+/// was fired in the first tick of another is that place's, by its weapon. In the other ticks of a piece one is slowed or stunned: what
+/// hits him is the frost's or the push's that did it, what he hits the place's where he last stood free. All of it as seen from the
+/// first tick of the piece, 0.98 for every tick until it hits.
+struct Once {
+    /// [who][how far][what the other may do]: ticks with no setup there with every weapon ready, in how many one begins all the same;
+    /// ticks with one, in how many it begins
+    begin: [[[[f64; 4]; MAY]; 7]; 2],
+    /// [who][weapon][what the other may do][class]: pieces, hp
+    plain: Vec<[[[[f64; 2]; CLASSES]; MAY]; 3]>,
+    /// [who][how far][what the other may do]: pieces, what is lost of the time to come
+    lost: [[[[f64; 2]; MAY]; 7]; 2],
+    /// the setups: who, net, whether there with every weapon ready, made, how far, what the other may do, hp of [its owner, the other],
+    /// how long until both are free again, what comes after it [owner, other] and what is usual with that hp
+    setups: Vec<Piece>,
+    /// every piece without a setup, for each fighter: who, how it stands (`kind_of`), its places by weapon, hp by weapon
+    ticks: Vec<(usize, usize, [Option<(usize, usize)>; 3], [f64; 3])>,
+}
+
+struct Piece {
+    who: usize,
+    net: f64,
+    ready: bool,
+    made: bool,
+    alone: bool,
+    place: (usize, usize),
+    d: i32,
+    lit: bool,
+    late: bool,
+    hp: [f64; 2],
+    long: usize,
+    after: [f64; 2],
+    usual: [f64; 2],
+}
+
+fn once(games: &[Vec<Step>], from: usize, usual: &HashMap<(usize, usize, bool, bool), [f64; 3]>) -> Once {
+    let mut o = Once { begin: [[[[0.0; 4]; MAY]; 7]; 2], plain: vec![[[[[0.0; 2]; CLASSES]; MAY]; 3]; 2], lost: [[[[0.0; 2]; MAY]; 7]; 2], setups: Vec::new(), ticks: Vec::new() };
+    let (mut all, mut nowhere, mut plain_hp, mut setup_hp, mut before) = ([0f64; 2], [0f64; 2], [0f64; 2], [0f64; 2], [0f64; 2]);
+    let mut early = [0f64; 2];
+    let (mut pieces, mut plain_ticks, mut in_setups) = (0usize, 0usize, 0usize);
+    for g in games {
+        // the piece each tick is in: its first tick
+        let mut piece = vec![usize::MAX; g.len()];
+        let (mut now, mut end) = (usize::MAX, [0usize; 2]);
+        for t in 0..g.len() {
+            let under_way = (0..2).any(|i| t < end[i]);
+            if g[t].able && !under_way { now = t }
+            (0..2).for_each(|i| if g[t].begins[i] > 0 { end[i] = end[i].max(t + g[t].begins[i] + 1) });
+            piece[t] = now;
+        }
+        let begins = |p: usize| g[p].begins[0] > 0 || g[p].begins[1] > 0;
+        // (what each piece brought each fighter)
+        let mut of = vec![[0f64; 2]; g.len()];
+        let mut by_weapon = vec![[[0f64; 3]; 2]; g.len()];
+        for (t, s) in g.iter().enumerate() {
+            for i in 0..2 {
+                for (f, k, hp) in &s.raw[i] {
+                    all[s.who[i]] += hp;
+                    let (mut f, mut k) = (*f, *k);
+                    // (back to what holds the other)
+                    for _ in 0..20 {
+                        if piece[f] == usize::MAX || piece[f] == f || begins(piece[f]) || g[f].feet[1 - i] { break }
+                        let Some((c, w)) = g[f].cause[1 - i] else { break };
+                        if c >= f { break }
+                        (f, k) = (c, w);
+                    }
+                    let p = piece[f];
+                    if p == usize::MAX { nowhere[s.who[i]] += hp; continue }
+                    let worth = hp * 0.98f64.powi((t - p) as i32);
+                    of[p][i] += worth;
+                    if p < from { early[s.who[i]] += hp; continue }
+                    if begins(p) { setup_hp[s.who[i]] += hp; continue }
+                    plain_hp[s.who[i]] += hp;
+                    by_weapon[p][i][k] += worth;
+                    match g[p].at[i][k] { Some((c, z)) => o.plain[s.who[i]][k][c][z][1] += worth, None => before[s.who[i]] += hp }
+                }
+            }
+        }
+        let mut sum = [0f64; 2];
+        let mut next = g.len();
+        for p in (0..g.len()).rev().filter(|p| piece[*p] == *p) {
+            let (s, long) = (&g[p], next - p);
+            sum = sum.map(|x| x * 0.98f64.powi(long as i32));
+            if p < from { sum = [0, 1].map(|i| sum[i] + of[p][i]); next = p; continue }
+            pieces += 1;
+            for i in 0..2 {
+                let c = &mut o.begin[s.who[i]][band(s.d)][s.may[i]];
+                let z = if s.on_ready[i] > 0.0 { 2 } else { 0 };
+                c[z] += 1.0;
+                c[z + 1] += (s.begins[i] > 0) as u8 as f64;
+            }
+            if begins(p) {
+                in_setups += long;
+                for i in (0..2).filter(|i| s.begins[*i] > 0) {
+                    let hp = [0, 1].map(|q| ((s.hp[s.who.iter().position(|x| *x == q).unwrap()] / 20.0) as usize).min(6));
+                    let u = usual.get(&(hp[0], hp[1], false, false)).copied().unwrap_or_default();
+                    let q = s.who[i];
+                    o.setups.push(Piece { who: q, net: s.nets[i], ready: s.on_ready[i] > 0.0, made: s.made[i], alone: s.begins[1 - i] == 0, place: (band(s.d), s.may[i]), d: s.d, lit: s.lit, late: p >= 60, hp: [of[p][i], of[p][1 - i]], long, after: [sum[i], sum[1 - i]],
+                        usual: [u[1 + q] / u[0].max(1.0), u[2 - q] / u[0].max(1.0)] });
+                }
+            } else {
+                plain_ticks += 1;
+                // (who holds the other after it: whose hold it is; both: the one who shot first)
+                let held = (p + 1 < next).then(|| { let x = &g[p + 1]; if !x.feet[1] { 0 } else { 1 } });
+                for i in 0..2 {
+                    o.ticks.push((s.who[i], (s.lit as usize) + 2 * (s.hp[0].min(s.hp[1]) < 70.0) as usize + 4 * (p >= 60) as usize, s.at[i], by_weapon[p][i]));
+                    let l = &mut o.lost[s.who[i]][band(s.d)][s.may[i]];
+                    l[0] += 1.0;
+                    if held == Some(i) { l[1] += 1.0 - 0.98f64.powi(long as i32 - 1) }
+                    for k in 0..3 { if let Some((c, z)) = s.at[i][k] { o.plain[s.who[i]][k][c][z][0] += 1.0 } }
+                }
+            }
+            sum = [0, 1].map(|i| sum[i] + of[p][i]);
+            next = p;
+        }
+    }
+    let n = games.len() as f64;
+    println!("  before tick {from}: ours {:.1} hp a game, theirs {:.1}", early[0] / n, early[1] / n);
+    println!("  every hp once: ours {:.1} hp a game, in setups {:.1}, at a place {:.1} (without a class {:.1}), before both were free {:.1}; theirs {:.1}, {:.1}, {:.1} ({:.1}), {:.1}; {:.1} pieces a game, {:.1} without a setup, {:.1} ticks a game in setups", all[0] / n, setup_hp[0] / n, plain_hp[0] / n, before[0] / n, nowhere[0] / n,
+        all[1] / n, setup_hp[1] / n, plain_hp[1] / n, before[1] / n, nowhere[1] / n, pieces as f64 / n, plain_ticks as f64 / n, in_setups as f64 / n);
+    for q in 0..2 {
+        for ready in [true, false] {
+            for made in [true, false] {
+                let v: Vec<&Piece> = o.setups.iter().filter(|x| x.who == q && x.ready == ready && x.made == made).collect();
+                let mean = |f: &dyn Fn(&Piece) -> f64| v.iter().map(|x| f(x)).sum::<f64>() / v.len().max(1) as f64;
+                println!("  {} setup {}, {}: {:.2} a game, net {:.1}; its owner {:.1} hp, the other {:.1}, until both are free {:.1} ticks; after it {:.1} and {:.1}, usual {:.1} and {:.1}", ["our", "their"][q], if ready { "there with every weapon ready" } else { "on as a weapon waits" }, if made { "started" } else { "not started" },
+                    v.len() as f64 / n, mean(&|x| x.net), mean(&|x| x.hp[0]), mean(&|x| x.hp[1]), mean(&|x| x.long as f64), mean(&|x| x.after[0]), mean(&|x| x.after[1]), mean(&|x| x.usual[0]), mean(&|x| x.usual[1]));
+                for z in 0..4 {
+                    for (from, to) in [(0, 1), (2, 5), (6, 9)] {
+                        let v: Vec<&&Piece> = v.iter().filter(|x| x.place.0 == z && (from..=to).contains(&x.place.1)).collect();
+                        let mean = |f: &dyn Fn(&Piece) -> f64| v.iter().map(|x| f(x)).sum::<f64>() / v.len().max(1) as f64;
+                        println!("      {} or less, the other may {from} to {to}: {} times, net {:.1}; its owner {:.1} hp, the other {:.1}, {:.1} ticks; after it {:.1} and {:.1}, usual {:.1} and {:.1}", BANDS[z], v.len(), mean(&|x| x.net), mean(&|x| x.hp[0]), mean(&|x| x.hp[1]), mean(&|x| x.long as f64), mean(&|x| x.after[0]), mean(&|x| x.after[1]), mean(&|x| x.usual[0]), mean(&|x| x.usual[1]));
+                    }
+                }
+            }
+        }
+        for z in 0..5 { println!("  {} hold on the other, {} or less: a tick there loses {:.4?} of the time to come, by what he may do", ["our", "their"][q], BANDS[z], (0..MAY).map(|c| { let x = o.lost[q][z][c]; x[1] / x[0].max(1.0) }).collect::<Vec<_>>()); }
+        for k in 0..3 {
+            for c in 0..MAY {
+                let x = o.plain[q][k][c].iter().fold([0.0; 2], |s, x| [s[0] + x[0], s[1] + x[1]]);
+                print!("{}{:.3}", if c == 0 { format!("  {} {} hp a tick without a setup, by what the other may do: ", ["our", "their"][q], NAMES[k]) } else { " ".into() }, x[1] / x[0].max(1.0));
+            }
+            println!();
+        }
+    }
+    o
+}
+
+/// The rates against what really came, by how the two stand: whether anyone has a power-up, how much hp is left, how late it is.
+fn by_state(o: &Once, rates: &[[[[[f64; 3]; CLASSES]; MAY]; 3]]) {
+    for q in 0..2 {
+        for late in 0..2 { for low in 0..2 { for lit in 0..2 {
+            let mut s = [[0f64; 2]; 3];
+            let mut n = 0.0;
+            for x in o.ticks.iter().filter(|x| x.0 == q && x.1 == lit + 2 * low + 4 * late) { n += 1.0; for k in 0..3 { let (c, z) = x.2[k].unwrap(); s[k] = [s[k][0] + x.3[k], s[k][1] + rates[q][k][c][z][1]]; } }
+            println!("  {} {}, {}, {}: {n:.0} ticks without a setup; gun really {:.4} a tick, by the rates {:.4}; push {:.4}, {:.4}; frost {:.4}, {:.4}", ["our", "their"][q], if late == 1 { "from tick 60 on" } else { "before tick 60" }, if low == 1 { "one under 70 hp" } else { "both 70 hp or more" }, if lit == 1 { "with a power-up on" } else { "no power-up on" }, s[0][0] / n, s[0][1] / n, s[1][0] / n, s[1][1] / n, s[2][0] / n, s[2][1] / n);
+        } } }
+    }
+}
+
+/// What a tick brings by the kind of place, from `once`, as the table is told (`victris_movegpu::Classes`; 7 times 10 kinds, how far
+/// and what the other may do, and one for nothing), each drawn to the ones as far apart.
+fn classes(o: &Once) -> serde_json::Value {
+    const HOLD: f64 = 20.0;
+    let mut slopes = Vec::new();
+    let mut after = Vec::new();
+    let of: Vec<Vec<[f64; 8]>> = (0..2).map(|q| {
+        // (ours: those that were started)
+        let v: Vec<&Piece> = o.setups.iter().filter(|x| x.who == q && (q == 1 || x.made)).collect();
+        // what it brings its owner: a line for every kind of place, all as steep, bent at 12
+        const BEND: f64 = 12.0;
+        let parts = |x: &Piece| [x.net.min(BEND), (x.net - BEND).max(0.0)];
+        let (mut n, mut mean) = ([[0f64; MAY]; 7], [[[0f64; 3]; MAY]; 7]);
+        for x in &v { let (z, c) = x.place; n[z][c] += 1.0; let p = parts(x); (0..3).for_each(|i| mean[z][c][i] += [p[0], p[1], x.hp[0]][i]); }
+        let mut a = [0f64; 5];
+        for x in &v {
+            let (z, c) = x.place;
+            let p = parts(x);
+            let d = [0, 1, 2].map(|i| [p[0], p[1], x.hp[0]][i] - mean[z][c][i] / n[z][c]);
+            a = [a[0] + d[0] * d[0], a[1] + d[0] * d[1], a[2] + d[1] * d[1], a[3] + d[0] * d[2], a[4] + d[1] * d[2]];
+        }
+        let det = a[0] * a[2] - a[1] * a[1];
+        let s = [(a[3] * a[2] - a[4] * a[1]) / det, (a[4] * a[0] - a[3] * a[1]) / det];
+        println!("  {} setups: a hp more of the net brings {:.2} hp up to {BEND}, {:.2} over it", ["our", "their"][q], s[0], s[1]);
+        slopes.push([s[0], s[1], BEND]);
+        let total = |f: &dyn Fn(&Piece) -> f64| v.iter().map(|x| f(x)).sum::<f64>();
+        after.push([0, 1].map(|i| total(&|x| x.after[i]) / total(&|x| x.usual[i])));
+        // (mean of `f` over the pieces `is`, by place, drawn to those as far apart, these to all)
+        let drawn = |is: &dyn Fn(&Piece) -> bool, f: &dyn Fn(&Piece) -> f64| -> [[f64; MAY]; 7] {
+            let of = |is: &dyn Fn(&Piece) -> bool| v.iter().filter(|x| is(x)).fold([0f64; 2], |s, x| [s[0] + 1.0, s[1] + f(x)]);
+            let all = of(is);
+            std::array::from_fn(|z| {
+                let row = of(&|x| is(x) && x.place.0 == z);
+                let row = (row[1] + HOLD * all[1] / all[0].max(1.0)) / (row[0] + HOLD);
+                std::array::from_fn(|c| { let x = of(&|x| is(x) && x.place == (z, c)); (x[1] + HOLD * row) / (x[0] + HOLD) })
+            })
+        };
+        let left = |x: &Piece| { let p = parts(x); x.hp[0] - s[0] * p[0] - s[1] * p[1] };
+        // (both kinds of setup are off this line by as much where they begin: said below)
+        let base = drawn(&|_| true, &left);
+        for ready in [true, false] {
+            let (mut k, mut off, mut far) = (0.0, 0.0, [[0f64; 2]; 7]);
+            for x in v.iter().filter(|x| x.ready == ready) { let d = left(x) - base[x.place.0][x.place.1]; k += 1.0; off += d; far[x.place.0] = [far[x.place.0][0] + 1.0, far[x.place.0][1] + d]; }
+            println!("    those {}: {:.2} off this line on average; by how far {:.2?}", if ready { "there with every weapon ready" } else { "that wait for one" }, off / k, far.map(|x| x[1] / x[0].max(1.0)));
+        }
+        for d in 1..8 {
+            for (from, to) in [(0, 1), (2, 5), (6, 9)] {
+                let u: Vec<&&Piece> = v.iter().filter(|x| x.d == d && (from..=to).contains(&x.place.1)).collect();
+                if u.len() < 20 { continue }
+                let mean = |f: &dyn Fn(&Piece) -> f64| u.iter().map(|x| f(x)).sum::<f64>() / u.len() as f64;
+                println!("    {d} apart, the other may {from} to {to}: {} times, net {:.1}, its owner {:.1} hp, the other {:.1}; {:+.2} off the line", u.len(), mean(&|x| x.net), mean(&|x| x.hp[0]), mean(&|x| x.hp[1]), mean(&|x| left(x) - base[x.place.0][x.place.1]));
+            }
+        }
+        for lit in [false, true] { for late in [false, true] {
+            let u: Vec<&&Piece> = v.iter().filter(|x| x.lit == lit && x.late == late).collect();
+            println!("    {}, {}: {} times, {:+.2} off the line", if lit { "with a power-up on" } else { "no power-up on" }, if late { "from tick 60 on" } else { "before tick 60" }, u.len(), u.iter().map(|x| left(x) - base[x.place.0][x.place.1]).sum::<f64>() / u.len().max(1) as f64);
+        } }
+        let own = drawn(&|x| !x.ready, &|x| x.hp[0]);
+        let cost = drawn(&|x| !x.ready && x.alone, &|x| x.hp[1]);
+        let ready_cost = drawn(&|x| x.alone, &|x| x.hp[1]);
+        let long = drawn(&|_| true, &|x| x.long as f64);
+        let share = |z: usize, c: usize, at: usize| {
+            let sum = |f: &dyn Fn(usize, usize) -> bool| (0..7).flat_map(|z| (0..MAY).map(move |c| (z, c))).filter(|(z, c)| f(*z, *c)).fold([0f64; 2], |s, (z, c)| { let x = o.begin[q][z][c]; [s[0] + x[at], s[1] + x[at + 1]] });
+            let (all, row, x) = (sum(&|_, _| true), sum(&|y, _| y == z), sum(&|y, d| (y, d) == (z, c)));
+            // (nowhere near a setup: none, whatever the rest says)
+            let row = if row[0] > 200.0 { row[1] / row[0] } else { all[1] / all[0] };
+            (x[1] + HOLD * row) / (x[0] + HOLD)
+        };
+        let mut rows: Vec<[f64; 8]> = (0..7).flat_map(|z| (0..MAY).map(move |c| (z, c))).map(|(z, c)| {
+            let row = o.lost[q][z].iter().fold([0f64; 2], |s, x| [s[0] + x[0], s[1] + x[1]]);
+            let l = o.lost[q][z][c];
+            [share(z, c, 0), share(z, c, 2), own[z][c], cost[z][c], base[z][c], ready_cost[z][c], (l[1] + 50.0 * row[1] / row[0].max(1.0)) / (l[0] + 50.0), long[z][c]]
+        }).collect();
+        for (i, r) in rows.iter().enumerate().take(40) { println!("    {} or less, the other may {}: begins {:.3} as a weapon waits, {:.2} of those there; these bring {:.1} and cost {:.1}; {:+.1} on top of the net, cost {:.1}; lost {:.4}; {:.1} ticks", BANDS[i / MAY], i % MAY, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]); }
+        rows.push([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        rows
+    }).collect();
+    println!("  after a setup, of what is usual, its owner and the other: ours {:.2?}, theirs {:.2?}", after[0], after[1]);
+    json!({"of": of, "slope": slopes, "after": after})
+}
+
+/// Where every hp of the games goes: by how the shooter stood when it fired, and whether it hit in the ticks of a setup of its own, of
+/// the other's, or of none.
+fn account(games: &[Vec<Step>]) {
+    for q in 0..2 {
+        let mut c = [[0f64; 4]; 4];
+        let mut ticks = [[0f64; 4]; 4];
+        for g in games {
+            // (as `early` counts: the ticks of a setup and one more)
+            let mut within = vec![[false; 2]; g.len()];
+            for t in 0..g.len() { for i in 0..2 { if g[t].begins[i] > 0 { (t..g.len().min(t + g[t].begins[i] + 1)).for_each(|x| within[x][i] = true) } } }
+            for (t, s) in g.iter().enumerate() {
+                let i = if s.who[0] == q { 0 } else { 1 };
+                let w = within[t][i] as usize + 2 * within[t][1 - i] as usize;
+                ticks[s.state[i]][w] += 1.0;
+                for h in &s.hits[i] { c[g[h.0].state[i]][w] += h.2 }
+            }
+        }
+        for (z, name) in ["free", "in a setup of its own", "at one slowed or stunned", "slowed or stunned itself"].iter().enumerate() {
+            println!("  {} hp a game fired while {name:<26}: hit in no setup {:.1}, in its own {:.1}, in the other's {:.1}, in both {:.1}; ticks a game {:.1} {:.1} {:.1} {:.1}", ["our", "their"][q], c[z][0] / games.len() as f64, c[z][1] / games.len() as f64, c[z][2] / games.len() as f64, c[z][3] / games.len() as f64,
+                ticks[z][0] / games.len() as f64, ticks[z][1] / games.len() as f64, ticks[z][2] / games.len() as f64, ticks[z][3] / games.len() as f64);
+        }
+    }
+}
+
+/// What using a weapon was worth in the games: the hp of the 12 and of the 24 ticks from there on, the shooter's less the other's,
+/// against ticks in which it was just as ready, from as far, at as good an aim and with the other's dash as far off, and was not used.
+fn used(games: &[Vec<Step>]) {
+    let sums: Vec<Vec<[[f64; 2]; 2]>> = games.iter().map(|g| (0..g.len()).map(|t| [12, 24].map(|n| [0, 1].map(|i| g[t..].iter().take(n).enumerate().map(|(k, x)| 0.98f64.powi(k as i32) * x.hits[i].iter().map(|h| h.2).sum::<f64>()).sum::<f64>()))).collect()).collect();
+    for q in 0..2 {
+        for k in 0..3 {
+            // by the class alike: [not used, used]: how many, own hits of it, both spans
+            type Row = (usize, bool, f64, [f64; 2]);
+            let mut alike: HashMap<(usize, usize, usize, [bool; 2]), Vec<Row>> = HashMap::new();
+            for (n, g) in games.iter().enumerate() {
+                for (t, s) in g.iter().enumerate() {
+                    let i = if s.who[0] == q { 0 } else { 1 };
+                    if !s.both || s.lit || s.state != [0, 0] || !s.ready[i][k] || s.hp[0].min(s.hp[1]) < 50.0 { continue }
+                    let z = s.at[i][k].unwrap().1;
+                    let did = g[t].used[i][k];
+                    let other = [0, 1, 2].iter().filter(|x| **x != k).map(|x| s.ready[i][*x]).collect::<Vec<_>>();
+                    let own: f64 = g[t..].iter().take(24).enumerate().map(|(d, x)| 0.98f64.powi(d as i32) * x.hits[i].iter().filter(|h| h.0 == t && h.1 == k).map(|h| h.2).sum::<f64>()).sum();
+                    alike.entry((s.far, s.dash[i], z, [other[0], other[1]])).or_default().push((n, did, if did { own } else { 0.0 }, [0, 1].map(|y| sums[n][t][y][i] - sums[n][t][y][1 - i])));
+                }
+            }
+            for (far, dash) in [(None, None), (Some(0), None), (Some(1), None), (Some(2), None), (Some(3), None), (None, Some(0..=2)), (None, Some(3..=4)), (Some(0), Some(3..=4)), (Some(1), Some(3..=4)), (Some(2), Some(3..=4))] {
+                // (each class weighs as many as were used in it; what a class gives away is its own mean)
+                let (mut n, mut own, mut more, mut by) = (0.0, 0.0, [0.0; 2], HashMap::<usize, [f64; 2]>::new());
+                for ((f, d, _, _), v) in &alike {
+                    if far.is_some_and(|x| x != *f) || dash.as_ref().is_some_and(|x| !x.contains(d)) { continue }
+                    let (yes, no): (Vec<&Row>, Vec<&Row>) = v.iter().partition(|x| x.1);
+                    if yes.is_empty() || no.len() < 5 { continue }
+                    let mean = |v: &[&Row], y: usize| v.iter().map(|x| x.3[y]).sum::<f64>() / v.len() as f64;
+                    n += yes.len() as f64;
+                    own += yes.iter().map(|x| x.2).sum::<f64>();
+                    for y in 0..2 {
+                        let m = mean(&no, y);
+                        more[y] += (mean(&yes, y) - m) * yes.len() as f64;
+                        yes.iter().for_each(|x| by.entry(x.0).or_default()[y] += x.3[y] - mean(&yes, y));
+                        no.iter().for_each(|x| by.entry(x.0).or_default()[y] -= (x.3[y] - m) * yes.len() as f64 / no.len() as f64);
+                    }
+                }
+                let wide = [0, 1].map(|y| by.values().map(|x| x[y] * x[y]).sum::<f64>().sqrt() / n);
+                println!("  {} {} used {n:.0} times, {}, {}: its own hit {:.2} hp; all in all better by {:.2} (+-{:.2}) after 12 ticks, {:.2} (+-{:.2}) after 24", ["our", "their"][q], NAMES[k],
+                    far.map_or("any distance".into(), |x| format!("{} or less", FAR[x])), dash.map_or("any dash".into(), |x| if *x.start() == 0 { "the other's dash back within 6".to_string() } else { "7 or more".to_string() }), own / n, more[0] / n, wide[0], more[1] / n, wide[1]);
+            }
+        }
+    }
+}
+
+/// The 12 ticks from every tick in which both are free: what single shots really brought by the ticks they were fired in, against the
+/// rates of the places they were fired from, by how far apart the two are to begin with and how long the other's dash takes then.
+fn along(games: &mut [Vec<Step>], rates: &[[[[[f64; 3]; CLASSES]; MAY]; 3]]) {
+    const AHEAD: usize = 12;
+    for g in games.iter_mut() {
+        for t in 0..g.len() {
+            for i in 0..2 {
+                for (f, k, hp) in g[t].hits[i].clone() {
+                    let z = g[f].state[i];
+                    g[f].took[i][z][k] += hp * 0.98f64.powi((t - f) as i32);
+                }
+            }
+        }
+    }
+    for q in 0..2 {
+        for far in 0..3 {
+            for dash in 0..5 {
+                // boards; ticks free; by weapon: ready, by the rates, by the rates of a ready tick, really; then really by the other states
+                let (mut n, mut free, mut by) = (0.0, 0.0, [[0f64; 4]; 3]);
+                let mut other = [[0f64; 3]; 4];
+                let mut ticks = [0f64; 4];
+                for g in games.iter() {
+                    for t in 0..g.len() {
+                        let s = &g[t];
+                        let Some(i) = (0..2).find(|i| s.who[*i] == q) else { continue };
+                        if !s.both || s.lit || s.far != far || s.dash[i] != dash || s.hp[0].min(s.hp[1]) < 70.0 { continue }
+                        n += 1.0;
+                        for (k, x) in g[t..].iter().take(AHEAD).enumerate() {
+                            let w = 0.98f64.powi(k as i32);
+                            ticks[x.state[i]] += 1.0;
+                            (0..4).for_each(|z| (0..3).for_each(|y| other[z][y] += w * x.took[i][z][y]));
+                            if x.state[i] != 0 { continue }
+                            free += 1.0;
+                            for y in 0..3 {
+                                let (c, z) = x.at[i][y].unwrap();
+                                let r = &rates[q][y][c][z];
+                                let is = x.ready[i][y] as u8 as f64;
+                                by[y] = [by[y][0] + is, by[y][1] + w * r[1], by[y][2] + w * is * r[0], by[y][3] + w * x.took[i][0][y]];
+                            }
+                        }
+                    }
+                }
+                let line: Vec<String> = (0..3).map(|y| format!("{} ready {:.2}: {:.2} by the rates, {:.2} by them and what is ready, really {:.2}", NAMES[y], by[y][0] / free, by[y][1] / n, by[y][2] / n, by[y][3] / n)).collect();
+                println!("  {} shoot, {} or less apart, the other's dash {}: {n:.0} boards, {:.1} of 12 ticks free, {:.1} in a setup of its own, {:.1} the other stunned or slowed, {:.1} itself; {}; from a setup {:.2} {:.2} {:.2}, at a stunned or slowed one {:.2} {:.2} {:.2}, itself so {:.2}",
+                    ["we", "they"][q], FAR[far], ["ready", "1 to 3", "4 to 6", "7 to 9", "just used"][dash], free / n, ticks[1] / n, ticks[2] / n, ticks[3] / n, line.join("; "), other[1][0] / n, other[1][1] / n, other[1][2] / n, other[2][0] / n, other[2][1] / n, other[2][2] / n, other[3].iter().sum::<f64>() / n);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

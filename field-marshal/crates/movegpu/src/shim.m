@@ -7,7 +7,7 @@
 #include <string.h>
 
 #define NBUF 53
-#define NKERNELS 128
+#define NKERNELS 256
 #define NARGS 25
 
 typedef struct {
