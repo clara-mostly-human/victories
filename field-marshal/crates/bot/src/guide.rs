@@ -584,6 +584,8 @@ struct Top {
     before: Option<[Judged; 2]>,
     /// solved as deep as it goes
     over: bool,
+    /// a question about the list was not answered in time
+    stuck: bool,
 }
 
 /// `How::busy`: up to this many ticks all turns are asked about.
@@ -595,7 +597,7 @@ const SHARE: f32 = 0.04;
 
 impl Top {
     fn new(live: Live) -> Top {
-        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), given: Default::default(), ends: Default::default(), cost: Default::default(), last: Default::default(), refused: Default::default(), before: None, over: false }
+        Top { live, depth: 0, worths: Vec::new(), seen: 0, lists: Default::default(), asked: Default::default(), given: Default::default(), ends: Default::default(), cost: Default::default(), last: Default::default(), refused: Default::default(), before: None, over: false, stuck: false }
     }
 
     /// The next thing to do for the root; false when there is nothing.
@@ -603,7 +605,15 @@ impl Top {
         if let Some((n, l)) = (self.depth >= LEAST).then(|| sh.guide.root(self.seen)).flatten() {
             // the list has grown since
             let l = ours_first(l, me);
-            return if how.busy { self.join(sh, how, me, n, l) } else { !self.over && self.tell(sh, how, me, n, l) };
+            if how.busy {
+                return self.join(sh, how, me, n, l);
+            }
+            // (solved as deep as it goes, what comes up since is asked about all the same)
+            if self.stuck || self.over && self.depth < how.ticks {
+                return false;
+            }
+            self.stuck = !self.tell(sh, how, me, n, l);
+            return !self.stuck;
         }
         if how.busy && self.depth >= ALL {
             if let Some((z, i)) = self.due(sh, me, if self.over { 0.0 } else { SHARE }, how) {
@@ -662,6 +672,18 @@ impl Top {
             self.refused[z].resize(l[z].len(), false);
         }
         if how.twice {
+            for z in 0..if how.own { 1 } else { 2 } {
+                // a turn that came up only now is asked about for a tick less too: else it could not be refused before the next tick
+                // is solved, and it comes up because the better known ones are refused
+                let new = self.lists[z].len()..l[z].len();
+                if self.depth > LEAST && !new.is_empty() {
+                    let d = self.depth - 1;
+                    let mut only: [&[RawTurn]; 2] = [&[]; 2];
+                    only[z] = &l[z][new.clone()];
+                    let Some(less) = self.live.judge(d, self.worths[d as usize - 1], only, how.margin, [&[]; 2], how.ahead, known.as_ref()) else { return false };
+                    new.zip(&less[z].alone).for_each(|(i, ok)| self.last[z][i].0.put(d, *ok));
+                }
+            }
             for z in 0..2 {
                 for i in 0..l[z].len() {
                     let last = &mut self.last[z][i].0;
