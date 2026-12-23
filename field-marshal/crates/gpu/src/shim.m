@@ -316,6 +316,7 @@ int vlast_wrap(void* p, int which, void* at, size_t bytes) {
 // With VLAST_PROF set: each kernel of some batches as a batch of its own, and how long each took in all.
 static double prof_ms[NKERNELS];
 static uint64_t prof_runs[NKERNELS];
+static uint64_t prof_items[NKERNELS];   // (one by one only: threads, or groups where a kernel before it says how many)
 void vlast_prof(double* ms, uint64_t* runs) {
     memcpy(ms, prof_ms, sizeof prof_ms);
     memcpy(runs, prof_runs, sizeof prof_runs);
@@ -449,6 +450,7 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
         [cb waitUntilCompleted];
         prof_ms[which % NKERNELS] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         prof_runs[which % NKERNELS]++;
+        prof_items[which % NKERNELS] += n >> 24 == 0xFF ? *(const uint32_t*)((const char*)g->bufs[slot][26].contents + (n & 0xFFFF)) : n;
         // (VLAST_EACH=NUMBER: every run of that one)
         static int each = -2;
         if (each == -2) each = getenv("VLAST_EACH") ? atoi(getenv("VLAST_EACH")) : -1;
@@ -461,7 +463,7 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
     if (often == 0) often = atoi(getenv("VLAST_PROF")) >= 32 ? 20 : 200;
     if (++batches % often == 0) {
         fprintf(stderr, "PROF %d", batches);
-        for (int k = 0; k < NKERNELS; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
+        for (int k = 0; k < NKERNELS; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu:%llu", k, prof_ms[k], prof_runs[k], prof_items[k]);
         fprintf(stderr, "\n");
     }
     return 0;
