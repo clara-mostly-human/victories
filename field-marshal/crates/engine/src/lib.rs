@@ -19,6 +19,7 @@ pub mod mcts;
 pub mod models;
 pub mod models_own;
 pub mod movefeat;
+pub mod movemap;
 pub mod observe;
 pub mod pvnet;
 pub mod pvsearch;
