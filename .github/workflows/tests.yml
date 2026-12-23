@@ -76,6 +76,9 @@ jobs:
         run: cargo build --locked -p marshal --bin marshal 2>&1 | tee build.txt && ! grep "did not compile" build.txt
       - name: The kernels against the engine
         run: cargo test --locked -p victris-gpusearch --test kernels --test metal -- --nocapture
+      # (it has its own code for Apple's processors, which the Linux job never runs)
+      - name: The search's new loop against the one it replaces
+        run: cargo test --locked -p victris-gpusearch --test lines -- --nocapture
 
   green:
     runs-on: ubuntu-latest
