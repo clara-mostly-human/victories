@@ -22,11 +22,11 @@ pub type Waits = [u8; 6];
 /// As a wait of ours in a setup: any.
 const ANY: u8 = u8::MAX;
 
-/// `Waits` of fighter `i` and how long its power-up still runs, before a turn.
+/// `Waits` of fighter `i` and for how many ticks its power-up still runs, the one to come counted.
 pub fn waits(s: &State, i: usize, weapons: &[usize; 3]) -> (Waits, i32) {
     let f = &s.fighters[i];
     let blocked = if f.state == FState::Idle { 0 } else { (f.state_end - s.tick + 1).max(0) };
-    let power = if f.power_until == NO_BUFF { 0 } else { (f.power_until - s.tick).max(0) };
+    let power = if f.power_until == NO_BUFF { 0 } else { (f.power_until - s.tick + 1).max(0) };
     let [gun, push, frost] = weapons.map(|w| f.cd_attack[w]);
     ([blocked, f.cd_move, f.cd_dash, gun, push, frost].map(|w| w.clamp(0, ANY as i32 - 1) as u8), power)
 }
@@ -37,8 +37,8 @@ pub struct Entry {
     pub most: Waits,
     /// the least they must wait
     pub least: Waits,
-    /// we need the power-up; they must not have it
-    pub power: bool,
+    /// we need the power-up for this many ticks more (0: we don't); they must not have it
+    pub power: u8,
     pub no_power: bool,
     pub gain: f32,
     /// `gain` less what is spent for it
@@ -53,7 +53,7 @@ pub struct Entry {
 
 impl Entry {
     fn on(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
-        (0..6).all(|k| me.0[k] <= self.most[k] && them.0[k] >= self.least[k]) && (!self.power || me.1 >= self.ticks as i32) && (!self.no_power || them.1 == 0)
+        (0..6).all(|k| me.0[k] <= self.most[k] && them.0[k] >= self.least[k]) && me.1 >= self.power as i32 && (!self.no_power || them.1 == 0)
     }
 }
 
@@ -186,7 +186,7 @@ fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>,
                 number("theirs", "push").unwrap_or(0),
                 number("theirs", "frost").unwrap_or(0),
             ],
-            power: yes("needs", "power"),
+            power: if yes("needs", "power") { v.get("power_least").and_then(Value::as_i64).unwrap_or(3) as u8 } else { 0 },
             no_power: v.get("them_no_power").and_then(Value::as_bool).unwrap_or(false),
             gain,
             net: v.get("net").and_then(Value::as_f64).map_or(gain, |n| n as f32),
@@ -238,6 +238,10 @@ mod tests {
             s.fighters[0].cd_attack[b.weapons[0]] = 3;
             let on = b.on(&s, 1).expect("on");
             assert_eq!((on.entry.gain, on.entry.net), (20.0, 9.0));
+            // a power-up of theirs in its last tick still counts
+            let mut last = s;
+            last.fighters[0].power_until = last.tick;
+            assert!(b.on(&last, 1).is_none());
             let t = b.turns(&on)[0].1;
             assert_eq!(t.mv, DirIn::Dir(if y { 4 } else { 0 }));
             assert_eq!(t.attack, AttackIn::Named { attack: b.weapons[0] as u8, target: TargetIn::Tile(f([0, 4])) });
