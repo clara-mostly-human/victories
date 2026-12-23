@@ -2243,6 +2243,19 @@ fn one_tick_on(c: &mut Ctx, s: &State) -> Option<(Worth, [u128; 2])> {
         if (v - w.v).abs() > 1e-6 && ONE_SEEN[1].load(std::sync::atomic::Ordering::Relaxed) < 4 {
             let look = c.win.look(s, 1);
             eprintln!("ONE TICK KEY WRONG: {} v {v}, settled {:?}, places {:?}: {s:?}", w.v, c.win.settled_on(s, c.x, &look), places(c.e, s, 1));
+            let (mut ours, mut theirs) = (ours.clone(), theirs.clone());
+            let g = c.last.unwrap().rules.table_on(s, c.x, &mut ours, &mut theirs).0;
+            eprintln!("  of {nr} by {nc} turns {} by {} are left, worth {}; by the slab {:?}", ours.len(), theirs.len(), undominated(&g, ours.len(), theirs.len()).0, one_tick_by_slab(c, s).map(|w| w.0.v));
+            for (k, had) in g.iter().enumerate() {
+                let (o, t) = (ours[k / theirs.len()], theirs[k % theirs.len()]);
+                let mut st = s.clone();
+                step_on(c, &mut st, o, t);
+                let is = endworth::gain(c.e, s, &st, 1, c.x);
+                if is != *had {
+                    eprintln!("  the cell {had}, by the engine {is}: {o:?} {t:?}, after it {:?}", st.fighters);
+                    break;
+                }
+            }
         }
     }
     had

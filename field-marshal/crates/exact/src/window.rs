@@ -223,6 +223,10 @@ fn around(map: &MapData) -> Arc<Vec<u64>> {
 }
 
 impl<'a> Window<'a> {
+    pub fn ends(&self) -> bool {
+        self.ends
+    }
+
     pub fn new(e: &'a Engine) -> Window<'a> {
         let mut h = Mix(0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C);
         for b in e.rules.hash.bytes() {
@@ -642,6 +646,12 @@ impl<'a> Window<'a> {
                 }
             }
             h.iter_mut().for_each(|h| all.iter().for_each(|v| h.add(*v)));
+            if let Some(id) = endworth::places_id(s).filter(|_| place.any) {
+                // (the tables go by the very tile, and see the two in different ways)
+                let [a, b] = [x, 1 - x].map(|i| s.fighters[i].pos[0] as u64 | (s.fighters[i].pos[1] as u64) << 8 | (endworth::held(s, i) as u64) << 16);
+                // (and the picture: a shot to the left isn't the one to the right, though the board shows them alike)
+                h.iter_mut().zip(&ts).for_each(|(h, t)| [id, x as u64 | a << 8 | b << 32, t.id() as u64].iter().for_each(|v| h.add(*v)));
+            }
             if place.any {
                 // where the pads and the zone lie from each
                 for (h, t) in h.iter_mut().zip(&ts) {

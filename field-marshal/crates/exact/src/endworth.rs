@@ -15,24 +15,160 @@
 //!   sooner, by the tile it is on, its waits for a step and a dash, and the pad's own. A health pad
 //!   is worth no more than the hp that are missing, and a pad the zone has closed over by then
 //!   nothing. Who stands outside the zone still loses what it takes until it is back in.
+//! - Where a solve is given what the places at its end are worth (`Places`, from the settled tables of
+//!   the look ahead), that counts in the same way, by the tiles both are on and their waits, in the
+//!   place of the power pads.
+//!
+//! What counts is set for a solve and the threads it runs on (`During`).
 
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use crate::window::counts;
+use std::cell::Cell;
+use victris_engine::crossing::onepass::oneturn::Ends;
 use victris_engine::geom::P;
 use victris_engine::map::PadKind;
 use victris_engine::rules::AttackKind;
+use victris_engine::movemap::{wait_of, Wait};
 use victris_engine::state::{Fighter, NO_BUFF};
 use victris_engine::step::zone_radius_at;
 use victris_engine::{Engine, State};
-use crate::window::counts;
 
-/// --left dash,frost,gun,push,power: hundredths of an hp for a tick each still has to wait at
-/// the end, and for a tick of power-up left
-static LEFT: [AtomicI32; 5] = [const { AtomicI32::new(0) }; 5];
-/// --pads-left: percent of what the pads count for
-static PADS: AtomicI32 = AtomicI32::new(0);
+/// What counts at the end of a solve.
+#[derive(Clone, Copy)]
+pub struct Counted<'a> {
+    /// hundredths of an hp for a tick each still has to wait at the end (dash, frost, gun, push), and
+    /// for a tick of power-up left
+    pub left: [i32; 5],
+    /// percent of what the pads count for
+    pub pads: i32,
+    /// parts of an hp all is rounded to
+    pub unit: i32,
+    /// what the places are worth then
+    pub places: Option<&'a Places<'a>>,
+}
 
-/// --unit: parts of an hp all is rounded to
-static UNIT: AtomicI32 = AtomicI32::new(100);
+impl Counted<'_> {
+    pub const HP: Counted<'static> = Counted { left: [0; 5], pads: 0, unit: 1, places: None };
+}
+
+/// `Ends` as a solve looks it up.
+pub struct Places<'a> {
+    ends: &'a Ends<'a>,
+    /// no two have the same
+    id: u64,
+    /// which fighter is the first of `ends`
+    who: usize,
+    /// by fighter of `ends`, tile and wait: its number in the list; `NOT`: not in it
+    at: [Vec<u16>; 2],
+    /// `ends.worth` in units
+    worth: Vec<Vec<i32>>,
+    /// when each of `ends.pads` is there next as the board stands
+    stocked: Vec<i32>,
+    unit: i32,
+}
+
+impl std::fmt::Debug for Places<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Places {}", self.id)
+    }
+}
+
+const NOT: u16 = u16::MAX;
+/// Room for the waits of the tables.
+const WAITS: usize = 32;
+
+impl<'a> Places<'a> {
+    /// `ends`: of fighter `who` of `s`.
+    pub fn new(ends: &'a Ends<'a>, s: &State, who: usize, unit: i32) -> Places<'a> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let at = ends.lists.each_ref().map(|l| {
+            let mut at = vec![NOT; (l.iter().map(|x| x.0).max().unwrap_or(0) as usize + 1) * WAITS];
+            l.iter().enumerate().for_each(|(k, x)| at[x.0 as usize * WAITS + x.1 as usize] = k as u16);
+            at
+        });
+        let worth = ends.worth.iter().map(|l| l.iter().map(|v| (v * unit as f32).round() as i32).collect()).collect();
+        let stocked = ends.pads.iter().map(|k| s.pads[*k].respawn_tick).collect();
+        Places { ends, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), who, at, worth, stocked, unit }
+    }
+
+    /// Which of the power pads nobody has taken since.
+    fn there(&self, s: &State) -> usize {
+        self.ends.pads.iter().zip(&self.stocked).enumerate().filter(|(_, (k, t))| s.pads[**k].available || s.pads[**k].respawn_tick == **t).fold(0, |a, (i, _)| a | 1 << i)
+    }
+
+    /// To the fighter that is at `a` against the one at `b`, each as `Pads::arrives` has it.
+    #[inline]
+    fn worth(&self, there: usize, a: &Arrives, b: &Arrives) -> i32 {
+        let ours = a[WHO] as usize == self.who;
+        let [p, q] = if ours { [a, b] } else { [b, a] }.map(|x| x[PLACE] as usize);
+        let v = match [self.at[0].get(p), self.at[1].get(q)] {
+            [Some(&i), Some(&j)] if i != NOT && j != NOT => self.worth[there][i as usize * self.ends.lists[1].len() + j as usize],
+            // (pushed or stunned)
+            _ => (self.ends.of(there, ((p / WAITS) as u16, (p % WAITS) as u8), ((q / WAITS) as u16, (q % WAITS) as u8)) * self.unit as f32).round() as i32,
+        };
+        if ours { v } else { -v }
+    }
+}
+
+struct Now {
+    left: Cell<[i32; 5]>,
+    pads: Cell<i32>,
+    unit: Cell<i32>,
+    /// (only while `During` has it)
+    places: Cell<*const Places<'static>>,
+    on: Cell<bool>,
+}
+
+thread_local!(static NOW: Now = const { Now { left: Cell::new([0; 5]), pads: Cell::new(0), unit: Cell::new(1), places: Cell::new(std::ptr::null()), on: Cell::new(false) } });
+
+/// What counts on this thread for as long as this is kept.
+pub struct During<'a> {
+    before: ([i32; 5], i32, i32, *const Places<'static>, bool),
+    kept: std::marker::PhantomData<&'a Places<'a>>,
+}
+
+impl<'a> During<'a> {
+    pub fn new(c: Counted<'a>) -> During<'a> {
+        assert!((1..=100).contains(&c.unit), "an hp has 1 to 100 parts");
+        let places = c.places.map_or(std::ptr::null(), |p| p as *const Places<'a> as *const Places<'static>);
+        let on = c.pads != 0 || c.left != [0; 5] || c.places.is_some();
+        let before = NOW.with(|n| (n.left.replace(c.left), n.pads.replace(c.pads), n.unit.replace(c.unit), n.places.replace(places), n.on.replace(on)));
+        During { before, kept: std::marker::PhantomData }
+    }
+}
+
+impl Drop for During<'_> {
+    fn drop(&mut self) {
+        let (left, pads, unit, places, on) = self.before;
+        NOW.with(|n| { n.left.set(left); n.pads.set(pads); n.unit.set(unit); n.places.set(places); n.on.set(on) });
+    }
+}
+
+/// What the places are worth in the solve that runs on this thread.
+#[inline]
+fn places<'a>() -> Option<&'a Places<'a>> {
+    // SAFETY: only `During` sets it, and takes it back before what it points to can go.
+    unsafe { (NOW.with(|n| n.places.get()) as *const Places<'a>).as_ref() }
+}
+
+#[inline]
+fn left_of(what: usize) -> i32 {
+    NOW.with(|n| n.left.get()[what])
+}
+
+#[inline]
+fn pads_count() -> i32 {
+    NOW.with(|n| n.pads.get())
+}
+
+/// What tells the places of one solve from those of another, and the power pads nobody has taken: a part of every key. None: the places don't count.
+pub fn places_id(s: &State) -> Option<u64> {
+    places().map(|p| p.id << 4 | p.there(s) as u64)
+}
+
+/// How long a fighter is still held.
+pub fn held(s: &State, i: usize) -> i32 {
+    wait_of(s, i).held
+}
 
 /// The most pads this has room for.
 pub const MOST_PADS: usize = 4;
@@ -44,24 +180,17 @@ const HEAL: i32 = 32;
 pub const LATE: i32 = SOON + 1;
 /// A dash that is ready this many ticks after the end, or later, brings nobody sooner to a pad:
 /// it saves less than 4 ticks and the wait for a step, which is at most cooldown and slow.
-pub const DASH_SOON: i32 = 8;
+/// (The tables tell every wait apart.)
+pub const DASH_SOON: i32 = 12;
 /// Later than this at a pad is as good as never.
 const NEVER: i32 = 99;
-
-/// What the end counts for, from now on. To be set before anything is solved.
-pub fn set(left: [i32; 5], pads: i32, unit: i32) {
-    assert!((1..=100).contains(&unit), "an hp has 1 to 100 parts");
-    UNIT.store(unit, Relaxed);
-    LEFT.iter().zip(left).for_each(|(l, v)| l.store(v, Relaxed));
-    PADS.store(pads, Relaxed);
-}
 
 /// The settings as one list: all 0 when only hp count.
 pub fn settings() -> [i32; 7] {
     std::array::from_fn(|i| match i {
-        0..=4 => LEFT[i].load(Relaxed),
-        5 => PADS.load(Relaxed),
-        _ if on() => UNIT.load(Relaxed),
+        0..=4 => left_of(i),
+        5 => pads_count(),
+        _ if on() => unit(),
         _ => 0,
     })
 }
@@ -69,19 +198,19 @@ pub fn settings() -> [i32; 7] {
 /// Whether anything but the hp counts.
 #[inline]
 pub fn on() -> bool {
-    PADS.load(Relaxed) != 0 || LEFT.iter().any(|l| l.load(Relaxed) != 0)
+    NOW.with(|n| n.on.get())
 }
 
 /// What one hp is in the worths of a solve.
 #[inline]
 pub fn unit() -> i32 {
-    if on() { UNIT.load(Relaxed) } else { 1 }
+    NOW.with(|n| n.unit.get())
 }
 
 /// Hundredths of an hp in `unit`s.
 #[inline]
 fn round(v: i32) -> i32 {
-    (v * UNIT.load(Relaxed) + 50).div_euclid(100)
+    (v * unit() + 50).div_euclid(100)
 }
 
 /// What one tick from `s` to `st` brings fighter `x`, `r` ticks from the end before it.
@@ -104,12 +233,12 @@ fn power(f: &Fighter, end: i32) -> i32 {
 /// tick: the wait that is left there. `what`: 0 the dash, 1 + k the attack k.
 #[inline]
 pub fn costs(what: usize, every: i32, r: u32) -> i32 {
-    round(LEFT[what].load(Relaxed) * (every - r as i32).max(0))
+    round(left_of(what) * (every - r as i32).max(0))
 }
 
 /// What a tick changes in what is left over at the end, to fighter `x`.
 pub fn left_over(s: &State, st: &State, r: u32, x: usize) -> i32 {
-    let c: [i32; 5] = std::array::from_fn(|i| LEFT[i].load(Relaxed));
+    let c = NOW.with(|n| n.left.get());
     if st.result.is_some() {
         return 0;
     }
@@ -128,7 +257,7 @@ pub fn pads_left(e: &Engine, s: &State, x: usize) -> i32 {
         return 0;
     }
     let pads = Pads::at_end(e, s);
-    let [a, b] = [x, 1 - x].map(|i| pads.arrives(s.fighters[i].pos, s.fighters[i].cd_move, s.fighters[i].cd_dash));
+    let [a, b] = [x, 1 - x].map(|i| pads.arrives(i, s.fighters[i].pos, wait_of(s, i)));
     pads.split(&a, &b).with([x, 1 - x].map(|i| room(s.fighters[i].hp)))
 }
 
@@ -145,8 +274,10 @@ pub fn room(hp: i32) -> i32 {
     (130 - hp).clamp(0, HEAL)
 }
 
-/// Ticks until a fighter is on each pad and can take it, and last those until it is inside the zone.
-pub type Arrives = [i32; MOST_PADS + 1];
+/// Ticks until a fighter is on each pad and can take it, then those until it is inside the zone, then which fighter it is and its place for `Places`.
+pub type Arrives = [i32; MOST_PADS + 3];
+const WHO: usize = MOST_PADS + 1;
+const PLACE: usize = MOST_PADS + 2;
 
 #[inline]
 fn apart(a: P, b: P) -> i32 {
@@ -180,6 +311,8 @@ pub struct Pads {
     /// how far the zone reaches in the tick after the end, and what a tick outside it costs
     radius: i32,
     burns: i32,
+    /// of the power pads in `Places` those nobody has taken
+    there: usize,
 }
 
 impl Pads {
@@ -190,12 +323,14 @@ impl Pads {
 
     /// The pads as they are at the tick `end` if none is taken until then.
     pub fn by(e: &Engine, s: &State, end: i32) -> Pads {
-        let mut v = Pads { n: 0, at: [[0, 0]; MOST_PADS], health: [false; MOST_PADS], wait: [NEVER; MOST_PADS], open: [SOON; MOST_PADS], much: PADS.load(Relaxed), center: e.map.center, radius: i32::MAX / 2, burns: 0 };
+        let mut v = Pads { n: 0, at: [[0, 0]; MOST_PADS], health: [false; MOST_PADS], wait: [NEVER; MOST_PADS], open: [SOON; MOST_PADS], much: pads_count(), center: e.map.center, radius: i32::MAX / 2, burns: 0, there: places().map_or(0, |p| p.there(s)) };
         if v.much == 0 {
             return v;
         }
         assert!(e.map.pads.len() <= MOST_PADS, "more than {MOST_PADS} pads");
-        for (p, q) in e.map.pads.iter().zip(&s.pads) {
+        // (the tables have the power pads in them)
+        let tables = places().is_some();
+        for (p, q) in e.map.pads.iter().zip(&s.pads).filter(|x| !tables || x.0.kind == PadKind::Health) {
             v.at[v.n] = p.pos;
             v.health[v.n] = p.kind == PadKind::Health;
             v.wait[v.n] = if q.available { 0 } else { (q.respawn_tick - end).clamp(0, NEVER) };
@@ -217,7 +352,7 @@ impl Pads {
 
     /// All that `by` reads of the zone, as a number: 0 where it does not matter yet.
     pub fn zone_key(e: &Engine, end: i32) -> u64 {
-        if PADS.load(Relaxed) == 0 || !closing(e, end) {
+        if pads_count() == 0 || !closing(e, end) {
             return 0;
         }
         // (when it closes over each of the pads hangs on how far it is by then, and when it
@@ -227,10 +362,16 @@ impl Pads {
         1 + (zone_radius_at(&e.rules, &e.map, end + 1) as u64) + ((next.min(SOON + 1) as u64) << 8)
     }
 
-    /// When a fighter on `from` that waits so long for its next step and dash is at each pad.
+    /// When fighter `who` on `from` that waits so long for its next step and dash is at each pad.
     #[inline]
-    pub fn arrives(&self, from: P, step: i32, dash: i32) -> Arrives {
-        let mut out = [NEVER; MOST_PADS + 1];
+    pub fn arrives(&self, who: usize, from: P, wait: Wait) -> Arrives {
+        let (step, dash) = (wait.step, wait.dash);
+        let mut out = [NEVER; MOST_PADS + 3];
+        out[WHO] = who as i32;
+        if let Some(p) = places() {
+            let (tile, wait) = p.ends.place(from, wait);
+            out[PLACE] = (tile as usize * WAITS + wait as usize) as i32;
+        }
         for k in 0..self.n {
             out[k] = way(apart(from, self.at[k]), step, dash).max(self.wait[k]);
         }
@@ -242,6 +383,9 @@ impl Pads {
     #[inline]
     pub fn split(&self, a: &Arrives, b: &Arrives) -> Share {
         let mut v = Share { power: self.burns * (b[MOST_PADS] - a[MOST_PADS]), heals: [0; 2] };
+        if let Some(p) = places() {
+            v.power += p.worth(self.there, a, b);
+        }
         for k in 0..self.n {
             let (near, gap) = (a[k].min(b[k]), (a[k] - b[k]).abs());
             if near > self.open[k] || gap == 0 {
@@ -278,17 +422,19 @@ pub struct Counts {
 /// `Counts` of `s` with `r` ticks to go, when each fighter gets no farther than `far` in them.
 pub fn matters(e: &Engine, s: &State, r: u32, far: [i32; 2]) -> Counts {
     let mut v = Counts::default();
-    if PADS.load(Relaxed) == 0 {
-        return v;
-    }
     let end = s.tick + r as i32;
     if end >= e.rules.max_ticks {
+        return v;
+    }
+    let tables = places().is_some();
+    v.any = tables;
+    if pads_count() == 0 {
         return v;
     }
     let slow = closing(e, end);
     let last = if slow { zone_radius_at(&e.rules, &e.map, end + SOON) } else { i32::MAX };
     let most = e.rules.move_cooldown + e.rules.attacks.iter().map(|a| match a.kind { AttackKind::Area { slow, .. } => slow, _ => 0 }).max().unwrap_or(0);
-    for (k, (p, q)) in e.map.pads.iter().zip(&s.pads).enumerate() {
+    for (k, (p, q)) in e.map.pads.iter().zip(&s.pads).enumerate().filter(|x| !tables || x.1 .0.kind == PadKind::Health) {
         let wait = if q.available { 0 } else { (q.respawn_tick - end).max(0) };
         if wait > SOON {
             continue;

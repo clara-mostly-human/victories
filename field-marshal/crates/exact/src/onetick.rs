@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use victris_engine::geom::P;
+use victris_engine::movemap::{wait_of, Wait};
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
 use crate::endworth::{self, room, Arrives, Pads, Share};
@@ -279,12 +280,13 @@ impl<'a> OneTick<'a> {
         // what it uses up
         let more = endworth::on();
         let pads_then = Pads::by(e, s, s.tick + 1);
-        let waits = |z: usize, l: &[Body], alone: &[Alone]| -> Vec<(i32, i32, Arrives, i32)> {
+        let waits = |z: usize, l: &[Body], alone: &[Alone]| -> Vec<(Wait, Arrives, i32)> {
             if !more {
                 return Vec::new();
             }
             let f = &s.fighters[who[z]];
             let slow = victris_engine::step::slow_penalty(map, s, who[z], s.tick);
+            let held = (endworth::held(s, who[z]) - 1).max(0);
             l.iter().zip(alone).map(|(b, q)| {
                 let step = if matches!(b.go, Go::Step(_)) { e.rules.move_cooldown + slow } else { f.cd_move } - 1;
                 let dash = if dashes(b) { e.rules.dash_cooldown } else { f.cd_dash } - 1;
@@ -292,7 +294,8 @@ impl<'a> OneTick<'a> {
                 if let (true, AttackIn::Named { attack, .. }) = (b.burst, b.turn.attack) {
                     spent += endworth::costs(1 + attack as usize, e.rules.attacks[attack as usize].cooldown, 1);
                 }
-                (step, dash, pads_then.arrives(if plain { q.at } else { start[z] }, step, dash), spent)
+                let wait = Wait { step, dash, held: if dashes(b) { e.rules.dash_recovery } else { held } };
+                (wait, pads_then.arrives(who[z], if plain { q.at } else { start[z] }, wait), spent)
             }).collect()
         };
         let (wa, wb) = (waits(0, &ba, &la), waits(1, &bb, &lb));
@@ -329,7 +332,7 @@ impl<'a> OneTick<'a> {
                     let (mut pads, mut spent) = (Share::default(), 0);
                     if more {
                         let then = Pads::at_end(e, &st);
-                        let [p, q] = who.map(|i| then.arrives(st.fighters[i].pos, st.fighters[i].cd_move, st.fighters[i].cd_dash));
+                        let [p, q] = who.map(|i| then.arrives(i, st.fighters[i].pos, wait_of(&st, i)));
                         pads = then.split(&p, &q);
                         spent = endworth::left_over(s, &st, 1, us);
                     }
@@ -338,9 +341,9 @@ impl<'a> OneTick<'a> {
                     let (mut pads, mut spent) = (Share::default(), 0);
                     if more {
                         let (p, q) = (&wa[na], &wb[nb]);
-                        let arrives = [if at[0] == qa.at { p.2 } else { pads_then.arrives(at[0], p.0, p.1) }, if at[1] == qb.at { q.2 } else { pads_then.arrives(at[1], q.0, q.1) }];
+                        let arrives = [if at[0] == qa.at { p.1 } else { pads_then.arrives(who[0], at[0], p.0) }, if at[1] == qb.at { q.1 } else { pads_then.arrives(who[1], at[1], q.0) }];
                         pads = pads_then.split(&arrives[0], &arrives[1]);
-                        spent = q.3 - p.3;
+                        spent = q.2 - p.2;
                     }
                     ends.push(End { hp: [hp[0] - cost[0], hp[1] - cost[1]], at, powered: runs, pads, spent });
                 }
@@ -542,6 +545,10 @@ impl<'a> OneTick<'a> {
             }
             add(place.pads.iter().fold(0i64, |a, q| a << 12 | q.map_or(0, |(wait, open)| 1 << 11 | (wait as i64) << 5 | open as i64)));
             add((s.tick + 1 >= e.rules.max_ticks) as i64 | (place.zone as i64) << 1 | (place.any as i64) << 16);
+            if let Some(id) = endworth::places_id(s) {
+                add(id as i64);
+                add(x as i64 | (endworth::held(s, 0) as i64) << 8 | (endworth::held(s, 1) as i64) << 16);
+            }
         }
         for a in s.areas().iter().filter(|a| a.explodes_tick == s.tick) {
             let them = 1 - a.owner as usize;

@@ -2,10 +2,11 @@
 //! 130 more), and what each first move gives up. `Exact::ask` is the way in.
 //!
 //! `solver.rs` is the solver of `grow3` (commit 64ee1e7b1) as it stands, without its command line; `onetick`, `endworth`, `flight`,
-//! `window`, `store` and `situation` are the parts of the bot crate of that commit it stands on. Nothing in them was changed.
+//! `window`, `store` and `situation` are the parts of the bot crate of that commit it stands on. Changed since: what counts at the end is set
+//! for each solve (`endworth::During`), and can hold what every place is worth then (`endworth::Places`).
 
 #[allow(dead_code)]
-mod endworth;
+pub mod endworth;
 #[allow(dead_code)]
 mod flight;
 #[allow(dead_code)]

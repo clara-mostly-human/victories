@@ -1,6 +1,7 @@
 //! The three layers as one player: the movement map crossed with the setups and the shots (`victris_engine::tactics`), the exact
 //! solver for the next 3 ticks, and the strategy's nudge. For each turn it says what is played and what each layer said of every way to play it.
 
+use crate::endworth::{Counted, Places};
 use crate::{Answer, Ask, Exact};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -12,7 +13,7 @@ use victris_engine::movemap::facts::Facts;
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
 use victris_engine::state::{Area, State};
-use victris_engine::tactics::{attack_of, played, settle, turn, Turn};
+use victris_engine::tactics::{attack_of, played, settle, turn, Shares, Turn};
 use victris_engine::{Engine, RawTurn};
 
 /// The ticks the exact solver looks ahead, unless told otherwise (`solver`).
@@ -21,7 +22,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 15] = ["solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 19] = ["ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -29,11 +30,13 @@ pub struct Layers {
     exact: Exact,
     /// the weights of the other's move this very turn (`habits::Part::All`)
     now: Vec<f32>,
-    /// hp at most for a dash of ours, and of theirs, that has to save its fighter after a way (`tactics::settle`); 0 and 0: not looked at
-    saves: [f32; 2],
+    /// how much each part of a way counts; `dash` 0 and 0: not looked at
+    shares: Shares,
     /// an attack the solver leaves out because it can't matter within its ticks (a frost goes off after them) gives up what the move alone does
     unlisted: bool,
-    /// the ticks the exact solver looks ahead (`EXACT`), with a frost near as many as it takes to go off
+    /// the exact solver counts what the settled tables say of the places at its last tick
+    ends: bool,
+    /// the ticks the exact solver looks ahead at most, with a frost near as many as it takes to go off: `EXACT` first, then as many more as it has time for
     solver: u32,
 }
 
@@ -41,6 +44,8 @@ pub struct Layers {
 pub struct Judged {
     pub as_is: Answer,
     pub without: [Option<Answer>; 2],
+    /// how many ticks it looked ahead
+    pub ticks: u32,
 }
 
 /// What every position is worth (`settled`): as they are made, and as `Settled::pack` puts them down.
@@ -55,6 +60,8 @@ pub struct Played {
     pub found: Turn,
     /// milliseconds: the ticks ahead, and the exact solver (they run side by side)
     pub ms: [f64; 2],
+    /// the ticks the exact solver looked ahead; 0: it had no answer
+    pub ticks: u32,
 }
 
 impl Layers {
@@ -110,7 +117,7 @@ impl Layers {
         o.icy = icy.map(|b| Icy::read(c.m, b)).transpose()?;
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, saves: [0.0; 2], unlisted: true, solver: EXACT };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT, ends: false };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -137,9 +144,17 @@ impl Layers {
             "answer" => o.answer = [v[0], v[1]],
             "struck" => o.strikes_ahead = v[0] != 0.0,
             "blast" => o.later_frosts = Some(v[0]).filter(|x| *x >= 0.0),
+            "ends" => {
+                let n = |k: usize| v[k] as i32;
+                self.ends = v[7] != 0.0;
+                self.exact = Exact::counting(self.e, Counted { left: [n(0), n(1), n(2), n(3), n(4)], pads: n(5), unit: n(6), places: None });
+            }
             "solver" => self.solver = v[0] as u32,
             "unlisted" => self.unlisted = v[0] != 0.0,
-            "saves" => self.saves = [v[0], v[1]],
+            "saves" => self.shares.dash = [v[0], v[1]],
+            "ahead" => self.shares.ahead = v[0],
+            "mark" => self.shares.mark = v[0],
+            "press" => o.press = v[0],
             "deep" => o.deep = v[0] as usize,
             "uses" => o.uses = [v[0], v[1], v[2], v[3]],
             _ => panic!("no switch {k}"),
@@ -159,22 +174,33 @@ impl Layers {
     /// What the exact solver says, and the milliseconds it took.
     pub fn judge(&self, s: &State, x: usize, secs: f64, threads: usize) -> (Option<Judged>, f64) {
         let t0 = Instant::now();
-        let ask = |s: &State, ticks: u32| self.exact.ask(s, x, &Ask { ticks, secs: secs - t0.elapsed().as_secs_f64(), threads, attacks: true, ..Default::default() });
-        let (mut found, mut deep) = (ask(s, self.solver), self.solver);
-        if let Some(ticks) = self.frost(s, x).filter(|t| *t > self.solver) {
-            // (only when it got through in time)
-            let whole = |a: &Answer| a.attacks.iter().flatten().flatten().all(|r| r.exact);
-            if let Some(more) = ask(s, ticks).filter(whole) {
-                (found, deep) = (Some(more), ticks);
-            }
+        let ask = |s: &State, ticks: u32| {
+            let ends = self.ends.then(|| self.o.ends(self.e, s, x, ticks as usize));
+            let places = ends.as_ref().map(|t| Places::new(t, s, x, self.exact.unit()));
+            self.exact.ask(s, x, &Ask { ticks, secs: secs - t0.elapsed().as_secs_f64(), threads, attacks: true, places: places.as_ref(), ..Default::default() })
+        };
+        let (mut found, mut deep) = (ask(s, EXACT.min(self.solver)), EXACT.min(self.solver));
+        // (a tick more at a time, for as long as it gets through in time)
+        let whole = |a: &Answer| a.attacks.iter().flatten().flatten().all(|r| r.exact);
+        for ticks in deep + 1..=self.solver.max(self.frost(s, x).unwrap_or(0)) {
+            let Some(more) = ask(s, ticks).filter(whole) else { break };
+            (found, deep) = (Some(more), ticks);
         }
         let without = [x, 1 - x].map(|i| {
             let mut n = *s;
             n.fighters[i].cd_dash = n.fighters[i].cd_dash.max(deep as i32 + 1);
-            (self.saves != [0.0; 2] && found.is_some() && n.fighters[i].cd_dash != s.fighters[i].cd_dash).then(|| ask(&n, deep)).flatten()
+            (self.shares.dash != [0.0; 2] && found.is_some() && n.fighters[i].cd_dash != s.fighters[i].cd_dash).then(|| ask(&n, deep)).flatten()
         });
-        let found = found.map(|as_is| Judged { as_is, without });
+        let found = found.map(|as_is| Judged { as_is, without, ticks: deep });
         (found, t0.elapsed().as_secs_f64() * 1e3)
+    }
+
+    /// The worth of `s` over `ticks` ticks by the exact solver, and by it with its shortcuts off (`Exact::plainly`).
+    pub fn check(&self, s: &State, x: usize, ticks: u32, secs: f64) -> [Option<f32>; 2] {
+        let ends = self.ends.then(|| self.o.ends(self.e, s, x, ticks as usize));
+        let places = ends.as_ref().map(|t| Places::new(t, s, x, self.exact.unit()));
+        let ask = Ask { ticks, secs, places: places.as_ref(), ..Default::default() };
+        [self.exact.ask(s, x, &ask).map(|a| a.worth), self.exact.plainly(s, x, &ask)]
     }
 
     /// What the look many ticks ahead says, and the milliseconds it took.
@@ -197,10 +223,10 @@ impl Layers {
                 }
                 (w.gives, w.mixed) = (risk.map(|r| (r.gives, r.turn, r.exact)), risk.map_or(0.0, |r| r.mixed));
             }
-            settle(&mut found.list, self.saves);
+            settle(&mut found.list, &self.shares);
         }
         let turn = played(&self.o, self.e, s, x, &found.list[0], &found.replies);
-        Played { turn, found, ms }
+        Played { turn, found, ms, ticks: exact.map_or(0, |a| a.ticks) }
     }
 
     /// The ticks until the last frost of the other's goes off that would hit fighter `x` where it stands, or one of ours near the other.
@@ -225,6 +251,6 @@ impl Layers {
                 "usual": (usual[w.go] * 1e4).round() / 1e4, "habit": p.found.habit.iter().find(|q| q.0 == w.go).map(|q| (q.1 * 1e4).round() / 1e4) })
         }).collect();
         json!({ "tick": s.tick, "seat": x, "us": side(x), "them": side(1 - x), "mode": format!("{:?}", p.found.mode), "ways": ways,
-            "played": { "go": go_name(crate::go_of(&p.turn)), "attack": name(attack_of(&p.turn)) }, "ms": p.ms.map(|m| m.round()) })
+            "played": { "go": go_name(crate::go_of(&p.turn)), "attack": name(attack_of(&p.turn)) }, "ms": p.ms.map(|m| m.round()), "exact ticks": p.ticks })
     }
 }

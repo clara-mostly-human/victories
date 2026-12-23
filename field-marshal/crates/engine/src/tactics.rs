@@ -52,10 +52,26 @@ impl Weighed {
 /// 0.4 (+-0.1) in songbird's games and 0.3 in today's bot's against itself, held against moves that give up nothing in positions of the same worth.
 const MARK: f32 = 0.7;
 
+/// How much each part of a way counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Shares {
+    /// of the look many ticks ahead
+    pub ahead: f32,
+    /// of what the exact solver says it gives up
+    pub mark: f32,
+    /// hp at most for a dash of ours that alone can save us after it, and for one of theirs that has to save them
+    pub dash: [f32; 2],
+}
+
+impl Default for Shares {
+    fn default() -> Shares {
+        Shares { ahead: 1.0, mark: MARK, dash: [0.0; 2] }
+    }
+}
+
 /// Puts the parts together and the best first. The look many ticks ahead goes by how the other really moves; the exact solver knows the one answer that punishes a
-/// way most, and of what that takes `MARK` counts beside it.
-/// `dash`: what a dash costs us that only it can save us after a way, and what it is worth to us that one of theirs has to save them.
-pub fn settle(list: &mut [Weighed], dash: [f32; 2]) {
+/// way most.
+pub fn settle(list: &mut [Weighed], shares: &Shares) {
     // (a way the solver had no time to finish counts as giving up what the worst finished one does: it must not come out on
     // top because nobody looked)
     let worst = list.iter().filter_map(|w| w.gives.filter(|g| g.2)).map(|g| g.0).reduce(f32::max);
@@ -65,7 +81,7 @@ pub fn settle(list: &mut [Weighed], dash: [f32; 2]) {
             (g, Some(worst)) => g.map_or(worst, |g| g.0.max(worst)),
             (_, None) => 0.0,
         };
-        w.tactics = w.deep() - MARK * gives - w.saves[0].min(dash[0]) + w.saves[1].min(dash[1]);
+        w.tactics = shares.ahead * w.deep() - shares.mark * gives - w.saves[0].min(shares.dash[0]) + w.saves[1].min(shares.dash[1]);
     }
     list.sort_by(|a, b| b.total().total_cmp(&a.total()).then((a.attack, a.go).cmp(&(b.attack, b.go))));
 }
@@ -93,7 +109,10 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
     };
     let replies = by_habit(1 - x);
     let mode = Mode::of(c.facts, e, s, x);
-    let nudges = mode.nudges(c.facts, e, s, x);
+    let mut nudges = mode.nudges(c.facts, e, s, x);
+    if mode == Mode::Press && s.fighters[x].cd_dash > 0 {
+        nudges.iter_mut().for_each(|n| *n *= o.press);
+    }
     let habit = by_habit(x);
     let ways = o.ways(e, s, x, &replies, &habit, threads);
     let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], tactics: 0.0 }).collect();
@@ -110,7 +129,7 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
             }
         }
     }
-    settle(&mut list, [0.0; 2]);
+    settle(&mut list, &Shares::default());
     Some(Turn { mode, list, replies, habit })
 }
 

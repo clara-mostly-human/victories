@@ -11,7 +11,7 @@ use crate::geom::{chebyshev, DIR_VEC, P};
 use crate::habits::{may, ARMED, FAR, FEET, KINDS};
 use crate::map::PadKind;
 use crate::movemap::facts::Facts;
-use crate::movemap::{parallel, turn_of, wait_of, Board, Wait, GOS};
+use crate::movemap::{parallel, turn_of, wait_of, Board, MoveMap, Wait, GOS};
 use crate::rules::AttackKind;
 use crate::setupbook::{waits, weapons, Waits};
 use crate::setuppack::query;
@@ -203,6 +203,67 @@ impl Kept {
     }
 }
 
+/// What the places after some ticks are worth (`OnePass::ends`).
+pub struct Ends<'a> {
+    o: &'a OnePass<'a>,
+    /// which of the tables' waits a wait is, by step, dash and held (`WAITS` of each)
+    waits: Vec<u8>,
+    mix: Mix,
+    /// by fighter, ours first: how much more its hits are, and for how long its gun, push and frost still load
+    pay: [f32; 2],
+    late: [[usize; 3]; 2],
+    coming: Vec<Coming>,
+    /// the power pads that count, by their number on the map; which of them nobody has taken is a bit each
+    pub pads: Vec<usize>,
+    /// where each can be: the tile and the wait
+    pub lists: [Vec<(u16, u8)>; 2],
+    /// by the pads still there, our place and theirs
+    pub worth: Vec<Vec<f32>>,
+}
+
+/// More than any wait.
+const WAITS: usize = 16;
+
+/// Which of the tables' waits comes nearest to one, by step, dash and held.
+fn near_waits(m: &MoveMap) -> Vec<u8> {
+    let find = |ok: &dyn Fn(&Wait) -> bool| m.waits.iter().position(|w| ok(w));
+    let one = |k: usize| {
+        let w = Wait { step: (k / WAITS / WAITS) as i32, dash: (k / WAITS % WAITS) as i32, held: (k % WAITS) as i32 };
+        let dash = w.dash.max(w.held);
+        find(&|x| *x == w).or_else(|| find(&|x| x.held == 0 && x.step == w.step.max(w.held).min(1) && x.dash == dash)).or_else(|| find(&|x| x.held == 0 && x.step == 0 && x.dash == dash)).unwrap_or(0) as u8
+    };
+    (0..WAITS * WAITS * WAITS).map(one).collect()
+}
+
+impl Ends<'_> {
+    /// The place of a fighter that stands there and waits so.
+    pub fn place(&self, at: P, w: Wait) -> (u16, u8) {
+        let m = self.o.c.m;
+        let k = [w.step, w.dash, w.held].iter().fold(0, |k, v| k * WAITS + (*v).clamp(0, WAITS as i32 - 1) as usize);
+        (m.place(m.tile_at(at)) as u16, self.waits[k])
+    }
+
+    /// What our place and theirs are worth, `there`: the pads still there.
+    pub fn of(&self, there: usize, (a, wa): (u16, u8), (b, wb): (u16, u8)) -> f32 {
+        let (o, c) = (self.o, self.o.c);
+        let (n, w, a, wa, b, wb) = (c.m.tiles.len(), c.m.n_waits(), a as usize, wa as usize, b as usize, wb as usize);
+        let (home, mirror) = c.home[a];
+        let k = ((home * w + wa) * w + wb) * n + c.mirrored[mirror][b] as usize;
+        let (g, l) = o.settled.at(k, &self.mix);
+        let mut v = g - l;
+        if there != 0 {
+            let coming: Vec<Coming> = self.coming.iter().enumerate().filter(|x| there >> x.0 & 1 != 0).map(|x| *x.1).collect();
+            let more = o.pads.as_ref().unwrap().at(&coming, k, (a, wa), (b, wb));
+            v += more[0] - more[1];
+        }
+        for (side, place) in [(a * n + b) * w + wb, (b * n + a) * w + wa].into_iter().enumerate() {
+            let late: f32 = (0..3).map(|i| o.late(i, o.hot.of(side, i, place), self.late[side][i])).sum();
+            v += self.pay[side] * if side == 0 { late } else { -late };
+        }
+        v
+    }
+}
+
 impl OnePass<'_> {
     /// Every way to play this turn for fighter `x` of `s`. `replies`: the odds of the other's moves of this very turn, `habit`: of ours, as the other
     /// sees us.
@@ -253,6 +314,28 @@ impl OnePass<'_> {
         s.areas[n] = Area { id: s.next_projectile_id, owner: x as u8, attack: attack as u8, pos: at, origin: from, launched_tick: s.tick, explodes_tick: s.tick + fuse, radius, damage: e.rules.attacks[attack].damage, slow };
         s.n_areas += 1;
         Some((at, hits))
+    }
+
+    /// What every pair of places both can be on after `ticks` more ticks is worth to fighter `x` of `s` less what it is worth to the other, by the settled tables,
+    /// the power pads still to come and the weapons as they are if none is used by then.
+    pub fn ends(&self, e: &Engine, s: &State, x: usize, ticks: usize) -> Ends<'_> {
+        let c = self.c;
+        let feet = c.feet_of(e, s, [x, 1 - x]);
+        let with = [x, 1 - x].map(|i| waits(s, i, &weapons(e)));
+        let at = |i: usize| (c.m.place(c.m.tile_at(s.fighters[i].pos)), feet.waits.iter().position(|w| *w == wait_of(s, i)).unwrap());
+        let lists = [(0, x), (1, 1 - x)].map(|(who, i)| {
+            let (tile, wait) = at(i);
+            let last = c.ahead(&feet, who, tile, wait, ticks).pop().unwrap();
+            let mut l: Vec<(u16, u8)> = last.list.iter().map(|(t, w)| (*t, feet.near[*w as usize] as u8)).collect();
+            l.sort_unstable();
+            l.dedup();
+            l
+        });
+        let coming = self.pads.as_ref().map_or(Vec::new(), |t| t.coming(s, ticks));
+        let pads = self.pads.as_ref().map_or(Vec::new(), |t| coming.iter().map(|x| t.pad(x.0)).collect());
+        let mut out = Ends { o: self, waits: near_waits(c.m), mix: self.settled.mix(left(&with, ticks)), pay: with.map(|w| more(e, w.1 > ticks as i32)), late: with.map(|w| [0, 1, 2].map(|i| (w.0[3 + i] as usize).saturating_sub(ticks))), coming, pads, lists, worth: Vec::new() };
+        out.worth = (0..1usize << out.pads.len()).map(|there| out.lists[0].iter().flat_map(|a| out.lists[1].iter().map(|b| out.of(there, *a, *b)).collect::<Vec<_>>()).collect()).collect();
+        out
     }
 
     /// The odds of the other's moves of this very turn, `replies` by habit, bent by what each brings it against ours (`OnePass::answer`).

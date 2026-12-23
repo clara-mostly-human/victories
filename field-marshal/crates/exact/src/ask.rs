@@ -1,6 +1,7 @@
 //! The solver asked for one position: its worth, both best mixes, and by first move what it gives up.
 
 use super::*;
+use crate::endworth::{Counted, During, Places};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Mutex;
@@ -22,11 +23,13 @@ pub struct Ask<'a> {
     /// seconds (it can run some tenths over); what is not done by then is marked (`Risk::exact`), and without a worth there is no answer
     pub secs: f64,
     pub threads: usize,
+    /// what the places at the end are worth beside what the solver counts for everybody (`Exact::counting`); only for one that counts more than hp
+    pub places: Option<&'a Places<'a>>,
 }
 
 impl Default for Ask<'_> {
     fn default() -> Self {
-        Ask { ticks: 3, goes: &[], attacks: false, worst: false, secs: 1e9, threads: 1 }
+        Ask { ticks: 3, goes: &[], attacks: false, worst: false, secs: 1e9, threads: 1, places: None }
     }
 }
 
@@ -67,6 +70,8 @@ pub struct Exact {
     games: Cache,
     worths: Cache,
     bounds: Cache,
+    /// what counts beside the places of an `Ask`
+    counted: Counted<'static>,
 }
 
 /// A move (with an attack) and its turns, the one that loses least against the mix found first.
@@ -88,8 +93,35 @@ fn attack_of(t: &RawTurn) -> usize {
 impl Exact {
     /// Some hundredths of a second, and 24 MB.
     pub fn new(e: &Engine) -> Exact {
+        Exact::counting(e, Counted::HP)
+    }
+
+    /// The same where more than hp counts at the last tick.
+    pub fn counting(e: &Engine, counted: Counted<'static>) -> Exact {
         let e = kept_engine(e);
-        Exact { e, rules: OneTick::new(e), win: Window::new(e), games: Cache::new(18), worths: Cache::new(18), bounds: Cache::new(18) }
+        let _now = During::new(counted);
+        Exact { e, rules: OneTick::new(e), win: Window::new(e), games: Cache::new(18), worths: Cache::new(18), bounds: Cache::new(18), counted }
+    }
+
+    /// In how many parts of an hp it counts.
+    pub fn unit(&self) -> i32 {
+        self.counted.unit
+    }
+
+    /// What `s` is worth with every shortcut of the solver off: each pair of turns stepped by the engine, down to the last tick. To hold `ask` against (two ticks: some
+    /// tenths of a second and up).
+    pub fn plainly(&self, s: &State, seat: usize, ask: &Ask) -> Option<f32> {
+        let counted = Counted { places: ask.places, ..self.counted };
+        let _now = During::new(counted);
+        let mut c = Ctx { merge: false, waste: false, bound: false, last: None, near: None, ..self.ctx(seat, ask, Instant::now()) };
+        let v = value(&mut c, s, ask.ticks);
+        (!c.stop).then_some(v as f32 / counted.unit as f32)
+    }
+
+    /// Whether every game of the last tick is worked out cell by cell with the engine too; the first that differs is told on stderr.
+    pub fn check_last_ticks(on: bool) {
+        ONE_CHECK.store(on, Relaxed);
+        ONE_KEYS.store(on, Relaxed);
     }
 
     fn ctx(&self, seat: usize, ask: &Ask, t0: Instant) -> Ctx<'_> {
@@ -107,6 +139,9 @@ impl Exact {
         if s.result.is_some() || ask.ticks == 0 {
             return None;
         }
+        let counted = Counted { places: ask.places, ..self.counted };
+        assert!(ask.places.is_none() || self.win.ends(), "a solver that counts hp only");
+        let (_now, unit) = (During::new(counted), counted.unit as f32);
         let (r, t0) = (ask.ticks, Instant::now());
         let mut c = self.ctx(seat, ask, t0);
         let v = value(&mut c, s, r);
@@ -161,6 +196,7 @@ impl Exact {
             std::thread::scope(|sc| {
                 for _ in 1..ask.threads {
                     sc.spawn(|| {
+                        let _now = During::new(counted);
                         let mut c = self.ctx(seat, ask, t0);
                         c.memo.insert(key(s, r), Node { v: root.v, xs: root.xs.clone(), ys: root.ys.clone() });
                         work(&mut c);
@@ -170,6 +206,12 @@ impl Exact {
             });
         } else {
             work(&mut c);
+        }
+        // (from parts of an hp)
+        out.worth /= unit;
+        for r in out.goes.iter_mut().chain(out.attacks.iter_mut().flatten()).flatten() {
+            (r.gives, r.mixed) = (r.gives / unit, r.mixed / unit);
+            r.worst = r.worst.map(|w| (w.0 / unit, w.1));
         }
         Some(out)
     }
