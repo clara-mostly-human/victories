@@ -917,7 +917,8 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
         // every turn of both for `store_depth` ticks, the network judging the ends
         let t0 = std::time::Instant::now();
         let asked = crate::netsolve::Asked { among: None, until: t0 + std::time::Duration::from_millis(pb.store_solve_ms), threads: 1, most: pb.store_depth };
-        let got = crate::netall::All::new(e, net, me, &asked).solve(s, pb.store_depth);
+        // (the kept engine: its tables of shots off walls are made once)
+        let got = crate::netall::All::new(solver::lasting(e), net, me, &asked).solve(s, pb.store_depth);
         let us = t0.elapsed().as_micros() as u64;
         st.solve_us.fetch_add(us, Relaxed);
         st.solve_worst_us.fetch_max(us, Relaxed);

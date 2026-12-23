@@ -2316,6 +2316,10 @@ fn store_decide(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     }
     let Some(said) = crate::storeplay::ask(&t.engine, &s, t.me, t.seed, pb, truth.as_ref()) else { return decide_inner(t, view, pb, started) };
     if pb.store_ties != "net" {
+        // the search runs all the same: should the opponent be out of sight next, the guesses at where it went come from what the
+        // search expected of it here (without, they began from the tile it was last seen on)
+        decide_inner(t, view, pb, Instant::now());
+        sent_was(t.seed, t.me, said.turn);
         return Decision { turn: said.turn, sims: 0, score: said.worth, note: said.note };
     }
     let (score, sims) = (said.worth, 0);
