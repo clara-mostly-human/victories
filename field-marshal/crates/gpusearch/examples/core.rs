@@ -95,8 +95,8 @@ impl Chip for MadeUp {
         let part = self.acts.len() as u32 / SLOTS as u32 / 8 * 8;
         self.ends = std::array::from_fn(|p| if p == 0 { 8 + 2 * 256 } else { p as u32 * part });
     }
-    fn lists_from(&mut self, at: [u32; SLOTS]) {
-        self.ends = at;
+    fn lists_from(&mut self, _: [u32; SLOTS]) {
+        panic!("the store is full: more room for this many lines");
     }
     fn asks(&mut self, slot: usize) -> &mut [GAsk] {
         &mut self.asks[slot * BATCH..][..BATCH]
@@ -221,8 +221,8 @@ fn main() {
             }
         }
         assert!(real.iter().all(|r| !r.is_empty()));
-        let room = 2 * lines as usize;
-        let how = FlowHow { most: 2048, kids: 0, walkers: 6, together: 8, heavy: 128, ..FlowHow::with_room(room.min(1 << 20) as u32) };
+        // (room for every line's position and its lists: this chip can't have its store moved together)
+        let how = FlowHow { most: 2048, kids: 0, walkers: 6, together: 8, heavy: 128, max_acts: 96 * lines, ..FlowHow::with_room((2 * lines).min(1 << 20)) };
         let n = how.max_nodes as usize;
         // (what only `flow` uses takes no room for `lines`)
         let chip = |flow: bool| {
