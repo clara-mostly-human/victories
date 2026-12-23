@@ -7,6 +7,7 @@
 
 use crate::tree::{can_be, root, spoilt, GAct, GNode, NONE};
 use crate::share::SHARE;
+use crate::tops::{self, Tops, Tree};
 use crate::turns::Sharing;
 use crate::*;
 use std::ffi::c_void;
@@ -439,6 +440,8 @@ pub struct Flow<C: Chip> {
     /// lines through the root when it last got shots ahead
     led: u32,
     onward: Onward,
+    /// what it and another tree of the same position tell each other (`twin.rs`)
+    pub tops: Option<Box<Tops>>,
     /// positions in the store when it was last moved together for the root as it is, 0 not yet
     tidied: u32,
     /// positions and lines a second and seconds of the last search that went by time
@@ -493,6 +496,29 @@ impl<C: Chip> Drop for Flow<C> {
 /// `p` is read or written soon, and comes into the processor's memory meanwhile.
 pub(crate) fn soon<T>(p: &T) { unsafe { gs_soon((p as *const T).cast()) } }
 
+/// `GNode::q` of a position that has its lists, or waits for no answer.
+const N_SEEN: u32 = 2;
+impl<C: Chip> Tree for Flow<C> {
+    fn top(&self) -> u32 { self.root_at() as u32 }
+    fn next(&mut self, node: u32, i: usize, j: usize) -> Option<u32> {
+        let id = self.kid(node, (i as u32) << 16 | j as u32, false)?;
+        let d = &self.chip.tree().0[id as usize];
+        (d.q == N_SEEN && d.len != 0).then_some(id)
+    }
+    fn numbers(&mut self, node: u32) -> (&mut u32, &mut f32, [&mut [GAct]; 2]) {
+        let t = self.chip.tree();
+        let d = &mut t.0[node as usize];
+        let l = tops::two(t.2, d.acts.map(|a| a as usize), d.len);
+        (&mut d.n, &mut d.w, l)
+    }
+    fn add_turns(&mut self, x: usize, more: &[(u32, f32)]) { self.edit_root(|l| l[x].extend(more.iter().map(|t| Act::of(t.0, t.1, 0, 0.0)))); }
+    fn changed(&mut self, node: u32) {
+        // (only the turns up to the last one that was tried are looked at, and the next)
+        let last = self.numbers(node).2.map(|l| l.iter().rposition(|a| a.n > 0).map_or(0, |i| i as u32 + 1));
+        let d = &mut self.chip.tree().0[node as usize];
+        for x in 0..2 { d.hi[x] = d.hi[x].max(last[x]); }
+    }
+}
 impl<C: Chip> Flow<C> {
     pub fn new(mut chip: C, how: &FlowHow) -> Flow<C> {
         let sizes = [std::mem::size_of::<GAct>(), std::mem::size_of::<GNode>(), std::mem::size_of::<Kid>() / 8, std::mem::size_of::<FlowHow>()];
@@ -503,7 +529,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= (how.max_acts + how.own) as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -664,6 +690,9 @@ impl<C: Chip> Flow<C> {
         }
         if self.open { self.drain(until) } else { Ok(true) }
     }
+
+    /// Nothing is out, and what it says can be true.
+    pub(crate) fn at_rest(&mut self) -> bool { self.closed(None).is_ok() && self.sound() }
 
     /// Forgets the tree and starts one at `s`, a position of map `map` (as the chip counts them).
     /// Attacks at a fighter out of sight are aimed as `cfg` says.
@@ -878,6 +907,7 @@ impl<C: Chip> Flow<C> {
                     self.onward = onward;
                 }
             }
+            if self.tops.as_ref().is_some_and(|t| t.due(self.told().0.lines)) { self.tell(false); }
             if self.full() {
                 // (not so late that it would end after `until`, and only for as long a search after it as it takes)
                 let left = until.map(|u| u.saturating_duration_since(clock::now()).as_secs_f64());
@@ -918,6 +948,12 @@ impl<C: Chip> Flow<C> {
         Ok(self.told().0.lines - from)
     }
 
+    /// It hears what the other tree did near the root, and the other way round. (`last`: the search is over)
+    pub(crate) fn tell(&mut self, last: bool) {
+        let Some(mut t) = self.tops.take() else { return };
+        if last { t.end(self) } else { let n = self.told().0.lines; t.come(self, n) }
+        self.tops = Some(t);
+    }
     /// From now on this is one half of a search (`joint`), and its root is shared with the other half.
     /// While less than `core` of its lines go to pairs of its own it takes more (`took`).
     /// One line for the other half counts as `grain` more of those that went the same way, up to `most` in all: as `recall`.

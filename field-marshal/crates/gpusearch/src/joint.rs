@@ -80,10 +80,11 @@ pub struct JointHow {
     pub direct: bool,
     /// At the shared positions a turn is worth what is known after each of the other fighter's answers, as often as those are given (`Joint::weigh`), and not what its own
     /// lines brought. They are those that found room: an answer of the other half, or one that more lines want than it has room for, is missing there.
+    /// (Off: an answer with few lines counts for as much as one with thousands, and in kept trees of Dec 23 the turn that it chose was .05 worse by its own count than another.)
     pub weighs: bool,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.97, less: 0.14, slices: 0, step: 0.2, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 256, given: 2048, little: 0.01, pays: 0.0, tries: 6, rests: 8.0, ends: 1.5e6, ahead: 2.0, keeps: true, hands: true, follows: true, out: 2, patient: 64, guess: 0, direct: true, weighs: true } }
+    fn default() -> JointHow { JointHow { core: 0.97, less: 0.14, slices: 0, step: 0.2, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 256, given: 2048, little: 0.01, pays: 0.0, tries: 6, rests: 8.0, ends: 1.5e6, ahead: 2.0, keeps: true, hands: true, follows: true, out: 2, patient: 64, guess: 0, direct: true, weighs: false } }
 }
 
 /// How far a search with both halves apart has come: when it began and for how long it is meant, how often the halves are to tell each other something by the clock,

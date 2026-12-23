@@ -4,6 +4,7 @@
 
 use crate::flow::{Lost, Not};
 use crate::share::{Part, Purse, Share, SHARE};
+use crate::tops::{self, Tops, Tree};
 use crate::tree::{can_be, spoilt, GAct, NONE};
 use crate::*;
 use std::collections::VecDeque;
@@ -356,6 +357,8 @@ pub struct Waves<C: Sea> {
     led: u32,
     // what `lead_turns` keeps from one time to the next at this root
     onward: Onward,
+    /// what it and another tree of the same position tell each other (`twin.rs`)
+    pub tops: Option<Box<Tops>>,
     /// seconds from one wave's end to the next one's, by the last ones: other searches' waves may lie between
     pace: f64,
     /// what it may use of the chip (`share`), and the GPU's time that it has left of that
@@ -427,12 +430,27 @@ pub(crate) fn kid_of(k: &Store, node: u32, i: usize, j: usize) -> Option<usize> 
         h = (h + 1) & k.cfg.kid_mask;
     }
 }
+impl<C: Sea> Tree for Waves<C> {
+    fn top(&self) -> u32 { self.root }
+    fn next(&mut self, node: u32, i: usize, j: usize) -> Option<u32> {
+        let at = self.kid(node, i, j)?;
+        let k = self.sea.store();
+        Some(k.kids[at].id - 1).filter(|id| k.nodes[*id as usize].len != 0)
+    }
+    fn numbers(&mut self, node: u32) -> (&mut u32, &mut f32, [&mut [GAct]; 2]) {
+        let k = self.sea.store();
+        let d = &mut k.nodes[node as usize];
+        let l = tops::two(k.acts, d.at.map(|a| a as usize * ACT_STEP), d.len);
+        (&mut d.n, &mut d.w, l)
+    }
+    fn add_turns(&mut self, x: usize, more: &[(u32, f32)]) { self.edit_root(|l| l[x].extend(more.iter().map(|t| Act::of(t.0, t.1, 0, 0.0)))); }
+}
 impl<C: Sea> Waves<C> {
     pub fn new(mut sea: C, how: &WaveHow) -> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, onward: Default::default(), pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, held_then: [0; 3], taken: [0; 3], waves: 0, idle: 0.0, longer: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, onward: Default::default(), tops: None, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, held_then: [0; 3], taken: [0; 3], waves: 0, idle: 0.0, longer: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -465,6 +483,8 @@ impl<C: Sea> Waves<C> {
         }
         Ok(true)
     }
+    /// Nothing is out, and what it says can be true.
+    pub(crate) fn at_rest(&mut self) -> bool { !self.lost && matches!(self.wait(None), Ok(true)) && self.sound() }
     /// The last wave's second half goes, if that is still to be done.
     fn close(&mut self) -> bool {
         let some = !self.lost && self.sea.close();
@@ -625,8 +645,8 @@ impl<C: Sea> Waves<C> {
     fn go(&mut self, mut ask: WAsk, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         if self.lost { return Err(Lost); }
         if !self.wait(until)? { return Ok(0); }
-        let from = self.visits();
-        let to = from.saturating_add(lines);
+        let mut from = self.visits();
+        let mut to = from.saturating_add(lines);
         ask.stop = to;
         let mut full = 0;
         // (a line that the other half of a search does costs nothing here)
@@ -677,6 +697,15 @@ impl<C: Sea> Waves<C> {
                     if !self.wait(until)? { break; }
                     self.lead_on(l, n);
                 }
+            }
+            if self.tops.as_ref().is_some_and(|t| t.due(self.sea.store().count.lines)) {
+                if !self.wait(until)? { break; }
+                let had = self.visits();
+                self.tell(false);
+                // (what the other tree did is not one of its own lines)
+                let more = self.visits().wrapping_sub(had);
+                (from, to) = (from.wrapping_add(more), to.saturating_add(more));
+                ask.stop = to;
             }
             // (the GPU may write there)
             if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
@@ -785,6 +814,14 @@ impl<C: Sea> Waves<C> {
         let k = self.sea.store();
         let h = crate::cpu::key_of(node, (i as u32) << 16 | j as u32) & k.cfg.kid_mask;
         crate::flow::soon(&k.kids[h as usize * KIDS]);
+    }
+    /// It hears what the other tree did near the root, and the other way round. Nothing may be out. (`last`: the search is over)
+    pub(crate) fn tell(&mut self, last: bool) {
+        let Some(mut t) = self.tops.take() else { return };
+        // (the GPU may still write there: then the search has ended without its last lines)
+        if self.out > 0 { t.leave() } else
+        if last { t.end(self) } else { let n = self.sea.store().count.lines; t.come(self, n) }
+        self.tops = Some(t);
     }
     /// Where in the table of children stands what a pair of turns leads to from position `node`.
     pub(crate) fn kid(&mut self, node: u32, i: usize, j: usize) -> Option<usize> { kid_of(&self.sea.store(), node, i, j) }

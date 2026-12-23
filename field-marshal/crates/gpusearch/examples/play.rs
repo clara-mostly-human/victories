@@ -7,7 +7,9 @@
 //!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go, `u9999`: they are never called), `l15`: `ends` 1.5 million, `e4`: the
 //!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS), and `T5` beside it: five threads on
 //!          other cores make those batches, so that the GPU has the waves alone (`cores`; `H2`: slow cores only, `H1`: a fast one that nobody else wants);
-//!          `D0`: not `JointHow::direct`, `M0`: not `weighs`, `W250`: `Flow::weighing` from 250 lines on in the core's half;
+//!          `D0`: not `JointHow::direct`, `M1`: `weighs`, `W250`: `Flow::weighing` from 250 lines on in the core's half;
+//!          `pWIDTH` the same two halves, each with its whole tree (`twin`), the letters of `j` but for those of `JointHow`, and `z24`: they add up what they know near
+//!          the root 24 times a move (`z0`: only at its end), `Y40`: at the positions with 40 of 10,000 lines;
 //!          else a way of `speed`, such as 2t8h128w2048n512, and `W250` there too. `@450` behind either: so many ms a move for that one; `@250000l`: so many
 //!          new lines a move, however long they take.
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
@@ -32,6 +34,8 @@ fn main() {
     use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead};
     use victris_gpusearch::joint::{Joint, JointHow};
     use victris_gpusearch::ocean::Ocean;
+    use victris_gpusearch::tops::TopsHow;
+    use victris_gpusearch::twin::Twin;
     use victris_gpusearch::wave::{Sea, WaveHow, Waves};
     use victris_gpusearch::{cores, rank, Tables};
 
@@ -39,6 +43,7 @@ fn main() {
         Waves(Box<Waves<Ocean>>),
         Flow(Box<Flow<Box<dyn Chip + Send + 'a>>>, usize),
         Joint(Box<Joint<Box<dyn Chip + Send + 'a>, Ocean>>, usize),
+        Twin(Box<Twin<Box<dyn Chip + Send + 'a>, Ocean>>, usize),
     }
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n = |i: usize| a[i].parse::<usize>().expect("a number");
@@ -59,8 +64,8 @@ fn main() {
     };
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.chars().next() {
         Some('w') => Side::Waves(Box::new(waves(w, 'w'))),
-        Some('j') => {
-            let how = FlowHow { most: set(w, 'w', 2048), together: set(w, 't', 1), known: set(w, 'n', 512) * 1024, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(rooms[1]) };
+        Some(kind @ ('j' | 'p')) => {
+            let how = FlowHow { most: set(w, 'w', 2048), together: set(w, 't', 1), known: set(w, 'n', 512) * 1024, own: if kind == 'j' { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(rooms[1]) };
             let (parts, nine) = (vec![(&net, Tables::new(&e, true).unwrap())], set(w, 'e', 0) as usize);
             let size = how.most.clamp(2048, 4096) as usize / 2;
             let models = std::env::var("PLAY_MODELS").unwrap_or_default();
@@ -70,9 +75,16 @@ fn main() {
             let mut f = Flow::new(chip.expect("the GPU"), &how);
             f.chip.look_up(how.known > 0);
             f.weighing(set(w, 'W', 0));
+            if kind == 'p' {
+                f.under_way(how.most);
+                f.together(set(w, 't', 1), set(w, 'h', 128));
+                let d = TopsHow::default();
+                let how = TopsHow { times: set(w, 'z', d.times), part: set(w, 'Y', (d.part * 1e4) as u32) as f32 * 1e-4, ..d };
+                return Side::Twin(Box::new(Twin::new(f, waves(w, 'p'), if nine > 0 { nine } else { 2 }, (how.times > 0).then_some(how))), set(w, 'o', 2) as usize);
+            }
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
-            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, direct: set(w, 'D', 1) != 0, weighs: set(w, 'M', 1) != 0, pays: match set(w, 'u', (d.pays * 100.0) as u32) { 9999 => f64::INFINITY, v => v as f64 / 100.0 }, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
+            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, direct: set(w, 'D', 1) != 0, weighs: set(w, 'M', 0) != 0, pays: match set(w, 'u', (d.pays * 100.0) as u32) { 9999 => f64::INFINITY, v => v as f64 / 100.0 }, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
             Side::Joint(Box::new(Joint::new(f, waves(w, 'j'), how)), set(w, 'o', 2) as usize)
         }
         _ => {
@@ -104,6 +116,11 @@ fn main() {
                 let lines = j.run(most, until, *out, &lead).map_err(lost)?;
                 (j.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
             }
+            Side::Twin(j, out) => {
+                if old.is_some_and(|o| j.advance_to(&e, o, s, &cfg)) { j.aim(s, &cfg) } else { j.plant_by(0, s, &cfg, None).map_err(|why| format!("{why:?}"))? }
+                let lines = j.run(most, until, *out, &lead).map_err(lost)?;
+                (j.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
+            }
             Side::Flow(f, out) => {
                 if old.is_some_and(|o| f.advance_to(&e, o, s, &cfg)) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).map_err(|why| format!("{why:?}"))? }
                 let lines = f.run(most, until, *out, Some(&lead)).map_err(lost)?;
@@ -121,7 +138,7 @@ fn main() {
                 Err(why) => println!("LOST tick {}: {why} after {:.0} ms; the move is thought over again", s.tick, begun.elapsed().as_secs_f64() * 1e3),
             }
             let from = Instant::now();
-            while !match by { Side::Waves(w) => w.recover(), Side::Joint(j, _) => j.recover(), Side::Flow(f, _) => f.recover() } {
+            while !match by { Side::Waves(w) => w.recover(), Side::Joint(j, _) => j.recover(), Side::Twin(j, _) => j.recover(), Side::Flow(f, _) => f.recover() } {
                 assert!(from.elapsed().as_secs() < 30, "the GPU has not ended what it was given for 30 s");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -143,7 +160,7 @@ fn main() {
             for (p, q) in by.iter_mut().enumerate() {
                 let v = [&s, &t].map(|s| {
                     let l = ask(q, None, s, long, u32::MAX).1;
-                    (match q { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value(), Side::Joint(j, _) => j.value() } as f64, l)
+                    (match q { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value(), Side::Joint(j, _) => j.value(), Side::Twin(j, _) => j.value() } as f64, l)
                 });
                 all[p].push((v[0].0 + v[1].0) / 2.0);
                 line += &format!("  {} {:.4} and {:.4} ({} lines)", a[5 + p], v[0].0, v[1].0, v[0].1);
@@ -168,7 +185,7 @@ fn main() {
             0.5 * (r[x].iter().map(|t| (t.1 as f64 / a - q[x].iter().filter(|u| u.0 == t.0).map(|u| u.1 as f64).sum::<f64>() / b).abs()).sum::<f64>()
                 + q[x].iter().filter(|u| !r[x].iter().any(|t| t.0 == u.0)).map(|u| u.1 as f64 / b).sum::<f64>())
         });
-        let value = |by: &mut Side| match by { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value(), Side::Joint(j, _) => j.value() };
+        let value = |by: &mut Side| match by { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value(), Side::Joint(j, _) => j.value(), Side::Twin(j, _) => j.value() };
         // (PLAY_LOOK=60:1500 and PLAY_JUDGES=2: any number of ways, and the last two are the judges. The trees of the others are all kept through the whole game,
         // and every eighth position is judged: `off` the part of the lines at other turns, `gives` how much less a judge thinks of the turn that a way tried most
         // than of its own, both fighters together, `value` how far off that is; the mean of the judges. `uneven`: how much better its best turn is than all its lines on
@@ -177,13 +194,13 @@ fn main() {
             let long_game = victris_gpusearch::game::game(&e, &net, cfg, 8 * ticks);
             let ways = by.len() - judges;
             let mut all = vec![Vec::<[f64; 5]>::new(); ways];
-            let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f64) { match by { Side::Waves(w) => (w.root(), w.value() as f64), Side::Flow(f, _) => (f.root(), f.value() as f64), Side::Joint(j, _) => (j.root(), j.value() as f64) } };
+            let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f64) { match by { Side::Waves(w) => (w.root(), w.value() as f64), Side::Flow(f, _) => (f.root(), f.value() as f64), Side::Joint(j, _) => (j.root(), j.value() as f64), Side::Twin(j, _) => (j.root(), j.value() as f64) } };
             // more lines for a turn that a judge had few for, so that it doesn't look worse than it is
             let more = |by: &mut Side, x: usize, t: &RawTurn, s: &State| for _ in 0..5 {
                 let until = Some(Instant::now() + Duration::from_millis(250));
-                if match by { Side::Waves(w) => w.ponder(x, t, u32::MAX, until, 2).is_ok(), Side::Flow(f, out) => f.ponder(x, t, u32::MAX, until, *out).is_ok(), Side::Joint(j, out) => j.ponder(x, t, u32::MAX, until, *out).is_ok() } { return; }
+                if match by { Side::Waves(w) => w.ponder(x, t, u32::MAX, until, 2).is_ok(), Side::Flow(f, out) => f.ponder(x, t, u32::MAX, until, *out).is_ok(), Side::Joint(j, out) => j.ponder(x, t, u32::MAX, until, *out).is_ok(), Side::Twin(j, out) => j.ponder(x, t, u32::MAX, until, *out).is_ok() } { return; }
                 println!("LOST tick {}: no answer for a closer look", s.tick);
-                while !match by { Side::Waves(w) => w.recover(), Side::Joint(j, _) => j.recover(), Side::Flow(f, _) => f.recover() } { std::thread::sleep(Duration::from_millis(5)); }
+                while !match by { Side::Waves(w) => w.recover(), Side::Joint(j, _) => j.recover(), Side::Twin(j, _) => j.recover(), Side::Flow(f, _) => f.recover() } { std::thread::sleep(Duration::from_millis(5)); }
                 ask(by, None, s, Duration::from_millis(long), u32::MAX);
             };
             let mut old: Option<State> = None;
@@ -280,7 +297,7 @@ fn main() {
     let (judge_from, judge_till) = (ticks_of("PLAY_FROM", 12), ticks_of("PLAY_TILL", i32::MAX));
     // (PLAY_APART=0.02: only where A and B are that far apart on what the position is worth; `@150` behind a judge: its own time)
     let apart = std::env::var("PLAY_APART").ok().map_or(0.0, |v| v.parse::<f32>().unwrap());
-    let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f32) { match by { Side::Waves(w) => (w.root(), w.value()), Side::Flow(f, _) => (f.root(), f.value()), Side::Joint(j, _) => (j.root(), j.value()) } };
+    let worth = |by: &mut Side| -> ([Vec<(RawTurn, u32, f32)>; 2], f32) { match by { Side::Waves(w) => (w.root(), w.value()), Side::Flow(f, _) => (f.root(), f.value()), Side::Joint(j, _) => (j.root(), j.value()), Side::Twin(j, _) => (j.root(), j.value()) } };
     let say = std::env::var("PLAY_SAY").ok().map(|v| v.parse::<f64>().unwrap());
     let anew = std::env::var_os("PLAY_NEW").is_some();
     let each_move = std::env::var_os("PLAY_MOVES").is_some();
@@ -319,6 +336,7 @@ fn main() {
                             let how = match q {
                                 Side::Waves(w) => { let t = w.told(); format!("moved {:?}, {:?}", w.moved, t) }
                                 Side::Joint(j, _) => { let t = j.waves.told(); format!("{:?}, moved {:?}, {:?}", j.did, j.waves.moved, t) }
+                                Side::Twin(j, _) => { let t = j.waves.told(); format!("{:?}, moved {:?}, {:?}", j.did, j.waves.moved, t) }
                                 Side::Flow(..) => String::new(),
                             };
                             println!("FEW {} tick {} {}: {l} new lines on top of {}, {ms:.1} ms late; {how}", 2 * k + swap, s.tick, ["A", "B"][p], root[0].iter().map(|t| t.1 as u64).sum::<u64>() - l as u64);
@@ -347,7 +365,7 @@ fn main() {
                         println!("{line}}}");
                     }
                     // (memory that nothing asked for a second is not at hand any more)
-                    for q in by.iter_mut().skip(2) { match q { Side::Waves(w) => w.sea.stay_ready(), Side::Flow(f, _) => f.chip.stay_ready(), Side::Joint(j, _) => { j.waves.sea.stay_ready(); j.flow.chip.stay_ready() } } }
+                    for q in by.iter_mut().skip(2) { match q { Side::Waves(w) => w.sea.stay_ready(), Side::Flow(f, _) => f.chip.stay_ready(), Side::Joint(j, _) => { j.waves.sea.stay_ready(); j.flow.chip.stay_ready() }, Side::Twin(j, _) => { j.waves.sea.stay_ready(); j.flow.chip.stay_ready() } } }
                     if let Some((_, long)) = judged.filter(|j| s.tick >= judge_from.max(12) && s.tick <= judge_till && moves % j.0 == 0 && (apart == 0.0 || (worth(&mut by[0]).1 - worth(&mut by[1]).1).abs() >= apart)) {
                         let sign = [1.0, -1.0][swap] as f64;
                         let own = [0, 1].map(|p| worth(&mut by[p]).1 as f64 * sign);
