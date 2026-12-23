@@ -5,6 +5,12 @@
 //! makes its likeliest move). In front: turn, 1 for the one it played, the hp of this tick, 0.
 //! patterns TABLES ways KEY OUT [--at-once 4] : the same for the positions each way of the played-out turns of KEY (json lines of `whatif`) leads to, by the other's likely moves.
 //! patterns TABLES heals LIST OUT [--at-once 4] [--part 3] [--power 1] : the race to the health pads (or the power pads) of the played games: one turn in `--part`, a row of 24 for each pad (`race`).
+//! patterns TABLES moves LIST OUT [--at-once 4] [--part 2] : what each side did in a turn in sight, for one turn in `--part`: `look` from its side, in front the game, the tick, its move
+//! as if the map were folded over like the position (0 stand, 1 to 8 step, 9 to 16 dash) and its attack (-1 none; else its number and 10 times where it is aimed: at the tile the other is on after that move of its, 17: none), at the end how likely the habits held that move, their likeliest one,
+//! how likely they held that, and how many moves it had.
+//!   (--net NET: by what today's bot, a search of 1600 lines with that network, would do in the other's place, its weapons too, in place of the habits.
+//!    --known 1: beside those, with odds -1, by what the other really did in the game.)
+//! patterns TABLES soon LIST OUT [--at-once 4] : beside `games`, without the positions: a row of 6 for the same turns and sides: game, tick, side, the hp after 1, 3 and 6 ticks.
 //! OUT: rows of f32, `WIDE` numbers of the position with four in front (games: game, tick, hp after 12 and after 24 ticks; ways: turn, way, odds, hp of this tick); of games at the end the hp of both after 12 and after 24 ticks and whether it won (1, -1, 0).
 
 use serde_json::Value;
@@ -13,12 +19,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use victris_engine::crossing::onepass::oneturn::near_waits;
 use victris_engine::geom::chebyshev;
+use victris_engine::guess::folded;
 use victris_engine::map::PadKind;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::movemap::turn_of;
+use victris_engine::movemap::{turn_of, GOS};
+use victris_engine::turn::{AttackIn, TargetIn};
 use victris_engine::step::zone_radius_at;
 use victris_engine::observe::can_see;
 use victris_engine::ownlog::{Game, BEFORE};
+use victris_engine::pvnet::PvNet;
+use victris_engine::pvsearch::{PvConfig, Search};
 use victris_engine::patterns::{after, look, turns, WIDE};
 use victris_engine::state::{FState, NO_BUFF};
 use victris_engine::tactics::{attack_of, by_habit};
@@ -41,6 +51,8 @@ fn main() {
     let out = Mutex::new(std::io::BufWriter::new(std::fs::File::create(&args[3]).unwrap()));
     let (part, next) = (number("--part", 2), AtomicUsize::new(0));
     let near = near_waits(l.o.c.m);
+    let known = number("--known", 0) > 0;
+    let net = args.windows(2).find(|a| a[0] == "--net").map(|a| PvNet::load(std::path::Path::new(&a[1])).expect("cannot read the network"));
     let write = |rows: &[f32]| {
         let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
         out.lock().unwrap().write_all(&bytes).unwrap();
@@ -72,6 +84,61 @@ fn main() {
             all.extend(then(12));
             all.extend(then(24));
             all.push(won * if x == 0 { 1.0 } else { -1.0 });
+        }
+        write(&all);
+        Some(())
+    };
+    let moves = |k: usize, path: &str| {
+        let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
+        let mut s = r.engine.new_match(r.seed);
+        let mut all = Vec::new();
+        for t in &r.ticks {
+            if s.result.is_some() { break }
+            let f = &s.fighters;
+            if (s.tick as usize + k) % part == 0 && f.iter().all(|f| f.alive) && can_see(&r.engine.rules, &r.engine.map, f[0].pos, f[1].pos) {
+                for x in (0..2).filter(|x| f[*x].state == FState::Idle) {
+                    let mut odds = by_habit(&l.o, &r.engine, &s, x, l.now());
+                    let go = go_of(&t.turns[x]);
+                    // (a move it may not make now is none)
+                    let go = if odds.iter().any(|h| h.0 == go) { go } else { 0 };
+                    odds.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let hit = odds.iter().find(|h| h.0 == go).map_or(0.0, |h| h.1);
+                    let folded = |go: usize| folded(&r.engine, f[x].pos, go) as f32;
+                    // (where it is aimed: at the tile the other would be on after which of its moves, 17 for none of them)
+                    let attack = attack_of(&t.turns[x]).filter(|a| f[x].cd_attack[*a] == 0);
+                    let aim = match t.turns[x].attack {
+                        AttackIn::Named { target: TargetIn::Tile(at), .. } => (0..GOS).find(|h| l.o.c.landing(*h, f[1 - x].pos) == at).map_or(17.0, folded),
+                        _ => 17.0,
+                    };
+                    all.extend([k as f32, s.tick as f32, folded(go), attack.map_or(-1.0, |a| a as f32 + 10.0 * aim)]);
+                    all.extend(look(&l.o, &r.engine, &s, x, &near));
+                    all.extend([hit, folded(odds[0].0), odds[0].1, odds.len() as f32, x as f32]);
+                }
+            }
+            r.engine.step(&mut s, &t.turns);
+        }
+        write(&all);
+        Some(())
+    };
+    let soon = |k: usize, path: &str| {
+        let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
+        let mut s = r.engine.new_match(r.seed);
+        let (mut seen, mut lead) = (Vec::new(), Vec::new());
+        for t in &r.ticks {
+            if s.result.is_some() { break }
+            lead.push((s.fighters[0].hp.max(0) - s.fighters[1].hp.max(0)) as f32);
+            if s.fighters.iter().all(|f| f.alive) && can_see(&r.engine.rules, &r.engine.map, s.fighters[0].pos, s.fighters[1].pos) {
+                seen.push(lead.len() - 1);
+            }
+            r.engine.step(&mut s, &t.turns);
+        }
+        lead.push((s.fighters[0].hp.max(0) - s.fighters[1].hp.max(0)) as f32);
+        let mut all = Vec::with_capacity(seen.len() * 12);
+        for t in seen {
+            for (x, sign) in [(0, 1.0), (1, -1.0)] {
+                all.extend([k as f32, t as f32, x as f32]);
+                all.extend([1, 3, 6].map(|n| (lead[(t + n).min(lead.len() - 1)] - lead[t]) * sign));
+            }
         }
         write(&all);
         Some(())
@@ -119,7 +186,7 @@ fn main() {
                 list.insert(0, played);
                 let mut all = Vec::with_capacity(list.len() * (WIDE + PAD + 4));
                 for (n, turn) in list.iter().enumerate() {
-                    let (hp, to) = after(&r.engine, &s, x, *turn, h);
+                    let (hp, to) = after(&r.engine, &s, x, *turn, turn_of(h));
                     all.extend([(k * 600 + s.tick as usize) as f32, (n == 0) as i32 as f32, hp, 0.0]);
                     all.extend(to.map_or([0.0; WIDE], |to| look(&l.o, &r.engine, &to, x, &near)));
                     all.extend([0.0; PAD]);
@@ -139,8 +206,20 @@ fn main() {
         while s.tick < tick && s.result.is_none() {
             l.e.step(&mut s, &turns.next().unwrap());
         }
+        let real = if known { turns.next().map(|t| t[1 - x]) } else { None };
+        // (what today's bot thinks of doing there, its shares)
+        let shares: Option<Vec<(RawTurn, f32)>> = net.as_ref().map(|net| {
+            let mut search = Search::new(l.e, net, PvConfig { lead_at: 256, ..Default::default() });
+            search.iterate(&s, 1600);
+            let mut v: Vec<(RawTurn, f32)> = search.root()[1 - x].iter().map(|v| (v.0, v.1 as f32)).collect();
+            let all: f32 = v.iter().map(|v| v.1).sum();
+            v.iter_mut().for_each(|v| v.1 /= all);
+            v
+        });
         let found = l.ahead(&s, x, 1).0?;
         let mut likely = found.replies.clone();
+        likely.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut likely: Vec<(RawTurn, f32)> = shares.unwrap_or_else(|| likely.iter().map(|h| (turn_of(h.0), h.1)).collect());
         likely.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut all = Vec::new();
         for (n, w) in j["ways"].as_array().unwrap().iter().enumerate().filter(|w| w.1["kind"] == "way") {
@@ -151,12 +230,23 @@ fn main() {
             for (h, p) in &likely {
                 if sum > 0.93 { break }
                 sum += p;
-                let mut t = [turn_of(*h); 2];
+                let mut t = [*h; 2];
                 t[x] = turn;
                 let mut to = s;
                 l.e.step(&mut to, &t);
                 let lost = [x, 1 - x].map(|i| (s.fighters[i].hp - to.fighters[i].hp) as f32);
                 all.extend([k as f32, n as f32, *p, lost[1] - lost[0]]);
+                all.extend(if to.result.is_none() && to.fighters.iter().all(|f| f.alive) { look(&l.o, l.e, &to, x, &near).to_vec() } else { vec![0.0; WIDE] });
+                all.extend([0.0; PAD]);
+            }
+            // (what the other really did there, as if we had known: odds -1, only when asked for)
+            if let Some(real) = real {
+                let mut t = [real; 2];
+                t[x] = turn;
+                let mut to = s;
+                l.e.step(&mut to, &t);
+                let lost = [x, 1 - x].map(|i| (s.fighters[i].hp - to.fighters[i].hp) as f32);
+                all.extend([k as f32, n as f32, -1.0, lost[1] - lost[0]]);
                 all.extend(if to.result.is_none() && to.fighters.iter().all(|f| f.alive) { look(&l.o, l.e, &to, x, &near).to_vec() } else { vec![0.0; WIDE] });
                 all.extend([0.0; PAD]);
             }
@@ -218,6 +308,8 @@ fn main() {
         let done = match &args[1][..] {
             "games" => game(k, line),
             "own" => own(k, line),
+            "soon" => soon(k, line),
+            "moves" => moves(k, line),
             "turns" => chosen(k, line),
             "heals" => race(k, line),
             _ => ways(k, line),

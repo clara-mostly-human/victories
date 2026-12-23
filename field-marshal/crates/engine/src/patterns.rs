@@ -9,7 +9,7 @@ use crate::observe::can_see;
 use crate::setupbook::weapons;
 use crate::state::{State, NO_BUFF};
 use crate::step::zone_radius_at;
-use crate::tactics::{by_habit, played, Weighed};
+use crate::tactics::{played, Weighed};
 use crate::turn::{AttackIn, TargetIn};
 use crate::{Engine, RawTurn};
 
@@ -21,10 +21,7 @@ const FOLLOWED: usize = 6;
 /// "None there".
 const NOWHERE: i32 = 99;
 /// How much of the other's moves is gone through, the likeliest first.
-const LIKELY: f32 = 0.93;
-/// How many moves of the other's a turn after this one is held against at most, and how many of our turns there are looked at closely.
-const REPLIES: usize = 5;
-const FEW: usize = 6;
+pub const LIKELY: f32 = 0.93;
 
 #[derive(Clone, Copy)]
 struct Node {
@@ -39,9 +36,12 @@ struct Tree {
     leaves: Vec<f32>,
 }
 
-pub struct Patterns {
+/// Trees whose leaves add up.
+pub struct Forest {
     trees: Vec<Tree>,
 }
+
+pub struct Patterns(Forest);
 
 /// What each of the two loses to the shots and frosts on the board within some ticks: standing still, with the best first move, and how many first moves lose no more.
 fn danger(e: &Engine, s: &State) -> [[f32; 3]; 2] {
@@ -141,9 +141,9 @@ fn likely(replies: &[(usize, f32)], share: f32, most: usize) -> Vec<(usize, f32)
     l
 }
 
-/// The hp a turn of `x` and a move of the other's bring at once, and the position after it, if both live.
-pub fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, h: usize) -> (f32, Option<State>) {
-    let mut turns = [turn_of(h); 2];
+/// The hp a turn of `x` and one of the other's bring at once, and the position after it, if both live.
+pub fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, theirs: RawTurn) -> (f32, Option<State>) {
+    let mut turns = [theirs; 2];
     turns[x] = ours;
     let mut n = *s;
     e.step(&mut n, &turns);
@@ -182,9 +182,9 @@ pub fn turns(o: &OnePass, e: &Engine, s: &State, x: usize, h: usize) -> Vec<RawT
 /// The pads of columns: health, health, power, power.
 const ORDER: [P; 4] = [[10, 2], [10, 18], [10, 8], [10, 12]];
 
-impl Patterns {
-    /// `b`: for each tree the number of leaves (u16), its nodes (what: u16, to: 2 x i16, under: f32) and its leaves (f32), one after another.
-    pub fn read(b: &[u8]) -> Result<Patterns, String> {
+impl Forest {
+    /// `b`: for each tree the number of leaves (u16), its nodes (what: u16, to: 2 x i16, under: f32) and its leaves (f32), one after another. `wide`: how many numbers they are asked of.
+    pub fn read(b: &[u8], wide: usize) -> Result<Forest, String> {
         let mut at = 0;
         let mut take = |n: usize| {
             at += n;
@@ -198,55 +198,74 @@ impl Patterns {
             let nodes: Vec<Node> = take((n - 1) * 10)?.chunks_exact(10).map(|c| Node { what: two(&c[..2]) as u16, to: [two(&c[2..4]), two(&c[4..6])], under: f32::from_le_bytes(c[6..].try_into().unwrap()) }).collect();
             let leaves: Vec<f32> = take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             let fine = |k: &i16| if *k < 0 { ((-1 - k) as usize) < n } else { (*k as usize) < n - 1 };
-            if !nodes.iter().all(|x| x.to.iter().all(fine) && (x.what as usize) < WIDE) {
+            if !nodes.iter().all(|x| x.to.iter().all(fine) && (x.what as usize) < wide) {
                 return Err("the patterns lead nowhere".into());
             }
             left -= 2 + (n - 1) * 10 + n * 4;
             trees.push(Tree { nodes, leaves });
         }
-        Ok(Patterns { trees })
+        Ok(Forest { trees })
+    }
+
+    pub fn len(&self) -> usize {
+        self.trees.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.trees.is_empty()
+    }
+
+    /// The sum of all trees.
+    pub fn sum(&self, row: &[f32]) -> f32 {
+        self.trees.iter().map(|t| t.of(row)).sum()
+    }
+
+    /// The sums of `n` lots of trees that take turns.
+    pub fn answers(&self, row: &[f32], n: usize) -> Vec<f32> {
+        let mut out = vec![0.0; n];
+        self.trees.iter().enumerate().for_each(|(k, t)| out[k % n] += t.of(row));
+        out
+    }
+}
+
+impl Tree {
+    fn of(&self, row: &[f32]) -> f32 {
+        let mut k = 0i16;
+        while k >= 0 && !self.nodes.is_empty() {
+            let n = &self.nodes[k as usize];
+            k = n.to[(row[n.what as usize] > n.under) as usize];
+        }
+        self.leaves[if self.nodes.is_empty() { 0 } else { (-1 - k) as usize }]
+    }
+}
+
+impl Patterns {
+    pub fn read(b: &[u8]) -> Result<Patterns, String> {
+        Ok(Patterns(Forest::read(b, WIDE)?))
     }
 
     /// The hp such a position brought, ours less theirs.
     pub fn worth(&self, row: &Row) -> f32 {
-        self.trees.iter().map(|t| {
-            let mut k = 0i16;
-            while k >= 0 && !t.nodes.is_empty() {
-                let n = &t.nodes[k as usize];
-                k = n.to[(row[n.what as usize] > n.under) as usize];
-            }
-            t.leaves[if t.nodes.is_empty() { 0 } else { (-1 - k) as usize }]
-        }).sum()
+        self.0.sum(row)
     }
 
-    /// What each way brings fighter `x`: the hp of this tick and what the position after it brought, by the other's likely moves. `next`: instead of that what the
-    /// best of our turns after it brings, looked at the same way (the weights of the other's moves, `Part::All`).
-    pub fn ways(&self, o: &OnePass, e: &Engine, s: &State, x: usize, ways: &[Weighed], replies: &[(usize, f32)], next: Option<&[f32]>) -> Vec<f32> {
+    /// What each way brings fighter `x`: the hp of this tick and what positions like the one after it brought, by the other's likely moves. `theirs`: its likely
+    /// turns, the weapon too, in place of `replies` (`Guess::turns`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ways(&self, o: &OnePass, e: &Engine, s: &State, x: usize, ways: &[Weighed], replies: &[(usize, f32)], theirs: Option<&[(RawTurn, f32)]>) -> Vec<f32> {
         let near = near_waits(o.c.m);
-        let likely = likely(replies, LIKELY, usize::MAX);
+        let by_habit: Vec<(RawTurn, f32)>;
+        let likely = match theirs {
+            Some(t) => t,
+            None => { by_habit = likely(replies, LIKELY, usize::MAX).into_iter().map(|(h, p)| (turn_of(h), p)).collect(); &by_habit }
+        };
         ways.iter().map(|w| {
             let ours = played(o, e, s, x, w, replies);
             likely.iter().map(|(h, p)| {
                 let (hp, n) = after(e, s, x, ours, *h);
-                p * (hp + n.map_or(0.0, |n| match next {
-                    None => self.worth(&look(o, e, &n, x, &near)),
-                    Some(all) => self.best(o, e, &n, x, &near, all),
-                }))
+                p * (hp + n.map_or(0.0, |n| self.worth(&look(o, e, &n, x, &near))))
             }).sum()
         }).collect()
-    }
-
-    /// What the best turn of fighter `x` brings there by its likely moves: all of ours against the likeliest, then the best few against more of them.
-    fn best(&self, o: &OnePass, e: &Engine, s: &State, x: usize, near: &[u8], all: &[f32]) -> f32 {
-        let theirs = likely(&by_habit(o, e, s, 1 - x, all), LIKELY, REPLIES);
-        let brings = |t: RawTurn, h: usize| {
-            let (hp, n) = after(e, s, x, t, h);
-            hp + n.map_or(0.0, |n| self.worth(&look(o, e, &n, x, near)))
-        };
-        let mut list: Vec<(f32, RawTurn)> = turns(o, e, s, x, theirs[0].0).into_iter().map(|t| (brings(t, theirs[0].0), t)).collect();
-        list.sort_by(|a, b| b.0.total_cmp(&a.0));
-        list.truncate(FEW);
-        list.iter().map(|(first, t)| theirs[0].1 * first + theirs[1..].iter().map(|(h, p)| p * brings(*t, *h)).sum::<f32>()).fold(f32::MIN, f32::max)
     }
 }
 

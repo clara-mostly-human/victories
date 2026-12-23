@@ -10,11 +10,12 @@ use victris_engine::cooling::Cooling;
 use victris_engine::heals::Heals;
 use victris_engine::healths::Healths;
 use victris_engine::late::Late;
-use victris_engine::crossing::{onepass::{afar::Afar, hot::Hot, icy::Icy, padtables::{self, PadTables}, ring::Ring, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
+use victris_engine::crossing::{onepass::{afar::Afar, hot::Hot, oneturn::near_waits, icy::Icy, padtables::{self, PadTables}, ring::Ring, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
 use victris_engine::geom::chebyshev;
 use victris_engine::mapped;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::patterns::Patterns;
+use victris_engine::guess::Guess;
+use victris_engine::patterns::{Patterns, LIKELY};
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
 use victris_engine::state::{Area, State};
@@ -27,7 +28,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 39] = ["heals", "next", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 39] = ["guess", "heals", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -45,8 +46,9 @@ pub struct Layers {
     solver: u32,
     /// what positions brought in real games, looked at where it has a share (`Shares::like`)
     patterns: Option<Patterns>,
-    /// a turn deeper
-    next: bool,
+    /// what the other does this very turn, its weapon too, and how many of its turns the positions are looked at with (0: the habits' moves, no weapon)
+    guess: Option<Guess>,
+    turns: usize,
 }
 
 /// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
@@ -103,6 +105,9 @@ impl Layers {
         if let Ok(b) = read(".patterns") {
             l.patterns = Some(Patterns::read(&b)?);
         }
+        if let Ok(b) = read(".guess") {
+            l.guess = Some(Guess::read(&b)?);
+        }
         if !packed && l.o.settled.running() {
             // (a folder that can't be written to is no reason not to play)
             let new = path(&format!(".settled.{}", std::process::id()));
@@ -142,7 +147,7 @@ impl Layers {
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
         o.ring = Some(Ring::of(e, c));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, next: false };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, turns: 0 };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -201,7 +206,7 @@ impl Layers {
             "ahead" => self.shares.ahead = v[0],
             "mark" => self.shares.mark = v[0],
             "like" => self.shares.like = v[0],
-            "next" => self.next = v[0] != 0.0,
+            "guess" => self.turns = v[0] as usize,
             "press" => o.press = v[0],
             "walk" => o.walk = v[0] != 0.0,
             "deep" => o.deep = v[0] as usize,
@@ -257,12 +262,19 @@ impl Layers {
         &self.now
     }
 
+    /// The likely turns of the one against fighter `x`, where they are guessed.
+    pub fn theirs(&self, s: &State, x: usize) -> Option<Vec<(RawTurn, f32)>> {
+        let g = self.guess.as_ref().filter(|_| self.turns > 0)?;
+        Some(g.turns(&self.o, self.e, s, 1 - x, &near_waits(self.o.c.m), LIKELY, self.turns))
+    }
+
     /// What the look many ticks ahead says, and the milliseconds it took.
     pub fn ahead(&self, s: &State, x: usize, threads: usize) -> (Option<Turn>, f64) {
         let t0 = Instant::now();
+        let theirs = self.theirs(s, x);
         let mut found = turn(&self.o, self.e, s, x, &self.now, threads);
         if let (Some(p), Some(t), true) = (&self.patterns, &mut found, self.shares.like != 0.0) {
-            let like = p.ways(&self.o, self.e, s, x, &t.list, &t.replies, self.next.then_some(&self.now[..]));
+            let like = p.ways(&self.o, self.e, s, x, &t.list, &t.replies, theirs.as_deref());
             t.list.iter_mut().zip(like).for_each(|(w, l)| w.like = l);
             settle(&mut t.list, &self.shares);
         }

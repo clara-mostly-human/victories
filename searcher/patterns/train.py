@@ -20,7 +20,7 @@ for f in files:
     lesson = np.load(a.lesson) if a.lesson else y
     Xs.append(np.asarray(rows[:, 4 : 4 + n])[~kept]), ys.append(lesson[~kept])
     some = np.where(kept)[0]
-    checks.append((np.asarray(rows[:, 4 : 4 + n][some[:: max(1, len(some) // 150000)]]), y[some[:: max(1, len(some) // 150000)]]))
+    checks.append((np.asarray(rows[:, 4 : 4 + n][some[:: max(1, len(some) // 150000)]]), lesson[some[:: max(1, len(some) // 150000)]]))
     X, y = checks[-1]
     tables = X[:, n - 8 : n - 4].sum(1) - X[:, n - 4 :].sum(1)
     print(f"{f}: {len(rows)} rows of {len(set(game))} games, {n} numbers, hp +-{y.std():.1f}; our tables r {np.corrcoef(tables, y)[0, 1]:.3f}", flush=True)

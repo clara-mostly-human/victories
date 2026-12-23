@@ -11,6 +11,7 @@
 pub mod azdata;
 pub mod clone;
 pub mod cooling;
+pub mod guess;
 pub mod heals;
 pub mod healths;
 pub mod late;

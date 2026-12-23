@@ -473,6 +473,8 @@ pub struct Playbook {
     /// (`crate::layers`) With `layers`: a folder with the setups lists as for `unseen_open`. Out of the other's sight the move is the first one of the best way by the
     /// route search, its end worth what the layers' tables say; the attack stays the search's where it can be made from there. "": off.
     pub layers_unseen: String,
+    /// Whether the three layers play the turns with the other in sight (false: the network's search does, to tell which half of the turns costs what).
+    pub layers_seen: bool,
     /// (`crate::dark`) The same folder, for turns in sight: a step of the search's own is changed where another one is `SEEN_OPEN` hp less open to the setups on
     /// those lists and gives nothing up. A switch of its own. "": off.
     pub seen_open: String,
@@ -860,6 +862,7 @@ impl Default for Playbook {
             unseen_open: String::new(),
             unseen_goals: false,
             layers_unseen: String::new(),
+            layers_seen: true,
             seen_open: String::new(),
             take_open: String::new(),
             unseen_fire: 0.0,
@@ -1293,6 +1296,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_goals").and_then(Value::as_bool) {
             p.unseen_goals = x;
+        }
+        if let Some(x) = v.get("layers_seen").and_then(Value::as_bool) {
+            p.layers_seen = x;
         }
         if let Some(x) = v.get("layers_unseen").and_then(Value::as_str) {
             p.layers_unseen = x.to_string();
@@ -2546,7 +2552,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     // start from its spawn.
     let pv_open = !visible && pb.tree_pv_open && t.from_spawn && t.enemy_last_seen.is_none() && !pb.tree_pv_dir.is_empty() && pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)).is_some();
     let pv_guess = pv_guess || pv_open;
-    if visible && pb.search && !pb.layers.is_empty() {
+    if visible && pb.search && pb.layers_seen && !pb.layers.is_empty() {
         if let Some((turn, hp)) = crate::layers::turn(pb, e, &s, me, t.seed, t.think_cap_ms(pb.tree_ms) as u32) {
             return Decision { turn, sims: 0, score: hp as f64, note: "layers" };
         }
