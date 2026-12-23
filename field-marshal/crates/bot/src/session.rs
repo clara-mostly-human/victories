@@ -437,11 +437,15 @@ impl Session {
             };
             let base = self.cfg.playbooks.pick(&opponent).clone();
             let assigned = self.cfg.strategist.as_mut().and_then(|s| s.assign(&info, &base.name));
-            let playbook = match assigned {
+            let mut playbook = match assigned {
                 Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
                 None => base,
             }
             .on_map(&map);
+            // (the match's own seed is told to both sides, so a drawn turn needs dice the other can't know)
+            if playbook.tree_pv_mix > 0.0 {
+                playbook.tree_pv_wander_seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), &id);
+            }
             let tracker = match Tracker::new(msg) {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;
@@ -604,7 +608,7 @@ impl Session {
             // shows none).
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(tracker, &view, &playbook);
-            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused)));
+            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused, r.mixed.clone())));
             (sync, d, seen)
         }));
         self.early = early;
@@ -675,14 +679,18 @@ impl Session {
             "budget_ms": msg.get("self").and_then(|s| s.get("budget_ms_left")),
             "truth_diff": truth_note,
         });
-        if let Some((fresh, reused)) = root_seen {
+        if let Some((fresh, reused, mixed)) = root_seen.as_ref() {
+            // the turn was drawn (`tree_pv_mix`): what for, and how often the turn sent before comes
+            if let Some(x) = mixed.as_ref().filter(|x| x.shares.len() > 1) {
+                line["mixed"] = json!([(x.gain * 1000.0).round() / 1000.0, (x.shares[0].1 * 100.0).round() / 100.0, x.shares.len()]);
+            }
             line["fresh"] = json!(fresh);
             line["reused"] = json!(reused);
             m.searched += 1;
-            m.fresh_sum += fresh as u64;
-            m.reused_sum += reused as u64;
+            m.fresh_sum += *fresh as u64;
+            m.reused_sum += *reused as u64;
         }
-        self.last_lines = root_seen.map(|r| r.0 as u64);
+        self.last_lines = root_seen.as_ref().map(|r| r.0 as u64);
         if let Some(gpu) = root_seen.and_then(|_| crate::chip::last_move()) {
             line["gpu"] = json!(gpu);
         }

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
+use victris_engine::mixturn::{How, Mixed, Table};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
@@ -392,12 +393,23 @@ pub struct Found {
     pub earned: [Vec<(RawTurn, f32)>; 2],
     /// for fighter 0
     pub value: f32,
+    /// how to draw the turn, where it was asked for
+    pub mixed: Option<Mixed>,
     /// lines run, and lines the kept tree had already
     pub lines: u32,
     pub reused: u32,
     /// where the tree can be found again; None: the GPU fell silent on the way, and it cannot. (Answers
     /// that are only late at the end are waited for before the tree goes on.)
     pub stamp: Option<u64>,
+}
+
+/// The last choice as a game (`mixturn`): fighter `me`'s, with this share of the search's lines, or so long at its end, for the pairs of turns.
+#[derive(Clone, Copy, Debug)]
+pub struct Mix {
+    pub me: usize,
+    pub how: How,
+    pub share: f64,
+    pub back: Duration,
 }
 
 /// Why a search found nothing.
@@ -479,12 +491,16 @@ impl Seat {
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
     /// before the first new one. With `Nothing` the search without the setting is next.
-    /// `net`: the network for the processor, for `PvConfig::odds`.
+    /// `net`: the network for the processor, for `PvConfig::odds`. `mix`: a share of it all goes to the final choice, in a tree that can (`Tree::Flow`).
     #[allow(clippy::too_many_arguments)]
-    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
+    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>, mix: Option<Mix>) -> Result<Found, Nothing> {
         let _spare = rank::spare_until(self.spare, until);
         if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
-        let lines = self.within(lines).max(1);
+        let all = self.within(lines).max(1);
+        let mix = mix.filter(|_| matches!(self.store.tree, Tree::Flow(_)));
+        let pairs = match mix { None => 0, Some(_) if all == u32::MAX => u32::MAX, Some(m) => (all as f64 * m.share).round() as u32 };
+        let lines = if all == u32::MAX { all } else { all.saturating_sub(pairs).max(1) };
+        let stop = until.zip(mix).map(|(u, m)| u - m.back).or(until);
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
@@ -517,7 +533,22 @@ impl Seat {
             tell(&if reused > 0 { std::mem::take(&mut tree.root()[me]) } else { Vec::new() });
         }
         let (before, was) = (tree.visits(), tree.did());
-        let whole = tree.run(lines, until, out, &Lead { e, cfg, root: s, net }).is_ok();
+        let mut whole = tree.run(lines, stop, out, &Lead { e, cfg, root: s, net }).is_ok();
+        // (what the search says of the root is what it says before the lines for the pairs, which go where they are sent)
+        let (mut said, mut mixed) = (None, None);
+        if let (true, Some(m), Tree::Flow(flow)) = (whole, mix, &mut *tree) {
+            let root = flow.root();
+            let earned = flow.earned(cfg);
+            let value = flow.value();
+            let flow = std::cell::RefCell::new(flow);
+            let cell = |i: usize, j: usize| flow.borrow_mut().pair(i, j);
+            if let Some(t) = Table::of(e, s, &root, m.me, &m.how, &cell) {
+                let filled = flow.borrow_mut().fill_pairs(&t.pairs(), m.how.floor, pairs, until, out);
+                whole = filled.is_ok();
+                mixed = t.solve(&m.how, &cell).filter(|_| whole);
+            }
+            said = Some((root, earned, value));
+        }
         drop(clock);
         count(5, (tree.did().0 - was.0) as u32);
         count(6, (tree.did().1 - was.1) as u32);
@@ -535,7 +566,8 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: tree.root(), earned: tree.earned(cfg), value: tree.value(), lines, reused, stamp: whole.then_some(stamp) })
+        let (root, earned, value) = said.unwrap_or_else(|| (tree.root(), tree.earned(cfg), tree.value()));
+        Ok(Found { root, earned, value, mixed, lines, reused, stamp: whole.then_some(stamp) })
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how

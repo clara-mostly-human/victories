@@ -247,6 +247,13 @@ void gs_flow_first(Flow* f, int x, unsigned turn) {
     f->given.assign(len, 0);
     for (uint i = 0; i < len; i++) f->odds[i] = (double)f->acts[d.acts[1 - x] + i].n / (double)(d.n > 0 ? d.n : 1);
 }
+// lines from now on begin with one of these `n` pairs of the root's turns, the one with the fewest lines first, until each has `floor`; `gs_flow_first`
+// with x < 0 ends it
+void gs_flow_pairs(Flow* f, const unsigned* pairs, unsigned n, unsigned floor) {
+    f->first = 2;
+    f->pairs.assign(pairs, pairs + n);
+    f->floor = floor;
+}
 // positions in the store, and the room their lists take, going by the fullest part
 void gs_flow_room(const Flow* f, unsigned* nodes, unsigned* acts) {
     uint most = 0;
