@@ -202,7 +202,7 @@ impl<'a> Dodge<'a> {
     }
 
     /// The waits after a tick with this kind of go (0 stand still, 1 step, 2 dash). None: it may not.
-    pub(super) fn waited(&self, (step, dash, held): Waits, kind: usize, slowed: bool) -> Option<Waits> {
+    pub(crate) fn waited(&self, (step, dash, held): Waits, kind: usize, slowed: bool) -> Option<Waits> {
         let r = &self.e.rules;
         let (mut step, mut dash, mut then) = (step, dash, (held - 1).max(0));
         match kind {

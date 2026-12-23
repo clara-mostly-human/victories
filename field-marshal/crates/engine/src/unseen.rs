@@ -34,6 +34,8 @@ pub const FLIGHT: usize = 4;
 pub const FIRES: f32 = 0.6;
 const KEEN: f32 = 3.5;
 const ANY: f32 = 0.2;
+/// A tile they are on less likely than this is left out.
+const LEAST: f32 = 0.0003;
 /// The turns in which a shot of theirs is reckoned with, and the ticks our own moves are planned for.
 const TURNS: usize = 3;
 const PLAN: usize = 5;
@@ -461,13 +463,15 @@ pub struct Unseen<'a> {
     pub(crate) pads: Vec<i32>,
     /// where we are with which wait; our hp and the tick to which our power-up lasts
     pub(crate) me: Option<(P, usize)>,
+    /// the same whatever we wait for: slowed or stunned too
+    feet: Option<(P, Wait)>,
     pub(crate) mine: (i32, i32),
 }
 
 impl<'a> Unseen<'a> {
     pub fn new(t: &'a Tables<'a>) -> Unseen<'a> {
         let nowhere = Guess(vec![0.0; t.n * t.w]);
-        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, power: 0, dash: 0, last: None, pads: vec![i32::MAX; t.e.map.pads.len()], me: None, mine: (0, 0) }
+        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, power: 0, dash: 0, last: None, pads: vec![i32::MAX; t.e.map.pads.len()], me: None, feet: None, mine: (0, 0) }
     }
 
     /// What we are told before each turn, in sight or not.
@@ -519,6 +523,7 @@ impl<'a> Unseen<'a> {
         self.tick = v.tick;
         let slow = Wait { step: v.me.cd_move, dash: v.me.cd_dash, held: if v.me.state == FState::Idle { 0 } else { v.me.state_ticks_left } };
         self.me = t.m.waits.iter().position(|w| *w == slow).map(|w| (v.me.pos, w));
+        self.feet = Some((v.me.pos, slow));
         if let Some(o) = &v.enemy {
             // what its step waits for is not told: as far as that follows from where we took it to be
             let (tile, dash) = (t.m.place(t.m.tile_at(o.pos)), o.dash_cooldown);
@@ -586,7 +591,7 @@ impl<'a> Unseen<'a> {
         let mut keen = Vec::new();
         for turn in (self.gun as usize)..TURNS {
             let there = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum::<f32>());
-            for (b, p) in there.enumerate().filter(|x| x.1 > 0.002) {
+            for (b, p) in there.enumerate().filter(|x| x.1 > LEAST) {
                 let aims = t.aims.of(b);
                 keen.clear();
                 keen.extend(aims.clone().map(|a| t.aims.meets(a, &sums[turn * one..])));
@@ -622,12 +627,30 @@ impl<'a> Unseen<'a> {
         })
     }
 
-    /// `risk` in hp for the board as it is, over all the ticks planned for. None: we are slowed or stunned, or in a dash.
+    /// `risk` in hp for the board as it is, over all the ticks planned for, slowed or stunned too.
     pub fn risk_hp(&self) -> Option<[Option<f32>; GOS]> {
         let gun = self.t.e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. }))?;
         let more = self.t.e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| self.power > self.tick).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
-        let hits = self.risk(&self.next(), self.me?);
-        Some(hits.map(|h| h.map(|h| h.1 * REAL * gun.damage as f32 * more)))
+        let (pos, wait) = self.feet?;
+        let (danger, least) = self.safest(&self.next());
+        let at = self.t.m.place(self.t.m.tile_at(pos));
+        Some(std::array::from_fn(|g| self.hits_after(&danger, &least, 0, at, wait, g).map(|h| h * REAL * gun.damage as f32 * more)))
+    }
+
+    /// How many of their shots hit us on average from tick `k` on if we make this move then and go the safest way after it.
+    fn hits_after(&self, danger: &[Vec<f32>], least: &[Vec<f32>], k: usize, at: usize, wait: Wait, go: usize) -> Option<f32> {
+        let (t, m) = (self.t, self.t.m);
+        let (step, dash, held) = t.dodge.waited((wait.step, wait.dash, wait.held), kind(go), false)?;
+        let (to, then) = (t.to[go][at] as usize, Wait { step, dash, held });
+        m.may(m.tiles[at], 0, go)?;
+        let on = m.waits.iter().position(|w| *w == then);
+        let near = on.unwrap_or_else(|| t.wait(step.min(1), dash, held > 0));
+        let later = match on {
+            _ if k + 1 == PLAN => 0.0,
+            Some(x) => least[k + 1][to * t.w + x],
+            None => (0..GOS).filter_map(|g| self.hits_after(danger, least, k + 1, to, then, g)).fold(f32::MAX, f32::min),
+        };
+        Some(danger[k][to * t.w + near] + later)
     }
 
     /// `shots` for the board as it is.

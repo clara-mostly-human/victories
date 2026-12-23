@@ -90,7 +90,8 @@ pub fn risks(t: &Tracker, pb: &Playbook, s: &State, shots: Option<&Shots>) -> Op
     let d = t.dark.as_ref().filter(|_| on(pb) && !air)?;
     let mut hp = d.risk_hp()?;
     if pb.unseen_seek > 0.0 {
-        let (_, gives) = d.nudge()?;
+        // (slowed or stunned: the danger alone)
+        let gives = d.nudge().map_or([None; GOS], |n| n.1);
         hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += g * pb.unseen_seek as f32 });
     }
     if let Some(b) = shots {

@@ -118,6 +118,16 @@ impl Unseen<'_> {
         (pads.chain(looks).filter(|g| g.2 > 0.0).collect(), Vec::new())
     }
 
+    /// What the best round of the pads left is worth from pad `at` on, there in turn `k`: one after the other, each when it is full.
+    fn round(&self, pads: &[(usize, usize, f32)], had: u32, at: usize, k: usize, fades: &[f32], open: &dyn Fn(usize, usize) -> bool) -> f32 {
+        let (t, from) = (self.t, self.t.m.tiles[pads[at].0]);
+        pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, (a, full, hp))| {
+            let k = (k + t.facts.turns_to((from, 0), t.m.tile(t.m.tiles[*a]))).max(*full);
+            let Some(fade) = fades.get(k).filter(|_| open(*a, k)) else { return 0.0 };
+            hp * fade + self.round(pads, had | 1 << p, p, k, fades, open)
+        }).fold(0.0, f32::max)
+    }
+
     /// Track or explore, and what each of our moves gives up of the best goal that is left after the best of them, in hp.
     /// None: we are slowed or stunned.
     pub fn nudge(&self) -> Option<(Plan, [Option<f32>; GOS])> {
@@ -131,6 +141,7 @@ impl Unseen<'_> {
         let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
         let far: Vec<i32> = m.tiles.iter().map(|a| chebyshev(m.tile(*a), e.map.center)).collect();
         let at = m.tile_at(me.0);
+        let pads: Vec<(usize, usize, f32)> = goals.iter().filter(|g| self.t.e.map.pads.iter().any(|p| m.place(m.tile_at(p.pos)) == g.0) && g.2 > LOOKOUT).copied().collect();
         let worth: [Option<f32>; GOS] = std::array::from_fn(|g| {
             let then = (m.alone(at, g), m.may(at, me.1, g)?);
             let turns = |a: usize| 1 + t.facts.turns_to(then, m.tile(m.tiles[a]));
@@ -143,7 +154,8 @@ impl Unseen<'_> {
             } else {
                 goals.iter().map(|(a, from, hp)| {
                     let k = turns(*a).max(*from);
-                    if open(*a, k) { hp * fade(k) } else { 0.0 }
+                    let on = pads.iter().position(|p| p.0 == *a).map_or(0.0, |p| self.round(&pads, 1 << p, p, k, &fades, &|a, k| open(a, k)));
+                    if open(*a, k) { hp * fade(k) + on } else { 0.0 }
                 }).fold(0.0, f32::max)
             })
         });
@@ -169,5 +181,23 @@ mod tests {
         let half = Reasons { not_down: true, dash_unknown: true, ..none };
         assert_eq!(Reasons { pad_soon: true, ..half }.plan(), Plan::Explore);
         assert_eq!(half.plan(), Plan::Track);
+    }
+
+    /// A full power pad a step away comes first, a health pad further off after it.
+    #[test]
+    fn the_pads_one_after_the_other() {
+        let e = crate::Engine::shipped("columns-21");
+        let facts = crate::movemap::facts::Facts::of_feet(&e);
+        let odds = include_bytes!("../data/unseen-columns-21.f32").chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let t = crate::unseen::Tables::new(&e, &facts, odds);
+        let mut s = e.new_match(0);
+        (s.fighters[0].pos, s.fighters[0].hp, s.fighters[1].pos) = ([11, 11], 75, [2, 19]);
+        let mut u = Unseen::new(&t);
+        u.told(&crate::observe::View::from_state(&e, &s, 0));
+        u.pads = e.map.pads.iter().map(|p| if p.pos == [10, 8] { 150 } else { 0 }).collect();
+        let (plan, gives) = u.nudge().unwrap();
+        assert_eq!(plan, Plan::Explore);
+        // (a step onto it, or a dash that ends there)
+        assert!((0..GOS).all(|g| (gives[g] == Some(0.0)) == (t.m.tile(t.m.alone(t.m.tile_at([11, 11]), g)) == [10, 12])), "{gives:?}");
     }
 }
