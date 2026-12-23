@@ -441,6 +441,9 @@ pub struct Playbook {
     /// Two kinds of turn the search's lists left out are on offer (`PvConfig::whole`): the shot or frost with the dash that brings
     /// a hidden opponent into view, and the step onto the opponent's own tile, plain or with the repulsor.
     pub tree_pv_whole_list: bool,
+    /// In the search whoever sees a shot that would hit it where it stands gets out of its way when a step or dash can, for either fighter
+    /// (`PvConfig::dodge`). Without it the network's shares leave many such hits standing, and the search counts on more of them than come.
+    pub tree_pv_dodge: bool,
     /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an
     /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
     /// forget them: the next guess starts again from where the opponent was last seen.
@@ -852,6 +855,7 @@ impl Default for Playbook {
             tree_pv_unseen_odds: 0,
             tree_pv_frost_reach: false,
             tree_pv_whole_list: false,
+            tree_pv_dodge: false,
             tree_pv_carry: false,
             sure_push: 0,
             sure_push_dash: false,
@@ -1241,6 +1245,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_whole_list").and_then(Value::as_bool) {
             p.tree_pv_whole_list = x;
+        }
+        if let Some(x) = v.get("tree_pv_dodge").and_then(Value::as_bool) {
+            p.tree_pv_dodge = x;
         }
         if let Some(x) = v.get("tree_pv_unseen_odds").and_then(Value::as_u64) {
             p.tree_pv_unseen_odds = x as u32;
@@ -2484,7 +2491,10 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     }
     if crate::dark::on(&on) {
         crate::dark::work_out(&Engine::shipped(map));
-        crate::dark::settle(&on, &Engine::shipped(map));
+        // (a bot on the ladder goes on without the lists; games between playbooks don't: `ready`)
+        if let Err(what) = crate::dark::settle(&on, &Engine::shipped(map)) {
+            eprintln!("{map} is played without its setups lists: {what}");
+        }
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
@@ -2498,6 +2508,7 @@ pub fn ready(pb: &Playbook, maps: &[String]) {
     read_networks(pb);
     for map in maps {
         work_out_shots(pb, map);
+        crate::dark::settle(&pb.on_map(map), &Engine::shipped(map)).unwrap_or_else(|what| panic!("{what}"));
     }
 }
 
@@ -2672,7 +2683,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let mut done = 0u32;
                 for (j, root) in starts.iter().enumerate() {
                     let until = begun + deadline.saturating_sub(begun) * (j as u64 + 1) / n as u64;
-                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
+                    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
                     search.root_known = pv_known(t, pb, &s);
                     pv_model(&mut search, pb, &e.map.name, me);
                     let mut mine = 0u32;
@@ -2714,7 +2725,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
             // (by reference: Rust 1.93.1 stops with an internal error at a closure that ends in `..held`)
             let held = &root_of(t, pb, &s);
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { tactics: tactics(pb, e), lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, even_root: pb.wide_root(), c: pb.pull(), ..*held };
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { tactics: tactics(pb, e), lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..*held };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -4051,7 +4062,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         _ => {
             if let Some(k) = PV_KEPT.with(|k| k.borrow_mut().remove(&key)) {
                 if k.tick + 1 == s.tick {
-                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() });
+                    let mut search = Search::new(e, net, PvConfig { blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() });
                     pv_model(&mut search, pb, &e.map.name, me);
                     search.start_from(k.tree);
                     let theirs: Vec<(RawTurn, u32)> = search.root()[1 - me].iter().map(|a| (a.0, a.1)).collect();
@@ -4197,7 +4208,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let mut config = PvConfig { tactics: tactics(pb, e), lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, even_root: pb.wide_root(), c: pb.pull(), ..root_of(t, pb, &root) };
+        let mut config = PvConfig { tactics: tactics(pb, e), lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..root_of(t, pb, &root) };
         if let Some(dark) = &dark {
             config.root_price[me].iter_mut().zip(dark).for_each(|(p, hp)| *p += hp * pb.unseen_price as f32);
         }
@@ -4404,7 +4415,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
         Some(b) => (b.net(), pb.tree_pv_gpu_nodes),
         None => (net, pb.tree_pv_nodes),
     };
-    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
+    let mut search = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig { max_nodes: nodes as usize, blind: pb.blind_for(t.me), corner: pb.corner_for(t.me, &e.map.name), known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, even_root: pb.wide_root(), c: pb.pull(), ..Default::default() });
     pv_model(&mut search, pb, &e.map.name, t.me);
     search.start_from(k.tree);
     let mut done = 0u32;

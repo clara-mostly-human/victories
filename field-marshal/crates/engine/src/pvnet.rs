@@ -454,6 +454,9 @@ pub const REACH: u8 = 4;
 /// `turns_full`'s `corner` bit for the two kinds of turn the lists left out: a shot or a frost at a fighter out of sight that a
 /// dash brings into view, and the step onto the other fighter's own tile, plain or with the repulsor.
 pub const WHOLE: u8 = 8;
+/// A bit beside those two that `turns_full` passes over: whoever sees a shot that would hit it has its shares on the turns that
+/// get it out (`pvsearch::ways_out`). The list is the same.
+pub const DODGE: u8 = 16;
 
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
 /// but within the sight radius of the tile the shooter fires from (its own, or the one a step
@@ -479,7 +482,7 @@ pub const WHOLE: u8 = 8;
 /// tick, and stays put if not, so the repulsor finds it beside us either way.
 pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
-    let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE));
+    let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE | DODGE));
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     if f.state != FState::Idle || !f.alive || !o.alive {
         out.push(RawTurn::IDLE);
@@ -605,7 +608,9 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
                 }
                 end = next;
             }
-            with_attacks(RawTurn::dash(dir), true, whole.then_some(end), end, out);
+            // (only where it brings the other into view: past a corner it would aim at one that sees the dash come)
+            let into_view = whole && !in_sight && end != o.pos && can_see(&e.rules, &e.map, end, o.pos);
+            with_attacks(RawTurn::dash(dir), true, into_view.then_some(end), end, out);
         }
     }
 }

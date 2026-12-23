@@ -57,7 +57,7 @@ void gs_lists(const Tables* t, const GPos* in, const GAims* aim, const float* ou
         uint code[TURNS_MAX];
         float prior[TURNS_MAX];
         int k = turns(c, s, v & 1, *aim, code);
-        shares(out + (size_t)v * 72 + 1, even, k, code, prior);
+        shares(out + (size_t)v * 72 + 1, even, ways_out(c, s, v & 1, *aim), k, code, prior);
         for (int i = 0; i < k; i++) {
             codes[(size_t)v * TURNS_MAX + i] = code[i];
             priors[(size_t)v * TURNS_MAX + i] = prior[i];
@@ -184,7 +184,7 @@ void gs_flow_learn(const Tables* w, const GPos* pos, const GAims* aim, const GAs
         uint code[TURNS_MAX];
         float prior[TURNS_MAX];
         uint k = (uint)turns(c, s, (int)(v & 1), *aim, code);
-        shares(out + (size_t)v * OUT + 1, even, (int)k, code, prior);
+        shares(out + (size_t)v * OUT + 1, even, ways_out(c, s, (int)(v & 1), *aim), (int)k, code, prior);
         uint at = *n_acts;
         *n_acts += (k + LIST_STEP - 1) / LIST_STEP * LIST_STEP;
         for (uint i = 0; i < k; i++) new_act(acts[at + i], code[i], prior[i]);

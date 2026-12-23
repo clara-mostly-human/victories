@@ -6,7 +6,8 @@
 //! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
-//! ways). As in 2,3k3,3x1w2048,3n512. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! ways), `c` what is on the lists of turns out of sight and after a dash (2; `PvConfig::corner`, and 4 more for `reach`, 8 for `whole`,
+//! 16 for `dodge`: 3 without them, 15 with the first two, 31 with all). As in 2,3k3,3x1w2048,3n512, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
@@ -22,15 +23,15 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 4])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 5])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0, 0.0];
+        let mut v = [1.0, 1024.0, 0.0, 0.0, 2.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwxn".find(c));
+            what = p.chars().last().and_then(|c| "kwxnc".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
@@ -69,6 +70,8 @@ fn main() {
         f.ahead_of(set[0] as u32);
         f.under_way(set[1] as u32);
         f.least = set[2];
+        let bits = set[4] as u8;
+        let cfg = PvConfig { corner: [bits & 3; 2], reach: bits & 4 != 0, whole: bits & 8 != 0, dodge: bits & 16 != 0, ..cfg };
         // (this also forgets the boards kept so far: the way before went through the same positions)
         while !f.chip.back() {
             std::thread::sleep(Duration::from_millis(1));

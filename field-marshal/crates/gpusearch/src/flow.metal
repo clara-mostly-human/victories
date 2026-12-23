@@ -78,7 +78,7 @@ kernel void f_learn(TABLES, constant GAims& aim [[buffer(9)]], constant GCfg& cf
     uint row = seen[v].row;
     if (x == 0 && m == 31) g.v = tanh((out[row * OUT] - out[seen[v + 1].row * OUT]) * 0.5f);
     GF f = pos[id].f[x], o = pos[id].f[1 - x];
-    uint total = listed(c, f, o, (int)x, aim, out + row * OUT + 1, cfg.even, m, codes, shares);
+    uint total = listed(c, pos[id], f, o, (int)x, aim, out + row * OUT + 1, cfg.even, m, codes, shares);
     uint part = (value & 0xffff) / (NV / 2);
     uint from = simd_broadcast_first(m == 0 ? aadd(n_acts + part, (total + LIST_STEP - 1) / LIST_STEP * LIST_STEP) : 0u);
     if (m == 0) {

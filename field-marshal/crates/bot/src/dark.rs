@@ -78,19 +78,25 @@ fn setups(map: &str) -> Option<&'static OnceLock<Vec<Pack>>> {
     ODDS.iter().zip(&SETUPS).find(|x| x.0 .0 == map).map(|x| x.1)
 }
 
-/// Reads the files the playbook names that aren't read yet.
-pub fn settle(pb: &Playbook, e: &Engine) {
+/// Reads the files the playbook names that aren't read yet. A setups list that can't be read: what is wrong with it, and the bot plays without (`ways` finds none).
+pub fn settle(pb: &Playbook, e: &Engine) -> Result<(), String> {
     let folder = [&pb.unseen_open, &pb.seen_open, &pb.take_open].into_iter().find(|f| !f.is_empty());
     if let (Some(slot), Some(folder)) = (setups(&e.map.name), folder) {
         let (folder, mark) = folder.split_once('@').map_or((folder.as_str(), String::new()), |(f, m)| (f, format!("-{m}")));
         let name = format!("{folder}/{}", e.map.name.split('-').next().unwrap_or(""));
-        slot.get_or_init(|| ["-12hp.pack".to_string(), format!("-5hp{mark}.pack")].map(|end| {
-            let file = format!("{name}{end}");
-            std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).unwrap_or_else(|x| panic!("{file}: {x}"))
-        }).into());
+        if slot.get().is_none() {
+            let read = |end: String| {
+                let file = format!("{name}{end}");
+                std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).map_err(|x| format!("{file}: {x}"))
+            };
+            let packs = ["-12hp.pack".to_string(), format!("-5hp{mark}.pack")].into_iter().map(read).collect::<Result<Vec<Pack>, String>>()?;
+            // (another thread may have been quicker with the same files)
+            let _ = slot.set(packs);
+        }
     }
-    let Some(t) = slot(&e.map.name).filter(|_| on(pb) && !pb.unseen_still.is_empty() && e.map.name == ODDS[0].0).and_then(|s| s.0.get()) else { return };
+    let Some(t) = slot(&e.map.name).filter(|_| on(pb) && !pb.unseen_still.is_empty() && e.map.name == ODDS[0].0).and_then(|s| s.0.get()) else { return Ok(()) };
     STILL.get_or_init(|| std::fs::read(&pb.unseen_still).map_err(|x| x.to_string()).and_then(|b| Worth::unpacked(t.m, &b)).unwrap_or_else(|x| panic!("{}: {x}", pb.unseen_still)));
+    Ok(())
 }
 
 /// Whether the playbook asks for any of this.
@@ -361,6 +367,17 @@ const COUNTS: f32 = 0.05;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bot whose setups lists aren't there says which file it is and goes on without them.
+    #[test]
+    fn lists_that_are_missing() {
+        let pb = Playbook { unseen_open: "/nowhere@x".into(), ..Playbook::default() };
+        for (map, file) in [("columns-21", "/nowhere/columns-12hp.pack: "), ("pillars-21", "/nowhere/pillars-12hp.pack: ")] {
+            assert!(settle(&pb, &Engine::shipped(map)).unwrap_err().starts_with(file));
+        }
+        assert_eq!(settle(&pb, &Engine::shipped("arena-21")), Ok(()));
+        assert_eq!(settle(&Playbook::default(), &Engine::shipped("columns-21")), Ok(()));
+    }
 
     #[test]
     fn the_least_risk_of_the_moves_about_as_good() {

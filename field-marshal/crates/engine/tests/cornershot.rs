@@ -189,8 +189,8 @@ fn a_frost_burst_beside_a_fighter_out_of_sight_takes_it_in() {
 }
 
 /// Every step, dash and standing still, each with every attack, at drawn positions: with `REACH` and `WHOLE` the list has a turn
-/// with the frost at the other's tile exactly where the engine takes it, a shot past a corner after a dash is one the engine takes
-/// and reaches the other's tile, and the step onto the other's tile finds it with the repulsor whether it leaves or stays.
+/// with the frost at the other's tile exactly where the engine takes it, a dash has attacks at one out of sight exactly where it
+/// brings that one into view, all of them ones the engine takes and that reach its tile, and the step onto the other's tile finds it with the repulsor whether it leaves or stays.
 #[test]
 fn the_whole_list_is_what_the_engine_takes() {
     use victris_engine::pvnet::{REACH, WHOLE};
@@ -226,6 +226,8 @@ fn the_whole_list_is_what_the_engine_takes() {
                         assert_eq!(next.n_areas == 1, list.contains(&throw) || onto, "{map}: {throw:?} from {a:?} at {b:?}");
                         (thrown, nearer) = (thrown + next.n_areas as u32, nearer + (next.n_areas == 1 && chebyshev(*a, *b) > 7) as u32);
                     } else if go.dash != DirIn::None {
+                        let shot = list.iter().any(|t| t.dash == go.dash && matches!(t.attack, AttackIn::Named { attack, target: TargetIn::Tile(_) } if attack != frost));
+                        assert_eq!(shot, can_see(&e.rules, &e.map, from, *b), "{map}: {go:?} from {a:?} at {b:?}");
                         for t in list.iter().filter(|t| t.dash == go.dash) {
                             let AttackIn::Named { attack, target: TargetIn::Tile(aim) } = t.attack else { continue };
                             let mut next = s;
@@ -234,6 +236,7 @@ fn the_whole_list_is_what_the_engine_takes() {
                             if attack != frost {
                                 assert_eq!(e.map.shot_aim(from, *b).or_else(|| e.map.shot_aim_off_wall(from, *b, 2)), Some(aim), "{map}: from {from:?} at {b:?}");
                             }
+                            assert!(shot, "{map}: {t:?} from {a:?} at {b:?}, which stays out of view");
                             dashed += 1;
                         }
                     }
@@ -252,6 +255,6 @@ fn the_whole_list_is_what_the_engine_takes() {
             }
         }
         println!("{map}: {thrown} throws, {nearer} of them only by the turn's own way; {dashed} attacks with a dash at one out of sight; {followed} pushes of one that leaves, {stayed} of one that stays");
-        assert!(thrown > 1000 && nearer > 100 && followed > 100 && stayed > 20 && (dashed > 1000 || map == "arena-21"));
+        assert!(thrown > 1000 && nearer > 100 && followed > 100 && stayed > 20 && (dashed > 200 || map == "arena-21"));
     }
 }
