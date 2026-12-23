@@ -26,7 +26,15 @@ inline uint simd_sum(uint v) { return v; }
 inline float simd_sum(float v) { return v; }
 inline float simd_max(float v) { return v; }
 inline uint simd_broadcast_first(uint v) { return v; }
-struct mem_flags { enum { mem_threadgroup }; };
+inline uint simd_min(uint v) { return v; }
+inline uint simd_or(uint v) { return v; }
+inline bool simd_any(bool v) { return v; }
+inline bool simd_is_first() { return true; }
+template <class T> inline T simd_shuffle(T v, ushort lane) { return v; }
+struct mem_flags { enum { mem_threadgroup, mem_device }; };
+enum { thread_scope_device };
+#define atomic_thread_fence(f, o, s) fake_fence(f, s)
+inline void fake_fence(int f, int s) {}
 inline void threadgroup_barrier(int f) {}
 
 // (Metal makes vectors of one kind from another by their names)
@@ -35,3 +43,5 @@ inline half2 fake_half2(half a, half b) { half2 r; r.x = a; r.y = b; return r; }
 inline float4 fake_float4(float4 v) { return v; }
 inline float4 fake_float4(half4 v) { return convert_float4(v); }
 #define float4(v) fake_float4(v)
+inline half4 fake_half4(float4 v) { return convert_half4(v); }
+inline half4 fake_half4(half4 v) { return v; }

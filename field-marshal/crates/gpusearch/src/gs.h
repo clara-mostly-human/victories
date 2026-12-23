@@ -23,6 +23,7 @@ typedef signed char schar;
 using std::exp;
 using std::fabs;
 using std::log;
+using std::rint;
 using std::sqrt;
 using std::tanh;
 using std::ceil;
@@ -725,7 +726,9 @@ inline void put(thread Out& o, int i, float v) {
     o.val[o.n] = v;
     o.n++;
     if (o.named) {
-        uint x = as_type<uint>(v);
+        // (in steps of 1/4096: a division may end in another last bit on the graphics chip. All inputs are parts of 600 or less, so
+        // no two of them share a step, and none lies between two)
+        uint x = (uint)(int)rint(v * 4096.0f);
         o.name.a = (o.name.a ^ x ^ (uint)i * 0xc2b2ae35u) * 0x9e3779b1u;
         o.name.a ^= o.name.a >> 15;
         o.name.b = (o.name.b + x + (uint)i * 0x27d4eb2fu) * 0x85ebca77u;
