@@ -6,6 +6,9 @@ use super::*;
 const PASS: [u32; 2] = [40, 41];
 const SHOTS: u32 = 42;
 const ANSWERED: u32 = 43;
+/// what `taken` in `pass.metal` reads: which pads a move enters (ours, theirs, where the two get in each other's way), the tables once
+/// one is taken, and what the one that is left adds
+const PAD: [u32; 5] = [48, 49, 50, 51, 52];
 
 /// How they answer in what they get.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,7 +76,7 @@ impl MoveGpu<'_> {
         let [ours, theirs] = self.asks(arms, 0, 0).map(|q| q & !(0xfff | 0xfff << 24));
         let homes = self.homes as u32;
         let (answer, share) = match answer { Answer::Sees => (0, 0.0), Answer::Mixes => (1, 0.0), Answer::Odds => (2, 0.0), Answer::SeesFor(x) => (3, x), Answer::MixesFor(x) => (4, x), Answer::Habit => (5, 0.0) };
-        [0, 0, waits, 0, homes, homes, answer, power as u32 | ((share * 1024.0) as u32) << 8, ours as u32, (ours >> 32) as u32, theirs as u32, (theirs >> 32) as u32]
+        [0, 0, waits, 0, homes, homes, answer, power as u32 | self.there << 4 | ((share * 1024.0) as u32) << 8, ours as u32, (ours >> 32) as u32, theirs as u32, (theirs >> 32) as u32]
     }
 
     fn go(&self, runs: &[Run]) -> Result<f64, String> {
@@ -103,12 +106,91 @@ impl MoveGpu<'_> {
             let mut bufs: [u32; NARGS] = std::array::from_fn(|b| b as u32);
             (bufs[0], bufs[1], bufs[8]) = (PASS[self.at], PASS[1 - self.at], NONE);
             (bufs[20], bufs[21], bufs[22], bufs[23], bufs[24]) = (ODDS, SEEN, WENT, SHOTS, ANSWERED);
+            if self.form.pads[0] != u16::MAX {
+                (bufs[8], bufs[10], bufs[11], bufs[12], bufs[13]) = (PAD[0], PAD[1], PAD[2], PAD[3], PAD[4]);
+            }
             for (i, (kernel, waits, n)) in kinds.iter().enumerate() {
                 runs.push(Run { kernel: *kernel, bufs, from: [0; NARGS], consts: { let mut c = self.with(power | (bare as usize) << 2, answer, *waits); (c[0], c[1]) = (after[0].to_bits(), after[1].to_bits()); c }, grid: [places, n * homes, 1], group: 64, by: NONE, alone: (i > 0) as u32 });
             }
             self.at = 1 - self.at;
         }
         self.go(&runs)
+    }
+
+    /// Which of the pads one enters that goes from `from` to `to` by `go`, as seen from the home of our tile `a2` (bit 0 the first of
+    /// `Form::pads`, bit 1 the second; above them when, as `who_takes` in `pass.metal` reads it). Standing still: the one it stands on.
+    fn enters(&self, from: u16, to: u16, go: usize, by: Mirror) -> u8 {
+        let m = self.m;
+        let bit = |t: u16| self.form.pads.iter().position(|p| *p != u16::MAX && *p == m.image(t, by)).map_or(0, |i| 1 << i);
+        if go == 0 {
+            return bit(from);
+        }
+        let (mut p, mut out, mut n) = (m.tile(from), 0, 0);
+        while p != m.tile(to) {
+            p = add(p, DIR_VEC[(go - 1) % 8]);
+            n += 1;
+            let is = bit(m.tile_at(p));
+            // (a dash is shorter than the way from one to the other)
+            assert!(is == 0 || out == 0);
+            if is != 0 { out = is | (if go < 9 { 7 } else { n }) << 2 }
+        }
+        out
+    }
+
+    /// The tables of `Form::pads`, in the order of `tables`.
+    pub(super) fn pad_tables(&self, hits: usize) {
+        let (m, p) = (self.m, self.m.parts());
+        let ours = self.buf::<u8>(PAD[0], self.homes * GOS);
+        for (h, a) in m.homes.iter().enumerate() {
+            for go in 0..GOS {
+                ours[h * GOS + go] = p.solo[m.place(*a)][go].map_or(0, |t| self.enters(*a, t, go, m.home_of(t).1));
+            }
+        }
+        let theirs = self.buf::<u8>(PAD[1], m.mirrors.len() * self.places * GOS);
+        for (i, by) in m.mirrors.iter().enumerate() {
+            for (b, t) in m.tiles.iter().enumerate() {
+                for go in 0..GOS {
+                    theirs[(i * self.places + b) * GOS + go] = p.solo[b][go].map_or(0, |to| self.enters(*t, to, go, *by));
+                }
+            }
+        }
+        let (rows, pairs) = (self.buf::<[u32; 2]>(ROWS, 1).as_ptr(), self.buf::<u32>(PAIRS, self.homes * self.places));
+        let out = self.buf::<u8>(PAD[2], hits.max(1));
+        let mut filled = 0;
+        for (h, a) in m.homes.iter().enumerate() {
+            for ga in 0..GOS {
+                for gb in 0..GOS {
+                    for (b, a2, b2) in &p.clashes[(h * GOS + ga) * GOS + gb] {
+                        let row = unsafe { *rows.add((pairs[h * self.places + m.place(*b)] as usize - 1) * GOS + ga) };
+                        assert!(row[0] >> gb & 1 != 0);
+                        let by = m.home_of(*a2).1;
+                        out[(row[1] + (row[0] & ((1 << gb) - 1)).count_ones()) as usize] = match (self.enters(*a, *a2, ga, by), self.enters(*b, *b2, gb, by)) {
+                            (x, y) if x & y & 3 != 0 => if x >> 2 < y >> 2 { x & 3 } else { (y & 3) << 2 },
+                            (x, y) => x & 3 | (y & 3) << 2,
+                        };
+                        filled += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(filled, hits);
+    }
+
+    /// What `there` leads to: `took` the tables (as `both` gives them) once we have a power-up, once they have one, and with none;
+    /// `left` what one that still lies there adds, the first and the second.
+    pub fn pads(&mut self, took: [&[[f32; 2]]; 3], left: [&[[f32; 2]]; 2]) {
+        let n = self.rows() * self.places;
+        for (to, x) in self.buf::<[f32; 2]>(PAD[3], 3 * n).chunks_mut(n).zip(took) {
+            to.copy_from_slice(x);
+        }
+        for (to, x) in self.buf::<[f32; 2]>(PAD[4], 2 * n).chunks_mut(n).zip(left) {
+            if x.is_empty() { to.fill([0.0; 2]) } else { to.copy_from_slice(x) }
+        }
+    }
+
+    /// Goes on from this table, nobody with a power-up.
+    pub fn pass_from(&mut self, table: &[[f32; 2]]) {
+        self.buf::<[f32; 2]>(PASS[self.at], self.rows() * self.places).copy_from_slice(table);
     }
 
     /// The table and that of a tick later, in 1/`Form::hp` hp: what we get (-1 - it where we start a setup), what they get.

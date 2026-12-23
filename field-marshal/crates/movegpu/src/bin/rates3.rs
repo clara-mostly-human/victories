@@ -21,6 +21,7 @@ use victris_engine::setuppack::Pack;
 use victris_engine::stayout::go_of;
 use victris_engine::turn::{AttackIn, RawTurn};
 use victris_engine::Engine;
+use victris_movegpu::Arms;
 
 const NAMES: [&str; 3] = ["gun", "push", "frost"];
 /// the classes a place is in, by weapon: how good the best shot or push is there, else how far apart
@@ -28,6 +29,12 @@ const GUN: [f32; 6] = [0.05, 0.1, 0.25, 0.5, 0.8, 1.01];
 const PUSH: [f32; 7] = [0.5, 1.5, 3.0, 5.0, 8.0, 12.0, 20.1];
 const FAR: [i32; 6] = [2, 4, 6, 8, 12, 99];
 const CLASSES: usize = 24;
+/// what the other may do: step or not, and by how long its dash still takes (ready, 1 to 3 ticks, 4 to 6, 7 to 9, 10 and more: it
+/// has just dashed)
+const MAY: usize = 10;
+fn may_class(step: bool, dash: i32) -> usize {
+    step as usize + 2 * match dash { 0 => 0, 1..=3 => 1, 4..=6 => 2, 7..=9 => 3, _ => 4 }
+}
 
 fn far(d: i32) -> usize {
     FAR.iter().position(|x| d <= *x).unwrap()
@@ -65,6 +72,8 @@ fn main() {
     let facts = victris_engine::movemap::facts::Facts::of(&e);
     let open = *m.tiles.iter().find(|t| (0..GOS).all(|g| m.may(**t, 0, g).is_some())).unwrap();
     let can: Vec<usize> = (0..w).map(|x| m.may(open, x, 1).is_some() as usize + 2 * m.may(open, x, 9).is_some() as usize).collect();
+    let may: Vec<usize> = (0..w).map(|x| may_class(can[x] & 1 != 0, m.waits[x].dash)).collect();
+    println!("waits (step, dash, held; class): {:?}", (0..w).map(|x| (m.waits[x].step, m.waits[x].dash, m.waits[x].held, may[x])).collect::<Vec<_>>());
     let kinds = weapons(&e);
     let rep = RawTurn::IDLE.with_burst(kinds[1] as u8);
     // the odds of the one who is pushed: [ours push: NAME moves, theirs push: the others move]
@@ -120,13 +129,15 @@ fn main() {
     let mut files: Vec<_> = std::fs::read_dir(&args[5]).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     files.sort();
     // [half][who: 0 ours, 1 theirs][weapon][what the other may do][class]
-    let mut all = vec![[[[[Cell::default(); CLASSES]; 4]; 3]; 2]; 2];
+    let mut all = vec![[[[[Cell::default(); CLASSES]; MAY]; 3]; 2]; 2];
     // the same by who has a power-up [nobody, the shooter, the other, both], both halves
-    let mut by_power = vec![[[[[Cell::default(); CLASSES]; 4]; 3]; 2]; 4];
+    let mut by_power = vec![[[[[Cell::default(); CLASSES]; MAY]; 3]; 2]; 4];
     // (the other stunned) [who][weapon][how far]
     let mut stunned = [[[Cell::default(); 6]; 3]; 2];
     let (mut inside, mut outside) = ([[0f64; 3]; 2], [[0f64; 3]; 2]);
     let mut started: Vec<Start> = Vec::new();
+    // where a setup would be on with every weapon ready: how often one is, by [who][its net][was one so the tick before]
+    let mut there = [[[[0f64; 7]; 2]; 6]; 2];
     let mut usual: HashMap<(usize, usize, bool, bool), [f64; 3]> = HashMap::new();
     let (mut games, mut events, mut wrong) = (0usize, Vec::new(), 0);
     for f in files {
@@ -143,6 +154,7 @@ fn main() {
         let mut s = r.engine.new_match(r.seed);
         // until which tick each is in a setup of its own; the shots under way: whose, which weapon, the class it was fired in
         let mut until = [-1i32; 2];
+        let mut was = [false; 2];
         let mut shots: HashMap<u32, Option<Where>> = HashMap::new();
         let mut thrown: [Option<Option<Where>>; 2] = [None; 2];
         let mut line: Vec<([f64; 2], Option<Vec<Start>>, Option<(usize, usize, bool, bool)>)> = Vec::new();
@@ -152,6 +164,21 @@ fn main() {
             let d = chebyshev(s.fighters[0].pos, s.fighters[1].pos);
             let arms = [0, 1].map(|i| waits(&s, i, &kinds));
             let mut starts = Vec::new();
+            if let ([Some(x), Some(y)], true) = (feet, (0..2).all(|i| s.tick > until[i]) && at[0] != at[1]) {
+                for i in 0..2 {
+                    let lit = [0, 1].map(|j| Arms { waits: [0; 3], power: if arms[j].1 > 0 { 15 } else { 0 } });
+                    let (a, b, wa, wb) = if i == 0 { (at[0], at[1], x, y) } else { (at[1], at[0], y, x) };
+                    let ask = victris_movegpu::asks(&m, if i == 0 { lit } else { [lit[1], lit[0]] }, wa, wb);
+                    let said = pack.best(a as usize, b as usize, ask[0]).map_or(0.0, |on| pack.win(on).net as f64);
+                    let is = pack.on(&s, i).map_or(0.0, |on| pack.win(on).net as f64);
+                    let z = if said <= 0.0 { 0 } else { 1 + [6.0, 9.0, 13.0, 18.0, 999.0].iter().position(|t| said < *t).unwrap() };
+                    let c = &mut there[who[i]][z][was[i] as usize];
+                    *c = [c[0] + 1.0, c[1] + said, c[2] + (is > 0.0) as u8 as f64, c[3] + is.max(0.0), c[4] + (arms[i].0[3] == 0) as u8 as f64, c[5] + (arms[i].0[4] == 0) as u8 as f64, c[6] + (arms[i].0[5] == 0) as u8 as f64];
+                    was[i] = said > 0.0;
+                }
+            } else {
+                was = [false; 2];
+            }
             for i in 0..2 {
                 // (one that costs as much as it brings counts for nothing in the table)
                 if let Some(on) = pack.on(&s, i).filter(|on| feet[i].is_some() && pack.win(*on).net > 0.0) {
@@ -170,7 +197,7 @@ fn main() {
                 }
                 let Some(x) = feet[1 - i] else { return Some(Where::Stunned(who[i], k, far(d))) };
                 let (a, t) = (m.place(at[i]), m.place(at[1 - i]));
-                Some(Where::At(who[i], k, can[x], class(k, aims[(a * n + t) * w + x], best_push[who[i]][(a * n + t) * 4 + can[x]], d), (arms[i].1 > 0) as usize + 2 * (arms[1 - i].1 > 0) as usize))
+                Some(Where::At(who[i], k, may[x], class(k, aims[(a * n + t) * w + x], best_push[who[i]][(a * n + t) * 4 + can[x]], d), (arms[i].1 > 0) as usize + 2 * (arms[1 - i].1 > 0) as usize))
             }));
             let mut on = |x: Option<Where>, f: &dyn Fn(&mut Cell)| match x {
                 Some(Where::At(q, k, c, z, lit)) => {
@@ -247,35 +274,42 @@ fn main() {
     println!("{games} games; hp outside setups (inside or while in one): ours {:.1?} ({:.1?}), theirs {:.1?} ({:.1?}) a game, by gun, push with wall, frost; {wrong} wall hits not placed",
         outside[0].map(|x| x / games as f64), inside[0].map(|x| x / games as f64), outside[1].map(|x| x / games as f64), inside[1].map(|x| x / games as f64));
 
+    for q in 0..2 {
+        for (z, name) in ["none", "under 6", "under 9", "under 13", "under 18", "18 and more"].iter().enumerate() {
+            let line: Vec<String> = [0, 1].iter().map(|k| { let c = there[q][z][*k]; let n = c[0].max(1.0); format!("{:.0} ticks, {:.1} net, really on {:.3}, {:.2} net; gun, push, frost ready {:.2} {:.2} {:.2}", c[0], c[1] / n, c[2] / n, c[3] / n, c[4] / n, c[5] / n, c[6] / n) }).collect();
+            println!("  {} setup with every weapon ready, {name}: new {} | since a tick {}", ["our", "their"][q], line[0], line[1]);
+        }
+    }
+
     // the rates, each drawn to the one for whatever the other may do by as much as 20 ready ticks
     const HOLD: f64 = 20.0;
-    let mut rates = vec![[[[[0f64; 3]; CLASSES]; 4]; 3]; 2];
+    let mut rates = vec![[[[[0f64; 3]; CLASSES]; MAY]; 3]; 2];
     let mut said = Vec::new();
     for q in 0..2 {
         for k in 0..3 {
             for z in 0..CLASSES {
                 let sum = |half: usize, c: std::ops::Range<usize>| c.fold(Cell::default(), |s, c| { let x = all[half][q][k][c][z]; Cell { ticks: s.ticks + x.ticks, ready: s.ready + x.ready, used: s.used + x.used, hp: s.hp + x.hp } });
-                let x = sum(0, 0..4);
+                let x = sum(0, 0..MAY);
                 let pool = x.hp / x.ready.max(1.0);
-                for c in 0..4 {
+                for c in 0..MAY {
                     let y = all[0][q][k][c][z];
                     let ready = (y.hp + HOLD * pool) / (y.ready + HOLD);
                     let share = (y.ready + HOLD * x.ready / x.ticks.max(1.0)) / (y.ticks + HOLD);
                     rates[q][k][c][z] = [ready, ready * share, (y.used + HOLD * x.used / x.ready.max(1.0)) / (y.ready + HOLD)];
                 }
                 if x.ticks > 0.0 {
-                    let o = sum(1, 0..4);
-                    let by: Vec<String> = (0..4).map(|c| { let (y, v) = (all[0][q][k][c][z], all[1][q][k][c][z]); format!("{:.2}/{:.2} ({:.0})", y.hp / y.ready.max(1.0), v.hp / v.ready.max(1.0), y.ready + v.ready) }).collect();
-                    println!("  {} {:<5} {:<22} {:>7.0} ready ticks of {:>7.0}, used in {:.2}; {:.3} hp a ready tick (the other half {:.3}); by what the other may do (nothing, step, dash, both): {}", ["ours  ", "theirs"][q], NAMES[k], name(k, z), x.ready + o.ready, x.ticks + o.ticks, (x.used + o.used) / (x.ready + o.ready).max(1.0), pool, o.hp / o.ready.max(1.0), by.join("  "));
+                    let o = sum(1, 0..MAY);
+                    let by: Vec<String> = (0..MAY).map(|c| { let (y, v) = (all[0][q][k][c][z], all[1][q][k][c][z]); format!("{:.2}/{:.2} ({:.0})", y.hp / y.ready.max(1.0), v.hp / v.ready.max(1.0), y.ready + v.ready) }).collect();
+                    println!("  {} {:<5} {:<22} {:>7.0} ready ticks of {:>7.0}, used in {:.2}; {:.3} hp a ready tick (the other half {:.3}); by what the other may do (nothing, step with the dash ready, back in 1 to 3, in 4 to 6, 7 to 9, just dashed): {}", ["ours  ", "theirs"][q], NAMES[k], name(k, z), x.ready + o.ready, x.ticks + o.ticks, (x.used + o.used) / (x.ready + o.ready).max(1.0), pool, o.hp / o.ready.max(1.0), by.join("  "));
                     said.push(json!({"who": q, "weapon": NAMES[k], "class": name(k, z), "ready": x.ready + o.ready, "ticks": x.ticks + o.ticks, "used": x.used + o.used, "hp": x.hp + o.hp}));
                 }
             }
             // the other half
-            let (mut was, mut by, mut flat) = ([0f64; 4], [0f64; 4], [0f64; 4]);
-            for c in 0..4 {
+            let (mut was, mut by, mut flat) = ([0f64; MAY], [0f64; MAY], [0f64; MAY]);
+            for c in 0..MAY {
                 for z in 0..CLASSES {
                     let y = all[1][q][k][c][z];
-                    let x = (0..4).fold([0.0; 2], |s, c| [s[0] + all[0][q][k][c][z].hp, s[1] + all[0][q][k][c][z].ready]);
+                    let x = (0..MAY).fold([0.0; 2], |s, c| [s[0] + all[0][q][k][c][z].hp, s[1] + all[0][q][k][c][z].ready]);
                     (was[c], by[c], flat[c]) = (was[c] + y.hp, by[c] + y.ready * rates[q][k][c][z][0], flat[c] + y.ready * x[0] / x[1].max(1.0));
                 }
             }
@@ -330,7 +364,7 @@ fn main() {
         for k in 0..3 {
             let said: Vec<String> = ["nobody", "the shooter", "the other", "both"].iter().enumerate().map(|(lit, name)| {
                 let mut s = [0f64; 5];
-                for c in 0..4 {
+                for c in 0..MAY {
                     for z in 0..CLASSES {
                         let x = by_power[lit][q][k][c][z];
                         s = [s[0] + x.ticks, s[1] + x.ready, s[2] + x.used, s[3] + x.hp, s[4] + x.ticks * rates[q][k][c][z][1]];
@@ -349,7 +383,7 @@ fn main() {
             for t in 0..n {
                 let d = chebyshev(m.tile(m.tiles[a]), m.tile(m.tiles[t]));
                 for x in 0..w {
-                    v.push(if a == t { 0.0 } else { rates[q][k][can[x]][class(k, aims[(a * n + t) * w + x], best_push[q][(a * n + t) * 4 + can[x]], d)][z] as f32 });
+                    v.push(if a == t { 0.0 } else { rates[q][k][may[x]][class(k, aims[(a * n + t) * w + x], best_push[q][(a * n + t) * 4 + can[x]], d)][z] as f32 });
                 }
             }
         }

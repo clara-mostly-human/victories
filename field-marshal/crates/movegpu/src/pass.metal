@@ -79,13 +79,46 @@ static inline float2 played(float2 net, float2 mean, bool bare) {
     return float2(bare ? 0 : THEIRS_COST, bare ? 0 : theirs) + THEIRS_AFTER * mean;
 }
 
+// Power-ups that lie on the board (`Form::pads`; bit 4 and 5 of `Which::pad[1]`: which of the two are there). `on_pads` and the
+// like: which of them a move enters, as seen from the home where it ends, 1 the first and 2 the second for us, 4 and 8 for them.
+// (Bits 2 to 4: when, the first tile of a dash 1 and so on, 7 a step: that comes after the dashes. Where both enter the same one it is
+// the first one's.)
+// `took`: the table once we have one, once they have one and with none; `left`: what one that still lies there adds, the first and
+// the second.
+constant bool PADS [[function_constant(3)]];
+constant uint ALL = HOMES * WAITS * WAITS * PLACES;
+
+static inline uint who_takes(uint a, uint b) {
+    if ((a & b & 3) != 0) return a >> 2 < b >> 2 ? a & 3 : (b & 3) << 2;
+    return (a & 3) | (b & 3) << 2;
+}
+
+static inline float2 taken(uint at, uint who, uint there, device const float2* took, device const float2* left) {
+    const uint ours = who & 3, theirs = who >> 2;
+    float2 v = ours != 0 ? took[at] : took[ALL + at];
+    const bool on = v.x < 0;
+    if (on) v.x = -1 - v.x;
+    if (ours != 0 && theirs != 0) {
+        const float2 u = took[ALL + at], none = took[2 * ALL + at];
+        v += float2(u.x < 0 ? -1 - u.x : u.x, u.y) - float2(none.x < 0 ? -1 - none.x : none.x, none.y);
+    }
+    const uint rest = there & ~(ours | theirs);
+    if (rest & 1) v += left[at];
+    if (rest & 2) v += left[ALL + at];
+    if (on) v.x = -1 - v.x;
+    return v;
+}
+
 template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
 [[kernel]] void pass(device const float2* then [[buffer(0)]], device float2* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                  device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], constant uint* lists [[buffer(9)]],
                  device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]], device const ushort2* many [[buffer(18)]],
                  constant uint2* feet [[buffer(19)]], device const float* odds [[buffer(20)]], constant uint* seen [[buffer(21)]],
-                 device uchar* went [[buffer(22)]], device const float* shots [[buffer(23)]], device ushort* reply [[buffer(24)]], constant Which& which [[buffer(30)]],
+                 device uchar* went [[buffer(22)]], device const float* shots [[buffer(23)]], device ushort* reply [[buffer(24)]],
+                 constant uchar* our_pads [[buffer(8), function_constant(PADS)]], constant uchar* their_pads [[buffer(10), function_constant(PADS)]],
+                 device const uchar* hit_pads [[buffer(11), function_constant(PADS)]], device const float2* took [[buffer(12), function_constant(PADS)]],
+                 device const float2* left [[buffer(13), function_constant(PADS)]], constant Which& which [[buffer(30)]],
                  uint2 id [[thread_position_in_grid]]) {
     const Row r = row_at(lists[which.waits + id.y / which.n_homes], lists[which.homes + id.y % which.n_homes], lists[which.places + id.x], next, pairs);
     if (r.pair == NONE) {
@@ -94,6 +127,16 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         return;
     }
     const uint answer = which.pad[0], place = seen[r.h * GOS];
+    const uint there = PADS ? which.pad[1] >> 4 & 3 : 0;
+    if (PADS && there != 0) {
+        // (whoever stands on one as the tick begins has it, whatever it does then)
+        const uint who = who_takes(our_pads[r.h * GOS], their_pads[r.b * GOS]) & (there * 5);
+        if (who != 0) {
+            now[r.at] = taken(r.at, who, there, took, left);
+            went[r.at] = 0;
+            return;
+        }
+    }
     // (four sets: theirs while our dash is ready, theirs while it is not, ours while theirs is ready, ours while it is not)
     const uint SET = PLACES * 4 * PLACES * GOS;
     device const float* p = odds + (CA & 2 ? 0 : SET) + ((place * 4 + CB) * PLACES + r.b) * GOS;
@@ -125,7 +168,12 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         uint worst_go = 0;
         for (uint j = 0; j < n; j++) {
             const uint gb = gbs[j], wb = r.wb[kind(gb)];
-            const float2 after = then[way.x >> gb & 1 ? wa + wb + ends_at(ga, gb, r.h, r.b, r.pair, ours, theirs, rows, hits) : first + wb + theirs[their + gb]];
+            const uint end = way.x >> gb & 1 ? wa + wb + ends_at(ga, gb, r.h, r.b, r.pair, ours, theirs, rows, hits) : first + wb + theirs[their + gb];
+            float2 after = then[end];
+            if (PADS && there != 0) {
+                const uint who = (way.x >> gb & 1 ? uint(hit_pads[way.y + popcount(way.x & ((1u << gb) - 1))]) : who_takes(our_pads[r.h * GOS + ga], their_pads[their + gb])) & (there * 5);
+                if (who != 0) after = taken(end, who, there, took, left);
+            }
             const bool on = after.x < 0;
             const float q = CB == 0 ? 1.0f : on ? p[gb] * CLEAR : p[gb];
             const float x = on ? -1 - after.x : after.x;

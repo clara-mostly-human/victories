@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define NBUF 48
+#define NBUF 53
 #define NKERNELS 128
 #define NARGS 25
 
@@ -74,8 +74,9 @@ int mg_kernel(void* p, const char* name, uint32_t c0, uint32_t c1, uint32_t c2, 
         MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
         [c setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
         [c setConstantValue:&c1 type:MTLDataTypeUInt atIndex:1];
-        const bool on = c2 != 0;
+        const bool on = c2 & 1, pads = c2 >> 1 & 1;
         [c setConstantValue:&on type:MTLDataTypeBool atIndex:2];
+        [c setConstantValue:&pads type:MTLDataTypeBool atIndex:3];
         NSError* e = nil;
         id<MTLFunction> fn = [g->lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:c error:&e];
         if (!fn || g->kernels == NKERNELS) {

@@ -113,6 +113,9 @@ pub struct Form {
     /// how often the other makes a move after which a setup of ours is on it, as a share of its odds (`pass`)
     pub clear: f32,
     pub paid: Paid,
+    /// the tiles of the power-ups that may lie there in `pass`: two that are each other's mirror image where the map uses that
+    /// mirror, else one (the second `u16::MAX`); none: `[u16::MAX; 2]`
+    pub pads: [u16; 2],
 }
 
 /// What comes of a setup that is started, counted in real games (`bin/rates3`), in hp: what it brings in its 3 ticks by the net it
@@ -154,7 +157,7 @@ impl Paid {
 }
 impl Default for Form {
     fn default() -> Form {
-        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: victris_engine::crossing::CLEAR, paid: Paid::COLUMNS }
+        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: victris_engine::crossing::CLEAR, paid: Paid::COLUMNS, pads: [u16::MAX; 2] }
     }
 }
 
@@ -208,6 +211,8 @@ pub struct MoveGpu<'a> {
     pub lasts: i32,
     /// for how many ticks a power-up of ours and of theirs still runs in `pass` (15 and more: longer than any setup asks for)
     running: [i32; 2],
+    /// which of `Form::pads` lie there in `pass`: 1 the first, 2 the second
+    pub there: u32,
     /// how deep the far part is
     pub far: usize,
     /// how many positions the last run went over, and in how many ticks
@@ -245,7 +250,7 @@ impl<'a> MoveGpu<'a> {
         }
         let kernel = |name: &str, c: [u32; 2]| -> Result<u32, String> {
             let mut err = [0 as c_char; 4096];
-            let k = unsafe { mg_kernel(p, CString::new(name).unwrap().as_ptr(), c[0], c[1], off as u32, err.as_mut_ptr(), err.len()) };
+            let k = unsafe { mg_kernel(p, CString::new(name).unwrap().as_ptr(), c[0], c[1], off as u32 | ((form.pads[0] != u16::MAX) as u32) << 1, err.as_mut_ptr(), err.len()) };
             if k < 0 { Err(format!("{name}: {}", text(&err))) } else { Ok(k as u32) }
         };
         let mut of: Vec<Vec<u32>> = vec![Vec::new(); KINDS];
@@ -277,7 +282,7 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, running: [15; 2], far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
+        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, running: [15; 2], there: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
         g.buf::<u32>(OPENS, 128);
         g.buf::<[u32; 4]>(GROUPS, 3 * KINDS);
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));
@@ -374,6 +379,9 @@ impl<'a> MoveGpu<'a> {
         }
         self.buf::<[u32; 2]>(ROWS, rows.len().max(1))[..rows.len()].copy_from_slice(&rows);
         self.buf::<u32>(HITS, hits.len().max(1))[..hits.len()].copy_from_slice(&hits);
+        if self.form.pads[0] != u16::MAX {
+            self.pad_tables(hits.len());
+        }
     }
 
     pub fn rows(&self) -> usize {
