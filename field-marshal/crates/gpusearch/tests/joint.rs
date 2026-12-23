@@ -439,12 +439,13 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
             // each position of the waves' has the turns that the search on one core gives it, and those of the core's half are the waves' at the root (`agree`)
             let a = q.waves.audit(&e, &net, &cfg, &s, 40, &mut rng);
             assert!(a.faults == 0 && a.lists > 0, "{map}: {} of {} positions wrong: {:?}", a.faults, a.positions, a.first);
-            let turns = |corner| {
-                let mut one = Search::new(&e, &net, PvConfig { corner, ..cfg });
+            // (takes the whole configuration: rustc 1.93.1 crashes on a closure that takes `corner` alone and fills in the rest from `cfg`)
+            let turns = |cfg: PvConfig| {
+                let mut one = Search::new(&e, &net, cfg);
                 one.iterate(&s, 1);
                 one.root_acts().iter().map(|l| l.len()).sum::<usize>()
             };
-            more += turns(cfg.corner) - turns([2, 2]);
+            more += turns(cfg) - turns(PvConfig { corner: [2, 2], ..cfg });
             let r = q.root();
             let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
             let old = s;
