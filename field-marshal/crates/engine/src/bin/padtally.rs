@@ -1,28 +1,51 @@
 //! padtally NAME DIR..: the pads taken in the arena's replays of DIR, a game, by the fighter NAME and by its opponent: power pads and hp healed, each pad's first taking and all its
-//! later ones apart, and the difference with its 95% range over the games.
+//! later ones apart, and the difference with its 95% range over the games. With --each, first a line for every time a pad fills: game, tick, 1 for a power pad, 0 the first time,
+//! steps to it for NAME and for the other 15, 10, 5 and 0 ticks before, hp of both when it filled, 1 if they saw each other then, who took it (0 NAME, 1 the other, 2 nobody) and how
+//! many ticks after.
 
 use victris_engine::map::PadKind;
+use victris_engine::observe::can_see;
 use victris_engine::replay::parse_replay;
 use victris_engine::events::Event;
+use victris_engine::geom::P;
+use victris_engine::goalmodel::dist_map;
 
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let mut a: Vec<String> = std::env::args().skip(1).collect();
+    let each = a.iter().position(|x| x == "--each").map(|k| a.remove(k)).is_some();
     // a game's [first power, later power, first healed, later healed][side: 0 NAME]
     let mut games: Vec<[[f64; 2]; 4]> = Vec::new();
     for f in a[1..].iter().flat_map(|d| std::fs::read_dir(d).unwrap()) {
-        let Ok(r) = parse_replay(&std::fs::read_to_string(f.unwrap().path()).unwrap()) else { continue };
+        let f = f.unwrap().path();
+        let Ok(r) = parse_replay(&std::fs::read_to_string(&f).unwrap()) else { continue };
         let Some(me) = r.bots.iter().position(|n| *n == a[0]) else { continue };
         let e = &r.engine;
         let heal = e.rules.pickups.as_ref().and_then(|p| p.health.as_ref()).map_or(0, |h| h.amount);
         let (mut s, mut events, mut taken, mut g) = (e.new_match(r.seed), Vec::new(), vec![false; e.map.pads.len()], [[0.0; 2]; 4]);
+        // (each pad's last filling: its line so far and the tick, till it is taken)
+        let mut full: Vec<Option<(String, i32)>> = vec![None; e.map.pads.len()];
+        let steps: Vec<Vec<u16>> = e.map.pads.iter().map(|p| dist_map(e, p.pos)).collect();
+        let mut trail = Vec::new();
         for t in &r.ticks {
             if s.result.is_some() {
                 break;
             }
+            trail.push([s.fighters[me].pos, s.fighters[1 - me].pos]);
             let hp = [s.fighters[0].hp, s.fighters[1].hp];
             e.step_events(&mut s, &t.turns, &mut events);
             for ev in &events {
+                if let Event::PickupSpawn { pad, kind, .. } = ev {
+                    let p = *pad as usize - 1;
+                    let far = |back: usize, i: usize| trail.get(trail.len().wrapping_sub(1 + back)).map_or(99, |x: &[P; 2]| steps[p][(x[i][1] * e.map.w + x[i][0]) as usize]);
+                    let far: Vec<String> = [15, 10, 5, 0].iter().map(|b| format!("{}\t{}", far(*b, 0), far(*b, 1))).collect();
+                    let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) as u8;
+                    let line = format!("{}\t{}\t{}\t{}\t{}", f.file_stem().unwrap().to_string_lossy(), s.tick, (*kind == PadKind::Power) as u8, taken[p] as u8, far.join("\t"));
+                    full[p] = Some((format!("{line}\t{}\t{}\t{sees}", s.fighters[me].hp, s.fighters[1 - me].hp), s.tick));
+                }
                 let Event::Pickup { fighter, pad, kind, .. } = ev else { continue };
+                if let Some((line, tick)) = full[*pad as usize - 1].take().filter(|_| each) {
+                    println!("{line}\t{}\t{}", (*fighter as usize - 1 != me) as u8, s.tick - tick);
+                }
                 let (i, later) = (*fighter as usize - 1, std::mem::replace(&mut taken[*pad as usize - 1], true) as usize);
                 let (row, worth) = match kind {
                     PadKind::Power => (later, 1.0),
@@ -30,6 +53,9 @@ fn main() {
                 };
                 g[row][(i != me) as usize] += worth;
             }
+        }
+        for (line, _) in full.into_iter().flatten().filter(|_| each) {
+            println!("{line}\t2\t999");
         }
         games.push(g);
     }

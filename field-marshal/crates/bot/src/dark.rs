@@ -237,8 +237,8 @@ pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
 }
 
 /// The turn to play in place of `had`, out of the other's sight, if its cheapest way on over the next turns costs `OPEN` hp less (`Unseen::ways`: open setups,
-/// their shots in the air and those it may fire from where we can't see it, the closing zone) and it is the better one with what the search says of both and
-/// the pads. A push of ours stays: what it is to
+/// their shots in the air and those it may fire from where we can't see it, the closing zone, less what the pads on the way bring) and it is the better one with
+/// what the search says of both. A push of ours stays: what it is to
 /// bring only the search knows, and it goes where it leaves us open. (The first form took these for bad steps and held us back from the closing zone:
 /// 78-103-19 against the bot without it, with 4 pushes from out of sight landed against 27, and 3.4 hp more a game lost to the zone.)
 pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32)], had: &RawTurn) -> Option<usize> {
@@ -258,14 +258,12 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
         }
     }
     let ways = ways(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>(), pb.unseen_goals)?;
-    // (with the goals the pads are in the ways)
-    let map = if pb.unseen_goals { None } else { Some(t.dark.as_ref()?.pads_and_zone()?) };
     let all: f32 = turns.iter().map(|x| x.1).sum();
     let worth: Vec<Option<(f32, f32)>> = most.iter().zip(ways).map(|(i, way)| {
-        let (way, pads) = (way?.all, if let Some(m) = &map { m[go_of(&turns[*i].0)]?[0] } else { 0.0 });
+        let way = way?.all;
         // (hardly looked at: its result counts as no better than that of the one we had)
         let found = if turns[*i].1 < KNOWN * all { turns[*i].2.min(turns[most[0]].2) } else { turns[*i].2 };
-        Some((way, SEARCH * found + pads - way))
+        Some((way, SEARCH * found - way))
     }).collect();
     // (a turn nearer to a goal is worth less than a hp: following the plan through moves this much better won 1.8 hp in 20 ticks a hidden stretch)
     less_open(&worth, if pb.unseen_goals { COUNTS } else { OPEN }).map(|k| most[k])
