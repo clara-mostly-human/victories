@@ -22,3 +22,5 @@ cashed in, by what it spent), `steps.py`, `steps2.py` (what each real move gave 
 A second map, or new games: `placeg.py` drops the winning positions a known setup catches already, `mkred.py` makes jobs of the rest,
 `mapstat.py` counts a map's games, `ownkeys.py` takes positions out of the self-play lessons. `draw.py FILE N MAP` draws lines of a finished
 file and a random position each that it matches, and solves them: none may fail.
+`slope.py`: does exact worth, and what a move gives up, show in real hp 3 to 30 ticks later. `missed.py`, `dashpush.py`: the 12+ setups a side
+had, by the first move they ask for: what it did instead and what was left 3 to 30 ticks later.
