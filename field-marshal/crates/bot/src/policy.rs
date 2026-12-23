@@ -607,6 +607,9 @@ pub struct Playbook {
     pub store_guide_end: f64,
     /// the solver beside the search with the opponent in sight too; false: only while it is out of sight (`store_guide_hidden`)
     pub store_guide_seen: bool,
+    /// `store_guide_hidden`: on how many of the likely tiles the solver weighs our turns (0: on those the search goes to,
+    /// `tree_pv_fog_guesses`). On the ones past the search's it finds the opponent's answers by itself.
+    pub store_guide_tiles: u32,
     /// where the solver's answers of a move and the positions the search spent most lines on are
     /// written, a line each ("": nowhere; `gather`)
     pub store_found: String,
@@ -910,6 +913,7 @@ impl Default for Playbook {
             store_worked_least: 0,
             store_worked_gb: 5.0,
             store_bits: 0,
+            store_guide_tiles: 0,
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
@@ -1134,7 +1138,7 @@ impl Playbook {
         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
             p.store_check_ticks = x.min(7) as u32;
         }
-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits)] {
+        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits), ("store_guide_tiles", &mut p.store_guide_tiles)] {
             if let Some(x) = v.get(name).and_then(Value::as_u64) {
                 *to = x as u32;
             }
@@ -2421,6 +2425,8 @@ thread_local! {
 
 thread_local! {
     /// The guesses the last search out of sight was made at, whole and with their weights (offline tools take it).
+    /// `Hidden` of the last such turn, once something is there (for measuring; None: nobody asks).
+    pub static LAST_HIDDEN: std::cell::RefCell<Option<Hidden>> = const { std::cell::RefCell::new(None) };
     pub static LAST_PLACES: std::cell::RefCell<Vec<(State, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
@@ -3977,6 +3983,28 @@ fn heard_since(g: &victris_engine::pvsearch::Guide, me: usize, list: &[(RawTurn,
     }
 }
 
+/// A turn with the opponent out of sight, for weighing solvers on it later: the positions the board may be in with their weights, likeliest
+/// first, the move's time in ms, and for each that was searched when that began (ms since the turn came) and what the root's turns came to.
+pub struct Hidden {
+    pub places: Vec<(State, f32)>,
+    pub until: u64,
+    #[allow(clippy::type_complexity)]
+    pub searched: Vec<(u64, [Vec<(RawTurn, u32, f32)>; 2])>,
+}
+
+/// `standing_somewhere` by what the solvers at the guesses came to, each beside a search in the same order.
+#[allow(clippy::type_complexity)]
+pub fn left_by(beside: &[crate::guide::Beside], me: usize, stood: &mut [(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)]) -> Option<Vec<(RawTurn, f32, f32)>> {
+    for (b, (_, list, settled)) in beside.iter().zip(stood.iter_mut()) {
+        heard_since(&b.guide, me, list, settled);
+        let only = b.said().only;
+        if let Some(l) = settled {
+            list.iter().zip(l.iter_mut()).for_each(|(a, ok)| *ok &= !only.contains(&a.0));
+        }
+    }
+    standing_somewhere(stood)
+}
+
 /// Our turns over all guesses at a hidden opponent, with the lines each took by the guesses' weights and their mean result, without
 /// those the solver refused (it says the same of a turn on every guess it was asked on). None where it left nothing that lines went to.
 fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)]) -> Option<Vec<(RawTurn, f32, f32)>> {
@@ -3998,6 +4026,11 @@ fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// `guide_how` for a solver without a store of its own.
+pub fn solver_as(pb: &Playbook, started: Instant, end: Instant) -> crate::guide::How {
+    guide_how(pb, None, None, started, end)
 }
 
 /// How the playbook wants the solver beside a search (`store_guide`).
@@ -4142,7 +4175,14 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         places.push((s.fighters[1 - me], 1.0));
     }
     places.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    places.truncate(pb.tree_pv_fog_guesses.clamp(1, 8) as usize);
+    LAST_HIDDEN.with(|l| {
+        if let Some(h) = l.borrow_mut().as_mut() {
+            *h = Hidden { places: places.iter().take(24).map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w)).collect(), until: deadline, searched: Vec::new() };
+        }
+    });
+    let searched = pb.tree_pv_fog_guesses.clamp(1, 8) as usize;
+    let wide: Vec<(victris_engine::state::Fighter, f32)> = places.iter().take(searched.max(pb.store_guide_tiles.min(24) as usize)).copied().collect();
+    places.truncate(searched);
     let sum: f32 = places.iter().map(|p| p.1).sum::<f32>().max(1e-9);
     if let Some(truth) = PV_TRUTH.with(|o| *o.borrow()) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -4191,7 +4231,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     LAST_PLACES.with(|l| *l.borrow_mut() = places.iter().map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w / sum)).collect());
     // `store_guide_hidden`: the exact solver goes round the same positions meanwhile
     let beside: Vec<crate::guide::Beside> = if pb.store_guide_hidden && pb.store_guide > 0 && flow.is_some() {
-        let at: Vec<(State, f32)> = places
+        let at: Vec<(State, f32)> = wide
             .iter()
             .map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w))
             .collect();
@@ -4300,6 +4340,11 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             found
         };
         done += lines;
+        LAST_HIDDEN.with(|l| {
+            if let Some(h) = l.borrow_mut().as_mut() {
+                h.searched.push((times.last().map_or(0, |t| t[0]), r.clone()));
+            }
+        });
         if !beside.is_empty() {
             stood.push((weight, r[me].clone(), settled));
         }
@@ -4329,16 +4374,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
     }
     if !beside.is_empty() {
-        for (b, (_, list, settled)) in beside.iter().zip(&mut stood) {
-            heard_since(&b.guide, me, list, settled);
-            let only = b.said().only;
-            if let Some(l) = settled {
-                list.iter().zip(l.iter_mut()).for_each(|(a, ok)| *ok &= !only.contains(&a.0));
-            }
-        }
         let most = |l: &[(RawTurn, f32, f32)]| l.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0);
         let was = most(&pooled);
-        if let Some(l) = standing_somewhere(&stood) {
+        if let Some(l) = left_by(&beside, me, &mut stood) {
             pooled = l;
         }
         // (the solver got as far as this on all of them)
