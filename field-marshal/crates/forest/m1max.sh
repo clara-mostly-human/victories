@@ -1,0 +1,43 @@
+#!/bin/bash
+# Self-play on this Mac's GPU: build, check, measure. Usage: ./m1max.sh build | check | speed | sweep | steps
+# Everything it writes is in out/ beside it. Each step but `build` ends within 2 to 6 minutes. It uses the whole GPU and most cores.
+set -u
+cd "$(dirname "$0")" || exit 1
+here=$PWD; mkdir -p out store
+src=$here/field-marshal; bin=$src/target/release/ownplay
+gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+# Memory: the GPU's store is taken once and never grows. The program ends itself (exit 3, "ENDED") at `limit` GB, everything counted, and
+# as soon as macOS says that the machine is short of memory, whoever uses it.
+store=${STORE:-$(( gb * 35 / 100 ))}; limit=${LIMIT:-$(( gb * 60 / 100 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 320 ))}
+root() { # MAP: a folder as the training's, with its settings of Dec 23
+    r=$here/root/$1; mkdir -p "$r"; echo "$2" > "$r/lines.txt"; echo 50 > "$r/steady.txt"; touch "$r/reach" "$r/whole"
+    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; touch "$r/dodge"; fi
+}
+root pillars-21 6400; root columns-21 6400; root arena-21 1600
+play() { # NAME SECONDS MAP GAMES STORE_GB SLICE more...
+    n=$1; s=$2; m=$3; g=$4; st=$5; k=$6; shift 6
+    echo "== $n: $m, $g games at once, store $st GB, $k lines at a time, $*"
+    "$bin" "$m" "$here/root/$m" 90 "$g" --games 100000 --first 1 --net "$here/nets/$m.json" --no-store --forest "$st,$k" --memory "$limit" --seconds "$s" "$@" --out "$here/out/$n.own" > "out/$n.txt" 2> "out/$n.log"
+    grep -v "^forest," "out/$n.log" | head -5; grep "^forest," "out/$n.log" | tail -n 2; grep ENDED "out/$n.log" && exit 3
+}
+case ${1:-} in
+build)
+    { sysctl -n machdep.cpu.brand_string; echo "$gb GB, limit $limit GB, store $store GB, $games games"; sw_vers -productVersion; uptime; } | tee out/machine.txt
+    (cd "$src" && cargo build --release -p marshal --bin ownplay && cargo test --release -p victris-forest --no-run) > out/build.log 2>&1
+    grep -E "^error|warning: .*GPU|Finished" out/build.log; ls -l "$bin" ;;
+check) # the trees on the GPU against the processor's own search, and the leak check
+    (cd "$src" && FOREST_NETS=$here/nets cargo test --release -p victris-forest -- --nocapture --test-threads 1) > out/check.log 2>&1
+    grep -E "searches|test result|panicked|forest:" out/check.log
+    for x in a b; do "$bin" pillars-21 "$here/root/pillars-21" 90 24 --games 24 --first 1 --lines 800 --net "$here/nets/pillars-21.json" --no-store --forest 2,8 --memory 8 $([ $x = b ] && echo --scramble) --out "$here/out/leak-$x.own" > /dev/null 2> "out/leak-$x.log"; done
+    cmp out/leak-a.own out/leak-b.own && echo "24 games with all that is hidden made up anew: byte for byte the same" ;;
+speed) play pillars 240 pillars-21 "$games" "$store" 8 ;;
+steps) play steps 60 pillars-21 "$games" "$store" 8 --time 20 ;;
+sweep)
+    play g256 60 pillars-21 256 "$store" 8
+    play s1 60 pillars-21 "$games" "$store" 8 --streams 1
+    play s3 60 pillars-21 "$games" "$store" 8 --streams 3
+    play w2048 60 pillars-21 "$games" "$store" 8 --wave 2048
+    play w8192 60 pillars-21 "$games" "$store" 8 --wave 8192
+    play waves4 60 pillars-21 "$games" "$store" 8 --waves 4 ;;
+*) sed -n 2,3p "$0" ;;
+esac

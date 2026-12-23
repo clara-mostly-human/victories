@@ -317,6 +317,41 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
 static OVER: AtomicU64 = AtomicU64::new(0);
 /// and turns thought about
 static TURNS: AtomicU64 = AtomicU64::new(0);
+/// Bytes of memory that this program has now, the GPU's with it, and whether the whole machine is short of memory (macOS says so itself).
+fn memory() -> (u64, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, to: *mut u64) -> i32;
+            fn sysctlbyname(name: *const std::ffi::c_char, old: *mut i32, len: *mut usize, new: *const u8, new_len: usize) -> i32;
+        }
+        // (`rusage_info_v0`: 16 bytes of a name, then numbers of 8 bytes; the eighth of them is the footprint)
+        let mut u = [0u64; 64];
+        let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 0, u.as_mut_ptr()) } == 0;
+        // 1: all is well, 2: a warning, 4: critical
+        let (mut level, mut len) = (0i32, 4usize);
+        let told = unsafe { sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), &mut level, &mut len, std::ptr::null(), 0) } == 0;
+        // (what can not be read counts as too much: without a look there is no limit)
+        (if ok { u[9] } else { u64::MAX }, !told || level > 1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let t = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = t.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
+        (kb.map_or(u64::MAX, |k| k * 1024), false)
+    }
+}
+/// Ends the program as soon as it has more than `most` bytes, or the machine is short of memory: looks 20 times a second.
+fn watch_memory(most: u64) {
+    std::thread::spawn(move || loop {
+        let (has, short) = memory();
+        if has > most || short {
+            eprintln!("ENDED: {} MB in use, the limit is {} MB{}", has >> 20, most >> 20, if short { "; this machine is short of memory" } else { "" });
+            std::process::exit(3);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+}
 /// Seconds that processor cores worked for this program so far.
 fn cpu_seconds() -> f64 {
     extern "C" { fn getrusage(who: i32, to: *mut i64) -> i32; }
@@ -650,7 +685,7 @@ fn main() {
     let forest: Option<How> = opt("--forest").map(|v| {
         let (gb, most) = v.split_once(',').expect("--forest STORE_GB,SLICE");
         let how = How { store: (gb.parse::<f64>().unwrap() * 1e9) as usize & !0xffff, most: most.parse().unwrap(), trees: 8 * threads.max(8), ..How::default() };
-        How { streams: opt("--streams").map_or(how.streams, |v| v.parse().unwrap()), lines: opt("--wave").map_or(how.lines, |v| v.parse().unwrap()), waves: opt("--waves").map_or(how.waves, |v| v.parse().unwrap()), out: opt("--out-at-once").map_or(how.out, |v| v.parse().unwrap()), share: opt("--share").map_or(how.share, |v| v.parse().unwrap()), time: opt("--time").map_or(0, |v| v.parse().unwrap()), ..how }
+        How { streams: opt("--streams").map_or(how.streams, |v| v.parse().unwrap()), lines: opt("--wave").map_or(how.lines, |v| v.parse().unwrap()), ring: opt("--ring").map_or(how.ring, |v| 1 << v.parse::<u32>().unwrap()), waves: opt("--waves").map_or(how.waves, |v| v.parse().unwrap()), out: opt("--out-at-once").map_or(how.out, |v| v.parse().unwrap()), share: opt("--share").map_or(how.share, |v| v.parse().unwrap()), time: opt("--time").map_or(0, |v| v.parse().unwrap()), ..how }
     });
     // the clock is not what ends a think here: the lines are
     engine.rules.limits.tick_ms *= 1000;
@@ -680,6 +715,11 @@ fn main() {
         std::fs::copy(&f, dir.join(format!("{map}.json"))).expect("--net does not read");
         *nets.at.lock().unwrap() = (Some(Instant::now() + std::time::Duration::from_secs(1 << 40)), Some((0, dir)));
     }
+    // `--memory GB`: the most this program may have, the GPU's store with it. A forest does not start without it.
+    if forest.is_some() {
+        let gb: f64 = opt("--memory").expect("--forest needs --memory GB, the most this program may have").parse().unwrap();
+        watch_memory((gb * 1e9) as u64);
+    }
     // the forest for a folder's network: the newest two stay
     let grounds: Arc<Mutex<Vec<(PathBuf, Arc<Forest>)>>> = Default::default();
     let ground_of = |dir: &Path| -> Option<Arc<Forest>> {
@@ -704,7 +744,7 @@ fn main() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
             for (f, last) in told.lock().unwrap().iter().zip(&mut last) {
-                eprintln!("forest, {:.0} s: {} games over, {} turns; {:.1} cores busy; {}", begun.elapsed().as_secs_f64(), OVER.load(Relaxed), TURNS.load(Relaxed), (cpu_seconds() - cores) / t.elapsed().as_secs_f64(), f.1.say(last, t.elapsed().as_secs_f64()));
+                eprintln!("forest, {:.0} s: {} games over, {} turns; {} MB in use; {:.1} cores busy; {}", begun.elapsed().as_secs_f64(), OVER.load(Relaxed), TURNS.load(Relaxed), memory().0 >> 20, (cpu_seconds() - cores) / t.elapsed().as_secs_f64(), f.1.say(last, t.elapsed().as_secs_f64()));
             }
             (t, cores) = (Instant::now(), cpu_seconds());
             if begun.elapsed().as_secs_f64() > seconds {
