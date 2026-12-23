@@ -46,7 +46,7 @@ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub both: u32, pub pieces: [u32; 4], pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub both: u32, pub pieces: [u32; 4], pub bold: f32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WCount {
@@ -54,7 +54,7 @@ pub struct WCount {
     pub lines: u32, pub waves: u32, pub full: u32, pub bad: u32,
     pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
     pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
-    pub now: u32, pub begun: u32, pub away: u32, pub may: u32, pub gone: u32, pub reach: u32, pub lent: u32, pub spare: u32, pub own: [WOwn; 2],
+    pub now: u32, pub begun: u32, pub away: u32, pub may: u32, pub gone: u32, pub reach: u32, pub lent: u32, pub unpaid: u32, pub credit: u32, pub spare: [u32; 3], pub own: [WOwn; 2],
 }
 /// What came of a wave's lines so far: of the waves with an even number, and of those with an odd one.
 #[repr(C)]
@@ -69,7 +69,7 @@ impl WCount {
 pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
 
 impl WAsk {
-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, waves: 1, both: 0, pieces: [1; 4], into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
+    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, waves: 1, both: 0, pieces: [1; 4], bold: 1.0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
 }
 /// A board with the Neural Engine.
 #[repr(C)]
@@ -99,6 +99,10 @@ pub struct WaveHow {
     /// a turn gets at most 1 + `cap` x its lines so far of a wave, the position after a pair of turns 1 + `grow` x
     pub cap: f32,
     pub grow: f32,
+    /// A search that begins with few lines takes larger steps at first: `share`, `cap` and `grow` are so many times as large, and that goes down to 1 by
+    /// the time that `calm` of the search is over. (Most lines come later, and what a wave costs is the same whether it brings 300 or 3,000)
+    pub bold: f32,
+    pub calm: f32,
     /// positions with fewer lines than `pair_n`, and any with no more than `seq` of the wave, pick them one after another
     pub pair_n: u32,
     pub seq: u32,
@@ -126,7 +130,7 @@ impl WaveHow {
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.1, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: 1, fill: 2, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.03, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 0.3, grow: 0.3, bold: 3.3, calm: 0.4, pair_n: 64, seq: 4, other: 1, fill: 2, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -356,6 +360,8 @@ pub struct Waves<C: Sea> {
     pub waves: u64,
     /// For measuring, as if time passed: what a wave costs, and each of its lines, what a `run` has, and what it used so far.
     pub toll: Option<[f64; 4]>,
+    /// how many times as large as usual the steps are now
+    pub(crate) bold: f32,
     /// seconds the core stood waiting
     pub idle: f64,
     to: Vec<u32>,
@@ -391,7 +397,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -523,7 +529,7 @@ impl<C: Sea> Waves<C> {
     }
     fn ask(&self, width: u32) -> WAsk {
         let both = self.how.both && width > 0;
-        WAsk { both: both as u32, pieces: if both { self.how.pieces.map(|p| p.max(1)) } else { [1; 4] }, ..WAsk::new(self.root, width) }
+        WAsk { both: both as u32, pieces: if both { self.how.pieces.map(|p| p.max(1)) } else { [1; 4] }, bold: self.bold, ..WAsk::new(self.root, width) }
     }
     /// The root's lists go where they have room to grow.
     fn new_root(&mut self) {
@@ -579,10 +585,10 @@ impl<C: Sea> Waves<C> {
         ask.stop = to;
         let mut full = 0;
         // (a line that the other half of a search does costs nothing here)
-        let mut real = self.told().lines.wrapping_sub(self.told().lent);
+        let (mut real, begun) = (self.own_lines(), self.time.now());
         loop {
             if self.toll.is_some() && self.out == 0 {
-                let n = self.told().lines.wrapping_sub(self.told().lent);
+                let n = self.own_lines();
                 if let Some(t) = &mut self.toll { t[3] += t[1] * n.wrapping_sub(real) as f64; }
                 real = n;
             }
@@ -612,6 +618,14 @@ impl<C: Sea> Waves<C> {
             }
             ask.width = part.lines(self.how.width, self.how.width / 4);
             self.sea.engine(part.ane);
+            // (one half of a search is told how far that is)
+            if !self.held {
+                let by_time = left.map_or(0.0, |l| { let t = self.time.now().saturating_duration_since(begun).as_secs_f64(); t / (t + l).max(1e-9) });
+                let by_toll = self.toll.map_or(0.0, |t| t[3] / t[2]);
+                let by_lines = (self.visits() - from) as f64 / lines.max(1) as f64;
+                self.dare(by_time.max(by_toll).max(by_lines));
+            }
+            ask.bold = self.bold;
             if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
@@ -722,6 +736,26 @@ impl<C: Sea> Waves<C> {
             }
             h = (h + 1) & k.cfg.kid_mask;
         }
+    }
+    /// The same, and it is made if it is not there yet: a position worth `v`, where the game is over if `result` is not 0. None: there is no room.
+    pub(crate) fn kid_too(&mut self, node: u32, i: usize, j: usize, v: f32, result: u32) -> Option<usize> {
+        if let Some(at) = self.kid(node, i, j) { return Some(at); }
+        let k = self.sea.store();
+        if k.count.nodes >= k.cfg.max_nodes { return None; }
+        let (own, pair) = (node | k.cfg.round << NODE_BITS, (i as u32) << 16 | j as u32);
+        let mut h = crate::cpu::key_of(node, pair) & k.cfg.kid_mask;
+        let at = loop {
+            let free = k.kids[h as usize * KIDS..][..KIDS].iter().position(|e| e.from >> NODE_BITS != k.cfg.round);
+            if let Some(f) = free { break h as usize * KIDS + f; }
+            h = (h + 1) & k.cfg.kid_mask;
+        };
+        let id = k.count.nodes;
+        k.count.nodes += 1;
+        k.kids[at] = WKid { from: own, id: id + 1, at: [(i as u32) << 24 | if result != 0 { ENDED } else { 0 }, (j as u32) << 24] };
+        // (the numbers of its two boards are those of long ago, so whoever comes there has the network read them)
+        let gone = k.count.rows.wrapping_sub(k.cfg.ring);
+        k.nodes[id as usize] = WNode { v, parent: node, pair, at: [gone; 2], place: at as u32, state: result, ..WNode::default() };
+        Some(at)
     }
     /// The position this pair of turns leads to becomes the root, with all that was searched under it. false, and nothing
     /// changed: it is not in the tree, or no second line came there. (`plant` is next then.)
@@ -867,8 +901,13 @@ impl<C: Sea> Waves<C> {
     fn enough(&mut self, m: usize) -> bool {
         m + 2 * (self.wide() as usize).min(WMAX) < self.how.grown as usize
     }
+    /// How large the steps are when this part of the search is over (`WaveHow::bold`).
+    pub(crate) fn dare(&mut self, over: f64) {
+        let left = (1.0 - over as f32 / self.how.calm.max(1e-3)).clamp(0.0, 1.0);
+        self.bold = self.how.bold.max(1.0).powf(left);
+    }
     /// The lines of a wave that goes now (`wave_open`).
-    pub(crate) fn wide(&mut self) -> u32 { ((self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
+    pub(crate) fn wide(&mut self) -> u32 { ((self.bold * self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
 
     /// `make_room` where the store lies, if that can do it.
     #[cfg(gpusearch)]
@@ -920,6 +959,11 @@ impl<C: Sea> Waves<C> {
         l.map(|a| earned(cfg, n, &a))
     }
     pub fn told(&mut self) -> WCount { *self.sea.store().count }
+    /// The lines since the tree was planted without those that ended at a pair of the other half's (`joint`).
+    pub(crate) fn own_lines(&mut self) -> u32 {
+        let t = self.told();
+        t.lines.wrapping_sub(t.lent)
+    }
     /// With nothing out: whether the store has to be moved together before the next wave.
     pub(crate) fn full(&mut self) -> bool { self.told().full != 0 }
 

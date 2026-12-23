@@ -117,6 +117,17 @@ unsigned gs_flow_kid(Flow* f, unsigned node, unsigned pair, bool add) {
     FlowKid* k = flow_kid(*f, node, pair, false);
     return k != NULL ? k->id - 1 : (add && !flow_full(*f) ? flow_new(*f, node, pair) : NONE);
 }
+// what comes after `node` is forgotten: the pair that leads there leads nowhere until somebody asks for it anew. (Its lines under way end where they are)
+void gs_flow_cut(Flow* f, unsigned node) {
+    GNode& d = f->nodes[node];
+    FlowKid& k = f->table[d.spare];
+    if (d.parent == NONE || k.id != node + 1) return;
+    // (the place stays taken: others lie behind it)
+    k.from = ((1u << NODE_BITS) - 1) | f->round << NODE_BITS;
+    d.parent = NONE;
+    d.same = 0;
+}
+unsigned gs_flow_busy(const Flow* f, unsigned* out, unsigned most) { return flow_busy(*f, out, most); }
 // for how many lines that were for the other half, position by position: where they ended, the pair they picked. Returns how many there are
 unsigned gs_flow_abroad(const Flow* f, unsigned* node, unsigned* pair, unsigned* many, unsigned most) {
     uint n = 0;

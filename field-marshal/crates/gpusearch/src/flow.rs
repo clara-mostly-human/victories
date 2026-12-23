@@ -116,6 +116,8 @@ extern "C" {
     fn gs_flow_share(f: *mut c_void, k: u32, node: u32);
     fn gs_flow_took(f: *mut c_void, core: f32, little: f32, out: *mut u32, most: u32) -> u32;
     fn gs_flow_kid(f: *mut c_void, node: u32, pair: u32, add: bool) -> u32;
+    fn gs_flow_cut(f: *mut c_void, node: u32);
+    fn gs_flow_busy(f: *const c_void, out: *mut u32, most: u32) -> u32;
     fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
     fn gs_flow_recall(f: *mut c_void, most: u32);
     fn gs_flow_far(f: *const c_void) -> u32;
@@ -870,6 +872,16 @@ impl<C: Chip> Flow<C> {
     pub(crate) fn kid(&mut self, node: u32, pair: u32, add: bool) -> Option<u32> {
         let id = unsafe { gs_flow_kid(self.f, node, pair, add) };
         (id != NONE).then_some(id)
+    }
+    /// Position `node` and what comes after it are forgotten.
+    pub(crate) fn cut(&mut self, node: u32) { unsafe { gs_flow_cut(self.f, node) }; }
+    /// The positions that this half is to give away (`D_LEAVES`) and that lines are still under way after.
+    pub(crate) fn busy(&self) -> Vec<u32> {
+        let mut v = vec![0u32; unsafe { gs_flow_busy(self.f, std::ptr::null_mut(), 0) } as usize];
+        unsafe { gs_flow_busy(self.f, v.as_mut_ptr(), v.len() as u32) };
+        v.sort_unstable();
+        v.dedup();
+        v
     }
     /// The lines since the last `recall` that picked a pair of turns of the other half's: the position, the pair, how many.
     pub(crate) fn abroad(&mut self) -> Vec<(u32, u32, u32)> {

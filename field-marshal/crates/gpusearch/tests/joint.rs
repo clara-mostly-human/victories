@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::PvConfig;
+use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::Engine;
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use victris_gpusearch::joint::{Joint, JointHow};
@@ -223,4 +223,42 @@ fn the_core_goes_on_with_its_tree() {
         }
     }
     assert!(kept >= 10 && most > 0.3, "the core went on with its tree {kept} times, with {most:.2} of the lines at most");
+}
+
+// What the core finds after a pair of turns goes along when the pair goes back to the waves. (It was lost once: an eighth to a third of all lines.) And the
+// waves can go on from a pair that takes nearly all the lines: it stayed the core's for good as long as they had no lists there, and up to 97% of
+// their lines ended there for nothing.
+#[test]
+fn nothing_is_found_twice() {
+    let map = "columns-21";
+    let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
+    let e = Engine::shipped(map);
+    let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
+    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+    let mut back = 0;
+    for game in [11, 12, 13] {
+        let (mut s, mut rng, mut q) = (e.new_match(9000 + game), Rng::new(177 + game as u64), Search::new(&e, &net, cfg));
+        while s.tick < 10 {
+            q.clear();
+            q.iterate(&s, 300);
+            let pair = q.root().map(|l| pick(&l.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 1.0, &mut rng));
+            e.step(&mut s, &pair);
+        }
+        let (wide, how) = (WaveHow::with_room(400_000), FlowHow { most: 2048, kids: 0, together: 8, ..FlowHow::with_room(200_000) });
+        let mut waves = Waves::new(wave::Slow::new(tables(), &wide), &wide);
+        // (an M1 Max's waves for 60 ms beside 1,100 picks of the core a millisecond)
+        waves.toll = Some([0.446, 0.000115, 60.0, 0.0]);
+        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 1024, 2), &how), waves, JointHow::default());
+        q.plant_by(0, &s, &cfg, None).unwrap();
+        q.join(0, &s, &cfg, None).unwrap();
+        q.as_if(12, 1100.0, 2, Some(&flow::Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+        q.agree().unwrap();
+        let (n, twice, told) = (q.visits(), q.twice(), q.waves.told());
+        let sent = told.waves * wide.width;
+        println!("game {game}: {n} lines, {twice} of them where the other half has more; {:?}; {} of the waves' lines, at most {sent}, ended at the core's pairs", q.did, told.lent + told.unpaid);
+        assert!(twice as f64 <= 0.11 * n as f64, "{twice} of {n} lines were found by one half and are not known to the other");
+        assert!(q.did.core as f64 > 40_000.0 && n as f64 > 1.4 * q.did.core as f64, "{n} lines, the core's {}", q.did.core);
+        back += q.did.back;
+    }
+    assert!(back > 0);
 }

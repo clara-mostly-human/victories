@@ -3,8 +3,8 @@
 //! WAY as in `play`: `2k0t8h128w2048n512` the core's search, `jWIDTH..` both halves (`joint`), `wWIDTH` the waves alone; behind it `@450` its own
 //! ms, or `@300000l` so many new lines however long they take, and with a `!` before that it has no tree from the tick before. The first one is what all
 //! others are held against.
-//! The positions are from games of the first way with itself, a few ms a move, one every 20 ticks. Each way looks at the position a tick before first
-//! and goes on with that tree, as in a match.
+//! The positions are from games of the first way with itself, a few ms a move, one every GRADE_EVERY=100 ticks, sooner in one game than in the next.
+//! Each way looks at the position a tick before first and goes on with that tree, as in a match.
 //! GRADE_LONG=1500: ms of each deep search; GRADE_MOST=2: seconds that so many lines may take; GRADE_ROOM=waves,flow: positions there is room for (3000000,1200000).
 //! What a turn gives up: the deep search's mean for its own choice less its mean for that turn. A turn that it thought little of gets 0.25 s of lines of
 //! its own first, against the replies that it found best (`ponder`).
@@ -125,9 +125,11 @@ fn main() {
         let most = limit.strip_suffix('l').map_or(u32::MAX, |v| v.parse().expect("lines"));
         let think = if most < u32::MAX { Duration::from_secs(still) } else if limit.is_empty() { Duration::from_millis(ms) } else { Duration::from_millis(limit.parse().expect("ms")) };
         let (kind, d) = (w.chars().next().unwrap(), JointHow::default());
-        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, ..d };
+        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, ..d };
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
-        let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: set(w, 's', 10) as f32 / 100.0, cap: set(w, 'c', 1) as f32, grow: set(w, 'g', 1) as f32, ..WaveHow::with_room(rooms[0]) };
+        let room = WaveHow::with_room(rooms[0]);
+        let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };
+        let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: part('s', 100.0, room.share), cap: part('c', 10.0, room.cap), grow: part('g', 10.0, room.grow), bold: part('v', 10.0, room.bold), ..room };
         let (known, together) = (set(w, 'n', 512), set(w, 't', if alone { 8 } else { 1 }));
         let key = if both { format!("{wide:?} {known} {together}") } else { w.to_string() };
         let side = kit.sides.iter().position(|s| s.0 == key).unwrap_or_else(|| {
@@ -153,10 +155,11 @@ fn main() {
     };
     let ways: Vec<Way> = a[5..].iter().map(|w| way(w, think)).collect();
     let judges = [way(ways[0].name.split(['@', '!']).next().unwrap(), long), way(a[5..].iter().find(|w| w.starts_with('j')).map_or("j16384t8", |w| w.split(['@', '!']).next().unwrap()), long)];
-    let quick = Way { think: Duration::from_millis(20), most: u32::MAX, ..way(ways[0].name.split(['@', '!']).next().unwrap(), 20) };
+    let quick = Way { think: Duration::from_millis(5), most: u32::MAX, ..way(ways[0].name.split(['@', '!']).next().unwrap(), 20) };
     #[cfg(target_os = "macos")]
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
 
+    let every: usize = std::env::var("GRADE_EVERY").map_or(100, |v| v.parse().expect("ticks"));
     let mut places: Vec<(usize, State, State)> = Vec::new();
     for g in first.. {
         if places.len() >= positions { break; }
@@ -165,7 +168,7 @@ fn main() {
             let mut pair = [RawTurn::IDLE; 2];
             let some = can_act(&s, 0) || can_act(&s, 1);
             if some {
-                if let (Some(o), true) = (old, s.tick % 20 == 0) { places.push((g, o, s)); }
+                if let (Some(o), true) = (old, (s.tick as usize + 20 * g) % every == 0) { places.push((g, o, s)); }
                 kit.ask(&quick, old.as_ref(), &s, Instant::now());
                 let root = kit.root(&quick);
                 for x in 0..2 { pair[x] = pick(&root[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng); }

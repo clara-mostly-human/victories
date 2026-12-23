@@ -78,10 +78,11 @@ struct FlowLine {
 // lines too. From those on this half only takes the pairs of turns that are its own. A line that picks another one is for the other half
 // to do: it ends there, and keeps its visits until the two halves put their counts together (`flow_recall`), so that the next ones pick
 // as if it was under way.
-// (A pair that is D_LATER will be shared as soon as both trees have its lists.)
+// (A pair that is D_LATER will be shared as soon as both trees have its lists. One that is D_LEAVES was this half's, and goes to the other one when the
+// lines under way there have ended. No new ones go to either.)
 // At a shared position there may be many times more such visits than lines, and results added while the sums are that large would lose
 // their last digits for good. So its sums are kept in `Flow::exact` too, at the place that its `same` tells beside D_SHARED.
-enum { D_SHARED = 1, D_OWN = 2, D_LATER = 3 };
+enum { D_SHARED = 1, D_OWN = 2, D_LATER = 3, D_LEAVES = D_LATER | 1 << 2 };
 #define EXACT (1 + 2 * ROOT_ROOM)   /* the position's own, and those of each fighter's turns */
 struct FlowAbroad {
     FlowStep step;
@@ -468,7 +469,7 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     flow_exact(f, l.step[len], (double)ga * many, (double)gb * many);
     d.hi[0] = std::max(d.hi[0], i + 1);
     d.hi[1] = std::max(d.hi[1], j + 1);
-    if (f.apart && (d.same & 3) == D_SHARED && (k == NULL || f.nodes[k->id - 1].same == 0 || f.nodes[k->id - 1].same == D_LATER)) {
+    if (f.apart && (d.same & 3) == D_SHARED && (k == NULL || f.nodes[k->id - 1].same == 0 || (f.nodes[k->id - 1].same & 3) == D_LATER)) {
         float there = (float)(a->n - many) * (float)(b->n - many) / (float)(n > 0 ? n : 1);
         if ((float)f.owned > f.core * (float)(f.owned + f.lent) || there > f.little || (k != NULL && (f.nodes[k->id - 1].result != 0 || f.nodes[k->id - 1].same != 0))) return L_ABROAD;
         if (k == NULL) {
@@ -616,6 +617,25 @@ static void flow_recall(Flow& f, uint most) {
         for (uint x = 0; x < 2; x++)
             for (uint i = 0; i < d.hi[x]; i++) f.acts[d.acts[x] + i].w = (float)e[1 + x * ROOT_ROOM + i];
     }
+}
+// The positions that are D_LEAVES and still have lines under way after them, one for each such line; no more than `most` are written. Returns how many
+// there are.
+static uint flow_busy(const Flow& f, uint* out, uint most) {
+    std::vector<bool> idle(f.lines.size(), false);
+    for (uint slot : f.room) idle[slot] = true;
+    uint n = 0;
+    for (size_t slot = 0; slot < f.lines.size(); slot++) {
+        if (idle[slot]) continue;
+        // (the first position on its way that is not shared; one that is still going down may stand there)
+        const FlowLine& l = f.lines[slot];
+        uint k = 0;
+        while (k < l.len && (f.nodes[l.step[k].at].same & 3) == D_SHARED) k++;
+        uint at = k < l.len ? l.step[k].at : l.node;
+        if (f.nodes[at].same != D_LEAVES) continue;
+        if (n < most) out[n] = at;
+        n++;
+    }
+    return n;
 }
 // position `id` is shared as the `k`th from now on, with the results that stand there
 static void flow_share(Flow& f, uint k, uint id) {

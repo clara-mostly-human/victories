@@ -1,0 +1,238 @@
+//! Where the trees of two ways to search part, position by position: the same position searched line by line, in batches as the core does it, in waves and by
+//! both halves together, to as many lines, and by two deep searches to many more.
+//!   reply NET.json MAP FIRST_GAME POSITIONS THREADS LINES DEEP_LINES WAY..
+//! WAY: `c1` one line after another; `c2048` as many of them waiting at once, up to eight going down as one; `wWIDTH` waves; `jWIDTHm75a1100` both halves
+//! (`Joint::as_if`): waves of an M1 Max for 75 ms beside 1,100 picks a millisecond, however many lines that is. Behind it a letter with a number each:
+//!   d         that part of the lines (an `e` before the way: as many lines as the last way without one came to)
+//!   m         (waves) those of an M1 Max for so many ms and not so many lines
+//!   f k i     `WaveHow::fill`, `seq`, `first`
+//!   h c g v q its `share` in hundredths, `cap`, `grow` and `bold` in tenths, `calm` in hundredths
+//!   z s r t u `JointHow`: exchanges, `step` in hundredths, `grain` in thousandths, `trust` in tenths; `b0`: not `hands`
+//! DEEP=c3,w16384h2c2g2: the deep searches. SHOW=k: only position k, and what each way has there and down the turns that most lines of the first deep one took.
+//! For each way, over the positions down to eight turns from the root that had at least a hundredth of its lines (and 500), each by its part of the lines:
+//!   flatters  how much more a turn is worth by its lines than by the answers that the other fighter gives at that position (as often as the other's list says): the
+//!             lines of a turn that met worse answers than the usual ones make it look better than it is
+//!   both      what the two fighters' most tried turns are worth together: what one wins the other loses, so more than 0 is what they hope for in vain
+//! and against each deep search, at the positions that both have:
+//!   hopes     how much more the most tried turns are worth than the deep search says of the same turns
+//!   value     how far the position's value is off
+//!   away      the part of the lines at other turns
+use std::collections::HashMap;
+use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Mutex};
+use victris_engine::pvnet::PvNet;
+use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
+use victris_engine::state::{FState, State};
+use victris_engine::Engine;
+use victris_gpusearch::flow::{self, Flow, FlowHow, Lead};
+use victris_gpusearch::joint::{Joint, JointHow};
+use victris_gpusearch::tree::NONE;
+use victris_gpusearch::wave::{self, WaveHow, Waves};
+use victris_gpusearch::Tables;
+
+/// Turns a list's place in the waves' store is counted in.
+const ACT_STEP: usize = 8;
+struct Spot {
+    deep: u32,
+    n: u32,
+    w: f64,
+    v: f64,
+    /// turn, lines, sum of results from that fighter's side
+    turns: [Vec<(u32, u32, f64)>; 2],
+    /// what a pair of turns leads to: lines, value for fighter 0
+    kids: Vec<([u16; 2], u32, f64)>,
+}
+type Seen = HashMap<u64, Spot>;
+fn mix(mut h: u64) -> u64 { h = (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93); (h ^ h >> 29).wrapping_mul(0x9fb2_1c65_1e98_df25) ^ h >> 31 }
+
+/// The positions with at least `least` lines, by the turns that lead there. `node`: (parent, pair, lines, results, value), `turns`: of position i, fighter x.
+fn seen(n: usize, root: usize, least: u32, node: impl Fn(usize) -> (u32, u32, u32, f64, f64), turns: impl Fn(usize, usize) -> Vec<(u32, u32, f64)>) -> Seen {
+    let mut at: Vec<Option<u64>> = vec![None; n];
+    let mut all = Seen::new();
+    for i in root..n {
+        let (parent, pair, lines, w, v) = node(i);
+        let mut deep = 0;
+        let key = if i == root { 1 } else {
+            let Some(up) = (parent != NONE).then(|| at[parent as usize]).flatten() else { continue };
+            let p = all.get_mut(&up).unwrap();
+            let two = [(pair >> 16) as u16, (pair & 0xffff) as u16];
+            p.kids.push((two, lines, (w + v) / (lines + 1) as f64));
+            deep = p.deep + 1;
+            mix(up ^ mix((p.turns[0][two[0] as usize].0 as u64) << 32 | p.turns[1][two[1] as usize].0 as u64 + 1))
+        };
+        if lines < least || deep > 8 { continue; }
+        at[i] = Some(key);
+        all.insert(key, Spot { deep, n: lines, w, v, turns: [turns(i, 0), turns(i, 1)], kids: Vec::new() });
+    }
+    all
+}
+fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let n = |i: usize| a[i].parse::<usize>().expect("a number");
+    let (map, first, many, threads, lines, long_lines) = (&a[1], n(2), n(3), n(4), n(5) as u32, n(6) as u32);
+    let e = Engine::shipped(map);
+    let net = PvNet::load(std::path::Path::new(&a[0])).expect("the map's network").widened();
+    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+    let search = |way: &str, s: &State, lines: u32| -> Seen {
+        let lead = Lead { e: &e, cfg: &cfg, root: s };
+        let tables = vec![(&net, Tables::new(&e, true).unwrap())];
+        let set = |c: char, or: u32| way[1..].split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap());
+        let most: u32 = way[1..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+        let lines = lines / set('d', 1);
+        let least = (lines / 100).max(500);
+        if way.starts_with('c') {
+            let how = FlowHow { most, kids: 0, walkers: if most == 1 { 1 } else { 6 }, together: if most == 1 { 1 } else { 8 }, ..FlowHow::with_room(lines + lines / 4 + 10_000) };
+            let mut f = Flow::new(flow::Slow::new(tables, &how, 1024.min(most as usize), if most == 1 { 0 } else { 2 }), &how);
+            f.plant(0, s, &cfg).unwrap();
+            f.run(lines, None, if most == 1 { 1 } else { 2 }, Some(&lead)).unwrap();
+            let (root, n) = (f.root_at(), f.told().1);
+            let (nodes, _, acts, _) = { use victris_gpusearch::flow::Chip; f.chip.tree() };
+            seen(n, root, least, |i| { let d = &nodes[i]; (d.parent, d.pair, d.n, d.w as f64, d.v as f64) }, |i, x| acts[nodes[i].acts[x] as usize..][..long(nodes[i].len, x)].iter().map(|a| (a.code, a.n, a.w as f64)).collect())
+        } else {
+            let d = WaveHow::with_room(lines + lines / 2 + 100_000);
+            let how = WaveHow { width: most, fill: set('f', 2), cap: set('c', (d.cap * 10.0).round() as u32) as f32 / 10.0, grow: set('g', (d.grow * 10.0).round() as u32) as f32 / 10.0, share: set('h', (d.share * 100.0).round() as u32) as f32 / 100.0, bold: set('v', (d.bold * 10.0) as u32) as f32 / 10.0, calm: set('q', 40) as f32 / 100.0, seq: set('k', 4), first: set('i', 32), ..d };
+            let mut w = Waves::new(wave::Slow::new(tables.clone(), &how), &how);
+            let mut both;
+            let mut theirs = Seen::new();
+            let w = if way.starts_with('j') {
+                let one = FlowHow { most: 2048, kids: 0, together: 8, ..FlowHow::with_room(lines + 100_000) };
+                let ms = set('m', 75);
+                w.toll = Some([0.446, 0.000115, ms as f64, 0.0]);
+                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, 1024, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, step: set('s', 10) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both.plant_by(0, s, &cfg, None).unwrap();
+                both.join(0, s, &cfg, None).unwrap();
+                both.as_if(set('z', 15), set('a', 1100) as f64, 2, Some(&lead)).unwrap();
+                let n = both.visits();
+                let twice = both.twice();
+                println!("JOINT {way}: {:?}, {n} lines, {twice} of them where the other half has more", both.did);
+                // (what comes after the pairs that are the core's stands in its tree)
+                let (root, n) = (both.flow.root_at(), both.flow.told().1);
+                let (nodes, _, acts, _) = { use victris_gpusearch::flow::Chip; both.flow.chip.tree() };
+                theirs = seen(n, root, least, |i| { let d = &nodes[i]; (d.parent, d.pair, d.n, d.w as f64, d.v as f64) }, |i, x| acts[nodes[i].acts[x] as usize..][..long(nodes[i].len, x)].iter().map(|a| (a.code, a.n, a.w as f64)).collect());
+                &mut both.waves
+            } else {
+                w.plant(0, s, &cfg).unwrap();
+                let ms = set('m', 0);
+                if ms > 0 { w.toll = Some([0.446, 0.000115, ms as f64, 0.0]); }
+                w.run(if ms > 0 { 3 * lines } else { lines }, None, if ms > 0 { 1 } else { 2 }, Some(&lead)).unwrap();
+                &mut w
+            };
+            let root = w.at_root() as usize;
+            let (nodes, acts, _) = w.sea.tree();
+            let mut all = seen(nodes.len(), root, least, |i| { let d = &nodes[i]; (d.parent, d.pair, d.n, d.w as f64, d.v as f64) }, |i, x| acts[nodes[i].at[x] as usize * ACT_STEP..][..long(nodes[i].len, x)].iter().map(|a| (a.code, a.n, a.w as f64)).collect());
+            for (key, p) in theirs {
+                if all.get(&key).is_none_or(|q| q.n < p.n) { all.insert(key, p); }
+            }
+            all
+        }
+    };
+    // (from games of a search of 300 lines with itself, one every 20 ticks)
+    let mut places = Vec::new();
+    for g in first.. {
+        if places.len() >= many { break; }
+        let (mut s, mut rng, mut q) = (e.new_match(9000 + g as i64), Rng::new(177 + g as u64), Search::new(&e, &net, cfg));
+        while s.result.is_none() && places.len() < many {
+            if s.tick % 20 == 10 && (0..2).all(|x| s.fighters[x].alive && s.fighters[x].state == FState::Idle) { places.push(s); }
+            q.clear();
+            q.iterate(&s, 300);
+            let pair = q.root().map(|l| pick(&l.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng));
+            e.step(&mut s, &pair);
+        }
+    }
+    let ways = &a[7..];
+    // of each way: weights, flatters, both, and against the deep one: weights, hopes, value, away; positions
+    let all = Mutex::new(vec![Vec::<[f64; 8]>::new(); ways.len()]);
+    // SHOW=1: only this place, and what each way has there and down the pairs of turns that most lines of the deep search took
+    let only = std::env::var("SHOW").ok().map(|v| v.parse::<usize>().expect("a place"));
+    // DEEP=c3,w16384h2c2g2: the deep searches. (Not one of the ways: a search is nearest to where it goes itself later on)
+    let judges: Vec<String> = std::env::var("DEEP").unwrap_or("c3,w16384h2c2g2".into()).split(',').map(|v| v.into()).collect();
+    let next = AtomicUsize::new(only.unwrap_or(0));
+    std::thread::scope(|t| {
+        for _ in 0..threads {
+            t.spawn(|| loop {
+                let i = next.fetch_add(1, SeqCst);
+                let Some(s) = places.get(i).filter(|_| only.is_none_or(|k| k == i)) else { break };
+                let mut deeps: Vec<Seen> = judges.iter().map(|w| search(w, s, long_lines)).collect();
+                if only.is_some() {
+                    let all: Vec<(&str, Seen)> = std::iter::once(("deep", deeps.remove(0))).chain(ways.iter().map(|w| (w.as_str(), search(w, s, lines)))).collect();
+                    let mut key = 1;
+                    for down in 0..5 {
+                        let Some(d) = all[0].1.get(&key) else { break };
+                        let best = [0, 1].map(|x| *d.turns[x].iter().max_by_key(|t| t.1).unwrap());
+                        for (way, tree) in &all {
+                            let Some(p) = tree.get(&key) else { println!("{down} {way}: few lines"); continue };
+                            println!("{down} {way}: {} lines, value {:+.4}, by itself {:+.4}", p.n, p.w / p.n as f64, p.v);
+                            for x in 0..2 {
+                                let mut l = p.turns[x].clone();
+                                l.sort_by_key(|t| std::cmp::Reverse(t.1));
+                                println!("     fighter {x}: {}", l.iter().take(7).map(|t| format!("{:x} {:.3} at {:+.4}", t.0, t.1 as f64 / p.n as f64, t.2 / t.1.max(1) as f64)).collect::<Vec<_>>().join(", "));
+                            }
+                        }
+                        key = mix(key ^ mix((best[0].0 as u64) << 32 | best[1].0 as u64 + 1));
+                    }
+                    break;
+                }
+                let mut same = lines;
+                for (k, way) in ways.iter().enumerate() {
+                    let got = search(way.trim_start_matches('e'), s, if way.starts_with('e') { same } else { lines });
+                    if !way.starts_with('e') { same = got.get(&1).map_or(0, |p| p.n); }
+                    // (with all deep searches, and with each of them alone)
+                    let mut sums = vec![[0f64; 8]; judges.len() + 1];
+                    for (key, p) in &got {
+                        let part = p.n as f64;
+                        let mut both = 0.0;
+                        let (mut flatters, mut by) = (0.0, 0.0);
+                        let best = [0, 1].map(|x| *p.turns[x].iter().max_by_key(|t| t.1).unwrap());
+                        for x in 0..2 {
+                            let side = [1.0, -1.0][x];
+                            both += best[x].2 / best[x].1.max(1) as f64;
+                            for (i, t) in p.turns[x].iter().enumerate().filter(|t| t.1.1 as f64 > 0.05 * part) {
+                                let (mut worth, mut known) = (0.0, 0.0);
+                                for (two, _, v) in p.kids.iter().filter(|k| k.0[x] as usize == i) {
+                                    let often = p.turns[1 - x][two[1 - x] as usize].1 as f64;
+                                    worth += often * v * side;
+                                    known += often;
+                                }
+                                if known > 0.5 * part {
+                                    flatters += t.1 as f64 * (t.2 / t.1 as f64 - worth / known);
+                                    by += t.1 as f64;
+                                }
+                            }
+                        }
+                        for sum in &mut sums {
+                            for (s, v) in sum.iter_mut().zip([part, part * flatters / by.max(1.0), part * both]) { *s += v; }
+                        }
+                        for (j, deep) in deeps.iter().enumerate() {
+                        let Some(d) = deep.get(key).filter(|d| d.n > p.n) else { continue };
+                        let mut hopes = 0.0;
+                        let mut away = 0.0;
+                        for x in 0..2 {
+                            let there = |c: u32| d.turns[x].iter().find(|t| t.0 == c).map_or((0.0, 0.0), |t| (t.1 as f64, t.2));
+                            let (n, w) = there(best[x].0);
+                            hopes += best[x].2 / best[x].1.max(1) as f64 - if n > 0.0 { w / n } else { [1.0, -1.0][x] * d.v };
+                            away += 0.5 - 0.5 * p.turns[x].iter().map(|t| (t.1 as f64 / part).min(there(t.0).0 / d.n as f64)).sum::<f64>();
+                        }
+                        for k in [0, j + 1] {
+                            for (s, v) in sums[k][3..].iter_mut().zip([part, part * hopes, part * (p.w / part - d.w / d.n as f64).abs(), part * away, 1.0]) { *s += v; }
+                        }
+                        }
+                    }
+                    let rows: Vec<[f64; 8]> = sums.iter().map(|sum| [sum[0], sum[1] / sum[0], sum[2] / sum[0], sum[3], sum[4] / sum[3], sum[5] / sum[3], sum[6] / sum[3], sum[7]]).collect();
+                    let mut all = all.lock().unwrap();
+                    all[k].push(rows[0]);
+                    for (j, r) in rows.iter().enumerate() {
+                    let by = if j == 0 { String::new() } else { format!("|{}", judges[j - 1]) };
+                    println!("PLACE {i} tick {} {way}{by}: flatters {:+.4} both {:+.4} hopes {:+.4} value {:.4} away {:.3} ({} positions, {} lines)", s.tick, r[1], r[2], r[4], r[5], r[6], r[7], got[&1].n);
+                    }
+                }
+            });
+        }
+    });
+    for (k, way) in ways.iter().enumerate() {
+        let all = &all.lock().unwrap()[k];
+        let of = |j: usize| { let n = all.len() as f64; let m = all.iter().map(|r| r[j]).sum::<f64>() / n; (m, 1.96 * all.iter().map(|r| (r[j] - m).powi(2)).sum::<f64>().sqrt() / n) };
+        let f = |j: usize| { let (m, e) = of(j); format!("{m:+.4} +-{e:.4}") };
+        println!("WAY {map} {way}: flatters {}, both {}; hopes {}, value {}, away {}", f(1), f(2), f(4), f(5), f(6));
+    }
+}

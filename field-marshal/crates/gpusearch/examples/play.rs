@@ -1,8 +1,8 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c4`: `cap` 4, `g4`: `grow` 4, `b1`: two at once (`WaveHow::both`);
-//!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `f` for its waves, and `z30`: `JointHow::slices` 30, `r2`: `grain`
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `b1`: two at once (`WaveHow::both`);
+//!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
 //!          eight of its lines go down as one (`FlowHow::together`), `u20p1`: `JointHow::thin` 2.0 million a second and `pause` 1, `e4`: the
 //!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS);
@@ -48,7 +48,9 @@ fn main() {
     let times: Vec<Duration> = a[5..].iter().map(|w| w.split_once('@').map_or(think, |(_, v)| if v.ends_with('l') { Duration::from_secs(5) } else { Duration::from_millis(v.parse().expect("ms")) })).collect();
     let most: Vec<u32> = a[5..].iter().map(|w| w.split_once('@').and_then(|(_, v)| v.strip_suffix('l')).map_or(u32::MAX, |v| v.parse().expect("lines"))).collect();
     let waves = |w: &str, letter: char| {
-            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: set(w, 's', 10) as f32 / 100.0, cap: set(w, 'c', 1) as f32, grow: set(w, 'g', 1) as f32, ..WaveHow::with_room(rooms[0]) };
+            let d = WaveHow::with_room(rooms[0]);
+            let part = |c: char, of: f32, or: f32| set(w, c, (or * of).round() as u32) as f32 / of;
+            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), ..d };
             Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)
     };
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.chars().next() {
@@ -61,7 +63,7 @@ fn main() {
             f.chip.look_up(how.known > 0);
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
-            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, thin: set(w, 'u', 0) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', 1) as f64, ..d };
+            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', 1) as f64, ..d };
             Side::Joint(Box::new(Joint::new(f, waves(w, 'j'), how)), set(w, 'o', 2) as usize)
         }
         _ => {

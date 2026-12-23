@@ -113,7 +113,7 @@ struct WLine {
     uint many;          // how many lines it stands for: more than one only where the game ends
     float est;          // what it counts as until it is back
 };
-enum { L_ON = 0, L_NEW = 1, L_GROW = 2, L_AGAIN = 3, L_VALUE = 4, L_STOP = 5 };
+enum { L_ON = 0, L_NEW = 1, L_GROW = 2, L_AGAIN = 3, L_VALUE = 4, L_STOP = 5, L_PART = 6 }; // L_PART: only `id` of its `many` count
 struct WStep { uint node, x, y; float est; };
 struct WSum {           // of an item: the lines that came back, and their results in 4096ths
     uint n;
@@ -149,6 +149,7 @@ struct WAsk {
     uint x_row, y_row;            // numbers from one board to the next there, in and out
     uint levels, waves;           // steps of `wave_split` that are handed over; waves in the hand-over
     uint both, pieces[PIECES];    // 1: the next wave goes down while this one is worked out; pieces of `wave_grow`, `_lists`, `_leaf`, `_back`
+    float bold;                   // so many times `WCfg::share`, `cap` and `grow`, for this wave
     uint into[PLACES_MOST], from[PLACES_MOST];
     HALVES x_at[PLACES_MOST];     // and where they lie: the inputs of those to fill, the answers of those to empty
     HALVES y_at[PLACES_MOST];
@@ -182,7 +183,8 @@ struct WCount {
     uint now, begun;
     uint away, may, gone;                // boards that would go to the Neural Engine, that may; all that ever went
     uint reach;                          // the level the last waves went down to, one less every 16 waves
-    uint lent, spare;                    // lines that ended at a position of the other half's (`W_LENT`), part of `lines`
+    uint lent, unpaid;                   // lines that ended at a position of the other half's (`W_LENT`), part of `lines`; those that found no `credit`
+    uint credit, spare[3];               // how many more may (whole numbers below 0 too)
     WOwn own[2];                         // of the waves with an even number, and with an odd one
 };
 
@@ -311,7 +313,7 @@ inline void wave_open(thread const Wave& t) {
     device const WNode& d = t.nodes[t.A->root];
     uint n = d.n;
     // (two at once: neither knows what the other one's lines come to, so together they are no more than one alone would be)
-    float share = t.C->share * (t.A->both != 0 ? 0.5f : 1.0f);
+    float share = t.A->bold * t.C->share * (t.A->both != 0 ? 0.5f : 1.0f);
     uint wide = min(min(t.A->width, WIDEST), max(t.C->first, (uint)(share * (float)n)));
     if (n >= t.A->stop) wide = 0;
     else wide = min(wide, t.A->stop - n);
@@ -446,7 +448,7 @@ inline void look_up(thread const Wave& t, uint node, vu i, vu j, vb who, thread 
         AT(p.id) = k.id;
         AT(p.k0) = at;
         AT(p.k1) = at1;
-        AT(p.room) = at == ENDED ? 1u << 20 : (at != 0 ? 1u + (uint)(t.C->grow * (float)n) : (k.id == 0 ? 1u : here));
+        AT(p.room) = at == ENDED ? 1u << 20 : (at != 0 ? 1u + (uint)(t.A->bold * t.C->grow * (float)n) : (k.id == 0 ? 1u : here));
         AT(p.n) = n;
         AT(p.len) = len;
         AT(p.here) = here;
@@ -663,7 +665,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             vf lines = to_f(had[a]);
             worth[a] = select(vf(-1e20f), select(vf(un[x]), w[a] / lines, had[a] > vu(0u)), in);
             pull[a] = select(vf(0.0f), vf(c_root) * prior[a], in);
-            room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.C->cap) * lines), 0.0f, most), in);
+            room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * lines), 0.0f, most), in);
             lo = max(lo, simd_max(worth[a] + pull[a] / (lines + vf(most))));
             up = max(up, simd_max(worth[a] + pull[a] / (lines + vf(1.0f))));
             least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - pull[a] / (lines + room[a]), in)));
@@ -711,7 +713,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             sum = 0;
             EACH for (uint r = 0; r < R; r++) {
                 uint a = 2 * r + x;
-                add[a] = min_of(add[a], floor(vf(1.0f) + vf(t.C->cap) * to_f(had[a])));
+                add[a] = min_of(add[a], floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * to_f(had[a])));
                 sum += simd_sum(vu(add[a]));
             }
             left_out = max(left_out, all - sum);
@@ -844,8 +846,15 @@ inline void wave_walk(thread const Wave& t, uint me) {
             uint s = d.state;
             v = d.v;
             if (s == W_LENT) {
-                aadd(&t.nodes[node].spare, L.many);
-                aadd(&t.N->lent, L.many);
+                // (no more of them than the other half does until it says so, else every other turn looks as if it had too few)
+                int left = (int)aadd(&t.N->credit, 0u - L.many);
+                uint n = left <= 0 ? 0 : min((uint)left, L.many);
+                L.id = n;
+                if (n != 0) aadd(&t.nodes[node].spare, n);
+                if (n != 0) aadd(&t.N->lent, n);
+                if (n != L.many) aadd(&t.N->unpaid, L.many - n);
+                state = n == L.many ? L_VALUE : L_PART;
+                break;
             }
             state = s == W_AWAY ? L_STOP : (s != W_READY ? L_VALUE : (row_kept(t, d.at[0]) && row_kept(t, d.at[1]) ? L_GROW : L_AGAIN));
             if (state == L_GROW) {
@@ -1134,7 +1143,7 @@ inline void wave_back(thread const Wave& t, device const float* out, uint me) {
     }
     if (L.item == NONE) return;  // (the first position of all)
     device const WStep* tail = t.tails + me * TAIL;
-    uint len = L.len, n = state == L_STOP ? 0 : L.many, off = n - L.many;
+    uint len = L.len, n = state == L_STOP ? 0 : (state == L_PART ? L.id : L.many), off = n - L.many;
     float w = v * (float)n;
     count_at(t, L.x, L.y, off, w - (float)L.many * L.est);
     for (uint k = 0; k < len; k++) {

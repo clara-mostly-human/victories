@@ -537,7 +537,7 @@ pub struct Playbook {
     pub tree_pv_waves_core: bool,
     /// ... and the positions that the waves' tree has room for then.
     pub tree_pv_waves_nodes: u32,
-    /// With `tree_pv_waves`: a wave has at most this part of the lines so far (`WaveHow::share`, 0.1 by default).
+    /// With `tree_pv_waves`: a wave has at most this part of the lines so far (`WaveHow::share`, 0.03 by default).
     pub tree_pv_waves_share: f32,
     /// With `tree_pv_flow`: a small file, the same for all the machine's bots, in which each says when it is on the clock and how
     /// much hangs on its move (`stake`), so that others hold back on the GPU they share (`gpusearch::turns`). A bot that
@@ -819,7 +819,7 @@ impl Default for Playbook {
             tree_pv_waves_both: false,
             tree_pv_waves_core: false,
             tree_pv_waves_nodes: 2_000_000,
-            tree_pv_waves_share: 0.1,
+            tree_pv_waves_share: 0.03,
             tree_pv_flow_turns: String::new(),
             tree_pv_flow_turns_wait: [1, 512],
             tree_pv_flow_turns_less: [2, 1024],

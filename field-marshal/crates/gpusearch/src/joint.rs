@@ -15,6 +15,7 @@ use crate::flow::{Chip, Flow, Lead, Lost, Not, ROOT_ROOM};
 use crate::share::Part;
 use crate::tree::{GAct, NONE};
 use crate::wave::{Sea, WNode, Waves, ACT_STEP};
+use crate::LISTS;
 use std::time::{Duration, Instant};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::state::State;
@@ -28,12 +29,17 @@ pub struct JointHow {
     pub less: f64,
     /// one such pick counts as this part of all lines that went the same way
     pub grain: f64,
+    /// Between two times that the halves tell each other, a pick for the other half counts as a line that it does. So many of them count as this
+    /// times what it did since the last time (for the waves' picks, and for the core's); 0: all
+    pub trust: [f64; 2],
     /// how often the halves tell each other in a search; 0: once for every `SLICE` of it. (No wave may be out then, which costs the GPU
     /// about half of one each time, however short the search is)
     pub slices: u32,
+    /// and also when the root has this part more lines than the last time; 0: only then
+    pub step: f64,
     /// the seconds of a search that has no end
     pub think: f64,
-    /// how much of what the halves did before the last exchange counts for what they can do
+    /// what the halves can do goes by what they did while the tree grew by this part of it
     pub calm: f64,
     /// positions shared, and pairs given to the core, at most
     pub shared: usize,
@@ -49,11 +55,13 @@ pub struct JointHow {
     pub pause: f64,
     /// the core's half goes on with its tree at the next move too, as the waves do (else it starts anew, and what most lines went to is forgotten)
     pub keeps: bool,
+    /// what the core found after a pair that is given back goes with it
+    pub hands: bool,
     /// the core's batches out at once: more of them where the Neural Engine runs their network (`flow::open_beside`), which takes them longer
     pub out: usize,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 0, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01, few: 0.03, thin: 0.0, pause: 1.0, keeps: true, out: 2 } }
+    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 0, step: 0.1, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 24, given: 512, little: 0.01, few: 0.03, thin: 0.0, pause: 1.0, keeps: true, hands: true, out: 2 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -86,6 +94,8 @@ struct Given {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Did { pub core: u32, pub abroad: u32, pub times: u32, pub gave: u32, pub back: u32, pub shared: u32,
     pub moved: u32,
+    /// lines of the core's that the waves went on from
+    pub handed: u32,
     /// seconds the halves took to tell each other
     pub took: f64,
     /// every line had its result at the end. Else some were still under way `GRACE` after the time was up, and count with what was expected of them
@@ -98,14 +108,24 @@ pub struct Joint<C: Chip, S: Sea> {
     pub did: Did,
     shared: Vec<Shared>,
     given: Vec<Given>,
-    /// the core's lines when the halves last told each other
+    /// pairs that go back to the waves, with all that the core found there, when its lines under way there have ended: as in `Given`
+    leaving: Vec<(usize, (u16, u16), u32)>,
+    /// the core's lines when the halves last told each other, and those of the root
     was: u32,
+    told: u32,
     /// the waves' new lines then; what each half did lately; the core's part of all lines
     seen: u32,
     can: [f64; 2],
-    /// waves so far, and their lines that ended at pairs of the core's
+    /// the core's picks lately: its own, and those for the waves
+    goes: [f64; 2],
+    /// waves so far, and their lines that were for the core
     sent: [u32; 2],
+    /// how much longer it is to the next time that the halves tell each other than it was since the last; lines that each did since then
+    next: f64,
+    lately: [f64; 2],
     part: f64,
+    /// new lines of the waves for one that did not end at a pair of the core's
+    yields: f64,
     /// the new lines of a wave between the last two times that the halves told each other something
     brings: f64,
     map: usize,
@@ -124,12 +144,15 @@ pub struct Joint<C: Chip, S: Sea> {
 const LENT: u32 = 5;
 /// Lines that the core's picks for the waves may count for before there were any.
 const FEW: u32 = 1024;
+/// New lines that one of the waves brings before there were any.
+const HALF: f64 = 0.5;
 /// Seconds from one time that the halves tell each other to the next, and how often they do in a short search.
 const SLICE: f64 = 0.01;
 const LEAST: f64 = 12.0;
 const PLACE: u32 = 0xff_ffff;
 const D_OWN: u32 = 2;
 const D_LATER: u32 = 3;
+const D_LEAVES: u32 = 7;
 const N_AWAY: u32 = 0;
 const N_SEEN: u32 = 2;
 
@@ -142,7 +165,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
         // (nothing is worked out ahead of the core's lines: that would take the waves' time)
         flow.ahead_of(0);
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, brings: f64::INFINITY, map: 0, late: false, batches: 0, here: None, went: false, base: 0, pays: false }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, told: 0, seen: 0, can: [0.0; 2], goes: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, yields: HALF, brings: f64::INFINITY, map: 0, late: false, batches: 0, here: None, went: false, base: 0, pays: false }
     }
     /// The core's half starts at the waves' root, `s`: a position of map `map`. It goes on with its tree if that stands there, else it starts
     /// anew. Nothing of the waves may be out if it goes on (`goes_on`).
@@ -152,15 +175,18 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         if goes_on && self.rejoin(s, cfg) { return Ok(()); }
         self.shared.clear();
         self.given.clear();
+        self.leaving.clear();
         (self.did, self.was, self.base, self.waves.held) = (Did::default(), 0, 0, true);
         if let Err(e) = self.flow.plant_by(map, s, cfg, until) {
             self.here = None;
             return Err(e);
         }
-        (self.can, self.part) = ([0.0; 2], self.how.core);
+        (self.can, self.goes, self.part, self.yields) = ([0.0; 2], [0.0; 2], self.how.core, HALF);
         let told = self.waves.told();
-        (self.seen, self.sent) = (told.lines - told.lent, [told.waves, told.lent]);
+        (self.seen, self.sent) = (self.waves.own_lines(), [told.waves, told.lent.wrapping_add(told.unpaid)]);
         self.flow.apart(self.part, self.how.grain, FEW);
+        self.waves.sea.store().count.credit = i32::MAX as u32;
+        self.told = self.waves.visits();
         let (w, f) = (self.waves.at_root(), self.flow.root_at() as u32);
         self.shared.push(Shared { w, f, at: Default::default(), turns: Default::default(), all: (0, 0.0), on: false, up: None });
         // (before the core's first line: it is to pick from the waves' list, and what it counts there stays. A wave that is out changes no list)
@@ -179,8 +205,10 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.base = self.flow.told().0.lines;
         (self.did, self.was, self.waves.held) = (Did { shared: self.shared.len() as u32 - 1, gave: self.given.len() as u32, ..Did::default() }, self.base, true);
         let told = self.waves.told();
-        (self.seen, self.sent) = (told.lines - told.lent, [told.waves, told.lent]);
+        (self.seen, self.sent) = (self.waves.own_lines(), [told.waves, told.lent.wrapping_add(told.unpaid)]);
         self.flow.apart(self.part, self.how.grain, FEW);
+        self.waves.sea.store().count.credit = i32::MAX as u32;
+        self.told = self.waves.visits();
         self.tell();
         self.lend();
         true
@@ -212,6 +240,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         }
         (self.shared, self.given) = (shared, given);
         if !whole { self.keep_best(0, 1.0); }
+        self.leave();
         true
     }
 
@@ -260,6 +289,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.begin(0, false);
         if self.shared[0].on {
             self.keep_best(0, 1.0);
+            self.leave();
             self.tell();
         } else {
             self.here = None;
@@ -458,13 +488,98 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.given.push(Given { of, pair, f, w: None, n });
         self.did.gave += 1;
     }
-    /// ... or it is shared itself. false: the waves have no lists there yet.
+    /// ... or it is shared itself. false: neither has lists there yet.
     fn share(&mut self, of: usize, pair: (u16, u16), w: u32, f: u32) -> bool {
-        if self.shared.len() >= self.how.shared || self.waves.sea.store().nodes[w as usize].len == 0 { return false; }
+        if self.shared.len() >= self.how.shared || !self.lists_too(w, f) { return false; }
         self.shared.push(Shared { w, f, at: Default::default(), turns: Default::default(), all: (0, 0.0), on: false, up: Some((of, pair)) });
         self.flow.chip.tree().0[f as usize].same = D_LATER;
         self.did.shared += 1;
         true
+    }
+    /// The waves have lists at their position `w`, which is the core's `f`: their own, or they get the core's. (As long as a pair is the core's
+    /// their lines end there, so they would never make any, and a pair with more than the core can do would stay with it for good.)
+    fn lists_too(&mut self, w: u32, f: u32) -> bool {
+        let s = self.waves.sea.store();
+        let d = s.nodes[w as usize];
+        if d.len != 0 { return true; }
+        let t = self.flow.chip.tree();
+        let g = t.0[f as usize];
+        if d.state != 0 || d.place == NONE || g.len == 0 || g.q != N_SEEN || s.count.grown >= s.cfg.max_grown || s.count.acts as usize + 2 * LISTS / ACT_STEP > s.cfg.max_acts as usize { return false; }
+        s.pos[s.count.grown as usize] = t.1[f as usize];
+        s.count.grown += 1;
+        let mut at = [0; 2];
+        for x in 0..2 {
+            at[x] = s.count.acts;
+            let l = &t.2[g.acts[x] as usize..][..long(g.len, x)];
+            for (a, b) in s.acts[at[x] as usize * ACT_STEP..].iter_mut().zip(l) { *a = GAct { n: 0, w: 0.0, ..*b }; }
+            s.count.acts += l.len().div_ceil(ACT_STEP) as u32;
+            let e = &mut s.kids[d.place as usize].at[x];
+            *e = *e & !PLACE | at[x];
+        }
+        s.nodes[w as usize] = WNode { n: 0, w: 0.0, at, len: g.len, grown: s.count.grown, ..d };
+        true
+    }
+    /// What the core found after its position `f` goes into the waves' tree at `w`, on top of what is there, and the core forgets it. (Both trees count its lines above that already. Without this they would count there for ever, but nobody would know what they found.)
+    fn hand_over(&mut self, f: u32, w: u32) {
+        let (first, mut next) = (f, vec![(f, w)]);
+        let mut tried: [Vec<u32>; 2] = Default::default();
+        while let Some((f, w)) = next.pop() {
+            let g = self.flow.chip.tree().0[f as usize];
+            if g.n == 0 || g.q == N_AWAY || g.result != 0 || !self.lists_too(w, f) { continue; }
+            let (t, s) = (self.flow.chip.tree(), self.waves.sea.store());
+            let d = &mut s.nodes[w as usize];
+            // (the same position has the same turns in both, unless it was a root)
+            let same = |x: usize| s.acts[d.at[x] as usize * ACT_STEP..].iter().zip(&t.2[g.acts[x] as usize..][..g.hi[x] as usize]).all(|(a, b)| a.code == b.code);
+            if d.len != g.len || !same(0) || !same(1) { continue; }
+            (d.n, d.w) = (d.n + g.n, d.w + g.w);
+            for x in 0..2 {
+                tried[x].clear();
+                let l = &t.2[g.acts[x] as usize..][..g.hi[x] as usize];
+                for (i, (a, b)) in s.acts[d.at[x] as usize * ACT_STEP..].iter_mut().zip(l).enumerate().filter(|p| p.1.1.n > 0) {
+                    (a.n, a.w) = (a.n + b.n, a.w + b.w);
+                    tried[x].push(i as u32);
+                }
+            }
+            if f == first { self.did.handed += g.n; }
+            for &i in &tried[0] {
+                for &j in &tried[1] {
+                    let Some(c) = self.flow.kid(f, i << 16 | j, false) else { continue };
+                    let kid = self.flow.chip.tree().0[c as usize];
+                    if kid.q == N_AWAY || kid.same != 0 { continue; }
+                    let Some(at) = self.waves.kid_too(w, i as usize, j as usize, kid.v, kid.result) else {
+                        next.clear();
+                        continue;
+                    };
+                    if kid.n > 0 { next.push((c, self.waves.sea.store().kids[at].id - 1)); }
+                }
+            }
+        }
+        self.flow.cut(first);
+    }
+    /// The pairs that are to go back to the waves go, but for those that the core still has lines under way after: these count as if lost until they
+    /// have their result.
+    fn leave(&mut self) {
+        if self.leaving.is_empty() { return; }
+        let busy = self.flow.busy();
+        for (of, pair, f) in std::mem::take(&mut self.leaving) {
+            if busy.binary_search(&f).is_ok() {
+                self.leaving.push((of, pair, f));
+                continue;
+            }
+            let v = self.flow.chip.tree().0[f as usize].v;
+            let at = if self.shared[of].on { self.waves.kid_too(self.shared[of].w, pair.0 as usize, pair.1 as usize, v, 0) } else { None };
+            if let Some(at) = at {
+                let w = self.waves.sea.store().kids[at].id - 1;
+                self.hand_over(f, w);
+            } else {
+                self.flow.chip.tree().0[f as usize].same = 0;
+            }
+        }
+    }
+    fn leaves(&mut self, of: usize, pair: (u16, u16), f: u32) {
+        let hands = self.how.hands;
+        self.flow.chip.tree().0[f as usize].same = if hands { D_LEAVES } else { 0 };
+        if hands { self.leaving.push((of, pair, f)); }
     }
     /// The waves' numbers of a pair the core's position `node` has.
     fn pair_of(&self, k: usize, pair: u32) -> (u16, u16) {
@@ -490,27 +605,46 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.did.abroad += abroad as u32;
         // Each half gets of the lines what it can do of them: the core all that it had the time for, the waves the new lines they brought.
         let told = self.waves.told();
-        let now = told.lines - told.lent;
-        // (as many of the waves' lines as ended at pairs of the core's would have brought as much elsewhere)
-        let (begun, lent) = (((told.waves - self.sent[0]) * self.waves.wide()) as f64, (told.lent - self.sent[1]) as f64);
+        let now = self.waves.own_lines();
+        // (the waves' lines that ended at pairs of the core's would have brought as much elsewhere. Where next to all of them did, nobody knows
+        // how much that is but from before: to say that the waves can do nothing would leave the core with all of it for good)
+        let (begun, lent) = (((told.waves - self.sent[0]) * self.waves.wide()) as f64, told.lent.wrapping_add(told.unpaid).wrapping_sub(self.sent[1]) as f64);
         let (new, waves) = (now.wrapping_sub(self.seen) as f64, (told.waves - self.sent[0]) as f64);
-        self.sent = [told.waves, told.lent];
+        self.sent = [told.waves, told.lent.wrapping_add(told.unpaid)];
         if waves > 0.0 { self.brings = new / waves; }
-        let b = new / (1.0 - lent / begun.max(1.0)).max(0.1);
+        self.lately = [own, new];
+        let free = begun - lent;
+        self.yields = if free > 0.1 * begun { new / free } else { self.yields + 0.3 * (HALF - self.yields) };
+        let b = self.yields * begun;
         let a = own + self.how.less * self.flow.far() as f64;
         self.seen = now;
-        self.can = [self.can[0] * self.how.calm + a, self.can[1] * self.how.calm + b];
+        // (what was before the tree had `calm` of its lines counts for little)
+        let calm = (-(own + new) / (self.how.calm * self.waves.visits() as f64).max(1.0)).exp();
+        self.can = [self.can[0] * calm + a, self.can[1] * calm + b];
+        self.goes = [self.goes[0] * calm + own, self.goes[1] * calm + abroad];
         self.part = (self.can[0] / (self.can[0] + self.can[1]).max(1.0)).clamp(0.05, self.how.core);
         let all = own + abroad;
         if all < 32.0 { return; }
-        let mut need = self.part * all - own;
+        let sum = self.goes[0] + self.goes[1];
+        let short = (self.part - self.goes[0] / sum.max(1.0)) * all;
+        let mut need = short;
         if need > 0.05 * all {
             want.sort_unstable();
             want.dedup_by(|a, b| { let same = (a.0, a.1) == (b.0, b.1); if same { b.2 += a.2 } same });
-            want.sort_by_key(|w| std::cmp::Reverse(w.2));
+            // (first those where most lines go for what the waves have there already, which the core has to find anew)
+            let total = self.waves.visits() as f64;
+            let mut by: Vec<(f64, u32, u32, f64)> = Vec::new();
             for (node, pair, many) in want {
                 let many = many as f64;
-                if need < 0.03 * all || many < 0.004 * all { break; }
+                if many < 0.004 * all { continue; }
+                let Some(k) = self.shared.iter().position(|s| s.on && s.f == node) else { continue };
+                let two = self.pair_of(k, pair);
+                let had = self.waves.kid(self.shared[k].w, two.0 as usize, two.1 as usize).map_or(0, |at| { let s = self.waves.sea.store(); s.nodes[s.kids[at].id as usize - 1].n });
+                by.push((many / all / (had as f64 / total.max(1.0) + 0.01), node, pair, many));
+            }
+            by.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, node, pair, many) in by {
+                if need < 0.03 * all { break; }
                 let Some(k) = self.shared.iter().position(|s| s.on && s.f == node) else { continue };
                 // (it took it meanwhile, or it will be shared as soon as both have its lists)
                 if self.flow.kid(node, pair, false).is_some_and(|f| self.flow.chip.tree().0[f as usize].same != 0) { continue; }
@@ -534,14 +668,16 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         } else if need < -0.1 * all {
             // it has more than it can do: the smallest go back, and of one that is too much alone what comes after it is given out anew
             let t = self.flow.chip.tree();
-            let mut by: Vec<(u32, usize)> = self.given.iter().enumerate().map(|(i, g)| (t.0[g.f as usize].n.saturating_sub(g.n), i)).collect();
-            by.sort_unstable();
+            // (first those where it has found least for the lines that go there now: all of it has to be handed over)
+            let mut by: Vec<(u32, usize)> = self.given.iter().enumerate().map(|(i, g)| (t.0[g.f as usize].n.saturating_sub(g.n), i)).filter(|b| b.0 as f64 > 0.002 * all).collect();
+            by.sort_by(|a, b| { let cost = |b: &(u32, usize)| t.0[self.given[b.1].f as usize].n as f64 / b.0 as f64; cost(a).total_cmp(&cost(b)) });
             let mut gone: Vec<usize> = Vec::new();
             for &(n, i) in &by {
-                if n as f64 > -need { break; }
+                if n as f64 > -need { continue; }
                 need += n as f64;
                 gone.push(i);
             }
+            by.sort_unstable();
             if let (Some(&(n, i)), true) = (by.last(), -need > 0.1 * all) {
                 let (f, w) = (self.given[i].f, self.given[i].w);
                 if !gone.contains(&i) && self.flow.chip.tree().0[f as usize].q == N_SEEN {
@@ -552,6 +688,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                             let k = self.shared.len() - 1;
                             self.begin(k, false);
                             if self.shared[k].on { self.keep_best(k, (n as f64 + need) / (n as f64)); }
+                            need = 0.0;
                             gone.push(i);
                         }
                     }
@@ -561,11 +698,14 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             for i in gone.into_iter().rev() {
                 self.open(i);
                 let g = self.given.swap_remove(i);
-                let d = &mut self.flow.chip.tree().0[g.f as usize];
-                if d.same == D_OWN { d.same = 0; }
                 self.did.back += 1;
+                if self.flow.chip.tree().0[g.f as usize].same != D_OWN { continue; }
+                self.leaves(g.of, g.pair, g.f);
             }
         }
+        // (as if it had been so all the time, or the same would be done again the next time)
+        let moved = (short - need) / all * sum;
+        self.goes = [(self.goes[0] + moved).max(0.0), (self.goes[1] - moved).max(0.0)];
         let t = self.flow.chip.tree();
         for g in &mut self.given { g.n = t.0[g.f as usize].n; }
     }
@@ -584,26 +724,40 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         kids.sort_by_key(|k| std::cmp::Reverse(k.0));
         let mut left = part * d.n as f64;
         for (n, pair, id) in kids {
-            if self.given.len() >= self.how.given || (n as f64) < 0.01 * d.n as f64 { break; }
-            let d = self.flow.chip.tree().0[id as usize];
-            if n as f64 > 1.2 * left || d.result != 0 || d.same != 0 { continue; }
-            left -= n as f64;
+            let (many, d) = (self.given.len() >= self.how.given || (n as f64) < 0.01 * d.n as f64, self.flow.chip.tree().0[id as usize]);
+            if d.result != 0 || d.same != 0 || d.q == N_AWAY { continue; }
             let two = self.pair_of(k, pair);
+            if many || n as f64 > 1.2 * left {
+                self.leaves(k, two, id);
+                continue;
+            }
+            left -= n as f64;
             // (the waves know more about it)
             if self.waves.kid(self.shared[k].w, two.0 as usize, two.1 as usize).is_some_and(|at| { let s = self.waves.sea.store(); s.nodes[s.kids[at].id as usize - 1].n > n }) { continue; }
             self.give(k, two, id);
         }
     }
 
+    /// Whether the tree has grown so much since the halves told each other that neither knows any more where its lines belong.
+    fn grew(&mut self) -> bool {
+        let new = self.waves.visits().wrapping_sub(self.told) as f64 + self.flow.told().0.lines.wrapping_sub(self.was) as f64;
+        self.how.step > 0.0 && new > self.waves.bold as f64 * self.how.step * self.told as f64
+    }
     /// The two halves put their counts together, and who does what is given out anew. Nothing of the waves may be out.
     pub fn exchange(&mut self) {
         self.did.times += 1;
         self.take_back();
+        self.leave();
         self.give_out();
         // (as many as there were before: with fewer it often finds none of its own)
-        self.flow.recall(self.waves.visits() + FEW);
+        let most = self.waves.visits() + FEW;
+        let trust = |x: usize, l: f64| if self.how.trust[x] > 0.0 && l > 0.0 { (self.how.trust[x] * l * self.next) as u32 + FEW } else { u32::MAX };
+        let [ours, theirs] = [trust(0, self.lately[0]).min(i32::MAX as u32), trust(1, self.lately[1]).min(most)];
+        self.flow.recall(theirs);
         self.tell();
         self.lend();
+        self.waves.sea.store().count.credit = ours;
+        self.told = self.waves.visits();
         self.did.core = self.flow.told().0.lines - self.base;
     }
     /// The search is over: the waves' tree is whole again, and has the counts of both halves at the positions they shared. false: something
@@ -619,6 +773,8 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         }
         self.flow.recall(FEW);
         self.take_back();
+        if done { self.leave(); }
+        for (_, _, f) in std::mem::take(&mut self.leaving) { self.flow.chip.tree().0[f as usize].same = 0; }
         self.tell();
         self.open_all();
         self.waves.held = false;
@@ -670,6 +826,25 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         if !self.how.keeps || self.late || self.here.as_ref() != Some(old) || !matches!(self.flow.closed(None), Ok(true)) { self.here = None; }
         !self.late && !self.waves.lost() && matches!(self.waves.wait(None), Ok(true))
     }
+    /// Lines at pairs of turns after the shared positions that both halves went on from, each in its own tree: those of the half that has fewer there.
+    /// They count above the pair, but no line of the other half goes on from what they found.
+    pub fn twice(&mut self) -> u32 {
+        let mut sum = 0;
+        for k in (0..self.shared.len()).filter(|k| self.shared[*k].on) {
+            let (w, f) = (self.shared[k].w, self.shared[k].f);
+            let at = self.shared[k].at.clone();
+            for (i, a) in at[0].iter().enumerate() {
+                for (j, b) in at[1].iter().enumerate() {
+                    let Some(e) = self.waves.kid(w, i, j) else { continue };
+                    let Some(g) = self.flow.kid(f, (*a as u32) << 16 | *b as u32, false) else { continue };
+                    if self.shared.iter().any(|p| p.on && p.f == g) { continue; }
+                    let s = self.waves.sea.store();
+                    sum += s.nodes[s.kids[e].id as usize - 1].n.min(self.flow.chip.tree().0[g as usize].n);
+                }
+            }
+        }
+        sum
+    }
     /// (`Waves::ponder`: the waves do that alone)
     pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
         if self.late { return Ok(None); }
@@ -691,7 +866,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         // (the first wave goes while the core's half gets its root)
         if !self.goes_on(lead.root) { self.waves.turn(until, ahead, false)?; }
         match self.join(self.map, lead.root, lead.cfg, until) {
-            Ok(()) => (self.seen, self.sent) = (told.lines - told.lent, [told.waves, told.lent]),
+            Ok(()) => (self.seen, self.sent) = (self.waves.own_lines(), [told.waves, told.lent.wrapping_add(told.unpaid)]),
             Err(Not::Late) => return self.end(until).map(|_| 0),
             Err(_) => return Err(Lost),
         }
@@ -700,11 +875,15 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         // (when the last wave went, and how many had by then)
         let (mut last, mut gone) = (t0, self.waves.waves);
         let (noted, mut idle) = (notes::now(), 0.0);
+        // (the lines of a half are those that it brought itself: a pick for the other one counts at the root until they have told each other)
+        let (own, mut told_at) = ([self.waves.own_lines(), self.flow.told().0.lines], 0.0);
         loop {
             let now = Instant::now();
-            if until.is_some_and(|u| now >= u) || self.waves.visits() - from >= lines { break; }
+            if until.is_some_and(|u| now >= u) || self.waves.own_lines().wrapping_sub(own[0]) + self.flow.told().0.lines.wrapping_sub(own[1]) >= lines { break; }
             let t = now.duration_since(t0).as_secs_f64();
-            let hold = t >= next || self.waves.full();
+            let done = self.waves.own_lines().wrapping_sub(own[0]) + self.flow.told().0.lines.wrapping_sub(own[1]);
+            self.waves.dare((t / whole).max(done as f64 / lines as f64));
+            let hold = t >= next || self.waves.full() || self.grew();
             let cost = self.waves.costs();
             let worse = self.how.thin * cost / self.brings.max(1.0);
             let thin = worse > 1.0 && self.brings < self.how.few * self.waves.wide() as f64;
@@ -717,15 +896,17 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                     if !self.gather() { break; }
                 }
                 self.waves.lead(Some(lead));
-                let (a, told) = (Instant::now(), notes::now());
-                self.exchange();
-                notes::note(notes::TOLD, [0; 4], told);
-                self.did.took += a.elapsed().as_secs_f64();
                 // (the first ones come sooner after one another: who does what is found then)
                 while next <= t && (k as f64) < 1e6 {
                     next = whole * (k as f64 / slices).powf(1.5);
                     k += 1;
                 }
+                self.next = ((next - t) / (t - told_at).max(1e-6)).clamp(0.1, 10.0);
+                told_at = t;
+                let (a, told) = (Instant::now(), notes::now());
+                self.exchange();
+                notes::note(notes::TOLD, [0; 4], told);
+                self.did.took += a.elapsed().as_secs_f64();
                 went = Instant::now();
                 continue;
             }
@@ -800,20 +981,22 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     /// many picks as it does in that, `rate` a millisecond. One that is not its own costs it `JointHow::less` as much.
     pub fn as_if(&mut self, slices: u32, rate: f64, ahead: usize, lead: Option<&Lead>) -> Result<(), Lost> {
         let whole = self.waves.toll.expect("what a wave costs")[2];
-        for k in 1..=slices {
-            // (the first ones are shorter: who does what is found then)
-            let part = |k: u32| (k as f64 / slices as f64).powf(1.5);
-            let end = whole * part(k);
-            self.waves.toll.as_mut().unwrap()[2] = end;
+        let time = |s: &Joint<C, S>| s.waves.toll.unwrap()[3];
+        // (the first exchanges are sooner after one another: who does what is found then)
+        let (mut k, mut told_at, mut left) = (1, 0.0, 0.0);
+        let when = |k: u32| whole * (k as f64 / slices as f64).powf(1.5);
+        while time(self) < whole {
+            // a wave, and what the core does in its time
+            let from = time(self);
+            self.waves.dare(from / whole);
+            self.waves.toll.as_mut().unwrap()[2] = from + 1e-9;
             self.waves.run(u32::MAX, None, 1, lead)?;
-            for _ in 0..4 {
-                if !self.waves.full() { break; }
+            if self.waves.full() {
                 self.did.moved += 1;
                 if !self.gather() { break; }
-                self.waves.run(u32::MAX, None, 1, lead)?;
             }
-            self.exchange();
-            let mut left = rate * whole * (part(k) - part(k - 1));
+            let now = time(self);
+            left += rate * (now - from);
             let (mut lines, mut far) = (self.flow.told().0.lines, 0);
             while left > 0.0 {
                 let went = self.flow.turn(ahead)?;
@@ -821,6 +1004,12 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 left -= (n - lines) as f64 + self.how.less * (a - far) as f64;
                 (lines, far) = (n, a);
                 if went.is_none() && self.flow.told().2 == 0 { break; }
+            }
+            if now >= when(k) || self.grew() {
+                while when(k) <= now { k += 1; }
+                self.next = ((when(k) - now) / (now - told_at).max(1e-6)).clamp(0.1, 10.0);
+                told_at = now;
+                self.exchange();
             }
         }
         self.waves.toll.as_mut().unwrap()[2] = whole;
