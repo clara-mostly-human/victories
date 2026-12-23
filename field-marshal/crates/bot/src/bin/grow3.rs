@@ -9040,6 +9040,8 @@ fn main() {
         if num("--wave", 0.0) > 0.0 {
             // --wave N: whole games on the GPU in waves (`mill::wave`), N positions together
             let all = std::mem::take(&mut *gathered.lock().unwrap());
+            // (--mill-lists 0: the lists as the CPU solver makes them, which takes far longer)
+            let (quick, checked, lists_made) = (num("--mill-lists", 1.0) > 0.0, std::env::var("WAVE_LISTS").is_ok(), std::sync::atomic::AtomicUsize::new(0));
             for part in all.chunks(num("--wave", 0.0) as usize) {
                 let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
@@ -9048,7 +9050,18 @@ fn main() {
                 let last = |i: usize, s: &State| one_tick_chances(&mut ones.borrow_mut()[i], s).unwrap();
                 let lists = |i: usize, s: &State, seat: usize, r: u32| {
                     let mut l = Vec::new();
-                    turns(part[i].3, s, seat, r, &mut l);
+                    if quick {
+                        grow3_lists::turns(part[i].3, s, seat, r, &mut l);
+                    } else {
+                        turns(part[i].3, s, seat, r, &mut l);
+                    }
+                    // (WAVE_LISTS: each is made both ways)
+                    if checked {
+                        let mut same = Vec::new();
+                        turns(part[i].3, s, seat, r, &mut same);
+                        lists_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert!(l.iter().map(|t| t.pack()).eq(same.iter().map(|t| t.pack())), "a list of turns made quickly is another: {r} ticks, seat {seat}, {:?}", s.fighters);
+                    }
                     l
                 };
                 let by = marshal::mill::wave::By { last: &last, turns: &lists, key: &|i, s, seat, r| list_key(part[i].3, s, seat, r), check: num("--wave-check", 0.0) > 0.0 };
