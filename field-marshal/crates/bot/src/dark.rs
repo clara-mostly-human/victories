@@ -261,8 +261,8 @@ pub fn ahead(t: &Tracker, pb: &Playbook, s: &State) -> Option<Ahead> {
     let (d, s, me, goals, from, rank) = (d.clone(), *s, t.me, pb.unseen_goals, after.clone(), Rank::mine());
     std::thread::Builder::new().name("ways on".into()).spawn(move || {
         rank.take();
-        // (it fails when the turn is sent and nobody asks any more)
-        d.ways_told(packs, &s, me, &from, their_waits(&d, &s, me), TAKES, goals, |i, way| drop(send.send((i, way))));
+        // (when the turn is sent nobody asks any more)
+        d.ways_told(packs, &s, me, &from, their_waits(&d, &s, me), TAKES, goals, |i, way| send.send((i, way)).is_ok());
     }).ok()?;
     Some(Ahead { after, ways })
 }

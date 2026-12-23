@@ -221,5 +221,16 @@ What is known of it, columns, the scouts' network of generation 160 at 800 lines
 
 What is known of it on pillars, generation 140 at 800 lines: 85-100-15 in the first 200 games (above). Then only the turns it changes, played on both ways (737 stretches out
 of sight, `hidroll --changed`): 2.9 hp ahead after 10 ticks (1.8 to 3.9), 1.7 after 20 (0.4 to 3.0), 1.1 after 40 (-0.5 to 2.7). Where it gives up something at a pad it is ahead too.
+The whole 440 games: 206-202-32 (50.5% +-4.5).
+
+**From 382ce3023 on, with the same playbooks and lists:**
+
+- The rule's work runs beside the search. After the search it takes under 0.1 ms; before, it took 5 to 20 ms more than the move had, now and then 70. What isn't there 5 ms
+  after the move's time is left out. It gives the same choice (2,011 hidden moves of games on both maps).
+- The price of shots from out of sight is that of songbird's real aims (`Tables::aimed` in `crates/engine/src/unseen.rs`). A shot of its was on us 2.5 times as often as said on
+  pillars, 2 times on columns: it takes the best aim far more strictly than was taken for likely, and in about one of five shots goes by where we really are. Fitted on half of 12,000
+  shots, on the other half it says 0.06 of the 0.09 that are on us on pillars and 0.08 of 0.08 on columns (before: 0.03 and 0.04).
+- On the turns really made against songbird (17,783 on pillars, 24,366 on columns, `hidbot --claims`) the new price tells better than the old one what the next 3, 5 and 8 turns take, on both maps.
+- What it takes of a setup it has on us is as said on pillars too (1,500 games): 1.08 of each hp when it sees us, 0.56 when it doesn't, 0.41 with our step slowed.
 
 **Way back:** `isolation-open.json`.
