@@ -53,6 +53,30 @@ jobs:
       - name: Test
         run: cargo test --locked ${{ matrix.packages }} --lib --test '*' --no-fail-fast
 
+  # The training's own program, as long as it has a folder of its own (training/README.md).
+  training:
+    name: training program
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: training
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version | tee rustc.txt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            training/target
+          key: ${{ runner.os }}-training-${{ hashFiles('training/rustc.txt', 'training/Cargo.lock') }}
+      - name: Build everything
+        run: cargo test --locked --no-run
+      - name: Test
+        run: cargo test --locked --no-fail-fast
+
   # The Objective-C and Metal parts exist only here. The runner has no Neural Engine to speak of and may have no GPU: the tests say so and pass.
   mac:
     name: builds on a Mac
@@ -80,6 +104,6 @@ jobs:
   green:
     runs-on: ubuntu-latest
     if: always()
-    needs: [linux, mac]
+    needs: [linux, mac, training]
     steps:
-      - run: test "${{ needs.linux.result }}" = success && test "${{ needs.mac.result }}" = success
+      - run: test "${{ needs.linux.result }}" = success && test "${{ needs.mac.result }}" = success && test "${{ needs.training.result }}" = success
