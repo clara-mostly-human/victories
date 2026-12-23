@@ -120,6 +120,44 @@ pub struct MatchResult {
     pub final_tick: i32,
 }
 
+/// When one of the two fighters last saw what can change behind its back: the other fighter and each pad. It is
+/// knowledge about a position and no part of it, so two positions that differ in nothing else are the same one.
+#[derive(Clone, Copy, Debug)]
+pub struct Since {
+    /// whose knowledge this is (0 or 1); 2: nobody's, the network is then told nothing of it
+    pub who: u8,
+    /// the last tick it saw the other fighter, -1 before it has
+    pub other: i16,
+    /// the last tick it saw each pad, -1 before it has
+    pub pads: [i16; MAX_PADS],
+}
+
+impl PartialEq for Since {
+    fn eq(&self, _: &Since) -> bool {
+        true
+    }
+}
+impl Eq for Since {}
+
+impl Since {
+    pub const NOBODY: Since = Since { who: 2, other: -1, pads: [-1; MAX_PADS] };
+    /// Fighter `who` at the start of a match, before it has looked.
+    pub fn new(who: usize) -> Since {
+        Since { who: who as u8, ..Since::NOBODY }
+    }
+    /// What it sees from tile `from` at `tick`, with the other fighter at `other` (None: not in sight, as far as it is told).
+    pub fn look(&mut self, rules: &crate::rules::Rules, map: &crate::map::MapData, tick: i32, from: P, other: Option<P>) {
+        if other.is_some_and(|p| crate::observe::can_see(rules, map, from, p)) {
+            self.other = tick as i16;
+        }
+        for (i, d) in map.pads.iter().enumerate() {
+            if crate::observe::can_see(rules, map, from, d.pos) {
+                self.pads[i] = tick as i16;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub tick: i32,
@@ -135,6 +173,8 @@ pub struct State {
     /// kept only so the state hash matches the official one; the engine never draws again
     pub seed: i64,
     pub rng: u64,
+    /// what one of the fighters has not looked at for how long; the engine keeps it up to date where it is somebody's
+    pub since: Since,
 }
 
 impl State {

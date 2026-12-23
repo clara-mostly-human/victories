@@ -156,6 +156,8 @@ fn alike(p: &GPos) -> String {
     for i in 0..p.respawn.len() {
         if p.avail >> i & 1 != 0 {
             p.respawn[i] = 0;
+        } else {
+            p.seen[i] = 0;
         }
     }
     for f in &mut p.f {

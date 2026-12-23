@@ -56,7 +56,7 @@ typedef char schar;
 #define DIR_EXTRA (DIRW * DIRW)
 #define TURNS_MAX 160  /* room for the turns of one list: MOVES * MOVE_TURNS and a few */
 #define KINDS 68       /* kinds of turn the network has a number for */
-#define NET_IN 643
+#define NET_IN 663
 #define CAPIN 192
 
 #define ST_IDLE 0
@@ -94,7 +94,10 @@ struct GPos {
     GF f[2];
     GShot s[GSHOTS];
     GArea a[GAREAS];
+    uchar who;                          // whose knowledge the position is (`State::since`): 0, 1, or 2 for nobody's
+    uchar other, seen[GPADS], spare[2]; // for how many ticks it has not seen the other fighter and each pad, `AGES` at most
 };
+#define AGES 40
 
 // one tick of a shot's flight, all from the tile it is on before. A tile, never more than 2 away, is 6 bits: 8 * (dy + 3) + dx + 3
 struct GSweep {
@@ -625,6 +628,15 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
     EACH for (int p = 0; p < GPADS; p++) to.respawn[p] = respawn[p];
     to.f[0] = f[0];
     to.f[1] = f[1];
+    int who = from.who, on = who & 1;
+    bool in_sight = who < 2 && sees(c, f[on].px, f[on].py, f[1 - on].px, f[1 - on].py, c.R->sight);
+    to.who = (uchar)who;
+    to.other = (uchar)(who < 2 && !in_sight ? imin_((int)from.other + 1, AGES) : 0);
+    EACH for (int p = 0; p < GPADS; p++) {
+        bool seen = who >= 2 || p >= c.R->n_pads || sees(c, f[on].px, f[on].py, c.R->pad_x[p], c.R->pad_y[p], c.R->sight);
+        to.seen[p] = (uchar)(seen ? 0 : imin_((int)from.seen[p] + 1, AGES));
+    }
+    to.spare[0] = to.spare[1] = 0;
     return (uint)result | (flags != 0 ? 256u : 0u);
 }
 
@@ -666,6 +678,13 @@ inline GName name_of(thread const GPos& s) {
         name_more(k, (uint)b.owner | (uint)b.attack << 8 | (uint)b.px << 16 | (uint)b.py << 24);
         name_more(k, (uint)(ushort)b.launched | (uint)(ushort)b.explodes << 16);
     }
+    if (s.who < 2) {
+        // (a stocked pad's age is all the network reads)
+        name_more(k, (uint)s.who | (uint)s.other << 8);
+        uint x = 0;
+        for (int i = 0; i < GPADS; i++) x |= (s.avail >> i & 1) != 0 ? (uint)s.seen[i] << (8 * i) : 0u;
+        name_more(k, x);
+    }
     k.a ^= k.b >> 16;
     k.b ^= k.a << 7;
     return k;
@@ -689,6 +708,7 @@ inline GName name_of(thread const GPos& s) {
 #define B_CTX_ (B_PADS_ + 32)
 #define B_RING_ (B_CTX_ + 3)
 #define B_SOON_ (B_RING_ + 24)
+#define B_SINCE_ (B_SOON_ + 2 * GPADS)
 
 // The inputs that are not zero, as they are found. With `named` they get a name on the way.
 struct Out {
@@ -743,9 +763,11 @@ inline void fighter_inputs(thread const World& c, thread const GF& f, int tick, 
 // one; three inputs past the network's own stand for them (`Tables::rows` has the weights of each such group added up).
 // Memory is read in two rounds: the position; then the lines of sight, the shots' directions and how far they have flown.
 inline int encode(thread const World& c, device const GPos& s, int x, thread Out& o) {
-    int tick = s.tick, zone = s.zone, n_shot = s.n_shot, n_area = s.n_area;
+    int tick = s.tick, zone = s.zone, n_shot = s.n_shot, n_area = s.n_area, who = s.who;
     uint avail = s.avail;
-    int respawn[GPADS];
+    int respawn[GPADS], ages[1 + GPADS];
+    ages[0] = s.other;
+    EACH for (int p = 0; p < GPADS; p++) ages[1 + p] = s.seen[p];
     EACH for (int p = 0; p < GPADS; p++) respawn[p] = s.respawn[p];
     GF f = s.f[x], q = s.f[1 - x];
     uint sa[GSHOTS], sb[GSHOTS], ba[GAREAS], bb[GAREAS];
@@ -882,6 +904,16 @@ inline int encode(thread const World& c, device const GPos& s, int x, thread Out
     put(o, B_CTX_, (float)tick / 600.0f);
     put(o, B_CTX_ + 1, (float)iclamp_(zone, 0, 15) / 15.0f);
     if (!c.sums) on(o, B_CTX_ + 2);
+    if (who < 2) {
+        int b = B_SINCE_ + (who == x ? 0 : 2 * (1 + GPADS));
+        put(o, b, (float)imin_(ages[0], 10) / 10.0f);
+        put(o, b + 1, (float)imin_(ages[0], 40) / 40.0f);
+        EACH for (int i = 0; i < GPADS; i++) {
+            if (i >= c.R->n_pads || ((avail >> i) & 1) == 0) continue;
+            put(o, b + 2 + 2 * i, (float)imin_(ages[1 + i], 10) / 10.0f);
+            put(o, b + 3 + 2 * i, (float)imin_(ages[1 + i], 40) / 40.0f);
+        }
+    }
     return o.n;
 }
 inline Out inputs_at(device ushort* idx, device float* val, bool named) {

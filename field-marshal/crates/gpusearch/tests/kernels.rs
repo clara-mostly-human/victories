@@ -12,12 +12,17 @@ fn as_the_engine(map: &str) {
     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened();
     assert!(cpu::sizes_agree(), "a struct is laid out otherwise in C++");
     let mut t = Tables::new(&e, true).unwrap();
+    t.told = true;
     let (rows, first) = (t.rows(&net), &net.w[net.layout().t1..]);
     let mut rng = Rng::new(77);
     let (mut buf, mut p, mut x) = (Vec::new(), Pass::default(), Inputs::default());
     let (mut ticks, mut shots, mut blasts) = (0, 0, 0);
     for g in 0..60 {
         let mut s = e.new_match(g as i64);
+        // whose knowledge the game is (two games in three): what it has not seen for how long goes with every position
+        if g % 9 < 6 {
+            s.since = victris_engine::state::Since::new(g % 2);
+        }
         // most games start in the middle: any tiles, hp and tick
         if g % 3 > 0 {
             let floor: Vec<_> = e.map.floor_tiles().collect();
@@ -98,7 +103,7 @@ fn as_the_engine(map: &str) {
             }
             let next = cpu::step(&t, &[from], &[pair.map(|t| t.pack().unwrap())])[0];
             e.step(&mut s, &pair);
-            if let Err(why) = t.same(&next, &s) {
+            if let Err(why) = t.told_same(&next, &s) {
                 panic!("{map} game {g} tick {}: {why}\n turns {pair:?}", s.tick);
             }
             shots = shots.max(s.n_projectiles);

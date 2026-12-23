@@ -1,4 +1,4 @@
-// The network (as gpunet's kernels): 643 inputs, H1 and H2 hidden, OUT numbers. Weights in half floats, all
+// The network (as gpunet's kernels): 663 inputs, H1 and H2 hidden, OUT numbers. Weights in half floats, all
 // three layers in one buffer, the biases in another. NV: the most views of a batch, a multiple of 32. ROWS: the first
 // layer's inputs, with the groups of `Tables::rows` after the network's own.
 #define ACT(z) ((z) / (1.0f + abs(z)))
