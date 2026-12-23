@@ -93,12 +93,9 @@ fn recorded_games_are_tracked_without_mismatch() {
     eprintln!("{games} games, {ticks} ticks, {mismatches} mismatches; own fighter exact {own_exact}; opponent in view {seen}, visible state exact {whole_exact}");
     assert_eq!(games, 8);
     assert!(ticks > 1500);
-    // The fixture was recorded by the official simulator of engine 0.23.0 (protocol 0.7). Engine
-    // 0.24.0 takes a pad that restocks under a fighter even if it steps off that tick; in these
-    // games that happens twice (tick 21 of one game, tick 236 of another), so the tracker,
-    // simulating 0.24.0, expects a pickup the old simulator did not make. Re-record the
-    // fixture with tools/gauntlet.ts against engine 0.24.0 and this goes back to 0.
-    assert!(mismatches <= 2, "an observation went unexplained with the opponent in view ({mismatches}; 2 are the old simulator's pickup rule)");
+    // Recorded with engine 0.24.0 (protocol 0.8). Six times in these games a fighter ends the tick
+    // off the pad it took: crossed by a dash or a push, or restocked under it as it stepped away.
+    assert_eq!(mismatches, 0, "an observation went unexplained with the opponent in view");
     assert_eq!(own_exact, ticks, "the tracker's own fighter must always equal the truth");
     assert_eq!(whole_exact, seen, "with the opponent in view, everything visible must equal the truth");
 }

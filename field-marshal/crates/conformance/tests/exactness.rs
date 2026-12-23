@@ -1,9 +1,11 @@
 //! `cargo test` proof that the port matches the official engine.
 //!
-//! * `official_engine_fixture` always runs: 60 ladder games played by the official engine
-//!   0.24.0 (20 per map, Dec 3-4 2026), checked hash by hash. The 0.23.0 fuzz fixture
-//!   (tools/fuzz-oracle.mjs: random and malformed turns, varied rules) was retired with the
-//!   0.24.0 pickup rules; regenerate it against engine 0.24.0 to get that coverage back.
+//! * `ladder_games_fixture` always runs: 60 ladder games played by the official engine
+//!   0.24.0 (20 per map, Dec 3-4 2026), checked hash by hash.
+//! * `fuzz_games_fixture` always runs: 60 games of the same engine with random legal and
+//!   malformed turns, random maps and varied rules (tools/fuzz-oracle.mjs --games 60 --seed 99).
+//! * `simulator_plays_our_engine` always runs: the official simulator in sim/, which referees
+//!   our bots' practice games, must be of the engine version this port reproduces.
 //! * `ladder_replay_corpus` runs when replays are on disk (the corpus is not in git):
 //!   every tick hash of every ladder replay must match. Set VICTRIS_REPLAYS to point
 //!   somewhere other than <repo>/replays/corpus.
@@ -28,29 +30,41 @@ fn check(label: &str, text: &str) -> (usize, usize) {
     }
 }
 
-#[test]
-fn official_engine_fixture() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/official-engine-024-60-ladder-games.jsonl.gz");
-    let text = gunzip(&path);
-    let mut games = Vec::new();
-    let mut start = None;
+/// Checks a fixture that holds 60 replays back to back; returns the number of hashes checked.
+fn check_fixture(name: &str) -> usize {
+    let text = gunzip(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(name));
+    let mut starts = Vec::new();
     let mut pos = 0;
     for line in text.split_inclusive('\n') {
         if line.starts_with("{\"type\":\"header\"") {
-            if let Some(s) = start {
-                games.push(&text[s..pos]);
-            }
-            start = Some(pos);
+            starts.push(pos);
         }
         pos += line.len();
     }
-    games.push(&text[start.unwrap()..]);
-    assert_eq!(games.len(), 60);
-    let mut hashes = 0;
-    for (i, g) in games.iter().enumerate() {
-        hashes += check(&format!("fixture game {i}"), g).1;
-    }
+    assert_eq!(starts.len(), 60);
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+    starts.iter().zip(ends).enumerate().map(|(i, (&a, b))| check(&format!("{name} game {i}"), &text[a..b]).1).sum()
+}
+
+#[test]
+fn ladder_games_fixture() {
+    let hashes = check_fixture("official-engine-024-60-ladder-games.jsonl.gz");
     assert!(hashes > 10000, "only {hashes} hashes checked");
+}
+
+#[test]
+fn fuzz_games_fixture() {
+    let hashes = check_fixture("official-engine-024-60-fuzz-games.jsonl.gz");
+    assert!(hashes > 5000, "only {hashes} hashes checked");
+}
+
+#[test]
+fn simulator_plays_our_engine() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sim/arena-sim.mjs");
+    let sim = std::fs::read_to_string(&path).unwrap();
+    let want = format!("var ENGINE_VERSION = \"{}\";", victris_engine::ENGINE_VERSION);
+    let line = sim.lines().find(|l| l.starts_with("var ENGINE_VERSION")).expect("the simulator names its engine version");
+    assert_eq!(line, want, "sim/arena-sim.mjs is of another engine: take it from the npm package victris-arena-sim");
 }
 
 #[test]
