@@ -221,6 +221,31 @@ fn several_maps(early: bool) {
     in_time(took, 35);
 }
 
+/// Where a batch with few positions costs as much as a good one (`Chip::good`) the lines wait for others as long as any batch is out and more can go down: far fewer
+/// batches bring the same number of lines, and all of them are counted once.
+#[test]
+fn batches_wait_until_they_are_full_enough() {
+    let (map, how) = ("columns-21", FlowHow { most: 512, ..FlowHow::with_room(200_000) });
+    let (net, e) = (net(map), Engine::shipped(map));
+    let s = e.new_match(4);
+    let mut batches = Vec::new();
+    for good in [0, 100] {
+        let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 3);
+        chip.good = good;
+        let mut f = Flow::new(chip, &how);
+        f.plant(0, &s, &PvConfig::default()).unwrap();
+        // (a young tree has no room for so many lines at once)
+        f.run(5_000, None, 3, None).unwrap();
+        let was = (f.batches, f.worked);
+        assert_eq!(f.run(20_000, None, 3, None).unwrap(), 20_000);
+        assert_eq!((f.visits(), f.told().2), (25_000, 0));
+        let many = f.batches - was.0;
+        println!("{good}: {many} batches of {:.0} positions", (f.worked - was.1) as f64 / many as f64);
+        batches.push(many);
+    }
+    assert!((batches[1] as f64) < 0.8 * batches[0] as f64, "{batches:?}");
+}
+
 #[test]
 fn the_ways_to_a_position_share_it() {
     // whole games' worth of searches in a store so small that it is moved together again and again

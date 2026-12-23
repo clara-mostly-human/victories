@@ -101,7 +101,7 @@ fn main() {
         let mut why = [0f64; 4];
         let (mut late, mut fewest) = (0f64, u32::MAX);
         q.flow.chip.engine_did();
-        let mut nine = [0f64; 3];
+        let mut nine = [0f64; 4];
         let mut stood = [0f64; 2];
         // times that the waves' store was moved together in the moves and in the waits, and the longest of either in ms; moves that ended without it
         let (mut moved, mut moving, mut rested) = ([0; 2], [0f64; 2], 0);

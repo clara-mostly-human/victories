@@ -134,7 +134,7 @@ fn check(side: bool, models: Option<&std::path::Path>) {
                 s = e.new_match(looked as i64);
             }
         }
-        let (spared, [runs, boards, _]) = (f.chip.spared(), f.chip.engine_did());
+        let (spared, [runs, boards, ..]) = (f.chip.spared(), f.chip.engine_did());
         assert!(models.is_none() || (runs > 0.0 && boards > 10_000.0), "{}: the Neural Engine read {boards} boards in {runs} runs", maps[m]);
         println!("{}: {:.0}% of the boards were known to the network", maps[m], 100.0 * spared);
         assert!(spared > 0.02, "{}: next to no board skipped the network", maps[m]);

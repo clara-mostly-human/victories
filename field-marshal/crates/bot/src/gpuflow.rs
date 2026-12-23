@@ -22,7 +22,7 @@ use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost
 use victris_gpusearch::turns::{Sharing, Turns};
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
-use victris_gpusearch::Tables;
+use victris_gpusearch::{rank, Tables};
 
 /// Stores to open for a folder, one for each search whose tree is to be kept from tick to tick. The
 /// live bot plays one match at a time and needs one; the arena, with both seats in one process, two.
@@ -101,6 +101,8 @@ pub struct Ways {
     pub pull: f32,
     /// today's search alone, without waves: the Neural Engine runs its network (`flow::open_beside`), from the first search on like `nodes`
     pub engine: bool,
+    /// how far the search and the Neural Engine's two threads leave the fast cores to the machine's other bots
+    pub spare: rank::Leaves,
     /// `Flow::weighing`
     pub weigh: u32,
     /// how it holds back for the machine's other bots; None: not at all
@@ -307,6 +309,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             slow.early = ways.engine;
             Box::new(slow)
         } else if nine || ways.engine && ways.waves == 0 {
+            rank::spare_helpers(ways.spare);
             open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
         } else {
             open(parts, &how, BATCH, ways.side, &SILENT)?
@@ -345,6 +348,8 @@ pub struct Seat {
     /// how much hangs on the move, for `Ways::sharing`
     pub weight: u16,
     sharing: Option<Sharing>,
+    /// `Ways::spare`
+    spare: rank::Leaves,
 }
 
 /// What a search found at its root.
@@ -403,7 +408,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
                 Err(TryLockError::WouldBlock) => continue,
             };
             if kept == Some(store.stamp) {
-                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, sharing: None }, ways);
+                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, sharing: None, spare: 0 }, ways);
             }
             // (of two free ones the tree that was left alone the longest goes)
             if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
@@ -417,13 +422,14 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
             std::thread::sleep(Duration::from_micros(50));
         }
     }
-    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, sharing: None }, ways)
+    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, sharing: None, spare: 0 }, ways)
 }
 
 /// After a silence the store is of use again once the GPU has ended all it was given, and empty then.
 fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
     seat.sharing = ways.sharing;
+    seat.spare = ways.spare;
     seat.kept &= !seat.store.tree.lost();
     seat.store.tree.like(ways).then_some(seat)
 }
@@ -439,6 +445,7 @@ impl Seat {
     /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
     /// before the first new one. With `Nothing` the search without the setting is next.
     pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
+        let _spare = rank::spare(self.spare);
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
@@ -496,6 +503,7 @@ impl Seat {
         if !self.kept {
             return None;
         }
+        let _spare = rank::spare(self.spare);
         let tree = &mut self.store.tree;
         tree.sharing(self.sharing.map(|s| Sharing { weight: None, ..s }));
         let was = tree.did();

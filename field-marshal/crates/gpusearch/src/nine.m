@@ -33,17 +33,22 @@
     dispatch_semaphore_t some;
     _Atomic unsigned round;                       // what was asked for before the last `gm_nine_drop` is not done any more
     _Atomic int broken;
-    _Atomic uint64_t runs, boards, ns;            // for measuring: predictions, boards, the time in Core ML
+    _Atomic uint64_t runs, boards, ns, cpu;       // for measuring: predictions, boards, the time in Core ML, and how long the threads were on a processor
 }
 @end
 @implementation Nine
 @end
 enum { NINE_FREE, NINE_SENT, NINE_DONE };
+// how much the threads that begin from now on leave to the machine's other bots (`rank.rs`)
+static _Atomic uint32_t nine_spare;
+void gm_nine_spare(uint32_t leaves) { atomic_store(&nine_spare, leaves); }
 
 static void* nine_serve(void* p) {
     Nine* a = (__bridge Nine*)p;
     pthread_setname_np("neural engine");
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    const uint32_t leaves = atomic_load(&nine_spare);
+    pthread_set_qos_class_self_np(leaves == 0 ? QOS_CLASS_USER_INTERACTIVE : leaves == 1 ? QOS_CLASS_UTILITY : QOS_CLASS_BACKGROUND, 0);
+    uint64_t was = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     for (;;) @autoreleasepool {
         dispatch_semaphore_wait(a->some, DISPATCH_TIME_FOREVER);
         pthread_mutex_lock(&a->lock);
@@ -74,6 +79,9 @@ static void* nine_serve(void* p) {
         }
         atomic_store(&a->state[place], NINE_DONE);
         if (next) next.signaledValue = value;
+        uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        atomic_fetch_add(&a->cpu, cpu - was);
+        was = cpu;
     }
 }
 static CVPixelBufferRef nine_plane(int w, int h) {
@@ -275,10 +283,11 @@ int gm_nine_drop(void* q) {
     }
     return 0;
 }
-// For measuring, since the last call: predictions, boards in them, and the seconds in Core ML for them all.
+// For measuring, since the last call: predictions, boards in them, the seconds in Core ML for them all, and those that its threads were on a processor.
 void gm_nine_did(void* q, double* t) {
     Nine* a = (__bridge Nine*)q;
     t[0] = (double)atomic_exchange(&a->runs, 0);
     t[1] = (double)atomic_exchange(&a->boards, 0);
     t[2] = (double)atomic_exchange(&a->ns, 0) * 1e-9;
+    t[3] = (double)atomic_exchange(&a->cpu, 0) * 1e-9;
 }

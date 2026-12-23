@@ -57,6 +57,8 @@ const SPLIT: usize = 4;
 const HALF: usize = 2;
 /// Boards that a model of the Neural Engine takes at a time, and how many of its places a batch may fill.
 const VIEWS: usize = crate::wave::PLACE_VIEWS as usize;
+/// How full a run is meant to be: how many boards of a batch the network has to read is only known once the GPU has looked them up.
+const FULL: f64 = 0.92;
 const EACH: usize = 4;
 /// Views a tile of the second and third layer (`net.metal`).
 pub(crate) const TILE: u32 = 16;
@@ -258,6 +260,8 @@ pub struct Metal {
     broke: bool,
     /// views the network was spared, and all of them, since `spared` was last asked
     spared: (u64, u64),
+    /// boards of a position that the network read lately
+    each: f64,
     /// when the last batch came back
     last: Instant,
     /// whether batches are free of each other, and handed over only when they are wanted: else the Neural Engine can have no part in them
@@ -294,7 +298,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, max_acts: how.max_acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, early: false, late: Vec::new(), silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, max_acts: how.max_acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), each: 1.0, maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, early: false, late: Vec::new(), silent: None };
         // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
         let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
         m.apart = side && ahead <= 0;
@@ -462,6 +466,10 @@ impl Chip for Metal {
     fn batch(&self) -> usize {
         self.size
     }
+    fn good(&self) -> usize {
+        // (the Neural Engine reads `VIEWS` boards or none: a run with a few takes as long, and as much of a core)
+        if self.split { (FULL * VIEWS as f64 / self.each.max(0.1)) as usize } else { 0 }
+    }
     fn clear(&mut self) {
         let max_acts = self.max_acts;
         let m = &mut self.maps[self.now];
@@ -516,6 +524,7 @@ impl Chip for Metal {
                 let f = self.maps[self.now].fresh[slot];
                 self.spared.0 += f.had as u64;
                 self.spared.1 += (f.new + f.had) as u64;
+                if self.asked[slot] > 0 { self.each += 0.1 * (f.new as f64 / self.asked[slot] as f64 - self.each); }
                 Ok(true)
             }
         }
@@ -603,8 +612,8 @@ impl Chip for Metal {
     fn spent(&mut self) -> f64 {
         unsafe { gm_spent(self.maps[self.now].g.0, &mut 0) }
     }
-    fn engine_did(&mut self) -> [f64; 3] {
-        let mut t = [0.0; 3];
+    fn engine_did(&mut self) -> [f64; 4] {
+        let mut t = [0.0; 4];
         if !self.nine.is_null() { unsafe { gm_nine_did(self.nine, t.as_mut_ptr()) }; }
         t
     }

@@ -36,3 +36,14 @@ pub fn pass(seconds: f64) {
         None => std::thread::sleep(Duration::from_secs_f64(seconds)),
     }
 }
+
+/// Seconds that this thread has been on a processor: less than the time that went by where others took the core.
+pub fn cpu() -> f64 {
+    #[repr(C)]
+    struct Time { whole: i64, nano: i64 }
+    extern "C" { fn clock_gettime(which: i32, t: *mut Time) -> i32; }
+    let mut t = Time { whole: 0, nano: 0 };
+    // (`CLOCK_THREAD_CPUTIME_ID`)
+    unsafe { clock_gettime(if cfg!(target_os = "macos") { 16 } else { 3 }, &mut t) };
+    t.whole as f64 + t.nano as f64 * 1e-9
+}

@@ -18,6 +18,7 @@ pub mod flow;
 pub mod game;
 pub mod joint;
 pub mod notes;
+pub mod rank;
 #[cfg(gpusearch)]
 pub mod gpu;
 #[cfg(gpusearch)]

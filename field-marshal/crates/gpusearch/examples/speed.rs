@@ -17,6 +17,7 @@
 //! say who is on the clock (`turns`); a way with `s1` holds back for the others by it, and `p` is how much hangs on its moves (0).
 //! GPUSEARCH_MODELS=FOLDER: the Neural Engine runs the network (`flow::open_beside`), by its models of the same networks. With GPUSEARCH_BUSY
 //! it says too how much of the move the Neural Engine was at work, with how many boards a run. (Two runs at once count twice.)
+//! GPUSEARCH_SPARE=1 or 2: the search and those two threads leave the fast cores to others, as `rank` has it; h1 or h2: only the two threads.
 //! GPUSEARCH_NOTES=FILE: when each batch was handed over, on the GPU and in the Neural Engine, in a move in the middle of each map and way (`notes`).
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
@@ -28,7 +29,7 @@ use victris_engine::Engine;
 use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::game::{game, padded};
 use victris_gpusearch::turns::{Sharing, Turns};
-use victris_gpusearch::{notes, Tables};
+use victris_gpusearch::{clock, notes, rank, Tables};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +64,9 @@ fn main() {
     let t0 = Instant::now();
     let parts: Vec<_> = (0..3).map(|m| (&large.as_ref().unwrap_or(&nets)[m], Tables::new(&engines[m], true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let spare = std::env::var("GPUSEARCH_SPARE").unwrap_or_default();
+    let leaves: rank::Leaves = spare.trim_start_matches('h').parse().unwrap_or(0);
+    rank::spare_helpers(leaves);
     let opened = match std::env::var_os("GPUSEARCH_MODELS") {
         Some(models) => open_beside(parts.clone(), &how, size, models.as_ref(), &NEVER),
         None => open(parts.clone(), &how, size, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER),
@@ -104,6 +108,7 @@ fn main() {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
+    let _spare = rank::spare(if spare.starts_with('h') { 0 } else { leaves });
     // (a second and a half to spare: a move ends up to some milliseconds late, and the GPU's store is emptied for the next way)
     let long = (think + wait) * ticks + Duration::from_millis(1500);
     for (i, (m, e, (name, ahead, set))) in engines.iter().enumerate().flat_map(|(m, e)| ways.iter().map(move |w| (m, e, w))).enumerate() {
@@ -135,7 +140,9 @@ fn main() {
         f.chip.spared();
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
         let mut sum = [0f64; 9];
-        let (mut late, mut moved, mut at_work, mut fewest, mut held, mut read) = (0f64, (0, 0f64), 0f64, u32::MAX, 0f64, [0f64; 3]);
+        let (mut late, mut moved, mut at_work, mut fewest, mut held, mut read) = (0f64, (0, 0f64), 0f64, u32::MAX, 0f64, [0f64; 4]);
+        // (seconds a move that this thread was on a processor)
+        let mut ran = 0.0;
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
@@ -159,7 +166,9 @@ fn main() {
             f.sharing = sharing(Some(set[7] as u16));
             let file = notes.as_ref().filter(|_| t as u32 == ticks / 2);
             if file.is_some() { notes::begin(); }
+            let on = clock::cpu();
             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
+            ran += (clock::cpu() - on) / ticks as f64;
             if let Some(file) = file { println!("{}, {name}: {} notes", maps[m], notes::write(file)); }
             if let Some(t) = turns {
                 t.off();
@@ -193,13 +202,13 @@ fn main() {
         }
         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
         println!(
-            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least) on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of their boards known to the network with n, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
-            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * f.chip.spared(), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least) on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of their boards known to the network with n, {:.2} walks a line, the core waits {:.0}% and is on a processor for {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * f.chip.spared(), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, 100.0 * ran / think.as_secs_f64(), sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
         if busy {
             println!("{}, {name}: the GPU at work {:.0}% of the move; held back for others with {:.0}% of its batches", maps[m], 100.0 * at_work / think.as_secs_f64(), 100.0 * held / sum[4].max(1.0));
             if read[0] > 0.0 {
-                println!("{}, {name}: the Neural Engine at work {:.0}% of the move, {:.0} runs of {:.0} boards, {:.3} ms each", maps[m], 100.0 * read[2] / think.as_secs_f64(), read[0], read[1] / read[0], 1e3 * read[2] / read[0]);
+                println!("{}, {name}: the Neural Engine at work {:.0}% of the move, {:.0} runs of {:.0} boards, {:.3} ms each; its own threads were on a processor for {:.0}% of the move", maps[m], 100.0 * read[2] / think.as_secs_f64(), read[0], read[1] / read[0], 1e3 * read[2] / read[0], 100.0 * read[3] / think.as_secs_f64());
             }
         }
         f.moved = (0, 0.0);

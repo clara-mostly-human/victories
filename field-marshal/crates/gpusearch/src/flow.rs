@@ -189,6 +189,10 @@ pub trait Chip {
     fn aims(&mut self) -> &mut GAims;
     /// most positions of a batch
     fn batch(&self) -> usize;
+    /// Positions that a batch had better have, or twice as many and so on: one with fewer costs as much. 0: any number is as good.
+    fn good(&self) -> usize {
+        0
+    }
     /// A new first position has been packed: every list of turns is forgotten, and the tables count
     /// as they are now.
     fn clear(&mut self);
@@ -241,10 +245,10 @@ pub trait Chip {
     fn at(&mut self, _ms: f64) -> Option<f64> {
         None
     }
-    /// For measuring: what the Neural Engine did since the last call, if it runs the network (`open_beside`): runs, boards in them, and
-    /// the seconds they took.
-    fn engine_did(&mut self) -> [f64; 3] {
-        [0.0; 3]
+    /// For measuring: what the Neural Engine did since the last call, if it runs the network (`open_beside`): runs, boards in them, the
+    /// seconds they took, and those that its threads were on a processor.
+    fn engine_did(&mut self) -> [f64; 4] {
+        [0.0; 4]
     }
 }
 
@@ -266,6 +270,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn batch(&self) -> usize {
         (**self).batch()
+    }
+    fn good(&self) -> usize {
+        (**self).good()
     }
     fn clear(&mut self) {
         (**self).clear()
@@ -315,7 +322,7 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn spent(&mut self) -> f64 {
         (**self).spent()
     }
-    fn engine_did(&mut self) -> [f64; 3] {
+    fn engine_did(&mut self) -> [f64; 4] {
         (**self).engine_did()
     }
 }
@@ -547,7 +554,8 @@ impl<C: Chip> Flow<C> {
 
     fn hand_over(&mut self) -> bool {
         let (from, slot) = (notes::now(), self.next);
-        let most = self.chip.batch();
+        let (most, good) = (self.chip.batch(), self.chip.good());
+        let most = if good == 0 { most } else { most.min((unsafe { gs_flow_wants(self.f) } as usize / good).max(1) * good) };
         let n = unsafe { gs_flow_batch(self.f, self.chip.asks(slot).as_mut_ptr(), most as u32) } as usize;
         if n == 0 {
             return false;
@@ -850,7 +858,9 @@ impl<C: Chip> Flow<C> {
                 }
                 continue;
             }
-            if self.may(ahead) && unsafe { gs_flow_wants(self.f) } > 0 {
+            // (the rest of a small batch comes while others are out, or it goes when no line can go down any more)
+            let wants = unsafe { gs_flow_wants(self.f) } as usize;
+            if wants > 0 && self.may(ahead) && (self.out.is_empty() || wants >= self.chip.good()) {
                 if self.least > 0.0 {
                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(clock::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
@@ -1143,6 +1153,8 @@ pub struct Slow<'a> {
     many: [usize; SLOTS],
     /// for tests: the network's numbers are off by up to this much, other ones each time, as those of another GPU or of the Neural Engine are
     pub off: f32,
+    /// for tests: `Chip::good`
+    pub good: usize,
     /// for tests: while it is set no batch is ever done
     pub silent: Option<&'a std::sync::atomic::AtomicBool>,
     even: f32,
@@ -1169,7 +1181,7 @@ impl<'a> Slow<'a> {
         let (n, views) = (how.max_nodes as usize, 2 * size);
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
-            maps, now: 0, aim: GAims::default(), lag, takes: None, ms: 0.0, due: Default::default(), asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], off: 0.0, silent: None, even: how.even, size,
+            maps, now: 0, aim: GAims::default(), lag, takes: None, ms: 0.0, due: Default::default(), asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], off: 0.0, good: 0, silent: None, even: how.even, size,
             nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); (how.max_acts + how.own) as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts), max_acts: how.max_acts,
             asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
             idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT * SLOTS], x: Inputs::default(), p: Pass::default(),
@@ -1192,6 +1204,9 @@ impl Chip for Slow<'_> {
     }
     fn batch(&self) -> usize {
         self.size
+    }
+    fn good(&self) -> usize {
+        self.good
     }
     fn clear(&mut self) {
         self.n_acts = parts(self.max_acts);
