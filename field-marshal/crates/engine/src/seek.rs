@@ -9,15 +9,13 @@
 //!   shot or a dash and push from out of sight can hardly surprise us.
 //!
 //! The answer is a nudge: what each move gives up of the best goal, in hp ([`Unseen::nudge`]). The dangers are counted apart
-//! (`Unseen::risk`). Where a hidden turn is counted in full, with what every position is worth from there on, the pads count whatever
-//! the plan, and only what is left of it is the nudge ([`Unseen::counted`]).
+//! (`Unseen::risk`).
 
 use crate::crossing::{HEAL, POWER};
 use crate::geom::chebyshev;
 use crate::map::PadKind;
 use crate::movemap::GOS;
 use crate::step::zone_radius_at;
-use crate::stillworth::Worth;
 use crate::unseen::Unseen;
 
 /// What a goal a turn further away is worth.
@@ -241,49 +239,6 @@ impl Unseen<'_> {
                 [goal, met]
             })
         })))
-    }
-
-    /// What each of our moves is worth in hp, all counted once: the position after it over where they can be then (`worth`, which has the zone wide,
-    /// no pads, and as many blind shots as songbird fires on average), their blind shots as far as we know them in place of that average, the
-    /// best round of the pads, the zone, and as a nudge finding them or looking out, by the plan. None: we are slowed or stunned.
-    pub fn counted(&self, worth: &Worth) -> Option<[Option<f32>; GOS]> {
-        self.parts(worth).map(|all| all.map(|p| p.map(|p| p.iter().sum())))
-    }
-
-    /// `counted` by part: the position, their blind shots, the pads, the zone, the nudge.
-    pub fn parts(&self, worth: &Worth) -> Option<[Option<[f32; 5]>; GOS]> {
-        let (t, me) = (self.t, self.me?);
-        let (m, e) = (t.m, t.e);
-        let (settled, risk, map) = (self.settled(worth)?, self.risk_hp()?, self.pads_and_zone()?);
-        let plan = self.reasons()?.plan();
-        let (looks, found) = if plan == Plan::Track { (Vec::new(), self.found()) } else { (self.lookouts(), Vec::new()) };
-        let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
-        let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
-        let far: Vec<i32> = m.tiles.iter().map(|a| chebyshev(m.tile(*a), e.map.center)).collect();
-        let open = |a: usize, k: usize| k < 64 && far[a] <= radius[k];
-        let at = m.tile_at(me.0);
-        Some(std::array::from_fn(|g| {
-            let then = (m.alone(at, g), m.may(at, me.1, g)?);
-            let turns = |a: usize| 1 + t.facts.turns_to(then, m.tile(m.tiles[a]));
-            let fade = |k: usize| fades.get(k).copied().unwrap_or(0.0);
-            let nudge = (0..t.n).filter(|_| plan == Plan::Track).map(|a| (a, turns(a))).filter(|x| open(x.0, x.1)).map(|(a, k)| FIND * fade(k) * found[k.min(DEEP) - 1][a][0]);
-            let look = looks.iter().enumerate().map(|(a, hp)| (hp, a, turns(a))).filter(|x| open(x.1, x.2)).map(|(hp, _, k)| hp * fade(k));
-            let [round, outside] = map[g]?;
-            Some([settled[g]?, -risk[g]?, round, -outside, nudge.chain(look).fold(0.0, f32::max)])
-        }))
-    }
-
-    /// By our move, what the best round of the pads is worth to us from there, and what the closing zone takes from us at the least from there on, in hp.
-    /// None: we can't make it.
-    pub fn pads_and_zone(&self) -> Option<[Option<[f32; 2]>; GOS]> {
-        let (t, me) = (self.t, self.nearly()?);
-        let (m, pads) = (t.m, self.pad_goals());
-        let at = m.tile_at(me.0);
-        Some(std::array::from_fn(|g| {
-            let then = (m.alone(at, g), m.may(at, me.1, g)?);
-            let round = pads.rounds(0, |p| 1 + t.facts.turns_to(then, m.tile(m.tiles[pads.list[p].place])));
-            Some([round, t.zone_from(self.tick, m.place(then.0), then.1)])
-        }))
     }
 
     /// The race to each pad as the picture has it: the turns we need to have it from where we stand, how likely the other needs less and as many, each going straight

@@ -484,22 +484,12 @@ pub struct Playbook {
     pub unseen_worth: f64,
     /// (`crate::dark`) With one of those two: how much going after the other or exploring counts beside the risk. 0: off.
     pub unseen_seek: f64,
-    /// (`crate::dark`) With one of those two: a file with what every position is worth from there on (`stillworth`). "": off.
-    pub unseen_still: String,
     /// (`crate::dark`) A folder with the setups lists (MAP-12hp.pack, MAP-5hp.pack): on turns out of the other's sight a move is changed where another one
-    /// leaves the other at least a hp less of these setups. Works alone, whatever the others are. "": off.
+    /// leaves the other at least a hp less of these setups. "": off.
     pub unseen_open: String,
     /// (`crate::dark`) With `unseen_open`: the ways are priced with what they bring too, the pads, finding the other or looking out by the plan (`seek`), and
     /// meeting it with the better dash.
     pub unseen_goals: bool,
-    /// (`crate::dark`) The same folder, for turns in sight: a step of the search's own is changed where another one is `SEEN_OPEN` hp less open to the setups on
-    /// those lists and gives nothing up. A switch of its own. "": off.
-    pub seen_open: String,
-    /// (`crate::dark`) The same folder: in sight, a setup of those lists that is on for us is played, by the shares it was solved with, whatever the search says.
-    /// For an opponent that takes what we leave open, as songbird does. "": off.
-    pub take_open: String,
-    /// (`crate::dark`) With one of the first two: a blind shot at the best aim from this chance of a sure hit on. 0: off.
-    pub unseen_fire: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
     /// A setup that is on and best for the plan is started with its own turn when it wins at least this many hp more than
@@ -956,12 +946,8 @@ impl Default for Playbook {
             unseen_near: 0.0,
             unseen_worth: 0.01,
             unseen_seek: 0.0,
-            unseen_still: String::new(),
             unseen_open: String::new(),
             unseen_goals: false,
-            seen_open: String::new(),
-            take_open: String::new(),
-            unseen_fire: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
             plan_terms: Vec::new(),
@@ -1439,26 +1425,14 @@ impl Playbook {
         if let Some(x) = v.get("unseen_near").and_then(Value::as_f64) {
             p.unseen_near = x.clamp(0.0, 1.0);
         }
-        if let Some(x) = v.get("unseen_still").and_then(Value::as_str) {
-            p.unseen_still = x.to_string();
+        if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
+            p.unseen_seek = x.clamp(0.0, 4.0);
         }
         if let Some(x) = v.get("unseen_open").and_then(Value::as_str) {
             p.unseen_open = x.to_string();
         }
         if let Some(x) = v.get("unseen_goals").and_then(Value::as_bool) {
             p.unseen_goals = x;
-        }
-        if let Some(x) = v.get("take_open").and_then(Value::as_str) {
-            p.take_open = x.to_string();
-        }
-        if let Some(x) = v.get("seen_open").and_then(Value::as_str) {
-            p.seen_open = x.to_string();
-        }
-        if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
-            p.unseen_seek = x.clamp(0.0, 4.0);
-        }
-        if let Some(x) = v.get("unseen_fire").and_then(Value::as_f64) {
-            p.unseen_fire = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);
@@ -4259,13 +4233,6 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
         turn = start;
     }
     crate::strategy::trace(t, pb, s, &turn, &root[me]);
-    if let Some(i) = crate::dark::seen_closed(t, pb, s, &root[me], &turn) {
-        (turn, q) = (root[me][i].0, root[me][i].2);
-    }
-    if let Some(start) = crate::dark::taken(t, pb, s, PvDice::new(t.seed, s.tick, pb, me, 0x3c91_57e2_b08d_64a7).next()) {
-        q = root[me].iter().find(|a| a.0 == start && a.1 > 0).map_or(q, |a| a.2);
-        turn = start;
-    }
     if pb.sure_push > 0 {
         if let Some(push) = victris_engine::searcher::sure_push(&t.engine, s, me, &turn, pb.sure_push, pb.sure_push_dash) {
             // (worth what the search made of it, where it looked at it at all)
@@ -4442,8 +4409,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         PV_GUESS_LAST.with(|l| l.set(Some(GuessSeen { on_truth: on, off_by: chebyshev(places[0].0.pos, real), guesses: places.len() as u32, possible: open, truth_possible: inside })));
     }
     // (what their shots from out of sight cost each of our moves)
-    let blind_shots = crate::dark::shots(t, pb, s);
-    let dark = crate::dark::risks(t, pb, blind_shots.as_ref());
+    let dark = crate::dark::risks(t, pb);
+    // (beside the search, for the choice after it)
+    let ahead = crate::dark::ahead(t, pb, s);
     let begun = started.elapsed().as_millis() as u64;
     let mut pooled: Vec<(RawTurn, f32, f32)> = Vec::new();
     let mut earned: Vec<(RawTurn, f32)> = Vec::new();
@@ -4666,11 +4634,10 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, &crate::dark::in_the_air(t, s), pb.unseen_near as f32, pb.unseen_worth as f32)) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
-    if let Some(i) = crate::dark::closed(t, pb, s, &pooled, &turn) {
+    // (the search ends about when the move's time does: what isn't there a few ms later is left out)
+    let until = (pb.tree_iters == 0).then(|| started + std::time::Duration::from_millis(deadline + 5));
+    if let Some(i) = ahead.and_then(|a| crate::dark::closed(t, pb, s, &pooled, &turn, Some((a, until)))) {
         (turn, q) = (pooled[i].0, pooled[i].2);
-    }
-    if let Some(shot) = blind_shots.as_ref().and_then(|b| b.fired(turn, mine.pos, pb.unseen_fire as f32)) {
-        turn = shot;
     }
     if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), false, &pooled) {
         (turn, q) = (pooled[i].0, pooled[i].2);
