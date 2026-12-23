@@ -97,5 +97,27 @@ Always read the check: in this form what both get jumps where two moves are wort
 each gets by itself, but the difference has to be right (a few dozen off, 0.1 hp at most). `--pads` first lets the table without
 pads run one tick by its own rule and stops if it doesn't stay as it is.
 
+Read a finished table from both sides and take the mean (`--even`; G = (G(a,b) + L(b,a)) / 2, L the same way): one side plays its best
+move and the other by habit, so by itself it has us too far ahead. Read so it fits real games within 0 to 2 hp.
+
+### What else hangs on a table
+
+```
+onepass .. --fit RATES-fit.f32 --weapons RATES-weapons.f32 --rounds 50 --hot push TABLE PREFIX   # what it changes that a push (gun, frost) still waits
+onepass .. --counted TABLE OUT.json --even                 # what each weapon's wait adds, counted from the real games against the table
+onepass .. --zone 260 [--lean K] [--pushes A,B,C,D] --settled TABLE --late 434 --out PREFIX [--check T,..]   # back from tick 600 with the closing ring
+onepass .. --habits-out PREFIX                             # how both really move and use their weapons, as tables of bytes
+onepass .. --table TABLE --even --moves TURNS.jsonl OUT [--with PREFIX] [--count FILE]   # what it says of every move of listed turns
+onepass .. --views PREFIX --even                           # how far ahead the tables have us against what came, by who is powered
+zonecount DIR [--them NAME] [--map MAP]                    # what the ring takes in recorded games, by stage
+frostcount OUT.json NAME=DIR[:BOT|:!BOT] .. [--map MAP]    # how often a ready frost is thrown, and what came of it
+```
+
+`--counted` takes every position with both free, unpowered and at 60 hp or more: what came in 12 ticks and what the table says of the
+place then, less what it says now, is what the waits of the six weapons add now less what they add then. It solves for all of them at once and
+levels each to nothing over how long it really waits. The push changes of `--hot` pick better moves on played-out turns, those for gun
+and frost don't; the counted frost shifts the level of a place by up to 6 hp (their dash gone, the frost ready) and hardly which move is picked.
+Up to tick 433 a settled table with the exact cost of the ring is as good as the pass with the ring, so only the ticks from 434 on have files.
+
 Memory: 0.4 GB beside the far part's file for a live search; the search of all positions (`whole`, `settle`) needs its seven
 tables of 44 MB besides.
