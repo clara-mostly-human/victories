@@ -1,7 +1,7 @@
 //! Turns out of the other's sight: the risk of each of our moves (`victris_engine::unseen`) in the search's choice.
 //!
 //! Playbook, all off by default, on the maps in `ODDS`:
-//! - `unseen_open`: a folder with the setups lists of the map (`setuppack`: MAP-12hp.pack, MAP-5hp.pack), a switch of its own. The search chooses as without
+//! - `unseen_open`: a folder with the setups lists of the map (`setuppack`: MAP-12hp.pack, MAP-5hp.pack, with FOLDER@MARK MAP-5hp-MARK.pack), a switch of its own. The search chooses as without
 //!   it; only where another move's cheapest way on costs `OPEN` hp less, in setups on that list it leaves the other over where that can be then,
 //!   shots from out of sight, frost and the zone, and it is the better one with all else we know of it, that one is played (`closed`). On 120 songbird games our hidden moves left it 35 hp of such setups a game, it takes
 //!   nearly all it sees (22 hp lost for one of 19), and 1.02 hp was really open for each hp said, over all 204,000 moves there were
@@ -82,8 +82,9 @@ fn setups(map: &str) -> Option<&'static OnceLock<Vec<Pack>>> {
 pub fn settle(pb: &Playbook, e: &Engine) {
     let folder = [&pb.unseen_open, &pb.seen_open, &pb.take_open].into_iter().find(|f| !f.is_empty());
     if let (Some(slot), Some(folder)) = (setups(&e.map.name), folder) {
+        let (folder, mark) = folder.split_once('@').map_or((folder.as_str(), String::new()), |(f, m)| (f, format!("-{m}")));
         let name = format!("{folder}/{}", e.map.name.split('-').next().unwrap_or(""));
-        slot.get_or_init(|| ["-12hp.pack", "-5hp.pack"].map(|end| {
+        slot.get_or_init(|| ["-12hp.pack".to_string(), format!("-5hp{mark}.pack")].map(|end| {
             let file = format!("{name}{end}");
             std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).unwrap_or_else(|x| panic!("{file}: {x}"))
         }).into());
@@ -260,10 +261,11 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
     let ways = ways(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>(), pb.unseen_goals)?;
     let all: f32 = turns.iter().map(|x| x.1).sum();
     let worth: Vec<Option<(f32, f32)>> = most.iter().zip(ways).map(|(i, way)| {
-        let way = way?.all;
+        let way = way?;
         // (hardly looked at: its result counts as no better than that of the one we had)
         let found = if turns[*i].1 < KNOWN * all { turns[*i].2.min(turns[most[0]].2) } else { turns[*i].2 };
-        Some((way, SEARCH * found - way))
+        // (a pad is no reason to leave the search's move, only one to stay with it: going for the pads by itself the rule played 20 moves a game otherwise, not 9)
+        Some((way.all + if pb.unseen_goals { 0.0 } else { way.brings }, SEARCH * found - way.all))
     }).collect();
     // (a turn nearer to a goal is worth less than a hp: following the plan through moves this much better won 1.8 hp in 20 ticks a hidden stretch)
     less_open(&worth, if pb.unseen_goals { COUNTS } else { OPEN }).map(|k| most[k])

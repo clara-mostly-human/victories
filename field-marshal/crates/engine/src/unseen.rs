@@ -116,7 +116,7 @@ pub struct Tables<'a> {
     /// by tile, what is seen from there, by place
     pub sees: Vec<Vec<bool>>,
     /// by pad, tile and wait: the turns to it
-    turns: Vec<Vec<u8>>,
+    pub(crate) turns: Vec<Vec<u8>>,
     aims: Aims,
     /// how much a fighter that waits on a tile sees, and from how many tiles out of its sight one with everything ready can
     /// come and shoot so that it is hit whatever it does, or dash beside it and push it into a wall

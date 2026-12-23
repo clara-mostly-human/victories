@@ -1,7 +1,7 @@
 //! padtally NAME DIR..: the pads taken in the arena's replays of DIR, a game, by the fighter NAME and by its opponent: power pads and hp healed, each pad's first taking and all its
 //! later ones apart, and the difference with its 95% range over the games. With --each, first a line for every time a pad fills: game, tick, 1 for a power pad, 0 the first time,
-//! steps to it for NAME and for the other 15, 10, 5 and 0 ticks before, hp of both when it filled, 1 if they saw each other then, who took it (0 NAME, 1 the other, 2 nobody) and how
-//! many ticks after.
+//! steps to it for NAME and for the other 15, 10, 5 and 0 ticks before, hp of both when it filled, 1 if they saw each other then, who took it (0 NAME, 1 the other, 2 nobody), how
+//! many ticks after, and hp of NAME less the other's when it was taken and 25, 50 and 80 ticks later.
 
 use victris_engine::map::PadKind;
 use victris_engine::observe::can_see;
@@ -25,12 +25,13 @@ fn main() {
         // (each pad's last filling: its line so far and the tick, till it is taken)
         let mut full: Vec<Option<(String, i32)>> = vec![None; e.map.pads.len()];
         let steps: Vec<Vec<u16>> = e.map.pads.iter().map(|p| dist_map(e, p.pos)).collect();
-        let mut trail = Vec::new();
+        let (mut trail, mut ahead, mut rows) = (Vec::new(), Vec::new(), Vec::new());
         for t in &r.ticks {
             if s.result.is_some() {
                 break;
             }
             trail.push([s.fighters[me].pos, s.fighters[1 - me].pos]);
+            ahead.push(s.fighters[me].hp - s.fighters[1 - me].hp);
             let hp = [s.fighters[0].hp, s.fighters[1].hp];
             e.step_events(&mut s, &t.turns, &mut events);
             for ev in &events {
@@ -44,7 +45,7 @@ fn main() {
                 }
                 let Event::Pickup { fighter, pad, kind, .. } = ev else { continue };
                 if let Some((line, tick)) = full[*pad as usize - 1].take().filter(|_| each) {
-                    println!("{line}\t{}\t{}", (*fighter as usize - 1 != me) as u8, s.tick - tick);
+                    rows.push((format!("{line}\t{}\t{}", (*fighter as usize - 1 != me) as u8, s.tick - tick), ahead.len() - 1));
                 }
                 let (i, later) = (*fighter as usize - 1, std::mem::replace(&mut taken[*pad as usize - 1], true) as usize);
                 let (row, worth) = match kind {
@@ -53,6 +54,11 @@ fn main() {
                 };
                 g[row][(i != me) as usize] += worth;
             }
+        }
+        ahead.push(s.fighters[me].hp - s.fighters[1 - me].hp);
+        for (line, at) in rows {
+            let then: Vec<String> = [0, 25, 50, 80].iter().map(|k| ahead[(at + k).min(ahead.len() - 1)].to_string()).collect();
+            println!("{line}\t{}", then.join("\t"));
         }
         for (line, _) in full.into_iter().flatten().filter(|_| each) {
             println!("{line}\t2\t999");

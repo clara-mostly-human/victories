@@ -35,6 +35,11 @@ const LEVEL: i32 = 5;
 const SOON: i32 = 5;
 /// From this radius of the zone on (looked at 20 ticks ahead) the end of the game is coming.
 const END: i32 = 4;
+/// How likely the other goes for a pad it can have first, a power pad and a health pad: on 200 games it took the power pad in as many of a hundred as the picture had it nearer
+/// (44: 63, 56: 71, 78: 85), a health pad in 0.4 of them (44: 19, 77: 33, 98: 35). Moving it by its habits instead had a fifth of that (`bin/padrace`).
+const GOES: [f32; 2] = [1.0, 0.4];
+/// The turns ahead for which pads count.
+const TURNS: usize = 64;
 /// The ticks ahead for which it is worked out where they can be.
 const DEEP: usize = 12;
 
@@ -45,6 +50,39 @@ pub(crate) struct Pad {
     pub full: usize,
     pub brings: Vec<f32>,
     pub worth: Vec<f32>,
+}
+
+/// The pads worth going to, and what the best round of those left is worth from each on: one after the other, each when it is full. By the pads had (bits), the pad we are on
+/// and the turn we are there.
+pub(crate) struct Pads {
+    pub list: Vec<Pad>,
+    after: Vec<f32>,
+}
+
+impl Pads {
+    /// `apart`: turns from one of them to another.
+    fn new(list: Vec<Pad>, apart: impl Fn(usize, usize) -> usize) -> Self {
+        let n = list.len();
+        let far: Vec<usize> = (0..n * n).map(|x| apart(x / n, x % n)).collect();
+        let mut pads = Pads { after: vec![0.0; (n << n) * TURNS], list };
+        for had in (0..1usize << n).rev() {
+            for p in (0..n).filter(|p| had >> p & 1 != 0) {
+                for k in 0..TURNS {
+                    pads.after[(had * n + p) * TURNS + k] = pads.rounds(had, |q| k + far[p * n + q]);
+                }
+            }
+        }
+        pads
+    }
+
+    /// What the best round of those we haven't had is worth, `turns` from where we stand to each of them.
+    pub fn rounds(&self, had: usize, turns: impl Fn(usize) -> usize) -> f32 {
+        let n = self.list.len();
+        self.list.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, pad)| {
+            let k = turns(p).max(pad.full);
+            if k < TURNS { pad.worth[k] + self.after[((had | 1 << p) * n + p) * TURNS + k] } else { 0.0 }
+        }).fold(0.0, f32::max)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,23 +194,6 @@ impl Unseen<'_> {
         sum
     }
 
-    /// What the best round of the pads left is worth from pad `at` on, there in turn `k`: one after the other, each when it is full.
-    pub(crate) fn round(&self, pads: &[Pad], had: u32, at: usize, k: usize) -> f32 {
-        let (t, from) = (self.t, self.t.m.tiles[pads[at].place]);
-        pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, pad)| {
-            let k = (k + t.facts.turns_to((from, 0), t.m.tile(t.m.tiles[pad.place]))).max(pad.full);
-            pad.worth.get(k).map_or(0.0, |worth| worth + self.round(pads, had | 1 << p, p, k))
-        }).fold(0.0, f32::max)
-    }
-
-    /// What the best round of the pads is worth, `turns` from where we stand to each place.
-    pub(crate) fn rounds(&self, pads: &[Pad], had: u32, turns: impl Fn(usize) -> usize) -> f32 {
-        pads.iter().enumerate().filter(|p| had >> p.0 & 1 == 0).map(|(p, pad)| {
-            let k = turns(pad.place).max(pad.full);
-            pad.worth.get(k).map_or(0.0, |worth| worth + self.round(pads, had | 1 << p, p, k))
-        }).fold(0.0, f32::max)
-    }
-
     /// Track or explore, and what each of our moves gives up of the best goal that is left after the best of them, in hp; and with it of the
     /// next time in each other's sight, by whose dash waits then. None: we are slowed or stunned.
     pub fn nudge(&self) -> Option<(Plan, [Option<f32>; GOS])> {
@@ -193,7 +214,7 @@ impl Unseen<'_> {
         let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
         let far: Vec<i32> = m.tiles.iter().map(|a| chebyshev(m.tile(*a), e.map.center)).collect();
         let at = m.tile_at(me.0);
-        let pads = if plan == Plan::Track { Vec::new() } else { self.pad_goals() };
+        let pads = if plan == Plan::Track { Pads::new(Vec::new(), |_, _| 0) } else { self.pad_goals() };
         Some((plan, std::array::from_fn(|g| {
             let (to, wait) = (m.alone(at, g), m.may(at, me.1, g)?);
             let after = &m.waits[wait];
@@ -213,7 +234,7 @@ impl Unseen<'_> {
                 [(goal - met).max(0.0), met]
             } else {
                 let looks = looks.iter().enumerate().map(|(a, hp)| (a, hp, turns(a))).filter(|x| open(x.0, x.2)).map(|(_, hp, k)| hp * fade(k));
-                let goal = looks.fold(self.rounds(&pads, 0, turns), f32::max);
+                let goal = looks.fold(pads.rounds(0, |p| turns(pads.list[p].place)), f32::max);
                 [goal, met]
             })
         })))
@@ -257,35 +278,57 @@ impl Unseen<'_> {
         let at = m.tile_at(me.0);
         Some(std::array::from_fn(|g| {
             let then = (m.alone(at, g), m.may(at, me.1, g)?);
-            let round = self.rounds(&pads, 0, |a| 1 + t.facts.turns_to(then, m.tile(m.tiles[a])));
+            let round = pads.rounds(0, |p| 1 + t.facts.turns_to(then, m.tile(m.tiles[pads.list[p].place])));
             Some([round, t.zone_from(self.tick, m.place(then.0), then.1)])
         }))
     }
 
+    /// The race to each pad as the picture has it: the turns we need to have it from where we stand, how likely the other needs less and as many, each going straight
+    /// there, and how likely it is still there for us as `pad_goals` has it. (For checks: `bin/padrace`.)
+    pub fn races(&self) -> Option<Vec<[f32; 4]>> {
+        let (t, me) = (self.t, self.nearly()?);
+        let goals = self.pad_goals();
+        Some(t.e.map.pads.iter().enumerate().map(|(p, pad)| {
+            let full = self.pads[p].max(0) as usize;
+            let ours = t.facts.turns_to((t.m.tile_at(me.0), me.1), pad.pos).max(full);
+            let (mut less, mut same) = (0.0, 0.0);
+            for (x, odds) in self.them.0.iter().enumerate().filter(|x| *x.1 > 0.0) {
+                match (t.turns[p][x] as usize).max(full).cmp(&ours) {
+                    std::cmp::Ordering::Less => less += odds,
+                    std::cmp::Ordering::Equal => same += odds,
+                    _ => {}
+                }
+            }
+            let place = t.m.place(t.m.tile_at(pad.pos));
+            let left = goals.list.iter().find(|g| g.place == place).and_then(|g| Some(g.brings.get(ours)? / g.brings[0])).map_or(-1.0, |x| x / FADE.powi(ours as i32));
+            [ours as f32, less, same, left]
+        }).collect())
+    }
+
     /// The pads worth going to.
-    pub(crate) fn pad_goals(&self) -> Vec<Pad> {
+    pub(crate) fn pad_goals(&self) -> Pads {
         let t = self.t;
         let all: Vec<(usize, usize, f32)> = t.e.map.pads.iter().enumerate().map(|(p, d)| (t.m.place(t.m.tile_at(d.pos)), self.pads[p].max(1) as usize, self.pad_worth(p))).collect();
-        // (each of the places they can be takes the first pad it comes to)
-        let mut there = self.them.clone();
-        let odds = self.their_odds();
-        let mut taken = vec![vec![0.0f32]; all.len()];
-        for k in 1..=DEEP {
-            there = t.step(&there, &odds);
-            for (taken, (place, full, _)) in taken.iter_mut().zip(&all) {
-                let row = &mut there.0[place * t.w..][..t.w];
-                let on = if *full <= k { row.iter_mut().map(std::mem::take).sum() } else { 0.0 };
-                taken.push(taken[k - 1] + on);
+        let list: Vec<Pad> = all.into_iter().enumerate().filter(|p| p.1 .2 > 0.0).map(|(p, (place, full, hp))| {
+            // (how likely they need so many turns to have it, straight there from where they can be)
+            let mut need = [0.0f32; TURNS];
+            for (turns, odds) in t.turns[p].iter().zip(&self.them.0).filter(|x| *x.1 > 0.0) {
+                need[(*turns as usize).max(full).min(TURNS - 1)] += odds;
             }
-        }
-        all.into_iter().zip(taken).filter(|p| p.0 .2 > 0.0).map(|((place, full, hp), taken)| {
-            // (from the last turn worked out on as fast as till then)
-            let left = |k: usize| if k <= DEEP { 1.0 - taken[k] } else { (1.0 - taken[DEEP]).max(0.0).powf(k as f32 / DEEP as f32) };
-            let brings: Vec<f32> = (0..64).map(|k| hp * FADE.powi(k) * left(k as usize).clamp(0.0, 1.0)).collect();
+            let goes = GOES[(t.e.map.pads[p].kind == PadKind::Health) as usize];
+            let mut before = 0.0;
+            // (as many turns as we: as often they as we)
+            let left = need.map(|n| {
+                before += n;
+                1.0 - goes * (before - 0.5 * n).min(1.0)
+            });
+            let brings: Vec<f32> = (0..TURNS).map(|k| hp * FADE.powi(k as i32) * left[k]).collect();
             // (the way in takes about as much as the way out)
             let zone = |k: usize| 2.0 * t.zone_from(self.tick + k as i32, place, t.near(1, 12, false));
             Pad { place, full, worth: brings.iter().enumerate().map(|(k, hp)| (hp - zone(k)).max(0.0)).collect(), brings }
-        }).collect()
+        }).collect();
+        let places: Vec<usize> = list.iter().map(|p| p.place).collect();
+        Pads::new(list, |a, b| t.facts.turns_to((t.m.tiles[places[a]], 0), t.m.tile(t.m.tiles[places[b]])))
     }
 }
 
