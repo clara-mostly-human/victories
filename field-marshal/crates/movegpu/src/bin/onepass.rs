@@ -187,6 +187,12 @@ fn main() {
         hot_test(&m, &real, &args[i + 1], &args[i + 2]);
         return;
     }
+    // --gone TABLE: only one's dash is gone: what the table says and what came, by who the other is (`gone`)
+    if let Some(i) = args.iter().position(|a| a == "--gone") {
+        let real = boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird"));
+        gone(&m, &real, &args[i + 1]);
+        return;
+    }
     // --counted TABLE OUT: what the real games say each weapon's wait adds to the table (`Counted`)
     if let Some(i) = args.iter().position(|a| a == "--counted") {
         let real = boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird"));
@@ -1789,6 +1795,7 @@ fn hot_test(m: &MoveMap, real: &[Board], table: &str, prefix: &str) {
 
 /// What a weapon that is ready, or waits so long, adds to the table (which has them as they are on average) by the real games: for what
 /// its owner takes, and for what is taken off its owner; by how long the dash of the one it is aimed at still takes and how far it is.
+static OWN_DASH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 struct Counted {
     /// [its owner takes, is taken off its owner], by `slot`
     of: [Vec<f32>; 2],
@@ -1806,7 +1813,9 @@ impl Counted {
     }
     fn slots(m: &MoveMap, t: [u16; 2], waits: [usize; 2], cool: &[[i32; 3]; 2], owner: usize) -> [usize; 3] {
         let d = chebyshev(m.tile(t[0]), m.tile(t[1]));
-        [0, 1, 2].map(|k| Self::slot(k, cool[owner][k], m.waits[waits[1 - owner]].dash as i32, d))
+        // (--own-dash: the push by its owner's own dash instead: who has neither can't get away)
+        let own = OWN_DASH.get_or_init(|| std::env::args().any(|a| a == "--own-dash"));
+        [0, 1, 2].map(|k| Self::slot(k, cool[owner][k], m.waits[waits[if *own && k == 1 { owner } else { 1 - owner }]].dash as i32, d))
     }
     /// what it adds to what the first takes, and to what the other takes
     fn at(&self, m: &MoveMap, t: [u16; 2], waits: [usize; 2], cool: &[[i32; 3]; 2]) -> [f32; 2] {
@@ -1893,6 +1902,77 @@ fn counted(m: &MoveMap, real: &[Board], table: &str, to: &str) {
     // (a cell seen in too few ticks stays with the table)
     let keep: Vec<f32> = (0..C).map(|i| if seen[i] < 200.0 { 0.0 } else { add[i] as f32 }).collect();
     std::fs::write(to, serde_json::to_string(&serde_json::json!({ "waits to": Counted::TO, "dash to": Counted::DASH, "far to": Counted::FAR, "order": "gun's waits, push's, frost's; by each the dash of the other, by each how far", "takes": keep[..Counted::N], "taken": keep[Counted::N..], "error": err.iter().map(|x| x.sqrt() as f32).collect::<Vec<f32>>(), "seen": seen })).unwrap()).unwrap();
+}
+
+/// One's dash still takes so long, the other's (the owner's) is ready: how far ahead the table has the owner, and what came: in 12 and 20 ticks,
+/// with what the table says of the place then.
+fn gone(m: &MoveMap, real: &[Board], table: &str) {
+    let mut now = table_of(m, table);
+    if std::env::args().any(|a| a == "--even") { now = even(m, &now) }
+    let (w, homes, n) = (m.n_waits(), m.homes.len(), m.tiles.len());
+    let of = |t: [u16; 2], x: [usize; 2]| { let (h, by) = m.home_of(t[0]); let v = now[((x[0] * w + x[1]) * homes + m.homes.binary_search(&h).unwrap()) * n + m.place(m.image(t[1], by))]; [get(v[0]), v[1]].map(|x| (x / PER_HP) as f64) };
+    let fewest: usize = std::env::args().skip_while(|a| a != "--fewest").nth(1).map_or(40, |x| x.parse().unwrap());
+    // the most the table ever has one ahead whose dash is ready and who may step
+    for (name, f) in [("the other's dash 7 and more", (&|x: usize| m.waits[x].dash >= 7 && m.waits[x].held == 0) as &dyn Fn(usize) -> bool), ("the other held", &|x| m.waits[x].held > 0)] {
+        for far in 1..=7 {
+            let mut v: Vec<f64> = m.tiles.iter().flat_map(|a| m.tiles.iter().filter(move |b| chebyshev(m.tile(*a), m.tile(**b)) == far).map(move |b| [*a, *b])).flat_map(|t| (0..w).filter(|x| f(*x)).map(move |x| (t, x))).map(|(t, x)| { let y = of(t, [x, 0]); y[1] - y[0] }).collect();
+            if v.is_empty() { continue }
+            v.sort_by(f64::total_cmp);
+            println!("{name}, {far} tiles: ahead by {:.1} in the middle case, {:.1} in 1 of 100, {:.1} at most", v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1]);
+        }
+    }
+    for (who, name) in [(false, "the owner isn't"), (true, "the owner is")] {
+        if std::env::args().any(|a| a == "--weapons") {
+            // the same by the weapons on top: what came more than with both dashes ready at the same distance
+            println!("{name}: in 20 ticks");
+            for (far, a) in [("1-2", 1..=2), ("3-4", 3..=4), ("5-7", 5..=7)] {
+                let mut base = [0.0; 2];
+                for (what, f) in [("both dashes ready", (&|_: &Board, d: usize| d == 0) as &dyn Fn(&Board, usize) -> bool), ("dash 7-11", &|_, d| d >= 7), ("dash 7-11, his push 7+ too", &|b, d| d >= 7 && b.cool[0][1] >= 7),
+                    ("dash 7-11, our frost ready", &|b, d| d >= 7 && b.cool[1][2] == 0), ("dash 7-11, our frost not", &|b, d| d >= 7 && b.cool[1][2] > 0), ("dash 7-11, his push 7+, our gun, push, frost ready", &|b, d| d >= 7 && b.cool[0][1] >= 7 && b.cool[1] == [0; 3])] {
+                    let v: Vec<(usize, f64, f64)> = real.iter().filter(|b| b.songbird == who && b.power == 0 && b.when.0 >= 40 && b.when.0 < 380 && b.tiles[0] != b.tiles[1] && b.hp[0].min(b.hp[1]) >= 50.0
+                        && m.waits[b.waits[1]].dash == 0 && a.contains(&chebyshev(m.tile(b.tiles[0]), m.tile(b.tiles[1]))) && f(b, m.waits[b.waits[0]].dash as usize)).filter_map(|b| {
+                        let t = b.soon[5]?;
+                        let g = 0.98f64.powi(b.ticks[5] as i32);
+                        let x = of(b.tiles, b.waits);
+                        let y = match t.at { None => [0.0; 2], Some((t, _)) if t[0] == t[1] => return None, Some((t, w)) => of(t, w) };
+                        Some((b.game, x[1] - x[0] - g * (y[1] - y[0]), (t.took[1] - t.took[0]) as f64))
+                    }).collect();
+                    if v.len() < fewest { continue }
+                    let k = v.len() as f64;
+                    let c = [v.iter().map(|x| x.1).sum::<f64>() / k, v.iter().map(|x| x.2).sum::<f64>() / k];
+                    let mut by: std::collections::HashMap<usize, f64> = Default::default();
+                    for x in &v { *by.entry(x.0).or_default() += x.2 - c[1] }
+                    let err = by.values().map(|s| s * s).sum::<f64>().sqrt() / k;
+                    if what == "both dashes ready" { base = c }
+                    println!("  {far} tiles, {what}: {} of {} games; table {:+.1}, came {:+.1} (+-{err:.1}); more than with both ready: table {:+.1}, came {:+.1}", v.len(), by.len(), c[0], c[1], c[0] - base[0], c[1] - base[1]);
+                }
+            }
+            continue;
+        }
+        println!("{name} {}: only the other's dash is loading; how far ahead the table has the owner: now, after 20 ticks (0.98 a tick); by it so much should come, what came: the owner takes, loses, less", std::env::args().skip_while(|a| a != "--them").nth(1).unwrap_or("songbird".into()));
+        for (far, a) in [("1-2", 1..=2), ("3-4", 3..=4), ("5-7", 5..=7), ("1-7", 1..=7)] {
+            for (dash, d) in [("ready", 0..=0), ("1-3", 1..=3), ("4-6", 4..=6), ("7-9", 7..=9), ("10-11", 10..=11), ("7-11", 7..=11)] {
+                for (z, ticks) in [(4, 12), (5, 20)] {
+                    // (`b`: the first is the one whose dash is gone, the other the owner)
+                    let v: Vec<(usize, [f64; 6])> = real.iter().filter(|b| b.songbird == who && b.power == 0 && b.when.0 >= 40 && b.when.0 < 380 && b.tiles[0] != b.tiles[1] && b.hp[0].min(b.hp[1]) >= 50.0
+                        && m.waits[b.waits[1]].dash == 0 && d.contains(&(m.waits[b.waits[0]].dash as i32)) && a.contains(&chebyshev(m.tile(b.tiles[0]), m.tile(b.tiles[1])))).filter_map(|b| {
+                        let t = b.soon[z]?;
+                        let g = 0.98f64.powi(b.ticks[z] as i32);
+                        let x = of(b.tiles, b.waits);
+                        let y = match t.at { None => [0.0; 2], Some((t, _)) if t[0] == t[1] => return None, Some((t, w)) => of(t, w) };
+                        Some((b.game, [x[1] - x[0], g * (y[1] - y[0]), t.took[1] as f64, t.took[0] as f64, x[1] - g * y[1], x[0] - g * y[0]]))
+                    }).collect();
+                    if v.len() < fewest { continue }
+                    let k = v.len() as f64;
+                    let c: [f64; 6] = std::array::from_fn(|i| v.iter().map(|x| x.1[i]).sum::<f64>() / k);
+                    let mut by: std::collections::HashMap<usize, [f64; 2]> = Default::default();
+                    for x in &v { let s = by.entry(x.0).or_default(); s[0] += x.1[2] - x.1[3] - c[2] + c[3]; s[1] += x.1[4] - x.1[5] - x.1[2] + x.1[3] - (c[4] - c[5] - c[2] + c[3]) }
+                    let err = [0, 1].map(|i| by.values().map(|s| s[i] * s[i]).sum::<f64>().sqrt() / k);
+                    println!("  {far} tiles, dash {dash:>5}, {ticks} ticks: {:5} of {:4} games; {:+5.1}, {:+5.1}; should {:4.1} {:4.1} {:+5.1}; came {:4.1} {:4.1} {:+5.1} (+-{:.1}); too much {:+.1} (+-{:.1})", v.len(), by.len(), c[0], c[1], c[4], c[5], c[4] - c[5], c[2], c[3], c[2] - c[3], err[0], c[4] - c[5] - c[2] + c[3], err[1]);
+                }
+            }
+        }
+    }
 }
 
 fn dashes(m: &MoveMap, table: &[u8], real: &[Board], ready: i32) {
@@ -2549,18 +2629,22 @@ fn zone<'a>(e: &Engine, m: &MoveMap, pack: &Pack, g: &mut MoveGpu, odds: &Habits
     })).collect();
     // how often a push is used right beside the other, by what the ring costs it on top when it lands (from tick 240 on)
     for (who, name) in ["songbird", "its opponents"].iter().enumerate() {
-        let mut by = [[0usize; 2]; 5];
-        for b in real.iter().filter(|b| b.songbird == (who == 1) && b.when.0 >= 240 && b.when.0 < last && b.cool[0][1] == 0) {
+        // (and the same over all ticks beside the other, the push ready or not: how many pushes a tick there really are)
+        let (mut by, mut any) = ([[0usize; 2]; 5], [0usize; 5]);
+        for b in real.iter().filter(|b| b.songbird == (who == 1) && b.when.0 >= 240 && b.when.0 < last) {
             let (p, q) = (m.place(b.tiles[0]), m.place(b.tiles[1]));
             if let Some(x) = pushed.iter().find(|x| x.0 == p && x.1 == q) {
                 let toll = Ring::toll(e, m, b.when.0);
                 let cost = |p: usize| 0.98 * (toll[p] + ring.costs[b.when.0 + 1][p * w + b.waits[1]]);
                 let k = match cost(x.2) - cost(q) { c if c <= 0.01 => 0, c if c < 4.0 => 1, c if c < 8.0 => 2, c if c < 16.0 => 3, _ => 4 };
+                any[k] += 1;
+                if b.cool[0][1] > 0 { continue }
                 by[k][0] += 1;
                 by[k][1] += (b.fired == 2) as usize;
             }
         }
         println!("{name}, push ready and beside the other, by what the ring adds (nothing, under 4, 8, 16 hp, more): {}", by.map(|x| format!("{} of {} ({:.3})", x[1], x[0], x[1] as f64 / x[0].max(1) as f64)).join(", "));
+        println!("{name}, beside the other, push ready or not: {}", (0..5).map(|k| format!("{} of {} ({:.3})", by[k][1], any[k], by[k][1] as f64 / any[k].max(1) as f64)).collect::<Vec<_>>().join(", "));
     }
     let mut ms = g.pass_begin(0).unwrap();
     let t0 = Instant::now();
@@ -2569,6 +2653,17 @@ fn zone<'a>(e: &Engine, m: &MoveMap, pack: &Pack, g: &mut MoveGpu, odds: &Habits
     // (--late FROM --out PREFIX: the end of the game in a small form, see `put_late`)
     let first: usize = word("--late").map_or(usize::MAX, |x| x.parse().unwrap());
     let mut late: Vec<(usize, Vec<u16>)> = Vec::new();
+    // (--near R: the places at most so far from the middle; --keep T,T,..: only these ticks, --best N: which N would be the best, by a share of all)
+    let wide = near(m, e, word("--near").map_or(NEAR, |x| x.parse().unwrap()));
+    let keep: Option<Vec<usize>> = word("--keep").map(|x| x.split(',').map(|x| x.parse().unwrap()).collect());
+    let best_of: Option<usize> = word("--best").map(|x| x.parse().unwrap());
+    // (--real: the real places from there on, by who is outside of the ring: what each lost to the end, what the tables say)
+    let hold = args.iter().any(|a| a == "--real");
+    let mut held: Vec<(usize, usize, usize, [f64; 6], [Option<[f64; 3]>; 2])> = Vec::new();
+    let mut then_: std::collections::HashMap<(usize, usize, usize), [f64; 2]> = Default::default();
+    // (by who is outside: over 12 ticks what the ring took from it, by the cheapest way, what it lost in all, what it took from the other, what the tables have too much)
+    let mut outs: std::collections::HashMap<(bool, usize), Vec<(usize, [f64; 6])>> = Default::default();
+    let where_: std::collections::HashMap<(usize, usize, usize), (u16, usize)> = if hold { real.iter().map(|b| ((b.game, b.when.0, b.when.1), (b.tiles[1], b.waits[1]))).collect() } else { Default::default() };
     let check: Vec<usize> = word("--check").map_or(Vec::new(), |x| x.split(',').map(|x| x.parse().unwrap()).collect());
     for tick in (from..last).rev() {
         if radius(tick) != r {
@@ -2624,8 +2719,44 @@ fn zone<'a>(e: &Engine, m: &MoveMap, pack: &Pack, g: &mut MoveGpu, odds: &Habits
             g.pushed(&pushed, &|to: usize, at: usize, x: usize| { let c = cost(to, x) - cost(at, x); often(c) * c.max(0.0) });
         }
         means.push(later(g.both()[0], &usual));
-        if tick >= first {
-            late.push((tick, small(m, g.both()[0], &near(m, e, NEAR))));
+        if tick >= first && tick <= LAST && keep.as_ref().is_none_or(|k| k.contains(&tick)) {
+            let mut all = small(m, g.both()[0], &wide);
+            // (--steps N: so many steps to a hp, for a file that packs well)
+            if let Some(s) = word("--steps").map(|x| PER_HP / x.parse::<f32>().unwrap()) { all.iter_mut().for_each(|x| *x = ((*x as f32 / s).round() * s).min(65535.0 - 65535.0 % s) as u16) }
+            late.push((tick, if best_of.is_some() { all.into_iter().step_by(17).collect() } else { all }));
+        }
+        if hold {
+            let now = g.both()[0];
+            for b in real.iter().filter(|b| b.power == 0 && b.when.0 == tick && b.tiles[0] != b.tiles[1]) {
+                let read = |now: &[[f32; 2]], cost: &dyn Fn(usize, usize) -> f32| {
+                    let (x, y) = (now[place(b.tiles[0], b.tiles[1], b.waits[0], b.waits[1])], now[place(b.tiles[1], b.tiles[0], b.waits[1], b.waits[0])]);
+                    [(get(x[0]) + y[1]) / 2.0 / PER_HP + cost(m.place(b.tiles[1]), b.waits[1]), (x[1] + get(y[0])) / 2.0 / PER_HP + cost(m.place(b.tiles[0]), b.waits[0])].map(|x| x as f64)
+                };
+                let a = read(now, &|_, _| 0.0);
+                let s = settled.as_deref().map_or([0.0; 2], |t| read(t, &|p, x| ring.costs[tick][p * w + x]));
+                let out = b.tiles.map(|t| (chebyshev(m.tile(t), e.map.center) - r).max(0) as usize);
+                then_.insert((b.game, b.when.0, b.when.1), [a[0] - a[1], s[0] - s[1]]);
+                // (what each table has too much on our side: now, less what came in 12 and 20 ticks and what it says then)
+                let off = [4, 5].map(|z| {
+                    let t = b.soon[z]?;
+                    let g = 0.98f64.powi(b.ticks[z] as i32);
+                    let later = match t.at { None => [0.0; 2], Some(_) => *then_.get(&(b.game, b.when.0 + b.ticks[z] as usize, b.when.1))? };
+                    let came = (t.took[0] - t.took[1]) as f64;
+                    Some([came, a[0] - a[1] - came - g * later[0], s[0] - s[1] - came - g * later[1]])
+                });
+                if out[0] == 0 && out[1] > 0 {
+                    // (a tick that is missing: as the one before it, at most 4 of them, the last one there)
+                    let mut path: Vec<Option<&(u16, usize)>> = (1..=12).map(|k| where_.get(&(b.game, tick + k, b.when.1))).collect();
+                    if path[11].is_some() && path.iter().filter(|x| x.is_none()).count() <= 4 { for k in 0..12 { if path[k].is_none() { path[k] = if k == 0 { where_.get(&(b.game, tick, b.when.1)) } else { path[k - 1] } } } }
+                    if let (true, Some(o), Some(z)) = (path.iter().all(|x| x.is_some()), off[0], b.soon[4]) {
+                        let paid: f64 = path.iter().enumerate().map(|(k, x)| 0.98f64.powi(k as i32 + 1) * Ring::toll(e, m, tick + k)[m.place(x.unwrap().0)] as f64).sum();
+                        let end = path[11].unwrap();
+                        let least = (ring.costs[tick][m.place(b.tiles[1]) * w + b.waits[1]] - 0.98f32.powi(12) * ring.costs[tick + 12][m.place(end.0) * w + end.1]) as f64;
+                        outs.entry((b.songbird, if out[1] == 1 { 1 } else { 2 })).or_default().push((b.game, [paid, least, z.took[0] as f64, z.took[1] as f64, o[1], o[2]]));
+                    }
+                }
+                held.push((b.game, out[0], out[1], [b.dealt[0] as f64, b.dealt[1] as f64, a[0], a[1], s[0], s[1]], off));
+            }
         }
         if at.contains(&tick) || tick == from {
             println!("  tick {tick}: at real places of this ring {:.2} and {:.2}; the zone takes {:.2} there by the cheapest way", means.last().unwrap()[0] / PER_HP, means.last().unwrap()[1] / PER_HP, 0.0);
@@ -2635,9 +2766,45 @@ fn zone<'a>(e: &Engine, m: &MoveMap, pack: &Pack, g: &mut MoveGpu, odds: &Habits
         }
     }
     println!("{} ticks: {ms:.0} ms on the GPU, {:.1?} in all", last - from, t0.elapsed());
-    if !late.is_empty() {
+    if hold {
+        for who in [true, false] { for far in [1, 2] {
+            let Some(v) = outs.get(&(who, far)) else { continue };
+            let n = v.len() as f64;
+            let c: [f64; 6] = std::array::from_fn(|k| v.iter().map(|x| x.1[k]).sum::<f64>() / n);
+            let err: [f64; 6] = std::array::from_fn(|k| { let mut by: std::collections::HashMap<usize, f64> = Default::default(); for x in v { *by.entry(x.0).or_default() += x.1[k] - c[k] } by.values().map(|s| s * s).sum::<f64>().sqrt() / n });
+            println!("{} outside by {}, the other inside: {} places; in 12 ticks the ring took {:.1} (+-{:.1}), {:.1} more than it had to; it lost {:.1} (+-{:.1}) in all, the other {:.1} (+-{:.1}); the table has it too far behind by {:.1} (+-{:.1}), the settled one by {:.1} (+-{:.1})",
+                if who { "songbird" } else { "its opponent" }, if far == 1 { "1" } else { "2 and more" }, v.len(), c[0], err[0], c[0] - c[1], c[2], err[2], c[3], err[3], c[4], err[4], c[5], err[5]);
+        } }
+        println!("real places from tick {from} on, by how far each is outside of the ring: how many, games; to the end the other loses, the first loses, less: really | by this table | by the settled one and the cheapest way in");
+        for (us, a) in [("inside", 0..=0), ("1", 1..=1), ("2-3", 2..=3), ("4 and more", 4..=99usize)] {
+            for (them, b) in [("inside", 0..=0), ("1", 1..=1), ("2-3", 2..=3), ("4 and more", 4..=99usize)] {
+                let v: Vec<_> = held.iter().filter(|x| a.contains(&x.1) && b.contains(&x.2)).collect();
+                if v.len() < 30 { continue }
+                let n = v.len() as f64;
+                let c: [f64; 6] = std::array::from_fn(|k| v.iter().map(|x| x.3[k]).sum::<f64>() / n);
+                let mut by: std::collections::HashMap<usize, [f64; 3]> = Default::default();
+                let d = |x: &[f64; 6], k: usize| x[2 * k] - x[2 * k + 1];
+                for x in &v { let s = by.entry(x.0).or_default(); (0..3).for_each(|k| s[k] += d(&x.3, k) - d(&c, k)); }
+                let err = by.values().map(|s| s[0] * s[0]).sum::<f64>().sqrt() / n;
+                let along = |k: usize| { let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0); for x in &v { let (p, q) = (d(&x.3, k) - d(&c, k), d(&x.3, 0) - d(&c, 0)); xy += p * q; xx += p * p; yy += q * q } xy / (xx * yy).sqrt().max(1e-9) };
+                for (z, ticks) in [(0, 12), (1, 20)] {
+                    let u: Vec<(usize, [f64; 3])> = v.iter().filter_map(|x| Some((x.0, x.4[z]?))).collect();
+                    let n = u.len().max(1) as f64;
+                    let c: [f64; 3] = std::array::from_fn(|k| u.iter().map(|x| x.1[k]).sum::<f64>() / n);
+                    let err: [f64; 3] = std::array::from_fn(|k| { let mut by: std::collections::HashMap<usize, f64> = Default::default(); for x in &u { *by.entry(x.0).or_default() += x.1[k] - c[k] } by.values().map(|s| s * s).sum::<f64>().sqrt() / n });
+                    let root: [f64; 2] = [1, 2].map(|k: usize| (u.iter().map(|x| x.1[k].powi(2)).sum::<f64>() / n).sqrt());
+                    println!("      {ticks} ticks ({}): came {:+.1} (+-{:.1}); has us too far ahead by {:+.1} (+-{:.1}), the settled one by {:+.1} (+-{:.1}); root of the mean square {:.1} and {:.1}", u.len(), c[0], err[0], c[1], err[1], c[2], err[2], root[0], root[1]);
+                }
+                println!("  we {us}, they {them}: {} of {} games; {:.1} {:.1} {:+.1} (+-{err:.1}) | {:.1} {:.1} {:+.1}, goes along {:.2} | {:.1} {:.1} {:+.1}, goes along {:.2}", v.len(), by.len(), c[0], c[1], c[0] - c[1], c[2], c[3], c[2] - c[3], along(1), c[4], c[5], c[4] - c[5], along(2));
+            }
+        }
+    }
+    if let Some(many) = best_of {
         late.reverse();
-        put_late(e, m, &late, &radius, word("--out"));
+        best_ticks(&late, many);
+    } else if !late.is_empty() {
+        late.reverse();
+        put_late(e, m, &late, &radius, word("--out"), &wide, keep.is_some());
     }
     if let Some(i) = args.iter().position(|a| a == "--moves") {
         std::fs::write(&args[i + 2], said.join("\n") + "\n").unwrap();
@@ -2668,7 +2835,7 @@ const LAST: usize = 550;
 
 /// The end of the game: of the tables of every tick those of some ticks, close together before the ring closes, one file and what is
 /// in it. Between two of them a straight line; how far off it is, is said.
-fn put_late(e: &Engine, m: &MoveMap, late: &[(usize, Vec<u16>)], radius: &(impl Fn(usize) -> i32 + Sync), out: Option<&str>) {
+fn put_late(e: &Engine, m: &MoveMap, late: &[(usize, Vec<u16>)], radius: &(impl Fn(usize) -> i32 + Sync), out: Option<&str>, tiles: &[u16], every: bool) {
     // (the last ones of all: next to no game gets there)
     let late = &late[..late.iter().position(|x| x.0 > LAST).unwrap_or(late.len())];
     let last = late.last().unwrap().0;
@@ -2677,9 +2844,8 @@ fn put_late(e: &Engine, m: &MoveMap, late: &[(usize, Vec<u16>)], radius: &(impl 
         let t = late[*k].0;
         let next = (t..=last).find(|x| radius(*x) < radius(t));
         let since = t - (0..=t).rev().take_while(|x| radius(*x) == radius(t)).last().unwrap();
-        *k == 0 || t == last || since == 0 || match next.map(|x| x - t) { Some(0..=10) => true, Some(11..=20) => next.unwrap() % 4 == t % 4, Some(_) => since % 8 == 0, None => since % 16 == 8 }
+        every || *k == 0 || t == last || since == 0 || match next.map(|x| x - t) { Some(0..=10) => true, Some(11..=20) => next.unwrap() % 4 == t % 4, Some(_) => since % 8 == 0, None => since % 16 == 8 }
     }).collect();
-    let tiles = near(m, e, NEAR);
     let homes: Vec<u16> = m.homes.iter().copied().filter(|h| tiles.contains(h)).collect();
     let inside = |t: u16, tick: usize| chebyshev(m.tile(t), e.map.center) <= radius(tick);
     let w2 = m.n_waits() * m.n_waits();
@@ -2692,13 +2858,37 @@ fn put_late(e: &Engine, m: &MoveMap, late: &[(usize, Vec<u16>)], radius: &(impl 
         }).collect()
     }).concat();
     far.sort_by(f32::total_cmp);
-    let q = |q: f64| far[((far.len() - 1) as f64 * q) as usize];
+    let q = |q: f64| if far.is_empty() { 0.0 } else { far[((far.len() - 1) as f64 * q) as usize] };
     println!("the end of the game: {} of {} ticks kept, {} places, {} homes, {:.1} MB; both in the ring a straight line between them is {:.2} hp off in half the places, 9 of 10 {:.2}, 99 of 100 {:.2}, at most {:.2}: {:?}",
         kept.len(), late.len(), tiles.len(), homes.len(), kept.iter().map(|k| 2 * late[*k].1.len()).sum::<usize>() as f64 / 1e6, q(0.5), q(0.9), q(0.99), q(1.0), kept.iter().map(|k| late[*k].0).collect::<Vec<_>>());
     let Some(out) = out else { return };
     std::fs::write(format!("{out}.u16"), kept.iter().flat_map(|k| late[*k].1.iter().flat_map(|x| x.to_le_bytes())).collect::<Vec<u8>>()).unwrap();
     std::fs::write(format!("{out}.json"), serde_json::to_string(&serde_json::json!({ "map": e.map.name, "per_hp": PER_HP, "waits": m.waits.iter().map(|x| [x.step, x.dash, x.held]).collect::<Vec<_>>(), "ticks": kept.iter().map(|k| late[*k].0).collect::<Vec<_>>(),
         "homes": homes.iter().map(|t| m.tile(*t)).collect::<Vec<_>>(), "tiles": tiles.iter().map(|t| m.tile(*t)).collect::<Vec<_>>() })).unwrap()).unwrap();
+}
+
+/// Which `many` ticks to keep so that a straight line between them is the least off (in the mean of the squares, first and last kept).
+fn best_ticks(late: &[(usize, Vec<u16>)], many: usize) {
+    let n = late.len();
+    let off = |x: usize, y: usize, z: usize| -> f64 {
+        let part = (late[y].0 - late[x].0) as f32 / (late[z].0 - late[x].0) as f32;
+        late[y].1.iter().zip(&late[x].1).zip(&late[z].1).map(|((c, a), b)| (((1.0 - part) * *a as f32 + part * *b as f32 - *c as f32) / PER_HP).powi(2) as f64).sum::<f64>() / late[y].1.len() as f64
+    };
+    // (a stretch of at most 40 ticks)
+    let cost: Vec<Vec<f64>> = parallel(n, |x| vec![(x + 1..n.min(x + 41)).map(|z| (x + 1..z).map(|y| off(x, y, z)).sum::<f64>()).collect::<Vec<f64>>()]).into_iter().flatten().collect();
+    let mut best = vec![vec![(f64::MAX, 0usize); n]; many];
+    best[0][0].0 = 0.0;
+    for k in 1..many { for z in 1..n { for x in z.saturating_sub(40)..z {
+        let c = best[k - 1][x].0;
+        if c < f64::MAX && c + cost[x][z - x - 1] < best[k][z].0 { best[k][z] = (c + cost[x][z - x - 1], x) }
+    } } }
+    for k in (4..many).step_by(4).chain([many - 1]) {
+        if best[k][n - 1].0 == f64::MAX { continue }
+        let (mut at, mut v) = (n - 1, vec![late[n - 1].0]);
+        for j in (1..=k).rev() { at = best[j][at].1; v.push(late[at].0) }
+        v.reverse();
+        println!("{} ticks: {:.3} hp off in the root of the mean square over all ticks; {}", k + 1, (best[k][n - 1].0 / n as f64).sqrt(), v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+    }
 }
 
 /// What `put_late` wrote.
