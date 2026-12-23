@@ -9,11 +9,12 @@
 # in/   put here: a newer network as pillars-21-n0211.json (or .json.gz); a setting as pillars-21-NAME (pillars-21-habit.txt). It is taken within seconds.
 # out/  fetch from here and delete: gpu-pillars-21-TIME.txz, the games as `take.sh` on the training's side wants them. A name with .part is not finished.
 # run/logs/ has the program's log of every start (the newest 50). When the program ends by itself (memory, a crash) the games under way are not lost either.
-# Without a newer network it plays on with the one it has. Sizes: STORE, LIMIT (GB: it ends itself there, and when macOS is short of memory), GAMES.
+# Without a newer network it plays on with the one it has. Sizes: STORE, LIMIT (GB: it ends itself there), GAMES.
+# When macOS is short of memory it waits, ends itself if that lasts 3 seconds or gets worse, and starts again 90 seconds later.
 cd "$(dirname "$0")" || exit 1
 H=$PWD; map=${MAP:-pillars-21}; R=$H/root/$map; bin=$H/field-marshal/target/release
 gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 34359738368) / 1073741824 ))
-store=${STORE:-$(( gb >= 60 ? 12 : 5 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : 9 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 256 ))}
+store=${STORE:-$(( gb >= 60 ? 12 : 3 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : 7 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 192 ))}
 every=${EVERY:-420}   # seconds between two packages, at least
 mkdir -p in out held run/logs "$R/nets" "$R/lessons"
 now() { date -u +%H:%M:%SZ; }
@@ -69,7 +70,7 @@ main() {
             if [ -n "$p" ]; then
                 wait "$p"; code=$?; p=; say "the program ended ($code): $(grep -v '^forest' run/game.log | tail -1 | cut -c1-200)"
                 # (short of memory: others need it now)
-                wait_=$(( $(date +%s) + (code == 3 ? 600 : code == 0 ? 0 : 30) ))
+                wait_=$(( $(date +%s) + (code == 3 ? 90 : code == 0 ? 0 : 30) ))
                 rm -f run/game; continue
             fi
             # (a program that was killed leaves its copies of the store and the networks)

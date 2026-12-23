@@ -475,8 +475,9 @@ static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 static OVER: AtomicU64 = AtomicU64::new(0);
 /// and turns thought about
 static TURNS: AtomicU64 = AtomicU64::new(0);
-/// Bytes of memory that this program has now, the GPU's with it, and whether the whole machine is short of memory (macOS says so itself).
-fn memory() -> (u64, bool) {
+/// Bytes of memory that this program has now, the GPU's with it, and how short of memory the whole machine is, as macOS says it: 1 not at all, 2 a
+/// warning, 4 critical. (Elsewhere the file OWNPLAY_LEVEL may say it, for a test.)
+fn memory() -> (u64, i32) {
     #[cfg(target_os = "macos")]
     {
         extern "C" {
@@ -486,31 +487,39 @@ fn memory() -> (u64, bool) {
         // (`rusage_info_v0`: 16 bytes of a name, then numbers of 8 bytes; the eighth of them is the footprint)
         let mut u = [0u64; 64];
         let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 0, u.as_mut_ptr()) } == 0;
-        // 1: all is well, 2: a warning, 4: critical
         let (mut level, mut len) = (0i32, 4usize);
         let told = unsafe { sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), &mut level, &mut len, std::ptr::null(), 0) } == 0;
         // (what can not be read counts as too much: without a look there is no limit)
-        (if ok { u[9] } else { u64::MAX }, !told || level > 1)
+        (if ok { u[9] } else { u64::MAX }, if told { level } else { 4 })
     }
     #[cfg(not(target_os = "macos"))]
     {
         let t = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let kb = t.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
-        (kb.map_or(u64::MAX, |k| k * 1024), false)
+        (kb.map_or(u64::MAX, |k| k * 1024), std::env::var_os("OWNPLAY_LEVEL").and_then(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).unwrap_or(1))
     }
 }
-/// Ends the program as soon as it has more than `most` bytes, or the machine is short of memory: looks 20 times a second.
+/// No side thinks while this is set: the machine is short of memory.
+static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ends the program as soon as it has more than `most` bytes, or the machine is critically short of memory, or short of it for 3 seconds without a
+/// break (macOS warns for a tenth of a second now and then with half of the memory free); until then nobody thinks. Looks 20 times a second.
 fn watch_memory(most: u64) {
-    std::thread::spawn(move || loop {
-        let (has, short) = memory();
-        if has > most || short {
-            eprintln!("ENDED: {} MB in use, the limit is {} MB{}", has >> 20, most >> 20, if short { "; this machine is short of memory" } else { "" });
-            ENDING.store(3, Relaxed);
-            // (a second is enough)
-            if KEEPS.load(Relaxed) { std::thread::sleep(std::time::Duration::from_secs(15)); }
-            std::process::exit(3);
+    std::thread::spawn(move || {
+        let mut since: Option<Instant> = None;
+        loop {
+            let (has, level) = memory();
+            since = if level > 1 { since.or_else(|| Some(Instant::now())) } else { None };
+            HOLD.store(since.is_some(), Relaxed);
+            let long = since.is_some_and(|t| t.elapsed().as_secs() >= 3);
+            if has > most || level > 2 || long {
+                eprintln!("ENDED: {} MB in use, the limit is {} MB{}", has >> 20, most >> 20, if level > 1 { format!("; this machine is short of memory (level {level})") } else { String::new() });
+                ENDING.store(3, Relaxed);
+                // (a second is enough)
+                if KEEPS.load(Relaxed) { std::thread::sleep(std::time::Duration::from_secs(15)); }
+                std::process::exit(3);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     });
 }
 /// Seconds that processor cores worked for this program so far.
@@ -526,6 +535,7 @@ fn cpu_seconds() -> f64 {
 struct Ask<'a> { t: Box<Tracker>, view: View, book: &'a Playbook, oracle: Option<State>, sent: Option<RawTurn> }
 struct Thought { t: Box<Tracker>, d: Decision, root: Option<RootSeen> }
 fn think(a: Ask) -> Thought {
+    while HOLD.load(Relaxed) { std::thread::sleep(std::time::Duration::from_millis(100)); }
     if let Some(turn) = a.sent {
         pv_sent(&a.t, turn);
     }
