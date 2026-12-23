@@ -222,33 +222,8 @@ kernel void mix_groups(device uint* opens [[buffer(11)]], device Groups* groups 
 // Both sides mix: the simplex on the small table of the game, then what both mixes are sure of against every answer (after
 // `by_lane` in crates/gpu/games, branch claude/many-games).
 template <uint NA_MOST, uint NB_MOST>
-[[kernel]] void mix(device const WORTH* then [[buffer(0)]], device WORTH* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
-                device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
-                device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
-                device float* off [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]],
-                device const ushort2* many [[buffer(18)]], constant uint2* feet [[buffer(19)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
-    if (id >= groups[which.kind].n) return;
-    const uint is = open[which.from + id];
-    const Row r = row_at(is / (HOMES * PLACES), is / PLACES % HOMES, is % PLACES, next, pairs);
+static inline float2 play(thread const WORTH* a, uint m, uint n, WIDE low, WIDE top) {
     constexpr float NUDGE = 1e-5f;
-    WORTH a[NA_MOST * NB_MOST];
-    uint m = 0, n = 0;
-    uchar gbs[NB_MOST];
-    for (uint j = 0; j < NB; j++) {
-        if (theirs[r.b * GOS + go_b(j)] != WALL) gbs[n++] = go_b(j);
-    }
-    WIDE low = 32767, top = -32767;
-    for (uint i = 0; i < NA; i++) {
-        const uint ga = go_a(i);
-        if (ours[r.h * GOS + ga] == NONE) continue;
-        for (uint j = 0; j < n; j++) {
-            const WORTH v = then[r.wa[kind(ga)] + r.wb[kind(gbs[j])] + ends_at(ga, gbs[j], r.h, r.b, r.pair, ours, theirs, rows, hits)];
-            a[m * NB_MOST + j] = v;
-            low = min(low, WIDE(v));
-            top = max(top, WIDE(v));
-        }
-        m++;
-    }
     const uint w = NB_MOST + 1;
     float t[(NA_MOST + 1) * (NB_MOST + 1)];
     uchar row[NA_MOST], col[NB_MOST];   // who is in the mix: 0.. columns, 128.. rows
@@ -330,6 +305,38 @@ template <uint NA_MOST, uint NB_MOST>
     for (uint j = 0; j < n; j++) lo = min(lo, up[j]);
     lo = lo / sx + low;
     hi = hi / sy + low;
+    return float2(lo, hi);
+}
+
+template <uint NA_MOST, uint NB_MOST>
+[[kernel]] void mix(device const WORTH* then [[buffer(0)]], device WORTH* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
+                device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+                device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
+                device float* off [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]],
+                device const ushort2* many [[buffer(18)]], constant uint2* feet [[buffer(19)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
+    if (id >= groups[which.kind].n) return;
+    const uint is = open[which.from + id];
+    const Row r = row_at(is / (HOMES * PLACES), is / PLACES % HOMES, is % PLACES, next, pairs);
+    WORTH a[NA_MOST * NB_MOST];
+    uint m = 0, n = 0;
+    uchar gbs[NB_MOST];
+    for (uint j = 0; j < NB; j++) {
+        if (theirs[r.b * GOS + go_b(j)] != WALL) gbs[n++] = go_b(j);
+    }
+    WIDE low = 32767, top = -32767;
+    for (uint i = 0; i < NA; i++) {
+        const uint ga = go_a(i);
+        if (ours[r.h * GOS + ga] == NONE) continue;
+        for (uint j = 0; j < n; j++) {
+            const WORTH v = then[r.wa[kind(ga)] + r.wb[kind(gbs[j])] + ends_at(ga, gbs[j], r.h, r.b, r.pair, ours, theirs, rows, hits)];
+            a[m * NB_MOST + j] = v;
+            low = min(low, WIDE(v));
+            top = max(top, WIDE(v));
+        }
+        m++;
+    }
+    const float2 sure = play<NA_MOST, NB_MOST>(a, m, n, low, top);
+    const float lo = sure.x, hi = sure.y;
     now[r.at] = marked(later((lo + hi) * 0.5f), marks_of(r, starts, hots, many, feet));
     if (OFF) off[which.from + id] = hi - lo;
 }

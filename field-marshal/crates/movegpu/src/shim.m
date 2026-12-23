@@ -6,9 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#define NBUF 32
+#define NBUF 48
 #define NKERNELS 64
-#define NARGS 20
+#define NARGS 22
 
 typedef struct {
     uint32_t kernel;
