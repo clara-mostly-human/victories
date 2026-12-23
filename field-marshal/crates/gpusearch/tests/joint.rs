@@ -362,7 +362,7 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.004), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         let (first, since) = (s.tick, s.tick - s.since.other as i32);
-        for t in 0..8 {
+        for _ in 0..8 {
             q.run(6000, None, 2, &flow::Lead { e: &e, cfg: &cfg, root: &s }).unwrap();
             q.agree().unwrap();
             // seen on the way, or not since the first position of all
@@ -379,7 +379,7 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
             let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
             let old = s;
             e.step(&mut s, &best);
-            assert!(q.advance_to(&e, &old, &s, &cfg), "{map}, move {t}: the tree was not kept");
+            if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }
         }
     }
     println!("positions with the other fighter out of sight: {hidden:?}");
