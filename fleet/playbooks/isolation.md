@@ -235,3 +235,33 @@ The whole 440 games: 206-202-32 (50.5% +-4.5).
 - What it takes of a setup it has on us is as said on pillars too (1,500 games): 1.08 of each hp when it sees us, 0.56 when it doesn't, 0.41 with our step slowed.
 
 **Way back:** `isolation-open.json`.
+
+## One bot on a whole Mac (`air-trees.json`)
+
+One search tree keeps one fast core busy and leaves most of a Mac idle. With `tree_pv_flow_trees` (1 to 4) that many whole trees of the same position search side by
+side, each on a fast core of its own with its own store and its own batches. They share the GPU; with `tree_pv_flow_engine` the last one has the Neural Engine. The
+lines of the root's turns are added up at the end, and the mixed final move draws from the sum. (`gpusearch/src/many.rs`)
+
+New lines a move of 450 ms on the warm MacBook Air (Dec 23, columns / pillars, each with its best batch size):
+
+| trees | lines one by one | in groups of 8 |
+|---|---|---|
+| 1 | 561,000 / 702,000 | 904,000 / 1,078,000 |
+| 2 | 688,000 / 739,000 | 1,168,000 / 1,301,000 |
+| 3 | 851,000 / 971,000 | 1,210,000 / 1,275,000 |
+| 4 | 918,000 / 1,073,000 | 1,098,000 / 1,187,000 |
+
+- **Lines in groups** (`tree_pv_flow_together` 8, `tree_pv_flow_heavy` 128): up to 8 lines go down as one where many have been before. With them two trees are enough.
+- **Fuller batches** (`tree_pv_flow_few`): a batch waits until so many positions want to go, or no line can go down any more. With one tree and no groups 512 gave 22 to
+  29% more new lines a move, because the Air is held at about 8 W once warm and every batch costs power.
+- **They pull a little apart** (`tree_pv_flow_trees_apart`, 0.1): the network's shares count 1, 0.9, 1.1 and 0.8 times as much. With the same numbers they would differ
+  only by when their batches come back.
+- **They can tell each other** (`tree_pv_flow_trees_tell`, 0: never): so many times a move each tree takes over what the others found near the root. Not graded yet.
+- **Out of sight** the guesses at the opponent are dealt out, the likeliest first, each to the tree with the least so far. A tree has the whole time for its own.
+- **Memory:** a tree takes about 1 KB for each position there is room for (`tree_pv_flow_nodes`), and 80 MB for the boards it keeps (`tree_pv_flow_known` 524288).
+
+With `tree_pv_flow_trees` 1 and `tree_pv_flow_few` 0, or without them, everything is as before: 12 of 12 whole games on three maps were the same to the line.
+
+**Look at after the start:** `gpu search: 2 trees side by side` in the log; new lines a move in the tick log (`sims`), and `ended .. ms after its time`.
+
+**Way back:** `tree_pv_flow_trees` 1, `tree_pv_flow_nodes` 2,000,000 and `tree_pv_flow_waiting` 2,048.

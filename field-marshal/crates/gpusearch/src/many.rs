@@ -1,6 +1,7 @@
 //! One search with several whole trees of the same position side by side: each has a fast core of its own, its own store and its own batches, and they share the GPU (or
 //! one of them has the Neural Engine). One tree keeps one core busy and leaves most of a Mac idle. The lines of the root's turns are added up when the search is over, and
-//! until then no tree knows of the others, so nothing can go wrong between them.
+//! until then no tree knows of the others, so nothing can go wrong between them. (Or, with `telling`, some twenty times in a search each adds what it knows of the
+//! positions near the root to what the others know, `tops.rs`, so that all choose their turns there by the lines of all.)
 //!
 //! With the same numbers the trees would differ only by when their batches come back. So each pulls a little harder or softer towards the network's shares than the one
 //! before it (`pulls`). Guesses at a fighter out of sight are dealt out: a tree takes some of them and has the whole time for those (`guesses`).
@@ -12,6 +13,7 @@ use victris_engine::{Engine, RawTurn, State};
 use crate::clock;
 use crate::flow::{Chip, Flow, Lead, Lost, Not};
 use crate::rank::{self, Leaves};
+use crate::tops::{self, Tops, TopsHow};
 
 type Turns = [Vec<(RawTurn, u32, f32)>; 2];
 
@@ -106,6 +108,23 @@ impl<C: Chip + Send> Many<C> {
         let n = trees.len();
         Many { trees, has: vec![false; n], map: 0, leaves: 0, batches: 0, held: 0, at: Vec::new() }
     }
+    /// From the next trees planted on they tell each other what they know near the root. None: they don't.
+    pub fn telling(&mut self, how: Option<TopsHow>) {
+        let mut tops = how.map(|h| Tops::among(h, self.trees.len()).into_iter());
+        for f in &mut self.trees { f.tops = tops.as_mut().and_then(Iterator::next).map(Box::new); }
+        self.has.fill(false);
+    }
+    /// All trees stand at this root and tell each other: they have the same numbers there.
+    fn agree(&self) -> bool { self.has.iter().all(|h| *h) && self.trees.iter().all(|f| f.tops.is_some()) }
+    /// All of them know the same, whoever ended first.
+    fn level(&mut self) {
+        if !self.agree() { return; }
+        for _ in 0..2 { self.trees.iter_mut().for_each(|f| f.tell(true)); }
+    }
+    fn goes(&mut self, turns: Option<[RawTurn; 2]>) {
+        let mut all: Vec<&mut Tops> = self.trees.iter_mut().filter_map(|f| f.tops.as_deref_mut()).collect();
+        Tops::go(&mut all, turns);
+    }
     /// The same for every tree at once, the first on this thread and each other one on a thread of its own.
     fn each<R: Send>(&mut self, until: Option<Instant>, what: impl Fn(usize, bool, &mut Flow<C>) -> R + Sync) -> Vec<R> {
         let (leaves, what, has) = (self.leaves, &what, &self.has);
@@ -142,6 +161,7 @@ impl<C: Chip + Send> Many<C> {
         self.map = map;
         let mut r = self.each(until, |_, _, f| { f.recover(); f.plant_by(map, s, cfg, until) });
         self.has = r.iter().map(Result::is_ok).collect();
+        self.goes(None);
         if self.has.contains(&true) { Ok(()) } else { r.swap_remove(0) }
     }
     pub fn due(&mut self, by: Option<Instant>) {
@@ -149,6 +169,16 @@ impl<C: Chip + Send> Many<C> {
     }
     /// The position the game came to becomes the root (`Flow::advance_to`). A tree that has nothing there starts anew when the next search begins. false: none has.
     pub fn advance_to(&mut self, e: &Engine, old: &State, now: &State, cfg: &PvConfig) -> bool {
+        if self.trees.iter().any(|f| f.tops.is_some()) {
+            // (all by the same turns: the ones that most lines went through)
+            for (f, has) in self.trees.iter_mut().zip(&mut self.has) { *has = *has && f.at_rest(); }
+            let way = self.trees.iter_mut().zip(&self.has).filter(|t| *t.1).find_map(|(f, _)| tops::way(f, e, old, now));
+            let Some(turns) = way else { return false };
+            self.has = self.each(None, |_, has, f| has && f.advance(&turns, cfg));
+            self.goes(Some(turns));
+            self.level();
+            return self.has.contains(&true);
+        }
         self.has = self.each(None, |_, has, f| has && f.advance_to(e, old, now, cfg));
         self.has.contains(&true)
     }
@@ -159,14 +189,25 @@ impl<C: Chip + Send> Many<C> {
     /// `lines` more from the root `lead.root`, an equal part by each tree, or until `until`; `ahead` batches out for each. Returns how many it was. It is lost only when
     /// all are.
     pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: &Lead) -> Result<u32, Lost> {
+        if let Some(t) = self.trees.first_mut().and_then(|f| f.tops.as_mut()) { t.line_up(); }
         let (map, n) = (self.map, self.trees.len());
         let r = self.each(until, |k, has, f| {
-            if !has && !(f.recover() && f.plant_by(map, lead.root, lead.cfg, until).is_ok()) { return (Err(Lost), 0, 0); }
-            let was = (f.batches, f.held);
+            if !has {
+                if !(f.recover() && f.plant_by(map, lead.root, lead.cfg, until).is_ok()) {
+                    if let Some(t) = &mut f.tops { t.leave(); }
+                    return (Err(Lost), 0, 0);
+                }
+                if let Some(t) = &mut f.tops { t.anew(); }
+            }
+            let (was, from) = ((f.batches, f.held), f.told().0.lines);
+            if let Some(t) = &mut f.tops { t.begin(from, part(lines, k, n), until, until.is_none()); }
             let r = f.run(part(lines, k, n), until, ahead, Some(lead));
+            if r.is_ok() { f.tell(true) } else if let Some(t) = &mut f.tops { t.leave(); }
             (r, f.batches - was.0, f.held - was.1)
         });
-        self.after(r.into_iter().map(|r| (r.0.map(Some), r.1, r.2)).collect()).map(|n| n.unwrap_or(0))
+        let r = self.after(r.into_iter().map(|r| (r.0.map(Some), r.1, r.2)).collect()).map(|n| n.unwrap_or(0));
+        self.level();
+        r
     }
     /// In the wait for the next move, with turn `ours` of fighter `me` for every line (`Flow::ponder`). None: that turn is not one of the root's.
     pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
@@ -242,17 +283,18 @@ impl<C: Chip + Send> Many<C> {
 
     fn standing(&mut self) -> impl Iterator<Item = &mut Flow<C>> { self.trees.iter_mut().zip(&self.has).filter(|t| *t.1).map(|t| t.0) }
     /// Lines that went through the roots.
-    pub fn visits(&mut self) -> u32 { self.standing().map(|f| f.visits()).sum() }
+    pub fn visits(&mut self) -> u32 { if self.agree() { return self.trees[0].visits(); } self.standing().map(|f| f.visits()).sum() }
     /// Each fighter's turns at the root with the lines of all trees and their mean result.
     pub fn root(&mut self) -> Turns {
         let of: Vec<Turns> = self.trees.iter_mut().zip(&self.has).map(|(f, has)| if *has { f.root() } else { Default::default() }).collect();
         let mut all = Turns::default();
-        for l in &of { join(&mut all, l.clone()); }
+        for l in &of[..if self.agree() { 1 } else { of.len() }] { join(&mut all, l.clone()); }
         self.at = of.iter().map(|l| [0, 1].map(|x| all[x].iter().map(|a| l[x].iter().position(|b| b.0 == a.0)).collect())).collect();
         all
     }
     /// The lines each turn at the root earned.
     pub fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
+        if self.agree() { return self.trees[0].earned(cfg); }
         let mut all = Default::default();
         for f in self.standing() { join_earned(&mut all, f.earned(cfg)); }
         all
@@ -264,6 +306,7 @@ impl<C: Chip + Send> Many<C> {
     }
     /// `Flow::pair`, by the places of the turns in what `root` said last.
     pub fn pair(&mut self, i: usize, j: usize) -> (f32, u32) {
+        if self.agree() { return self.told_pair(i, j); }
         let (mut n, mut w) = (0u32, 0.0f64);
         for ((f, at), _) in self.trees.iter_mut().zip(&self.at).zip(&self.has).filter(|t| *t.1) {
             let (Some(Some(i)), Some(Some(j))) = (at[0].get(i), at[1].get(j)) else { continue };
@@ -273,8 +316,28 @@ impl<C: Chip + Send> Many<C> {
         }
         (if n > 0 { (w / n as f64) as f32 } else { 0.0 }, n)
     }
+    /// The same for trees that tell each other: what the board has of the position after them, and what each tree did there since it last came by.
+    fn told_pair(&mut self, i: usize, j: usize) -> (f32, u32) {
+        let (mut n, mut w, mut first, mut said) = (0i64, 0.0f64, 0.0, false);
+        for (f, at) in self.trees.iter_mut().zip(&self.at) {
+            let (Some(Some(i)), Some(Some(j))) = (at[0].get(i), at[1].get(j)) else { continue };
+            let Some(d) = f.after(*i, *j) else { continue };
+            let codes = f.codes(*i, *j);
+            let board = f.tops.as_ref().and_then(|t| t.after(codes));
+            if let Some(b) = board.filter(|_| !said) { (n, w, said) = (n + b.0, w + b.1, true); }
+            let had = board.map_or((0, 0.0), |b| (b.2, b.3));
+            // (the line that found the position has the network's word for a result: it counts once for each tree that is not told of the others')
+            let own = (d.0 as i64 - had.0 as i64, d.1 as f64 - had.1 as f64);
+            if board.is_none() { (n, w) = (n + 1, w + d.2 as f64); }
+            (n, w, first) = (n + own.0, w + own.1, d.2 as f64);
+        }
+        if said { (n, w) = (n + 1, w + first); }
+        (if n > 0 { (w / n as f64) as f32 } else { 0.0 }, n.max(0) as u32)
+    }
     /// `Flow::fill_pairs`, an equal part by each tree. The places are those in what `root` said last.
     pub fn fill_pairs(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>, ahead: usize) -> Result<u32, Lost> {
+        // (of trees that tell each other each goes on until the pair has all of them, or the time is up: which of the lines are its own is not told apart there)
+        let told = self.agree();
         let at = std::mem::take(&mut self.at);
         let n = self.has.iter().filter(|h| **h).count().max(1);
         let which: Vec<usize> = self.has.iter().scan(0, |k, h| { *k += *h as usize; Some(*k - *h as usize) }).collect();
@@ -282,7 +345,7 @@ impl<C: Chip + Send> Many<C> {
             if !has || at.len() <= k { return (Ok(None), 0, 0, has); }
             let own: Vec<_> = pairs.iter().filter_map(|p| Some(((*at[k][0].get(p.0)?)?, (*at[k][1].get(p.1)?)?))).collect();
             let was = (f.batches, f.held);
-            let r = f.fill_pairs(&own, floor.div_ceil(n as u32), part(lines, which[k], n), until, ahead);
+            let r = f.fill_pairs(&own, if told { floor } else { floor.div_ceil(n as u32) }, part(lines, which[k], n), until, ahead);
             (r.map(Some), f.batches - was.0, f.held - was.1, has)
         });
         self.at = at;

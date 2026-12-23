@@ -1,13 +1,15 @@
 //! Does a search on a chip choose as well as the same search one line after the other on the processor? The same positions for all, early and late in games, with
 //! trees that go on for some ticks as in a match, and the choices held against a deep search on the processor with code of its own (`pvsearch::Search`).
 //!   compare games NETS MAP FIRST GAMES LINES > GAMES.txt        whole games of that search with itself, LINES a move; each is one fighter's knowledge (`State::since`)
-//!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them
+//!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them,
+//!                                                               or only those whose numbers are in COMPARE_ONLY="3 17 20"
 //! WAY: `s330000` the processor, one line after the other, so many new lines a tick; `j2000000` the same with a new tree at the last tick, the judge; `g600000` the GPU as the live bots have it (2 batches out, 2,048 lines waiting);
 //!      `e330000` the Neural Engine with five threads that make its batches (4 batches out, 2,048 waiting, up to 8 lines as one; models in the folder COMPARE_MODELS); `@450` in place of
 //!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept,
-//!      `f512` positions that a batch waits for.
+//!      `q1` a new tree at the last tick, as `j`;
+//!      `f512` positions that a batch waits for, `i1` pairs worked out ahead for each position, `r800` thousand positions in a store.
 //!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
-//!      hundredths (10); `h1` the last of them with the Neural Engine.
+//!      hundredths (10); `v24` times in a search each tells the others what it knows near the root (0); `h1` the last of them with the Neural Engine.
 //!      `p`: what the chip does is done on the processor by the chip's own code (any machine). An answer comes when no more lines can go meanwhile, as good as always
 //!      so on a chip; with `l2` when it was asked for a third time.
 //! A line PLACE for each: its number, game, tick, whose knowledge, whether the two see each other, how many ticks the game had. A line SAID for each way: new lines,
@@ -23,6 +25,7 @@ use victris_engine::state::{FState, Since};
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, Lead, Told};
 use victris_gpusearch::many::{pulls, Many};
+use victris_gpusearch::tops::TopsHow;
 use victris_gpusearch::{cores, Tables};
 
 /// Ticks that a tree goes on for: the last one counts.
@@ -67,12 +70,17 @@ fn side<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize) -> Side<'a> {
     let many = set(w, 'k', 1) as usize;
     let apart = pulls(many, set(w, 'a', 10) as f32 / 100.0);
     let mut trees = (0..many).map(|k| tree(e, net, w, room, kind == 'e' || many > 1 && k + 1 == many && set(w, 'h', 0) > 0, apart[k]));
-    if many > 1 { return Side::Many(Box::new(Many::new(trees.map(|t| t.0).collect())), set(w, 'o', 2) as usize); }
+    if many > 1 {
+        let mut m = Many::new(trees.map(|t| t.0).collect());
+        m.telling(Some(set(w, 'v', 0)).filter(|v| *v > 0).map(|times| TopsHow { times, ..TopsHow::default() }));
+        return Side::Many(Box::new(m), set(w, 'o', 2) as usize);
+    }
     let (f, out) = trees.next().expect("a tree");
     Side::Flow(Box::new(f), out)
 }
 /// A tree on a chip, and its batches out. `engine`: with the Neural Engine.
 fn tree<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize, engine: bool, pull: f32) -> (Flow<Box<dyn Chip + Send + 'a>>, usize) {
+    let room = set(w, 'r', room as u32 / 1000) as usize * 1000;
     let how = FlowHow { most: set(w, 'w', 2048), known: set(w, 'n', 512) * 1024, ..FlowHow::with_room(room as u32) };
     let size = set(w, 'b', if engine { 256 } else { 1024 }) as usize;
     let out = set(w, 'o', if engine { 4 } else { 2 }) as usize;
@@ -85,7 +93,7 @@ fn tree<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize, engine: bool, p
         flow::open(parts(), &how, size, false, &NEVER).expect("the GPU")
     };
     let mut f = Flow::new(chip, &how);
-    f.ahead_of(1);
+    f.ahead_of(set(w, 'i', 1));
     f.fewest = set(w, 'f', 0);
     f.under_way(how.most);
     f.together(set(w, 't', if engine { 8 } else { 1 }), 128);
@@ -178,14 +186,15 @@ fn main() {
         // (the chips' stores as large as the live bots')
         side(&e, &net, w, if w.starts_with(['s', 'j']) { (lines * (TICKS + 1)).max(800_000) } else { 800_000 })
     }).collect();
-    for (i, &(last, g)) in all.iter().enumerate().skip(n(4)).step_by(step).take(n(5)) {
+    let only: Option<Vec<usize>> = std::env::var("COMPARE_ONLY").ok().map(|v| v.split_whitespace().map(|k| k.parse().expect("COMPARE_ONLY: numbers")).collect());
+    for (i, &(last, g)) in all.iter().enumerate().filter(|p| only.as_ref().is_none_or(|o| o.contains(&p.0))).skip(n(4)).step_by(step).take(n(5)) {
         let states = &games[g].states;
         let s = &states[last];
         let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
         println!("PLACE {i} {} {} {} {} {}", games[g].number, s.tick, s.since.who, if sees { "seen" } else { "hidden" }, states.len());
         for (w, side) in ways.iter().zip(&mut sides) {
             let mut before = None;
-            for t in if w.starts_with('j') { last } else { last + 1 - TICKS }..=last {
+            for t in if w.starts_with('j') || set(w, 'q', 0) > 0 { last } else { last + 1 - TICKS }..=last {
                 let s = &states[t];
                 let begun = Instant::now();
                 if !can_act(s) {

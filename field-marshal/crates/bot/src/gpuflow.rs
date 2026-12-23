@@ -24,6 +24,7 @@ use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost
 use victris_gpusearch::turns::{Sharing, Turns};
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::many::{self, Guess, Many};
+use victris_gpusearch::tops::TopsHow;
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
 use victris_gpusearch::{rank, Tables};
 
@@ -123,6 +124,8 @@ pub struct Ways {
     pub fewest: u32,
     /// how far apart the trees pull (`many::pulls`)
     pub trees_apart: f32,
+    /// so many times in a search they tell each other what they know near the root (`Many::telling`), from the first search on like `nodes`; 0: never
+    pub trees_tell: u32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
 }
@@ -403,7 +406,9 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             // (with the Neural Engine for the last one)
             let flows = (0..trees).map(|k| Ok(Flow::new(chip(engine && k + 1 == trees)?, &how))).collect::<Result<Vec<_>, String>>()?;
             eprintln!("gpu search: {trees} trees side by side");
-            Tree::Many(Many::new(flows))
+            let mut many = Many::new(flows);
+            many.telling((ways.trees_tell > 0).then(|| TopsHow { times: ways.trees_tell, ..TopsHow::default() }));
+            Tree::Many(many)
         } else {
             let flow = Flow::new(chip(engine)?, &how);
             match sea {
