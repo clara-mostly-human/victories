@@ -86,5 +86,5 @@
     }
   },
   "opponents": {},
-  "_note": "isolation.json with the open map's network from the same kind of self-play too (arena-21, generation 70, each side taught from its own view only) and the settings it was taught with on that map: the search decides every tick there as well, seen or not. Nothing else differs. Networks, checks and the way back: isolation.md beside this file."
+  "_note": "isolation.json with the open map's network from the same kind of self-play too (arena-21, generation 90, each side taught from its own view only) and the settings it was taught with on that map: the search decides every tick there as well, seen or not. Nothing else differs. Networks, checks and the way back: isolation.md beside this file."
 }

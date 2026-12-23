@@ -187,7 +187,7 @@ pub fn alert(root: &Path, kind: &str, bot: Option<&str>, text: &str) {
 // being starved (2026-11-18: a bot was disqualified for ten silent ticks while batch jobs
 // ran), batch work must stop. The guard looks every 15 seconds at the load average and at
 // each live bot's recent think times, and keeps a pause file while either is too high.
-// `fleet/duel.mjs` (and so the arena gate) starts no game while the file exists.
+// `fleet duel` (and so the arena gate) starts no game while the file exists.
 
 pub fn pause_file(root: &Path) -> std::path::PathBuf {
     root.join("data").join("run").join("batch.pause")

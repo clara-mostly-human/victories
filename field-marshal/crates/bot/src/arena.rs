@@ -227,7 +227,9 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
                     eprintln!("over {over} ms: {} tick {} {} {:.0} ms, {} lines", book.name, s.tick, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
                 }
             }
-            if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
+            // (a turn that the rules take from it teaches nothing about turns)
+            let ours = s.fighters[i].state == victris_engine::state::FState::Idle;
+            if az.is_some() && ours && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
                 && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
             {
                 crate::policy::LAST_ROOT.with(|l| {
