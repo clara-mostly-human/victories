@@ -413,6 +413,17 @@ impl<'a> Dodge<'a> {
         (out, first)
     }
 
+    /// The floor tile this shot is on after each of its first `ticks` ticks, by place. None: it is over, or not above the floor.
+    pub fn flight(&self, from: P, dir: P, ticks: usize) -> Vec<Option<usize>> {
+        let m = self.m;
+        let (mut p, mut tiles) = (fired(&self.e.rules, self.gun, from, dir).unwrap(), Vec::new());
+        let mut on = true;
+        (0..ticks).map(|_| {
+            on = on && fly_on(&self.e.map, &mut p, &mut tiles);
+            (on && m.is_floor(p.pos)).then(|| m.place(m.tile_at(p.pos)))
+        }).collect()
+    }
+
     /// Every way to throw frost: for each tile of the floor, by the thrower's floor tile.
     pub fn blasts(&self) -> Ways {
         let (r, map) = (&self.e.rules, &self.e.map);

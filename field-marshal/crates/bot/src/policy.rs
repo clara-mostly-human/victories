@@ -441,6 +441,8 @@ pub struct Playbook {
     /// (`crate::dark`) On those turns the move of least risk is played among those with at least this share of the lines of the
     /// most searched one. 0: off.
     pub unseen_near: f64,
+    /// what a hp saved from their shots out of sight may cost by the search's results (see `dark`)
+    pub unseen_worth: f64,
     /// (`crate::dark`) With one of those two: how much going after the other or exploring counts beside the risk. 0: off.
     pub unseen_seek: f64,
     /// (`crate::dark`) With one of the first two: a blind shot at the best aim from this chance of a sure hit on. 0: off.
@@ -812,6 +814,7 @@ impl Default for Playbook {
             plan_price: 0.0,
             unseen_price: 0.0,
             unseen_near: 0.0,
+            unseen_worth: 0.01,
             unseen_seek: 0.0,
             unseen_fire: 0.0,
             plan_ticks: 3,
@@ -1207,6 +1210,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_price").and_then(Value::as_f64) {
             p.unseen_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("unseen_worth").and_then(Value::as_f64) {
+            p.unseen_worth = x.max(0.0);
         }
         if let Some(x) = v.get("unseen_near").and_then(Value::as_f64) {
             p.unseen_near = x.clamp(0.0, 1.0);
@@ -4229,7 +4235,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
-    if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, &crate::dark::in_the_air(t, s), pb.unseen_near as f32)) {
+    if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, &crate::dark::in_the_air(t, s), pb.unseen_near as f32, pb.unseen_worth as f32)) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some(shot) = blind_shots.as_ref().and_then(|b| b.fired(turn, mine.pos, pb.unseen_fire as f32)) {

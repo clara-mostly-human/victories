@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use victris_engine::events::Event;
+use victris_engine::geom::chebyshev;
 use victris_engine::movemap::facts::Facts;
 use victris_engine::movemap::GOS;
 use victris_engine::observe::View;
@@ -130,9 +131,14 @@ fn main() {
     });
 }
 
+fn seen_shot(v: &View, id: u32) -> bool {
+    v.projectiles.iter().any(|p| p.id == id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(e: &Engine, r: &victris_engine::replay::Replay, from: &State, u: &Unseen, first: Option<[Option<f32>; GOS]>, i: usize, k: usize, arm: usize, turns: usize, open: usize, gun: u8, ice: u8) -> Got {
     let (mut s, mut u, mut got, hp0) = (*from, u.clone(), Got { gun: 0, hits: 0, frost: 0, hidden: 0, other: 0, shots: 0, says: 0.0, by: [0; 48] }, from.fighters[i].hp);
+    let mut why = Vec::new();
     let (mut counted, mut iced, mut events, mut over) = (Vec::new(), Vec::new(), Vec::new(), usize::MAX);
     for h in 0.. {
         let v = View::from_state(e, &s, i);
@@ -173,14 +179,19 @@ fn run(e: &Engine, r: &victris_engine::replay::Replay, from: &State, u: &Unseen,
             }
             ours = go(play);
         }
+        let made = (u.clone(), s.tick - u.seen.unwrap_or(-999));
         got.hidden += hidden as i32;
         let mut both = turn.turns;
         both[i] = ours;
         s.fighters[i].hp = 130;
+        let from_hit = s.fighters[i];
         e.step_events(&mut s, &both, &mut events);
         for x in &events {
             match x {
-                Event::ProjectileSpawn { projectile, owner, .. } if hidden && *owner as usize == 2 - i => {
+                Event::ProjectileSpawn { projectile, owner, pos, target, .. } if hidden && *owner as usize == 2 - i => {
+                    if arm == 2 && std::env::var_os("WHY").is_some() {
+                        why.push((*projectile, h, made.0.made_of(*pos, [target[0] - pos[0], target[1] - pos[1]]), chebyshev(*pos, s.fighters[i].pos), made.1));
+                    }
                     counted.push((*projectile, h));
                     got.shots += 1;
                 }
@@ -195,6 +206,10 @@ fn run(e: &Engine, r: &victris_engine::replay::Replay, from: &State, u: &Unseen,
             got.gun += d;
             got.by[c.1] += d;
             got.hits += (d > 0) as i32;
+            if let Some(w) = why.iter().find(|w| w.0 == c.0 && d > 0) {
+                let f = &from_hit;
+                println!("hit {d} flew {} there {:.4} load {:.2} aim {:.2} far {} ago {} seen {} state {:?} step {} dash {}", h - w.1, w.2 .0, w.2 .1, w.2 .2, w.3, w.4, seen_shot(&v, c.0), f.state, f.cd_move, f.cd_dash);
+            }
         }
         if events.iter().any(|x| matches!(x, Event::AreaExplode { area, .. } if iced.contains(area))) {
             got.frost += on_us(ice);

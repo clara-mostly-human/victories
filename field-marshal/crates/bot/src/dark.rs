@@ -4,7 +4,7 @@
 //! - `unseen_price`: every hp a move loses on average to the other's shots from out of sight, over the next ticks, costs it this
 //!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
 //! - `unseen_near`: the moves with at least this share of the lines of the most searched one can be played in its place: the one that
-//!   saves the most hp, if by the search's own results it doesn't lose more than that.
+//!   saves the most hp, if by the search's own results it doesn't lose more than that (`unseen_worth` of the value for a hp, 0.01).
 //! - `unseen_seek`: with either, what a move gives up of going after the other or exploring (`victris_engine::seek`) counts beside
 //!   its risk, hp for hp times this.
 //! - `unseen_fire`: with either, the gun is fired blind at the best aim after the move from this chance of a sure hit on, when it is
@@ -108,7 +108,7 @@ pub fn in_the_air(t: &Tracker, s: &State) -> [i32; GOS] {
 /// The turn to play of these (each with its share of the lines and its result): among the moves with `near` of the lines of the most
 /// searched one that by the search's own results lose less than they save, the one that saves the most, if that is enough to count;
 /// with what is searched most of its attacks. A move that `air` hits harder than the first is none. None: the search's own.
-pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS], near: f32) -> Option<usize> {
+pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS], near: f32, worth: f32) -> Option<usize> {
     let mut lines = [0.0f32; GOS];
     let mut most: [Option<usize>; GOS] = [None; GOS];
     for (i, a) in turns.iter().enumerate() {
@@ -121,12 +121,9 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS]
     let first = (0..GOS).max_by(|a, b| lines[*a].total_cmp(&lines[*b]))?;
     let had = turns[most[first]?].2;
     let saves = |g: usize| risks[first] - risks[g];
-    let good = |g: &usize| lines[*g] >= near * lines[first] && air[*g] <= air[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + HP * saves(*g) >= had);
+    let good = |g: &usize| lines[*g] >= near * lines[first] && air[*g] <= air[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + worth * saves(*g) >= had);
     (0..GOS).filter(good).max_by(|a, b| saves(*a).total_cmp(&saves(*b))).and_then(|g| most[g])
 }
-
-/// What a hp is worth of the search's results.
-const HP: f32 = 0.01;
 
 /// Less hp than this is no reason to play another move.
 const COUNTS: f32 = 0.1;
@@ -143,18 +140,18 @@ mod tests {
         let turn = |d: u8| RawTurn::step(d);
         let turns = [(turn(0), 0.5, 0.0), (turn(1), 0.3, 0.0), (turn(2), 0.05, 0.0), (turn(3), 0.15, 0.0)];
         // (two steps have no risk: one with a third of the lines of the first, one with a tenth)
-        assert_eq!(safer(&turns, &risks, &air, 0.25), Some(3));
-        assert_eq!(safer(&turns, &risks, &air, 0.5), Some(1));
-        assert_eq!(safer(&turns, &risks, &air, 0.9), None);
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(3));
+        assert_eq!(safer(&turns, &risks, &air, 0.5, 0.01), Some(1));
+        assert_eq!(safer(&turns, &risks, &air, 0.9, 0.01), None);
         // (what it saves is less than the search says it loses)
         let mut worse = turns;
         worse[3].2 = -0.011;
-        assert_eq!(safer(&worse, &risks, &air, 0.25), Some(1));
+        assert_eq!(safer(&worse, &risks, &air, 0.25, 0.01), Some(1));
         // (a shot in the air hits it there)
         air[4] = 12;
-        assert_eq!(safer(&turns, &risks, &air, 0.25), Some(1));
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(1));
         risks[1] = 0.09;
-        assert_eq!(safer(&turns, &risks, &air, 0.25), None);
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), None);
     }
 
     #[test]
