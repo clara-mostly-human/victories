@@ -308,6 +308,11 @@ impl MoveMap {
         self.home_of[self.place(t)]
     }
 
+    /// A move in a mirror.
+    pub fn flip_go(&self, go: usize, m: Mirror) -> usize {
+        flip_go(go, m)
+    }
+
     /// A tile in a mirror.
     pub fn image(&self, t: u16, m: Mirror) -> u16 {
         flip(self.w, self.h, t as usize, m) as u16

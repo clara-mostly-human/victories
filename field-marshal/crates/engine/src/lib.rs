@@ -10,9 +10,11 @@
 
 pub mod azdata;
 pub mod clone;
+pub mod crossing;
 pub mod events;
 pub mod geom;
 pub mod goalmodel;
+pub mod habits;
 pub mod hash;
 pub mod map;
 pub mod mcts;
