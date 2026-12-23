@@ -1,9 +1,9 @@
-//! threelayers DIR LIST [--show] [--deep N] [--ms M] [--threads N] [--at-once N] [--then N] [--record FILE]: turns of recorded games by the
+//! threelayers DIR LIST [--show] [--deep N] [--ms M] [--threads N] [--at-once N] [--then N] [--replies] [--record FILE]: turns of recorded games by the
 //! three layers, with what the bot has in DIR (`layers` in its playbook).
 //!
 //! LIST has a turn a line, tabs between: a group, the replay, the tick, our seat, and whatever else is to be kept. Printed after it: the
 //! mode, what is played, what we and they are said to get, and the same for the best way with the move that was really played; with --then
-//! the hp each lost within N ticks in the game itself.
+//! the hp each lost within N ticks in the game itself. --replies: for each move of ours with no weapon what comes after each of the other's.
 
 use std::io::Write;
 use std::sync::Mutex;
@@ -45,7 +45,7 @@ fn main() {
     let (secs, threads, then, shows) = (number("--ms", 400) as f64 / 1e3, number("--threads", 1), number("--then", 60), args.iter().any(|a| a == "--show"));
     let record = all("--record").first().map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
     let read = |end: &str| std::fs::read(format!("{}/columns{end}", args[0])).unwrap();
-    let l = Layers::new(&Engine::shipped("columns-21"), &read("-5hp.pack"), &String::from_utf8(read(".habits.json")).unwrap(), &read(".rates"), &read(".onepass"), number("--deep", 6)).unwrap();
+    let l = Layers::new(&Engine::shipped("columns-21"), &read("-5hp.pack"), &String::from_utf8(read(".habits.json")).unwrap(), &read(".hot"), &read(".onepass"), number("--deep", 6)).unwrap();
     let list = std::fs::read_to_string(&args[1]).unwrap();
     let lines: Vec<&str> = list.lines().collect();
     let (next, times) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(Vec::new()));
@@ -77,6 +77,12 @@ fn main() {
             println!("{line}\t{:?}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}", p.found.mode, go_name(best.go), best.attack.map_or("-", |a| &l.e.rules.attacks[a].name), best.ours, best.theirs, same.map_or(f32::NAN, |w| w.ours), same.map_or(f32::NAN, |w| w.theirs), lost[0], lost[1]);
             if shows {
                 show(&l, &s, x, &p, &really);
+            }
+            if args.iter().any(|a| a == "--replies") {
+                for (go, after) in l.o.leads(l.e, &s, x, None) {
+                    let odds = |g: usize| if after.len() == 1 { 1.0 } else { p.found.replies.iter().find(|r| r.0 == g).map_or(0.0, |r| r.1) };
+                    println!("  {}: {}", go_name(go), after.iter().map(|a| format!("{} {:.0}%x{:.2} {:.0}/{:.0}", go_name(a.go), 100.0 * odds(a.go), a.often, a.ours, a.theirs)).collect::<Vec<_>>().join(", "));
+                }
             }
             out.push(p.ms);
             if let Some(w) = &record {

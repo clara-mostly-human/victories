@@ -4,7 +4,7 @@
 use crate::{Ask, Exact};
 use serde_json::{json, Value};
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{hot::Hot, settled::{Running, Settled}, OnePass}, Crossing};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
@@ -32,10 +32,10 @@ pub struct Played {
 }
 
 impl Layers {
-    /// `pack`: the setups of the map (`setuppack`), `habits`: the weights of `bin/habits`, with what is still to come for both after a setup
-    /// ("after"), `rates`: `OnePass::rates`, `tables`: what every position is worth once every weapon is ready (`bin/onepass`, or the GPU
-    /// program), `deep`: the ticks gone through with the real waits at most.
-    pub fn new(e: &Engine, pack: &[u8], habits: &str, rates: &[u8], tables: &[u8], deep: usize) -> Result<Layers, String> {
+    /// `pack`: the setups of the map (`setuppack`), `habits`: the weights of `bin/habits`, with what we and they get at an average place
+    /// ("mean") and where the tables are those for all states of the power-ups what they were made with ("running"), `hot`: what
+    /// gun, push and frost bring (`bin/hot`), `tables`: what every position is worth once every weapon is ready (`settled`; by `bin/onepass`, or the GPU program), `deep`: the ticks gone through with the real waits at most.
+    pub fn new(e: &Engine, pack: &[u8], habits: &str, hot: &[u8], tables: &[u8], deep: usize) -> Result<Layers, String> {
         let e: &'static Engine = Box::leak(Box::new(e.clone()));
         let habits: Value = serde_json::from_str(habits).map_err(|e| e.to_string())?;
         let weights = |k: &str| -> Result<Vec<f32>, String> { serde_json::from_value(habits["weights"][k].clone()).map_err(|e| format!("{k}: {e}")) };
@@ -44,9 +44,10 @@ impl Layers {
         let mut c = Crossing::new(e, facts, pack, weights("weapons, now")?);
         c.real = deep;
         let c: &'static Crossing<'static> = Box::leak(Box::new(c));
-        let mut o = OnePass::new(e, c, Some(rates))?;
-        o.after = serde_json::from_value(habits["after"].clone()).map_err(|e| format!("after: {e}"))?;
-        o.worths = Worths::read(tables, c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits())?;
+        let mut o = OnePass::new(e, c, Hot::read(e, c.m, hot)?);
+        let mean = serde_json::from_value(habits["mean"].clone()).map_err(|e| format!("mean: {e}"))?;
+        let running = habits.get("running").map(Running::read).transpose()?;
+        o.settled = Settled::read(tables, c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits(), mean, running)?;
         Ok(Layers { e, o, exact: Exact::new(e), now: weights("all, now")? })
     }
 

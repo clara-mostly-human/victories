@@ -480,7 +480,10 @@ struct Target {
     /// the ticks until something is on it, and until the seeker can have it
     clock: usize,
     first: usize,
+    /// the same as `clock`, but 0 where something is on it now: from the turn at that tick on a dash over it takes it
+    there: usize,
     worth: f32,
+    power: bool,
 }
 
 /// Where a first move leads: how likely, after how many ticks and for how much hp the seeker gets into a setup.
@@ -627,7 +630,7 @@ impl Crossing<'_> {
         let frost = if sure { self.frosts(e, s, x, deep) } else { Vec::new() };
         let outside = |l: &Look, t: usize, hp: &mut [f32]| {
             let wide = l.places[1][t].list.len();
-            l.places[0][t].list.iter().zip(hp.chunks_mut(wide)).filter(|x| zone[t - 1][x.0 .0 as usize] > 0.0).for_each(|(a, hp)| hp.iter_mut().for_each(|x| *x -= zone[t - 1][a.0 as usize]));
+            l.places[0][t].list.iter().zip(hp.chunks_mut(wide)).map(|(a, hp)| (zone[t - 1][(l.feet.can[a.1 as usize] & 1 == 0) as usize][a.0 as usize], hp)).filter(|x| x.0 > 0.0).for_each(|(z, hp)| hp.iter_mut().for_each(|x| *x -= z));
             for (k, tiles, worth) in frost.iter().filter(|f| f.0 == t).map(|f| (f.1, &f.2, f.3)) {
                 for (i, (a, _)) in l.places[0][t].list.iter().enumerate() {
                     for (j, (b, _)) in l.places[1][t].list.iter().enumerate() {
@@ -690,7 +693,7 @@ impl Crossing<'_> {
     fn frosts(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<(usize, usize, Vec<u16>, f32)> {
         let all = s.areas().iter().map(|a| {
             let (t, hits) = ((a.explodes_tick - s.tick + 1).max(1) as usize, 1 - a.owner as usize);
-            let power = s.fighters[a.owner as usize].power_until > a.explodes_tick;
+            let power = s.fighters[a.owner as usize].power_until >= a.explodes_tick;
             let more = e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| power).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
             let near = (0..self.m.tiles.len()).filter(|b| { let p = self.m.tile(self.m.tiles[*b]); chebyshev(p, a.pos) <= a.radius && e.map.in_blast(a.pos, a.radius, p) });
             (t, (hits != x) as usize, near.map(|b| b as u16).collect(), if hits == x { -1.0 } else { 1.0 } * a.damage as f32 * more)
@@ -699,17 +702,18 @@ impl Crossing<'_> {
     }
 
     /// What the zone takes from fighter `x` by tile, `t` + 1 ticks from now (it moves first, then the zone bites); at the last of
-    /// the ticks also what it takes until the fighter is back in, a step in two ticks.
-    fn zone(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<Vec<f32>> {
+    /// the ticks also what it takes until the fighter is back in, a step in two ticks: where it may step at once, and where it may not.
+    fn zone(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<[Vec<f32>; 2]> {
         let (z, f) = (&e.rules.zone, &s.fighters[x]);
         let a_tick = (z.damage_base + z.damage_step * f.ticks_outside.div_euclid(z.damage_step_ticks)) as f32;
         let radius = |t: i32| crate::step::zone_radius_at(&e.rules, &e.map, s.tick + t);
         let far: Vec<i32> = self.m.tiles.iter().map(|t| chebyshev(self.m.tile(*t), e.map.center)).collect();
-        (0..deep as i32).map(|t| far.iter().map(|far| {
+        (0..deep as i32).map(|t| [2, 1].map(|sooner| far.iter().map(|far| {
             let now = (*far > radius(t - 1)) as i32;
-            let back = if t + 1 == deep as i32 { (0..=ZONE_AHEAD).map(|k| 2 * (far - radius(t + k)) - k).max().unwrap_or(0).max(0) } else { 0 };
+            // (the step back in comes before the bite of its tick)
+            let back = if t + 1 == deep as i32 { (0..=ZONE_AHEAD).map(|k| 2 * (far - radius(t + k)) - sooner - k).max().unwrap_or(0).max(0) } else { 0 };
             (now + back) as f32 * a_tick
-        }).collect()).collect()
+        }).collect())).collect()
     }
 
     /// The pads fighter `x` can be on within `REAL` ticks and have something of.
@@ -719,9 +723,10 @@ impl Crossing<'_> {
         let (at, late) = self.facts.at(s, x).map_or_else(|| ((self.m.tile_at(s.fighters[x].pos), feet.near[feet.waits.iter().position(|y| *y == w).unwrap()]), w.held.max(w.step - 1).max(0) as usize), |at| (at, 0));
         let heals = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
         let all = e.map.pads.iter().enumerate().map(|(k, d)| {
-            let clock = Facts::pad_clock(s, k).max(1);
+            let there = Facts::pad_clock(s, k);
+            let clock = there.max(1);
             let worth = if d.kind == PadKind::Power { POWER } else { HEAL * heals.min(e.rules.max_hp - s.fighters[x].hp) as f32 };
-            Target { tile: self.m.place(self.m.tile_at(d.pos)) as u16, clock, first: clock.max(late + self.facts.turns_to(at, d.pos)), worth }
+            Target { tile: self.m.place(self.m.tile_at(d.pos)) as u16, clock, first: clock.max(late + self.facts.turns_to(at, d.pos)), there, worth, power: d.kind == PadKind::Power }
         });
         all.filter(|p| p.first <= self.real && p.worth > 0.0).collect()
     }

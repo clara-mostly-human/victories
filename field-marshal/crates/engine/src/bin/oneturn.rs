@@ -4,7 +4,7 @@
 //! pass gone through for a few ticks has to say what the settled table says.
 
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{first, oneturn::Way, OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{first, more, oneturn::Way, hot::Hot, settled::{Running, Settled}, First, OnePass}, Crossing};
 use victris_engine::habits::{marks, odds, Part};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::replay::parse_replay;
@@ -27,16 +27,18 @@ fn main() {
     let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
     let weights = |k: &str| -> Vec<f32> { serde_json::from_value(habits["weights"][k].clone()).unwrap() };
     let now = weights("all, now");
-    let goes_on = [number("--goes-on-us", 0.0), number("--goes-on-them", 0.0)];
+    let mean = [number("--mean-us", 0.0), number("--mean-them", 0.0)];
     let facts = Facts::of(&e);
     let mut c = Crossing::new(&e, facts, &pack, weights(all("--weights").first().map_or("weapons, now", |w| w)));
     c.real = number("--deep", 10.0) as usize;
     eprintln!("the setups crossed in {:.1} s", start.elapsed().as_secs_f32());
-    let mut o = OnePass::new(&e, &c, all("--rates").first().map(|p| std::fs::read(p).unwrap()).as_deref()).unwrap();
+    let file = |n: &str| all(n).first().map(|p| std::fs::read(p).unwrap());
+    let mut hot = Hot::read(&e, c.m, &file("--hot").expect("--hot")).unwrap();
+    hot.counted = file("--mean").map(|b| Hot::mean_of(&b));
+    let mut o = OnePass::new(&e, &c, hot);
     o.guard = number("--guard", o.guard);
-    o.after = goes_on;
     let (n, w) = (c.m.tiles.len(), c.m.n_waits());
-    o.worths = Worths::read(&std::fs::read(&args[2]).unwrap(), c.m.homes.len() * n * w * w).unwrap();
+    o.settled = Settled::read(&std::fs::read(&args[2]).unwrap(), c.m.homes.len() * n * w * w, mean, habits.get("running").map(|r| Running::read(r).unwrap())).unwrap();
     eprintln!("read in {:.1} s", start.elapsed().as_secs_f32());
     let replies = |s: &State, x: usize, w: &[f32], part: Part| -> Vec<(usize, f32)> {
         let moves = marks(facts, &e, s, 1 - x, s.fighters[x].pos, part);
@@ -75,7 +77,9 @@ fn main() {
         let (map, mut rng) = (weights(all("--weights").first().map_or("weapons, now", |w| w)), 7u64);
         let mut pick = |n: usize| { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (rng >> 33) as usize % n };
         let mut by: [Vec<(f32, i32, i32)>; 4] = Default::default();
+        let mut by_power: [Vec<[f32; 2]>; 4] = Default::default();
         let (mut off, mut most, mut done) = (0.0f64, 0.0f32, 0);
+        let calm = args.iter().any(|a| a == "--nobody");
         while done < n_check.parse::<usize>().unwrap() {
             let mut s = e.new_match(0);
             s.tick = 20;
@@ -92,25 +96,37 @@ fn main() {
                     (f.state, f.state_end) = (victris_engine::state::FState::Recovering, s.tick + x.held - 1);
                 }
             }
-            o.least = 1 + pick(4);
+            // (as many ticks as this on the board, the weapons as in the table)
+            let ticks = 1 + pick(4);
+            o.steady = Some(ticks);
+            // (the power-ups as in one of the tables)
+            let power = [0, 1].map(|_| if o.settled.running() && !calm && pick(2) == 1 { 10 + 10 * pick(5) as i32 } else { 0 });
+            power.iter().enumerate().for_each(|(i, p)| s.fighters[i].power_until = s.tick + p - 1);
             let ways = o.ways(&e, &s, 0, &replies(&s, 0, &map, Part::Weapons), 1);
             let none: Vec<Way> = ways.into_iter().filter(|w| w.attack.is_none()).collect();
             let w1 = best(&none);
             let on = [0, 1].map(|x| pack.on(&s, x).map_or(0.0, |on| pack.win(on).net));
-            let ([g, l], _) = first(on, [w1.ours, w1.theirs], o.after);
-            let (g, l) = (g + o.rates[0][(a * n + b) * w + wb], l + o.rates[1][(b * n + a) * w + wa]);
-            let (tg, tl) = o.settled(0, a, wa, b, wb);
+            let ([g, l], played) = first(on, [w1.ours, w1.theirs], o.mean_now(&e, &s, 0));
+            let pay = power.map(|p| more(&e, p > 0));
+            let pay = if played == First::None { pay } else { [0.0; 2] };
+            let (g, l) = (g + pay[0] * o.hot.mean(0, (a * n + b) * w + wb), l + pay[1] * o.hot.mean(1, (b * n + a) * w + wa));
+            let (tg, tl) = o.settled(&o.settled.mix(power), a, wa, b, wb);
             let d = (g - tg).abs().max((l - tl).abs());
-            if d > 0.3 {
-                println!("{:?} {:?} waits {:?} {:?}, {} ticks: {g:.2} {l:.2}, the table {tg:.2} {tl:.2}", s.fighters[0].pos, s.fighters[1].pos, c.m.waits[wa], c.m.waits[wb], o.least);
+            if d > 0.2 {
+                println!("{:?} {:?} waits {:?} {:?}, power-ups {power:?}, {ticks} ticks, on {on:?} {played:?}, best {} : {g:.2} {l:.2}, the table {tg:.2} {tl:.2}", s.fighters[0].pos, s.fighters[1].pos, c.m.waits[wa], c.m.waits[wb], go_name(w1.go));
             }
-            by[o.least - 1].push(((g - l) - (tg - tl), c.m.waits[wa].dash, c.m.waits[wb].dash));
+            by[ticks - 1].push(((g - l) - (tg - tl), c.m.waits[wa].dash, c.m.waits[wb].dash));
+            by_power[(power[0] > 0) as usize + 2 * (power[1] > 0) as usize].push([g - tg, l - tl]);
             (off, most, done) = (off + d as f64, most.max(d), done + 1);
         }
         for (k, v) in by.iter().enumerate() {
             let mut v = v.clone();
             v.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
             println!("{} ticks: {} positions, the difference of the two off by {:.4} on average; most {:?}", k + 1, v.len(), v.iter().map(|x| x.0.abs()).sum::<f32>() / v.len() as f32, &v[..v.len().min(8)]);
+        }
+        for (k, v) in by_power.iter().enumerate().filter(|x| !x.1.is_empty()) {
+            let of = |f: &dyn Fn(f32) -> f32| [0, 1].map(|i| v.iter().map(|x| f(x[i])).sum::<f32>() / v.len() as f32);
+            println!("{}: {} positions, live less table for us and them {:.3?}, off by {:.3?} on average, {:.3} at most", ["nobody powered", "we", "they", "both"][k], v.len(), of(&|x| x), of(&f32::abs), v.iter().flatten().fold(0.0f32, |a, x| a.max(x.abs())));
         }
         println!("{done} positions: off by {:.3} hp on average, {most:.3} at most", off / done as f64);
         return;

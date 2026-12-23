@@ -3,7 +3,7 @@
 //! (`modes`). The way with the most is played. Everything each layer said is kept (`Weighed`), so that a bad move can be
 //! traced to the layer that made it.
 
-use crate::crossing::onepass::{first, OnePass};
+use crate::crossing::onepass::{first, First, OnePass};
 use crate::habits::{self, Part};
 use crate::geom::P;
 use crate::modes::Mode;
@@ -87,8 +87,8 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
         let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
         let turn = c.pack.turns(on).into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|t| t.1);
         for w in list.iter_mut().filter(|w| turn.is_some_and(|t| (w.go, w.attack) == (go_of(&t), attack_of(&t)))) {
-            let ([ours, theirs], begin) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs], o.after);
-            if begin {
+            let ([ours, theirs], played) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs], o.mean_now(e, s, x));
+            if played == First::Ours {
                 (w.ours, w.theirs, w.start) = (ours, theirs, turn);
             }
         }

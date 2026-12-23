@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use victris_engine::crossing::{onepass::{OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{hot::Hot, settled::Settled, OnePass}, Crossing};
 use victris_engine::habits::{marks, odds, Part};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::observe::can_see;
@@ -34,16 +34,12 @@ fn main() {
     let facts = Facts::of(&e);
     let mut c = Crossing::new(&e, facts, &pack, weights("weapons, now"));
     c.real = number("--deep", 6.0) as usize;
-    let mut o = OnePass::new(&e, &c, all("--rates").first().map(|p| std::fs::read(p).unwrap()).as_deref()).unwrap();
+    let mut o = OnePass::new(&e, &c, Hot::read(&e, c.m, &std::fs::read(&all("--hot")[0]).unwrap()).unwrap());
     o.guard = number("--guard", o.guard);
-    o.after = [number("--goes-on-us", 0.0), number("--goes-on-them", 0.0)];
     let one = c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits();
-    let mut tables = std::fs::read(&args[2]).unwrap();
-    if tables.len() == 5 * one {
-        tables = tables.repeat(4);
-    }
+    let tables = std::fs::read(&args[2]).unwrap();
     eprintln!("read in {:.1} s", start.elapsed().as_secs_f32());
-    o.worths = Worths::read(&tables, one).unwrap();
+    o.settled = Settled::read(&tables, one, [number("--mean-us", 0.0), number("--mean-them", 0.0)], None).unwrap();
     let games: Vec<String> = std::fs::read_to_string(&args[4]).unwrap().lines().map(String::from).collect();
     let (next, rows, most, every) = (AtomicUsize::new(0), Mutex::new(Vec::<Row>::new()), number("--turns", 2000.0) as usize, number("--every", 11.0) as usize);
     std::thread::scope(|sc| {

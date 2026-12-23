@@ -1,8 +1,9 @@
-//! onepass PACK HABITS OUT [--case 0..3] [--least HP] [--most TICKS] [--guard SHARE] [--goes-on-us HP --goes-on-them HP] [--rates FILE] [--from FILE]: works out the settled tables of the one pass
-//! (`crossing::onepass`) and says how large they are.
+//! onepass PACK HABITS OUT [--case 0..3] [--least HP] [--most TICKS] [--guard SHARE] [--mean-us HP --mean-them HP] --hot FILE [--mean FILE] [--from FILE]: works out the settled tables of the one pass
+//! (`crossing::onepass`) and says how large they are. --mean-us, --mean-them: what we and they get at an average place; --hot: what the weapons bring
+//! (`bin/hot`); --mean: what they bring ready or not, as counted (f32, ours first).
 
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{hot::Hot, OnePass, Worths}, Crossing};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::setuppack::Pack;
 use victris_engine::Engine;
@@ -16,11 +17,14 @@ fn main() {
     let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
     let c = Crossing::new(&e, Facts::of(&e), &pack, serde_json::from_value(habits["weights"][all("--weights").first().map_or("weapons, now", |w| w)].clone()).unwrap());
     let t0 = Instant::now();
-    let mut o = OnePass::new(&e, &c, all("--rates").first().map(|p| std::fs::read(p).unwrap()).as_deref()).unwrap();
+    let file = |n: &str| all(n).first().map(|p| std::fs::read(p).unwrap());
+    let mut hot = Hot::read(&e, c.m, &file("--hot").expect("--hot")).unwrap();
+    hot.counted = file("--mean").map(|b| Hot::mean_of(&b));
+    let mut o = OnePass::new(&e, &c, hot);
     o.guard = number("--guard", o.guard);
-    o.after = [number("--goes-on-us", 0.0), number("--goes-on-them", 0.0)];
+    o.mean = [number("--mean-us", 0.0), number("--mean-them", 0.0)];
     let (n, w) = (c.m.tiles.len(), c.m.n_waits());
-    println!("read in {:.1} s; gun and frost bring {:.3} hp a tick over all places, to them {:.3}", t0.elapsed().as_secs_f32(), o.rates[0].iter().sum::<f32>() / o.rates[0].len() as f32, o.rates[1].iter().sum::<f32>() / o.rates[1].len() as f32);
+    println!("read in {:.1} s", t0.elapsed().as_secs_f32());
     let cases: Vec<usize> = all("--case").first().map_or((0..4).collect(), |c| vec![c.parse().unwrap()]);
     let mut out = Vec::new();
     for case in cases {
