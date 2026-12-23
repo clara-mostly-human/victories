@@ -103,6 +103,8 @@ pub struct Ways {
     pub engine: bool,
     /// how far the search and the Neural Engine's two threads leave the fast cores to the machine's other bots
     pub spare: rank::Leaves,
+    /// so many lines at most from one turn to the next, those in the wait for the next tick too; 0: as many as the time allows
+    pub most: u32,
     /// `Flow::weighing`
     pub weigh: u32,
     /// how it holds back for the machine's other bots; None: not at all
@@ -206,6 +208,8 @@ struct Store {
     tree: Tree,
     /// the tree it holds
     stamp: u64,
+    /// the lines since the last turn's search began (`Ways::most`)
+    spent: u32,
 }
 
 struct Folder {
@@ -296,7 +300,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             };
             let waves = Waves::new(sea, &wide);
             if !ways.core {
-                stores.push(Mutex::new(Store { tree: Tree::Waves(waves), stamp: 0 }));
+                stores.push(Mutex::new(Store { tree: Tree::Waves(waves), stamp: 0, spent: 0 }));
                 continue;
             }
             Some(waves)
@@ -319,7 +323,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow { out: if nine { 4 } else { 2 }, ..JointHow::default() })),
             None => Tree::Flow(flow),
         };
-        stores.push(Mutex::new(Store { tree, stamp: 0 }));
+        stores.push(Mutex::new(Store { tree, stamp: 0, spent: 0 }));
     }
     Ok(Folder { maps: maps.iter().map(|(net, e)| (net.map.clone(), rules_of(e))).collect(), stores, rest: Rest::default() })
 }
@@ -350,6 +354,9 @@ pub struct Seat {
     sharing: Option<Sharing>,
     /// `Ways::spare`
     spare: rank::Leaves,
+    /// `Ways::most`, and whether this one has not searched yet: a turn's first search begins to count anew
+    most: u32,
+    fresh: bool,
 }
 
 /// What a search found at its root.
@@ -408,7 +415,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
                 Err(TryLockError::WouldBlock) => continue,
             };
             if kept == Some(store.stamp) {
-                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, sharing: None, spare: 0 }, ways);
+                return ready(Seat { folder, store, map, kept: true, out: 0, by: None, weight: 0, sharing: None, spare: 0, most: 0, fresh: true }, ways);
             }
             // (of two free ones the tree that was left alone the longest goes)
             if free.as_ref().is_none_or(|f| store.stamp < f.stamp) {
@@ -422,7 +429,7 @@ pub fn seat(dir: &str, ways: Ways, e: &Engine, kept: Option<u64>) -> Option<Seat
             std::thread::sleep(Duration::from_micros(50));
         }
     }
-    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, sharing: None, spare: 0 }, ways)
+    ready(Seat { folder, store: free?, map, kept: false, out: 0, by: None, weight: 0, sharing: None, spare: 0, most: 0, fresh: true }, ways)
 }
 
 /// After a silence the store is of use again once the GPU has ended all it was given, and empty then.
@@ -430,11 +437,14 @@ fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
     seat.sharing = ways.sharing;
     seat.spare = ways.spare;
+    seat.most = ways.most;
     seat.kept &= !seat.store.tree.lost();
     seat.store.tree.like(ways).then_some(seat)
 }
 
 impl Seat {
+    /// `lines`, or what `Ways::most` leaves of them.
+    fn within(&self, lines: u32) -> u32 { if self.most == 0 { lines } else { lines.min(self.most.saturating_sub(self.store.spent)) } }
     fn stamped(&mut self) -> u64 {
         static STAMPS: AtomicU64 = AtomicU64::new(1);
         self.store.stamp = STAMPS.fetch_add(1, Relaxed);
@@ -446,6 +456,8 @@ impl Seat {
     /// before the first new one. With `Nothing` the search without the setting is next.
     pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
         let _spare = rank::spare(self.spare);
+        if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
+        let lines = self.within(lines).max(1);
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
@@ -482,6 +494,8 @@ impl Seat {
         count(5, (tree.did().0 - was.0) as u32);
         count(6, (tree.did().1 - was.1) as u32);
         let lines = tree.visits().saturating_sub(before);
+        self.store.spent += lines;
+        let tree = &mut self.store.tree;
         if !whole {
             self.folder.stalled(&e.map.name);
             // With enough of the time left another search starts afresh; with little left the tree
@@ -503,6 +517,8 @@ impl Seat {
         if !self.kept {
             return None;
         }
+        let lines = self.within(lines);
+        if lines == 0 { return Some((0, self.store.tree.root()[1 - me].iter().map(|a| (a.0, a.1)).collect())); }
         let _spare = rank::spare(self.spare);
         let tree = &mut self.store.tree;
         tree.sharing(self.sharing.map(|s| Sharing { weight: None, ..s }));
@@ -513,6 +529,8 @@ impl Seat {
         match more {
             Ok(n) => {
                 count(3, n?);
+                self.store.spent += n?;
+                let tree = &mut self.store.tree;
                 Some((n?, tree.root()[1 - me].iter().map(|a| (a.0, a.1)).collect()))
             }
             Err(_) => {

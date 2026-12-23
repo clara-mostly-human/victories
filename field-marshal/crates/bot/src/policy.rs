@@ -593,6 +593,9 @@ pub struct Playbook {
     /// With `tree_pv_flow`: the search leaves the Mac's fast cores to the bots that don't have this, and so do the Neural Engine's own threads. 1: it gets a fast core
     /// while none of them wants it, and does its lines on a slow one otherwise. 2: slow ones only. What answers the ladder stays as it was. 0, the default: off.
     pub tree_pv_flow_spare: u32,
+    /// With `tree_pv_flow`: no more than so many lines from one turn to the next, those in the wait for the next tick too, however fast the machine is. For a bot that
+    /// is to leave the GPU to others most of the time. A turn's searches for several guesses share them by their weights. 0, the default: as many as the time allows.
+    pub tree_pv_flow_lines: u32,
     /// The GPU, the Neural Engine and the fast cores are shared with the machine's other bots: the router
     /// (`fleet chip`) says how much each search may use, by what the bots see (`crate::chip`).
     /// The bot begins every move with all it can use, and goes on so when no router answers. Read from
@@ -871,6 +874,7 @@ impl Default for Playbook {
             tree_pv_flow_weigh: 0,
             tree_pv_flow_engine: false,
             tree_pv_flow_spare: 0,
+            tree_pv_flow_lines: 0,
             chip_router: false,
             tree_iters: 0,
             engine_023: false,
@@ -915,7 +919,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, weigh: self.tree_pv_flow_weigh, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, sharing }
     }
     /// `tree_pv_pull`, or the search's own.
     pub fn pull(&self) -> f32 {
@@ -1338,6 +1342,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_spare").and_then(Value::as_u64) {
             p.tree_pv_flow_spare = x.min(2) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_lines").and_then(Value::as_u64) {
+            p.tree_pv_flow_lines = x.min(1 << 30) as u32;
         }
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;
@@ -4126,7 +4133,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             let left = until.saturating_sub(from).max(3);
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
             times.push([from, from + left, 0]);
-            match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end, None) {
+            // (`tree_pv_flow_lines` by the guesses' weights)
+            let most = if pb.tree_pv_flow_lines > 0 { ((pb.tree_pv_flow_lines as f32 * weight) as u32).max(1) } else { u32::MAX };
+            match f.search(e, &root, &config, None, if share > 0 { share } else { most }, end, None) {
                 Ok(f) if f.stamp.is_some() => found = Some(f),
                 Err(crate::gpuflow::Nothing::Late) if done > 0 => break,
                 other => {

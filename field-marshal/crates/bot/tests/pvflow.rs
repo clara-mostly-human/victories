@@ -128,6 +128,17 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let after = counts();
     println!("values first: {} ticks, {} searches, {} lines", g.ticks, after[0] - before[0], after[2] - before[2]);
     assert!(g.mismatches == 0 && after[4] == before[4] && (after[0] - before[0]) as i32 > g.ticks / 2 && after[1] > before[1] + 10);
+
+    // no more than so many lines from turn to turn, those of the wait for the next tick among them
+    let few = Playbook { tree_pv_flow_lines: 300, tree_pv_fog_ticks: 0, ..with.clone() };
+    let before = counts();
+    let g = play(&Engine::shipped("columns-21"), 17, [&few, &few]);
+    let after = counts();
+    let did = [0, 2, 3].map(|i| after[i] - before[i]);
+    println!("300 lines at most: {} ticks, {} searches, {} lines and {} in the wait", g.ticks, did[0], did[1], did[2]);
+    assert!(g.mismatches == 0 && Playbook::default().tree_pv_flow_lines == 0);
+    // (200 a search and 520 a wait without it)
+    assert!(did[1] == 200 * did[0] && did[2] > 80 * did[0] && did[2] <= 100 * did[0], "{did:?}");
     pv_forget();
     assert_eq!(pv_kept(), (0, 0));
 }
