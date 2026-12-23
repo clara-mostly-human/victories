@@ -1,6 +1,6 @@
 // One tick back over every position of the movement map, both moving at once (WAITS, PLACES, GOS, HOMES come from lib.rs).
 //
-// A worth goes from -32767 to 32767, ours above 0. A table is by our wait, their wait, our home, then their place: what is
+// A worth goes from -32767 to 32767 (250 to 1 hp), ours above 0. A table is by our wait, their wait, our home, then their place: what is
 // read for the homes of one pair of waits lies together.
 
 #include <metal_stdlib>
@@ -8,8 +8,6 @@ using namespace metal;
 
 constant uint NONE = 0xFFFFFFFF;
 constant uint WALL = 0xFFFF;
-constant short UNMARKED = -32768;
-
 // What the waits of this run allow each side (ours, theirs): 0 stands still, 1 may step, 2 may dash, 3 both.
 constant uint CA [[function_constant(0)]];
 constant uint CB [[function_constant(1)]];
@@ -21,29 +19,59 @@ static inline uint go_a(uint i) { return CA == 2 && i > 0 ? i + 8 : i; }
 static inline uint go_b(uint i) { return CB == 2 && i > 0 ? i + 8 : i; }
 static inline uint kind(uint go) { return go == 0 ? 0 : go < 9 ? 1 : 2; }
 
-static inline short marked(short x, short mark) {
-    if (mark == UNMARKED) return x;
-    const short is = mark & ~1;
-    return mark & 1 ? min(x, is) : max(x, is);
-}
+
+// One run: which kind of waits it has and where its part of the list of open positions begins; where its pairs of waits,
+// homes and places are in `lists`, how many homes; where this tick's `asks` begin.
+struct Which {
+    uint kind, from, waits, homes, n_homes, places, asks, pad;
+};
 
 struct Row {
-    uint b, h, at, pair;
+    uint b, h, w, at, pair;
     uint wa[3], wb[3];
 };
-// (`waits`: the pairs of waits of this kind)
-static inline Row row_of(uint2 id, constant uint* waits, constant uchar* next, device const uint* pairs) {
+static inline Row row_at(uint w, uint h, uint b, constant uchar* next, device const uint* pairs) {
     Row r;
-    r.b = id.x;
-    r.h = id.y % HOMES;
-    const uint w = waits[id.y / HOMES], wa = w / WAITS, wb = w % WAITS;
-    r.at = (w * HOMES + r.h) * PLACES + r.b;
-    r.pair = pairs[r.h * PLACES + r.b];
+    r.b = b;
+    r.h = h;
+    r.w = w;
+    const uint wa = w / WAITS, wb = w % WAITS;
+    r.at = (w * HOMES + h) * PLACES + b;
+    r.pair = pairs[h * PLACES + b];
     for (uint k = 0; k < 3; k++) {
         r.wa[k] = next[wa * 3 + k] * WAITS * HOMES * PLACES;
         r.wb[k] = next[wb * 3 + k] * HOMES * PLACES;
     }
     return r;
+}
+
+// ---- what can be had right there
+
+// The setups by where the two stand (our home, their place): ours from x to y in `needs` and `nets`, theirs from z to w,
+// the largest first. What a setup needs and what a position has are 14 fields of 4 bits (`setuppack`): a setup is on where
+// no field of the position is larger than its own.
+static inline bool fits(uint2 has, uint2 needs) {
+    constexpr uint HALF = 0x0f0f0f0f, OVER = 0x10101010;
+    const uint2 a = ((needs & HALF) | OVER) - (has & HALF), b = ((needs >> 4 & HALF) | OVER) - (has >> 4 & HALF);
+    const uint2 c = a & b & OVER;
+    return (c.x & c.y) == OVER;
+}
+static inline short best(uint from, uint to, uint2 has, device const uint2* needs, device const short* nets) {
+    for (uint k = from; k < to; k++) {
+        if (fits(has, needs[k])) return nets[k];
+    }
+    return 0;
+}
+// x: ours, y: theirs (0: none)
+static inline short2 marks_of(Row r, constant Which& which, device const uint4* starts, device const uint2* needs, device const short* nets,
+                              constant uint4* asks) {
+    const uint4 s = starts[r.h * PLACES + r.b], has = asks[which.asks + r.w];
+    return short2(best(s.x, s.y, has.xy, needs, nets), best(s.z, s.w, has.zw, needs, nets));
+}
+// Whoever has a setup on can take it or play on; with both on it lies between the two.
+static inline short marked(short x, short2 mark) {
+    if (mark.x > 0 && mark.y > 0) return clamp(x, (short)-mark.y, mark.x);
+    return mark.x > 0 ? max(x, mark.x) : mark.y > 0 ? min(x, (short)-mark.y) : x;
 }
 
 // Where a pair of moves leads: in `then`, without the part of the waits.
@@ -60,18 +88,24 @@ static inline uint ends_at(uint ga, uint gb, uint h, uint b, uint pair, constant
     return (to & 0xFFFF) * PLACES + theirs[((to >> 16) * PLACES + b) * GOS + gb];
 }
 
-struct Which {
-    uint kind, from;   // which kind of waits this run has, and where its part of the list begins
-};
+// The far end: nothing but what can be had right there.
+kernel void ends(device short* now [[buffer(1)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+                 constant uint* lists [[buffer(9)]], device const uint4* starts [[buffer(14)]], device const uint2* needs [[buffer(15)]],
+                 device const short* nets [[buffer(16)]], constant uint4* asks [[buffer(17)]], constant Which& which [[buffer(30)]],
+                 uint2 id [[thread_position_in_grid]]) {
+    const Row r = row_at(lists[which.waits + id.y / which.n_homes], lists[which.homes + id.y % which.n_homes], lists[which.places + id.x], next, pairs);
+    now[r.at] = r.pair == NONE ? 0 : marked(0, marks_of(r, which, starts, needs, nets, asks));
+}
 
 // The worth of a position where a side can choose for certain without losing by it; the others are put on the list with
 // the middle of their floor and ceiling.
 kernel void back(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
-                 device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const short* marks [[buffer(8)]],
-                 constant uint* waits [[buffer(9)]], device uint* open [[buffer(10)]], device atomic_uint* opens [[buffer(11)]],
+                 device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], constant uint* lists [[buffer(9)]],
+                 device uint* open [[buffer(10)]], device atomic_uint* opens [[buffer(11)]], device const uint4* starts [[buffer(14)]],
+                 device const uint2* needs [[buffer(15)]], device const short* nets [[buffer(16)]], constant uint4* asks [[buffer(17)]],
                  constant Which& which [[buffer(30)]], uint2 id [[thread_position_in_grid]]) {
-    const Row r = row_of(id, waits, next, pairs);
+    const Row r = row_at(lists[which.waits + id.y / which.n_homes], lists[which.homes + id.y % which.n_homes], lists[which.places + id.x], next, pairs);
     bool mixes = false;
     if (r.pair == NONE) {
         now[r.at] = 0;
@@ -116,7 +150,7 @@ kernel void back(device const short* then [[buffer(0)]], device short* now [[buf
         for (uint j = 0; j < NB; j++) {
             if (b2s[j] != WALL) hi = min(hi, most[j]);
         }
-        const short mark = marks[r.at];
+        const short2 mark = marks_of(r, which, starts, needs, nets, asks);
         lo = marked(lo, mark);
         hi = marked(hi, mark);
         mixes = lo < hi;
@@ -128,7 +162,7 @@ kernel void back(device const short* then [[buffer(0)]], device short* now [[buf
             uint at = 0;
             if (simd_is_first()) at = atomic_fetch_add_explicit(&opens[which.kind], n, memory_order_relaxed);
             at = simd_broadcast_first(at);
-            if (mixes) open[which.from + at + mine] = id.y * PLACES + id.x;
+            if (mixes) open[which.from + at + mine] = r.at;
         }
     }
 }
@@ -147,12 +181,12 @@ kernel void mix_groups(device uint* opens [[buffer(11)]], device Groups* groups 
 template <uint NA_MOST, uint NB_MOST>
 [[kernel]] void mix(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                 device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
-                device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const short* marks [[buffer(8)]],
-                constant uint* waits [[buffer(9)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
-                device float* off [[buffer(13)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
+                device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
+                device float* off [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* needs [[buffer(15)]],
+                device const short* nets [[buffer(16)]], constant uint4* asks [[buffer(17)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
     if (id >= groups[which.kind].n) return;
     const uint is = open[which.from + id];
-    const Row r = row_of(uint2(is % PLACES, is / PLACES), waits, next, pairs);
+    const Row r = row_at(is / (HOMES * PLACES), is / PLACES % HOMES, is % PLACES, next, pairs);
     constexpr float NUDGE = 1e-5f;
     short a[NA_MOST * NB_MOST];
     uint m = 0, n = 0;
@@ -253,8 +287,7 @@ template <uint NA_MOST, uint NB_MOST>
     for (uint j = 0; j < n; j++) lo = min(lo, up[j]);
     lo = lo / sx + low;
     hi = hi / sy + low;
-    const short mark = marks[r.at];
-    now[r.at] = marked((short)rint((lo + hi) * 0.5f), mark);
+    now[r.at] = marked((short)rint((lo + hi) * 0.5f), marks_of(r, which, starts, needs, nets, asks));
     if (OFF) off[which.from + id] = hi - lo;
 }
 

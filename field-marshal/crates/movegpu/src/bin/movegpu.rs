@@ -1,93 +1,139 @@
-//! Times steps back over the movement map on the GPU and checks them against trying every move on the CPU.
+//! The movement search with all setups in it, on the GPU: how long it takes, and whether it is right.
 //!
-//! movegpu [MAP] [--ticks N] [--check N]
+//! movegpu [MAP] --setups FILE [--ticks N] [--far N] [--check N] [--boards N] [--again N] [--linger S]
 //!
-//! The example end: they stand beside us where our push throws them into a wall; forbidden: the same the other way round.
+//! FILE: the setups (`setuppack::Pack`), as lines or packed (then it ends in .pack; one is written beside the lines).
+//! --far: how deep the far part is worked out. --check: positions to work out again on the CPU from the tick after, trying
+//! every pair of moves. --boards: how many boards to search from.
 
 use std::time::Instant;
-use victris_engine::geom::{add, chebyshev, octant, DIR_VEC};
 use victris_engine::movemap::{MoveMap, GOS};
-use victris_engine::rules::AttackKind;
+use victris_engine::setuppack::Pack;
 use victris_engine::Engine;
-use victris_movegpu::{mark, MoveGpu, UNMARKED};
+use victris_movegpu::{Arms, MoveGpu, Now, HP};
+
+struct Dice(u64);
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |name: &str, or: usize| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(or);
+    let word = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let flag = |name: &str, or: usize| word(name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(or);
     let map = args.first().filter(|a| !a.starts_with("--")).map_or("columns-21", |s| s.as_str());
+    let (ticks, far, check, boards) = (flag("--ticks", 20), flag("--far", 50), flag("--check", 20_000), flag("--boards", 10));
     let e = Engine::shipped(map);
-    let m = MoveMap::new(&e, |k| args.iter().all(|a| a != "--plain") || !k.x && !k.y);
-    let push = e.rules.attacks.iter().find_map(|a| if let AttackKind::Burst { push } = a.kind { Some(push) } else { None }).unwrap();
-    let slam = m.layer(|a, b, _, wb| {
-        if chebyshev(a, b) != 1 || wb.held > 0 {
-            return false;
-        }
-        let (d, mut p) = (octant(a, b).unwrap(), b);
-        (0..push).any(|_| {
-            let hit = e.map.step_blocked(p, d);
-            p = add(p, DIR_VEC[d as usize]);
-            hit
-        })
-    });
-    let broken = m.swapped(&slam);
-    let marks = |a: u16, b: u16, wa: usize, wb: usize| if m.has(&broken, a, b, wa, wb) { mark(false, 0.0) } else if m.has(&slam, a, b, wa, wb) { mark(true, 1.0) } else { UNMARKED };
-    let (ticks, check) = (flag("--ticks", 50), flag("--check", 200_000));
+    let m = MoveMap::new(&e, |_| true);
+    let t = Instant::now();
+    let file = word("--setups").expect("--setups FILE");
+    let pack = if file.ends_with(".pack") {
+        Pack::from_bytes(&e, &std::fs::read(file).unwrap()).unwrap()
+    } else {
+        let (p, refused) = Pack::new(&e, &std::fs::read_to_string(file).unwrap());
+        println!("{} lines refused {:?}", refused.len(), refused.first());
+        std::fs::write(format!("{file}.pack"), p.to_bytes(&e)).unwrap();
+        p
+    };
+    let mut lists: Vec<usize> = m.homes.iter().flat_map(|a| m.tiles.iter().map(|b| { let l = pack.lies(*a as usize, *b as usize); l.1 - l.0 })).collect();
+    lists.sort_unstable();
+    println!("{map}: {} setups read in {:.1?}; at {} of {} pairs of tiles, half of those have {} at most, the longest list {}", pack.len(), t.elapsed(),
+        lists.iter().filter(|n| **n > 0).count(), lists.len(), { let on: Vec<_> = lists.iter().filter(|n| **n > 0).collect(); *on[on.len() / 2] }, lists.last().unwrap());
     let t = Instant::now();
     let mut g = MoveGpu::open(&m, check > 0).unwrap();
-    g.start(marks);
-    println!("{map}: {} homes, {} rows of {} places; ready in {:.0?}", m.homes.len(), g.rows(), m.tiles.len(), t.elapsed());
-    let mut dice = 7u64;
-    let mut below = |n: usize| {
-        dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((dice >> 33) % n as u64) as usize
-    };
-    let (mut ms, mut least) = (0.0, f64::MAX);
+    g.setups(&pack);
+    println!("ready in {:.0?}", t.elapsed());
+    let mut before = 0;
+    for deep in [5, 10, 20, 30, 40, 50, 60, 80, 100].into_iter().filter(|d| *d < far).chain([far]) {
+        let ms = g.settle(deep).unwrap();
+        let v = g.values();
+        let mean = |f: &dyn Fn(i16) -> f64| v.iter().map(|x| f(*x)).sum::<f64>() / v.len() as f64 / HP as f64;
+        let moved = v.iter().zip(g.older()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        println!("far part, {deep} ticks: {ms:.0} ms on the GPU, {:.2} a tick; worth {:.3} hp on average, {:.3} either way, the most {:.1}; in the last tick no worth changed by more than {:.3} hp; both mixed in {} of {} positions", ms / (deep + 1) as f64,
+            mean(&|x| x as f64), mean(&|x| (x as f64).abs()), *v.iter().max().unwrap() as f32 / HP, moved as f32 / HP, g.mixed(false).0, v.len());
+        before = deep;
+    }
+    println!("the far part is {before} ticks deep");
+    let mut dice = Dice(7);
     let n = m.n_waits();
-    for k in 1..=ticks {
-        let before = if check > 0 { Some(g.values().to_vec()) } else { None };
-        let took = g.back(1).unwrap();
-        ms += took;
-        least = least.min(took);
-        let (mut wrong, mut worst) = (0, 0f64);
-        if let Some(before) = before {
-            let old = |a: u16, b: u16, wa: usize, wb: usize| before[g.place(a, b, wa, wb)];
-            for _ in 0..check {
-                let (a, b, wa, wb) = (m.tiles[below(m.tiles.len())], m.tiles[below(m.tiles.len())], below(n), below(n));
-                if a == b {
+    let (mut wrong, mut worst, mut checked, mut other, mut furthest) = (0, 0f64, 0, 0, 0);
+    let (mut spent, mut most, mut clock) = (0.0, 0f64, 0.0);
+    for board in 0..boards {
+        let now = loop {
+            let (a, b) = (m.tiles[dice.below(m.tiles.len())], m.tiles[dice.below(m.tiles.len())]);
+            let mut arms = || Arms { waits: [dice.below(7) as i32, dice.below(13) as i32, dice.below(15) as i32], power: if dice.below(4) == 0 { dice.below(12) as i32 } else { 0 } };
+            let arms = [arms(), arms()];
+            if a != b {
+                break Now { tiles: [a, b], waits: [dice.below(n), dice.below(n)], arms };
+            }
+        };
+        let mut least = f64::MAX;
+        for _ in 0..flag("--again", 3) {
+            let t = Instant::now();
+            let ms = g.search(&now, ticks, 1, false).unwrap();
+            clock = t.elapsed().as_secs_f64() * 1e3;
+            least = least.min(ms);
+        }
+        println!("board {board}: {ticks} ticks and {far} more in {least:.1} ms on the GPU, {clock:.1} on the clock");
+        spent += least;
+        most = most.max(least);
+        // positions that really come up after `to` ticks, worked out again from the tick after; and the same search without leaving anything out
+        for to in [1, 2, 5, 9, 13].into_iter().filter(|_| check > 0) {
+            g.search(&now, ticks, to, false).unwrap();
+            let (v, old) = (g.values().to_vec(), g.older().to_vec());
+            let settled = now.arms.iter().map(|a| a.waits.iter().copied().max().unwrap().max(a.power)).max().unwrap() as usize;
+            let arms = |j: usize| now.arms.map(|a| a.after(j as i32));
+            let mut at = Vec::new();
+            for _ in 0..check / 5 / boards {
+                let ([mut a, mut b], [mut wa, mut wb]) = (now.tiles, now.waits);
+                for _ in 0..to {
+                    let some = |t: u16, w: usize, d: &mut Dice| { let v: Vec<usize> = (0..GOS).filter(|g| m.may(t, w, *g).is_some()).collect(); v[d.below(v.len())] };
+                    let (ga, gb) = (some(a, wa, &mut dice), some(b, wb, &mut dice));
+                    let (na, nb) = (m.may(a, wa, ga).unwrap(), m.may(b, wb, gb).unwrap());
+                    (a, b) = m.after(a, b, ga, gb);
+                    (wa, wb) = (na, nb);
+                }
+                at.push((a, b, wa, wb));
+                // (where the search starts from the far part the tick after is not in `older`)
+                if to + 1 >= settled {
                     continue;
                 }
-                let want = {
-                    let mut game = Vec::new();
-                    for ga in 0..GOS {
-                        let Some(wa2) = m.may(a, wa, ga) else { continue };
-                        game.push((0..GOS).filter_map(|gb| Some((gb, m.may(b, wb, gb)?))).map(|(gb, wb2)| {
-                            let (a2, b2) = m.after(a, b, ga, gb);
-                            old(a2, b2, wa2, wb2) as f64
-                        }).collect::<Vec<f64>>());
-                    }
-                    let is = marks(a, b, wa, wb);
-                    let (x, to) = (worth(&game), (is & !1) as f64);
-                    if is == UNMARKED { x } else if is & 1 != 0 { x.min(to) } else { x.max(to) }
+                let game: Vec<Vec<f64>> = (0..GOS).filter_map(|ga| Some((ga, m.may(a, wa, ga)?))).map(|(ga, wa2)| {
+                    (0..GOS).filter_map(|gb| Some((gb, m.may(b, wb, gb)?))).map(|(gb, wb2)| {
+                        let (a2, b2) = m.after(a, b, ga, gb);
+                        old[g.place(a2, b2, wa2, wb2)] as f64 / HP as f64
+                    }).collect()
+                }).collect();
+                let [ours, theirs] = g.asks(arms(to), wa, wb);
+                let win = |a: u16, b: u16, q: u64| pack.best(a as usize, b as usize, q).map(|o| pack.win(o).net as f64).filter(|n| *n > 0.0);
+                let x = worth(&game);
+                let want = match (win(a, b, ours), win(b, a, theirs)) {
+                    (Some(g), Some(h)) => x.clamp(-h, g),
+                    (Some(g), None) => x.max(g),
+                    (None, Some(h)) => x.min(-h),
+                    _ => x,
                 };
-                let off = (want - g.values()[g.place(a, b, wa, wb)] as f64).abs();
-                worst = worst.max(off / 32766.0);
-                wrong += (off > 1.01) as usize;
+                let off = (want - v[g.place(a, b, wa, wb)] as f64 / HP as f64).abs();
+                checked += 1;
+                worst = worst.max(off);
+                wrong += (off > 0.01) as usize;
+            }
+            g.search(&now, settled.max(to + 1) + far, to, true).unwrap();
+            let whole = g.values();
+            for (a, b, wa, wb) in at {
+                let p = g.place(a, b, wa, wb);
+                let d = (whole[p] as i32 - v[p] as i32).abs();
+                furthest = furthest.max(d);
+                other += (d > 2) as usize;
             }
         }
-        if k <= 3 || k % 10 == 0 {
-            let v = g.values();
-            let (one, zero) = (v.iter().filter(|x| **x == 32766).count(), v.iter().filter(|x| **x == 0).count());
-            let mean = v.iter().map(|x| *x as f64).sum::<f64>() / 32766.0 / v.len() as f64;
-            let (mixed, off, most) = g.mixed(check > 0);
-            println!("{k:>2} ticks: at 1 {one}, at 0 {zero}, on average {mean:.5}; both mix in {mixed} of {} (bounds {off:.1e} apart, at most {most:.1e}); {took:.2} ms on the GPU; {wrong} of {check} wrong, the most {worst:.1e}", v.len());
-        }
     }
-    println!("{ticks} ticks, one by one: {ms:.1} ms on the GPU, the quickest {least:.2}");
-    g.start(marks);
-    for _ in 0..flag("--again", 3) {
-        let t = Instant::now();
-        let took = g.back(ticks).unwrap();
-        println!("{ticks} ticks in one go: {took:.1} ms on the GPU, {:.1?} on the clock, {:.2} ms a tick", t.elapsed(), took / ticks as f64);
+    println!("{boards} boards: {:.1} ms on average, the longest {most:.1}", spent / boards as f64);
+    if check > 0 {
+        println!("{wrong} of {checked} wrong against trying every pair of moves on the CPU (largest difference {worst:.4} hp); {other} unlike the search of all positions (largest difference {:.4} hp)", furthest as f32 / HP);
     }
     println!("all done");
     std::thread::sleep(std::time::Duration::from_secs(flag("--linger", 0) as u64));
@@ -96,8 +142,8 @@ fn main() {
 /// What a game is worth to the side of the rows, each side mixing: the simplex, in f64.
 fn worth(a: &[Vec<f64>]) -> f64 {
     let (m, n) = (a.len(), a[0].len());
-    let low = a.iter().flatten().fold(f64::MAX, |x, y| x.min(*y)) - 1000.0;
-    let mut t: Vec<Vec<f64>> = a.iter().enumerate().map(|(i, r)| r.iter().map(|v| (v - low) / 1000.0).chain([1.0 + 1e-10 * (i as f64 * 0.618).fract()]).collect()).collect();
+    let low = a.iter().flatten().fold(f64::MAX, |x, y| x.min(*y)) - 10.0;
+    let mut t: Vec<Vec<f64>> = a.iter().enumerate().map(|(i, r)| r.iter().map(|v| (v - low) / 10.0).chain([1.0 + 1e-10 * (i as f64 * 0.618).fract()]).collect()).collect();
     t.push((0..=n).map(|j| if j < n { -1.0 } else { 0.0 }).collect());
     for _ in 0..1000 {
         let Some(q) = (0..n).filter(|j| t[m][*j] < -1e-12).min_by(|x, y| t[m][*x].total_cmp(&t[m][*y])) else { break };
@@ -112,5 +158,5 @@ fn worth(a: &[Vec<f64>]) -> f64 {
         }
         t[p][q] = inv;
     }
-    1000.0 / t[m][n] + low
+    10.0 / t[m][n] + low
 }

@@ -8,13 +8,13 @@
 
 #define NBUF 32
 #define NKERNELS 64
-#define NARGS 14
+#define NARGS 18
 
 typedef struct {
     uint32_t kernel;
     uint32_t bufs[NARGS];   // at index 0.. (0xFFFFFFFF: none)
     uint32_t from[NARGS];   // from which byte on
-    uint32_t consts[4];     // at index 30
+    uint32_t consts[8];     // at index 30
     uint32_t grid[3];       // threads; with `by` a buffer: how many groups stand there at byte grid[0]
     uint32_t group;         // threads in a group
     uint32_t by;            // 0xFFFFFFFF, or the buffer with the number of groups

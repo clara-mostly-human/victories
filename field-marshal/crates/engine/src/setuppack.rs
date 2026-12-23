@@ -200,6 +200,21 @@ impl Pack {
         self.turns[w.first as usize..][..w.turns as usize].iter().map(|(p, t)| (*p, mirrored(&turn(*t), mirror, self.w, self.h))).collect()
     }
 
+    /// For the graphics chip: the setups of a fighter on tile `a` against one on `b` (from, to), the most `net` first, and
+    /// what each asks for and wins.
+    pub fn lies(&self, a: usize, b: usize) -> (usize, usize) {
+        match self.pairs[a * (self.w * self.h) as usize + b] {
+            NONE => (0, 0),
+            k => { let k = (k & 0x3fff_ffff) as usize; (self.starts[k] as usize, self.starts[k + 1] as usize) }
+        }
+    }
+    pub fn asks_for(&self) -> &[u64] {
+        &self.asks
+    }
+    pub fn wins(&self) -> &[Win] {
+        &self.wins
+    }
+
     /// How many setups there are.
     pub fn len(&self) -> usize {
         self.asks.len()
