@@ -4,7 +4,7 @@
 // WvHead.tell: shots that get cells of their own in a wave, at most, where they lead to positions with more than one tick to go
 #define RATE (1u << 31)   // (in `WvJob.first`: these shots are rated for the side that has them)
 struct WvJob {
-    uint place, first;        // the place in `act` times 2, and the side; which 32 shots (in `wave_plan`: how far off tiles are looked at by tick, 4 bits each; `bites`, `near`: how far off it can be, 8 bits each; `bodies`: one tick, 0: all; `none`: one more than the 32 tiles, 0: all)
+    uint place, first;        // the place in `act` times 2, and the side; which 32 shots (in `wave_plan`: how far off it can be by tick, 4 bits each; `bodies`: one tick, 0: all; `none`: one more than the 32 tiles, 0: all)
     float least, likely;
     uint bites, near, bodies, none;
 };
@@ -52,17 +52,24 @@ inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uin
 // that much is a floor of the position with the shot.
 //
 // Most positions never get a plan better than what holds whatever is done: standing still. That one is told in a few words (`WvPlan`);
-// room for all the tiles is only given out when a better one is found.
-#define FFAR 225   // (in a tick's 228 the place that says how far off it can be)
-#define FDASH 226  // (and the one that says how likely at most it dashes in that tick, of ONCE: where it is then no shot can hit it, so
-                   // the tiles do not say that it is there)
+// room for the tiles is only given out when a better one is found (`WvTold`), and only for those within how far off it can be.
 #define ONCE 43690
 #define TWICE 65535   // (with power)
 typedef ushort Chance;
 #define FW 15
 #define FT 228   // (FW * FW, and up to a whole number of words)
+// What a plan comes to, followed by its chances: for each tick first how likely it dashes (of ONCE: where it is then no shot can hit it, so
+// the tiles do not say that it is there), then the tiles as far off as it can be, row by row. It is written before `WvPlan.at` tells of
+// it and not changed while others may read it, and it says itself what floor it is for: so whoever finds it has all of it.
+struct WvTold {
+    float floor;        // what is sure with it, as a worth to its side
+    uint far;           // how far off it can be, 4 bits for each tick (15: anywhere; tiles more than FW / 2 off are not told of one by one)
+    ushort off[8];      // where its tiles are, counted from here
+    ushort cap, none;   // the room in all
+};
+#define TOLD 14         // (in numbers of 2 bytes)
 struct WvPlan {
-    uint at;            // where in `fields` its ticks are, FT numbers each (0: it stands still)
+    uint at;            // where in `fields` the `WvTold` is (0: it stands still)
     // All positions with one key share one entry, and the key leaves out what cannot matter to its worth. It can to where a plan stands,
     // with another shot in the air: 1: neither this side's timers nor its place are in the key (nothing it does matters: then the plan is
     // to stay, which all of them can), 2: nor if the other has power
@@ -81,35 +88,78 @@ inline device WvPlan& fl_plan(device Chance* fields, uint n, int z) { return ((d
 #define LFLAGS 122
 inline device uchar* fl_last(device Chance* fields, device const WvHead& h, uint n, int z) { return (device uchar*)(fields + h.lasts_at) + (ulong)(2 * (h.nmax - 1 - n) + z) * LT; }
 inline int fl_tile(int2 v) { return any(abs(v) > FW / 2) ? -1 : (v.y + FW / 2) * FW + v.x + FW / 2; }
-inline int fl_far(device const WvPlan& p, device const Chance* fields, int k) { return p.at != 0 ? (int)fields[p.at + k * FT + FFAR] : (int)(p.far >> (4 * k)) & 15; }
-inline int fl_dash(device const WvPlan& p, device const Chance* fields, int k) { return p.at != 0 ? (int)fields[p.at + k * FT + FDASH] : 0; }
-// how likely it is on a tile (`fl_tile`) in tick `k`, from 0
-inline int fl_on(device const WvPlan& p, device const Chance* fields, int k, int t) {
+inline device WvTold& fl_told(device Chance* fields, uint at) { return *(device WvTold*)(fields + at); }
+inline device const WvTold& fl_told(device const Chance* fields, uint at) { return *(device const WvTold*)(fields + at); }
+// (`P`: where it lies, or a copy: `fl_seen`)
+template <typename P> inline int fl_far(P p, device const Chance* fields, int k) {
     const uint at = p.at;
-    if (at != 0) return fields[at + k * FT + t];
-    const int hit = (p.power >> k) & 1 ? TWICE : ONCE;
-    if (t == FW * FW / 2) return hit;
-    if (((p.far >> (4 * k)) & 15) == 0) return 0;
-    for (int dir = 0; dir < 8; dir++) {
-        if (p.push[dir] == t && p.from[dir] <= k) return hit;
+    return (int)((at != 0 ? fl_told(fields, at).far : p.far) >> (4 * k)) & 15;
+}
+template <typename P> inline int fl_dash(P p, device const Chance* fields, int k) {
+    const uint at = p.at;
+    return at != 0 ? (int)fields[at + fl_told(fields, at).off[k] - 1] : 0;
+}
+// how likely it is so far off (as its picture shows it) in tick `k`, from 0
+template <typename P> inline int fl_on(P p, device const Chance* fields, int k, int2 v) {
+    const uint at = p.at;
+    const int off = max(abs(v.x), abs(v.y));
+    if (at == 0) {
+        const int hit = (p.power >> k) & 1 ? TWICE : ONCE;
+        if (off == 0) return hit;
+        if (off > ((p.far >> (4 * k)) & 15)) return 0;
+        const int t = fl_tile(v);
+        if (t < 0) return TWICE;
+        for (int dir = 0; dir < 8; dir++) {
+            if (p.push[dir] == t && p.from[dir] <= k) return hit;
+        }
+        return 0;
     }
-    return 0;
+    device const WvTold& of = fl_told(fields, at);
+    const int far = (of.far >> (4 * k)) & 15, b = min(far, FW / 2);
+    if (off > far && far != 15) return 0;
+    if (off > FW / 2) return TWICE;
+    return fields[at + of.off[k] + (v.y + b) * (2 * b + 1) + v.x + b];
 }
-// (and one that may be too far off for a tile: `off`)
-inline int fl_there(device const WvPlan& p, device const Chance* fields, int k, int t, int off) {
-    return t >= 0 ? fl_on(p, fields, k, t) : off <= fl_far(p, fields, k) ? TWICE : 0;
+// A plan of a position that may get a better one at the same moment: as it is now, for all lanes the same. `floor`: what is known of that
+// position, as a worth to the side; what comes back is what this plan is good for.
+inline WvPlan fl_seen(device const WvPlan& p, device const Chance* fields, thread float& floor) {
+    WvPlan is = p;
+    is.at = simd_broadcast_first(is.at);
+    if (is.at != 0) floor = min(floor, fl_told(fields, is.at).floor);
+    return is;
 }
-// Room for a plan of `d` ticks, if there is none yet (0: there is no more). All lanes of a group come here.
-inline uint fl_room(device WvPlan& p, device WvHead& h, int d, uint lane) {
-    uint at = simd_broadcast_first(p.at);
-    if (at != 0) return at;
+// Room for a plan of `d` ticks that go so far (`far`: as `WvTold` has it), and all that is told of it but the chances. `mine`: what this
+// one has is changed only here, and nobody reads it now: if it has the room that is taken. 0: there is no more. All lanes of a group come here.
+inline uint fl_room(device Chance* fields, device const WvPlan& p, device WvHead& h, int d, uint far, float floor, bool mine, uint lane) {
+    uint at = 0;
     if (lane == 0) {
-        at = atomic_fetch_add_explicit(&h.heap, d * FT, memory_order_relaxed);
-        if (at + d * FT > h.heap_max) {
-            atomic_fetch_or_explicit(&h.full, 8192, memory_order_relaxed);
-            at = 0;
+        uint n = TOLD;
+        ushort off[8];
+        for (int k = 0; k < 8; k++) {
+            const int b = min((int)(far >> (4 * k)) & 15, FW / 2);
+            off[k] = n + 1;
+            if (k < d) n += (2 * b + 1) * (2 * b + 1) + 1;
+        }
+        n = (n + 1) & ~1u;
+        at = p.at;
+        uint cap = at == 0 || !mine ? 0 : fl_told(fields, at).cap;
+        if (cap < n) {
+            cap = n;
+            at = atomic_fetch_add_explicit(&h.heap, n, memory_order_relaxed);
+            if (at + n > h.heap_max) {
+                atomic_fetch_or_explicit(&h.full, 8192, memory_order_relaxed);
+                at = 0;
+            }
+        }
+        if (at != 0) {
+            device WvTold& to = fl_told(fields, at);
+            to.floor = floor;
+            to.far = far;
+            for (int k = 0; k < 8; k++) to.off[k] = off[k];
+            to.cap = cap;
         }
     }
+    simdgroup_barrier(mem_flags::mem_device);
     return simd_broadcast_first(at);
 }
 inline int2 wv_come(uint where, int z) {
@@ -136,24 +186,21 @@ inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device Chance* field
         return is == 0 ? 0 : with_power(is * 257, hurt && (on[LFLAGS] & 2) != 0);
     }
     device const WvPlan& p = fl_plan(fields, o.child, z);
-    // (so far off it is only if it can come there at all)
-    const int t = fl_tile(v);
-    if (t < 0) return max(abs(v.x), abs(v.y)) <= fl_far(p, fields, k - 1) ? TWICE : 0;
-    const int is = fl_on(p, fields, k - 1, t);
+    const int is = fl_on<device const WvPlan&>(p, fields, k - 1, v);
     return is == 0 ? 0 : with_power(is, hurt && (p.flags & 2) != 0);
 }
 // how likely it dashes in tick `k`
 inline int wv_dashes(WvCell o, int z, int k, int d, device Chance* fields, device const WvHead& h) {
     if (k > d || o.child == NONE) return 0;   // (in a last tick it leads nowhere)
     if (o.child >= LATER) return ONCE;
-    return d == 1 ? 0 : fl_dash(fl_plan(fields, o.child, z), fields, k - 1);
+    return d == 1 ? 0 : fl_dash<device const WvPlan&>(fl_plan(fields, o.child, z), fields, k - 1);
 }
 // how far off a side can be after `k` ticks, by the plan that stands behind what is known
 inline int wv_far(WvCell o, int z, int k, int d, device Chance* fields, device const WvHead& h) {
     if (k > d) return 0;
     if (o.child == NONE) return (o.where >> 25) & 1 ? 0 : 1;
     if (o.child >= LATER) return 99;
-    return d == 1 ? (int)fl_last(fields, h, o.child, z)[LFAR] : fl_far(fl_plan(fields, o.child, z), fields, k - 1);
+    return d == 1 ? (int)fl_last(fields, h, o.child, z)[LFAR] : fl_far<device const WvPlan&>(fl_plan(fields, o.child, z), fields, k - 1);
 }
 // Of a new position, with `d` ticks to go: what is known holds whatever is done there. So for standing still, say, but for one push
 // of the other's repulsor (it is not ready a second time).
@@ -205,8 +252,7 @@ inline void wv_sup(thread WvSup& u, device const float* mix, device const uint* 
     }
 }
 // A side's floor has got better (`wave_worth`): the chances of the plan behind it, from the mix over its guessed turns. A group for a
-// plan, a lane every 32nd tile. In its job: how far from where it stands the tiles go that count, by tick (4 bits each), and how far off
-// it can be (8 bits each).
+// plan, a lane every 32nd tile. In its job: how far off it can be, by tick (4 bits each).
 kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device const WvNode* nodes [[buffer(6)]], device const WvJob* jobs [[buffer(8)]],
                       device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]], device const uint* act [[buffer(17)]],
                       device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]], device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]],
@@ -243,13 +289,14 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const float by = 1.0f / u.all;
-    device Chance* to = fields + fl_plan(fields, id, z).at;
-    for (int k = 1; k <= (int)r; k++, to += FT) {
+    device Chance* all_of = fields + fl_plan(fields, id, z).at;
+    device const WvTold& told = *(device const WvTold*)all_of;
+    for (int k = 1; k <= (int)r; k++) {
         // (a job for one tick, and for one piece of it)
         if (job.bodies != 0 && k != (int)job.bodies) continue;
         // (only tiles where it can be, or could before; the last of them stands for the dashes: no odd square is a multiple of 32)
-        const int box = (job.first >> (4 * k - 4)) & 15, wide = 2 * box + 1, tiles = wide * wide;
-        if (lane == 0) to[FFAR] = ((k <= 4 ? job.bites : job.near) >> (8 * ((k - 1) & 3))) & 255;
+        const int box = min((int)(job.first >> (4 * k - 4)) & 15, FW / 2), wide = 2 * box + 1, tiles = wide * wide;
+        device Chance* to = all_of + told.off[k - 1];
         const int begin = job.none == 0 ? (int)lane : 32 * (int)(job.none - 1) + (int)lane;
         const int mine = job.none == 0 ? (tiles - (int)lane + 32) / 32 : begin <= tiles ? 1 : 0;    // (this lane's: `lane`, `lane` + 32 and so on up to `tiles`)
         int2 v[8];
@@ -288,7 +335,7 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
         }
         for (int y = 0; y < mine; y++) {
             const int t = begin + 32 * y;
-            to[y == last ? FDASH : fl_tile(int2(t % wide - box, t / wide - box))] = (Chance)min(ceil(most[y] * by + 0.3f), (float)TWICE);
+            to[y == last ? -1 : t] = (Chance)min(ceil(most[y] * by + 0.3f), (float)TWICE);
         }
     }
 }

@@ -183,6 +183,7 @@ struct WvHead {
     uint opens[3];          // and of `wave_open`
     atomic_uint heap;       // room for chances of plans (`fl_room`): given out, and in all
     uint heap_max;
+    atomic_uint odd;        // mixes that came out as no numbers at all (nothing is taken from those)
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;
@@ -190,6 +191,8 @@ constant uint BARE = 0x80000000;
 constant uint KIN = 0x40000000;
 
 // How near a floor and a ceiling are to be with `d` ticks to go: each tick adds its part to what the positions after leave open.
+// (the compiler takes it that all are numbers)
+inline bool wv_number(float x) { return (as_type<uint>(x) & 0x7F800000) != 0x7F800000; }
 inline float wv_eps(device const WvHead& h, uint d) { return h.eps * (1 + 0.8f * ((float)d - 2)); }
 inline uint wv_add(device WvCount& c, uint k) {
     uint i = atomic_fetch_add_explicit(&c.n, k, memory_order_relaxed);

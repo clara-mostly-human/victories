@@ -685,7 +685,8 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         for (m, l) in made.iter().zip(lists) {
             let (l, few) = l.ok_or("a turn without a number")?;
             if !gpu.wave_new_list(m.4, &l, few, room.turns) {
-                return Err(format!("no room for the lists: {:?}", gpu.wave_held()));
+                went.told = gpu.wave_told();
+                return Ok((sound, no_room(gpu, went, hints, t0)));
             }
             went.made += 1;
         }
@@ -708,14 +709,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         went.told = gpu.wave_told();
         went.last = gpu.ends;
         if went.told.full != 0 {
-            // (what was known when all still had room holds)
-            (went.lists, went.turns) = (gpu.wave_held().0, gpu.wave_held().1 as u32);
-            eprintln!("no room after {} waves, what was known before stays: {:?}", went.told.waves, went.told);
-            hints.known.clear();
-            hints.of = 0;
-            went.waves = went.told.waves;
-            went.secs = t0.elapsed().as_secs_f64();
-            return Ok((sound, went));
+            return Ok((sound, no_room(gpu, went, hints, t0)));
         }
         sound = (0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect();
         if !first {
@@ -797,6 +791,17 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     hints.of = number;
     went.secs = t0.elapsed().as_secs_f64();
     Ok(((0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect(), went))
+}
+
+/// There is no room to go on: what was known when all still had some holds, and is what comes back.
+fn no_room(gpu: &mut LastGpu, mut went: Went, hints: &mut Hints, t0: Instant) -> Went {
+    (went.lists, went.turns) = (gpu.wave_held().0, gpu.wave_held().1 as u32);
+    eprintln!("no room after {} waves, what was known before stays: {:?}, {} lists of {} turns", went.told.waves, went.told, went.lists, went.turns);
+    hints.known.clear();
+    hints.of = 0;
+    went.waves = went.told.waves;
+    went.secs = t0.elapsed().as_secs_f64();
+    went
 }
 
 /// May the other hit each side with power in a last tick? (By a pad it can come to, by its own step or pushed there.)

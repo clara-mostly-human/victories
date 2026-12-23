@@ -44,6 +44,7 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         nodes[n].base = nodes[n].kin = NONE;
         nodes[n].kin_first = nodes[n].kin_next = 0;
         nodes[n].veil = nodes[n].opened = nodes[n].next = 0;
+        nodes[n].spare[0] = r - 1;
         nodes[n].news = nodes[n].took = nodes[n].kin_news = nodes[n].kin_took = nodes[n].told = 0;
     }
     for (int z = 0; z < 2; z++) {
@@ -215,28 +216,34 @@ inline void kin_lift(thread const Ctx& c, uint id, int d, device const WvState* 
     for (int z = 0; z < 2; z++) {
         if (by[z] == NONE) continue;
         // (and the plan, as this one's picture has it)
-        device const WvPlan& from = fl_plan(fields, by[z], z);
+        float floor = simd_broadcast_first(z == 0 ? v.x : -v.y);
+        const float held = floor;
+        const WvPlan from = fl_seen(fl_plan(fields, by[z], z), fields, floor);
         device WvPlan& plan = fl_plan(fields, id, z);
         if (simd_all((plan.flags & 1) != 0)) continue;
-        const uint room = fl_room(plan, h, d, lane);
+        uint far = 0;
+        for (int k = 0; k < d; k++) far |= (uint)fl_far<thread const WvPlan&>(from, fields, k) << (4 * k);
+        far = simd_broadcast_first(far);
+        // (not if what is known of it is of a plan that is not there yet)
+        const uint room = simd_any(floor < held - 1e-4f) ? 0 : fl_room(fields, plan, h, d, far, held, false, lane);
         if (room == 0) {
             if (z == 0) v.x = v0.x; else v.y = v0.y;
             continue;
         }
-        device Chance* on = fields + room;
+        device const WvTold& told = fl_told(fields, room);
         device const WvState& s = states[id];
         const bool more = simd_any((from.flags & 2) != 0 && (plan.flags & 2) == 0 && gets_power(c, s, z == 0 ? 1 - s.x : s.x, d));
         const int mine = states[id].pic, its = states[by[z]].pic, a = q.kin_pic, b = nodes[by[z]].kin_pic;
-        for (int t = lane; t < FW * FW; t += 32) {
-            int2 at = turned_back(mine, t % FW - FW / 2, t / FW - FW / 2);
-            at = turned(a, at.x, at.y);
-            at = turned_back(b, at.x, at.y);
-            const int was = fl_tile(turned(its, at.x, at.y));
-            for (int k = 0; k < d; k++) on[k * FT + t] = with_power(fl_on(from, fields, k, was), more);
-        }
-        for (int k = lane; k < d; k += 32) {
-            on[k * FT + FFAR] = fl_far(from, fields, k);
-            on[k * FT + FDASH] = fl_dash(from, fields, k);
+        for (int k = 0; k < d; k++) {
+            const int box = min((int)(far >> (4 * k)) & 15, FW / 2), wide = 2 * box + 1;
+            device Chance* on = fields + room + told.off[k];
+            if (lane == 0) on[-1] = fl_dash<thread const WvPlan&>(from, fields, k);
+            for (int t = lane; t < wide * wide; t += 32) {
+                int2 at = turned_back(mine, t % wide - box, t / wide - box);
+                at = turned(a, at.x, at.y);
+                at = turned_back(b, at.x, at.y);
+                on[t] = with_power(fl_on<thread const WvPlan&>(from, fields, k, turned(its, at.x, at.y)), more);
+            }
         }
         simdgroup_barrier(mem_flags::mem_device);
         if (lane == 0) plan.at = room;
@@ -263,21 +270,20 @@ struct VeilWay {
 inline VeilWay veil_way(uint veil, uint p, device const WvState* states, device const WvNode* nodes) {
     return VeilWay{(int)(veil & 7), nodes[p].base != NONE ? (int)(nodes[p].veil & 7) : -1, states[p].pic};
 }
-inline int veil_tile(int2 v, VeilWay w) {
+inline int2 veil_tile(int2 v, VeilWay w) {
     v = turned(w.veil, v.x, v.y);
     if (w.back >= 0) {
         v = turned_back(w.back, v.x, v.y);
         v = turned(w.pic, v.x, v.y);
     }
-    return fl_tile(v);
+    return v;
 }
 // What the shots of the other side can take from side `z` at most, if it does what is behind the floor of `plan`, with `d` ticks to go.
-inline float veil_cost(thread const Ctx& c, thread const Win& W, device const WvState& s, device const WvNode& q, uint plan, int z, int d, device const WvState* states,
+inline float veil_cost(thread const Ctx& c, thread const Win& W, device const WvState& s, device const WvNode& q, uint plan, thread const WvPlan& on, int z, int d, device const WvState* states,
                        device const WvNode* nodes, device Chance* fields, device const WvHead& h, uint lane, thread float& slowed) {
     const int i = z == 0 ? s.x : 1 - s.x;
     const VeilWay way = veil_way(q.veil, plan, states, nodes);
     const int2 me = int2(s.f[i].px, s.f[i].py);
-    device const WvPlan& on = fl_plan(fields, plan, z);
     const bool more = simd_any((on.flags & 2) != 0 && gets_power(c, s, 1 - i, d));
     float is = 0;
     // (a lane a shot)
@@ -292,9 +298,7 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
             const int end = fl_tick(c, W, f, at, n);
             if (end == 2) hurt = TWICE;
             for (int y = 0; y < n; y++) {
-                const int2 v = at[y] - me;
-                const int t = veil_tile(v, way);
-                hurt += with_power(fl_there(on, fields, k - 1, t, max(abs(v.x), abs(v.y))), more);
+                hurt += with_power(fl_on<thread const WvPlan&>(on, fields, k - 1, veil_tile(at[y] - me, way)), more);
             }
             if (end != 0) break;
         }
@@ -313,19 +317,17 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
         for (int l = lane; l < side * side * last; l += 32) {
             const int k = l / (side * side) + 1, x = l % side - wide, y = l / side % side - wide;
             const int2 v = int2(b.px + x, b.py + y) - me;
-            const int t = veil_tile(v, way);
-            if (k == off) hurt += with_power(fl_there(on, fields, k - 1, t, max(abs(v.x), abs(v.y))), more);
+            const int2 t = veil_tile(v, way);
+            if (k == off) hurt += with_power(fl_on<thread const WvPlan&>(on, fields, k - 1, t), more);
             // (no other step before the end: it does not matter)
             if (k + c.R->move_cooldown > d) continue;
-            int there = k == 1 ? (all(v == 0) ? ONCE : 0) : fl_there(on, fields, k - 2, t, max(abs(v.x), abs(v.y)));
+            int there = k == 1 ? (all(v == 0) ? ONCE : 0) : fl_on<thread const WvPlan&>(on, fields, k - 2, t);
             if (there == 0) continue;
             // (one that is stopped by the other steps too: only where they cannot meet it is seen by where it is after)
             if ((q.veil & 32) == 0) {
                 int gone = 0;
                 for (int dir = 0; dir < 8; dir++) {
-                    const int2 w = v + int2(DXS[dir], DYS[dir]);
-                    const int to = veil_tile(w, way);
-                    gone += fl_there(on, fields, k - 1, to, max(abs(w.x), abs(w.y)));
+                    gone += fl_on<thread const WvPlan&>(on, fields, k - 1, veil_tile(v + int2(DXS[dir], DYS[dir]), way));
                 }
                 there = min(there, gone);
             }
@@ -335,14 +337,12 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
         // not been pushed on or stopped)
         const int2 mid = int2(b.px, b.py) - me;
         for (int k = lane + 2; k <= last && k + c.R->move_cooldown <= d; k += 32) {
-            int there = fl_dash(on, fields, k - 2);
-            if (there == 0 || max(abs(mid.x), abs(mid.y)) - wide > fl_far(on, fields, k - 2)) continue;
+            int there = fl_dash<thread const WvPlan&>(on, fields, k - 2);
+            if (there == 0 || max(abs(mid.x), abs(mid.y)) - wide > fl_far<thread const WvPlan&>(on, fields, k - 2)) continue;
             if ((q.veil & 32) == 0) {
                 int gone = 0;
                 for (int y = -wide - 1; y <= wide + 1; y++) for (int x = -wide - 1; x <= wide + 1; x++) {
-                    const int2 w = mid + int2(x, y);
-                    const int to = veil_tile(w, way);
-                    gone += fl_there(on, fields, k - 1, to, max(abs(w.x), abs(w.y)));
+                    gone += fl_on<thread const WvPlan&>(on, fields, k - 1, veil_tile(mid + int2(x, y), way));
                 }
                 there = min(there, gone);
             }
@@ -409,9 +409,11 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
     float2 v = v0, is = e0;
     for (int z = 0; z < 2; z++) {
         float slowed;
-        const float cost = veil_cost(c, W, s, q, q.base, z, d, states, nodes, fields, h, lane, slowed);
+        float best = z == 0 ? b.x : -b.y;
+        WvPlan from = fl_seen(fl_plan(fields, q.base, z), fields, best);
+        const float cost = veil_cost(c, W, s, q, q.base, from, z, d, states, nodes, fields, h, lane, slowed);
         const float had = z == 0 ? v.x : -v.y;
-        float to = (z == 0 ? b.x : -b.y) - cost;
+        float to = best - cost;
         uint plan = q.base;
         // Or by the plan of another that has a shot in the air: against it that plan has been made. (Not if its side's own shots
         // are part of it.)
@@ -432,46 +434,50 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             if (at.x == 0) continue;
             tried++;
             float late;
-            const float by = of.x - veil_cost(c, W, s, q, at.x - 1, z, d, states, nodes, fields, h, lane, late);
+            float its = of.x;
+            const WvPlan other = fl_seen(fl_plan(fields, at.x - 1, z), fields, its);
+            const float by = its - veil_cost(c, W, s, q, at.x - 1, other, z, d, states, nodes, fields, h, lane, late);
             if (by > to) {
                 to = by;
+                from = other;
                 slowed = late;
                 plan = at.x - 1;
             }
         }
         device WvPlan& its_plan = fl_plan(fields, id, z);
         const bool stays = simd_any((its_plan.flags & 1) != 0);
-        const uint room = to <= had + 0.05f * wv_eps(h, d) ? 0 : stays ? 1 : fl_room(its_plan, h, d, lane);
-        if (room != 0) {
-            if (z == 0) v.x = to; else v.y = -to;
+        if (to > had + 0.05f * wv_eps(h, d) && !stays) {
             // (and the plan, as this one's picture has it)
-            device const WvPlan& from = fl_plan(fields, plan, z);
-            device Chance* on = fields + room;
             const VeilWay way = veil_way(q.veil, plan, states, nodes);
             const bool stronger = simd_any((from.flags & 2) != 0 && (its_plan.flags & 2) == 0 && gets_power(c, s, z == 0 ? 1 - s.x : s.x, d));
             // (made slower it can be anywhere that it could have got to, or where it is pushed from there)
             const int late = (int)ceil(min(slowed, 1.0f) * TWICE), push = (q.veil & 32) != 0 && W.w->burst_at >= 0 ? c.R->atk_push[W.w->burst_at] : 0;
-            const int upto = stays ? 0 : d;
-            int far = 0, reach[17];
-            for (int k = 0; k < upto; k++) {
-                const int its = simd_broadcast_first(fl_far(from, fields, k));
+            int far = 0;
+            uint reach = 0;
+            for (int k = 0; k < d; k++) {
+                const int its = fl_far<thread const WvPlan&>(from, fields, k);
                 far = max(far, its);
-                reach[k] = late > 0 && k > 0 ? far + push : its;
+                reach |= (uint)min(late > 0 && k > 0 ? far + push : its, 15) << (4 * k);
             }
-            for (int t = lane; t < FW * FW && upto > 0; t += 32) {
-                const int2 at = turned_back(s.pic, t % FW - FW / 2, t / FW - FW / 2);
-                const int was = veil_tile(at, way), off = max(abs(at.x), abs(at.y));
-                for (int k = 0; k < upto; k++) {
-                    const int is = with_power(fl_on(from, fields, k, was), stronger);
-                    on[k * FT + t] = late > 0 && k > 0 && off <= reach[k] ? min(is + late, TWICE) : is;
+            reach = simd_broadcast_first(reach);
+            const uint room = fl_room(fields, its_plan, h, d, reach, to, false, lane);
+            if (room == 0) continue;
+            device const WvTold& told = fl_told(fields, room);
+            for (int k = 0; k < d; k++) {
+                const int box = min((int)(reach >> (4 * k)) & 15, FW / 2), wide = 2 * box + 1;
+                device Chance* on = fields + room + told.off[k];
+                if (lane == 0) on[-1] = late > 0 && k > 0 ? min(fl_dash<thread const WvPlan&>(from, fields, k) + late, ONCE) : fl_dash<thread const WvPlan&>(from, fields, k);
+                for (int t = lane; t < wide * wide; t += 32) {
+                    const int2 at = turned_back(s.pic, t % wide - box, t / wide - box);
+                    const int is = with_power(fl_on<thread const WvPlan&>(from, fields, k, veil_tile(at, way)), stronger);
+                    on[t] = late > 0 && k > 0 ? min(is + late, TWICE) : is;
                 }
             }
-            for (int k = lane; k < upto; k += 32) {
-                on[k * FT + FFAR] = reach[k];
-                on[k * FT + FDASH] = late > 0 && k > 0 ? min(fl_dash(from, fields, k) + late, ONCE) : fl_dash(from, fields, k);
-            }
             simdgroup_barrier(mem_flags::mem_device);
-            if (lane == 0 && !stays) its_plan.at = room;
+            if (lane == 0) its_plan.at = room;
+        }
+        if (to > had + 0.05f * wv_eps(h, d)) {
+            if (z == 0) v.x = to; else v.y = -to;
         }
         // (nobody has tried it: with the shots a side can hope for what it has without them)
         if (z == 0 && !untried(e.x)) is.x = untried(is.x) ? e.x : max(is.x, e.x - cost);
@@ -1142,6 +1148,18 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
     }
     if (lane != 0) return;
     for (int z = 0; z < 2; z++) {
+        // (what came out as no number: all alike, to begin again from)
+        float all_of = 0;
+        bool numbers = true;
+        for (int i = 0; i < WG; i++) {
+            numbers = numbers && as_type<uint>(mix[z].p[i]) <= as_type<uint>(2.0f);
+            all_of += mix[z].p[i];
+        }
+        if (((work >> (1 + z)) & 1) && !(numbers && all_of > 0.5f)) {
+            for (int i = 0; i < WG; i++) mix[z].p[i] = i < q.n[z] ? 1.0f / q.n[z] : 0.0f;
+            if (!wv_number(mix[z].holds)) mix[z].holds = -1000;
+            atomic_fetch_add_explicit(&h.odd, 1, memory_order_relaxed);
+        }
         aims[place * 2 + z].rated = rated[z] ? 1 : 0;
         if ((work >> (1 + z)) & 1) q.hope[z] = z == 0 ? mix[z].holds : -mix[z].holds;
         q.firm[z] = firm[z];
@@ -1198,6 +1216,11 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         device const WvAims& all_else = aims[place * 2 + z];
         sure = min(simd_min(sure), all_else.least);
         likely = min(simd_min(likely), all_else.likely);
+        // (a mix of no numbers holds nothing)
+        if (!wv_number(sure) || !wv_number(whole) || whole < 0.5f) {
+            sure = likely = -INFINITY;
+            if (lane == 0) atomic_fetch_add_explicit(&h.odd, 1, memory_order_relaxed);
+        }
         // Better than what is known: then the chances are those of this mix.
         if (sure < (z == 0 ? out.x : -out.y) + 0.05f * wv_eps(h, r)) sure = -INFINITY;     // (not worth it)
         {
@@ -1206,13 +1229,9 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         }
         if (r < h.depth && sure > (z == 0 ? out.x : -out.y) && (fl_plan(fields, id, z).flags & 1) == 0) {
             device WvPlan& plan = fl_plan(fields, id, z);
-            const bool had = simd_any(plan.at != 0);
-            const uint room = fl_room(plan, h, r, lane);
-            // (what lies there is anything: nought where the plan is not)
-            for (uint k = lane; k < r * (FT / 2) && room != 0 && !had; k += 32) ((device uint*)(fields + room))[k] = 0;
             // How far off it can be tick by tick, and the groups for the tiles in between.
             device const uint* ex = extras + q.xat[1 - z];
-            int far[8], box[8];
+            uint far = 0;
             uint many = 0;
             for (uint j = few + lane; j < few + all_else.n; j += 32) many += (ex[j - few] & XREST) != 0;
             many = simd_sum(many);
@@ -1227,19 +1246,15 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
                         f = max(f, max(come.x, come.y) + (k == 1 ? 0 : wv_far(o, z, k - 1, r - 1, fields, h)));
                     }
                 }
-                far[k] = simd_max(f);
-                box[k] = min(max(far[k], had ? fl_far(plan, fields, k - 1) : 0), FW / 2);
+                far |= (uint)min(simd_max(f), 15) << (4 * k - 4);
             }
-            simdgroup_barrier(mem_flags::mem_device);
+            const uint room = fl_room(fields, plan, h, r, far, sure, true, lane);
             if (room == 0) sure = -INFINITY;
             if (lane == 0 && room != 0) {
                 plan.at = room;
-                WvJob job = WvJob{place * 2 + z, 0, 0, 0, 0, 0, 0, 0};
-                for (int k = 1; k <= (int)r; k++) {
-                    job.first |= (uint)box[k] << (4 * k - 4);
-                    if (k <= 4) job.bites |= (uint)min(far[k], 255) << (8 * (k - 1));
-                    else job.near |= (uint)min(far[k], 255) << (8 * (k - 5));
-                }
+                WvJob job = WvJob{place * 2 + z, far, 0, 0, 0, 0, 0, 0};
+                int box[9];
+                for (int k = 1; k <= (int)r; k++) box[k] = min((int)(far >> (4 * k - 4)) & 15, FW / 2);
                 // (one group for all of it, or where that is too long one for each tick, or for 32 tiles of it: the slowest group is what all wait for)
                 const uint each = (few + many) * u.n;
                 uint blocks = 0;
