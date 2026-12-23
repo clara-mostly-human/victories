@@ -291,15 +291,16 @@ impl Forest {
 struct Plot { m: Arc<Mind>, stream: usize }
 
 /// Room that lines need: up to three of five make a position's lists. Those of a position begin with two STEPs, and few ever get the other
-/// 6 to 11: on the whole it was 1.2 STEPs a line. A tree that needs more gets it (`Tree::here`).
-fn room_for(lines: usize) -> [usize; 3] { [lines + 64, lines * 3 / 5 + 64, lines * 3 / 2 + 8 * LISTS_ROOM] }
+/// 6 to 11: on the whole it was 1.2 STEPs a line. A tree that needs more gets it (`Tree::here`). A wave gives a tree lines only where all
+/// `most` of them find room, whatever they need, so that much is always there beyond them: a tree without it would ask for ever.
+fn room_for(lines: usize, most: usize) -> [usize; 3] { [lines + most.max(64), lines * 3 / 5 + most.max(64), lines * 3 / 2 + most.max(8) * LISTS_ROOM] }
 
 impl Ground for Plot {
     fn plant(&self, _net: &PvNet, root: &State, tiles: &[Aim; 2], corner: [u8; 2], v: f32, acts: [&[Act]; 2], lines: u32) -> Option<Box<dyn Planted>> {
         let f = &self.m.f;
         if f.broke.load(Ordering::Relaxed) { return None; }
         let pos = f.tables.pack(root).map_err(|e| eprintln!("forest: {e}")).ok()?;
-        let [nodes, grown, room] = room_for(lines as usize);
+        let [nodes, grown, room] = room_for(lines as usize, f.how.most);
         let like = FTree { net: self.m.place as u32, aim: GAims::new(tiles, corner), ..FTree::default() };
         let (slot, len, t) = f.make(nodes, grown, room + 1 + 2 * ROOT_LIST / STEP, &like);
         let mut tree = Tree { m: self.m.clone(), f: f.clone(), stream: self.stream, slot, len, t, here: Arc::new(AtomicBool::new(true)), stop: 0, pairs: Vec::new() };
@@ -373,7 +374,7 @@ impl Tree {
                 if old[i].at[0] != 0 { acts += [0, 1].map(|x| there(&old[i], x).div_ceil(STEP)).iter().sum::<usize>(); }
             }
         }
-        let [n, g, a] = room_for(lines);
+        let [n, g, a] = room_for(lines, self.f.how.most);
         let (slot, len, t) = self.f.make(nodes as usize + n, grown + g, acts + a + 1 + 2 * ROOT_LIST / STEP, &self.t);
         let mut to = Tree { m: self.m.clone(), f: self.f.clone(), stream: self.stream, slot, len, t, here: self.here.clone(), stop: 0, pairs: Vec::new() };
         let (mut g, mut a) = (0u32, 1u32);

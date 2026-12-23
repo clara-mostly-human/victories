@@ -34,11 +34,11 @@ check) # the trees on the GPU against the processor's own search, and the leak c
     cmp out/leak-a.own out/leak-b.own && echo "24 games with all that is hidden made up anew: byte for byte the same" ;;
 speed) play speed 240 "$map" "$games" "$store" 8 ;;
 steps) play steps 60 "$map" "$games" "$store" 8 --time 20 ;;
-sweep) # (32 GB: what more games at once and more queues bring)
-    play g192 50 "$map" 192 "$store" 8
-    play g288 50 "$map" 288 "$store" 8
-    play g288s3 50 "$map" 288 "$store" 8 --streams 3
-    play g288s4 50 "$map" 288 "$store" 8 --streams 4
-    play g288steps 50 "$map" 288 "$store" 8 --time 20 ;;
+sweep) # (what more lines of a tree in one wave and a third queue bring)
+    play k8 50 "$map" "$games" "$store" 8
+    play k16 50 "$map" "$games" "$store" 16
+    play k32 50 "$map" "$games" "$store" 32
+    play k16s3 50 "$map" "$games" "$store" 16 --streams 3
+    play k16steps 50 "$map" "$games" "$store" 16 --time 20 ;;
 *) sed -n 2,3p "$0" ;;
 esac
