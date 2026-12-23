@@ -7,6 +7,7 @@ pub mod arena;
 pub mod fleet_hook;
 pub mod gpu;
 pub mod gpuflow;
+pub mod link;
 pub mod policy;
 pub mod session;
 pub mod tracker;
