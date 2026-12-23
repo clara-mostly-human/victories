@@ -14,6 +14,10 @@
 //! all, until the two see each other, and only then as the other side does: a plan is a walk of several turns, and one step of it alone, then left, shows nothing.
 //! The line says the book's name for why it was tried, and its first move. --show: after it a line for each tick of that game: both places, hp, waits of gun, frost,
 //! push, dash and step, what both do, whether they see each other, and what hits.
+//!
+//! --sight: turns in sight and the switch `seen_open` of the first book instead. Of every such turn whose step `marshal::dark::seen_closed` changes, both steps played
+//! on --times times (each time with 40 lines more, so that the games part): `first` the search's own, `seen` the one in its place. The line has the tick by 10 with
+//! the time's number, 0 for the turns since last seen, and for the numbers of a hidden turn how open the step is over all the other's moves, then zeros.
 
 use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
@@ -164,6 +168,43 @@ fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[
     Some(out)
 }
 
+/// The lines of `--sight` for one position. `books`: for the choice, and by time for the rest of the game.
+fn in_sight(r: &Replay, now: &Now, i: usize, name: &str, book: &Playbook, on: &[Playbook], turns: usize) -> Option<String> {
+    let mut n = now.clone();
+    let views = [0, 1].map(|j| n.told(j));
+    LAST_ROOT.with(|l| l.borrow_mut().take());
+    let had = plays(&n, i, &views[i], &Playbook { seen_open: String::new(), ..book.clone() });
+    let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
+    let tried: Vec<(RawTurn, u32, f32)> = root.acts[i].iter().map(|a| (a.0, a.1, a.2 as f32)).collect();
+    let other = tried[marshal::dark::seen_closed(&n.t[i], book, &root.root, &tried, &had)?].0;
+    let open = marshal::dark::seen_opens(&n.t[i], &root.root)?;
+    n.t[i].dark = None;
+    let mut out = String::new();
+    for (time, pb) in on.iter().enumerate() {
+        let theirs = plays(&n, 1 - i, &views[1 - i], pb);
+        for (why, ours) in [("first", had), ("seen", other)] {
+            let (mut m, mut both, from, mut came) = (n.clone(), [theirs; 2], n.ahead(i), Vec::new());
+            both[i] = ours;
+            for k in 1..=turns {
+                m.step(r, &both);
+                if k % 5 == 0 {
+                    came.push((m.ahead(i) - from).to_string());
+                }
+                if m.s.result.is_some() {
+                    break;
+                }
+                let views = [0, 1].map(|j| m.told(j));
+                both = [0, 1].map(|j| plays(&m, j, &views[j], pb));
+            }
+            while came.len() < turns / 5 {
+                came.push((m.ahead(i) - from).to_string());
+            }
+            out += &format!("{name}-{i}\t{}\t0\t{why}\t{}\t{:.3}\t0\t0\t0\t0\t0\t0\t{}\n", now.s.tick * 10 + time as i32, go_of(&ours), open[go_of(&ours)]?, came.join("\t"));
+        }
+    }
+    Some(out)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let text = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
@@ -176,6 +217,8 @@ fn main() {
         let name = std::path::Path::new(&a[1]).file_stem().unwrap().to_string_lossy().to_string();
         (name, book(&a[1], opt("--iters", 300)))
     }).collect();
+    let sight = args.iter().any(|a| a == "--sight");
+    let on: Vec<Playbook> = (0..opt("--times", 3)).map(|k| Playbook { seen_open: String::new(), ..book(&path, opt("--iters", 300) + 40 * k) }).collect();
     let map = [text("--map").unwrap_or("columns-21".into())];
     std::iter::once(&books[0]).chain(follow.iter().map(|f| &f.1)).for_each(|b| marshal::policy::ready(b, &map));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
@@ -204,7 +247,11 @@ fn main() {
                         break;
                     }
                     since = if View::from_state(&r.engine, &now.s, *i).enemy.is_none() { since + 1 } else { 0 };
-                    if since > 0 {
+                    if sight && since == 0 {
+                        if let Some(x) = in_sight(&r, &now, *i, id, &books[0], &on, turns) {
+                            print!("{x}");
+                        }
+                    } else if since > 0 && !sight {
                         if nth % every == from % every {
                             if let Some(x) = position(&r, &now, *i, id, since, &books, &follow, turns, moves, show) {
                                 print!("{x}");
