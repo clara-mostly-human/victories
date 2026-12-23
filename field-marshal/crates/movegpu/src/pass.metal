@@ -3,7 +3,8 @@
 // searcher/crossing/FORM.md, "The one pass": x what we can expect to get, y what they get from us; we have one move for both.
 // They move by odds in x (from where we stand now); in y they answer: 0 the best move against ours, 1 the best move against our
 // mix, which is chosen against that, 2 by the same odds. 3 and 4 are 0 and 1 with one and the same other in both numbers: a share
-// of the time it takes the answer that leaves us worst off (x - y), else it moves by its odds. A position in which we start a setup has -1 - x in place of x.
+// of the time it takes the answer that leaves us worst off (x - y), else it moves by its odds. 5: both move by the odds, we as the
+// other would. A position in which we start a setup has -1 - x in place of x.
 
 #ifdef FINE
 // In place of our move: we start a setup; they do, whatever we do.
@@ -85,7 +86,10 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         return;
     }
     const uint answer = which.pad[0], place = seen[r.h * GOS];
-    device const float* p = odds + ((place * 4 + CB) * PLACES + r.b) * GOS;
+    // (four sets: theirs while our dash is ready, theirs while it is not, ours while theirs is ready, ours while it is not)
+    const uint SET = PLACES * 4 * PLACES * GOS;
+    device const float* p = odds + (CA & 2 ? 0 : SET) + ((place * 4 + CB) * PLACES + r.b) * GOS;
+    device const float* own = odds + (CB & 2 ? 2 : 3) * SET + ((r.b * 4 + CA) * PLACES + place) * GOS;
     const float share = answer < 3 ? 1.0f : float(which.pad[1] >> 8) / 1024.0f;
     // (the pairs of moves are only kept to mix)
     float a[MIXING ? NA_MOST * NB_MOST : 1], b[MIXING ? NA_MOST * NB_MOST : 1], get[NA_MOST], lose[NA_MOST];
@@ -99,6 +103,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     uint best = 0;
     float2 v = 0;
     // (HELD: the moves of both stay what they were, and who comes first too: only the numbers are worked out)
+    float3 both = 0;
     const uint said = reply[r.at];
     uint answered = 0;
     for (uint i = 0; i < NA; i++) {
@@ -130,6 +135,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         get[m] = all > 0 ? sum / all : 0;
         lose[m] = all > 0 ? mean / all : 0;
         gas[m] = ga;
+        if (answer == 5) both += (CA == 0 ? 1.0f : own[ga]) * float3(get[m], lose[m], 1);
         const float2 is = answer >= 3 ? mix(float2(get[m], lose[m]), bad, share) : float2(get[m], answer == 2 ? lose[m] : worst);
         if (is.x - is.y > most) {
             most = is.x - is.y;
@@ -139,6 +145,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
         }
         m++;
     }
+    if (answer == 5) v = both.xy / both.z;
     uint go = gas[best];
     // (what is left of the game: what we get by each pair of moves less what they get)
     if (MIXING && m > 1 && n > 1) {
@@ -191,27 +198,31 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     const short2 mark = marks_of(r, starts, hots, many, feet);
     const float g = mark.x, l = mark.y;
     const float s = shots[(place * PLACES + r.b) * WAITS + r.w % WAITS] * (which.pad[1] & 1 ? 18.0f : 12.0f) * SHOT;
-    const float z = shots[(r.b * PLACES + place) * WAITS + r.w / WAITS] * (which.pad[1] & 2 ? 18.0f : 12.0f) * SHOT;
+    const float z = shots[((PLACES + r.b) * PLACES + place) * WAITS + r.w / WAITS] * (which.pad[1] & 2 ? 18.0f : 12.0f) * SHOT;
+    // What a setup brings, and what comes after it: the game goes on, from a place like any other (`Which::kind` and `from`).
+    // (4: what it brings is not counted)
+    const float2 on_after = float2(as_type<float>(which.kind), as_type<float>(which.from));
+    const float2 paid = which.pad[1] & 4 ? float2(0) : float2(g, l);
     if (HELD) {
         const uint first = went[r.at];
         const bool start = first == START_IT;
-        v = start ? float2(g, l) : first == ENDS_IT ? float2(0, l) : v;
+        v = start ? paid + on_after : first == ENDS_IT ? float2(0, paid.y) + on_after : v;
         v += float2(s, z);
         now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
         return;
     }
     bool start = false, ends = false;
     if (g > 0 && l > 0) {
-        v = float2(g, l);
+        v = paid + on_after;
         start = true;
     } else if (l > 0) {
-        if (l >= (answer >= 3 ? v.y - v.x : v.y)) {
-            v = float2(0, l);
+        if (answer == 5 || l + on_after.y - on_after.x >= (answer >= 3 ? v.y - v.x : v.y)) {
+            v = float2(0, paid.y) + on_after;
             ends = true;
         }
     } else if (g > 0) {
-        if (g >= v.x - v.y) {
-            v = float2(g, 0);
+        if (answer == 5 || g + on_after.x - on_after.y >= v.x - v.y) {
+            v = float2(paid.x, 0) + on_after;
             start = true;
         }
     }

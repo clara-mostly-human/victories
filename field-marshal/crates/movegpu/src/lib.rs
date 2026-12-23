@@ -167,6 +167,8 @@ pub struct MoveGpu<'a> {
     at: usize,
     /// a power-up that lasts this many ticks longer than every wait counts as there for good
     pub lasts: i32,
+    /// for how many ticks a power-up of ours and of theirs still runs in `pass` (15 and more: longer than any setup asks for)
+    running: [i32; 2],
     /// how deep the far part is
     pub far: usize,
     /// how many positions the last run went over, and in how many ticks
@@ -236,7 +238,7 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
+        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, running: [15; 2], far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
         g.buf::<u32>(OPENS, 128);
         g.buf::<[u32; 4]>(GROUPS, 3 * KINDS);
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));

@@ -19,6 +19,8 @@ fn main() {
     let all = |n: &str| args.windows(2).filter(|a| a[0] == n).map(|a| a[1].clone()).collect::<Vec<_>>();
     let number = |n: &str, or: usize| all(n).first().map_or(or, |v| v.parse().unwrap());
     let (every, most, of) = (number("--every", 7), number("--games", 1500), all("--of").first().cloned().unwrap_or_default());
+    // (--others: the moves of the bots whose name does not start so)
+    let others = args.iter().any(|a| a == "--others");
     let e = Engine::shipped("columns-21");
     let facts = Facts::of(&e);
     let nets: Vec<PvNet> = all("--net").iter().map(|p| PvNet::load(Path::new(p)).expect("a network")).collect();
@@ -34,8 +36,8 @@ fn main() {
                 let Some(path) = files.get(k).filter(|_| used.load(Relaxed) < most) else { return };
                 let Ok(text) = std::fs::read_to_string(path) else { continue };
                 let head: serde_json::Value = serde_json::from_str(text.lines().next().unwrap_or("")).unwrap_or_default();
-                let who = [0, 1].map(|i| head["bots"][i]["name"].as_str().unwrap_or("").starts_with(&of));
-                if who == [false; 2] {
+                let who = [0, 1].map(|i| head["bots"][i]["name"].as_str().unwrap_or("").starts_with(&of) != others);
+                if who == [false; 2] || others && who == [true; 2] {
                     continue;
                 }
                 let Some(r) = parse_replay(&text).ok().filter(|r| r.engine.rules.hash == e.rules.hash) else { continue };
