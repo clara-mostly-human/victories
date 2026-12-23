@@ -64,7 +64,7 @@ fn just_dashed(m: &MoveMap) -> Option<i32> {
 /// Where a push in a turn that ends so drives the other into a wall or off the edge (the pusher first).
 /// One that dashed in the turn cannot be hit in it, and one that dashed in the turn before could not push;
 /// a dash and a push in one turn go together.
-fn lands(m: &MoveMap, e: &Engine, tiles: i32) -> Layer {
+pub(crate) fn lands(m: &MoveMap, e: &Engine, tiles: i32) -> Layer {
     let dashed = just_dashed(m);
     m.layer(|a, b, wa, wb| {
         let (d, mut p) = (octant(a, b).unwrap(), b);
@@ -77,8 +77,10 @@ fn lands(m: &MoveMap, e: &Engine, tiles: i32) -> Layer {
 }
 
 /// The positions the pushed side surely stays out from for good, as a turn that starts with the push
-/// ready ends. `clear`: where a push at a turn's end reaches no wall.
-fn stays(m: &MoveMap, clear: &Layer, tiles: i32, cooldown: usize) -> Layer {
+/// ready ends. `clear`: where a push at a turn's end reaches no wall. With them the ones in which a push in the turn
+/// does no lasting harm: such a turn's end is in `out` when it is in these and one turn before `out`. `inside`: where
+/// the pushed side has to be at every turn's end as well.
+pub(crate) fn stays(m: &MoveMap, clear: &Layer, inside: Option<&Layer>, tiles: i32, cooldown: usize) -> [Layer; 2] {
     let settle = |within: &Layer, mut out: Layer| loop {
         let next = m.back(None, Some(within), &out);
         if next == out {
@@ -91,9 +93,9 @@ fn stays(m: &MoveMap, clear: &Layer, tiles: i32, cooldown: usize) -> Layer {
     loop {
         // a push that reaches no wall still throws it, perhaps into a corner: it may only be hit where it
         // lands in safety, with the push's whole wait to go
-        let mut then = m.back(None, None, &out);
+        let mut then = m.back(None, inside, &out);
         for _ in 1..cooldown {
-            then = m.back(None, None, &then);
+            then = m.back(None, inside, &then);
         }
         let next = m.layer(|a, b, wa, wb| {
             let (ta, tb) = (m.tile_at(a), m.tile_at(b));
@@ -104,7 +106,7 @@ fn stays(m: &MoveMap, clear: &Layer, tiles: i32, cooldown: usize) -> Layer {
             })
         });
         if next == within {
-            return out;
+            return [out, within];
         }
         within = next;
         out = settle(&within, out);
@@ -116,7 +118,7 @@ fn stays(m: &MoveMap, clear: &Layer, tiles: i32, cooldown: usize) -> Layer {
 ///
 /// It is decided on before the reply is seen: a turn forces it when one move leads to `lands` whatever
 /// the other does, or one leads to where it is forced later. Some replies here and some there is a guess.
-fn forced(m: &MoveMap, lands: &Layer, ahead: usize) -> Layer {
+pub(crate) fn forced(m: &MoveMap, lands: &Layer, ahead: usize) -> Layer {
     let first = m.back(None, None, lands);
     let mut force = first.clone();
     for _ in 1..ahead {
@@ -139,7 +141,7 @@ impl StayOut {
         let m = MoveMap::new(e, |_| true);
         let lands = lands(&m, e, tiles);
         let clear = m.outside(&m.swapped(&lands));
-        let out = stays(&m, &clear, tiles, cooldown as usize);
+        let [out, _] = stays(&m, &clear, None, tiles, cooldown as usize);
         let force = forced(&m, &lands, usize::MAX);
         // a turn that starts with the push ready ends in `out`, one that starts with it p ticks away
         // in what leads there in p - 1 turns in which nothing can happen
@@ -261,7 +263,7 @@ impl Labels {
         let slam = lands(&m, e, tiles);
         let clear = m.outside(&m.swapped(&slam));
         let force = forced(&m, &slam, ahead.saturating_add(1));
-        let out = if ahead == usize::MAX { stays(&m, &clear, tiles, cooldown as usize) } else { (0..ahead).fold(clear.clone(), |out, _| m.back(None, Some(&clear), &out)) };
+        let out = if ahead == usize::MAX { stays(&m, &clear, None, tiles, cooldown as usize)[0].clone() } else { (0..ahead).fold(clear.clone(), |out, _| m.back(None, Some(&clear), &out)) };
         let lost_after = slam.or(&force);
         let (mut lost, mut safe) = (vec![force], vec![m.back(None, None, &out)]);
         for p in 0..cooldown as usize {
