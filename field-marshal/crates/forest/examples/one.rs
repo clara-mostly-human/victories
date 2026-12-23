@@ -9,11 +9,11 @@ fn main() {
     net.one_ages();
     let cfg = PvConfig { even_root: 0.25, lead_at: 256, lanes: [true; 2], odds: [2; 2], corner: [3; 2], reach: true, whole: true, ..PvConfig::default() };
     let how = How { store: 1 << 26, trees: 8, streams: 1, lines: 256, most: 1, waves: 1, out: 1, ring: 1 << 16, ..How::default() };
-    let f = alone(how, Tables::new(&e, true).unwrap(), &net, cfg.c, cfg.fpu, cfg.even);
+    let f = alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even);
     let g = f.clone();
     std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_millis(300)); println!("waves {:?} lines {:?} full {:?} dropped {:?} used {:?}", g.did[0].waves, g.did[0].lines, g.full, g.dropped, g.used()); });
     let s = e.new_match(1);
-    on_ground(Some(f.ground(0)));
+    on_ground(Some(f.mind(&net).unwrap().ground(0)));
     let mut a = Search::new(&e, &net, cfg);
     let t = std::time::Instant::now();
     a.iterate(&s, 900);

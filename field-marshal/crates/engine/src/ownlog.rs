@@ -22,6 +22,8 @@ pub const UNSEEN: u8 = 2;
 pub const STORED: u8 = 3;
 /// The fighter could not act: nothing decided (teaches the score only).
 pub const NO_TURN: u8 = 0;
+/// Before the board a game began on (`ownplay`, starts): no lesson, only for `Game::with_since`.
+pub const BEFORE: u8 = 4;
 
 #[derive(Clone)]
 pub struct Rec {

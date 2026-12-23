@@ -74,7 +74,7 @@ impl Gpu {
 /// What the processor writes for a hand-over and reads after it, one for each that may be out: buffers and where they are.
 struct Place { table: (i32, *mut FPlace), asked: (i32, *mut GPos), views: (i32, *mut u32), answers: (i32, *const u16) }
 /// A stream's part of it.
-struct Line { q: *mut c_void, counts: i32, count: *mut FCount, places: Vec<Place> }
+struct Line { q: *mut c_void, counts: i32, count: *mut FCount, places: Vec<Place>, weights: Vec<[i32; 2]> }
 unsafe impl Send for Line {}
 impl Line {
     fn steps(&self, asks: &[FAsk]) -> Vec<Step> {
@@ -100,7 +100,7 @@ impl Line {
             std::ptr::copy_nonoverlapping(l.table.as_ptr(), p.table.1, l.table.len());
             std::ptr::copy_nonoverlapping(l.asked.as_ptr(), p.asked.1, l.asked.len());
             std::ptr::copy_nonoverlapping(l.views.as_ptr(), p.views.1, l.views.len());
-            for (slot, b) in [(10, p.table.0), (17, p.asked.0), (18, p.views.0), (21, p.answers.0)] {
+            for (slot, b) in [(10, p.table.0), (17, p.asked.0), (18, p.views.0), (21, p.answers.0), (25, self.weights[l.net][0]), (26, self.weights[l.net][1])] {
                 fm_bind(self.q, slot, b, 0);
             }
         }
@@ -127,13 +127,31 @@ impl Chip for Line {
     }
 }
 
-/// A forest on the GPU; stream i plays with network i % nets. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
-pub fn open(how: How, mut tables: Tables, nets: &[&PvNet], c: f32, fpu: f32, even: f32) -> Result<Arc<Forest>, String> {
-    tables.told = true;
-    let nets: Vec<PvNet> = nets.iter().map(|n| { let mut n = n.widened(); n.one_ages(); n }).collect();
-    if let Some(n) = nets.iter().find(|n| n.n_in != IN || n.h1 != 512 || n.h2 != 256) {
-        return Err(format!("a network of another shape ({} inputs, {}x{})", n.n_in, n.h1, n.h2));
+/// Where the networks' weights and biases are.
+struct Weights { tables: Tables, at: Vec<[(i32, *mut u8, usize); 2]> }
+unsafe impl Send for Weights {}
+unsafe impl Sync for Weights {}
+impl Nets for Weights {
+    fn put(&self, place: usize, net: &PvNet) -> Result<(), String> {
+        let mut n = net.widened();
+        n.one_ages();
+        if n.n_in != IN || n.h1 != 512 || n.h2 != 256 {
+            return Err(format!("a network of another shape ({} inputs, {}x{})", n.n_in, n.h1, n.h2));
+        }
+        let (w, b) = layers(&n, &self.tables);
+        let [to_w, to_b] = self.at[place];
+        assert!(size_of_val(&w[..]) == to_w.2 && size_of_val(&b[..]) == to_b.2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, to_w.1, to_w.2);
+            std::ptr::copy_nonoverlapping(b.as_ptr() as *const u8, to_b.1, to_b.2);
+        }
+        Ok(())
     }
+}
+
+/// A forest on the GPU. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
+pub fn open(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Result<Arc<Forest>, String> {
+    tables.told = true;
     let src = CString::new(KERNELS.replace("FOREST_DEFINES", &format!("#define NV {VIEWS}\n#define ROWS {}", tables.n_rows()))).unwrap();
     let names: Vec<CString> = STEPS[..N].iter().map(|s| CString::new(s.0).unwrap()).collect();
     let names: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
@@ -145,14 +163,22 @@ pub fn open(how: How, mut tables: Tables, nets: &[&PvNet], c: f32, fpu: f32, eve
     let mut all = vec![(0, g.hold(&[tables.rules])?), (1, g.hold(&tables.walls)?), (2, g.hold(&tables.free)?), (3, g.hold(&tables.los)?), (4, g.hold(&tables.near)?), (5, g.hold(&tables.sweeps)?), (6, g.hold(&tables.dirs)?), (7, g.hold(&tables.reach)?), (8, g.hold(&tables.bounce)?)];
     let (store, trees) = (g.buffer(how.store, false, false)?, g.buffer(how.trees * size_of::<FTree>(), false, false)?);
     all.extend([(9, trees), (14, store), (15, trees)]);
-    let weights: Vec<(i32, i32)> = nets.iter().map(|n| { let (w, b) = layers(n, &tables); Ok((g.hold(&w)?, g.hold(&b)?)) }).collect::<Result<_, String>>()?;
+    // (as many as `layers` gives)
+    let sizes = [(tables.n_rows() * 512 + 512 * 256 + 256 * OUT) * 2, (512 + 256 + OUT) * 4];
+    let mut at = Vec::new();
+    for _ in 0..how.nets {
+        let b = sizes.map(|n| g.buffer(n, false, false).map(|b| (b, ptr(b) as *mut u8, n)));
+        let [w, b] = b;
+        at.push([w?, b?]);
+    }
+    let weights: Vec<[i32; 2]> = at.iter().map(|b| [b[0].0, b[1].0]).collect();
     let mut chips: Vec<Box<dyn Chip>> = Vec::new();
-    for i in 0..how.streams {
+    for _ in 0..how.streams {
         let q = unsafe { fm_line(g.0) };
         let own = |bytes: usize, hidden: bool| g.buffer(bytes, hidden, true);
         let counts = own(size_of::<FCount>(), false)?;
         let mine = [(11, counts), (12, own(size_of::<GFresh>(), false)?), (13, own(VIEWS * size_of::<GSeen>(), true)?), (16, own(own_bytes(), true)?), (19, own(how.ring * OUT * 2, true)?), (20, own(how.ring * size_of::<FBoard>(), false)?),
-            (22, own(VIEWS * CAPIN * 2, true)?), (23, own(VIEWS * CAPIN * 4, true)?), (24, own(VIEWS * 2, true)?), (25, weights[i % nets.len()].0), (26, weights[i % nets.len()].1), (27, own(VIEWS * 512 * 2, true)?), (28, own(VIEWS * 256 * 2, true)?), (29, own(VIEWS * OUT * 4, true)?)];
+            (22, own(VIEWS * CAPIN * 2, true)?), (23, own(VIEWS * CAPIN * 4, true)?), (24, own(VIEWS * 2, true)?), (25, weights[0][0]), (26, weights[0][1]), (27, own(VIEWS * 512 * 2, true)?), (28, own(VIEWS * 256 * 2, true)?), (29, own(VIEWS * OUT * 4, true)?)];
         for (slot, b) in all.iter().chain(&mine) {
             unsafe { fm_bind(q, *slot, *b, 0) };
         }
@@ -163,7 +189,7 @@ pub fn open(how: How, mut tables: Tables, nets: &[&PvNet], c: f32, fpu: f32, eve
             let (t, a, v, w) = (t?, a?, v?, w?);
             places.push(Place { table: (t, ptr(t) as *mut FPlace), asked: (a, ptr(a) as *mut GPos), views: (v, ptr(v) as *mut u32), answers: (w, ptr(w) as *const u16) });
         }
-        chips.push(Box::new(Line { q, counts, count: ptr(counts) as *mut FCount, places }));
+        chips.push(Box::new(Line { q, counts, count: ptr(counts) as *mut FCount, places, weights: weights.clone() }));
     }
     unsafe { fm_ready(g.0) };
     let room = unsafe { fm_room(g.0) } as usize;
@@ -171,7 +197,8 @@ pub fn open(how: How, mut tables: Tables, nets: &[&PvNet], c: f32, fpu: f32, eve
         eprintln!("forest: a store of {} MB where the GPU is fit to hold {} MB", how.store >> 20, room >> 20);
     }
     let shared = Shared { store: ptr(store) as *mut u8, trees: ptr(trees) as *mut FTree };
-    Ok(Forest::open(how, tables, shared, OUT * 2, chips, c, fpu, even))
+    let nets = Weights { tables: tables.clone(), at };
+    Ok(Forest::open(how, tables, shared, OUT * 2, chips, Box::new(nets), c, fpu, even))
 }
 /// Whether this machine has a GPU that this runs on.
 pub fn there() -> bool { cfg!(target_os = "macos") }

@@ -40,7 +40,8 @@ fn as_one_by_one(map: &str) {
     let (e, net) = (Engine::shipped(map), Arc::new(net_of(map)));
     let cfg = config(map);
     let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most: 1, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
-    let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, &net, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), &net, cfg.c, cfg.fpu, cfg.even) };
+    let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) };
+    let mind = f.mind(&net).unwrap();
     let (mut same, mut all, mut worst, mut sum, mut kept, mut yard) = (0, 0, 0f32, 0f32, 0, 0f32);
     let mut rng = Rng::new(3);
     let mut near = net.widened();
@@ -55,7 +56,7 @@ fn as_one_by_one(map: &str) {
             // (every tenth tick is searched, and the one after it with the tree kept)
             if t % 10 < 2 {
                 let now = |kept: Option<Tree>, how: usize| {
-                    on_ground(if how == 1 { Some(f.ground(g as usize)) } else { None });
+                    on_ground(if how == 1 { Some(mind.ground(g as usize)) } else { None });
                     let mut a = Search::new(&e, if how == 2 { &near } else { &net }, cfg);
                     a.ahead = 900;
                     let moved = kept.is_some_and(|t| { a.start_from(t); a.advance_to(&last, &s) });

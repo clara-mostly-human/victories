@@ -926,6 +926,39 @@ unsafe fn layer_short(outs: [&mut [f32]; 2], bias: &[f32], rows: &Short, xs: [&[
     }
 }
 
+/// `layer_short` for one view.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn layer_short_one(out: &mut [f32], bias: &[f32], rows: &Short, xs: &[f32]) {
+    use std::arch::x86_64::*;
+    let (h, n) = (bias.len(), xs.len());
+    assert!(h % 128 == 0 && n % 16 == 0 && n <= 1024 && rows.w.len() * 32 == n * h && rows.back.len() == h && out.len() == h);
+    let mut whole = [Shorts([0; 32]); 32];
+    let to = whole.as_mut_ptr() as *mut i16;
+    let one = _mm512_set1_ps(ONE);
+    for i in (0..n).step_by(16) {
+        let v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xs.as_ptr().add(i)), one));
+        _mm256_storeu_si256(to.add(i) as *mut __m256i, _mm512_cvtsepi32_epi16(v));
+    }
+    let x = whole.as_ptr() as *const i32;
+    let mut row = rows.w.as_ptr() as *const i32;
+    for at in (0..h).step_by(128) {
+        let mut a = [_mm512_setzero_si512(); 8];
+        for i in 0..n / 2 {
+            let x = _mm512_set1_epi32(*x.add(i));
+            for j in 0..8 {
+                _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(AHEAD + 16 * j) as *const i8);
+                a[j] = _mm512_dpwssd_epi32(a[j], x, _mm512_load_si512(row.add(16 * j) as *const __m512i));
+            }
+            row = row.wrapping_add(128);
+        }
+        for j in 0..8 {
+            let (back, from) = (_mm512_loadu_ps(rows.back.as_ptr().add(at + 16 * j)), _mm512_loadu_ps(bias.as_ptr().add(at + 16 * j)));
+            _mm512_storeu_ps(out.as_mut_ptr().add(at + 16 * j), _mm512_fmadd_ps(_mm512_cvtepi32_ps(a[j]), back, from));
+        }
+    }
+}
+
 /// How far ahead `layer_packed` asks for weights.
 const AHEAD: usize = 128 * 6;
 
@@ -1207,6 +1240,65 @@ impl PvNet {
                 p.a2[j] = act(p.z2[j]);
             }
             p.g = w[l.vb] + dot(&w[l.vw..l.vw + h2], &p.a2[..h2]);
+        }
+    }
+
+    /// `hidden` in whole numbers where the processor has the steps (`Short`), as `hidden_two` does it.
+    pub fn hidden_one(&self, x: &Inputs, p: &mut Pass) {
+        let two = [self; 2];
+        Self::hidden_each(two, [x, x], [Some(p), None]);
+    }
+
+    /// `hidden_two` with a network of its own for each fighter's view.
+    pub fn hidden_pair(nets: [&PvNet; 2], x: &[Inputs; 2], p: &mut [Pass; 2]) {
+        if std::ptr::eq(nets[0], nets[1]) {
+            return nets[0].hidden_two(x, p);
+        }
+        let [p, q] = p;
+        Self::hidden_each(nets, [&x[0], &x[1]], [Some(p), Some(q)]);
+    }
+
+    fn hidden_each(nets: [&PvNet; 2], x: [&Inputs; 2], p: [Option<&mut Pass>; 2]) {
+        for (f, p) in p.into_iter().enumerate() {
+            let Some(p) = p else { continue };
+            let (net, x) = (nets[f], x[f]);
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            {
+                let (h1, h2) = (net.h1, net.h2);
+                let l = net.layout();
+                let w = &net.w;
+                if h2 % 128 == 0 {
+                    if let Some(rows) = net.short.get_or_init(|| if SHORT.load(std::sync::atomic::Ordering::Relaxed) { pack_short(&w[l.t2..l.t2 + h1 * h2], h2) } else { None }) {
+                        layer(&mut p.z1[..h1], &w[l.b1..l.b1 + h1], net.count(x), |k| {
+                            let i = x.idx[k] as usize;
+                            (x.val[k], &w[l.t1 + i * h1..l.t1 + (i + 1) * h1])
+                        });
+                        for j in 0..h1 {
+                            p.a1[j] = act(p.z1[j]);
+                        }
+                        // SAFETY: `pack_short` made the table only where the processor has the steps
+                        unsafe { layer_short_one(&mut p.z2[..h2], &w[l.b2..l.b2 + h2], rows, &p.a1[..h1]) };
+                        for j in 0..h2 {
+                            p.a2[j] = act(p.z2[j]);
+                        }
+                        p.g = w[l.vb] + dot(&w[l.vw..l.vw + h2], &p.a2[..h2]);
+                        continue;
+                    }
+                }
+            }
+            net.hidden(x, p);
+        }
+    }
+
+    /// `numbers_two` with a network of its own for each fighter.
+    pub fn numbers_pair(nets: [&PvNet; 2], a2: [&[f32]; 2], logits: &mut [[f32; CLASSES]; 2]) {
+        if std::ptr::eq(nets[0], nets[1]) {
+            return nets[0].numbers_two(a2, logits);
+        }
+        for f in 0..2 {
+            let (net, a2) = (nets[f], a2[f]);
+            let (l, w) = (net.layout(), &net.w);
+            layer(&mut logits[f], &w[l.pb..l.pb + CLASSES], net.h2, |j| (a2[j], &w[l.tp + j * CLASSES..l.tp + (j + 1) * CLASSES]));
         }
     }
 

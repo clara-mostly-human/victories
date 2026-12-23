@@ -226,6 +226,15 @@ pub struct Playbook {
     /// exploiter learning to beat one frozen bot (tools/exploit.sh): as its own network
     /// learns from its own turns, it stops being a picture of how the frozen bot chooses.
     pub tree_pv_model_dir: String,
+    /// With `tree_pv_model_dir`, 0 or more (off: below 0): the known opponent's network reads its own view for the value too, and in this share of the lines
+    /// through a position it does what its network says (`Search::attack`).
+    pub tree_pv_model_follow: f64,
+    /// ... its shares raised to this power first.
+    pub tree_pv_model_sharp: f64,
+    /// ... and, with it in sight, first a search of so many lines by its network alone, as it would search, for what it plays now (`Search::expect`), its lines
+    /// raised to `tree_pv_model_read_sharp`. 0: not.
+    pub tree_pv_model_read: u32,
+    pub tree_pv_model_read_sharp: f64,
     /// With `tree_pv_dir`: the learned search also decides while the opponent is out of sight
     /// (about half of all ticks on columns-21 and pillars-21 in ladder games), searching from
     /// the tracker's guess at where it stands; with `tree_fog_samples` over 1, one search for
@@ -408,6 +417,16 @@ pub struct Playbook {
     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
     /// tick. 0 (the default): none. A live session ponders by time instead.
     pub tree_pv_ponder: u32,
+    /// The final turn as the game it is, with the opponent in sight (`mixturn`): this share (0 to 0.5) of each tick's search is held back and spent on
+    /// pairs of turns, our most searched ones against the opponent's. Where an opponent that knew our most visited turn could take `tree_pv_mix_gain` or
+    /// more by it, the turn is drawn from the solved table; everywhere else the most visited one is sent as before. 0: off.
+    pub tree_pv_mix: f64,
+    /// With `tree_pv_mix`: from what gain on (a result from -1 to 1: .05 is two and a half points of the chance to win).
+    pub tree_pv_mix_gain: f64,
+    /// With `tree_pv_mix`: so many lines for the pairs on top of the move's own, in place of a share of them. 0: the share.
+    pub tree_pv_mix_more: u32,
+    /// With `tree_pv_model_read`: so many more lines on the pairs of turns of the other's search, whose mix is then what it is expected to draw from. 0: not.
+    pub tree_pv_model_mix: u32,
     /// The learned search's turn chosen by `pvsearch::Search::weigh`: this share (0 to 0.5) of
     /// each tick's search is held back and spent setting our likely turns against the
     /// opponent's turns, pair by pair; the turn that does best is sent in place of the most
@@ -704,6 +723,10 @@ impl Default for Playbook {
             tree_raw_dir: String::new(),
             tree_pv_dir: String::new(),
             tree_pv_model_dir: String::new(),
+            tree_pv_model_follow: -1.0,
+            tree_pv_model_sharp: 1.0,
+            tree_pv_model_read: 0,
+            tree_pv_model_read_sharp: 2.0,
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             tree_pv_unseen_frost: false,
@@ -743,6 +766,10 @@ impl Default for Playbook {
             tree_pv_snipe: 0.0,
             tree_pv_snipe_gap: 0,
             tree_pv_ponder: 0,
+            tree_pv_mix: 0.0,
+            tree_pv_mix_more: 0,
+            tree_pv_model_mix: 0,
+            tree_pv_mix_gain: victris_engine::mixturn::How::default().gain as f64,
             tree_pv_weigh: 0.0,
             tree_pv_trust: 1.0,
             tree_pv_threads: 1,
@@ -1059,6 +1086,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_ponder").and_then(Value::as_u64) {
             p.tree_pv_ponder = x as u32;
+        }
+        if let Some(x) = v.get("tree_pv_mix").and_then(Value::as_f64) {
+            p.tree_pv_mix = x.clamp(0.0, 0.5);
+        }
+        if let Some(x) = v.get("tree_pv_mix_gain").and_then(Value::as_f64) {
+            p.tree_pv_mix_gain = x.clamp(0.0, 2.0);
         }
         if let Some(x) = v.get("tree_pv_weigh").and_then(Value::as_f64) {
             p.tree_pv_weigh = x.clamp(0.0, 0.5);
@@ -2089,6 +2122,8 @@ pub fn pv_known(t: &Tracker, pb: &Playbook, s: &State) -> Option<victris_engine:
 /// it; the same two for the tracker's ghost; guesses searched; and guesses that stood on a
 /// tile we could see (there should be none).
 pub static PV_GUESS_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// With `tree_pv_mix`: decisions in sight, the ones whose turn was drawn, and of those the ones that sent another turn than the most visited one.
+pub static PV_MIX_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Counters of the `tree_pv_plan` decisions on ticks we could step: decisions, the ones that
 /// took a step, walks tried.
 pub static PV_PLAN_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -2106,6 +2141,8 @@ pub struct RootSeen {
     /// with `tree_pv_weigh`: our turns as `pvsearch::Search::weigh` left them, the one played
     /// first; empty otherwise
     pub weighed: Vec<victris_engine::pvsearch::WeighedTurn>,
+    /// with `tree_pv_mix`: the solved table's shares and gain, where there was one
+    pub mixed: Option<victris_engine::mixturn::Mixed>,
     /// The learned search's turns with the visits each one earned (`Search::root_earned`:
     /// without the visits a turn got only for being tried), for the arena's lessons; over
     /// guesses at a hidden opponent, our turns' earned visits pooled as the lines are. Empty
@@ -2348,7 +2385,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
                 let Some((turn, _, q)) = pooled.iter().max_by_key(|a| a.1).copied() else { return idle };
                 if let Some((acts, value)) = first {
-                    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts, value, sims: done, reused: 0, weighed: Vec::new(), earned: Default::default() }));
+                    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts, value, sims: done, reused: 0, weighed: Vec::new(), mixed: None, earned: Default::default() }));
                 }
                 return Decision { turn, sims: done, score: q as f64, note: "pv-fog" };
             }
@@ -2373,8 +2410,30 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     }
                 }
             }
-            // with `tree_pv_weigh`, that share of the lines (or of the time) is held back for it
-            let hold = pb.tree_pv_weigh.clamp(0.0, 0.5);
+            if pb.tree_pv_model_read > 0 && pb.tree_pv_model_follow >= 0.0 {
+                if let Some(theirs) = pv_net(&format!("{}/{}.json", pb.tree_pv_model_dir, e.map.name)) {
+                    let mut other = victris_engine::pvsearch::Search::new(e, theirs, victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: pb.tree_pv_nodes as usize, corner: pb.corner_for(me, &e.map.name), reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, ..Default::default() });
+                    other.iterate(&s, pb.tree_pv_model_read);
+                    let root = other.root();
+                    let mut mix = None;
+                    if pb.tree_pv_model_mix > 0 {
+                        let how = victris_engine::mixturn::How { gain: pb.tree_pv_mix_gain as f32, ..Default::default() };
+                        if let Some(table) = victris_engine::mixturn::Table::of(e, &s, &root, 1 - me, &how, &|i, j| other.pair(i, j)) {
+                            other.fill_pairs(&s, &table.pairs(), how.floor, pb.tree_pv_model_mix, None);
+                            mix = table.solve(&how, &|i, j| other.pair(i, j)).filter(|m| m.shares.len() > 1);
+                        }
+                    }
+                    match mix {
+                        Some(m) => {
+                            let turns: Vec<_> = m.shares.iter().map(|x| (root[1 - me][x.0].0, (x.1 * 1e4) as u32, 0.0)).collect();
+                            search.expect(&s, &turns, 1.0);
+                        }
+                        None => search.expect(&s, &root[1 - me], pb.tree_pv_model_read_sharp as f32),
+                    }
+                }
+            }
+            // with `tree_pv_mix` or `tree_pv_weigh`, that share of the lines (or of the time) is held back for it
+            let hold = if pb.tree_pv_mix > 0.0 && pb.tree_pv_mix_more > 0 { 0.0 } else if pb.tree_pv_mix > 0.0 { pb.tree_pv_mix } else { pb.tree_pv_weigh.clamp(0.0, 0.5) };
             let (plain_iters, plain_until) = (((pb.tree_iters as f64) * (1.0 - hold)).round() as u32, ((deadline as f64) * (1.0 - hold)) as u64);
             let threads = pb.tree_pv_threads.max(1) as usize;
             let mut done = 0u32;
@@ -2419,6 +2478,34 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             }
             let root = search.root();
             let Some((mut turn, _, mut q)) = root[me].iter().max_by_key(|a| a.1).copied() else { return idle };
+            let (value, earned) = (search.value() as f64, search.root_earned());
+            let mut mixed = None;
+            if pb.tree_pv_mix > 0.0 {
+                let how = victris_engine::mixturn::How { gain: pb.tree_pv_mix_gain as f32, ..Default::default() };
+                let table = victris_engine::mixturn::Table::of(e, &s, &root, me, &how, &|i, j| search.pair(i, j));
+                if pb.tree_pv_mix_more > 0 {
+                    let mut own = search_with(net, pb.tree_pv_nodes);
+                    own.iterate(&s, plain_iters.max(1));
+                    let seen = own.root();
+                    if let Some(table) = victris_engine::mixturn::Table::of(e, &s, &seen, me, &how, &|i, j| own.pair(i, j)) {
+                        own.fill_pairs(&s, &table.pairs(), how.floor, pb.tree_pv_mix_more, None);
+                        mixed = table.solve(&how, &|i, j| own.pair(i, j)).map(|mut m| {
+                            m.shares = m.shares.iter().filter_map(|x| Some((root[me].iter().position(|a| a.0 == seen[me][x.0].0)?, x.1))).collect();
+                            m
+                        });
+                    }
+                } else if let Some(table) = table {
+                    let (lines, until) = if pb.tree_iters > 0 { (pb.tree_iters.saturating_sub(done), None) } else { (u32::MAX, Some(started + std::time::Duration::from_millis(deadline))) };
+                    done += search.fill_pairs(&s, &table.pairs(), how.floor, lines, until);
+                    mixed = table.solve(&how, &|i, j| search.pair(i, j));
+                }
+                PV_MIX_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(i) = mixed.as_ref().filter(|m| m.shares.len() > 1).and_then(|m| m.draw(PvDice::new(t.seed, s.tick, pb, me, 0x6d69_7874_7572_6e73).next() as f32)) {
+                    PV_MIX_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    PV_MIX_STATS[2].fetch_add((root[me][i].0 != turn) as u64, std::sync::atomic::Ordering::Relaxed);
+                    (turn, q) = (root[me][i].0, root[me][i].2);
+                }
+            }
             if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| (a.0, a.1 as f32)).collect::<Vec<_>>()) {
                 (turn, q) = (root[me][i].0, root[me][i].2);
             }
@@ -2440,9 +2527,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                     turn = forced;
                 }
             }
-            let value = search.value() as f64;
             let mut weighed: Vec<victris_engine::pvsearch::WeighedTurn> = Vec::new();
-            if hold > 0.0 {
+            if pb.tree_pv_weigh > 0.0 && pb.tree_pv_mix <= 0.0 {
                 // by time, the weighing (one thread) gets the lines one thread does in its share of the tick
                 let lines = if pb.tree_iters > 0 { pb.tree_iters.saturating_sub(done) } else { ((done as f64) * hold / (1.0 - hold) / threads as f64).round() as u32 };
                 weighed = search.weigh(&s, me, lines.max(1), pb.tree_pv_trust as f32);
@@ -2452,8 +2538,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 }
             }
             let wide = |x: usize| root[x].iter().map(|a| (a.0, a.1, a.2 as f64)).collect::<Vec<_>>();
-            let earned = search.root_earned();
-            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: [wide(0), wide(1)], value, sims: done, reused, weighed, earned }));
+            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: [wide(0), wide(1)], value, sims: done, reused, weighed, mixed, earned }));
             let tree = search.into_tree();
             PV_KEPT.with(|k| {
                 let mut k = k.borrow_mut();
@@ -2497,7 +2582,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             dump_visits(e, &s, me, &root.acts[me]);
             dump_root(e, &s, root.value);
             let Some((turn, _, q)) = root.acts[me].iter().max_by_key(|a| a.1).copied() else { return idle };
-            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused, weighed: Vec::new(), earned: Default::default() }));
+            LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused, weighed: Vec::new(), mixed: None, earned: Default::default() }));
             let tree = search.into_tree();
             KEPT.with(|k| {
                 let mut k = k.borrow_mut();
@@ -2573,7 +2658,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 best = Some(*a);
             }
         }
-        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused: 0, weighed: Vec::new(), earned: Default::default() }));
+        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: s, acts: root.acts, value: root.value, sims: done, reused: 0, weighed: Vec::new(), mixed: None, earned: Default::default() }));
         return match best {
             Some((turn, _, q)) => Decision { turn, sims: done, score: q, note: "tree" },
             None => idle,
@@ -3222,7 +3307,11 @@ fn pv_net(path: &str) -> Option<&'static victris_engine::pvnet::PvNet> {
 fn pv_model(search: &mut victris_engine::pvsearch::Search<'_>, pb: &Playbook, map: &str, me: usize) {
     if !pb.tree_pv_model_dir.is_empty() {
         if let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_model_dir, map)) {
-            search.model_opponent(net, 1 - me);
+            if pb.tree_pv_model_follow >= 0.0 {
+                search.attack(net, 1 - me, pb.tree_pv_model_follow as f32, pb.tree_pv_model_sharp as f32);
+            } else {
+                search.model_opponent(net, 1 - me);
+            }
         }
     }
 }
@@ -3590,7 +3679,7 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
     // with a share that falls off with how far its best walk is behind the best of all
     let mut acts: [Vec<(RawTurn, u32, f64)>; 2] = [Vec::new(), Vec::new()];
     acts[me] = by_first.iter().map(|b| (b.0, (1000.0 * ((b.1 - score) / 0.02).exp()).round() as u32, b.1 as f64)).collect();
-    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: *s, acts, value: if me == 0 { score as f64 } else { -score as f64 }, sims: tried, reused: 0, weighed: Vec::new(), earned: Default::default() }));
+    LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root: *s, acts, value: if me == 0 { score as f64 } else { -score as f64 }, sims: tried, reused: 0, weighed: Vec::new(), mixed: None, earned: Default::default() }));
     Some(Decision { turn, sims: tried, score: score as f64, note: "pv-plan" })
 }
 
@@ -3888,7 +3977,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         acts[me] = pooled.iter().map(|a| (a.0, (a.1 * done as f32).round() as u32, a.2 as f64)).collect();
         let mut kept: [Vec<(RawTurn, f32)>; 2] = Default::default();
         kept[me] = earned.iter().map(|a| (a.0, a.1 * done as f32)).collect();
-        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root, acts, value: value_sum as f64, sims: done, reused: 0, weighed: Vec::new(), earned: kept }));
+        LAST_ROOT.with(|l| *l.borrow_mut() = Some(RootSeen { root, acts, value: value_sum as f64, sims: done, reused: 0, weighed: Vec::new(), mixed: None, earned: kept }));
     }
     PV_GUESSES.with(|g| {
         let mut g = g.borrow_mut();

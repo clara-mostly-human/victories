@@ -9,6 +9,9 @@
 //! `--surprise S`: a share S of the pass goes to lessons by how far the search's shares are from what the network would have said before the
 //! pass (0.5: half to all alike, half by that), so a turn it has long learned comes up less often and one where the search found something more often.
 //!
+//! `--versus FROZEN.json`: lessons of an attacker (`ownplay`, ROOT/attack.txt), one side only. The chance to win is worked out as its search does
+//! (`Search::attack`): the attacker's view by the network being taught, the other's by FROZEN, which stays as it is.
+//!
 //! What it teaches is `pvnet::loss_grad`'s, position for position (--check compares the two); it is made for speed: each thread
 //! takes its part of a batch through the layers together, so a layer's weights are read once for 16 positions, not once for each.
 
@@ -118,7 +121,7 @@ struct Room {
 }
 
 /// `loss_grad` of all of `rs`, summed; with `grad` its slopes are added there.
-fn many(net: &PvNet, e: &Engine, rs: &[Sample], lambda: f32, pw: f32, m: &mut Room, grad: Option<&mut [f32]>) -> Sum {
+fn many(net: &PvNet, e: &Engine, rs: &[(Sample, f32)], lambda: f32, pw: f32, m: &mut Room, grad: Option<&mut [f32]>) -> Sum {
     let (h1, h2, l, w) = (net.h1, net.h2, net.layout(), &net.w[..]);
     let rows = 2 * rs.len();
     m.x.resize(rows, Inputs::default());
@@ -126,7 +129,7 @@ fn many(net: &PvNet, e: &Engine, rs: &[Sample], lambda: f32, pw: f32, m: &mut Ro
         v.clear();
         v.resize(n, 0.0);
     };
-    for (i, r) in rs.iter().enumerate() {
+    for (i, (r, _)) in rs.iter().enumerate() {
         encode(e, &r.s, 0, &mut m.x[2 * i]);
         encode(e, &r.s, 1, &mut m.x[2 * i + 1]);
     }
@@ -161,8 +164,8 @@ fn many(net: &PvNet, e: &Engine, rs: &[Sample], lambda: f32, pw: f32, m: &mut Ro
     fill(&mut m.dl, rows * CLASSES);
     fill(&mut m.dg, rows);
     let eps = 1e-7f32;
-    for (i, r) in rs.iter().enumerate() {
-        let g = |f: usize| w[l.vb] + m.a2[(2 * i + f) * h2..][..h2].iter().zip(&w[l.vw..l.vw + h2]).map(|(a, b)| a * b).sum::<f32>();
+    for (i, (r, other)) in rs.iter().enumerate() {
+        let g = |f: usize| if !other.is_nan() && r.s.since.who as usize != f { *other } else { w[l.vb] + m.a2[(2 * i + f) * h2..][..h2].iter().zip(&w[l.vw..l.vw + h2]).map(|(a, b)| a * b).sum::<f32>() };
         let d = g(0) - g(1);
         let p = 1.0 / (1.0 + (-d).exp());
         let t = value_target(r, lambda);
@@ -171,6 +174,9 @@ fn many(net: &PvNet, e: &Engine, rs: &[Sample], lambda: f32, pw: f32, m: &mut Ro
         sum.decided += (r.z != 0) as u8 as f64;
         sum.hit += (r.z != 0 && (d > 0.0) == (r.z > 0)) as u8 as f64;
         (m.dg[2 * i], m.dg[2 * i + 1]) = (p - t, t - p);
+        if !other.is_nan() {
+            m.dg[2 * i + 1 - r.s.since.who as usize] = 0.0;
+        }
         for f in 0..2 {
             let total: u32 = r.pol[f].iter().map(|v| *v as u32).sum();
             if total == 0 {
@@ -298,7 +304,7 @@ fn main() {
     let sym = Sym::of(&e);
     let images: Vec<usize> = (0..4).filter(|k| sym.ok[*k]).collect();
     let mut rng = Rng::new(seed);
-    let (mut train, mut held): (Vec<Sample>, Vec<Sample>) = (Vec::new(), Vec::new());
+    let (mut train, mut held): (Vec<(Sample, f32)>, Vec<(Sample, f32)>) = (Vec::new(), Vec::new());
     let mut games = 0;
     let mut net = if init.is_empty() { PvNet::blank(&map, h1, h2, seed) } else { PvNet::load(std::path::Path::new(&init)).expect("cannot read --init").widened() };
     net.one_ages();
@@ -314,15 +320,36 @@ fn main() {
             if ahead > 0.0 {
                 look_ahead(&mut g, (-1.0 / ahead).exp());
             }
-            to.extend(g.recs.iter().map(|r| r.sample(g.z)));
+            to.extend(g.recs.iter().filter(|r| r.kind != victris_engine::ownlog::BEFORE).map(|r| (r.sample(g.z), f32::NAN)));
         }
     }
     assert!(!train.is_empty(), "no positions to learn from");
+    let versus: String = arg(&args, "--versus", String::new());
+    if !versus.is_empty() {
+        let mut f = PvNet::load(std::path::Path::new(&versus)).expect("cannot read --versus").widened();
+        f.one_ages();
+        let part = |l: &mut [(Sample, f32)]| std::thread::scope(|sc| {
+            for l in l.chunks_mut(l.len().div_ceil(threads).max(1)) {
+                let (f, e) = (&f, &e);
+                sc.spawn(move || {
+                    let (mut x, mut p) = (Inputs::default(), victris_engine::pvnet::Pass::default());
+                    for (r, other) in l {
+                        assert!(r.s.since.who < 2);
+                        encode(e, &r.s, 1 - r.s.since.who as usize, &mut x);
+                        f.hidden(&x, &mut p);
+                        *other = p.g;
+                    }
+                });
+            }
+        });
+        part(&mut train);
+        part(&mut held);
+    }
     let len = net.layout().len;
     if init.is_empty() {
         // every kind of turn starts at its overall share of the searches (see aztrain)
         let mut share = vec![1e-4f64; CLASSES];
-        for p in train.iter().step_by(7).flat_map(|r| r.pol.iter()) {
+        for p in train.iter().step_by(7).flat_map(|r| r.0.pol.iter()) {
             let sum: u32 = p.iter().map(|v| *v as u32).sum();
             (0..CLASSES).for_each(|c| share[c] += p[c] as f64 / sum.max(1) as f64);
         }
@@ -332,12 +359,12 @@ fn main() {
     }
     if args.iter().any(|a| a == "--check") {
         // the same slopes as loss_grad's, one position at a time?
-        let rs: Vec<Sample> = train.iter().step_by((train.len() / 61).max(1)).take(61).cloned().collect();
+        let rs: Vec<(Sample, f32)> = train.iter().step_by((train.len() / 61).max(1)).take(61).cloned().collect();
         let (mut a, mut b) = (vec![0.0f32; len], vec![0.0f32; len]);
         let s = many(&net, &e, &rs, lambda, pw, &mut Room::default(), Some(&mut a));
         let mut sc = Scratch::default();
         let (mut v, mut p) = (0.0, 0.0);
-        for r in &rs {
+        for (r, _) in &rs {
             let l = loss_grad(&net, &e, r, lambda, pw, &mut sc, Some(&mut b));
             (v, p) = (v + l.value as f64, p + l.policy as f64);
         }
@@ -378,7 +405,7 @@ fn main() {
         let far: Vec<f32> = std::thread::scope(|sc| {
             let hs: Vec<_> = train.chunks(part).map(|rs| { let (net, e) = (&net, &e); sc.spawn(move || {
                 let mut sc = Scratch::default();
-                rs.iter().map(|r| { let l = loss_grad(net, e, r, lambda, pw, &mut sc, None); (l.policy - l.policy_floor).max(0.0) }).collect::<Vec<f32>>()
+                rs.iter().map(|(r, _)| { let l = loss_grad(net, e, r, lambda, pw, &mut sc, None); (l.policy - l.policy_floor).max(0.0) }).collect::<Vec<f32>>()
             }) }).collect();
             hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
         });
@@ -413,7 +440,8 @@ fn main() {
                         rs.clear();
                         for &i in part {
                             let k = images[((draw ^ (i as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 33) as usize % images.len()];
-                            rs.push(if k == 0 { train[i as usize].clone() } else { sym.image(k, &train[i as usize]) });
+                            let (r, other) = &train[i as usize];
+                            rs.push((if k == 0 { r.clone() } else { sym.image(k, r) }, *other));
                         }
                         // between the barriers nobody writes the weights here, and each thread has its own slopes
                         let grad = unsafe { grads_s[t].get() };
@@ -453,7 +481,7 @@ fn main() {
             println!("      by the result alone: {}", check_on(&net, 0.0).line());
         }
     }
-    let note = serde_json::json!({ "positions": train.len(), "games": games, "epochs": epochs, "lr": lr0, "lambda": lambda, "ahead": ahead, "surprise": surprise, "init": init, "isolation": true });
+    let note = serde_json::json!({ "positions": train.len(), "games": games, "epochs": epochs, "lr": lr0, "lambda": lambda, "ahead": ahead, "surprise": surprise, "init": init, "isolation": true, "versus": versus });
     let part = format!("{out}.part");
     net.one_ages();
     net.save(std::path::Path::new(&part), &note).expect("cannot write the network");

@@ -26,16 +26,16 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Instant, SystemTime};
 use victris_engine::events::{visible_events, Event};
 use victris_engine::observe::{can_see, move_options, View};
-use victris_engine::ownlog::{plain, Game, Rec, NO_TURN, SEEN, STORED, UNSEEN};
+use victris_engine::ownlog::{plain, Game, Rec, BEFORE, NO_TURN, SEEN, STORED, UNSEEN};
 use victris_engine::pvnet::{class_of, CLASSES};
 use victris_engine::state::FState;
 use victris_engine::pvsearch::on_ground;
 use victris_engine::{azdata, turn::RawTurn, Engine, State};
-use victris_forest::forest::{Forest, How};
+use victris_forest::forest::{Forest, How, Mind};
 
 /// The live bot's search, with the learned search on every tick and all of its shots.
 fn book(dir: &Path, lines: u32, seat: usize, carry: bool) -> Playbook {
@@ -116,6 +116,110 @@ fn picture(mut b: Playbook, on: bool) -> Playbook {
 fn match_book(dir: &Path, lines: u32, seat: usize) -> Playbook {
     let mut b = book(dir, lines, seat, true);
     (b.tree_pv_wide, b.tree_pv_wander) = (0.0, 1e-6);
+    b
+}
+
+/// ROOT/attack.txt, in a folder where an attacker is taught: words `frozen=FILE` (the network it is taught to beat, which plays as in a match and teaches
+/// nothing; several with commas: one a game), `lines=N` or `N-M` (its lines a move), `follow=F sharp=S` (`Search::attack`: the attacker's search has it do
+/// what its network says in a share F of the lines, its shares raised to the power S; follow below 0: the attacker's own network for both), `wander=W`
+/// `wide=E` (the attacker's drawn turns and the even part of its root). Paths go from ROOT.
+struct Attack {
+    /// folders on this machine's disk with each network as MAP.json
+    frozen: Vec<PathBuf>,
+    lines: (u32, u32),
+    follow: f64,
+    sharp: f64,
+    /// `read=N`: with the other in sight, first N lines by the frozen network alone for what it plays now (`Search::expect`), sharpened by `readsharp`
+    read: (u32, f64),
+    wander: f64,
+    wide: f64,
+    /// `starts=FILE kinds=power,close share=N`: so many games in a hundred begin on such a board, the attacker on the side it was picked for
+    starts: Option<(PathBuf, Vec<String>, u64)>,
+}
+
+fn attack(root: &Path, here: &Path, map: &str) -> Option<Attack> {
+    attack_of(&std::fs::read_to_string(root.join("attack.txt")).ok()?, root, here, map)
+}
+
+/// A line of ROOT/rivals.txt: an attacker that plays so many of 100 lesson games as the other side of ours (none without the file). Words: `share=N` `name=NAME`
+/// `net=FILE` (the attacker's own network; `newest`: the one our side plays with, as for `frozen`) and those of `Attack`: `frozen=FILE` (the network it knows its opponent by), `lines=`, `follow=`, `sharp=`, and, for games
+/// that begin on boards of real games, `starts=FILE kinds=K board=N` (so many of 100 of its games) and `turned=N` (in so many of 100 of these our side has the
+/// seat the board was picked for). Its turns are no lesson in moves; how the game ends is one in value for both sides, as with ROOT/rival.txt.
+struct Rival {
+    share: u64,
+    name: String,
+    net: PathBuf,
+    how: Attack,
+    turned: u64,
+    /// `mix=N`: in its games our side draws its turn where it could be read (`tree_pv_mix`), worked out by a search of its own with N lines more for the pairs of
+    /// turns, thrown away afterwards: the lesson's shares and the kept tree stay as they are
+    mix: u32,
+}
+
+fn rivals(root: &Path, here: &Path, map: &str) -> Vec<Rival> {
+    let Ok(t) = std::fs::read_to_string(root.join("rivals.txt")) else { return Vec::new() };
+    t.lines().filter(|l| l.contains("net=") && !l.starts_with('#')).map(|l| {
+        let word = |k: &str| l.split_whitespace().find_map(|w| w.strip_prefix(k)?.strip_prefix('=')).map(str::to_string);
+        // (`share` is this line's, the boards' is `board`)
+        let as_attack = l.split_whitespace().filter(|w| !w.starts_with("share=")).map(|w| w.replace("board=", "share=")).collect::<Vec<_>>().join(" ");
+        // the attacker's own network goes to this machine's disk the way a frozen one does
+        let net = attack_of(&format!("frozen={}", word("net").unwrap()), root, here, map).unwrap().frozen.remove(0);
+        Rival { share: word("share").expect("rivals.txt: share=").parse().unwrap(), name: word("name").expect("rivals.txt: name="), net, how: attack_of(&as_attack, root, here, map).expect("rivals.txt: frozen="), turned: word("turned").map_or(0, |v| v.parse().unwrap()), mix: word("mix").map_or(0, |v| v.parse().unwrap()) }
+    }).collect()
+}
+
+fn attack_of(t: &str, root: &Path, here: &Path, map: &str) -> Option<Attack> {
+    static ONCE: Mutex<()> = Mutex::new(());
+    let _one = ONCE.lock().unwrap();
+    let word = |k: &str| t.split_whitespace().find_map(|w| w.strip_prefix(k)?.strip_prefix('=')).map(str::to_string);
+    let num = |k: &str, d: f64| word(k).map_or(d, |v| v.parse().expect("attack.txt: a number"));
+    let frozen = word("frozen")?.split(',').map(|f| {
+        // (whichever our side plays with, where the game is made)
+        if f == "newest" {
+            return PathBuf::new();
+        }
+        let dir = here.join(format!("frozen-{}", f.replace(['/', '.'], "_")));
+        let to = dir.join(format!("{map}.json"));
+        if !to.exists() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(root.join(f), dir.join("part")).unwrap_or_else(|e| panic!("attack.txt: {f}: {e}"));
+            std::fs::rename(dir.join("part"), &to).unwrap();
+        }
+        dir
+    }).collect();
+    let l = word("lines").unwrap_or("800".into());
+    let (a, b) = l.split_once('-').unwrap_or((&l, &l));
+    Some(Attack { frozen, lines: (a.parse().unwrap(), b.parse().unwrap()), follow: num("follow", 1.0), sharp: num("sharp", 1.0), read: (num("read", 0.0) as u32, num("readsharp", 2.0)), wander: num("wander", 0.25), wide: num("wide", 0.25),
+        starts: word("starts").map(|f| (root.join(f), word("kinds").unwrap_or("power".into()).split(',').map(str::to_string).collect(), num("share", 50.0) as u64)) })
+}
+
+/// A board of a real game (`startpack`): its turns up to `tick`, which both trackers live through as they were; from there on the two play. `seat`: the side
+/// the board was picked for.
+struct Start {
+    kind: String,
+    tick: i32,
+    seat: usize,
+    seed: i64,
+    turns: Vec<[RawTurn; 2]>,
+}
+
+fn starts(file: &Path) -> &'static [Start] {
+    static READ: Mutex<BTreeMap<PathBuf, &'static [Start]>> = Mutex::new(BTreeMap::new());
+    READ.lock().unwrap().entry(file.to_path_buf()).or_insert_with(|| {
+        let t = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+        let turn = |h: &str| RawTurn::unpack(u32::from_str_radix(h, 16).expect("a turn"));
+        Vec::leak(t.lines().map(|l| {
+            let w: Vec<&str> = l.split(' ').collect();
+            let turns = w[5..].iter().filter(|x| !x.is_empty()).map(|x| { let (a, b) = x.split_once(',').unwrap(); [turn(a), turn(b)] }).collect();
+            Start { kind: w[0].into(), tick: w[1].parse().unwrap(), seat: w[2].parse().unwrap(), seed: w[3].parse().unwrap(), turns }
+        }).collect())
+    })
+}
+
+/// The book of a side whose search goes by the network of `dir` for the other's turns and its view (`Search::attack`).
+fn knowing(mut b: Playbook, dir: &Path, follow: f64, sharp: f64, read: (u32, f64)) -> Playbook {
+    (b.tree_pv_model_read, b.tree_pv_model_read_sharp) = read;
+    (b.tree_pv_model_dir, b.tree_pv_model_follow, b.tree_pv_model_sharp) = (dir.to_string_lossy().into(), follow, sharp);
     b
 }
 
@@ -296,7 +400,7 @@ fn calm(id: u64, i: usize, tick: i32) -> bool {
 /// `on`: where each side's searches are (`--forest`), None: on this thread. With the second side's elsewhere it thinks on a thread of its own,
 /// at the same time as the first; what it goes by is what it is given (`Ask`), as here.
 #[allow(clippy::too_many_arguments)]
-fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Option<&[Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, on: &[Option<Arc<Forest>>; 2]) -> Played {
+fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Option<&[Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>, on: &[Option<Arc<Mind>>; 2]) -> Played {
     let ground = |x: usize| on[x].as_ref().map(|f| f.ground((id * 2 + x as u64) as usize));
     std::thread::scope(|sc| {
         let other = on[1].is_some().then(|| {
@@ -310,7 +414,9 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
             }).unwrap();
             (ask, told)
         });
-        play_out(engine, id, seed, books, calmer, solved, scramble, control, &|| on_ground(ground(0)), other)
+        let p = play_out(engine, id, seed, books, calmer, solved, scramble, control, start, stop, &|| on_ground(ground(0)), other);
+        on_ground(None);
+        p
     })
 }
 /// games played since the program began
@@ -378,7 +484,7 @@ fn think(a: Ask) -> Thought {
 type Other<'a> = (mpsc::Sender<Ask<'a>>, mpsc::Receiver<Thought>);
 
 #[allow(clippy::too_many_arguments)]
-fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], calmer: Option<&'a [Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, here: &dyn Fn(), other: Option<Other<'a>>) -> Played {
+fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], calmer: Option<&'a [Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>, here: &dyn Fn(), other: Option<Other<'a>>) -> Played {
     here();
     let begun = Instant::now();
     PV_ORACLE.with(|o| *o.borrow_mut() = None);
@@ -389,7 +495,7 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
     // (what the other did out of sight, worked out from what is shown afterwards; the live bot does not do it yet)
     [0, 1].iter().for_each(|i| trackers[*i].unseen_deeds = books[*i].name.starts_with("own"));
     // (what a pad gives an opponent out of sight; "own-plain": a match against the way it was before)
-    [0, 1].iter().for_each(|i| trackers[*i].healing = books[*i].name == "own");
+    [0, 1].iter().for_each(|i| trackers[*i].healing = books[*i].name == "own" || books[*i].name == "own-frozen" || books[*i].name == "own-rival");
     // (a shot in view names the tile it was fired from)
     [0, 1].iter().for_each(|i| trackers[*i].shot_origin = books[*i].track_shot_origin);
     // (a shot told of but not in view, fired as the other stepped into view)
@@ -414,7 +520,12 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
     let mut zone = [[0u32; 2]; 2];
     // the longest each has stood on one tile, and since when it stands on this one
     let mut stay = [[0i32; 2]; 2];
-    while s.result.is_none() {
+    // damage dealt up to the board a game begins on
+    let mut dealt = [0; 2];
+    while s.result.is_none() && stop.is_none_or(|t| s.tick < t) {
+        if start.is_some_and(|b| b.tick == s.tick) {
+            dealt = [s.fighters[0].damage_dealt, s.fighters[1].damage_dealt];
+        }
         let mut turns = [RawTurn::IDLE; 2];
         // both sides look, then both think, then what each does is written down
         let mut asks: Vec<Ask> = Vec::with_capacity(2);
@@ -441,17 +552,27 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
                         t.belief.as_ref().map(|b| format!("{:?}", View::from_state(engine, b, i).projectiles)), s.projectiles.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>())]));
                 });
             }
+            // (a real game up to the board this one begins on)
+            if let Some(turns_were) = start.filter(|b| s.tick < b.tick).map(|b| b.turns[s.tick as usize][i]) {
+                (turns[i], prev[i]) = (turns_were, Some(turns_were));
+                // (no lesson, but the trainer works out from it when this side last saw each pad)
+                if let Some(b) = t.belief.filter(|_| books[i].name != "own-frozen") {
+                    recs.push(Rec { tick: s.tick, me: i as u8, kind: BEFORE, last_seen: t.enemy_last_seen, q: None, pol: [0; CLASSES], offer: [false; CLASSES], s: plain(&b) });
+                }
+                continue;
+            }
             // (`control`, the leak check checked: a search that IS told the hidden position must give the leak away)
             asks.push(Ask { t: trackers[i].take().unwrap(), view, book: calmer.filter(|_| calm(id, i, s.tick)).map_or(books[i], |c| &c[i]), oracle: control.then_some(shown), sent: sent[i].take() });
         }
-        let views = [0, 1].map(|i| asks[i].view.clone());
-        let (second, first) = (asks.pop().unwrap(), asks.pop().unwrap());
-        let thoughts = match &other {
-            Some((ask, told)) => {
+        let views: Vec<View> = asks.iter().map(|a| a.view.clone()).collect();
+        // (both think, or, on the way to a board that the game begins on, neither)
+        let thoughts = match (asks.pop(), asks.pop(), &other) {
+            (Some(second), Some(first), Some((ask, told))) => {
                 ask.send(second).ok().expect("the other side's thread ended");
-                [think(first), told.recv().expect("the other side's thread ended")]
+                vec![think(first), told.recv().expect("the other side's thread ended")]
             }
-            None => [think(first), think(second)],
+            (Some(second), Some(first), None) => vec![think(first), think(second)],
+            _ => Vec::new(),
         };
         for (i, Thought { t: back, d, root }) in thoughts.into_iter().enumerate() {
             let (t, view) = (trackers[i].insert(back), &views[i]);
@@ -503,15 +624,17 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
             turns[i] = turn;
             prev[i] = Some(turn);
             let Some(belief) = t.belief else { continue };
+            // (the side an attacker is taught to beat teaches nothing)
+            if books[i].name == "own-frozen" { continue }
             let mut rec = Rec { tick: s.tick, me: i as u8, kind: NO_TURN, last_seen: t.enemy_last_seen, q: None, pol: [0; CLASSES], offer: [false; CLASSES], s: plain(&belief) };
             rec.kind = match d.note {
                 "pv" => SEEN,
                 "pv-guess" => UNSEEN,
                 "cannot act" => NO_TURN,
-                _ if books[i].name == "live" => NO_TURN, // (its hand rules may decide)
+                _ if books[i].name == "live" || books[i].name == "own-rival" => NO_TURN, // (its hand rules may decide)
                 other => panic!("game {id} tick {} fighter {i}: '{other}' decided, not the search", s.tick),
             };
-            if books[i].name == "live" {
+            if books[i].name == "live" || books[i].name == "own-rival" {
                 // (another network's turns are no lesson in moves; how the game ends from here is one, for both sides alike)
                 rec.kind = NO_TURN;
             }
@@ -609,14 +732,15 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
         }
     }
     for i in 0..2 {
-        did[i][7] = s.fighters[i].damage_dealt as u32;
+        did[i][7] = (s.fighters[i].damage_dealt - dealt[i]) as u32;
     }
-    let z = victris_engine::pvsearch::outcome(&s).unwrap() as i8;
+    // (0 too where the game was stopped)
+    let z = victris_engine::pvsearch::outcome(&s).unwrap_or(0.0) as i8;
     let sum = |k: usize| did[0][k] + did[1][k];
     let line = format!(
         "{id} result {z} ticks {} seen {} unseen {} no-turn {} looked-up {} found {} as-solved {} off {} shot-lost {} idled {} narrowed {} settled {} level {} kin-narrowed {} kin-settled {} kin-level {} mismatch {lost} shots {} unseen-shots {} frost {} burst {} dash {} health {} power {} zone {},{}/{},{} stay {}/{} pads {},{}/{},{} dealt {} {} dark {}/{} secs {:.1} end {}",
         s.tick, kinds[1] + kinds[3], kinds[2], kinds[0], held[0], held[1], held[2], off.map(|o| format!("{},{},{}", o[0], o[1], o[2])).join("/"), held[3], held[4], by[0][0], by[0][1], by[0][2], by[1][0], by[1][1], by[1][2], sum(0), sum(1), sum(2), sum(3), sum(4), sum(5), sum(6), zone[0][0], zone[0][1], zone[1][0], zone[1][1], stay[0][0], stay[1][0], did[0][5], did[0][6], did[1][5], did[1][6], did[0][7], did[1][7], dark[0].map(|n| n.to_string()).join(","), dark[1].map(|n| n.to_string()).join(","),
-        begun.elapsed().as_secs_f64(), s.result.unwrap().reason.name()
+        begun.elapsed().as_secs_f64(), s.result.map_or("stopped", |r| r.reason.name())
     );
     let game = Game { map: engine.map.name.clone(), id, seed, z, recs };
     OVER.fetch_add(1, Relaxed);
@@ -720,31 +844,34 @@ fn main() {
         let gb: f64 = opt("--memory").expect("--forest needs --memory GB, the most this program may have").parse().unwrap();
         watch_memory((gb * 1e9) as u64);
     }
-    // the forest for a folder's network: the newest two stay
-    let grounds: Arc<Mutex<Vec<(PathBuf, Arc<Forest>)>>> = Default::default();
-    let ground_of = |dir: &Path| -> Option<Arc<Forest>> {
+    // the forest, and the networks it searches with now, by their folder: one goes when the last game that plays with it is over
+    let ground: Arc<OnceLock<Arc<Forest>>> = Default::default();
+    let minds: Mutex<Vec<(PathBuf, Weak<Mind>)>> = Default::default();
+    let ground_of = |dir: &Path| -> Option<Arc<Mind>> {
         let how = forest?;
-        let mut all = grounds.lock().unwrap();
-        if let Some(f) = all.iter().find(|f| f.0 == dir) {
-            return Some(f.1.clone());
+        let mut all = minds.lock().unwrap();
+        all.retain(|m| m.1.strong_count() > 0);
+        if let Some(m) = all.iter().find(|m| m.0 == dir).and_then(|m| m.1.upgrade()) {
+            return Some(m);
         }
         let net = victris_engine::pvnet::PvNet::load(&dir.join(format!("{map}.json"))).expect("a network that does not read");
         let c = victris_engine::pvsearch::PvConfig::default();
-        let f = victris_forest::open(how, &engine, &net, c.c, c.fpu, c.even).expect("no forest");
-        all.push((dir.to_path_buf(), f.clone()));
-        Some(f)
+        let f = ground.get_or_init(|| victris_forest::open(how, &engine, c.c, c.fpu, c.even).expect("no forest"));
+        let m = f.mind(&net).expect("no place for a network");
+        all.push((dir.to_path_buf(), Arc::downgrade(&m)));
+        Some(m)
     };
-    // what the forests do, every 10 seconds
+    // what the forest does, every 10 seconds (`--say N`: every N)
     // (`--seconds N`: the program ends after so long, for measuring)
     let seconds: f64 = opt("--seconds").map_or(f64::INFINITY, |v| v.parse().unwrap());
-    let told = grounds.clone();
+    let (told, pause) = (ground.clone(), std::time::Duration::from_secs(opt("--say").map_or(10, |v| v.parse().unwrap())));
     let speak = move || {
-        let mut last: Vec<[u64; 7]> = vec![[0; 7]; 8];
+        let mut last = [0; 7];
         let (mut t, mut cores, begun) = (Instant::now(), cpu_seconds(), Instant::now());
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            for (f, last) in told.lock().unwrap().iter().zip(&mut last) {
-                eprintln!("forest, {:.0} s: {} games over, {} turns; {} MB in use; {:.1} cores busy; {}", begun.elapsed().as_secs_f64(), OVER.load(Relaxed), TURNS.load(Relaxed), memory().0 >> 20, (cpu_seconds() - cores) / t.elapsed().as_secs_f64(), f.1.say(last, t.elapsed().as_secs_f64()));
+            std::thread::sleep(pause);
+            if let Some(f) = told.get() {
+                eprintln!("forest, {:.0} s: {} games over, {} turns; {} MB in use; {:.1} cores busy; {}", begun.elapsed().as_secs_f64(), OVER.load(Relaxed), TURNS.load(Relaxed), memory().0 >> 20, (cpu_seconds() - cores) / t.elapsed().as_secs_f64(), f.say(&mut last, t.elapsed().as_secs_f64()));
             }
             (t, cores) = (Instant::now(), cpu_seconds());
             if begun.elapsed().as_secs_f64() > seconds {
@@ -819,9 +946,60 @@ fn main() {
         let habit = opt("--habit").and_then(|t| habit_of(&t));
         let reach = a.iter().any(|x| x == "--reach");
         let whole = a.iter().any(|x| x == "--whole");
+        // `--follow F [--sharp S]`: the new side's search has the other do what the other's network says in a share F of its lines
+        let follow: Option<f64> = opt("--follow").map(|v| v.parse().unwrap());
+        let sharp: f64 = opt("--sharp").map_or(1.0, |v| v.parse().unwrap());
+        let read: (u32, f64) = (opt("--read").map_or(0, |v| v.parse().unwrap()), opt("--read-sharp").map_or(2.0, |v| v.parse().unwrap()));
         let by_odds: Option<u32> = opt("--odds").map(|v| v.parse().unwrap());
         let rays: Option<u32> = opt("--rays").map(|v| v.parse().unwrap());
         let (pull, untried): (f64, f64) = (opt("--pull").map_or(0.0, |v| v.parse().unwrap()), opt("--untried").map_or(0.0, |v| v.parse().unwrap()));
+        // `--boards FILE --kind K [--ticks 24]`: in place of a match, boards of real games played on for so many ticks: once with the new side in the seat the board
+        // was picked for and once with the other network in both, the other side the same. What each deals and takes.
+        if let Some(f) = opt("--boards") {
+            let kind = opt("--kind").unwrap_or("power".into());
+            let ticks: i32 = opt("--ticks").map_or(24, |v| v.parse().unwrap());
+            let all: Vec<&Start> = starts(Path::new(&f)).iter().filter(|b| b.kind == kind).collect();
+            let step = (all.len() as u64 / games.unwrap_or(60)).max(1) as usize;
+            let all: Vec<&Start> = all.into_iter().skip(first as usize % step).step_by(step).take(games.unwrap_or(60) as usize).collect();
+            // by board: [new, other] in the seat: dealt, taken
+            let got: Mutex<Vec<[[f64; 2]; 2]>> = Mutex::new(vec![[[0.0; 2]; 2]; all.len()]);
+            std::thread::scope(|sc| for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let k = next.fetch_add(1, Relaxed) as usize;
+                    if k >= 2 * all.len() { break }
+                    let (b, who) = (all[k / 2], k % 2);
+                    let seat = b.seat;
+                    let mut new = if who == 0 { match_book(&ours, n, seat) } else { match_book(&dir, theirs, seat) };
+                    if let (Some(f), 0) = (follow, who) { new = knowing(new, &dir, f, sharp, read); }
+                    let old = match_book(&dir, theirs, 1 - seat);
+                    let p = play(&engine, k as u64, b.seed, if seat == 0 { [&new, &old] } else { [&old, &new] }, None, None, false, false, Some(b), Some(b.tick + ticks), &[None, None]);
+                    let hp: Vec<f64> = p.line.split(" dealt ").nth(1).unwrap().split(' ').take(2).map(|v| v.parse().unwrap()).collect();
+                    got.lock().unwrap()[k / 2][who] = [hp[seat], hp[1 - seat]];
+                    marshal::policy::pv_forget();
+                });
+            });
+            let got = got.into_inner().unwrap();
+            let show = |f: &dyn Fn(&[[f64; 2]; 2]) -> f64| {
+                let m = got.iter().map(f).sum::<f64>() / got.len() as f64;
+                let sd = (got.iter().map(|g| (f(g) - m).powi(2)).sum::<f64>() / (got.len() as f64 - 1.0)).sqrt();
+                format!("{m:.1} +-{:.1}", 1.96 * sd / (got.len() as f64).sqrt())
+            };
+            println!("{} boards '{kind}', {ticks} ticks, {n} lines: in the seat the new side deals {}, takes {}; the other network there deals {}, takes {}; new less other, dealt less taken: {}", got.len(),
+                show(&|g| g[0][0]), show(&|g| g[0][1]), show(&|g| g[1][0]), show(&|g| g[1][1]), show(&|g| g[0][0] - g[0][1] - g[1][0] + g[1][1]));
+            let _ = std::fs::remove_dir_all(&here);
+            return;
+        }
+        // `--mix SHARE`: the new side draws its turn where it could be read, with so much of its lines for the pairs of turns; `--mix-gain G`: from that gain on
+        let mix: (f64, f64) = (opt("--mix").map_or(0.0, |v| v.parse().unwrap()), opt("--mix-gain").map_or(victris_engine::mixturn::How::default().gain as f64, |v| v.parse().unwrap()));
+        // `--other-mix-more N`: the other side draws its turn where it could be read, with N lines more for the pairs; `--read-mix N`: a reading side works that mix out too
+        let (mix_more, read_mix): (u32, u32) = (opt("--other-mix-more").map_or(0, |v| v.parse().unwrap()), opt("--read-mix").map_or(0, |v| v.parse().unwrap()));
+        // `--model FILE`: the network the new side takes the other for, in place of the one the other plays with
+        let model = opt("--model").map_or(dir.clone(), |f| {
+            let to = here.join("model");
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(&f, to.join(format!("{map}.json"))).expect("--model does not read");
+            to
+        });
         // by pair: points of the new network (win 1, draw a half), hp dealt less hp taken
         let pairs: Mutex<BTreeMap<u64, (f64, i32, u32)>> = Mutex::new(BTreeMap::new());
         let wdl = Mutex::new([0u32; 3]);
@@ -835,12 +1013,12 @@ fn main() {
                         break;
                     }
                     let (seed, seat) = (first + k / 2, (k % 2) as usize);
-                    let (a, b) = ({ let mut b = match_book(&ours, n, seat); b.tree_pv_pull = pull; b.tree_pv_untried = untried; if let Some(n) = by_odds { b.tree_pv_unseen_odds = n; } if reach { b.tree_pv_frost_reach = true; } if whole { b.tree_pv_whole_list = true; } if dodge { b.tree_pv_dodge = true; } if let Some((s, w)) = habit { (b.tree_pv_habit, b.tree_pv_habits) = (s, w); } if let Some(n) = rays { b.tree_pv_rays = n; } if let Some(n) = frosts { b.tree_pv_frosts = n; } b }, if alike { let mut b = match_book(&dir, theirs, 1 - seat); if rays.is_some() { b.tree_pv_rays = 0; } if frosts.is_some() { b.tree_pv_frosts = 0; } if frost { b.tree_pv_unseen_frost = false; b.tree_pv_frost_theirs = known; } if lanes { b.tree_pv_unseen_lanes = false; b.tree_pv_lanes_theirs = known; } b.tree_pv_unseen_group = false; if plain_other { b.name = "own-plain".into(); } if plain_other || only_heard { b.track_heard_shot = false; } if plain_other || only_new { picture(b, false) } else { b } } else { picture(live_book(&dir, theirs), false) });
+                    let (a, b) = ({ let mut b = match_book(&ours, n, seat); b.tree_pv_pull = pull; b.tree_pv_untried = untried; (b.tree_pv_mix, b.tree_pv_mix_gain) = mix; if let Some(f) = follow { b = knowing(b, &model, f, sharp, read); b.tree_pv_model_mix = read_mix; } if let Some(n) = by_odds { b.tree_pv_unseen_odds = n; } if reach { b.tree_pv_frost_reach = true; } if whole { b.tree_pv_whole_list = true; } if dodge { b.tree_pv_dodge = true; } if let Some((s, w)) = habit { (b.tree_pv_habit, b.tree_pv_habits) = (s, w); } if let Some(n) = rays { b.tree_pv_rays = n; } if let Some(n) = frosts { b.tree_pv_frosts = n; } b }, if alike { let mut b = match_book(&dir, theirs, 1 - seat); if rays.is_some() { b.tree_pv_rays = 0; } if frosts.is_some() { b.tree_pv_frosts = 0; } if frost { b.tree_pv_unseen_frost = false; b.tree_pv_frost_theirs = known; } if lanes { b.tree_pv_unseen_lanes = false; b.tree_pv_lanes_theirs = known; } b.tree_pv_unseen_group = false; if mix_more > 0 { (b.tree_pv_mix, b.tree_pv_mix_more, b.tree_pv_mix_gain) = (0.5, mix_more, mix.1); } if plain_other { b.name = "own-plain".into(); } if plain_other || only_heard { b.track_heard_shot = false; } if plain_other || only_new { picture(b, false) } else { b } } else { picture(live_book(&dir, theirs), false) });
                     // (`--forest-new`: only the new side's searches are there, the other's on the processor as ever)
                     let mut on = [ground_of(&ours), if a_new { None } else { ground_of(&dir) }];
                     if seat == 1 { on.swap(0, 1); }
                     let was = (std::time::Instant::now(), victris_engine::pvsearch::LINES.load(Relaxed));
-                    let p = play(&engine, seed, seed as i64, if seat == 0 { [&a, &b] } else { [&b, &a] }, None, None, false, false, &on);
+                    let p = play(&engine, seed, seed as i64, if seat == 0 { [&a, &b] } else { [&b, &a] }, None, None, false, false, None, None, &on);
                     if std::env::var("SPEED").is_ok() {
                         let l = victris_engine::pvsearch::LINES.load(Relaxed) - was.1;
                         eprintln!("SPEED {l} lines, {:.2} us a line", was.0.elapsed().as_secs_f64() * 1e6 / l as f64);
@@ -877,6 +1055,10 @@ fn main() {
         let mean = m.values().map(|v| v.0 / 2.0).sum::<f64>() / n2;
         let sd = (m.values().map(|v| (v.0 / 2.0 - mean).powi(2)).sum::<f64>() / (n2 - 1.0).max(1.0)).sqrt();
         println!("{:.1}% +-{:.1} over {} games ({} won, {} drawn, {} lost), hp {:+.1} a game, {n} lines, to the zone {:.1} a game (20 or more in {}) v {:.1} ({})", 100.0 * mean, 196.0 * sd / n2.sqrt(), 2 * m.len(), w[0], w[1], w[2], m.values().map(|v| v.1 as f64).sum::<f64>() / (2.0 * n2), b[0][0] as f64 / (2.0 * n2), b[0][1], b[1][0] as f64 / (2.0 * n2), b[1][1]);
+        if mix.0 > 0.0 || mix_more > 0 {
+            let n = [0, 1, 2].map(|i| marshal::policy::PV_MIX_STATS[i].load(Relaxed));
+            println!("mix: of {} turns in sight {} were drawn, {} of them not the most visited one", n[0], n[1], n[2]);
+        }
         let _ = std::fs::remove_dir_all(&here);
         return;
     }
@@ -1010,11 +1192,71 @@ fn main() {
                 if let Some((seat, lines)) = against {
                     books[seat] = live_book(&here.join("live"), lines);
                 }
-                let calmer = books.clone().map(|b| if b.name == "live" { b } else { Playbook { tree_pv_wander: 1e-6, ..b } });
+                let fight = attack(&root, &here, &map);
+                let mut against_line = String::new();
+                let mut begin: Option<&'static Start> = None;
+                if let Some(a) = &fight {
+                    let mut seat = (id % 2) as usize;
+                    if let Some((file, kinds, share)) = &a.starts {
+                        if id * 53 % 100 < *share {
+                            let all: Vec<&'static Start> = starts(file).iter().filter(|b| kinds.contains(&b.kind)).collect();
+                            let b = all[(id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20) as usize % all.len()];
+                            (begin, seat) = (Some(b), 1 - b.seat);
+                        }
+                    }
+                    let mix = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) as usize;
+                    let f = &a.frozen[mix % a.frozen.len()];
+                    let theirs = a.lines.0 + (mix / 64 % 1000) as u32 * (a.lines.1 - a.lines.0) / 999;
+                    let mut b = book(&dir, n, 1 - seat, carry);
+                    (b.tree_pv_wander, b.tree_pv_wide) = (a.wander, a.wide);
+                    books[1 - seat] = if a.follow < 0.0 { b } else { knowing(b, f, a.follow, a.sharp, a.read) };
+                    books[seat] = match_book(f, theirs, seat);
+                    books[seat].name = "own-frozen".into();
+                    against_line = format!(" frozen {seat} {theirs} {}", f.file_name().unwrap().to_string_lossy());
+                    if let Some(b) = begin {
+                        against_line += &format!(" from {} {}", b.kind, b.tick);
+                    }
+                }
+                // an attacker as the other side: which one goes by the game's number
+                let mut at = id * 71 % 100;
+                for r in if fight.is_none() && against.is_none() { rivals(&root, &here, &map) } else { Vec::new() } {
+                    if at >= r.share {
+                        at -= r.share;
+                        continue;
+                    }
+                    let mix = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) as usize;
+                    let mut seat = mix % 2;
+                    if let Some((file, kinds, board)) = &r.how.starts {
+                        if (mix / 2 % 100) as u64 >= 100 - *board {
+                            let all: Vec<&'static Start> = starts(file).iter().filter(|b| kinds.contains(&b.kind)).collect();
+                            let b = all[mix / 200 % all.len()];
+                            (begin, seat) = (Some(b), if ((mix / 7) % 100) as u64 >= r.turned { b.seat } else { 1 - b.seat });
+                        }
+                    }
+                    let theirs = r.how.lines.0 + (mix / 64 % 1000) as u32 * (r.how.lines.1 - r.how.lines.0) / 999;
+                    let or_newest = |f: &PathBuf| if f.as_os_str().is_empty() { dir.clone() } else { f.clone() };
+                    let mut b = match_book(&or_newest(&r.net), theirs, seat);
+                    // (it keeps to no habit)
+                    b.tree_pv_habit = 0.0;
+                    books[seat] = if r.how.follow < 0.0 { b } else { knowing(b, &or_newest(&r.how.frozen[mix / 3 % r.how.frozen.len()]), r.how.follow, r.how.sharp, r.how.read) };
+                    books[seat].name = "own-rival".into();
+                    if r.mix > 0 {
+                        (books[1 - seat].tree_pv_mix, books[1 - seat].tree_pv_mix_more) = (0.5, r.mix);
+                    }
+                    against_line = format!(" rival {} {seat} {theirs}{}", r.name, if r.mix > 0 { format!(" mix {}", r.mix) } else { String::new() });
+                    if let Some(b) = begin {
+                        against_line += &format!(" from {} {}", b.kind, b.tick);
+                    }
+                    break;
+                }
+                let calmer = books.clone().map(|b| if b.name == "live" || b.name == "own-rival" { b } else { Playbook { tree_pv_wander: 1e-6, ..b } });
                 let steady = id * 37 % 100 < share(); // (spread evenly over the numbers)
-                let mut p = play(&engine, id, id as i64, [&books[0], &books[1]], steady.then_some(&calmer), solved.as_ref(), scramble, control, &[0, 1].map(|x| if against.is_some_and(|r| r.0 == x) { None } else { ground_of(&dir) }));
+                // (an attacker's search and ours against it are not for the chip yet)
+                let on = [0, 1].map(|_| if against.is_some() || !against_line.is_empty() { None } else { ground_of(&dir) });
+                let mut p = play(&engine, id, begin.map_or(id as i64, |b| b.seed), [&books[0], &books[1]], steady.then_some(&calmer), solved.as_ref(), scramble, control, begin, None, &on);
                 let h = HABIT.load(Relaxed);
                 p.line = format!("{} net {g} lines {n} steady {} set odds{}{}{}{} habit{}.{}", p.line, if steady { "both" } else { "-" }, ODDS.load(Relaxed), if REACH.load(Relaxed) { "+reach" } else { "" }, if WHOLE.load(Relaxed) { "+whole" } else { "" }, if DODGE.load(Relaxed) { "+dodge" } else { "" }, h >> 4, h & 15);
+                p.line += &against_line;
                 if let Some((seat, lines)) = against {
                     p.line += &format!(" rival live {seat} {lines}");
                 }

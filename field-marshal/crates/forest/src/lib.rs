@@ -393,12 +393,12 @@ pub mod cpu {
     }
 }
 
-/// A forest for one network on this machine: on its GPU where there is one that this was built for, else on the processor (which is for
+/// A forest on this machine (`Forest::mind` gives it a network): on its GPU where there is one that this was built for, else on the processor (which is for
 /// tests: a search there is faster without it). The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
-pub fn open(how: forest::How, e: &Engine, net: &victris_engine::pvnet::PvNet, c: f32, fpu: f32, even: f32) -> Result<std::sync::Arc<forest::Forest>, String> {
+pub fn open(how: forest::How, e: &Engine, c: f32, fpu: f32, even: f32) -> Result<std::sync::Arc<forest::Forest>, String> {
     let t = Tables::new(e, true)?;
     #[cfg(forest_metal)]
-    return metal::open(how, t, &[net], c, fpu, even);
+    return metal::open(how, t, c, fpu, even);
     #[cfg(not(forest_metal))]
-    Ok(forest::alone(how, t, net, c, fpu, even))
+    Ok(forest::alone(how, t, c, fpu, even))
 }

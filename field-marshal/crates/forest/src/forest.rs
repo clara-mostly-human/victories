@@ -36,7 +36,7 @@ pub struct FTree { pub base: u32, pub pos_at: u32, pub acts_at: u32, pub kids_at
 pub struct FPlace { pub slot: u32, pub stop: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FAsk { pub value: u32, pub trees: u32, pub k: u32, pub now: u32, pub c: f32, pub fpu: f32, pub even: f32, pub share: f32, pub ring: u32, pub known_mask: u32, pub reads: u32, pub spare: u32 }
+pub struct FAsk { pub value: u32, pub trees: u32, pub k: u32, pub now: u32, pub c: f32, pub fpu: f32, pub even: f32, pub share: f32, pub ring: u32, pub known_mask: u32, pub reads: u32, pub salt: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FCount { pub leaves: u32, pub growing: u32, pub n_leaves: u32, pub n_growing: u32, pub rows: u32, pub had: u32, pub bad: u32, pub begun: u32, pub args: [[u32; 3]; 6] }
@@ -82,17 +82,20 @@ pub struct How {
     pub ring: usize,
     /// for tests on the processor: threads that share a step
     pub threads: usize,
+    /// places for networks
+    pub nets: usize,
     /// for measuring: one hand-over in so many is played step by step, each timed (0: none). It comes when no other is out.
     pub time: u64,
 }
 impl Default for How {
-    fn default() -> How { How { store: 1 << 30, trees: 2048, streams: 2, lines: 4096, most: 8, waves: 2, out: 2, share: 1.0 / 16.0, ring: 1 << 20, threads: 1, time: 0 } }
+    fn default() -> How { How { store: 1 << 30, trees: 2048, streams: 2, lines: 4096, most: 8, waves: 2, out: 2, share: 1.0 / 16.0, ring: 1 << 20, threads: 1, nets: 4, time: 0 } }
 }
 
 /// Positions that a hand-over reads beside the lines' own, at most.
 pub const READS_MOST: usize = 2048;
-/// What a hand-over is about: the trees, and the positions that somebody wants read (`FAsk::reads` of its first wave) with whose sight.
-pub struct Load<'a> { pub table: &'a [FPlace], pub asked: &'a [GPos], pub views: &'a [u32] }
+/// What a hand-over is about: the trees, and the positions that somebody wants read (`FAsk::reads` of its first wave) with whose sight;
+/// all with the network at `net` (`Nets`).
+pub struct Load<'a> { pub net: usize, pub table: &'a [FPlace], pub asked: &'a [GPos], pub views: &'a [u32] }
 
 /// What plays the waves: a part of the graphics chip, or the processor.
 pub trait Chip: Send {
@@ -108,6 +111,22 @@ pub trait Chip: Send {
     fn time(&mut self, _asks: &[FAsk], _load: &Load) -> Vec<f64> { Vec::new() }
     /// Seconds that the chip was busy with these waves so far.
     fn busy(&self) -> f64 { 0.0 }
+}
+/// Places for the networks that the trees of a forest are searched with, `How::nets` of them.
+pub trait Nets: Send + Sync {
+    /// `net` goes to a place that no tree and no read uses.
+    fn put(&self, place: usize, net: &PvNet) -> Result<(), String>;
+}
+/// The networks a forest has: whether each place is taken, and the salt of the network there (`FAsk::salt`); how many there ever were.
+struct Taken { places: Vec<(bool, u32)>, ever: u32 }
+/// A network of a forest, for as long as somebody has this.
+pub struct Mind { f: Arc<Forest>, place: usize, salt: u32 }
+impl Drop for Mind {
+    fn drop(&mut self) { self.f.taken.lock().unwrap().places[self.place].0 = false; }
+}
+impl Mind {
+    /// The forest, searching with this network, for the searches of one thread, all on stream `stream`.
+    pub fn ground(self: &Arc<Mind>, stream: usize) -> Rc<dyn Ground> { Rc::new(Plot { m: self.clone(), stream: stream % self.f.how.streams }) }
 }
 /// Memory that the chip sees too. It lives as long as the program.
 #[derive(Clone, Copy)]
@@ -138,9 +157,9 @@ impl Room {
 
 /// A tree that waits for its lines.
 /// (`idle`: how often it came back without one more)
-struct Job { slot: u32, stop: u32, had: u32, idle: u32, who: std::thread::Thread, here: Arc<AtomicBool> }
+struct Job { net: (usize, u32), slot: u32, stop: u32, had: u32, idle: u32, who: std::thread::Thread, here: Arc<AtomicBool> }
 /// Positions that somebody waits to have read.
-struct Read { at: Vec<GPos>, views: Vec<u32>, who: std::thread::Thread, here: Arc<AtomicBool>, to: Arc<Mutex<Vec<f32>>> }
+struct Read { net: (usize, u32), at: Vec<GPos>, views: Vec<u32>, who: std::thread::Thread, here: Arc<AtomicBool>, to: Arc<Mutex<Vec<f32>>> }
 #[derive(Default)]
 struct Post { jobs: Vec<Job>, reads: Vec<Read>, over: bool }
 #[derive(Default)]
@@ -152,11 +171,11 @@ struct Inbox { new: Mutex<Post>, more: Condvar }
 #[derive(Default)]
 pub struct Did { pub waves: AtomicU64, pub lines: AtomicU64, pub hands: AtomicU64, pub trees: AtomicU64, pub read: AtomicU64, pub had: AtomicU64, pub idle: AtomicU64, pub busy: AtomicU64, pub bad: AtomicU64, pub steps: Mutex<(u64, Vec<f64>)> }
 
-pub struct Forest { pub how: How, pub tables: Tables, shared: Shared, row: usize, room: Mutex<Room>, inbox: Vec<Arc<Inbox>>, pub did: Vec<Arc<Did>>, pub broke: Arc<AtomicBool>, pub full: AtomicU64, pub dropped: AtomicU64, pub steps: AtomicU64, fill: [AtomicU64; 7], threads: Mutex<Vec<std::thread::JoinHandle<()>>> }
+pub struct Forest { pub how: How, pub tables: Tables, shared: Shared, row: usize, room: Mutex<Room>, inbox: Vec<Arc<Inbox>>, pub did: Vec<Arc<Did>>, pub broke: Arc<AtomicBool>, pub full: AtomicU64, pub dropped: AtomicU64, pub steps: AtomicU64, fill: [AtomicU64; 7], nets: Box<dyn Nets>, taken: Mutex<Taken>, threads: Mutex<Vec<std::thread::JoinHandle<()>>> }
 
 impl Forest {
     /// `row`: bytes of a board's numbers. `chips`: one a stream.
-    pub fn open(how: How, tables: Tables, shared: Shared, row: usize, chips: Vec<Box<dyn Chip>>, c: f32, fpu: f32, even: f32) -> Arc<Forest> {
+    pub fn open(how: How, tables: Tables, shared: Shared, row: usize, chips: Vec<Box<dyn Chip>>, nets: Box<dyn Nets>, c: f32, fpu: f32, even: f32) -> Arc<Forest> {
         assert!(sizes_agree(), "a struct is laid out otherwise in C++");
         assert!(how.lines <= LINES_MOST && how.most >= 1 && how.ring.is_power_of_two() && how.ring >= 4 * LINES_MOST && chips.len() == how.streams);
         let units = (how.store / UNIT) as u32;
@@ -169,7 +188,7 @@ impl Forest {
             let ask = FAsk { c, fpu, even, share: how.share, ring: how.ring as u32, known_mask: how.ring as u32 - 1, ..FAsk::default() };
             threads.push(std::thread::Builder::new().name(format!("forest {i}")).spawn(move || run(how, ask, shared, chip, &box_, &d, &b)).unwrap());
         }
-        Arc::new(Forest { how, tables, shared, row, room: Mutex::new(Room { free: BTreeMap::from([(0, units)]), slots: (0..how.trees as u32).rev().collect(), left: units, least: units }), inbox, did, broke, full: AtomicU64::new(0), dropped: AtomicU64::new(0), steps: AtomicU64::new(0), fill: Default::default(), threads: Mutex::new(threads) })
+        Arc::new(Forest { how, tables, shared, row, room: Mutex::new(Room { free: BTreeMap::from([(0, units)]), slots: (0..how.trees as u32).rev().collect(), left: units, least: units }), inbox, did, broke, full: AtomicU64::new(0), dropped: AtomicU64::new(0), steps: AtomicU64::new(0), fill: Default::default(), nets, taken: Mutex::new(Taken { places: vec![(false, 0); how.nets], ever: 0 }), threads: Mutex::new(threads) })
     }
     /// Bytes of the store in use now, and the most there ever were.
     pub fn used(&self) -> [usize; 2] {
@@ -203,8 +222,26 @@ impl Forest {
         }
         for t in self.threads.lock().unwrap().drain(..) { let _ = t.join(); }
     }
-    /// This forest for the searches of one thread, all on stream `stream`.
-    pub fn ground(self: &Arc<Forest>, stream: usize) -> Rc<dyn Ground> { Rc::new(Plot { f: self.clone(), stream: stream % self.how.streams }) }
+    /// A network for searches here. While all places are taken this waits until the searches with one of them have ended.
+    pub fn mind(self: &Arc<Forest>, net: &PvNet) -> Result<Arc<Mind>, String> {
+        let mut tries = 0;
+        let (place, salt) = loop {
+            let mut t = self.taken.lock().unwrap();
+            if let Some(i) = t.places.iter().position(|p| !p.0) {
+                let salt = t.ever.wrapping_mul(0x9e37_79b9);
+                t.ever += 1;
+                t.places[i] = (true, salt);
+                break (i, salt);
+            }
+            drop(t);
+            tries += 1;
+            if tries == 200 { eprintln!("forest: a new network waits, all {} places are taken", self.how.nets); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let m = Arc::new(Mind { f: self.clone(), place, salt });
+        self.nets.put(place, net)?;
+        Ok(m)
+    }
 
     /// A stretch and a number for a tree with room for so much. Waits until others give some back.
     fn make(&self, nodes: usize, grown: usize, acts: usize, aim: GAims) -> (u32, u32, FTree) {
@@ -237,8 +274,8 @@ impl Forest {
     }
 }
 
-/// `f` for one thread's searches.
-struct Plot { f: Arc<Forest>, stream: usize }
+/// A forest and a network of it for one thread's searches.
+struct Plot { m: Arc<Mind>, stream: usize }
 
 /// Room that lines need: up to three of five make a position's lists. Those of a position begin with two STEPs, and few ever get the other
 /// 6 to 11. A tree that needs more gets it (`Tree::here`).
@@ -246,11 +283,12 @@ fn room_for(lines: usize) -> [usize; 3] { [lines + 64, lines * 3 / 5 + 64, lines
 
 impl Ground for Plot {
     fn plant(&self, _net: &PvNet, root: &State, tiles: &[Aim; 2], corner: [u8; 2], v: f32, acts: [&[Act]; 2], lines: u32) -> Option<Box<dyn Planted>> {
-        if self.f.broke.load(Ordering::Relaxed) { return None; }
-        let pos = self.f.tables.pack(root).map_err(|e| eprintln!("forest: {e}")).ok()?;
+        let f = &self.m.f;
+        if f.broke.load(Ordering::Relaxed) { return None; }
+        let pos = f.tables.pack(root).map_err(|e| eprintln!("forest: {e}")).ok()?;
         let [nodes, grown, room] = room_for(lines as usize);
-        let (slot, len, t) = self.f.make(nodes, grown, room + 1 + 2 * ROOT_LIST / STEP, GAims::new(tiles, corner));
-        let mut tree = Tree { f: self.f.clone(), stream: self.stream, slot, len, t, here: Arc::new(AtomicBool::new(true)), stop: 0 };
+        let (slot, len, t) = f.make(nodes, grown, room + 1 + 2 * ROOT_LIST / STEP, GAims::new(tiles, corner));
+        let mut tree = Tree { m: self.m.clone(), f: f.clone(), stream: self.stream, slot, len, t, here: Arc::new(AtomicBool::new(true)), stop: 0 };
         unsafe {
             *tree.node(0) = FNode { v, parent: NONE, at: [1, 1 + (ROOT_LIST / STEP) as u32], more: [2, 2 + (ROOT_LIST / STEP) as u32], grown: 1, ..FNode::default() };
             *tree.pos(0) = pos;
@@ -261,14 +299,15 @@ impl Ground for Plot {
         Some(Box::new(tree))
     }
     fn read(&self, at: &[(State, usize)]) -> Option<Vec<[f32; CLASSES]>> {
-        let pos: Vec<GPos> = at.iter().map(|(s, _)| self.f.tables.pack(s).ok()).collect::<Option<_>>()?;
+        let f = &self.m.f;
+        let pos: Vec<GPos> = at.iter().map(|(s, _)| f.tables.pack(s).ok()).collect::<Option<_>>()?;
         if pos.is_empty() || pos.len() > READS_MOST { return None; }
         let (here, to) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
-        let b = &self.f.inbox[self.stream];
-        b.new.lock().unwrap().reads.push(Read { at: pos, views: at.iter().map(|a| a.1 as u32).collect(), who: std::thread::current(), here: here.clone(), to: to.clone() });
+        let b = &f.inbox[self.stream];
+        b.new.lock().unwrap().reads.push(Read { net: (self.m.place, self.m.salt), at: pos, views: at.iter().map(|a| a.1 as u32).collect(), who: std::thread::current(), here: here.clone(), to: to.clone() });
         b.more.notify_one();
         while !here.load(Ordering::Acquire) { std::thread::park(); }
-        assert!(!self.f.broke.load(Ordering::Relaxed), "the chip broke");
+        assert!(!f.broke.load(Ordering::Relaxed), "the chip broke");
         let rows = to.lock().unwrap();
         Some(rows.chunks_exact(OUT).map(|r| r[1..=CLASSES].try_into().unwrap()).collect())
     }
@@ -290,7 +329,7 @@ pub(crate) unsafe fn numbers(at: *const u8, size: usize, from: usize, n: usize) 
 }
 
 /// A tree in the store. `t` says where it is; what it holds is counted in the store's own copy.
-struct Tree { f: Arc<Forest>, stream: usize, slot: u32, len: u32, t: FTree, here: Arc<AtomicBool>, stop: u32 }
+struct Tree { m: Arc<Mind>, f: Arc<Forest>, stream: usize, slot: u32, len: u32, t: FTree, here: Arc<AtomicBool>, stop: u32 }
 impl Tree {
     fn part(&self, at: u32) -> *mut u8 { unsafe { self.f.shared.store.add((self.t.base + at) as usize * UNIT) } }
     unsafe fn node(&self, i: usize) -> *mut FNode { (self.part(0) as *mut FNode).add(i) }
@@ -329,7 +368,7 @@ impl Tree {
         }
         let [n, g, a] = room_for(lines);
         let (slot, len, t) = self.f.make(nodes as usize + n, grown + g, acts + a + 1 + 2 * ROOT_LIST / STEP, self.t.aim);
-        let mut to = Tree { f: self.f.clone(), stream: self.stream, slot, len, t, here: self.here.clone(), stop: 0 };
+        let mut to = Tree { m: self.m.clone(), f: self.f.clone(), stream: self.stream, slot, len, t, here: self.here.clone(), stop: 0 };
         let (mut g, mut a) = (0u32, 1u32);
         for i in start as usize..old.len() {
             let id = new_of[i];
@@ -374,7 +413,7 @@ impl Planted for Tree {
         self.stop = stop;
         self.here.store(false, Ordering::Release);
         let b = &self.f.inbox[self.stream];
-        b.new.lock().unwrap().jobs.push(Job { slot: self.slot, stop, had: unsafe { (*self.node(0)).n }, idle: 0, who: std::thread::current(), here: self.here.clone() });
+        b.new.lock().unwrap().jobs.push(Job { net: (self.m.place, self.m.salt), slot: self.slot, stop, had: unsafe { (*self.node(0)).n }, idle: 0, who: std::thread::current(), here: self.here.clone() });
         b.more.notify_one();
     }
     fn here(&mut self) -> bool {
@@ -467,7 +506,9 @@ fn run(how: How, base: FAsk, at: Shared, mut chip: Box<dyn Chip>, inbox: &Inbox,
     let mut under: Vec<(u32, u32)> = vec![(0, 0); how.trees];
     let mut out: VecDeque<(usize, Vec<FPlace>, Vec<Read>)> = VecDeque::new();
     let mut asking: VecDeque<Read> = VecDeque::new();
-    let (mut now, mut turn, mut from, mut stepped, mut seen) = (0u32, 0usize, 0usize, false, (0u32, 0u32));
+    let (mut now, mut turn, mut stepped, mut seen) = (0u32, 0usize, false, (0u32, 0u32));
+    // by network: the tree that the next table begins with, and the hand-over that was its last
+    let mut nets: Vec<(usize, usize)> = vec![(0, 0); how.nets];
     loop {
         {
             let mut q = inbox.new.lock().unwrap();
@@ -485,22 +526,31 @@ fn run(how: How, base: FAsk, at: Shared, mut chip: Box<dyn Chip>, inbox: &Inbox,
             // those that will not have their lines from what is out already, by turns if there are more than a wave holds
             let want: Vec<usize> = (0..jobs.len()).filter(|i| jobs[*i].had + under[jobs[*i].slot as usize].0 < jobs[*i].stop).collect();
             if !want.is_empty() || !asking.is_empty() {
+                // One network a hand-over. While games with an old one end others have begun with the new one: the old one's few trees get
+                // more than their part of the hand-overs, so that they do not take for ever, and less than every other one.
+                let mut has = vec![(0usize, 0u32); how.nets];
+                want.iter().map(|i| (jobs[*i].net, 1)).chain(asking.iter().map(|r| (r.net, r.at.len().div_ceil(how.most)))).for_each(|((n, salt), many)| has[n] = (has[n].0 + many, salt));
+                let score = |n: &usize| (has[*n].0 as f64).sqrt() * (turn + 1 - nets[*n].1) as f64;
+                let net = (0..how.nets).max_by(|a, b| score(a).total_cmp(&score(b)).then(b.cmp(a))).unwrap();
+                nets[net].1 = turn;
+                let from = &mut nets[net].0;
+                let want: Vec<usize> = want.into_iter().filter(|i| jobs[*i].net.0 == net).collect();
                 let k = how.most;
                 let trees = want.len().min(how.lines / k);
-                from = if trees < want.len() { (from + trees) % want.len() } else { 0 };
+                *from = if trees < want.len() { (*from + trees) % want.len() } else { 0 };
                 let (mut reads, mut n) = (Vec::new(), 0);
-                while asking.front().is_some_and(|r| n + r.at.len() <= READS_MOST.min(LINES_MOST - trees * k)) {
-                    let r = asking.pop_front().unwrap();
+                while let Some(i) = asking.iter().position(|r| r.net.0 == net).filter(|i| n + asking[*i].at.len() <= READS_MOST.min(LINES_MOST - trees * k)) {
+                    let r = asking.remove(i).unwrap();
                     n += r.at.len();
                     reads.push(r);
                 }
                 let (asked, views): (Vec<GPos>, Vec<u32>) = (reads.iter().flat_map(|r| r.at.iter().copied()).collect(), reads.iter().flat_map(|r| r.views.iter().copied()).collect());
-                let load = |table| Load { table, asked: &asked, views: &views };
+                let load = |table| Load { net, table, asked: &asked, views: &views };
                 let waves = if trees > 0 { how.waves } else { 1 };
-                let table: Vec<FPlace> = (0..trees).map(|i| { let j = &jobs[want[(from + i) % want.len()]]; FPlace { slot: j.slot, stop: j.stop } }).collect();
+                let table: Vec<FPlace> = (0..trees).map(|i| { let j = &jobs[want[(*from + i) % want.len()]]; FPlace { slot: j.slot, stop: j.stop } }).collect();
                 let each = (k * how.waves) as u32;
                 table.iter().for_each(|p| { let u = &mut under[p.slot as usize]; *u = (u.0 + each, u.1 + 1); });
-                let asks: Vec<FAsk> = (0..waves).map(|w| { now = if now == u32::MAX { 1 } else { now + 1 }; FAsk { trees: trees as u32, k: k as u32, now, reads: if w == 0 { n as u32 } else { 0 }, ..base } }).collect();
+                let asks: Vec<FAsk> = (0..waves).map(|w| { now = if now == u32::MAX { 1 } else { now + 1 }; FAsk { trees: trees as u32, k: k as u32, now, reads: if w == 0 { n as u32 } else { 0 }, salt: has[net].1, ..base } }).collect();
                 if timed {
                     let t = chip.time(&asks, &load(&table));
                     let mut s = did.steps.lock().unwrap();
@@ -582,16 +632,26 @@ extern "C" {
 struct RawAt { count: *mut FCount, fresh: *mut GFresh, seen: *mut GSeen, store: *mut u8, trees: *mut FTree, table: *const FPlace, ring: *mut f32, boards: *mut FBoard, asked: *const GPos, views: *const u32, answers: *mut f32, own: *mut u8, idx: *mut u16, val: *mut f32, cnt: *mut u16 }
 unsafe impl Send for RawAt {}
 
+/// The networks, where the waves are played on the processor.
+type Known = Arc<Mutex<Vec<Option<Arc<PvNet>>>>>;
+impl Nets for Known {
+    fn put(&self, place: usize, net: &PvNet) -> Result<(), String> {
+        let mut net = net.widened();
+        net.one_ages();
+        self.lock().unwrap()[place] = Some(Arc::new(net));
+        Ok(())
+    }
+}
 /// The waves on the processor, for tests on any machine.
-struct Alone { t: Tables, net: Arc<PvNet>, at: RawAt, _held: Held, threads: u32, back: usize, answers: Vec<Vec<f32>> }
+struct Alone { t: Tables, nets: Known, net: Option<Arc<PvNet>>, at: RawAt, _held: Held, threads: u32, back: usize, answers: Vec<Vec<f32>> }
 struct Held { _count: Box<UnsafeCell<FCount>>, _fresh: Box<UnsafeCell<GFresh>>, _seen: Vec<GSeen>, _ring: Vec<f32>, _boards: Vec<FBoard>, _own: Vec<u64>, _idx: Vec<u16>, _val: Vec<f32>, _cnt: Vec<u16> }
 unsafe impl Send for Held {}
 impl Alone {
-    fn new(t: &Tables, net: Arc<PvNet>, shared: Shared, how: &How) -> Alone {
+    fn new(t: &Tables, nets: Known, shared: Shared, how: &How) -> Alone {
         let views = 2 * LINES_MOST;
         let mut h = Held { _count: Default::default(), _fresh: Default::default(), _seen: vec![GSeen::default(); views], _ring: vec![0.0; how.ring * OUT], _boards: vec![FBoard::default(); how.ring], _own: vec![0; own_bytes() / 8 + 1], _idx: vec![0; views * CAPIN], _val: vec![0.0; views * CAPIN], _cnt: vec![0; views] };
         let at = RawAt { count: h._count.get(), fresh: h._fresh.get(), seen: h._seen.as_mut_ptr(), store: shared.store, trees: shared.trees, table: std::ptr::null(), ring: h._ring.as_mut_ptr(), boards: h._boards.as_mut_ptr(), asked: std::ptr::null(), views: std::ptr::null(), answers: std::ptr::null_mut(), own: h._own.as_mut_ptr() as *mut u8, idx: h._idx.as_mut_ptr(), val: h._val.as_mut_ptr(), cnt: h._cnt.as_mut_ptr() };
-        Alone { t: t.clone(), net, at, _held: h, threads: how.threads as u32, back: 0, answers: vec![Vec::new(); how.out] }
+        Alone { t: t.clone(), nets, net: None, at, _held: h, threads: how.threads as u32, back: 0, answers: vec![Vec::new(); how.out] }
     }
     /// The network reads the boards that are new.
     fn read(&self) -> Vec<f32> {
@@ -602,7 +662,7 @@ impl Alone {
         struct To(*mut f32, *const GSeen, *const u16, *const f32, *const u16);
         unsafe impl Sync for To {}
         let to = To(out.as_mut_ptr(), self.at.seen, self.at.idx, self.at.val, self.at.cnt);
-        let net = &*self.net;
+        let net = &**self.net.as_ref().unwrap();
         let work = || {
             let to = &to;
             let (mut x, mut p) = (<[Inputs; 2]>::default(), <[Pass; 2]>::default());
@@ -634,6 +694,7 @@ impl Alone {
 }
 impl Chip for Alone {
     fn hand(&mut self, place: usize, asks: &[FAsk], load: &Load) {
+        self.net = self.nets.lock().unwrap()[load.net].clone();
         (self.at.table, self.at.asked, self.at.views) = (load.table.as_ptr(), load.asked.as_ptr(), load.views.as_ptr());
         self.answers[place].resize(load.asked.len() * OUT, 0.0);
         self.at.answers = self.answers[place].as_mut_ptr();
@@ -654,15 +715,13 @@ impl Chip for Alone {
     fn count(&self) -> FCount { unsafe { *self.at.count } }
 }
 /// A forest on the processor. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
-pub fn alone(how: How, mut tables: Tables, net: &PvNet, c: f32, fpu: f32, even: f32) -> Arc<Forest> {
-    let mut net = net.widened();
-    net.one_ages();
-    let net = Arc::new(net);
+pub fn alone(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Arc<Forest> {
+    let nets: Known = Arc::new(Mutex::new(vec![None; how.nets]));
     tables.told = true;
     let store = vec![0u64; how.store / 8].leak().as_mut_ptr() as *mut u8;
     let trees = vec![FTree::default(); how.trees].leak().as_mut_ptr();
     let shared = Shared { store, trees };
-    let chips = (0..how.streams).map(|_| Box::new(Alone::new(&tables, net.clone(), shared, &how)) as Box<dyn Chip>).collect();
-    Forest::open(how, tables, shared, OUT * 4, chips, c, fpu, even)
+    let chips = (0..how.streams).map(|_| Box::new(Alone::new(&tables, nets.clone(), shared, &how)) as Box<dyn Chip>).collect();
+    Forest::open(how, tables, shared, OUT * 4, chips, Box::new(nets), c, fpu, even)
 }
 const _: () = assert!(TAIL == 80);

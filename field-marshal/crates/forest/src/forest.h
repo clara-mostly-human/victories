@@ -72,7 +72,7 @@ struct FAsk {
     float c, fpu, even, share;  // share: a tree has at most 1 + share * the lines so far under way
     uint ring, known_mask;      // boards whose numbers are kept, and places for their names - 1: powers of two
     uint reads;                 // positions that somebody wants the network's numbers of, no tree's: read beside the lines' new ones
-    uint spare;
+    uint salt;                  // the network's own: what another one said of a board is not what this one says
 };
 #define A_GROW 0
 #define A_LISTS 1
@@ -469,6 +469,7 @@ inline void f_read(thread const Forest& w, thread const World& c, uint v, device
     if (k >= w.N->n_leaves || w.leaf_row[v] == NONE) return;
     Out o = inputs_at(idx + v * CAPIN, val + v * CAPIN, true);
     cnt[v] = (ushort)encode(c, w.leaf_pos[k], (int)(v & 1), o);
+    o.name.a ^= w.A->salt;
     FBoard b = w.boards[o.name.a & w.A->known_mask];
     w.seen[v].a = o.name.a;
     w.seen[v].b = o.name.b;
