@@ -120,7 +120,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
         let beside = std::env::temp_dir().join(format!("pvflow-beside-{}-{cores}", std::process::id()));
         std::fs::create_dir_all(&beside).unwrap();
         std::fs::copy(format!("{nets}/pillars-21.json"), beside.join("pillars-21.json")).unwrap();
-        let engine = Playbook { tree_pv_flow_engine: true, tree_pv_flow_spare: 2, tree_pv_flow_cores: cores, tree_pv_flow_out: 3, tree_pv_gpu_dir: beside.to_str().unwrap().into(), tree_pv_flow_known: 1 << 14, ..with.clone() };
+        let engine = Playbook { tree_pv_flow_engine: true, tree_pv_flow_spare: 2, tree_pv_flow_cores: cores, tree_pv_flow_together: if cores > 0 { 8 } else { 1 }, tree_pv_flow_out: 3, tree_pv_gpu_dir: beside.to_str().unwrap().into(), tree_pv_flow_known: 1 << 14, ..with.clone() };
         assert!(!Playbook::default().tree_pv_flow_engine && Playbook::default().tree_pv_flow_spare == 0 && Playbook::default().tree_pv_flow_cores == 0);
         assert_eq!(wait(beside.to_str().unwrap(), engine.flow_ways()), 1);
         std::fs::remove_dir_all(&beside).unwrap();

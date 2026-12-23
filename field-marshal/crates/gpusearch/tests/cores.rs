@@ -102,7 +102,9 @@ fn whole_searches() {
     nets_there.at_once = 128;
     let chip = Cores::new(nets.iter().zip(&engines).map(|(n, e)| (n, tables(e))).collect(), &how, 128, Box::new(nets_there), 3, 0).unwrap();
     let mut f = Flow::new(chip, &how);
-    for m in [0, 1, 2, 1] {
+    // (lines one by one, and up to eight that go down as one)
+    for (m, together) in [(0, 1), (1, 1), (2, 8), (1, 8)] {
+        f.together(together, 128);
         let s = engines[m].new_match(7);
         let mut alone = Flow::new(Slow::new(vec![(&nets[m], tables(&engines[m]))], &how, 128, 2), &how);
         alone.plant(0, &s, &cfg).unwrap();
@@ -116,7 +118,7 @@ fn whole_searches() {
         adds_up(&nodes[..n], acts, at).unwrap();
         let worth = |l: &[(RawTurn, u32, f32)]| l.iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / l.iter().map(|t| t.1 as f64).sum::<f64>();
         let (a, b) = (alone.root(), f.root());
-        println!("{}: worth {:.4} and {:.4}, {n} positions", MAPS[m], worth(&a[0]), worth(&b[0]));
+        println!("{}, {together} as one: worth {:.4} and {:.4}, {n} positions", MAPS[m], worth(&a[0]), worth(&b[0]));
         assert!((worth(&a[0]) - worth(&b[0])).abs() < 0.03);
         // and it goes on after a turn
         let best = b.map(|l| l.iter().max_by_key(|t| t.1).unwrap().0);
