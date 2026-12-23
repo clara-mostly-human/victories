@@ -11,6 +11,7 @@
 //! - `seen_open`: the same folder, for turns in sight, a switch of its own (`seen_closed`): where the search only wants to step or stand, another step is made if
 //!   it is `SEEN_OPEN` hp less open to these setups and gives nothing up in the exact solver's next 3 turns. On 185 songbird games such a step cost our bots
 //!   3.1 hp in the next 8 turns on pillars (2.4 to 3.7), 1.4 on columns.
+//! - `take_open`: the same folder: a setup that is on for us in sight is played (`taken`). For an opponent in tests that takes what is left open.
 //! - `unseen_price`: every hp a move loses on average to the other's shots from out of sight, over the next ticks, costs it this
 //!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
 //! - `unseen_near`: the moves with at least this share of the lines of the most searched one can be played in its place: the one that
@@ -79,7 +80,7 @@ fn setups(map: &str) -> Option<&'static OnceLock<Vec<Pack>>> {
 
 /// Reads the files the playbook names that aren't read yet.
 pub fn settle(pb: &Playbook, e: &Engine) {
-    let folder = [&pb.unseen_open, &pb.seen_open].into_iter().find(|f| !f.is_empty());
+    let folder = [&pb.unseen_open, &pb.seen_open, &pb.take_open].into_iter().find(|f| !f.is_empty());
     if let (Some(slot), Some(folder)) = (setups(&e.map.name), folder) {
         let name = format!("{folder}/{}", e.map.name.split('-').next().unwrap_or(""));
         slot.get_or_init(|| ["-12hp.pack", "-5hp.pack"].map(|end| {
@@ -93,7 +94,7 @@ pub fn settle(pb: &Playbook, e: &Engine) {
 
 /// Whether the playbook asks for any of this.
 pub fn on(pb: &Playbook) -> bool {
-    pb.unseen_price > 0.0 || pb.unseen_near > 0.0 || !pb.unseen_open.is_empty() || !pb.seen_open.is_empty()
+    pb.unseen_price > 0.0 || pb.unseen_near > 0.0 || !pb.unseen_open.is_empty() || !pb.seen_open.is_empty() || !pb.take_open.is_empty()
 }
 
 /// What a match begins with: the picture of both fighters, if the playbook asks for it and the tables are there.
@@ -335,6 +336,18 @@ pub fn seen_closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, u32
     let gives = |g: usize| told.attacks[g][0].filter(|r| r.exact).map(|r| r.gives);
     let had = gives(first)?;
     may.into_iter().find(|i| gives(go_of(&turns[*i].0)).is_some_and(|x| x <= had + FREE))
+}
+
+/// The first turn of the best setup that is on for us, if one is: one of its turns by the shares it was solved with (`dice`: evenly from 0 to 1).
+pub fn taken(t: &Tracker, pb: &Playbook, s: &State, dice: f64) -> Option<RawTurn> {
+    let packs = setups(&t.engine.map.name).filter(|_| !pb.take_open.is_empty())?.get()?;
+    let (pack, on) = packs.iter().filter_map(|p| p.on(s, t.me).map(|on| (p, on))).max_by(|a, b| a.0.win(a.1).net.total_cmp(&b.0.win(b.1).net))?;
+    let turns = pack.turns(on);
+    let mut left = dice as f32 * turns.iter().map(|t| t.0).sum::<f32>();
+    turns.iter().find(|t| {
+        left -= t.0;
+        left <= 0.0
+    }).map(|t| t.1)
 }
 
 /// Of turns with what each leaves open and what it is worth with that: the best one that leaves `by` less than the first, if it is better.

@@ -470,6 +470,9 @@ pub struct Playbook {
     /// (`crate::dark`) The same folder, for turns in sight: a step of the search's own is changed where another one is `SEEN_OPEN` hp less open to the setups on
     /// those lists and gives nothing up. A switch of its own. "": off.
     pub seen_open: String,
+    /// (`crate::dark`) The same folder: in sight, a setup of those lists that is on for us is played, by the shares it was solved with, whatever the search says.
+    /// For an opponent that takes what we leave open, as songbird does. "": off.
+    pub take_open: String,
     /// (`crate::dark`) With one of the first two: a blind shot at the best aim from this chance of a sure hit on. 0: off.
     pub unseen_fire: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
@@ -850,6 +853,7 @@ impl Default for Playbook {
             unseen_open: String::new(),
             unseen_goals: false,
             seen_open: String::new(),
+            take_open: String::new(),
             unseen_fire: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
@@ -1278,6 +1282,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_goals").and_then(Value::as_bool) {
             p.unseen_goals = x;
+        }
+        if let Some(x) = v.get("take_open").and_then(Value::as_str) {
+            p.take_open = x.to_string();
         }
         if let Some(x) = v.get("seen_open").and_then(Value::as_str) {
             p.seen_open = x.to_string();
@@ -3955,6 +3962,10 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
     crate::strategy::trace(t, pb, s, &turn, &root[me]);
     if let Some(i) = crate::dark::seen_closed(t, pb, s, &root[me], &turn) {
         (turn, q) = (root[me][i].0, root[me][i].2);
+    }
+    if let Some(start) = crate::dark::taken(t, pb, s, PvDice::new(t.seed, s.tick, pb, me, 0x3c91_57e2_b08d_64a7).next()) {
+        q = root[me].iter().find(|a| a.0 == start && a.1 > 0).map_or(q, |a| a.2);
+        turn = start;
     }
     if pb.sure_push > 0 {
         if let Some(push) = victris_engine::searcher::sure_push(&t.engine, s, me, &turn, pb.sure_push, pb.sure_push_dash) {

@@ -15,6 +15,8 @@
 //! The line says the book's name for why it was tried, and its first move. --show: after it a line for each tick of that game: both places, hp, waits of gun, frost,
 //! push, dash and step, what both do, whether they see each other, and what hits.
 //!
+//! --other D.json: what the other side plays by from the turn on (else as ours does): `take_open` and `unseen_fire` make one that takes what is left open.
+//!
 //! --sight: turns in sight and the switch `seen_open` of the first book instead. Of every such turn whose step `marshal::dark::seen_closed` changes, both steps played
 //! on --times times (each time with 40 lines more, so that the games part): `first` the search's own, `seen` the one in its place. The line has the tick by 10 with
 //! the time's number, 0 for the turns since last seen, and for the numbers of a hidden turn how open the step is over all the other's moves, then zeros.
@@ -75,7 +77,7 @@ fn plays(n: &Now, i: usize, view: &View, pb: &Playbook) -> RawTurn {
 }
 
 /// The lines of one position.
-fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[Playbook; 2], follow: &[(String, Playbook)], turns: usize, moves: usize, show: bool) -> Option<String> {
+fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[Playbook; 2], other: &Playbook, follow: &[(String, Playbook)], turns: usize, moves: usize, show: bool) -> Option<String> {
     let mut n = now.clone();
     let views = [0, 1].map(|j| n.told(j));
     LAST_ROOT.with(|l| l.borrow_mut().take());
@@ -118,7 +120,7 @@ fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[
         tried.push((left.swap_remove((dice >> 33) as usize % left.len()), "any", None, None));
     }
     // (the other side's turn is the same whatever ours is)
-    let theirs = plays(&n, 1 - i, &views[1 - i], &books[1]);
+    let theirs = plays(&n, 1 - i, &views[1 - i], other);
     let mut out = String::new();
     for (g, why, mut by, whole) in tried {
         let mut m = n.clone();
@@ -149,7 +151,7 @@ fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[
                 if by.is_some() && views[i].enemy.is_some() {
                     (by, m.t[i].dark) = (None, None);
                 }
-                both = [0, 1].map(|j| plays(&m, j, &views[j], by.filter(|_| j == i).unwrap_or(&books[1])));
+                both = [0, 1].map(|j| plays(&m, j, &views[j], if j == i { by.unwrap_or(&books[1]) } else { other }));
             }
             if k % 5 == 0 {
                 came.push((m.ahead(i) - from).to_string());
@@ -169,7 +171,7 @@ fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[
 }
 
 /// The lines of `--sight` for one position. `books`: for the choice, and by time for the rest of the game.
-fn in_sight(r: &Replay, now: &Now, i: usize, name: &str, book: &Playbook, on: &[Playbook], turns: usize) -> Option<String> {
+fn in_sight(r: &Replay, now: &Now, i: usize, name: &str, book: &Playbook, on: &[[Playbook; 2]], turns: usize) -> Option<String> {
     let mut n = now.clone();
     let views = [0, 1].map(|j| n.told(j));
     LAST_ROOT.with(|l| l.borrow_mut().take());
@@ -180,8 +182,8 @@ fn in_sight(r: &Replay, now: &Now, i: usize, name: &str, book: &Playbook, on: &[
     let open = marshal::dark::seen_opens(&n.t[i], &root.root)?;
     n.t[i].dark = None;
     let mut out = String::new();
-    for (time, pb) in on.iter().enumerate() {
-        let theirs = plays(&n, 1 - i, &views[1 - i], pb);
+    for (time, [pb, it]) in on.iter().enumerate() {
+        let theirs = plays(&n, 1 - i, &views[1 - i], it);
         for (why, ours) in [("first", had), ("seen", other)] {
             let (mut m, mut both, from, mut came) = (n.clone(), [theirs; 2], n.ahead(i), Vec::new());
             both[i] = ours;
@@ -194,7 +196,7 @@ fn in_sight(r: &Replay, now: &Now, i: usize, name: &str, book: &Playbook, on: &[
                     break;
                 }
                 let views = [0, 1].map(|j| m.told(j));
-                both = [0, 1].map(|j| plays(&m, j, &views[j], pb));
+                both = [0, 1].map(|j| plays(&m, j, &views[j], if j == i { pb } else { it }));
             }
             while came.len() < turns / 5 {
                 came.push((m.ahead(i) - from).to_string());
@@ -218,9 +220,15 @@ fn main() {
         (name, book(&a[1], opt("--iters", 300)))
     }).collect();
     let sight = args.iter().any(|a| a == "--sight");
-    let on: Vec<Playbook> = (0..opt("--times", 3)).map(|k| Playbook { seen_open: String::new(), ..book(&path, opt("--iters", 300) + 40 * k) }).collect();
+    // (what the other side plays by, if not as the first side does once the turn is made)
+    let other = |more: usize| match text("--other") {
+        Some(p) => book(&p, opt("--iters", 300) + more),
+        None => Playbook { seen_open: String::new(), ..book(&path, opt("--iters", 300) + more) },
+    };
+    let on: Vec<[Playbook; 2]> = (0..opt("--times", 3)).map(|k| 40 * k).map(|k| [Playbook { seen_open: String::new(), ..book(&path, opt("--iters", 300) + k) }, other(k)]).collect();
+    let other = other(0);
     let map = [text("--map").unwrap_or("columns-21".into())];
-    std::iter::once(&books[0]).chain(follow.iter().map(|f| &f.1)).for_each(|b| marshal::policy::ready(b, &map));
+    [&books[0], &other].into_iter().chain(follow.iter().map(|f| &f.1)).for_each(|b| marshal::policy::ready(b, &map));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
         let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
         sides.into_iter().map(move |i| (f[0].to_string(), i))
@@ -237,7 +245,7 @@ fn main() {
                 let t = [0, 1].map(|j| {
                     let (mut t, pb) = (Tracker::for_engine(r.engine.clone(), j, r.seed), &books[0]);
                     (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (pb.track_shot_origin, pb.track_heard_shot, pb.track_unseen, pb.track_healing);
-                    t.dark = marshal::dark::begin(pb, &r.engine).filter(|_| j == *i);
+                    t.dark = marshal::dark::begin(if j == *i { pb } else { &other }, &r.engine);
                     t
                 });
                 let mut now = Now { s: r.engine.new_match(r.seed), t, prev: [None; 2], events: Vec::new() };
@@ -253,7 +261,7 @@ fn main() {
                         }
                     } else if since > 0 && !sight {
                         if nth % every == from % every {
-                            if let Some(x) = position(&r, &now, *i, id, since, &books, &follow, turns, moves, show) {
+                            if let Some(x) = position(&r, &now, *i, id, since, &books, &other, &follow, turns, moves, show) {
                                 print!("{x}");
                             }
                         }
