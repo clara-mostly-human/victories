@@ -10,8 +10,9 @@
 //!      `f512` positions that a batch waits for.
 //!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
 //!      hundredths (10); `h1` the last of them with the Neural Engine.
-//!      `u25` a quarter of the picks are usual turns, at positions with `v500` lines and more (`Flow::usually`); in games, `y250`: the move is drawn from the solved
-//!      table of the pairs already played, where each has so many lines (`mixturn`), else and without `y` the most searched turn is sent.
+//!      `u25` a quarter of the picks are usual turns, at positions with `v500` lines and more (`Flow::usually`); in games, `y50`: the move is drawn from the solved
+//!      table of the pairs already played (`mixturn`; a pair with few lines counts as its two turns say), where an opponent who knew the most searched turn could
+//!      take 50 thousandths; else, and without `y`, that turn is sent. `y1`: always drawn, and no turn stands lower than it came out.
 //!      `p`: what the chip does is done on the processor by the chip's own code (any machine). An answer comes when no more lines can go meanwhile, as good as always
 //!      so on a chip; with `l2` when it was asked for a third time.
 //! A line PLACE for each: its number, game, tick, whose knowledge, whether the two see each other, how many ticks the game had. A line SAID for each way: new lines,
@@ -141,11 +142,18 @@ fn think(side: &mut Side, e: &Engine, before: Option<&State>, s: &State, lines: 
 fn sent(side: &mut Side, e: &Engine, s: &State, root: &Root, me: usize, w: &str, rng: &mut Rng) -> RawTurn {
     let lists = root[me].iter().map(|a| (a.0, a.1)).collect::<Vec<_>>();
     if s.tick < 12 { return pick(&lists, 1.0, rng); }
-    let how = How { floor: 4 * set(w, 'y', 0), ..How::default() };
-    if let (Side::Flow(f, _), true) = (side, how.floor > 0) {
+    let gain = set(w, 'y', 0);
+    if let (Side::Flow(f, _), true) = (side, gain > 0) {
+        let value = f.value();
+        let how = How { gain: gain as f32 / 1000.0, handicap: if gain > 1 { How::default().handicap } else { 0.0 }, ..How::default() };
         let f = std::cell::RefCell::new(f);
-        let cell = |i: usize, j: usize| f.borrow_mut().pair(i, j);
-        let mixed = Table::of(e, s, root, me, &how, &cell).and_then(|t| t.solve(&how, &cell));
+        let met = |i: usize, j: usize| f.borrow_mut().pair(i, j);
+        let whole = |i: usize, j: usize| {
+            let (v, n) = met(i, j);
+            let alone = (root[0][i].2 - root[1][j].2 - value).clamp(-1.0, 1.0);
+            ((v * n as f32 + alone * 10.0) / (n as f32 + 10.0), how.floor)
+        };
+        let mixed = Table::of(e, s, root, me, &how, &met).and_then(|t| t.solve(&how, &whole));
         if let Some(k) = mixed.and_then(|m| m.draw(rng.unit() as f32)) { return root[me][k].0; }
     }
     pick(&lists, 0.0, rng)
