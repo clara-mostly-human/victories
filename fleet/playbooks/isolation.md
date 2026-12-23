@@ -223,12 +223,18 @@ What is known of it on pillars, generation 140 at 800 lines: 85-100-15 in the fi
 of sight, `hidroll --changed`): 2.9 hp ahead after 10 ticks (1.8 to 3.9), 1.7 after 20 (0.4 to 3.0), 1.1 after 40 (-0.5 to 2.7). Where it gives up something at a pad it is ahead too.
 The whole 440 games: 206-202-32 (50.5% +-4.5).
 
-**From the pull request of `unseen_open`'s rule beside the search on, with the same playbooks and lists.** Not on pillars before its games are in: against the same bot without
-the rule the new price stands at 39-16-5 on columns and 24-32-4 on pillars (Dec 23).
+**In `main` since 151b3b480 (Dec 23), with the same playbooks and lists: a truer price of shots from out of sight, worked out beside the search.** What is known of it:
+
+- columns, against the same bot without the rule: 39-16-5 (69.2% +-11.1).
+- pillars, against the same bot without the rule: 88-96-15 (48.0% +-6.7), level. The turns it changes, played on both ways against that bot (620 stretches): 2.6 hp ahead after
+  20 ticks (1.3 to 4.0), 1.2 after 60 (-0.8 to 3.3).
+- pillars, against an opponent that fires from out of sight as often as songbird does, some 27 shots a game: the turns it changes, played on both ways (630 stretches out of sight,
+  `hidroll --changed --other`): 2.6 hp ahead after 20 ticks (1.0 to 4.1), 2.5 after 60 (0.0 to 5.0). Those shots take 10 hp a game with the rule and 25 without (50 games).
+- leaving what we fire to the search, so that the rule picks only the step, was tried on the 239 of those turns where it matters: 3.8 hp worse after 20 ticks (1.5 to 6.1). Dropped.
 
 - The rule's work runs beside the search. After the search it takes under 0.1 ms; before, it took 5 to 20 ms more than the move had, now and then 70. What isn't there 5 ms
   after the move's time is left out. It gives the same choice (2,494 hidden moves of games on both maps).
-- The price of shots from out of sight is that of songbird's real aims (`Tables::aimed` in `crates/engine/src/unseen.rs`). A shot of its was on us 2.5 times as often as said on
+- The price of shots from out of sight is that of songbird's real aims (`aims_taken` in `crates/engine/src/unseen.rs`). A shot of its was on us 2.5 times as often as said on
   pillars, 2 times on columns: it takes the best aim far more strictly than was taken for likely, and in about one of five shots goes by where we really are. Fitted on half of 12,000
   shots, on the other half it says 0.06 of the 0.09 that are on us on pillars and 0.08 of 0.08 on columns (before: 0.03 and 0.04).
 - On the turns really made against songbird (17,783 on pillars, 24,366 on columns, `hidbot --claims`) the new price tells better than the old one what the next 3, 5 and 8 turns take, on both maps.
