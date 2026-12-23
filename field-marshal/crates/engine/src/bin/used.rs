@@ -9,7 +9,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use victris_engine::crossing::{onepass::{hot::Hot, settled::{Running, Settled}, OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{hot::Hot, settled::{Running, Settled}, OnePass, Paid, Worths}, Crossing};
 use victris_engine::habits::{marks, odds, Part};
 use victris_engine::stayout::go_of;
 use victris_engine::geom::chebyshev;
@@ -44,6 +44,7 @@ fn main() {
     let o = c.as_ref().map(|c| {
         let mut o = OnePass::new(&e, c, Hot::read(&e, c.m, &raw).unwrap());
         let habits = habits.as_ref().unwrap();
+        o.paid = habits.get("paid").map_or(o.paid, |p| Paid::read(p).unwrap());
         o.settled = Settled::read(&tables, one, serde_json::from_value(habits["mean"].clone()).unwrap(), habits.get("running").map(|r| Running::read(r).unwrap())).unwrap();
         o
     });
@@ -97,9 +98,11 @@ fn main() {
                         lines += &format!("\t{}\t{}", then[1 - x] - now[1 - x], then[x] - now[x]);
                     }
                     if let Some(o) = &o {
-                        let moves = marks(o.c.facts, &e, s, 1 - x, us.pos, Part::All);
-                        let replies: Vec<(usize, f32)> = moves.iter().map(|m| m.0).zip(odds(&now, &moves)).collect();
-                        let (ways, go) = (o.ways(&e, s, x, &replies, 1), go_of(&r.ticks[k].turns[x]));
+                        let [habit, replies] = [x, 1 - x].map(|i| -> Vec<(usize, f32)> {
+                            let moves = marks(o.c.facts, &e, s, i, s.fighters[1 - i].pos, Part::All);
+                            moves.iter().map(|m| m.0).zip(odds(&now, &moves)).collect()
+                        });
+                        let (ways, go) = (o.ways(&e, s, x, &replies, &habit, 1), go_of(&r.ticks[k].turns[x]));
                         for attack in [None, Some(kinds[0]), Some(kinds[1]), Some(kinds[2])] {
                             let way = ways.iter().find(|w| (w.go, w.attack) == (go, attack));
                             lines += &way.map_or("\tnan\tnan".into(), |w| format!("\t{:.2}\t{:.2}", w.ours, w.theirs));

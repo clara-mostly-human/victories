@@ -40,6 +40,11 @@ pub const HEAL: f32 = 0.8;
 pub const CLEAR: f32 = 0.59;
 /// How many ticks past those gone through the zone is looked at.
 const ZONE_AHEAD: i32 = 24;
+/// What a fighter loses by standing outside of what the zone is to be, for each tile past the first, from so many ticks before it shrinks (24 to 50 ticks
+/// later, 1,000 games with songbird, `bin/came`).
+const LATE: (f32, i32) = (7.0, 14);
+/// How many ticks a setup is played.
+const SETUP_TICKS: i32 = 3;
 const NONE: u16 = u16::MAX;
 
 type Cell = [[(u16, u16); GOS]; GOS];
@@ -431,7 +436,7 @@ impl<'a> Crossing<'a> {
 }
 
 /// A position with no pad near its time and both at full hp.
-fn calm(e: &Engine) -> State {
+pub(crate) fn calm(e: &Engine) -> State {
     let mut s = e.new_match(0);
     s.tick = 100;
     s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
@@ -708,12 +713,30 @@ impl Crossing<'_> {
         let a_tick = (z.damage_base + z.damage_step * f.ticks_outside.div_euclid(z.damage_step_ticks)) as f32;
         let radius = |t: i32| crate::step::zone_radius_at(&e.rules, &e.map, s.tick + t);
         let far: Vec<i32> = self.m.tiles.iter().map(|t| chebyshev(self.m.tile(*t), e.map.center)).collect();
-        (0..deep as i32).map(|t| [2, 1].map(|sooner| far.iter().map(|far| {
+        let late = self.zone_late(e, s, deep);
+        (0..deep as i32).map(|t| [2, 1].map(|sooner| far.iter().enumerate().map(|(k, far)| {
             let now = (*far > radius(t - 1)) as i32;
             // (the step back in comes before the bite of its tick)
             let back = if t + 1 == deep as i32 { (0..=ZONE_AHEAD).map(|k| 2 * (far - radius(t + k)) - sooner - k).max().unwrap_or(0).max(0) } else { 0 };
-            (now + back) as f32 * a_tick
+            now as f32 * a_tick + (back as f32 * a_tick).max(if t + 1 == deep as i32 { late.get(k).copied().unwrap_or(0.0) } else { 0.0 })
         }).collect())).collect()
+    }
+
+    /// What it costs to be on a tile `t` ticks from now for the zone that is about to shrink. Empty: nothing anywhere.
+    pub(crate) fn zone_late(&self, e: &Engine, s: &State, t: usize) -> Vec<f32> {
+        let radius = |k: i32| crate::step::zone_radius_at(&e.rules, &e.map, s.tick + t as i32 + k);
+        let Some(next) = (0..=LATE.1).map(radius).find(|r| *r < radius(-1)) else { return Vec::new() };
+        self.m.tiles.iter().map(|t| LATE.0 * (chebyshev(self.m.tile(*t), e.map.center) - next - 1).max(0) as f32).collect()
+    }
+
+    /// What the zone takes from fighter `x` by tile where a setup is played `t` ticks from now: its three ticks, then the way back in. Empty: nothing anywhere.
+    pub(crate) fn zone_out(&self, e: &Engine, s: &State, x: usize, t: i32) -> Vec<f32> {
+        let z = &e.rules.zone;
+        let a_tick = (z.damage_base + z.damage_step * s.fighters[x].ticks_outside.div_euclid(z.damage_step_ticks)) as f32;
+        let radius: Vec<i32> = (0..=ZONE_AHEAD).map(|k| crate::step::zone_radius_at(&e.rules, &e.map, s.tick + t + k)).collect();
+        let back = |far: i32| (0..).zip(&radius).map(|(k, r)| 2 * (far - r) - 1 - k).max().unwrap_or(0);
+        let out: Vec<f32> = self.m.tiles.iter().map(|t| back(chebyshev(self.m.tile(*t), e.map.center))).map(|b| if b > 0 { (b + SETUP_TICKS) as f32 * a_tick } else { 0.0 }).collect();
+        if out.iter().all(|x| *x == 0.0) { Vec::new() } else { out }
     }
 
     /// The pads fighter `x` can be on within `REAL` ticks and have something of.

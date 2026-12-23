@@ -2,7 +2,7 @@
 //! network and no search of ours in it.
 //!
 //! Playbook: `layers`: the folder with the tables of each map, MAP-5hp.pack (setups), MAP.habits.json (how the other moves),
-//! MAP.hot (what gun, push and frost bring) and MAP.onepass (what every position is worth to both once every weapon is ready); a map without them is played as before. `layers_ms`: the time the exact solver gets, `layers_threads` its
+//! MAP.hot (what gun, push and frost bring) and MAP.onepass (what every position is worth to both once every weapon is ready), and MAP.pads if there is one (what the power pads add to that); a map without them is played as before. `layers_ms`: the time the exact solver gets, `layers_threads` its
 //! cores, `layers_deep`: the ticks gone through with the real waits.
 
 use crate::policy::Playbook;
@@ -27,7 +27,7 @@ pub fn work_out(pb: &Playbook, e: &Engine) -> Option<&'static Layers> {
         let name = format!("{}/{}", pb.layers, e.map.name.split('-').next().unwrap_or(""));
         let read = |end: &str| std::fs::read(format!("{name}{end}"));
         let (pack, habits, hot, tables) = (read("-5hp.pack").ok()?, read(".habits.json").ok()?, read(".hot").ok()?, read(".onepass").ok()?);
-        match Layers::new(e, &pack, &String::from_utf8(habits).ok()?, &hot, &tables, pb.layers_deep) {
+        match Layers::new(e, &pack, &String::from_utf8(habits).ok()?, &hot, &tables, read(".pads").ok().as_deref(), pb.layers_deep) {
             Ok(l) => Some(l),
             Err(why) => {
                 eprintln!("layers: {name}: {why}");

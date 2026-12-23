@@ -45,9 +45,12 @@ fn main() {
     let (secs, threads, then, shows) = (number("--ms", 400) as f64 / 1e3, number("--threads", 1), number("--then", 60), args.iter().any(|a| a == "--show"));
     let record = all("--record").first().map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
     let read = |end: &str| std::fs::read(format!("{}/columns{end}", args[0])).unwrap();
-    let l = Layers::new(&Engine::shipped("columns-21"), &read("-5hp.pack"), &String::from_utf8(read(".habits.json")).unwrap(), &read(".hot"), &read(".onepass"), number("--deep", 6)).unwrap();
+    let mut l = Layers::new(&Engine::shipped("columns-21"), &read("-5hp.pack"), &String::from_utf8(read(".habits.json")).unwrap(), &read(".hot"), &read(".onepass"), std::fs::read(format!("{}/columns.pads", args[0])).ok().as_deref(), number("--deep", 6)).unwrap();
     let list = std::fs::read_to_string(&args[1]).unwrap();
     let lines: Vec<&str> = list.lines().collect();
+    if let Some(forms) = all("--forms").first() {
+        return in_forms(&mut l, &lines, &std::fs::read_to_string(forms).unwrap(), &all("--out")[0], secs, number("--at-once", 1));
+    }
     let (next, times) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(Vec::new()));
     let one = || {
         while let Some(line) = lines.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
@@ -88,6 +91,7 @@ fn main() {
             if let Some(w) = &record {
                 let mut v = l.record(&s, x, &p);
                 (v["game"], v["group"]) = (f[1].into(), f[0].into());
+                v["really"] = serde_json::json!({ "go": go_name(go_of(&really)), "attack": victris_engine::tactics::attack_of(&really).map(|a| &l.e.rules.attacks[a].name) });
                 writeln!(w.lock().unwrap(), "{v}").unwrap();
             }
         }
@@ -101,5 +105,50 @@ fn main() {
             let at = |q: f64| t[(q * (t.len() - 1) as f64) as usize];
             eprintln!("{} turns, {what} ms: on average {:.0}, middle {:.0}, 90% {:.0}, most {:.0}", t.len(), t.iter().sum::<f64>() / t.len() as f64, at(0.5), at(0.9), at(1.0));
         }
+    }
+}
+
+/// Every turn of the list in many forms: `forms` has a line for each, its name and what it changes ("NAME switch=value ...", `Layers::set`; what one
+/// changes stays for the next). Of each form a file OUT/NAME.rec as `--record` makes it, and on the screen how long its look ahead took. The exact solver
+/// is asked once a turn.
+fn in_forms(l: &mut Layers, lines: &[&str], forms: &str, out: &str, secs: f64, threads: usize) {
+    let each = |n: usize, one: &(dyn Fn(usize) + Sync)| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| (0..threads).for_each(|_| { sc.spawn(|| loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if i >= n { break } one(i) }); }));
+    };
+    let turns: Vec<Mutex<Option<_>>> = lines.iter().map(|_| Mutex::new(None)).collect();
+    {
+        let l = &*l;
+        each(lines.len(), &|i| {
+            let f: Vec<&str> = lines[i].split('\t').collect();
+            let (tick, x): (i32, usize) = (f[2].parse().unwrap(), f[3].parse().unwrap());
+            let r = parse_replay(&std::fs::read_to_string(f[1]).unwrap()).unwrap();
+            let mut s = r.engine.new_match(r.seed);
+            let mut turns_of = r.ticks.iter().map(|t| t.turns);
+            while s.tick < tick && s.result.is_none() {
+                l.e.step(&mut s, &turns_of.next().unwrap());
+            }
+            *turns[i].lock().unwrap() = Some((s, x, l.judge(&s, x, secs, 1)));
+        });
+    }
+    for form in forms.lines().filter(|f| !f.trim().is_empty()) {
+        let mut words = form.split_whitespace();
+        let name = words.next().unwrap();
+        words.for_each(|w| { let (k, v) = w.split_once('=').unwrap(); l.set(k, v) });
+        let (l, rows) = (&*l, Mutex::new(Vec::new()));
+        each(lines.len(), &|i| {
+            let turn = turns[i].lock().unwrap();
+            let (s, x, exact) = turn.as_ref().unwrap();
+            let (Some(found), ms) = l.ahead(s, *x, 1) else { return };
+            let p = l.join(s, *x, found, exact.0.as_ref(), [ms, exact.1]);
+            let f: Vec<&str> = lines[i].split('\t').collect();
+            let mut v = l.record(s, *x, &p);
+            (v["game"], v["group"]) = (f[1].into(), f[0].into());
+            rows.lock().unwrap().push((ms, v.to_string()));
+        });
+        let mut rows = rows.into_inner().unwrap();
+        std::fs::write(format!("{out}/{name}.rec"), rows.iter().map(|r| format!("{}\n", r.1)).collect::<String>()).unwrap();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("{form}: {} turns, ahead ms on average {:.0}, 90% {:.0}, most {:.0}", rows.len(), rows.iter().map(|r| r.0).sum::<f64>() / rows.len() as f64, rows[rows.len() * 9 / 10].0, rows.last().unwrap().0);
     }
 }

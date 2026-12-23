@@ -3,7 +3,7 @@
 //! (`bin/hot`); --mean: what they bring ready or not, as counted (f32, ours first).
 
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{hot::Hot, OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{hot::Hot, OnePass, Paid, Worths}, Crossing};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::setuppack::Pack;
 use victris_engine::Engine;
@@ -21,6 +21,7 @@ fn main() {
     let mut hot = Hot::read(&e, c.m, &file("--hot").expect("--hot")).unwrap();
     hot.counted = file("--mean").map(|b| Hot::mean_of(&b));
     let mut o = OnePass::new(&e, &c, hot);
+    o.paid = habits.get("paid").map_or(o.paid, |p| Paid::read(p).unwrap());
     o.guard = number("--guard", o.guard);
     o.mean = [number("--mean-us", 0.0), number("--mean-them", 0.0)];
     let (n, w) = (c.m.tiles.len(), c.m.n_waits());

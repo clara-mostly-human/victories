@@ -7,7 +7,7 @@
 
 use super::{kind, Crossing, FADE, PER_HP};
 use crate::habits::Odds;
-use crate::movemap::{parallel, GOS};
+use crate::movemap::{parallel, Wait, GOS};
 use crate::rules::AttackKind;
 use crate::shots::FLIGHT;
 use crate::step::{fired, fly_on};
@@ -19,16 +19,29 @@ pub mod oneturn;
 pub mod pushes;
 #[path = "settled.rs"]
 pub mod settled;
+#[path = "struck.rs"]
+pub mod struck;
+#[path = "padtables.rs"]
+pub mod padtables;
 #[path = "hot.rs"]
 pub mod hot;
 use hot::Hot;
 use oneturn::Kept;
+use padtables::PadTables;
 use settled::Settled;
+use struck::Struck;
 
 /// How often a move into a shot it sees is made, as a share of what habit says (17,411 real gun shots, `bin/shots`).
 pub const SEEN: f32 = 0.02;
 /// `OnePass::guard` (from what songbird really got on 28,548 turns of 1,674 games: 26.93 hp; with this share the tables say 26.9).
 pub const GUARD: f32 = 0.35;
+/// From how many ticks on a dash comes too late to leave where a frost thrown now goes off.
+pub const NO_DASH: u8 = 7;
+/// What a frost brings then, with all that follows on the one it slows: by whether the other is within 2 tiles, and whether the thrower's push is ready
+/// within 6 ticks (1,247 kinds of real turns, solved 7 ticks deep).
+const CAUGHT: [[f32; 2]; 2] = [[8.1, 10.6], [4.6, 8.5]];
+/// The same with the other stunned and its dash ready.
+const STUNNED: [f32; 2] = [0.4, 5.0];
 /// In place of a move of ours: a setup is on, start it.
 pub const BEGIN: u8 = 255;
 
@@ -47,12 +60,32 @@ pub struct OnePass<'a> {
     /// the odds of the other's moves with every weapon ready, by whether our dash is
     pub odds: [Odds; 2],
     pub(crate) kept: Kept,
+    /// what a setup played brings and costs
+    pub paid: Paid,
     /// what every position is worth once every weapon is ready
     pub settled: Settled,
+    /// what the power pads add to that; none: they count only in the ticks gone through
+    pub pads: Option<PadTables>,
+    /// what their gun and push take from each of our moves; none: by the place alone
+    pub struck: Option<Struck>,
+    /// whether that is looked at in the ticks ahead
+    pub strikes_ahead: bool,
+    /// the ticks gone through with the real waits at most
+    pub deep: usize,
+    /// what a gun, a push, a frost and a dash of ours in this very turn bring beside all else, in hp
+    pub uses: [f32; 4],
+    /// how much of what a frost brings on one that can't leave counts, for ours and for theirs (`caught`)
+    pub caught: [f32; 2],
     /// what we and they get at an average place, for `work_out` (the live turn has it in `settled`)
     pub mean: [f32; 2],
     /// how often the other takes the answer that is worst for us in place of moving by habit (`GUARD`)
     pub guard: f32,
+    /// for how many ticks of a live turn, this one first, we go on with our best move and the other finds its best answer; after them both go on as they
+    /// really do, as in the settled tables of the form 6h
+    pub plan: usize,
+    /// how both go on in the ticks of a live turn: the odds of a move are those by habit to the power of the first, times e to the power of the second times what the
+    /// move brings the one who makes it, in hp got less hp lost; the second 0: by habit alone
+    pub answer: [f32; 2],
     /// the live turn goes through that many ticks and counts the weapons as the settled tables do, on average whether ready or not (to hold the
     /// two against each other)
     pub steady: Option<usize>,
@@ -66,14 +99,64 @@ struct Now {
     go: Vec<u8>,
 }
 
-/// What a setup that wins `net` hp for sure really brings its owner in its three ticks, the other to move on from there at an average place where
-/// `mean` is still to come; and what the one it is played on gets (counted in 7,283 real setups in 1,674 games with songbird on columns).
-/// The first two are for ours.
-fn we_start(net: f32, mean: f32) -> f32 {
-    f32::min(1.65 * net - 2.6, 0.6 * net + 11.3) + 1.03 * mean
+/// What a setup played brings and costs really, beside the hp it wins for sure, in its three ticks (counted in real games on each map); then the game
+/// goes on, from an average place.
+#[derive(Clone, Copy, Debug)]
+pub struct Paid {
+    /// what ours brings us: the lesser of two lines, each a number and a share of the hp won for sure
+    ours: [f32; 4],
+    /// what theirs brings them
+    theirs: [f32; 2],
+    /// what they get while we play ours, what we get while they play theirs
+    cost: [f32; 2],
+    /// the share of what we and they get at an average place that is still to come after ours, and after theirs
+    after: [[f32; 2]; 2],
+    /// how much of that is by the place it is played at, as it is worth without the setup
+    pub here: f32,
+    /// how much of what ours and theirs change against going on comes in truth
+    pub share: [f32; 2],
 }
-fn they_start(net: f32, mean: f32) -> f32 {
-    3.35 + 1.05 * net + 1.07 * mean
+
+impl Default for Paid {
+    /// Columns (7,283 setups in 1,674 games with songbird).
+    fn default() -> Paid {
+        Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]], here: 0.0, share: [1.0; 2] }
+    }
+}
+
+/// What a ready frost brings on someone in sight, `apart` tiles away, with the thrower's push ready in `push` ticks.
+pub fn caught(wait: Wait, apart: i32, push: usize) -> f32 {
+    let near = (apart <= 2) as usize;
+    if wait.dash.max(wait.held) as u8 >= NO_DASH { CAUGHT[near][(push <= 6) as usize] } else if wait.held > 1 { STUNNED[near] } else { 0.0 }
+}
+
+impl Paid {
+    /// `v`: "ours", "theirs", "cost" and "after" as in `Paid`, and "here" if it is not 0.
+    pub fn read(v: &serde_json::Value) -> Result<Paid, String> {
+        fn of<const N: usize>(v: &serde_json::Value, k: &str) -> Result<[f32; N], String> {
+            let n: Vec<f32> = v.as_array().into_iter().flatten().filter_map(|x| x.as_f64().map(|x| x as f32)).collect();
+            n.try_into().map_err(|_| format!("paid: {k}: {N} numbers are needed"))
+        }
+        let (ours, theirs, cost, after) = (&v["ours"], &v["theirs"], &v["cost"], &v["after"]);
+        Ok(Paid { ours: of(ours, "ours")?, theirs: of(theirs, "theirs")?, cost: of(cost, "cost")?, after: [of(&after[0], "after")?, of(&after[1], "after")?], here: v["here"].as_f64().unwrap_or(0.0) as f32, share: [1.0; 2] })
+    }
+
+    /// What each gets after a setup: from an average place and the one it is played at, which is worth `then` without it.
+    pub(crate) fn rest(&self, then: [f32; 2], mean: [f32; 2]) -> [f32; 2] {
+        [0, 1].map(|i| self.here * then[i] + (1.0 - self.here) * mean[i])
+    }
+
+    /// What we and they get where ours is started (`on`: what ours and theirs win for sure), `mean`: what each gets at an average place.
+    fn we_start(&self, on: [f32; 2], mean: [f32; 2]) -> [f32; 2] {
+        let [a, b, c, d] = self.ours;
+        let l = if on[1] > 0.0 { self.they_start(on, mean)[1] } else { self.cost[0] + self.after[0][1] * mean[1] };
+        [f32::min(a + b * on[0], c + d * on[0]) + self.after[0][0] * mean[0], l]
+    }
+
+    /// The same where only theirs is played.
+    pub(crate) fn they_start(&self, on: [f32; 2], mean: [f32; 2]) -> [f32; 2] {
+        [self.cost[1] + self.after[1][0] * mean[0], self.theirs[0] + self.theirs[1] * on[1] + self.after[1][1] * mean[1]]
+    }
 }
 
 /// What comes first in a position.
@@ -87,10 +170,10 @@ pub enum First {
 
 /// `on`: what our setup and theirs win (0: none is on), `then`: what we and they get if both go on, `mean`: what each gets at an average place, for
 /// the game goes on after a setup. What each gets, and whose setup is first.
-pub fn first(on: [f32; 2], then: [f32; 2], mean: [f32; 2]) -> ([f32; 2], First) {
-    let go_on = then[0] - then[1];
-    let ours = || [we_start(on[0], mean[0]), if on[1] > 0.0 { they_start(on[1], mean[1]) } else { 3.15 + 1.05 * mean[1] }];
-    let theirs = || [2.2 + 1.065 * mean[0], they_start(on[1], mean[1])];
+pub fn first(on: [f32; 2], then: [f32; 2], mean: [f32; 2], paid: &Paid) -> ([f32; 2], First) {
+    let (go_on, mean) = (then[0] - then[1], paid.rest(then, mean));
+    let part = |k: usize, v: [f32; 2]| [0, 1].map(|i| then[i] + paid.share[k] * (v[i] - then[i]));
+    let (ours, theirs) = (|| part(0, paid.we_start(on, mean)), || part(1, paid.they_start(on, mean)));
     let worth = |p: [f32; 2]| p[0] - p[1];
     match on {
         [g, l] if g > 0.0 && l > 0.0 => (ours(), First::Ours),
@@ -115,7 +198,7 @@ impl<'a> OnePass<'a> {
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], settled: Settled::default(), guard: GUARD, steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], caught: [1.0; 2], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {
@@ -252,7 +335,7 @@ impl<'a> OnePass<'a> {
                     let k = a * row + at + b;
                     let (_, g, l, go) = best[b];
                     // (what the weapons bring is no part of what is to come after a setup, so it is no part of the choice either)
-                    let ([g, l], first) = first([on[0][k], on[1][k]], [FADE * g, FADE * l], self.mean);
+                    let ([g, l], first) = first([on[0][k], on[1][k]], [FADE * g, FADE * l], self.mean, &self.paid);
                     let shots = if first == First::None { [pay[0] * self.hot.mean(0, (a * n + b) * w + wb), pay[1] * self.hot.mean(1, (b * n + a) * w + wa)] } else { [0.0; 2] };
                     out.ours[at + b] = g + shots[0];
                     out.theirs[at + b] = l + shots[1];
@@ -344,7 +427,7 @@ pub fn gun_hits(e: &Engine, c: &Crossing, odds: &Odds, corners: bool) -> Vec<f32
 
 #[cfg(test)]
 mod tests {
-    use super::{answered, first, First};
+    use super::{answered, first, First, Paid};
 
     /// The position worked by hand in FORM.md, and the counted setups.
     #[test]
@@ -354,7 +437,7 @@ mod tests {
         let m2 = answered(0.1, [(0.75, 4.0, 0.0), (0.25, 4.0, 1.0)].into_iter());
         [(m1.0, 8.1), (m1.1, 3.9), (m2.0, 4.0), (m2.1, 0.325)].into_iter().for_each(|(x, y)| near(x, y));
         let is = |on: [f32; 2], then: [f32; 2], mean: [f32; 2], y: [f32; 2], w: First| {
-            let x = first(on, then, mean);
+            let x = first(on, then, mean, &Paid::default());
             (near(x.0[0], y[0]), near(x.0[1], y[1]));
             assert_eq!(x.1, w);
         };

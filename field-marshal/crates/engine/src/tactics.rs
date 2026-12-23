@@ -44,19 +44,23 @@ impl Weighed {
     }
 }
 
-/// Puts the parts together and the best first. The same hit can show in both, in the look many ticks ahead and in the next
-/// ticks by the exact solver, so a way is behind the best one by the larger of what the two say, not by both.
+/// What a hp that a move gives up by the exact solver costs really: 0.7 in this bot's own games on columns (111 turns that gave up 2 and more, against today's bot),
+/// 0.4 (+-0.1) in songbird's games and 0.3 in today's bot's against itself, held against moves that give up nothing in positions of the same worth.
+const MARK: f32 = 0.7;
+
+/// Puts the parts together and the best first. The look many ticks ahead goes by how the other really moves; the exact solver knows the one answer that punishes a
+/// way most, and of what that takes `MARK` counts beside it.
 pub fn settle(list: &mut [Weighed]) {
-    let most = list.iter().map(Weighed::deep).fold(f32::MIN, f32::max);
     // (a way the solver had no time to finish counts as giving up what the worst finished one does: it must not come out on
     // top because nobody looked)
     let worst = list.iter().filter_map(|w| w.gives.filter(|g| g.2)).map(|g| g.0).reduce(f32::max);
     for w in list.iter_mut() {
-        w.tactics = match (&w.gives, worst) {
-            (Some((hp, _, true)), _) => w.deep().min(most - hp),
-            (g, Some(worst)) => w.deep().min(most - g.map_or(worst, |g| g.0.max(worst))),
-            (_, None) => w.deep(),
+        let gives = match (&w.gives, worst) {
+            (Some((hp, _, true)), _) => *hp,
+            (g, Some(worst)) => g.map_or(worst, |g| g.0.max(worst)),
+            (_, None) => 0.0,
         };
+        w.tactics = w.deep() - MARK * gives;
     }
     list.sort_by(|a, b| b.total().total_cmp(&a.total()).then((a.attack, a.go).cmp(&(b.attack, b.go))));
 }
@@ -67,6 +71,8 @@ pub struct Turn {
     pub list: Vec<Weighed>,
     /// how likely each move of the other's is this turn
     pub replies: Vec<(usize, f32)>,
+    /// the same of ours, as the other sees us
+    pub habit: Vec<(usize, f32)>,
 }
 
 /// Fighter `x` of `s`, the other in sight or taken to be where `s` has it. `all`: the weights of `Part::All` for the
@@ -76,25 +82,31 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
         return None;
     }
     let c = o.c;
-    let moves = habits::marks(c.facts, e, s, 1 - x, s.fighters[x].pos, Part::All);
-    let replies: Vec<(usize, f32)> = moves.iter().map(|m| m.0).zip(habits::odds(all, &moves)).collect();
+    let by_habit = |i: usize| -> Vec<(usize, f32)> {
+        let moves = habits::marks(c.facts, e, s, i, s.fighters[1 - i].pos, Part::All);
+        moves.iter().map(|m| m.0).zip(habits::odds(all, &moves)).collect()
+    };
+    let replies = by_habit(1 - x);
     let mode = Mode::of(c.facts, e, s, x);
     let nudges = mode.nudges(c.facts, e, s, x);
-    let ways = o.ways(e, s, x, &replies, threads);
+    let habit = by_habit(x);
+    let ways = o.ways(e, s, x, &replies, &habit, threads);
     let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, nudge: nudges[w.go], tactics: 0.0 }).collect();
     // a setup of ours that is on (of its turns the likeliest)
     if let Some(on) = c.pack.on(s, x) {
         let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
+        // (a setup doesn't stop the zone)
+        let out = c.zone_out(e, s, x, 0).get(c.m.place(c.m.tile_at(s.fighters[x].pos))).copied().unwrap_or(0.0);
         let turn = c.pack.turns(on).into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|t| t.1);
         for w in list.iter_mut().filter(|w| turn.is_some_and(|t| (w.go, w.attack) == (go_of(&t), attack_of(&t)))) {
-            let ([ours, theirs], played) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs], o.mean_now(e, s, x));
+            let ([ours, theirs], played) = first([c.pack.win(on).net, theirs], [w.ours, w.theirs - out], o.mean_now(e, s, x), &o.paid);
             if played == First::Ours {
-                (w.ours, w.theirs, w.start) = (ours, theirs, turn);
+                (w.ours, w.theirs, w.start) = (ours, theirs + out, turn);
             }
         }
     }
     settle(&mut list);
-    Some(Turn { mode, list, replies })
+    Some(Turn { mode, list, replies, habit })
 }
 
 /// The turn a way means: a setup's own; else the move with its weapon, the gun aimed where it hits likeliest by how the other moves.

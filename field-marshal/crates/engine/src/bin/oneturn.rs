@@ -4,7 +4,7 @@
 //! pass gone through for a few ticks has to say what the settled table says.
 
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{first, more, oneturn::Way, hot::Hot, settled::{Running, Settled}, First, OnePass}, Crossing};
+use victris_engine::crossing::{onepass::{first, more, oneturn::Way, hot::Hot, settled::{Running, Settled}, First, OnePass, Paid}, Crossing};
 use victris_engine::habits::{marks, odds, Part};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::replay::parse_replay;
@@ -36,6 +36,7 @@ fn main() {
     let mut hot = Hot::read(&e, c.m, &file("--hot").expect("--hot")).unwrap();
     hot.counted = file("--mean").map(|b| Hot::mean_of(&b));
     let mut o = OnePass::new(&e, &c, hot);
+    o.paid = habits.get("paid").map_or(o.paid, |p| Paid::read(p).unwrap());
     o.guard = number("--guard", o.guard);
     let (n, w) = (c.m.tiles.len(), c.m.n_waits());
     o.settled = Settled::read(&std::fs::read(&args[2]).unwrap(), c.m.homes.len() * n * w * w, mean, habits.get("running").map(|r| Running::read(r).unwrap())).unwrap();
@@ -69,7 +70,7 @@ fn main() {
                 println!("  {} v {:<9} often {:.2}, we get {:.2}, they {:.2}; at {:?} {:?}, on {:.1} {:.1}", go_name(go), go_name(x.go), x.often, x.ours, x.theirs, n.fighters[0].pos, n.fighters[1].pos, on(0), on(1));
             }
         }
-        for w in o.ways(&e, &s, 0, &r, 1).iter().filter(|w| w.attack.is_none()) {
+        for w in o.ways(&e, &s, 0, &r, &[], 1).iter().filter(|w| w.attack.is_none()) {
             println!("{} {:.2} {:.2}", go_name(w.go), w.ours, w.theirs);
         }
     }
@@ -102,11 +103,11 @@ fn main() {
             // (the power-ups as in one of the tables)
             let power = [0, 1].map(|_| if o.settled.running() && !calm && pick(2) == 1 { 10 + 10 * pick(5) as i32 } else { 0 });
             power.iter().enumerate().for_each(|(i, p)| s.fighters[i].power_until = s.tick + p - 1);
-            let ways = o.ways(&e, &s, 0, &replies(&s, 0, &map, Part::Weapons), 1);
+            let ways = o.ways(&e, &s, 0, &replies(&s, 0, &map, Part::Weapons), &[], 1);
             let none: Vec<Way> = ways.into_iter().filter(|w| w.attack.is_none()).collect();
             let w1 = best(&none);
             let on = [0, 1].map(|x| pack.on(&s, x).map_or(0.0, |on| pack.win(on).net));
-            let ([g, l], played) = first(on, [w1.ours, w1.theirs], o.mean_now(&e, &s, 0));
+            let ([g, l], played) = first(on, [w1.ours, w1.theirs], o.mean_now(&e, &s, 0), &o.paid);
             let pay = power.map(|p| more(&e, p > 0));
             let pay = if played == First::None { pay } else { [0.0; 2] };
             let (g, l) = (g + pay[0] * o.hot.mean(0, (a * n + b) * w + wb), l + pay[1] * o.hot.mean(1, (b * n + a) * w + wa));
@@ -146,7 +147,7 @@ fn main() {
         }
         let first = replies(&s, us, &now, Part::All);
         let t0 = Instant::now();
-        let ways = o.ways(&e, &s, us, &first, 1);
+        let ways = o.ways(&e, &s, us, &first, &replies(&s, 1 - us, &now, Part::All), 1);
         took.push(t0.elapsed().as_secs_f32() * 1e3);
         let name = |w: &Way| format!("{}{}", go_name(w.go), w.attack.map_or(String::new(), |a| format!(" + {}", e.rules.attacks[a].name)));
         let b = best(&ways);
