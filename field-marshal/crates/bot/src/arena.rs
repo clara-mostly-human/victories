@@ -126,6 +126,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         }
         trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
         trackers[i].healing = books[i].map(|b| b.track_healing).unwrap_or(false);
+        trackers[i].dark = books[i].and_then(|b| crate::dark::begin(b, &engine));
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
@@ -473,8 +474,12 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
         let names: Vec<String> = engines.iter().map(|e| e.map.name.clone()).collect();
         [Some(a), b].into_iter().flatten().for_each(|p| crate::policy::ready(p, &names));
     }
+    // ARENA_TWINS=0: each start is played once, the seats by turns. Two bots that search by lines and draw
+    // nothing play the same game again, mirrored, with the seats swapped: it adds a game but tells nothing.
+    let twins = std::env::var("ARENA_TWINS").map(|v| v != "0").unwrap_or(true);
     let jobs: Vec<(usize, i64, bool)> = (0..pairs)
         .flat_map(|k| (0..engines.len()).flat_map(move |m| [(m, first_seed + k as i64, false), (m, first_seed + k as i64, true)]))
+        .filter(|j| twins || j.2 == ((j.1 - first_seed) % 2 == 1))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut total = Tally::default();
@@ -482,6 +487,8 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
         let handles: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 scope.spawn(|| {
+                    // (on the cores that a live bot has)
+                    victris_gpusearch::rank::fast();
                     let mut t = Tally::default();
                     loop {
                         let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

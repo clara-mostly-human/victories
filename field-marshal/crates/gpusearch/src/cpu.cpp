@@ -190,6 +190,7 @@ void gs_flow_finish(Flow* f) {
 }
 // no more than `lines` lines, counted from the planting
 void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
+void gs_flow_dear(Flow* f, unsigned x, const float* dear, unsigned n) { f->dear[x].assign(dear, dear + n); }
 // lines waiting at once, no more than the flow was made for
 void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
 // how the ways to a position share it (`FlowHow::join`), from the next planting on
@@ -246,6 +247,13 @@ void gs_flow_first(Flow* f, int x, unsigned turn) {
     f->odds.assign(len, 0.0);
     f->given.assign(len, 0);
     for (uint i = 0; i < len; i++) f->odds[i] = (double)f->acts[d.acts[1 - x] + i].n / (double)(d.n > 0 ? d.n : 1);
+}
+// lines from now on begin with one of these `n` pairs of the root's turns, the one with the fewest lines first, until each has `floor`; `gs_flow_first`
+// with x < 0 ends it
+void gs_flow_pairs(Flow* f, const unsigned* pairs, unsigned n, unsigned floor) {
+    f->first = 2;
+    f->pairs.assign(pairs, pairs + n);
+    f->floor = floor;
 }
 // positions in the store, and the room their lists take, going by the fullest part
 void gs_flow_room(const Flow* f, unsigned* nodes, unsigned* acts) {

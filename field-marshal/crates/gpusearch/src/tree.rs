@@ -125,7 +125,8 @@ fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), 
         for x in 0..2 {
             let l = list(d, acts, x);
             let (n, w) = l.iter().fold((0u32, 0f64), |s, a| (s.0 + a.n, s.1 + a.w as f64));
-            let shares: f32 = l.iter().map(|a| a.prior).sum();
+            // (a root held to some moves gives the others no share: `pvsearch::hold_root`)
+            let shares: f32 = l.iter().map(|a| if i == at { a.prior.max(0.0) } else { a.prior }).sum();
             if n != d.n || (w * [1.0, -1.0][x] - d.w as f64).abs() > 0.01 + d.n as f64 * 1e-3 {
                 return Err(format!("position {i}: {} lines with {}, its turns have {n} with {w}", d.n, d.w));
             }

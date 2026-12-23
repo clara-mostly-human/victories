@@ -8,7 +8,8 @@
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
 //! ways), `t` lines at most that go down as one (1), one for every `h` that both turns have had (128; `FlowHow::together`).
 //! `c` what is on the lists of turns out of sight and after a dash (2; `PvConfig::corner`, and 4 more for `reach`, 8 for `whole`, 16 for `dodge`: 3 without
-//! them, 15 with the first two, 31 with all). As in 2,3k3,3x1w2048,3n512,2t8h64, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! them, 15 with the first two, 31 with all). `m` the hundredths of the move held back for the pairs of turns of the last choice (0; `mixturn`, `tree_pv_mix`: how
+//! many pairs there were, how many got all their lines, and how often the turn is drawn). As in 2,3k3,3x1w2048,3n512,2t8h64, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! GPUSEARCH_BUSY=1: also how much of the move the GPU was at work, which costs a little time itself.
 //! GPUSEARCH_AHEAD=12: so many batches wait on the GPU ahead of time (0; `FlowHow::armed`).
 //! GPUSEARCH_FROM=1766412345: several of these at once, each a process of its own, as bots that think at the same time. Every map
@@ -26,6 +27,7 @@
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant, SystemTime};
+use victris_engine::mixturn::{How, Table};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::Engine;
@@ -39,18 +41,18 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 9])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 10])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         if w == "-" {
-            return (w.to_string(), 0, [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0]);
+            return (w.to_string(), 0, [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0, 0.0]);
         }
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0];
+        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0, 0.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwxnthspc".find(c));
+            what = p.chars().last().and_then(|c| "kwxnthspcm".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
@@ -161,6 +163,8 @@ fn main() {
         let (mut late, mut moved, mut at_work, mut fewest, mut held, mut read) = (0f64, (0, 0f64), 0f64, u32::MAX, 0f64, [0f64; 4]);
         // (seconds a move that this thread was on a processor)
         let mut ran = 0.0;
+        // moves with a table, their pairs, pairs that got all their lines, lines for them, moves with a turn to draw, ms
+        let (last, mut mix) = (think.mul_f32(set[9] / 100.0), [0f64; 6]);
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
@@ -185,8 +189,22 @@ fn main() {
             let file = notes.as_ref().filter(|_| t as u32 == ticks / 2);
             if file.is_some() { notes::begin(); }
             let on = clock::cpu();
-            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
+            let lines = f.run(u32::MAX, Some(begun + think - last), ahead, Some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
             ran += (clock::cpu() - on) / ticks as f64;
+            if !last.is_zero() {
+                let (from, how, root) = (Instant::now(), How::default(), f.root());
+                let flow = std::cell::RefCell::new(&mut f);
+                let cell = |i: usize, j: usize| flow.borrow_mut().pair(i, j);
+                if let Some(table) = Table::of(e, s, &root, 0, &how, &cell) {
+                    let pairs = table.pairs();
+                    let filled = flow.borrow_mut().fill_pairs(&pairs, how.floor, u32::MAX, Some(begun + think), ahead).unwrap();
+                    let drawn = table.solve(&how, &cell).is_some_and(|x| x.shares.len() > 1);
+                    let full = pairs.iter().filter(|p| cell(p.0, p.1).1 >= how.floor).count();
+                    for (s, v) in mix.iter_mut().zip([1.0, pairs.len() as f64, full as f64, filled as f64, drawn as u8 as f64, from.elapsed().as_secs_f64() * 1e3]) {
+                        *s += v;
+                    }
+                }
+            }
             if let Some(file) = file { println!("{}, {name}: {} notes", maps[m], notes::write(file)); }
             if let Some(t) = turns {
                 t.off();
@@ -228,6 +246,12 @@ fn main() {
             if read[0] > 0.0 {
                 println!("{}, {name}: the Neural Engine at work {:.0}% of the move, {:.0} runs of {:.0} boards, {:.3} ms each; its own threads were on a processor for {:.0}% of the move", maps[m], 100.0 * read[2] / think.as_secs_f64(), read[0], read[1] / read[0], 1e3 * read[2] / read[0], 100.0 * read[3] / think.as_secs_f64());
             }
+        }
+        if mix[0] > 0.0 {
+            println!(
+                "  the last choice as a game, at most {} ms: {:.0} of {ticks} moves, {:.0} pairs a move, {:.0}% of them with all their lines, {:.0} lines and {:.1} ms a move; a turn to draw in {:.0}",
+                last.as_millis(), mix[0], mix[1] / mix[0], 100.0 * mix[2] / mix[1].max(1.0), mix[3] / mix[0], mix[5] / mix[0], mix[4]
+            );
         }
         f.moved = (0, 0.0);
     }

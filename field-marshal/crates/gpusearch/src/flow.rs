@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Onward, PvConfig};
+use victris_engine::pvsearch::{aims_of, earned, hold_root, lead_turns, widen, Act, Onward, PvConfig};
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -139,6 +139,7 @@ extern "C" {
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
+    fn gs_flow_dear(f: *mut c_void, x: u32, dear: *const f32, n: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_pull(f: *mut c_void, c: f32);
@@ -157,6 +158,7 @@ extern "C" {
     fn gs_flow_root(f: *mut c_void, id: u32);
     fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32, seconds: f64, ends: *mut [u32; SLOTS]) -> i32;
     fn gs_flow_first(f: *mut c_void, x: i32, turn: u32);
+    fn gs_flow_pairs(f: *mut c_void, pairs: *const u32, n: u32, floor: u32);
     fn gs_flow_room(f: *const c_void, nodes: *mut u32, acts: *mut u32);
     fn gs_flow_batch(f: *mut c_void, out: *mut GAsk, most: u32) -> u32;
     fn gs_flow_full(f: *const c_void) -> bool;
@@ -484,6 +486,9 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// A batch waits until so many positions want to go, or no line can go down any more; 0: it goes as soon as there is one and a place for it is free (or as many as
+    /// the chip thinks worth a run, `Chip::good`). A GPU gets a few hundred positions done in hardly more time than a few, and every batch costs power.
+    pub fewest: u32,
     /// Holds back while others have the GPU's time before it.
     pub sharing: Option<Sharing>,
     /// batches handed over while it did (part of `batches`)
@@ -547,7 +552,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= (how.max_acts + how.own) as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, due: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, due: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, fewest: 0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -752,7 +757,11 @@ impl<C: Chip> Flow<C> {
             self.settle();
         }
         if !self.sound() { return Err(Not::Lost); }
-        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.edit_root(|a| {
+            widen(a, cfg.even, cfg.even_root);
+            hold_root(a, &cfg.root_gos);
+        });
+        self.price_root(cfg);
         Ok(())
     }
     /// Where attacks at a fighter out of sight are aimed from now on: before a search from a root
@@ -793,11 +802,18 @@ impl<C: Chip> Flow<C> {
             for (a, b) in t.2[d.acts[x] as usize..][..n].iter_mut().zip(&l[x]) {
                 *a = GAct { code: b.code(), prior: b.prior, n: b.n, w: b.w };
             }
-            if n > had {
-                // (added turns do not stand by their share: all of them are looked at)
+            if n > had || l[x].iter().any(|a| a.prior < 0.0) {
+                // (added turns do not stand by their share, nor do a root's with some ruled out: all of them are looked at)
                 d.len = d.len & !(0xffff << (16 * x)) | (n as u32) << (16 * x);
                 d.hi[x] = n as u32;
             }
+        }
+    }
+    /// The prices of the root's turns (`PvConfig::price`), one by one: again whenever its lists change.
+    fn price_root(&mut self, cfg: &PvConfig) {
+        for x in 0..2 {
+            let dear: Vec<f32> = if cfg.priced(x) { self.lists()[x].iter().map(|a| cfg.price(x, &a.turn())).collect() } else { Vec::new() };
+            unsafe { gs_flow_dear(self.f, x as u32, dear.as_ptr(), dear.len() as u32) };
         }
     }
     /// What the search did since the tree was planted, positions in the store, lines waiting.
@@ -928,7 +944,11 @@ impl<C: Chip> Flow<C> {
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
                     let mut onward = if self.led == 0 { Onward::default() } else { std::mem::take(&mut self.onward) };
                     self.led = n;
-                    self.edit_root(|a| lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward));
+                    self.edit_root(|a| {
+                        lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward);
+                        hold_root(a, &l.cfg.root_gos);
+                    });
+                    self.price_root(l.cfg);
                     self.onward = onward;
                 }
             }
@@ -947,7 +967,8 @@ impl<C: Chip> Flow<C> {
             }
             // (the rest of a small batch comes while others are out, or it goes when no line can go down any more)
             let wants = unsafe { gs_flow_wants(self.f) } as usize;
-            if wants > 0 && self.may(ahead) && (self.out.is_empty() || wants >= self.chip.good()) {
+            let enough = if self.fewest > 0 { wants >= self.fewest as usize } else { self.out.is_empty() || wants >= self.chip.good() };
+            if wants > 0 && enough && self.may(ahead) {
                 if self.least > 0.0 {
                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(clock::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
@@ -1156,6 +1177,33 @@ impl<C: Chip> Flow<C> {
         true
     }
 
+    /// More lines that begin with given pairs of the root's turns (`pvsearch::Search::fill_pairs`), until each has `floor`, `lines` are run or `until` has
+    /// come. Returns how many it was.
+    pub fn fill_pairs(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>, ahead: usize) -> Result<u32, Lost> {
+        if pairs.is_empty() || !self.closed(until)? || self.visits() == 0 {
+            return Ok(0);
+        }
+        let pairs: Vec<u32> = pairs.iter().map(|p| (p.0 as u32) << 16 | p.1 as u32).collect();
+        unsafe { gs_flow_pairs(self.f, pairs.as_ptr(), pairs.len() as u32, floor) };
+        let r = self.go(lines, until, 0.0, ahead, None);
+        unsafe { gs_flow_first(self.f, -1, 0) };
+        if self.sound() { r } else { Err(Lost) }
+    }
+    /// What the lines that began with this pair of turns brought (`pvsearch::Search::pair`).
+    pub fn pair(&mut self, i: usize, j: usize) -> (f32, u32) {
+        match unsafe { gs_flow_child(self.f, i as u32, j as u32) } {
+            NONE => (0.0, 0),
+            id => {
+                let d = &self.chip.tree().0[id as usize];
+                // (worked out ahead, and no line has been there)
+                if d.q == 1 {
+                    return (0.0, 0);
+                }
+                ((d.w + d.v) / (1 + d.n) as f32, 1 + d.n)
+            }
+        }
+    }
+
     /// The position this pair of turns leads to becomes the root, with all that was searched under
     /// it. false, and nothing changed: it is not in the tree, or the game ends there. (`plant` is
     /// next then.)
@@ -1216,7 +1264,11 @@ impl<C: Chip> Flow<C> {
         let Some(id) = self.child(i, j) else { return false };
         unsafe { gs_flow_root(self.f, id) };
         (self.led, self.tidied) = (0, 0);
-        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.edit_root(|a| {
+            widen(a, cfg.even, cfg.even_root);
+            hold_root(a, &cfg.root_gos);
+        });
+        self.price_root(cfg);
         true
     }
 

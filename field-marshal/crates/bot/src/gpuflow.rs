@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
+use victris_engine::mixturn::{How, Mixed, Table};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
@@ -22,6 +23,7 @@ use victris_gpusearch::cores::{self, Cores, Nets};
 use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
 use victris_gpusearch::joint::{Joint, JointHow};
+use victris_gpusearch::many::{self, Guess, Many};
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
 use victris_gpusearch::{rank, Tables};
 
@@ -114,6 +116,13 @@ pub struct Ways {
     pub most: u32,
     /// `Flow::weighing`
     pub weigh: u32,
+    /// today's search alone, without waves: so many whole trees side by side (`victris_gpusearch::many`), from the first search on like `nodes`, and all of the settings
+    /// above but `most` count for each. With `engine` the last one has the Neural Engine and the others the GPU.
+    pub trees: u32,
+    /// `Flow::fewest`
+    pub fewest: u32,
+    /// how far apart the trees pull (`many::pulls`)
+    pub trees_apart: f32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
 }
@@ -122,6 +131,7 @@ pub struct Ways {
 #[allow(clippy::large_enum_variant)]
 enum Tree {
     Flow(Flow<Box<dyn Chip + Send>>),
+    Many(Many<Box<dyn Chip + Send>>),
     Waves(Waves<Box<dyn Sea + Send>>),
     Joint(Joint<Box<dyn Chip + Send>, Box<dyn Sea + Send>>),
 }
@@ -130,6 +140,7 @@ macro_rules! any {
     ($tree:expr, $t:ident => $what:expr) => {
         match $tree {
             Tree::Flow($t) => $what,
+            Tree::Many($t) => $what,
             Tree::Waves($t) => $what,
             Tree::Joint($t) => $what,
         }
@@ -139,6 +150,7 @@ impl Tree {
     fn stay_ready(&mut self) {
         match self {
             Tree::Flow(f) => f.chip.stay_ready(),
+            Tree::Many(m) => m.stay_ready(),
             Tree::Waves(w) => w.sea.stay_ready(),
             Tree::Joint(j) => {
                 // (it may still wait for the next move of a match that is over)
@@ -150,13 +162,23 @@ impl Tree {
     }
     /// For a search that wants it like this. False: it is lost, and not of use again yet.
     fn like(&mut self, ways: Ways) -> bool {
-        if let Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) = self {
+        if let Tree::Many(m) = self {
+            m.leaves = ways.spare;
+        }
+        let pulls = many::pulls(match self { Tree::Many(m) => m.trees.len(), _ => 1 }, ways.trees_apart);
+        let flows = match self {
+            Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) => std::slice::from_mut(f),
+            Tree::Many(m) => &mut m.trees,
+            Tree::Waves(_) => &mut [],
+        };
+        for (f, pull) in flows.iter_mut().zip(pulls) {
             f.least = if ways.core { 0.0 } else { ways.least };
+            f.fewest = ways.fewest;
             f.ahead_of(if ways.core { 0 } else { ways.ahead });
             f.under_way(ways.waiting);
             f.together(ways.together, ways.heavy);
             f.joining(ways.join);
-            f.pulling(ways.pull);
+            f.pulling(ways.pull * pull);
             f.weighing(ways.weigh);
         }
         !self.lost() || any!(self, t => t.recover())
@@ -170,14 +192,41 @@ impl Tree {
     }
     fn sharing(&mut self, how: Option<Sharing>) {
         // (a search in waves goes by the machine's router alone, `victris_gpusearch::share`)
-        if let Tree::Flow(f) = self {
-            f.sharing = how;
+        match self {
+            Tree::Flow(f) => f.sharing = how,
+            Tree::Many(m) => m.trees.iter_mut().for_each(|f| f.sharing = how),
+            _ => {}
+        }
+    }
+    /// The next `advance_to` is for a move that has to end by then.
+    fn due(&mut self, by: Option<Instant>) {
+        match self {
+            Tree::Flow(f) => f.due(by),
+            Tree::Many(m) => m.due(by),
+            _ => {}
+        }
+    }
+    /// Whether it can send lines through given pairs of the root's turns.
+    fn has_pairs(&self) -> bool { matches!(self, Tree::Flow(_) | Tree::Many(_)) }
+    fn pair(&mut self, i: usize, j: usize) -> (f32, u32) {
+        match self {
+            Tree::Flow(f) => f.pair(i, j),
+            Tree::Many(m) => m.pair(i, j),
+            _ => (0.0, 0),
+        }
+    }
+    fn fill_pairs(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>, out: usize) -> Result<u32, Lost> {
+        match self {
+            Tree::Flow(f) => f.fill_pairs(pairs, floor, lines, until, out),
+            Tree::Many(m) => m.fill_pairs(pairs, floor, lines, until, out),
+            _ => Ok(0),
         }
     }
     /// batches or waves so far, and those handed over while it held back
     fn did(&self) -> (u64, u64) {
         match self {
             Tree::Flow(f) => (f.batches as u64, f.held as u64),
+            Tree::Many(m) => (m.batches, m.held),
             Tree::Waves(w) => (w.waves, 0),
             Tree::Joint(j) => (j.batches + j.waves.waves, 0),
         }
@@ -194,6 +243,7 @@ impl Tree {
     fn run(&mut self, lines: u32, until: Option<Instant>, out: usize, lead: &Lead) -> Result<u32, Lost> {
         match self {
             Tree::Flow(f) => f.run(lines, until, out, Some(lead)),
+            Tree::Many(m) => m.run(lines, until, out, lead),
             Tree::Waves(w) => w.run(lines, until, out, Some(lead)),
             Tree::Joint(j) => j.run(lines, until, out, lead),
         }
@@ -318,35 +368,48 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
         } else {
             None
         };
-        let alone = ways.cores > 0 && (nine || ways.engine && ways.waves == 0);
-        let chip: Box<dyn Chip + Send> = if STAND_IN.load(Relaxed) && alone {
-            let nets = Nets::new(parts.iter().map(|p| p.0), 128);
-            Box::new(Cores::new(parts, &how, 128, Box::new(nets), ways.cores as usize, ways.cores_spare)?.silent_while(&SILENT))
-        } else if STAND_IN.load(Relaxed) {
-            let mut slow = Slow::new(parts, &how, 128, 2);
-            slow.silent = Some(&SILENT);
-            slow.early = ways.engine;
-            Box::new(slow)
-        } else if nine || ways.engine && ways.waves == 0 {
-            let by_cores = if alone { cores::open(parts.clone(), &how, dir.as_ref(), ways.cores as usize, ways.cores_spare, &SILENT) } else { Err(String::new()) };
-            match by_cores {
-                Ok(c) => {
-                    eprintln!("gpu search: {} threads on the slow cores make the batches, and the Neural Engine runs the network", ways.cores);
-                    Box::new(c)
+        // (`engine`: with the Neural Engine)
+        let chip = |engine: bool| -> Result<Box<dyn Chip + Send>, String> {
+            let alone = ways.cores > 0 && (nine || engine);
+            let parts = parts.clone();
+            Ok(if STAND_IN.load(Relaxed) && alone {
+                let nets = Nets::new(parts.iter().map(|p| p.0), 128);
+                Box::new(Cores::new(parts, &how, 128, Box::new(nets), ways.cores as usize, ways.cores_spare)?.silent_while(&SILENT))
+            } else if STAND_IN.load(Relaxed) {
+                let mut slow = Slow::new(parts, &how, 128, 2);
+                slow.silent = Some(&SILENT);
+                slow.early = engine;
+                Box::new(slow)
+            } else if nine || engine {
+                let by_cores = if alone { cores::open(parts.clone(), &how, dir.as_ref(), ways.cores as usize, ways.cores_spare, &SILENT) } else { Err(String::new()) };
+                match by_cores {
+                    Ok(c) => {
+                        eprintln!("gpu search: {} threads on the slow cores make the batches, and the Neural Engine runs the network", ways.cores);
+                        Box::new(c)
+                    }
+                    Err(why) => {
+                        if alone { eprintln!("gpu search: {why}: the GPU makes the batches, not the slow cores"); }
+                        rank::spare_helpers(ways.spare);
+                        open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
+                    }
                 }
-                Err(why) => {
-                    if alone { eprintln!("gpu search: {why}: the GPU makes the batches, not the slow cores"); }
-                    rank::spare_helpers(ways.spare);
-                    open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
-                }
-            }
-        } else {
-            open(parts, &how, BATCH, ways.side, &SILENT)?
+            } else {
+                open(parts, &how, BATCH, ways.side, &SILENT)?
+            })
         };
-        let flow = Flow::new(chip, &how);
-        let tree = match sea {
-            Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow { out: if nine { 4 } else { 2 }, ..JointHow::default() })),
-            None => Tree::Flow(flow),
+        let engine = ways.engine && ways.waves == 0;
+        let trees = if ways.waves > 0 { 1 } else { ways.trees.max(1) as usize };
+        let tree = if trees > 1 {
+            // (with the Neural Engine for the last one)
+            let flows = (0..trees).map(|k| Ok(Flow::new(chip(engine && k + 1 == trees)?, &how))).collect::<Result<Vec<_>, String>>()?;
+            eprintln!("gpu search: {trees} trees side by side");
+            Tree::Many(Many::new(flows))
+        } else {
+            let flow = Flow::new(chip(engine)?, &how);
+            match sea {
+                Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow { out: if nine { 4 } else { 2 }, ..JointHow::default() })),
+                None => Tree::Flow(flow),
+            }
         };
         stores.push(Mutex::new(Store { tree, stamp: 0, spent: 0 }));
     }
@@ -392,12 +455,23 @@ pub struct Found {
     pub earned: [Vec<(RawTurn, f32)>; 2],
     /// for fighter 0
     pub value: f32,
+    /// how to draw the turn, where it was asked for
+    pub mixed: Option<Mixed>,
     /// lines run, and lines the kept tree had already
     pub lines: u32,
     pub reused: u32,
     /// where the tree can be found again; None: the GPU fell silent on the way, and it cannot. (Answers
     /// that are only late at the end are waited for before the tree goes on.)
     pub stamp: Option<u64>,
+}
+
+/// The last choice as a game (`mixturn`): fighter `me`'s, with this share of the search's lines, or so long at its end, for the pairs of turns.
+#[derive(Clone, Copy, Debug)]
+pub struct Mix {
+    pub me: usize,
+    pub how: How,
+    pub share: f64,
+    pub back: Duration,
 }
 
 /// Why a search found nothing.
@@ -479,12 +553,16 @@ impl Seat {
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
     /// before the first new one. With `Nothing` the search without the setting is next.
-    /// `net`: the network for the processor, for `PvConfig::odds`.
+    /// `net`: the network for the processor, for `PvConfig::odds`. `mix`: a share of it all goes to the final choice, in a tree that can (`Tree::has_pairs`).
     #[allow(clippy::too_many_arguments)]
-    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
+    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>, mix: Option<Mix>) -> Result<Found, Nothing> {
         let _spare = rank::spare_until(self.spare, until);
         if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
-        let lines = self.within(lines).max(1);
+        let all = self.within(lines).max(1);
+        let mix = mix.filter(|_| self.store.tree.has_pairs());
+        let pairs = match mix { None => 0, Some(_) if all == u32::MAX => u32::MAX, Some(m) => (all as f64 * m.share).round() as u32 };
+        let lines = if all == u32::MAX { all } else { all.saturating_sub(pairs).max(1) };
+        let stop = until.zip(mix).map(|(u, m)| u - m.back).or(until);
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
@@ -494,7 +572,7 @@ impl Seat {
         let tree = &mut self.store.tree;
         tree.sharing(clock.0);
         let reused;
-        if let Tree::Flow(f) = tree { f.due(until); }
+        tree.due(until);
         if from.is_some_and(|old| kept && tree.advance_to(e, old, s, cfg)) {
             tree.aim(s, cfg);
             reused = tree.visits();
@@ -517,7 +595,22 @@ impl Seat {
             tell(&if reused > 0 { std::mem::take(&mut tree.root()[me]) } else { Vec::new() });
         }
         let (before, was) = (tree.visits(), tree.did());
-        let whole = tree.run(lines, until, out, &Lead { e, cfg, root: s, net }).is_ok();
+        let mut whole = tree.run(lines, stop, out, &Lead { e, cfg, root: s, net }).is_ok();
+        // (what the search says of the root is what it says before the lines for the pairs, which go where they are sent)
+        let (mut said, mut mixed) = (None, None);
+        if let (true, Some(m)) = (whole, mix) {
+            let root = tree.root();
+            let earned = tree.earned(cfg);
+            let value = tree.value();
+            let tree = std::cell::RefCell::new(&mut *tree);
+            let cell = |i: usize, j: usize| tree.borrow_mut().pair(i, j);
+            if let Some(t) = Table::of(e, s, &root, m.me, &m.how, &cell) {
+                let filled = tree.borrow_mut().fill_pairs(&t.pairs(), m.how.floor, pairs, until, out);
+                whole = filled.is_ok();
+                mixed = t.solve(&m.how, &cell).filter(|_| whole);
+            }
+            said = Some((root, earned, value));
+        }
         drop(clock);
         count(5, (tree.did().0 - was.0) as u32);
         count(6, (tree.did().1 - was.1) as u32);
@@ -535,7 +628,44 @@ impl Seat {
         count(0, 1);
         count(1, (reused > 0) as u32);
         count(2, lines);
-        Ok(Found { root: tree.root(), earned: tree.earned(cfg), value: tree.value(), lines, reused, stamp: whole.then_some(stamp) })
+        let (root, earned, value) = said.unwrap_or_else(|| (tree.root(), tree.earned(cfg), tree.value()));
+        Ok(Found { root, earned, value, mixed, lines, reused, stamp: whole.then_some(stamp) })
+    }
+
+    /// How many trees search side by side.
+    pub fn trees(&self) -> usize { match &self.store.tree { Tree::Many(m) => m.trees.len(), _ => 1 } }
+
+    /// Searches several guesses at the root, dealt out to the trees (`Many::guesses`): `lines` lines together, or until `until`. None for one that there was no time
+    /// for. The trees are not to be gone on from. With `Nothing` nothing was found at all.
+    pub fn guesses(&mut self, e: &Engine, net: Option<&PvNet>, of: &[Guess], lines: u32, until: Option<Instant>) -> Result<Vec<Option<(Found, [Instant; 3])>>, Nothing> {
+        let _spare = rank::spare_until(self.spare, until);
+        if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
+        let lines = self.within(lines).max(1);
+        let (map, out) = (self.map, self.out);
+        let stamp = self.stamped();
+        let clock = OnClock(self.sharing.map(|s| Sharing { weight: Some(self.weight), ..s }));
+        if let Some(s) = clock.0 {
+            s.turns.on_clock(self.weight, until.unwrap_or_else(|| Instant::now() + Duration::from_secs(1)));
+        }
+        let tree = &mut self.store.tree;
+        tree.sharing(clock.0);
+        let was = tree.did();
+        let Tree::Many(m) = tree else { return Err(Nothing::NotCovered) };
+        let said = m.guesses(map, e, net, of, lines, until, out);
+        drop(clock);
+        let tree = &self.store.tree;
+        count(5, (tree.did().0 - was.0) as u32);
+        count(6, (tree.did().1 - was.1) as u32);
+        let done: u32 = said.iter().flatten().map(|s| s.lines).sum();
+        self.store.spent += done;
+        if done == 0 {
+            if until.is_some_and(|u| Instant::now() + Duration::from_millis(5) > u) { return Err(Nothing::Late); }
+            self.folder.stalled(&e.map.name);
+            return Err(Nothing::Silent);
+        }
+        count(0, said.iter().flatten().count() as u32);
+        count(2, done);
+        Ok(said.into_iter().map(|s| s.map(|s| (Found { root: s.root, earned: s.earned, value: s.value, mixed: None, lines: s.lines, reused: 0, stamp: Some(stamp) }, s.times))).collect())
     }
 
     /// More lines in the kept tree, all of them beginning with turn `ours` of fighter `me`. Returns how

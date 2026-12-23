@@ -134,10 +134,13 @@ struct Flow {
     uint settled;                               // positions whose answers came
     uint part, tops[ALL_PARTS];                     // the length of a part of the store of lists; where the last list in each ends
     uint root, round;
+    std::vector<float> dear[2];                 // what each of a fighter's turns at the root costs (`gs_flow_dear`); empty: nothing
     uint goal;                                  // no more lines than this, counted as `FlowTold::lines`
-    int first;                                  // the fighter whose first turn is given (`flow_ponder`), -1 none
+    int first;                                  // the fighter whose first turn is given (`flow_ponder`), -1 none, 2: the pair is (`flow_pair`)
     uint first_turn, started;                   // that turn; lines begun with it
     float left, least;                          // lines still to come for each through the root so far; and see `flow_wanted`
+    std::vector<uint> pairs;                    // with `first` 2: the pairs of turns lines may begin with
+    uint floor;                                 // and how many lines each of them is to have
     std::vector<double> odds;                   // how often the other fighter's turns go with it
     std::vector<uint> given;
     std::vector<uint> cuts;                     // the first position of every batch that has come back: the lists of a batch
@@ -244,6 +247,19 @@ PART static inline uint flow_best(const GAct* a, uint len, uint hi, float c_root
     }
     return at;
 #endif
+}
+// the same at a root whose turns have prices: all of them are looked at
+static uint flow_best_dear(const GAct* a, uint len, const std::vector<float>& dear, float c_root, float unseen) {
+    float top = -1e30f;
+    uint at = 0;
+    for (uint k = 0; k < len; k++) {
+        float n = (float)a[k].n, u = (a[k].n > 0 ? a[k].w / n : unseen) - (k < dear.size() ? dear[k] : 0.0f) + c_root * a[k].prior / (1.0f + n);
+        if (u > top) {
+            top = u;
+            at = k;
+        }
+    }
+    return at;
 }
 // (one after the other: that way no bucket is the first one of more positions than another)
 static inline FlowKid* flow_home(const Flow& f, uint node) { return f.table + (size_t)(node & (f.buckets - 1)) * BUCKET; }
@@ -500,6 +516,30 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) 
     fetch_line(f.acts + acts1);
     fetch_line(flow_home(f, node));
 }
+// With `first` 2: the pair of turns the next line begins with, the one with the fewest lines among those that have not got `floor` yet. (Lines on their
+// way count.) One that nobody has been to, or whose position has as many lines waiting as it may, is passed over until the next answers. NONE: none is
+// left for now.
+static uint flow_pair(const Flow& f) {
+    uint at = NONE, fewest = f.floor;
+    for (uint pair : f.pairs) {
+        const FlowKid* k = flow_next(f, f.root, pair);
+        uint n = 0;
+        if (k != NULL) {
+            const GNode& t = f.nodes[k->id - 1];
+            // (there is no use in more lines through a pair that ends the game)
+            if (t.result != 0 || (t.q == N_AWAY && (t.place | t.hi[0]) != 0)) continue;
+            // (its value came first, and its lists are still to come: `flow_settle`)
+            if (t.q != N_AWAY && ((k->acts[0] | k->acts[1]) & 0xffffff) == 0) continue;
+            if (t.q != N_AWAY && t.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(t.n - t.weave))) continue;
+            n = t.q == N_AWAY || t.q == N_READY ? 0 : 1 + t.n;
+        }
+        if (n < fewest) {
+            fewest = n;
+            at = pair;
+        }
+    }
+    return at;
+}
 // a line from the top, when one may start
 PART static bool flow_begin(Flow& f) {
     uint top = f.root, from = 0;
@@ -517,6 +557,13 @@ PART static bool flow_begin(Flow& f) {
     }
     uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[top].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking;
     size_t kept = f.walking - f.walk.size();  // (places for the lines that go down as part of another one)
+    if (f.first == 2) {
+        // (one at a time from the root on, so that each knows which pair the one before it took)
+        for (uint slot : f.walk)
+            if (f.lines[slot].len == 0) return false;
+        if (flow_pair(f) == NONE) return false;
+        many = 1;
+    }
     if (on + many > f.H.most || f.told.lines + on + many > f.goal || f.room.size() < kept + many) many = 1;
     if (on >= f.H.most || f.tired >= 256 || f.room.size() <= kept || f.told.lines + on >= f.goal) return false;
     uint slot = f.room.back();
@@ -619,12 +666,18 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     GAct *a = f.acts + l.acts[0], *b = f.acts + l.acts[1];
     float c_root = f.H.c * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;
     uint i, j;
-    if (f.first >= 0 && node == f.root) {
+    if (f.first == 2 && node == f.root) {
+        uint pair = flow_pair(f);
+        if (pair == NONE) return L_FULL;
+        i = pair >> 16;
+        j = pair & 0xffff;
+    } else if (f.first >= 0 && node == f.root) {
         i = f.first == 0 ? f.first_turn : flow_reply(f, GROUP ? l.many : 1);
         j = f.first == 0 ? flow_reply(f, GROUP ? l.many : 1) : f.first_turn;
     } else {
-        i = flow_best(a, d.len & 0xffff, d.hi[0], c_root, un0);
-        j = flow_best(b, d.len >> 16, d.hi[1], c_root, un1);
+        bool top = node == f.root;
+        i = top && !f.dear[0].empty() ? flow_best_dear(a, d.len & 0xffff, f.dear[0], c_root, un0) : flow_best(a, d.len & 0xffff, d.hi[0], c_root, un0);
+        j = top && !f.dear[1].empty() ? flow_best_dear(b, d.len >> 16, f.dear[1], c_root, un1) : flow_best(b, d.len >> 16, d.hi[1], c_root, un1);
     }
     uint pair = i << 16 | j;
     a += i;

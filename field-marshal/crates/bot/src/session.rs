@@ -240,6 +240,24 @@ pub fn turn_json(tick: i32, t: &RawTurn, e: &victris_engine::Engine) -> Value {
     o
 }
 
+/// The turn a line made by `turn_json` stands for; a part it cannot read is left out.
+pub fn turn_from_json(v: &Value, e: &victris_engine::Engine) -> RawTurn {
+    let dir = |k: &str| v.get(k).and_then(Value::as_str).and_then(|d| DIR_NAMES.iter().position(|n| *n == d)).map_or(DirIn::None, |d| DirIn::Dir(d as u8));
+    let mut t = RawTurn { mv: dir("move"), dash: dir("dash"), ..RawTurn::IDLE };
+    if let Some(a) = v.get("attack") {
+        let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+        if let Some(i) = e.rules.attacks.iter().position(|x| x.name == name) {
+            let at = |k: usize| a.get("target").and_then(|p| p.get(k)).and_then(Value::as_i64).map(|x| x as i32);
+            let target = match (at(0), at(1)) {
+                (Some(x), Some(y)) => TargetIn::Tile([x, y]),
+                _ => TargetIn::Missing,
+            };
+            t.attack = AttackIn::Named { attack: i as u8, target };
+        }
+    }
+    t
+}
+
 /// Paths where two JSON values differ, for the truth check's report.
 fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     if out.len() >= 8 || a == b {
@@ -405,6 +423,19 @@ impl Session {
                 }
                 vec![]
             }
+            Some("played") => {
+                // From the link (see `link`): another brain's turn was played for this tick.
+                // The next observation is read with it, not with ours.
+                let tick = msg.get("tick").and_then(Value::as_i64).unwrap_or(-1) as i32;
+                if let (Some(m), Some(turn)) = (self.cur.as_mut(), msg.get("turn")) {
+                    if let (Some(t), Some((last, _))) = (m.tracker.as_ref(), m.last_turn) {
+                        if last == tick {
+                            m.last_turn = Some((tick, turn_from_json(turn, &t.engine)));
+                        }
+                    }
+                }
+                vec![]
+            }
             Some("detach") => {
                 // The gateway lets this process go (a new release, a new label): finish.
                 self.note("gateway_detach", json!(msg.get("why")));
@@ -437,17 +468,22 @@ impl Session {
             };
             let base = self.cfg.playbooks.pick(&opponent).clone();
             let assigned = self.cfg.strategist.as_mut().and_then(|s| s.assign(&info, &base.name));
-            let playbook = match assigned {
+            let mut playbook = match assigned {
                 Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
                 None => base,
             }
             .on_map(&map);
+            // (the match's own seed is told to both sides, so a drawn turn needs dice the other can't know)
+            if playbook.tree_pv_mix > 0.0 {
+                playbook.tree_pv_wander_seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), &id);
+            }
             let tracker = match Tracker::new(msg) {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;
                     t.heard_shot |= playbook.track_heard_shot;
                     t.unseen_deeds |= playbook.track_unseen;
                     t.healing |= playbook.track_healing;
+                    t.dark = crate::dark::begin(&playbook, &t.engine);
                     Some(t)
                 }
                 Err(e) => {
@@ -604,7 +640,7 @@ impl Session {
             // shows none).
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(tracker, &view, &playbook);
-            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused)));
+            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused, r.mixed.clone())));
             (sync, d, seen)
         }));
         self.early = early;
@@ -675,14 +711,18 @@ impl Session {
             "budget_ms": msg.get("self").and_then(|s| s.get("budget_ms_left")),
             "truth_diff": truth_note,
         });
-        if let Some((fresh, reused)) = root_seen {
+        if let Some((fresh, reused, mixed)) = root_seen.as_ref() {
+            // the turn was drawn (`tree_pv_mix`): what for, and how often the turn sent before comes
+            if let Some(x) = mixed.as_ref().filter(|x| x.shares.len() > 1) {
+                line["mixed"] = json!([(x.gain * 1000.0).round() / 1000.0, (x.shares[0].1 * 100.0).round() / 100.0, x.shares.len()]);
+            }
             line["fresh"] = json!(fresh);
             line["reused"] = json!(reused);
             m.searched += 1;
-            m.fresh_sum += fresh as u64;
-            m.reused_sum += reused as u64;
+            m.fresh_sum += *fresh as u64;
+            m.reused_sum += *reused as u64;
         }
-        self.last_lines = root_seen.map(|r| r.0 as u64);
+        self.last_lines = root_seen.as_ref().map(|r| r.0 as u64);
         if let Some(gpu) = root_seen.and_then(|_| crate::chip::last_move()) {
             line["gpu"] = json!(gpu);
         }

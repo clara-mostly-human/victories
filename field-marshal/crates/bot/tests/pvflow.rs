@@ -10,7 +10,7 @@
 
 use marshal::arena::{play, think_report};
 use marshal::gpuflow::{wait, COUNTS, SILENT, STAND_IN, STORES};
-use marshal::policy::{pv_forget, pv_kept, Playbook, PV_GUESS_STATS};
+use marshal::policy::{pv_forget, pv_kept, Playbook, PV_GUESS_STATS, PV_MIX_STATS};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -108,7 +108,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     assert!(g.mismatches == 0 && counts()[0] > after[0] + 20 && counts()[4] == after[4], "it was not used again after the silence");
 
     // a network that decides every tick out of sight: from the first one on, with all the shots, and while we can't act too
-    let own = Playbook { tree_pv_open: true, tree_pv_carry: true, tree_pv_unseen_lead: true, tree_pv_fog_ticks: 1000, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_lanes: true, tree_pv_unseen_odds: 2, tree_pv_frost_reach: true, tree_pv_whole_list: true, tree_pv_dodge: true, track_unseen: true, tree_pv_flow_out: 1, ..with.clone() };
+    let own = Playbook { tree_pv_open: true, tree_pv_carry: true, tree_pv_unseen_lead: true, tree_pv_fog_ticks: 1000, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_lanes: true, tree_pv_unseen_odds: 2, tree_pv_frost_reach: true, tree_pv_whole_list: true, tree_pv_dodge: true, tree_pv_dodge_into: true, track_unseen: true, tree_pv_flow_out: 1, ..with.clone() };
     for (map, seed) in [("columns-21", 15), ("arena-21", 16)] {
         let before = counts();
         let g = play(&Engine::shipped(map), seed, [&own, &own]);
@@ -168,6 +168,17 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     assert!(g.mismatches == 0 && Playbook::default().tree_pv_flow_lines == 0);
     // (200 a search and 520 a wait without it)
     assert!(did[1] == 200 * did[0] && did[2] > 80 * did[0] && did[2] <= 100 * did[0], "{did:?}");
+
+    // the last choice as a game (`tree_pv_mix`): turns are drawn in sight, by this search, and the engine takes them all; without the setting none is
+    assert_eq!(PV_MIX_STATS[0].load(Relaxed), 0);
+    let mix = Playbook { tree_pv_mix: 0.3, tree_pv_mix_gain: 0.01, tree_pv_mix_lines: 4, ..own };
+    for (map, seed) in [("columns-21", 17), ("pillars-21", 18)] {
+        let before = (counts(), [0, 1].map(|i| PV_MIX_STATS[i].load(Relaxed)));
+        let g = play(&Engine::shipped(map), seed, [&mix, &mix]);
+        let [drawn, other] = [0, 1].map(|i| PV_MIX_STATS[i].load(Relaxed) - before.1[i]);
+        println!("mixed, {map}: {} ticks, {drawn} turns drawn, {other} of them not the most visited one", g.ticks);
+        assert!(g.mismatches == 0 && counts()[4] == before.0[4] && counts()[0] > before.0[0] && drawn > 0, "{map}: no turn was drawn by this search");
+    }
     pv_forget();
     assert_eq!(pv_kept(), (0, 0));
 }

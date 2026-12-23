@@ -112,11 +112,11 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
     told
 }
 
-fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
-    as_the_search_with(map, seeds, since, PvConfig::default().c, false, 0, false)
+fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool, held: bool) {
+    as_the_search_with(map, seeds, since, held, PvConfig::default().c, false, 0, false)
 }
 
-fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bool, odds: u8, dodge: bool) {
+fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, held: bool, c: f32, lanes: bool, odds: u8, dodge: bool) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
@@ -126,6 +126,12 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bo
         // the settings the live bots use, and some they do not
         // (the wider lists, `reach` and `whole`, with the shots into the lanes: the scouts play them together)
         let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, dodge, reach: lanes, whole: lanes, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
+        // some moves ruled out at the root for one fighter, or a price on some of them and on attacks for both (0.06: some 6 hp)
+        let cfg = match (held, g) {
+            (true, 0) => PvConfig { root_gos: [0, 0b1_0010_1001_0110_1001], ..cfg },
+            (true, _) => PvConfig { root_price: [0, 1].map(|x| std::array::from_fn(|go| if go % 3 == x { 0.06 } else { 0.0 })), root_with: [[[-0.04; 17]; 4], [[0.03; 17]; 4]], ..cfg },
+            _ => cfg,
+        };
         for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
         }
@@ -142,40 +148,44 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bo
 
 #[test]
 fn whole_games_as_the_live_search_on_arena() {
-    as_the_live_search("arena-21", [100, 101], false);
+    as_the_live_search("arena-21", [100, 101], false, false);
 }
 #[test]
 fn whole_games_as_the_live_search_on_columns() {
-    as_the_live_search("columns-21", [100, 101], false);
+    as_the_live_search("columns-21", [100, 101], false, false);
 }
 #[test]
 fn whole_games_as_the_live_search_on_pillars() {
-    as_the_live_search("pillars-21", [100, 101], false);
+    as_the_live_search("pillars-21", [100, 101], false, false);
 }
 
 #[test]
 fn whole_games_with_how_long_ago_things_were_seen() {
-    as_the_live_search("columns-21", [102, 103], true);
-    as_the_live_search("pillars-21", [102, 103], true);
+    as_the_live_search("columns-21", [102, 103], true, false);
+    as_the_live_search("pillars-21", [102, 103], true, false);
+}
+#[test]
+fn whole_games_with_the_root_held_to_some_moves() {
+    as_the_live_search("columns-21", [104, 105], false, true);
 }
 #[test]
 fn whole_games_with_a_weaker_pull_of_the_networks_shares() {
-    as_the_search_with("pillars-21", [5, 6], false, 1.0, false, 0, false);
+    as_the_search_with("pillars-21", [5, 6], false, false, 1.0, false, 0, false);
 }
 #[test]
 fn whole_games_with_shots_into_the_lanes_of_a_fighter_out_of_sight() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 0, false);
-    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true, 0, false);
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 0, false);
+    as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 0, false);
 }
 #[test]
 fn whole_games_where_a_shot_in_sight_is_got_out_of_the_way_of() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 0, true);
-    as_the_search_with("pillars-21", [100, 101], true, PvConfig::default().c, true, 0, true);
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 0, true);
+    as_the_search_with("pillars-21", [100, 101], true, false, PvConfig::default().c, true, 0, true);
 }
 #[test]
 fn whole_games_with_those_shots_shared_out_by_their_odds_to_hit() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 1, false);
-    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true, 2, false);
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 1, false);
+    as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 2, false);
 }
 #[test]
 fn one_store_serves_several_maps_and_comes_back_after_a_silence() { several_maps(false) }
@@ -694,4 +704,74 @@ fn a_clearing_that_is_given_up_changes_nothing() {
         adds_up(&tree.0[..nodes], tree.2, at).unwrap();
     }
     assert!(went_on >= if alone() { 10 } else { 3 }, "{went_on} of 10 searches went on");
+}
+
+/// Lines for given pairs of the root's turns (`mixturn`): one line at a time they are the live search's, and with many at once every pair gets as many as it
+/// is to have, hardly one more, and the tree's counts still fit each other.
+#[test]
+fn pairs_of_turns_get_their_lines() {
+    use victris_engine::mixturn::{How, Table};
+    let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
+    let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
+    let how = How { floor: 60, gain: 0.0, ..How::default() };
+    let (mut tables, mut alike, mut drawn) = (0, 0, 0);
+    for (map, seed) in [("columns-21", 1), ("pillars-21", 2), ("arena-21", 3)] {
+        let (e, net) = (Engine::shipped(map), net(map));
+        let cfg = PvConfig { lead_at: 256, reach: true, whole: true, dodge: true, corner: [3; 2], ..PvConfig::default() };
+        let (mut rng, mut s) = (Rng::new(seed), e.new_match(seed as i64));
+        // (the last as the Neural Engine does it: a batch's values come before its lists of turns)
+        let mut by = [(one, false), (many, false), (many, true)].map(|(how, early)| {
+            let mut slow = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 3);
+            slow.early = early;
+            (how, Flow::new(slow, &how))
+        });
+        while s.tick < 90 && s.result.is_none() {
+            let mut live = Search::new(&e, &net, cfg);
+            live.iterate(&s, 600);
+            let lists = live.root();
+            let me = (s.tick % 2) as usize;
+            if let Some(t) = Table::of(&e, &s, &lists, me, &how, &|i, j| live.pair(i, j)).filter(|_| s.tick % 6 < 2) {
+                tables += 1;
+                let asked = t.pairs();
+                let need: u32 = asked.iter().map(|p| how.floor.saturating_sub(live.pair(p.0, p.1).1)).sum();
+                assert_eq!(live.fill_pairs(&s, &asked, how.floor, u32::MAX, None), need, "{map} tick {}", s.tick);
+                assert!(asked.iter().all(|p| live.pair(p.0, p.1).1 >= how.floor));
+                live.adds_up().unwrap();
+                drawn += (t.solve(&how, &|i, j| live.pair(i, j)).unwrap().shares.len() > 1) as u32;
+                for (how_flow, f) in by.iter_mut() {
+                    f.plant(0, &s, &cfg).unwrap();
+                    f.run(600, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: Some(&net) })).unwrap();
+                    // (its lists stand by the shares of the turns, so the same turns have other places)
+                    let root = f.root();
+                    let place = |x: usize, i: usize| root[x].iter().position(|a| a.0 == lists[x][i].0);
+                    let Some(pairs) = asked.iter().map(|p| Some((place(0, p.0)?, place(1, p.1)?))).collect::<Option<Vec<_>>>() else { continue };
+                    let was: Vec<u32> = pairs.iter().map(|p| f.pair(p.0, p.1).1).collect();
+                    let ran = f.fill_pairs(&pairs, how.floor, u32::MAX, None, 2).unwrap();
+                    let now: Vec<u32> = pairs.iter().map(|p| f.pair(p.0, p.1).1).collect();
+                    assert!(now.iter().all(|n| *n >= how.floor), "{map} tick {}: {was:?} {now:?}", s.tick);
+                    let gave: u32 = was.iter().zip(&now).map(|(a, b)| b - a).sum();
+                    assert!(gave >= ran && gave <= ran + pairs.len() as u32, "{map} tick {}: {ran} lines, {gave} came to the pairs", s.tick);
+                    // (a line is counted at the position after the pair one step later, so those on their way together may take the same pair)
+                    assert!(was.iter().zip(&now).all(|(a, b)| *b <= (*a).max(how.floor + how_flow.walkers - 1)), "{map} tick {}: more lines than asked for: {was:?} {now:?}", s.tick);
+                    let (counted, nodes, waiting) = f.told();
+                    assert!(waiting == 0 && counted.bad == 0);
+                    let at = f.root_at();
+                    let tree = f.chip.tree();
+                    adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+                    if how_flow.most == 1 && [0, 1].iter().all(|x| counts(&root[*x]) == counts(&lists[*x])) {
+                        alike += pairs.iter().zip(&asked).all(|(p, q)| {
+                            let (a, b) = (f.pair(p.0, p.1), live.pair(q.0, q.1));
+                            a.1 == b.1 && (a.0 - b.0).abs() < 1e-3
+                        }) as u32;
+                    }
+                    // lines after it are free to begin with any turn again
+                    assert_eq!(f.run(50, None, 1, None).unwrap(), 50);
+                }
+            }
+            let r = live.root();
+            e.step(&mut s, &[0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng)));
+        }
+    }
+    println!("{tables} tables, {alike} filled as the live search fills them, {drawn} with a turn to draw");
+    assert!(tables >= 20 && alike * 2 > tables && drawn > 3);
 }

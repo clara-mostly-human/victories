@@ -4,7 +4,10 @@
 //!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them
 //! WAY: `s330000` the processor, one line after the other, so many new lines a tick; `j2000000` the same with a new tree at the last tick, the judge; `g600000` the GPU as the live bots have it (2 batches out, 2,048 lines waiting);
 //!      `e330000` the Neural Engine with five threads that make its batches (4 batches out, 2,048 waiting, up to 8 lines as one; models in the folder COMPARE_MODELS); `@450` in place of
-//!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept.
+//!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept,
+//!      `f512` positions that a batch waits for.
+//!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
+//!      hundredths (10); `h1` the last of them with the Neural Engine.
 //!      `p`: what the chip does is done on the processor by the chip's own code (any machine). An answer comes when no more lines can go meanwhile, as good as always
 //!      so on a chip; with `l2` when it was asked for a third time.
 //! A line PLACE for each: its number, game, tick, whose knowledge, whether the two see each other, how many ticks the game had. A line SAID for each way: new lines,
@@ -19,6 +22,7 @@ use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::{FState, Since};
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, Lead, Told};
+use victris_gpusearch::many::{pulls, Many};
 use victris_gpusearch::{cores, Tables};
 
 /// Ticks that a tree goes on for: the last one counts.
@@ -55,11 +59,20 @@ fn set(w: &str, c: char, or: u32) -> u32 { w[1..].split_once(c).map_or(or, |(_, 
 enum Side<'a> {
     One(Box<Search<'a>>),
     Flow(Box<Flow<Box<dyn Chip + Send + 'a>>>, usize),
+    Many(Box<Many<Box<dyn Chip + Send + 'a>>>, usize),
 }
 fn side<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize) -> Side<'a> {
     let kind = w.chars().next().expect("a way");
     if kind == 's' || kind == 'j' { return Side::One(Box::new(Search::new(e, net, config(room)))); }
-    let engine = kind == 'e';
+    let many = set(w, 'k', 1) as usize;
+    let apart = pulls(many, set(w, 'a', 10) as f32 / 100.0);
+    let mut trees = (0..many).map(|k| tree(e, net, w, room, kind == 'e' || many > 1 && k + 1 == many && set(w, 'h', 0) > 0, apart[k]));
+    if many > 1 { return Side::Many(Box::new(Many::new(trees.map(|t| t.0).collect())), set(w, 'o', 2) as usize); }
+    let (f, out) = trees.next().expect("a tree");
+    Side::Flow(Box::new(f), out)
+}
+/// A tree on a chip, and its batches out. `engine`: with the Neural Engine.
+fn tree<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize, engine: bool, pull: f32) -> (Flow<Box<dyn Chip + Send + 'a>>, usize) {
     let how = FlowHow { most: set(w, 'w', 2048), known: set(w, 'n', 512) * 1024, ..FlowHow::with_room(room as u32) };
     let size = set(w, 'b', if engine { 256 } else { 1024 }) as usize;
     let out = set(w, 'o', if engine { 4 } else { 2 }) as usize;
@@ -73,10 +86,12 @@ fn side<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize) -> Side<'a> {
     };
     let mut f = Flow::new(chip, &how);
     f.ahead_of(1);
+    f.fewest = set(w, 'f', 0);
     f.under_way(how.most);
     f.together(set(w, 't', if engine { 8 } else { 1 }), 128);
     f.chip.look_up(how.known > 0);
-    Side::Flow(Box::new(f), out)
+    if pull != 1.0 { f.pulling(how.c * pull); }
+    (f, out)
 }
 
 /// What a way did in one tick: lines, lines it had, and `Told` with the batches.
@@ -105,10 +120,19 @@ fn think(side: &mut Side, e: &Engine, before: Option<&State>, s: &State, lines: 
             let told = Told { lines: more(now.lines, was.lines), at_once: more(now.at_once, was.at_once), walks: more(now.walks, was.walks), stopped: more(now.stopped, was.stopped), asked: more(now.asked, was.asked), ahead: more(now.ahead, was.ahead), ..now };
             Did { root: f.root(), value: f.value(), lines: [f.visits() - had, had], told, batches: more(f.batches as u32, batches as u32) }
         }
+        Side::Many(m, out) => {
+            let cfg = config(0);
+            if before.is_some_and(|o| m.advance_to(e, o, s, &cfg)) { m.aim(s, &cfg) } else { m.plant_by(0, s, &cfg, None).unwrap_or_else(|why| panic!("{why:?}")) }
+            let (had, batches) = (m.visits(), m.batches);
+            m.run(lines, until, *out, &Lead { e, cfg: &cfg, root: s, net: None }).unwrap_or_else(|_| panic!("the chip gave no answer"));
+            let deep = m.trees.iter().map(|f| f.told().0.deep).max().unwrap_or(0);
+            Did { root: m.root(), value: m.value(), lines: [m.visits() - had, had], told: Told { deep, ..Told::default() }, batches: (m.batches - batches) as u32 }
+        }
     }
 }
 
 fn main() {
+    victris_gpusearch::rank::fast();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n = |i: usize| a[i].parse::<usize>().expect("a number");
     let e = Engine::shipped(&a[2]);
@@ -168,6 +192,7 @@ fn main() {
                     // (nothing to decide: the tree only goes on)
                     match side {
                         Side::One(q) => if !before.is_some_and(|o| q.advance_to(o, s)) { q.clear(); },
+                        Side::Many(q, _) => { let cfg = config(0); if !before.is_some_and(|o| q.advance_to(&e, o, s, &cfg)) { q.plant_by(0, s, &cfg, None).unwrap_or_else(|why| panic!("{why:?}")) } }
                         Side::Flow(q, _) => { let cfg = config(0); if !before.is_some_and(|o| q.advance_to(&e, o, s, &cfg)) { q.plant(0, s, &cfg).unwrap_or_else(|why| panic!("{why:?}")) } }
                     }
                     before = Some(s);
