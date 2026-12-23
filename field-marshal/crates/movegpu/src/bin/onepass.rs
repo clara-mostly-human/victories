@@ -187,6 +187,12 @@ fn main() {
         hot_test(&m, &real, &args[i + 1], &args[i + 2]);
         return;
     }
+    // --counted TABLE OUT: what the real games say each weapon's wait adds to the table (`Counted`)
+    if let Some(i) = args.iter().position(|a| a == "--counted") {
+        let real = boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird"));
+        counted(&m, &real, &args[i + 1], &args[i + 2]);
+        return;
+    }
     // --views PREFIX: how far ahead the tables PREFIX-nobody, -ours-10 .. and -theirs-10 .. have us, read from either side, against what came
     if let Some(f) = word("--views") {
         views(&m, &boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")), f);
@@ -211,6 +217,8 @@ fn main() {
             let share = match answer { Answer::SeesFor(x) => x, _ => 0.0 };
             // (--with PREFIX: with what the weapons change that wait; a line has [nothing, gun, push, frost] used in this turn)
             let hots = word("--with").map(|f| Hots::read(&m, f));
+            // (--count FILE: with what --counted found)
+            let count = word("--count").map(|f| Counted::read(f));
             let text = std::fs::read_to_string(&args[i + 1]).unwrap();
             let mut out = String::new();
             for line in text.lines() {
@@ -227,7 +235,7 @@ fn main() {
                     if use_ > 0 { w[use_ - 1] = [5, 11, 13][use_ - 1] }
                     w
                 };
-                let rows: Vec<Vec<(i32, i32, bool, f64)>> = (0..if hots.is_some() { 4 } else { 1 }).map(|fired| match (wa, wb) {
+                let rows: Vec<Vec<(i32, i32, bool, f64)>> = (0..if hots.is_some() || count.is_some() { 4 } else { 1 }).map(|fired| match (wa, wb) {
                     (Some(wa), Some(wb)) if a != b && a != u16::MAX && b != u16::MAX => {
                         let b = Board { tiles: [a, b], waits: [wa, wb], ..real[0].clone() };
                         let b = Board { made: [0, 0], ..b };
@@ -241,6 +249,11 @@ fn main() {
                                     x[1] += d[1] * PER_HP;
                                 } }
                             }
+                            if let Some(c) = &count {
+                                let d = c.at(&m, [a, b], [wa, wb], &cool);
+                                x[0] += if x[0] < 0.0 { -d[0] } else { d[0] } * PER_HP;
+                                x[1] += d[1] * PER_HP;
+                            }
                             x
                         };
                         worths(&m, &odds, &b, share, &can, &of).map_or(Vec::new(), |(goes, worth, _)| goes.iter().zip(&worth).map(|(g, x)| {
@@ -250,7 +263,7 @@ fn main() {
                     }
                     _ => Vec::new(),
                 }).collect();
-                out += &if hots.is_some() { serde_json::to_string(&rows) } else { serde_json::to_string(&rows[0]) }.unwrap();
+                out += &if hots.is_some() || count.is_some() { serde_json::to_string(&rows) } else { serde_json::to_string(&rows[0]) }.unwrap();
                 out.push('\n');
             }
             std::fs::write(&args[i + 2], out).unwrap();
@@ -1772,6 +1785,114 @@ fn hot_test(m: &MoveMap, real: &[Board], table: &str, prefix: &str) {
             println!("  {name}, band {from} to {to}, {} positions: a hp of it is worth {}", v.len(), used.iter().enumerate().map(|(i, u)| format!("{} {:.2} (+-{:.2})", ["the table", "our gun", "their gun", "our push", "their push", "our frost", "their frost"][*u], fit[i], error(i))).collect::<Vec<_>>().join(", "));
         }
     }
+}
+
+/// What a weapon that is ready, or waits so long, adds to the table (which has them as they are on average) by the real games: for what
+/// its owner takes, and for what is taken off its owner; by how long the dash of the one it is aimed at still takes and how far it is.
+struct Counted {
+    /// [its owner takes, is taken off its owner], by `slot`
+    of: [Vec<f32>; 2],
+}
+impl Counted {
+    /// (gun: ready, 1 or 2, more; push: ready, 1 to 4, 5 to 8, more; frost: ready, 1 to 4, 5 to 7, more: it is in the air)
+    const TO: [&'static [i32]; 3] = [&[0, 2, 99], &[0, 4, 8, 99], &[0, 4, 7, 99]];
+    const FROM: [usize; 3] = [0, 3, 7];
+    const DASH: [i32; 4] = [0, 6, 9, 99];
+    const FAR: [i32; 4] = [2, 4, 7, 99];
+    const N: usize = 11 * 16;
+    fn slot(k: usize, wait: i32, dash: i32, far: i32) -> usize {
+        let of = |v: &[i32], x: i32| v.iter().position(|t| x <= *t).unwrap();
+        (Self::FROM[k] + of(Self::TO[k], wait)) * 16 + of(&Self::DASH, dash) * 4 + of(&Self::FAR, far)
+    }
+    fn slots(m: &MoveMap, t: [u16; 2], waits: [usize; 2], cool: &[[i32; 3]; 2], owner: usize) -> [usize; 3] {
+        let d = chebyshev(m.tile(t[0]), m.tile(t[1]));
+        [0, 1, 2].map(|k| Self::slot(k, cool[owner][k], m.waits[waits[1 - owner]].dash as i32, d))
+    }
+    /// what it adds to what the first takes, and to what the other takes
+    fn at(&self, m: &MoveMap, t: [u16; 2], waits: [usize; 2], cool: &[[i32; 3]; 2]) -> [f32; 2] {
+        let of = [0, 1].map(|o| Self::slots(m, t, waits, cool, o));
+        [0, 1].map(|o| of[o].iter().map(|s| self.of[0][*s]).sum::<f32>() + of[1 - o].iter().map(|s| self.of[1][*s]).sum::<f32>())
+    }
+    fn read(file: &str) -> Counted {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        Counted { of: ["takes", "taken"].map(|k| serde_json::from_value(v[k].clone()).unwrap()) }
+    }
+}
+
+/// What came in 12 ticks and what the place then is worth, less what the table said: solved for what each weapon's wait adds now less what
+/// it adds then, all at once. Within a dash and a distance the mean over how long a weapon waits is nothing: that is the table's.
+fn counted(m: &MoveMap, real: &[Board], table: &str, to: &str) {
+    let mut now = table_of(m, table);
+    if std::env::args().any(|a| a == "--even") { now = even(m, &now) }
+    let (w, homes, n) = (m.n_waits(), m.homes.len(), m.tiles.len());
+    let of = |t: [u16; 2], x: [usize; 2]| { let (h, by) = m.home_of(t[0]); get(now[((x[0] * w + x[1]) * homes + m.homes.binary_search(&h).unwrap()) * n + m.place(m.image(t[1], by))][0]) as f64 / PER_HP as f64 };
+    let at: std::collections::HashMap<(usize, usize, usize), usize> = real.iter().enumerate().map(|(i, b)| ((b.game, b.when.0, b.when.1), i)).collect();
+    let calm = std::env::args().any(|a| a == "--calm");
+    let who = std::env::args().skip_while(|a| a != "--owner").nth(1);
+    const C: usize = 2 * Counted::N;
+    let rows: Vec<(usize, [usize; 6], [usize; 6], f64, f64)> = real.iter().filter_map(|b| {
+        if b.power != 0 || b.when.0 < 40 || b.tiles[0] == b.tiles[1] || b.hp[0].min(b.hp[1]) < 60.0 || (calm && !b.calm) { return None }
+        if who.as_deref().is_some_and(|x| (x == "songbird") == b.songbird) { return None }
+        let then = b.soon[4]?;
+        let (t, x) = then.at?;
+        let after = &real[*at.get(&(b.game, b.when.0 + b.ticks[4] as usize, b.when.1))?];
+        if after.tiles != t || t[0] == t[1] { return None }
+        let g = 0.98f64.powi(b.ticks[4] as i32);
+        let slots = |b: &Board| { let (p, q) = (Counted::slots(m, b.tiles, b.waits, &b.cool, 0), Counted::slots(m, b.tiles, b.waits, &b.cool, 1)); [p[0], p[1], p[2], q[0] + Counted::N, q[1] + Counted::N, q[2] + Counted::N] };
+        Some((b.game, slots(b), slots(after), g, then.took[0] as f64 + g * of(t, x) - of(b.tiles, b.waits)))
+    }).collect();
+    let (mut a, mut b) = (vec![0f64; C * 2 * C], vec![0f64; C]);
+    let mut seen = vec![0f64; C];
+    for (_, p, q, g, y) in &rows {
+        for i in p {
+            seen[*i] += 1.0;
+            b[*i] += y;
+            for j in p { a[i * 2 * C + j] += 1.0 }
+            for j in q { a[i * 2 * C + j] -= g }
+        }
+    }
+    for i in 0..C { a[i * 2 * C + i] += 1.0; a[i * 2 * C + C + i] = 1.0 }
+    for i in 0..C {
+        let p = (i..C).max_by(|x, y| a[x * 2 * C + i].abs().total_cmp(&a[y * 2 * C + i].abs())).unwrap();
+        if p != i { for j in 0..2 * C { a.swap(i * 2 * C + j, p * 2 * C + j) } }
+        let d = a[i * 2 * C + i];
+        for j in 0..2 * C { a[i * 2 * C + j] /= d }
+        let row = a[i * 2 * C..(i + 1) * 2 * C].to_vec();
+        for q in (0..C).filter(|q| *q != i) {
+            let f = a[q * 2 * C + i];
+            if f != 0.0 { for (x, y) in a[q * 2 * C..(q + 1) * 2 * C].iter_mut().zip(&row) { *x -= f * y } }
+        }
+    }
+    let inverse = |i: usize, j: usize| a[i * 2 * C + C + j];
+    let fit: Vec<f64> = (0..C).map(|i| (0..C).map(|j| inverse(i, j) * b[j]).sum()).collect();
+    // (less the mean over how long it waits; the error by games)
+    let kind = |i: usize| { let (side, i) = (i / Counted::N, i % Counted::N); let c = i / 16; let k = (0..3).rev().find(|k| Counted::FROM[*k] <= c).unwrap(); (side, k, i % 16) };
+    let level = |v: &[f64]| -> Vec<f64> { (0..C).map(|i| { let k = kind(i); let of: Vec<usize> = (0..C).filter(|j| kind(*j) == k).collect(); let s: f64 = of.iter().map(|j| seen[*j]).sum(); v[i] - of.iter().map(|j| seen[*j] * v[*j]).sum::<f64>() / s.max(1.0) }).collect() };
+    let add = level(&fit);
+    let mut by: std::collections::HashMap<usize, Vec<f64>> = Default::default();
+    for (game, p, q, g, y) in &rows {
+        let off = y - p.iter().map(|i| fit[*i]).sum::<f64>() + g * q.iter().map(|i| fit[*i]).sum::<f64>();
+        let u = by.entry(*game).or_insert(vec![0.0; C]);
+        for i in p { u[*i] += off }
+    }
+    let mut err = vec![0f64; C];
+    for u in by.values() {
+        let x: Vec<f64> = (0..C).map(|i| (0..C).map(|j| inverse(i, j) * u[j]).sum()).collect();
+        for (e, x) in err.iter_mut().zip(level(&x)) { *e += x * x }
+    }
+    println!("{} positions of {} games", rows.len(), by.len());
+    for (k, name) in ["gun", "push", "frost"].iter().enumerate() {
+        for side in 0..2 {
+            println!("{name}: what it adds to what {}, by how long it waits: {:?}", ["its owner takes", "is taken off its owner"][side], Counted::TO[k]);
+            for z in 0..16 {
+                let line: Vec<String> = (0..Counted::TO[k].len()).map(|c| { let i = side * Counted::N + (Counted::FROM[k] + c) * 16 + z; format!("{:+.2} (+-{:.2}, {})", add[i], err[i].sqrt(), seen[i]) }).collect();
+                println!("  {} tiles, dash {:>5}: {}", ["1-2", "3-4", "5-7", "8+ "][z % 4], ["ready", "1-6", "7-9", "10-11"][z / 4], line.join("  "));
+            }
+        }
+    }
+    // (a cell seen in too few ticks stays with the table)
+    let keep: Vec<f32> = (0..C).map(|i| if seen[i] < 200.0 { 0.0 } else { add[i] as f32 }).collect();
+    std::fs::write(to, serde_json::to_string(&serde_json::json!({ "waits to": Counted::TO, "dash to": Counted::DASH, "far to": Counted::FAR, "order": "gun's waits, push's, frost's; by each the dash of the other, by each how far", "takes": keep[..Counted::N], "taken": keep[Counted::N..], "error": err.iter().map(|x| x.sqrt() as f32).collect::<Vec<f32>>(), "seen": seen })).unwrap()).unwrap();
 }
 
 fn dashes(m: &MoveMap, table: &[u8], real: &[Board], ready: i32) {
