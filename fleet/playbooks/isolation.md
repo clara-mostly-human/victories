@@ -149,13 +149,17 @@ the lines they had, and spy-master's own lines a move while both play.
 
 ## The open map's own network (`isolation-open.json`)
 
-`isolation.json` with the network that taught itself on the open map (arena-21, generation 50, from blank since Dec 23 13:36Z, each side taught from its own view only)
+`isolation.json` with the network that taught itself on the open map (arena-21, generation 70, from blank since Dec 23 13:36Z, each side taught from its own view only)
 in place of the big network of version 11, and the settings of its lessons on that map: `tree_pv_open`, `tree_pv_unseen_lead`, `tree_pv_fog_ticks` 1000, `tree_pv_unseen_frost`,
 `tree_pv_unseen_lanes`, `tree_pv_frost_reach`, `tree_pv_whole_list`, and `tree_pv_fog_maps` with arena-21 in it (without that line the hand rules decide out of sight there).
 `tree_pv_dodge` is not on there: neither measured nor taught on that map. Shots past corners stay off there (`tree_pv_corner_maps`), as in its lessons.
-Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-a50/`, with the columns and pillars files of `isolation-c220-p200` and
+Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-a70/`, with the columns and pillars files of `isolation-c220-p200` and
 
-- `arena-21.json`: `isolation/scout/arena-21-g050.json` of the shared folder, sha256 `fca073d9f7c42f3b7485c9b182d80bd4461b0c1399910ec57adcb93b3074cedc`.
+- `arena-21.json`: `isolation/scout/arena-21-g070.json` of the shared folder, sha256 `80066c95db0b2f84e698f23663f48387316df770562573763cf4faacf7081940`. The mend of the opponent's
+  ages is already in it (`oneages` gives the same file back). Its lessons since generation 60 are made as on the other two maps (the newest 4,000 games once, the value from the next 20 ticks).
+  800 lines a move, each from its own view: against generation 50 61.2% +-6.8 (200 games), with 10,000 lines 65.6% +-15.9 (16 games);
+  against the network of version 11 62.2% +-6.2 (200 games; on 100 starts that all three played, 70 had 61.5%, 50 57.0% and 60 44.0%).
+- Before it generation 50 (`isolation-c220-p200-a50`): `isolation/scout/arena-21-g050.json`, sha256 `fca073d9f7c42f3b7485c9b182d80bd4461b0c1399910ec57adcb93b3074cedc`.
   Against the network the scouts play there (the big one of version 11, played as the scouts play it), 800 lines a move, each from its own view: 57.5% +-6.6 (200 games,
   hp +1.2 a game). Generation 40 had 45.0% +-8.9, 30 45.5% (100 games each, an older version of the search). Generation 208 on pillars is level with 200 (49.0% +-6.5, 200 games), so 200 stays there
 
