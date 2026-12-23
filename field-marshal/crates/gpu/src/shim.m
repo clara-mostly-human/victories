@@ -295,6 +295,19 @@ void vlast_close(void* p) {
     g = nil;
 }
 
+// What all buffers may take together: 58% of the Mac's memory, 10 GB of 16 (VLAST_MOST_GB: less than that). Buffers for more than there is
+// stay in the GPU's hands even when the program is stopped, and nothing else on that Mac has any memory until it is started again.
+static size_t most_memory(void) {
+    static size_t most = 0;
+    if (!most) {
+        size_t limit = (size_t)([NSProcessInfo processInfo].physicalMemory * 0.58);
+        const char* less = getenv("VLAST_MOST_GB");
+        const double gb = less ? atof(less) : 0;
+        most = gb > 0 && gb * 1e9 < limit ? (size_t)(gb * 1e9) : limit;
+    }
+    return most;
+}
+
 void* vlast_buf(void* p, int slot, int which, size_t bytes) {
     __unsafe_unretained VLast* g = (__bridge __unsafe_unretained VLast*)p;
     if (slot < 0 || slot >= NSLOTS || which < 0 || which >= NBUF2) return NULL;
@@ -305,6 +318,12 @@ void* vlast_buf(void* p, int slot, int which, size_t bytes) {
     if (!b || b.length < bytes) {
         size_t cap = b ? b.length : 0;
         size_t want = cap * 2 > bytes ? cap * 2 : bytes;
+        const size_t there = g.dev.currentAllocatedSize, most = most_memory();
+        if (there + want > most) want = bytes;
+        if (there + want > most) {
+            fprintf(stderr, "buffer %d: %.2f GB more on top of %.2f GB is over the limit of %.2f GB for this Mac: give the solver less room\n", which, want * 1e-9, there * 1e-9, most * 1e-9);
+            return NULL;
+        }
         id<MTLBuffer> nb;
         @autoreleasepool { nb = [g.dev newBufferWithLength:want options:MTLResourceStorageModeShared]; }
         if (!nb) return NULL;
