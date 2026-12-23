@@ -254,7 +254,52 @@ pub fn audit_moves(k: &Desk, sh: &Shelves, s: &State, x: usize, r: u32, most: f6
     Some((v, out))
 }
 R
+cat >> target/audit/solver.rs <<'R'
+/// What it costs to know of each move what it gives up at least with any attack against the best mix that punishes it most:
+/// seconds for the worth, for the numbers of `--values`, for the bare moves, for all turns of the moves whose bare turn
+/// loses more than `kept`. And the three numbers of each move (-1: can't be made; 1000: the time ran out).
+pub fn audit_price(k: &Desk, sh: &Shelves, s: &State, x: usize, r: u32, kept: f64, budget: f64) -> Option<(f64, [f64; 4], Vec<[f64; 3]>)> {
+    let last = Some(Last { rules: &k.rules, games: &sh.games });
+    let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
+    let mut c = Ctx { e: k.e, win: &k.win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 50_000_000, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r };
+    let v = value(&mut c, s, r);
+    if c.stop {
+        return None;
+    }
+    let t1 = c.t0.elapsed().as_secs_f64();
+    let said = by_move(&mut c, s, r, v, 12.0, true)[0];
+    let t2 = c.t0.elapsed().as_secs_f64();
+    let mut l = Vec::new();
+    turns(c.e, s, x, r, &mut l);
+    let mut out: Vec<[f64; 3]> = said.iter().map(|g| match g { Gives::Turn(g, _) => [*g, 1000.0, 1000.0], Gives::More(g) => [*g, 1000.0, 1000.0], _ => [-1.0; 3] }).collect();
+    let bare = |m: usize| match m { 0 => RawTurn::IDLE, 1..=8 => RawTurn::step(m as u8 - 1), _ => RawTurn::dash(m as u8 - 9) };
+    for m in 0..17 {
+        // (what the numbers rule out is out)
+        if out[m][0] < 0.0 || out[m][0] > kept {
+            continue;
+        }
+        let Some(g) = gives_up(&mut c, s, r, bare(m), v) else { break };
+        (out[m][1], out[m][2]) = (g, g);
+    }
+    let t3 = c.t0.elapsed().as_secs_f64();
+    for m in 0..17 {
+        if out[m][1] >= 1000.0 || out[m][1] <= kept {
+            continue;
+        }
+        for t in l.iter().filter(|t| slot(t) == m) {
+            let Some(g) = gives_up(&mut c, s, r, *t, v) else { out[m][2] = 1000.0; break };
+            out[m][2] = out[m][2].min(g);
+            if g <= kept {
+                break;
+            }
+        }
+    }
+    let t4 = c.t0.elapsed().as_secs_f64();
+    Some((v, [t1, t2 - t1, t3 - t2, t4 - t3], out))
+}
+R
 else
+    echo 'pub fn audit_price(_: &Desk, _: &Shelves, _: &State, _: usize, _: u32, _: f64, _: f64) -> Option<(f64, [f64; 4], Vec<[f64; 3]>)> { None }' >> target/audit/solver.rs
     echo 'pub fn audit_moves(_: &Desk, _: &Shelves, _: &State, _: usize, _: u32, _: f64, _: f64, _: f64) -> Option<(f64, Vec<(usize, f64, RawTurn, f64, f64)>)> { None }' >> target/audit/solver.rs
 fi
 if [ -n "$MINE" ]; then

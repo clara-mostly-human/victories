@@ -47,6 +47,11 @@
 //!   audit moves --list FILES.txt --r 4 [--state FILE.jsonl] [--kept 0.5]
 //!       what each move gives up as `grow3 --values` says it, and against the best answer that punishes it most;
 //!       --kept 0.5: only the moves that give up no more than that
+//!   audit price --list FILES.txt --r 4 [--kept 0.5]
+//!       seconds for the worth, the numbers of `--values`, and what each move gives up at least with any attack
+//!   audit known --list FILES.txt --r 3 --state FILE.jsonl --n LINES
+//!       what the lookup says for sure (`marshal::laidon::known`): moves that are out, safe turns, the least and the
+//!       most a position is worth, each against exact answers for the very position
 //!   audit leaves --list FILES.txt --r 1 --n THREADS --threads THREADS [--near 8]
 //!       where a move can end and its shot leave from, for every two tiles of the first position's map
 //!   audit bounds --list FILES.txt --r 2 --threads 1
@@ -1262,6 +1267,79 @@ fn main() {
                                 } else {
                                     count(&format!("{d} ticks: its turns hold the worth against every reply"), 1);
                                 }
+                            }
+                        }
+                    }
+                    "price" => {
+                        // what it costs to know what each move gives up at least, and how many more moves that rules out
+                        for x in 0..2 {
+                            let Some((v, secs, all)) = solver::audit_price(&desk, &solver::audit_shelves(18), &q.s, x, r, num("--kept", 0.5), budget) else {
+                                count("too big", 1);
+                                continue;
+                            };
+                            println!("{}", serde_json::json!({ "at": q.at, "map": e.map.name, "x": x, "r": r, "worth": v, "secs": secs, "moves": all, "shots": q.s.n_projectiles }));
+                        }
+                    }
+                    "known" => {
+                        // what `marshal::laidon::known` says for sure (the lines of --state have it: `known`, a list of
+                        // x, r, `out` [move, hp at least], `mix` [turn, odds], `at_most`, `worth` [least, most]), against
+                        // the solver's own answer to the very position and against every reply
+                        let text = opt("--state").map(|f| std::fs::read_to_string(f).unwrap()).expect("--state FILE.jsonl");
+                        let line: serde_json::Value = serde_json::from_str(text.lines().nth(j % text.lines().count()).unwrap()).unwrap();
+                        for k in line["known"].as_array().unwrap() {
+                            let (x, d) = (k["x"].as_u64().unwrap() as usize, k["r"].as_u64().unwrap() as u32);
+                            let list = |n: &str| -> Vec<(u32, f64)> { k[n].as_array().map_or(Vec::new(), |l| l.iter().map(|m| (m[0].as_u64().unwrap() as u32, m[1].as_f64().unwrap())).collect()) };
+                            let (outs, mix) = (list("out"), list("mix"));
+                            let Some((v, all)) = solver::audit_moves(&desk, &solver::audit_shelves(18), &q.s, x, d, 1000.0, 1000.0, budget) else {
+                                count("too big", 1);
+                                continue;
+                            };
+                            let mut wrong = |what: &str, more: String| {
+                                count(&format!("{d} ticks: {what} WRONG"), 1);
+                                println!("DIFF known {what} r{d} {} {} fighter {} (worth {v:.3}): {more}\n  {}", line["g"], e.map.name, x + 1, describe(e, &q.s));
+                            };
+                            for (i, n) in ["least", "most"].iter().enumerate() {
+                                if let Some(w) = k["worth"][i].as_f64() {
+                                    count(&format!("{d} ticks: the {n} it is worth"), 1);
+                                    if (w - v) * if i == 0 { 1.0 } else { -1.0 } > 0.02 {
+                                        wrong(n, format!("said {w:.3}"));
+                                    }
+                                }
+                            }
+                            for (m, hp) in &outs {
+                                count(&format!("{d} ticks: moves out"), 1);
+                                match all.iter().find(|a| a.0 == *m as usize) {
+                                    None => count(&format!("{d} ticks: moves out that can't be made"), 1),
+                                    Some(a) if a.4 < hp - 0.02 => wrong("out", format!("{} said to give up {hp:.3}, really {:.3}", show(e, &a.2), a.4)),
+                                    _ => (),
+                                }
+                            }
+                            if mix.is_empty() {
+                                continue;
+                            }
+                            let (sum, most) = (mix.iter().map(|m| m.1).sum::<f64>(), k["at_most"].as_f64().unwrap());
+                            let (t, sign, mut worst) = (std::time::Instant::now(), if x == 0 { 1.0 } else { -1.0 }, (f64::INFINITY, RawTurn::IDLE));
+                            for o in p.turns(&q.s, 1 - x, d) {
+                                if t.elapsed().as_secs_f64() > budget {
+                                    worst.0 = f64::NAN;
+                                    break;
+                                }
+                                let got: f64 = mix.iter().map(|(m, w)| {
+                                    let m = RawTurn::unpack(*m);
+                                    let st = if x == 0 { p.step(&q.s, m, o) } else { p.step(&q.s, o, m) };
+                                    w / sum * (sign * (lead(&st) - lead(&q.s)) as f64 + if st.result.is_some() || d == 1 { 0.0 } else { solver::audit_value(&desk, &shelves, &st, x, d - 1).0 })
+                                }).sum();
+                                if got < worst.0 {
+                                    worst = (got, o);
+                                }
+                            }
+                            if worst.0.is_nan() {
+                                count(&format!("{d} ticks: too many replies"), 1);
+                                continue;
+                            }
+                            count(&format!("{d} ticks: safe turns, said to give up {}", if most <= 0.5 { "to 0.5" } else { "over 0.5" }), 1);
+                            if worst.0 < v - most - 0.05 {
+                                wrong(if most <= 0.5 { "safe" } else { "safe over 0.5" }, format!("turns said to give up {most:.3}, they give up {:.3} against {}", v - worst.0, show(e, &worst.1)));
                             }
                         }
                     }
