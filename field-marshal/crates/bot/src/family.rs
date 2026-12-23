@@ -221,6 +221,14 @@ impl FamilyBook {
         self.relatives(e, s, x, d, itself).map(|l| l.first().map(|r| r.0))
     }
 
+    /// The positions of the relatives of `s` that say the least (0) or the most (1) `x` gets over `d` ticks, and that worth, the
+    /// tightest first. Also the solved position that is just like this one.
+    pub fn states(&self, e: &Engine, s: &State, x: usize, d: u32) -> [Vec<(f32, State)>; 2] {
+        self.look_again();
+        let win = window(e);
+        self.relatives(e, s, x, d, true).map(|l| l.iter().take(TRIES).filter_map(|(v, _, m)| Some((*v, win.with(s, x, d, m)?))).collect())
+    }
+
     /// The relative whose turns to play for `x` in `s`: over the most ticks that `book` looks for, of those the one that makes sure of
     /// the most.
     pub fn find(&self, e: &Engine, s: &State, x: usize, book: &Book) -> Option<Relative> {

@@ -23,6 +23,7 @@ use crate::flight::{flown, Rays};
 use std::sync::Mutex;
 use victris_engine::geom::{chebyshev, DIR_VEC, P};
 use victris_engine::map::{MapData, PadKind};
+use victris_engine::rules::AttackKind;
 use victris_engine::state::{FState, Projectile, NO_BUFF};
 use victris_engine::step::zone_radius_at;
 use victris_engine::turn::{DirIn, RawTurn};
@@ -53,6 +54,29 @@ pub fn costs(e: &Engine, s: &State, x: usize, ticks: u32) -> [i32; 17] {
         return [0; 17];
     }
     Air::new(e, s, ticks).costs(x)
+}
+
+/// The least and the most hp that the other's shots in the air alone can take from fighter `x` after each of its moves (`slot`),
+/// wherever it goes then, whatever the other does. None: they can kill it.
+pub fn bounds(e: &Engine, s: &State, x: usize, ticks: u32) -> Option<([i32; 17], [i32; 17])> {
+    if s.projectiles().iter().all(|p| p.owner as usize == x) {
+        return Some(([0; 17], [0; 17]));
+    }
+    let mut air = Air::empty(e, s, ticks);
+    // (no frost, zone or pads: only the shots)
+    air.outside = vec![None; ticks as usize];
+    for p in s.projectiles() {
+        air.fire(p, 0);
+    }
+    let most = air.most(x);
+    let (me, other) = (&s.fighters[x], &s.fighters[1 - x]);
+    if most.iter().max() >= Some(&me.hp) {
+        return None;
+    }
+    // (a push can take it out of a shot's way)
+    let pushes = e.rules.attacks.iter().zip(&other.cd_attack).any(|(a, cd)| a.is_burst() && *cd < ticks as i32) && chebyshev(me.pos, other.pos) <= 2 * FAR;
+    let far = [-2 * EDGE, -2 * EDGE];
+    Some((if pushes { [0; 17] } else { air.costs_of(x, &Feet::of(s, x), far, 0, 0) }, most))
 }
 
 /// The same with frost in the air counted too, what it takes and how it slows: for an answer solved with neither.
@@ -340,6 +364,40 @@ impl<'a> Air<'a> {
                 }
             }
         }
+    }
+
+    /// The most the shots can take from fighter `x` after each move: every shot that comes over a tile it can be on by then.
+    fn most(&self, x: usize) -> [i32; 17] {
+        let (r, me, other) = (&self.e.rules, &self.s.fighters[x], &self.s.fighters[1 - x]);
+        let push = r.attacks.iter().zip(&other.cd_attack).find_map(|(a, cd)| match a.kind {
+            AttackKind::Burst { push } => Some((push, *cd)),
+            _ => None,
+        });
+        // how far it can be from where the first move took it, `k` ticks later
+        let gone = |k: i32, dashed: bool| {
+            let steps = (k + (r.move_cooldown - 2).max(0)) / (r.move_cooldown - 1).max(1);
+            let dash = if !dashed && k > 0 && me.cd_dash <= k { r.dash_distance } else { 0 };
+            steps + dash + push.filter(|p| p.1 <= k).map_or(0, |p| p.0)
+        };
+        let power = r.pickups.as_ref().and_then(|p| p.power).map_or((1, 1), |p| (p.mul_num as i64, p.mul_den as i64));
+        std::array::from_fn(|m| {
+            let (dir, far) = if m == 0 { ([0, 0], 0) } else { (DIR_VEC[(m - 1) % 8], if m < 9 { 1 } else { r.dash_distance }) };
+            let tile = |i: i32| [me.pos[0] + dir[0] * i, me.pos[1] + dir[1] * i];
+            // (a dash can end early, a step fail only where the other can stand by then or at a wall)
+            let free = m > 0 && m < 9 && !self.e.map.step_blocked(me.pos, m as u8 - 1) && chebyshev(other.pos, tile(1)) > 1 + r.dash_distance;
+            let from = if free { 1 } else { 0 };
+            let hits = |h: &Harm, k: usize| {
+                let go = gone(k as i32, m > 8);
+                (from..=far).any(|i| {
+                    let c = tile(i);
+                    (c[1] - go..=c[1] + go).any(|y| (0..32).contains(&y) && (c[0] - go..=c[0] + go).any(|x| (0..32).contains(&x) && h.by_tick[k].has([x, y])))
+                })
+            };
+            let of = |h: &Harm| (0..self.ticks).filter(|k| hits(h, *k)).map(|k| h.takes[k]).max().unwrap_or(0);
+            // (as if the other had its power-up, where there is one)
+            let all: i64 = self.harms.iter().filter(|h| h.shot && h.of == x).map(|h| of(h) as i64).sum();
+            (all * power.0 + power.1 - 1).div_euclid(power.1) as i32
+        })
     }
 
     /// What each of fighter `x`'s 17 moves costs it in hp because of the other's shots in the air (`slot`).
