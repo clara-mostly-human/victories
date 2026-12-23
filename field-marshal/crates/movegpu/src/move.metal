@@ -222,7 +222,42 @@ kernel void mix_groups(device uint* opens [[buffer(11)]], device Groups* groups 
 // Both sides mix: the simplex on the small table of the game, then what both mixes are sure of against every answer (after
 // `by_lane` in crates/gpu/games, branch claude/many-games).
 template <uint NA_MOST, uint NB_MOST>
-static inline float2 play(thread const WORTH* a, uint m, uint n, WIDE low, WIDE top) {
+static inline float2 play(thread WORTH* a, uint m, uint n, WIDE low, WIDE top) {
+    // first what nobody needs is left out: goes that give no more anywhere than the surest one is sure of
+    for (uint again = 0; again < 2; again++) {
+        WORTH sure = -32767, most[NA_MOST], ceiling = 32767, least[NB_MOST], top_of[NB_MOST];
+        for (uint j = 0; j < n; j++) {
+            least[j] = 32767;
+            top_of[j] = -32767;
+        }
+        for (uint i = 0; i < m; i++) {
+            WORTH lo = 32767, hi = -32767;
+            for (uint j = 0; j < n; j++) {
+                const WORTH v = a[i * NB_MOST + j];
+                lo = min(lo, v);
+                hi = max(hi, v);
+                least[j] = min(least[j], v);
+                top_of[j] = max(top_of[j], v);
+            }
+            most[i] = hi;
+            sure = max(sure, lo);
+        }
+        for (uint j = 0; j < n; j++) ceiling = min(ceiling, top_of[j]);
+        uchar cols[NB_MOST];
+        uint n2 = 0, m2 = 0;
+        for (uint j = 0; j < n; j++) {
+            if (least[j] < ceiling) cols[n2++] = j;
+        }
+        for (uint i = 0; i < m; i++) {
+            if (most[i] <= sure) continue;
+            for (uint j = 0; j < n2; j++) a[m2 * NB_MOST + j] = a[i * NB_MOST + cols[j]];
+            m2++;
+        }
+        const bool same = m2 == m && n2 == n;
+        m = m2;
+        n = n2;
+        if (same) break;
+    }
     constexpr float NUDGE = 1e-5f;
     const uint w = NB_MOST + 1;
     float t[(NA_MOST + 1) * (NB_MOST + 1)];
