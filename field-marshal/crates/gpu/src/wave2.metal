@@ -165,7 +165,7 @@ kernel void wave_base(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     nodes[n].base = base;
 }
 // What is known of its kin, put to use.
-inline void kin_lift(uint id, int d, device const WvState* states, device const WvNode* nodes, device float2* bounds, device float2* ests, device Chance* fields, device const WvHead& h) {
+inline void kin_lift(thread const Ctx& c, uint id, int d, device const WvState* states, device const WvNode* nodes, device float2* bounds, device float2* ests, device Chance* fields, device const WvHead& h) {
     device const WvNode& q = nodes[id];
     float2 v = bounds[id], is = ests[id];
     const float least = 0.05f * wv_eps(h, d);
@@ -205,7 +205,7 @@ inline void kin_lift(uint id, int d, device const WvState* states, device const 
         device Chance* on = fl_side(fields, h, id, z);
         if ((on[FLAGS] & 1) != 0) continue;
         device const WvState& s = states[id];
-        const bool more = (from[FLAGS] & 2) != 0 && (on[FLAGS] & 2) == 0 && s.f[z == 0 ? 1 - s.x : s.x].power != -32768;
+        const bool more = (from[FLAGS] & 2) != 0 && (on[FLAGS] & 2) == 0 && gets_power(c, s, z == 0 ? 1 - s.x : s.x, d);
         const int mine = states[id].pic, its = states[by[z]].pic, a = q.kin_pic, b = nodes[by[z]].kin_pic;
         for (int k = 0; k < d; k++) {
             for (int t = 0; t < FW * FW; t++) {
@@ -243,7 +243,7 @@ inline float veil_cost(thread const Ctx& c, thread const Win& W, device const Wv
     slowed = 0;
     const int2 me = int2(s.f[i].px, s.f[i].py);
     device const Chance* on = fl_side(fields, h, plan, z);
-    const bool more = (on[FLAGS] & 2) != 0 && s.f[1 - i].power != -32768;
+    const bool more = (on[FLAGS] & 2) != 0 && gets_power(c, s, 1 - i, d);
     float is = 0;
     for (int j = 0; j < s.n_proj; j++) {
         device const WvP& p = s.p[j];
@@ -387,7 +387,7 @@ inline void veil_lift(thread const Ctx& c, thread const Win& W, uint id, int d, 
             // (and the plan, as this one's picture has it)
             device const Chance* from = fl_side(fields, h, plan, z);
             device Chance* on = fl_side(fields, h, id, z);
-            const bool stronger = (from[FLAGS] & 2) != 0 && (on[FLAGS] & 2) == 0 && s.f[z == 0 ? 1 - s.x : s.x].power != -32768;
+            const bool stronger = (from[FLAGS] & 2) != 0 && (on[FLAGS] & 2) == 0 && gets_power(c, s, z == 0 ? 1 - s.x : s.x, d);
             // (made slower it can be anywhere that it could have got to, or where it is pushed from there)
             const int late = (int)ceil(min(slowed, 1.0f) * TWICE), push = (q.veil & 32) != 0 && W.w->burst_at >= 0 ? c.R->atk_push[W.w->burst_at] : 0;
             int far = 0;
@@ -421,9 +421,10 @@ kernel void wave_veil(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
     const uint id = asked[r * h.lmax + tid];
     device WvNode& q = nodes[id];
-    if (q.kin != NONE) kin_lift(id, (int)r, states, nodes, bounds, ests, fields, h);
-    if (q.base == NONE) return;
+    if (q.kin == NONE && q.base == NONE) return;
     WV_CTX(c, W, states[id].world)
+    if (q.kin != NONE) kin_lift(c, id, (int)r, states, nodes, bounds, ests, fields, h);
+    if (q.base == NONE) return;
     const float2 had = bounds[id], hoped = ests[id];
     veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
     if (q.opened != 0) return;
@@ -464,9 +465,10 @@ kernel void wave_lift(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                       device const uint* asked [[buffer(16)]], device float2* ests [[buffer(18)]], device Chance* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
     if (tid >= wv_n(h.l[r].asked, h.lmax)) return;
     const uint id = asked[r * h.lmax + tid];
-    if (nodes[id].kin != NONE) kin_lift(id, (int)r, states, nodes, bounds, ests, fields, h);
-    if (nodes[id].base == NONE) return;
+    if (nodes[id].kin == NONE && nodes[id].base == NONE) return;
     WV_CTX(c, W, states[id].world)
+    if (nodes[id].kin != NONE) kin_lift(c, id, (int)r, states, nodes, bounds, ests, fields, h);
+    if (nodes[id].base == NONE) return;
     veil_lift(c, W, id, (int)r, states, nodes, bounds, ests, fields, h);
 }
 

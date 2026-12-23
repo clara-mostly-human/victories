@@ -83,7 +83,7 @@ inline int wv_chance(WvCell o, int z, int k, int d, int2 v, device Chance* field
     if (o.child >= LATER) return TWICE;
     const int t = fl_tile(turned((int)(o.where >> 16) & 7, v.x, v.y));
     device const Chance* on = fl_side(fields, h, o.child, z);
-    const bool more = (on[FLAGS] & 2) != 0 && ((o.where >> (23 - z)) & 1) != 0;
+    const bool more = (on[FLAGS] & 2) != 0 && ((o.moved >> (17 - z)) & 1) != 0;
     on += (k - 1) * FT;
     // (so far off it is only if it can come there at all: in one tick it can not)
     if (t < 0) return d > 1 && max(abs(v.x), abs(v.y)) <= on[FFAR] ? TWICE : 0;
@@ -107,8 +107,8 @@ inline int wv_far(WvCell o, int z, int k, int d, device Chance* fields, device c
 inline void fl_first(thread const Ctx& c, thread const WLook& l, device Chance* fields, device const WvHead& h, uint n, int z, int i, int d, int pic) {
     device Chance* to = fl_side(fields, h, n, z);
     for (int k = 0; k < d * FT / 2; k++) ((device uint*)to)[k] = 0;
-    thread const WSide& me = l.s[z];
-    thread const WSide& it = l.s[1 - z];
+    thread const WSide& me = l.s[i];
+    thread const WSide& it = l.s[1 - i];
     const int px = c.s.f[i].px, py = c.s.f[i].py, ready = it.can_burst ? it.burst : 99;
     const int far = c.win->w->burst_at < 0 ? 0 : c.R->atk_push[c.win->w->burst_at];
     for (int t = 1; t <= d; t++, to += FT) {

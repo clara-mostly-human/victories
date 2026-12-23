@@ -609,6 +609,37 @@ inline bool may_power(thread const Ctx& c, int i, int t, int dash, int push) {
     return false;
 }
 
+// Can it have power in one of the next `d` ticks: has it, or is a pad where it can come to? (A key says nothing of that where its shots can not
+// hit; but one that is in the air already is not in the key of the position without it, or is not there yet.)
+inline bool gets_power(thread const Ctx& c, int2 at, int step, int dash, int push, int d, uint pads, thread const int* wait) {
+    int far = step >= d ? 0 : 1 + (d - 1 - step) / imax_(c.R->move_cooldown, 1);
+    if (dash < d) far += c.R->dash_distance;
+    if (c.win->w->burst_at >= 0 && push < d) far += c.R->atk_push[c.win->w->burst_at];
+    for (int k = 0; k < c.R->n_pads; k++) {
+        if (c.R->pad_kind[k] == 0 || !((pads >> k & 1) != 0 || wait[k] < d)) continue;
+        if (cheb(c.R->pad_x[k], c.R->pad_y[k], at.x, at.y) <= far) return true;
+    }
+    return false;
+}
+inline bool gets_power(thread const Ctx& c, int i, int d) {
+    thread const GFighter& f = c.s.f[i];
+    if (f.power_until != NO_BUFF) return true;
+    uint pads = 0;
+    int wait[NPADS];
+    for (int k = 0; k < NPADS; k++) {
+        pads |= (uint)(c.s.pad_avail[k] != 0) << k;
+        wait[k] = c.s.pad_respawn[k] - c.s.tick;
+    }
+    return gets_power(c, int2(f.px, f.py), f.cd_move, f.cd_dash, c.s.f[1 - i].cd_attack[imax_(c.win->w->burst_at, 0)], d, pads, wait);
+}
+inline bool gets_power(thread const Ctx& c, device const WvState& s, int i, int d) {
+    device const WvF& f = s.f[i];
+    if (f.power != -32768) return true;
+    int wait[NPADS];
+    for (int k = 0; k < NPADS; k++) wait[k] = s.respawn[k] - s.tick;
+    return gets_power(c, int2(f.px, f.py), f.step, f.dash, s.f[1 - i].cd[imax_(c.win->w->burst_at, 0)], d, s.pads, wait);
+}
+
 // ---- the cells: a tick is played, and the position it leads to looked up
 // Is there anything in the air: shots, and (`h.veils`) frost?
 inline bool wv_air(int shots, int areas, device const WvHead& h) { return shots != 0 || (areas != 0 && (h.veils & 32) != 0); }
@@ -690,7 +721,7 @@ kernel void wave_play(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     for (int z = 0; z < 2; z++) {
         if (c.s.f[z == 0 ? x : 1 - x].hp <= hit + slam + (known ? c.loss[z] : 60)) o.where |= 1u << (26 + z);
         if (!known || (c.heal[z] > 0 && c.s.f[z == 0 ? x : 1 - x].hp + W.w->heal * c.heal[z] > c.R->max_hp)) o.moved |= 1u << (18 + z);
-        if (fine && o.child == NONE && may_power(c, z == 0 ? x : 1 - x, (int)r, 0, 0)) o.moved |= 1u << (16 + z);
+        if (fine && (o.child == NONE ? may_power(c, z == 0 ? x : 1 - x, (int)r, 0, 0) : gets_power(c, z == 0 ? x : 1 - x, (int)r - 1))) o.moved |= 1u << (16 + z);
     }
     if (c.flags != 0) {
         atomic_fetch_add_explicit(&h.bad, 1, memory_order_relaxed);

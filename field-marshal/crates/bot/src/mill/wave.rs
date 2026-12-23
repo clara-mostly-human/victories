@@ -60,7 +60,7 @@ pub struct By<'a> {
     /// (and how likely its plan and the other's are on each tile: `one_tick_chances`)
     pub last: &'a dyn Fn(usize, &State) -> (f64, [[u16; 121]; 2]),
     /// a side's turns with so many ticks to go, and a number for the list
-    pub turns: &'a dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn>,
+    pub turns: &'a (dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn> + Sync),
     pub key: &'a dyn Fn(usize, &State, usize, u32) -> u128,
     /// follows every position with the engine and the store's own fingerprint too
     pub check: bool,
@@ -249,6 +249,26 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
         let w = world(gpu, &mut wins, g.e, g.win).ok_or("a world the GPU does not hold")?;
         let s = WvState::of(g.e, &g.s, w, g.x).ok_or("a position the GPU does not hold")?;
         there.push((s, g.win.key(&g.s, g.x, depth).0));
+    }
+    // (WAVE_FULL=1, with 2 ticks to go: every pair of turns played by the engine, and what its last tick is worth to the CPU)
+    if depth == 2 && std::env::var("WAVE_FULL").is_ok() {
+        for (i, g) in all.iter().enumerate() {
+            let l = [g.x, 1 - g.x].map(|seat| (by.turns)(i, &g.s, seat, 2));
+            for t in &l[1] {
+                let mut v: Vec<(f64, RawTurn)> = l[0]
+                    .iter()
+                    .map(|m| {
+                        let mut st = g.s;
+                        let mut two = [RawTurn::IDLE; 2];
+                        (two[g.x], two[1 - g.x]) = (*m, *t);
+                        g.e.step(&mut st, &two);
+                        ((by.last)(i, &st).0 + (lead(&st, g.x) - lead(&g.s, g.x)) as f64, *m)
+                    })
+                    .collect();
+                v.sort_by(|a, b| b.0.total_cmp(&a.0));
+                eprintln!("FULL against {t:?}: {} turns, the best {:?}", v.len(), &v[..v.len().min(4)]);
+            }
+        }
     }
     gpu.wave_open(room, &there, depth, eps, tries);
     let mut lists = Lists::default();
@@ -484,7 +504,7 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
             for l in (2..=depth).rev().flat_map(|r| gpu.wave_worked(r, 3)) {
                 eprintln!("  {l}");
             }
-            if went.waves % 10 == 0 || idle == 4 {
+            if went.waves % 10 == 0 || idle == 4 || std::env::var("WAVE_ID").is_ok() {
                 eprintln!("{:?}\n{}", all[0].s, gpu.wave_node(0));
                 eprintln!("table\n{}", gpu.wave_table(std::env::var("WAVE_ID").map_or(0, |v| v.parse().unwrap())));
             }
@@ -562,8 +582,8 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
 
 /// The turns of a side as the GPU has them, those that aim no shot first (and for each body that can shoot what all its shots have in
 /// common), and how many those are.
-fn list_of(by: &By, g: &Given, i: usize, s: &State, seat: usize, r: u32) -> Option<(Vec<u32>, usize)> {
-    let l: Option<Vec<u32>> = (by.turns)(i, s, seat, r).iter().map(|t| code(g.e, t)).collect();
+fn list_of(turns: &(dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn> + Sync), e: &Engine, i: usize, s: &State, seat: usize, r: u32) -> Option<(Vec<u32>, usize)> {
+    let l: Option<Vec<u32>> = turns(i, s, seat, r).iter().map(|t| code(e, t)).collect();
     let (shots, mut plain): (Vec<u32>, Vec<u32>) = l?.into_iter().partition(|t| is_shot(*t));
     let mut bodies: Vec<u32> = shots.iter().map(|t| unaimed(*t)).collect();
     bodies.sort_unstable();
@@ -596,6 +616,8 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let rounds = [rounds[0], rounds[1]];
     // (WAVE_AT_ONCE: waves in a commit, at the most)
     let at_once: u32 = std::env::var("WAVE_AT_ONCE").map_or(8, |v| v.parse().unwrap());
+    // (WAVE_THREADS: that make lists)
+    let threads: usize = std::env::var("WAVE_THREADS").map_or(4, |v| v.parse().unwrap());
     let mut went = Went::default();
     went.ms[0] = t0.elapsed().as_secs_f64() * 1e3;
     let l = gpu.wave_first();
@@ -605,23 +627,48 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         // Lists that are missing.
         let t = Instant::now();
         let lacks = gpu.wave_lacks();
+        // (each once: whose, the position, the seat, ticks to go and the key)
+        let mut to_make: Vec<(usize, State, usize, u32, u64)> = Vec::new();
+        let mut met = std::collections::HashSet::new();
         for k in &lacks {
             let s = gpu.wave_state(k.node);
             let i = of_world[&(s.world, s.x)];
-            let g = &all[i];
-            let mut st = None;
             for z in (0..2).filter(|z| k.side >> z & 1 == 1) {
-                if gpu.wave_has(k.key[z]) {
-                    continue;
+                if met.insert(k.key[z]) && !gpu.wave_has(k.key[z]) {
+                    to_make.push((i, s.state(all[i].e, &all[i].s), if z == 0 { s.x as usize } else { 1 - s.x as usize }, k.r, k.key[z]));
                 }
-                let st = st.get_or_insert_with(|| s.state(g.e, &g.s));
-                let seat = if z == 0 { s.x as usize } else { 1 - s.x as usize };
-                let (l, few) = list_of(by, g, i, st, seat, k.r).ok_or("a turn without a number")?;
-                if !gpu.wave_new_list(k.key[z], &l, few, room.turns) {
-                    return Err(format!("no room for the lists: {:?}", gpu.wave_held()));
-                }
-                went.made += 1;
             }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let turns = by.turns;
+        let engines: Vec<&'static Engine> = all.iter().map(|g| g.e).collect();
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let at = next.fetch_add(8, Ordering::Relaxed);
+                if at >= to_make.len() {
+                    return done;
+                }
+                for (n, (i, s, seat, r, _)) in to_make.iter().enumerate().skip(at).take(8) {
+                    done.push((n, list_of(turns, engines[*i], *i, s, *seat, *r)));
+                }
+            }
+        };
+        let mut made: Vec<(usize, Option<(Vec<u32>, usize)>)> = if to_make.len() < 24 || threads < 2 {
+            work()
+        } else {
+            std::thread::scope(|on| {
+                let l: Vec<_> = (0..threads).map(|_| on.spawn(work)).collect();
+                l.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            })
+        };
+        made.sort_unstable_by_key(|m| m.0);
+        for (n, l) in made {
+            let (l, few) = l.ok_or("a turn without a number")?;
+            if !gpu.wave_new_list(to_make[n].4, &l, few, room.turns) {
+                return Err(format!("no room for the lists: {:?}", gpu.wave_held()));
+            }
+            went.made += 1;
         }
         let arrived = gpu.wave_arrived(&lacks, first);
         went.ms[4] += t.elapsed().as_secs_f64() * 1e3;
@@ -689,7 +736,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
                 if l.is_empty() {
                     continue;
                 }
-                let want = list_of(by, g, i, &st, if z == 0 { s.x as usize } else { 1 - s.x as usize }, r).unwrap();
+                let want = list_of(by.turns, g.e, i, &st, if z == 0 { s.x as usize } else { 1 - s.x as usize }, r).unwrap();
                 went.lists_checked[0] += 1;
                 if (l, few as usize) != want {
                     went.lists_checked[1] += 1;
