@@ -142,6 +142,8 @@ pub struct Stream {
     /// It also ends as soon as fewer positions than this are worked on in a wave (0: never), once it was twice as many or 100 waves have gone: a
     /// wave has its price with nothing in it (2.4 ms on the M5 Air), so others are to come in then.
     pub thin: f32,
+    /// The next solve begins from what was found with fewer ticks before this one, too: that stays.
+    pub hold: bool,
     /// of the room: what the positions that are kept may take up
     pub share: f32,
     pub left: victris_gpu::wave::Carry,
@@ -964,12 +966,14 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         went.carry_ms[1] = t.elapsed().as_secs_f64() * 1e3;
         went.left = on.left.len();
     }
-    let t = Instant::now();
-    let l = gpu.wave_keep(number);
-    went.run(gpu, &l)?;
-    went.ms[0] += t.elapsed().as_secs_f64() * 1e3;
-    hints.known.clear();
-    hints.of = number;
+    if !hints.stream.as_ref().is_some_and(|on| on.hold) {
+        let t = Instant::now();
+        let l = gpu.wave_keep(number);
+        went.run(gpu, &l)?;
+        went.ms[0] += t.elapsed().as_secs_f64() * 1e3;
+        hints.known.clear();
+        hints.of = number;
+    }
     went.secs = t0.elapsed().as_secs_f64();
     // (WAVE_FOUND=FILE:R:N:TICK : as WAVE_PROVE, for whole waves and the map of the position with that tick)
     if let Ok(v) = std::env::var("WAVE_FOUND") {

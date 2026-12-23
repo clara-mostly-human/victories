@@ -9059,18 +9059,43 @@ fn main() {
             // no more than that share of a batch is left, or the room is used up; --wave-keep: how much of the room what is known may take)
             let stream = num("--wave-stream", 0.0) as f32;
             let mut on = (stream > 0.0).then(|| marshal::mill::wave::Stream { share: num("--wave-keep", 0.5) as f32, ..Default::default() });
-            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, (0, 0.0f32))).collect();
+            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, (0, 0.0f32, 0u32, 0u32))).collect();
+            // (--wave-ahead N, in a stream: the shorter searches of so many at once, and all of them begin from what those came to; else each batch
+            // has its own, in waves with little in them. `chunk`: the number of the last ones, and of those a position was among)
+            let ahead = if on.is_some() { num("--wave-ahead", 0.0) as usize } else { 0 };
+            let mut chunk = 1u32;
+            let shared = opt("--wave-shared");
+            let mut hints = marshal::mill::wave::Hints::default();
             let mut size = size;
             // (in a stream: beside how often each has been tried there is how much of the room it seems to take. Hard ones rest on so much that few
             // of them fill it)
             let fill = num("--wave-fill", 0.4) as f32;
             let least = fill / size as f32;
             while !left.is_empty() {
+                // (--wave-shared FILE: those whose names stand in it are somebody else's; the names of those drawn here go to FILE.gpu)
+                if let Some(p) = &shared {
+                    let theirs: std::collections::HashSet<String> = std::fs::read_to_string(p).unwrap_or_default().lines().map(|l| l.to_string()).collect();
+                    left.retain(|g| g.1.0 > 0 || !theirs.contains(&g.0.0));
+                    if left.is_empty() {
+                        break;
+                    }
+                }
+                let many = if on.is_some() { left.iter().scan(0.0, |w, g| { *w += g.1.1.max(least); Some(*w) }).take_while(|w| *w <= fill * 1.001).count().clamp(1, size) } else { size }.min(left.len());
+                let short_ones = ahead > 0 && left.iter().take(many).any(|g| g.1.0 == 0 && g.1.2 != chunk);
                 // (those that go on last)
-                let (mut part, old): (Vec<_>, Vec<_>) = left.drain(..if on.is_some() { left.iter().scan(0.0, |w, g| { *w += g.1.1.max(least); Some(*w) }).take_while(|w| *w <= fill * 1.001).count().clamp(1, size) } else { size }.min(left.len())).partition(|g| on.is_none() || g.1.0 == 0);
-                let fresh = part.len();
+                let (mut part, old): (Vec<_>, Vec<_>) = if short_ones {
+                    chunk += 1;
+                    (left.iter_mut().filter(|g| g.1.0 == 0).take(ahead).map(|g| { g.1.2 = chunk; g.clone() }).collect(), Vec::new())
+                } else {
+                    left.drain(..many).partition(|g| on.is_none() || g.1.0 == 0)
+                };
+                if let Some(p) = shared.as_ref().filter(|_| !short_ones) {
+                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{p}.gpu")).unwrap();
+                    let _ = f.write_all(part.iter().map(|g| format!("{}\n", g.0.0)).collect::<String>().as_bytes());
+                }
+                let fresh = if ahead > 0 && !short_ones { 0 } else { part.len() };
                 part.extend(old);
-                let (part, seen): (Vec<_>, Vec<(u32, f32)>) = part.into_iter().unzip();
+                let (part, seen): (Vec<_>, Vec<(u32, f32, u32, u32)>) = part.into_iter().unzip();
                 let part = &part[..];
                 let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
@@ -9100,7 +9125,9 @@ fn main() {
                 // (--wave-from N: with so many ticks first, then one more at a time, each from what the last came to)
                 // (--shelf FILE: what is known of positions already, and where all that is found out goes)
                 let mut shelf = opt("--shelf").map(|p| marshal::mill::shelf::Shelf::open(&p).expect("the shelf"));
-                let mut hints = marshal::mill::wave::Hints::default();
+                if ahead == 0 {
+                    hints = Default::default();
+                }
                 // (WAVE_AGAIN=N: the last depth N times more, each from what the one before came to: what the best of guesses would do)
                 let again: u32 = std::env::var("WAVE_AGAIN").map_or(0, |v| v.parse().unwrap());
                 for d in (num("--wave-from", max as f64) as u32).max(2)..=max + again {
@@ -9109,11 +9136,11 @@ fn main() {
                     }
                     let d = d.min(max);
                     let given = if d < max { &given[..fresh] } else { &given[..] };
-                    if given.is_empty() {
+                    if given.is_empty() || short_ones && d == max {
                         continue;
                     }
                     if let Some(on) = on.take_if(|_| d == max) {
-                        hints.stream = Some(marshal::mill::wave::Stream { enough: if left.is_empty() { 0 } else { (stream * part.len() as f32) as usize }, thin: if left.is_empty() { 0.0 } else { num("--wave-thin", 0.0) as f32 }, ..on });
+                        hints.stream = Some(marshal::mill::wave::Stream { enough: if left.is_empty() { shared.is_some() as usize * part.len() / 50 } else { (stream * part.len() as f32) as usize }, thin: if left.is_empty() && shared.is_none() { 0.0 } else { num("--wave-thin", 0.0) as f32 }, hold: ahead > 0, ..on });
                     }
                     let solved = marshal::mill::wave::solve(given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut());
                     let sound = hints.stream.as_ref().map(|s| s.sound);
@@ -9136,16 +9163,17 @@ fn main() {
                                 part.len() > 1 || sound == Some(true)
                             };
                             let (mut rest, mut aside) = (Vec::new(), Vec::new());
-                            for (i, (((g, v), asked), &(tried, seems))) in part.iter().zip(v).zip(given).zip(&seen).enumerate() {
+                            for (i, (((g, v), asked), &(tried, seems, of, begun))) in part.iter().zip(v).zip(given).zip(&seen).enumerate() {
                                 // (there was no room for what it rests on: it begins anew, after the others)
-                                if again && sound == Some(true) && !asked.settled(&v, near) && !goes_on[i] {
-                                    aside.push((g.clone(), (0, seems)));
+                                if again && sound == Some(true) && !asked.settled(&v, near) && !goes_on[i] && begun < goes && !(shared.is_some() && left.is_empty()) {
+                                    aside.push((g.clone(), (0, seems, of, begun + 1)));
                                     continue;
                                 }
-                                if again && !asked.settled(&v, near) && tried < goes {
-                                    // (a short solve, ended so that others come in, is no try)
-                                    let short = sound == Some(true) && went.waves < 300 && !left.is_empty() && num("--wave-thin", 0.0) > 0.0;
-                                    rest.push((g.clone(), (tried + !short as u32, seems)));
+                                let last = shared.is_some() && left.is_empty();
+                                // (a solve that ended so that others come in is no try, as long as some did)
+                                let short = sound == Some(true) && went.short.is_none() && went.waves < 300 && !left.is_empty() && seen.iter().any(|s| s.0 == 0);
+                                if again && !asked.settled(&v, near) && (tried < goes || short) && !last && (sound != Some(true) || goes_on[i]) {
+                                    rest.push((g.clone(), (tried.max(1) + (!short && tried > 0) as u32, seems, of, begun)));
                                     continue;
                                 }
                                 if tried > 0 && d < max && on.is_none() {
@@ -9159,14 +9187,18 @@ fn main() {
                             if sound == Some(true) {
                                 // (those that are set aside need as much each as those that are not, or more)
                                 let each = full / rest.len().max(1) as f32;
-                                rest.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each);
-                                aside.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each.max(g.1.1));
+                                rest.iter_mut().for_each(|g: &mut (_, (u32, f32, u32, u32))| g.1.1 = each);
+                                aside.iter_mut().for_each(|g: &mut (_, (u32, f32, u32, u32))| g.1.1 = each.max(g.1.1));
                                 if !aside.is_empty() {
                                     eprintln!("{} set aside, {:.3} of the room each", aside.len(), each);
                                 }
                             }
                             rest.into_iter().rev().for_each(|g| left.push_front(g));
                             left.extend(aside);
+                            // (then nothing is left of the shorter ones)
+                            if went.told.full != 0 {
+                                chunk += 1;
+                            }
                         }
                         Err(why) => {
                             eprintln!("wave: {why}");
