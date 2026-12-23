@@ -90,7 +90,9 @@ pub fn risks(t: &Tracker, pb: &Playbook, shots: Option<&Shots>) -> Option<[f32; 
     if pb.unseen_seek > 0.0 {
         // (slowed or stunned: the danger alone)
         let gives = d.nudge().map_or([None; GOS], |n| n.1);
-        hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += g * pb.unseen_seek as f32 });
+        // (half way is no way: of the moves that don't go the plan's way none is better than another)
+        let off = gives.iter().flatten().copied().filter(|g| *g > ON_WAY).fold(f32::INFINITY, f32::min);
+        hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += if g > ON_WAY { off } else { g } * pb.unseen_seek as f32 });
     }
     if let Some(b) = shots {
         hp.iter_mut().zip(&b.aims).for_each(|(x, a)| if let (Some(x), Some(a)) = (x.as_mut(), a) { *x -= b.damage * (a.1 - pb.unseen_fire as f32).max(0.0) });
@@ -127,6 +129,8 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS]
 
 /// Less hp than this is no reason to play another move.
 const COUNTS: f32 = 0.05;
+/// A move that gives up no more hp of the plan's than this goes the plan's way.
+const ON_WAY: f32 = 0.5;
 
 #[cfg(test)]
 mod tests {
