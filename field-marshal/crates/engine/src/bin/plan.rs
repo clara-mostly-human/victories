@@ -10,7 +10,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
-use victris_engine::plan::{rank, Plan, Ranked};
+use victris_engine::plan::{rank, Plan, Ranked, TERMS};
 use victris_engine::pvnet::PvNet;
 use victris_engine::proposals::Searcher;
 use victris_engine::replay::parse_replay;
@@ -19,10 +19,10 @@ use victris_engine::state::{State, NO_BUFF};
 use victris_engine::stayout::go_of;
 use victris_engine::Engine;
 
-/// game, seat, tick, plan, hp lead before, after 5, 10, 20 and 40 turns, the result (1 won, -1 lost, 0), how far the move
-/// played is behind the best in all and in each part (`Ranked::parts`, the start of a setup last), the network's value,
-/// and the seat's bot and the other's by their place in OUT.names.
-const ROWS: usize = 22;
+/// game, seat, tick, plan, hp lead before, after 5, 10, 20 and 40 turns, the result (1 won, -1 lost, 0), the network's
+/// value, the seat's bot and the other's by their place in OUT.names, how many moves there were; then of the worth in all,
+/// of the start of a setup and of each term: what the move played has, the middle over all moves, the least and the most.
+const ROWS: usize = 14 + 4 * (2 + TERMS);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -105,11 +105,15 @@ fn main() {
                             let lead = |k: usize| (states[k.min(last)].fighters[x].hp - states[k.min(last)].fighters[1 - x].hp) as f32;
                             let v = net.as_ref().map_or(0.0, |n| n.eval(&e, s).v0) * if x == 0 { 1.0 } else { -1.0 };
                             let place = |n: &str| names.iter().position(|m| *m == n).unwrap() as f32;
-                            let gave = |f: &dyn Fn(&Ranked) -> f32| ranked.iter().map(f).fold(f32::MIN, f32::max) - f(mine);
-                            out.extend([g[0].len() as f32 * 0.0 + next.load(Relaxed) as f32, x as f32, k as f32, plan as u8 as f32, lead(k), lead(k + 5), lead(k + 10), lead(k + 20), lead(k + 40)]);
-                            out.extend([winner.map_or(0.0, |w| if w as usize == x + 1 { 1.0 } else { -1.0 }), gave(&all)]);
-                            out.extend((0..6).map(|i| gave(&|r: &Ranked| r.parts[i])));
-                            out.extend([gave(&|r: &Ranked| r.start), v, place(who[x]), place(who[1 - x]), ranked.len() as f32]);
+                            out.extend([next.load(Relaxed) as f32, x as f32, k as f32, plan as u8 as f32, lead(k), lead(k + 5), lead(k + 10), lead(k + 20), lead(k + 40)]);
+                            out.extend([winner.map_or(0.0, |w| if w as usize == x + 1 { 1.0 } else { -1.0 }), v, place(who[x]), place(who[1 - x]), ranked.len() as f32]);
+                            let mut four = |f: &dyn Fn(&Ranked) -> f32| {
+                                let of = || ranked.iter().map(f);
+                                out.extend([f(mine), of().sum::<f32>() / ranked.len() as f32, of().fold(f32::MAX, f32::min), of().fold(f32::MIN, f32::max)]);
+                            };
+                            four(&all);
+                            four(&|r| r.start);
+                            (0..TERMS).for_each(|t| four(&|r| r.terms[t]));
                         }
                     }
                 }
@@ -126,4 +130,4 @@ fn main() {
     println!("\n{} turns, both layers, ms: middle {:.2}, 90% {:.2}, 99% {:.2}, most {:.2}", times.len(), at(0.5), at(0.9), at(0.99), at(1.0));
 }
 
-const _: () = assert!(ROWS == 9 + 2 + 6 + 5);
+const _: () = assert!(ROWS == 9 + 5 + 4 * (2 + TERMS));

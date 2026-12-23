@@ -21,7 +21,6 @@ pub mod models_own;
 pub mod movefeat;
 pub mod movemap;
 pub mod observe;
-pub mod padrace;
 pub mod plan;
 pub mod proposals;
 pub mod reach;

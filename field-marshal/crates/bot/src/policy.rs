@@ -413,12 +413,6 @@ pub struct Playbook {
     /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
     /// forget them: the next guess starts again from where the opponent was last seen.
     pub tree_pv_carry: bool,
-    /// Out of wall pushes: where some move surely keeps us from being pushed into a wall for the
-    /// next 40 ticks whatever the opponent does with its feet (`stayout`, with its push's real
-    /// wait), the learned search looks only at such moves for this turn. Out of sight every guess
-    /// at the opponent is searched with the moves that are sure against that guess, so a move is
-    /// held back by as much as the places it is not sure against weigh.
-    pub stay_out: bool,
     /// A wall push that lands in this very turn whatever the opponent, in sight, does
     /// (`searcher::sure_push`) is played in place of the learned search's turn when the engine
     /// says it wins at least this many hp more in the turn, in the worst case. 0: off.
@@ -428,11 +422,6 @@ pub struct Playbook {
     /// The searcher: a file of winning setups for every map it knows, `{setups}/{map}.jsonl`
     /// (`setupbook`). Empty: off.
     pub setups: String,
-    /// What a move gives up in setups (`searcher::setup_costs`: those of ours it misses, those of
-    /// theirs it lets them have), this much of the network's value for each hp, is taken off its
-    /// results at the root. The network's own value holds about half of a setup's worth already
-    /// (28,000 ladder games), so half the worth of an hp (0.005) is what is missing. 0: off.
-    pub setup_price: f64,
     /// The strategy layer (`crate::strategy`): the learned search's root is held to the moves that do at most this many
     /// hp less for the plan of the phase than the best one. 0: off.
     pub plan_within: f64,
@@ -446,19 +435,6 @@ pub struct Playbook {
     /// the search on the processor has it. 0: off.
     pub setup_value: f64,
     pub setup_share: f64,
-    /// Health pads one side is surely first at (`padrace`), in the value of every position of the same search: what an
-    /// hp of the heal adds, before the `tanh` (0.006 is what real games say). 0: off.
-    pub heal_value: f64,
-    /// In place of `stay_out`'s ruling out: every move that is not sure costs what such moves cost on the
-    /// ladder in wall pushes (`StayOut::price`, in hp), this much of the network's value for each hp
-    /// (the isolation network: 0.01), and the search weighs that against what the move gains.
-    /// 0: off.
-    pub stay_out_price: f64,
-    /// The same for the shots the opponent may fire in this turn (`Costs::shot`): moves none can hit cost nothing.
-    pub shot_price: f64,
-    /// The same for shots and blasts in the air (`Costs::air`): a move after which there is no way out of
-    /// one any more costs its hp.
-    pub air_price: f64,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -796,20 +772,14 @@ impl Default for Playbook {
             tree_pv_wall_shots: false,
             tree_pv_unseen_lead: false,
             tree_pv_carry: false,
-            stay_out: false,
             sure_push: 0,
             sure_push_dash: false,
             setups: String::new(),
-            setup_price: 0.0,
             plan_within: 0.0,
             plan_price: 0.0,
             plan_ticks: 3,
             setup_value: 0.0,
             setup_share: 0.0,
-            heal_value: 0.0,
-            stay_out_price: 0.0,
-            shot_price: 0.0,
-            air_price: 0.0,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -876,10 +846,6 @@ impl Playbook {
     /// The settings of `tree_pv_flow`.
     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
         crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known }
-    }
-    /// Whether some of our moves carry a price at the root (`dear_gos`).
-    pub fn priced(&self) -> bool {
-        self.stay_out_price > 0.0 || self.shot_price > 0.0 || self.air_price > 0.0
     }
 
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
@@ -1157,17 +1123,11 @@ impl Playbook {
         if let Some(x) = v.get("setups").and_then(Value::as_str) {
             p.setups = x.to_string();
         }
-        if let Some(x) = v.get("setup_price").and_then(Value::as_f64) {
-            p.setup_price = x.clamp(0.0, 1.0);
-        }
         if let Some(x) = v.get("setup_value").and_then(Value::as_f64) {
             p.setup_value = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("setup_share").and_then(Value::as_f64) {
             p.setup_share = x.clamp(0.0, 1.0);
-        }
-        if let Some(x) = v.get("heal_value").and_then(Value::as_f64) {
-            p.heal_value = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("plan_within").and_then(Value::as_f64) {
             p.plan_within = x.clamp(0.0, 1000.0);
@@ -1180,18 +1140,6 @@ impl Playbook {
         }
         if let Some(x) = v.get("sure_push").and_then(Value::as_i64) {
             p.sure_push = x as i32;
-        }
-        if let Some(x) = v.get("stay_out").and_then(Value::as_bool) {
-            p.stay_out = x;
-        }
-        if let Some(x) = v.get("stay_out_price").and_then(Value::as_f64) {
-            p.stay_out_price = x.clamp(0.0, 1.0);
-        }
-        if let Some(x) = v.get("shot_price").and_then(Value::as_f64) {
-            p.shot_price = x.clamp(0.0, 1.0);
-        }
-        if let Some(x) = v.get("air_price").and_then(Value::as_f64) {
-            p.air_price = x.clamp(0.0, 1.0);
         }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -2343,20 +2291,11 @@ fn read_networks(pb: &Playbook) {
 /// The aims past corners and off walls that the playbook's searches on `map` ask for, all of them.
 fn work_out_shots(pb: &Playbook, map: &str) {
     let on = pb.on_map(map);
-    if on.stay_out {
-        victris_engine::stayout::StayOut::of(&Engine::shipped(map));
-    }
-    if on.heal_value > 0.0 {
-        heal_races(&Engine::shipped(map));
-    }
-    if on.setup_price > 0.0 || on.setup_value > 0.0 || on.setup_share > 0.0 {
+    if on.setup_value > 0.0 || on.setup_share > 0.0 {
         setup_book(&on, &Engine::shipped(map));
     }
     if on.plan_within > 0.0 || on.plan_price > 0.0 {
         crate::strategy::work_out(&on, &Engine::shipped(map));
-    }
-    if on.priced() {
-        victris_engine::costs::Prices::of(&Engine::shipped(map));
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
@@ -3782,66 +3721,19 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
     Some(Decision { turn, sims: tried, score: score as f64, note: "pv-plan" })
 }
 
-/// The moves each fighter's root is held to (`PvConfig::root_gos`), 0: all. `stay_out`: ours, where some
-/// surely keep us out of a wall push and in the zone (`StayOut::keeps`). The strategy layer: those near the top of its
-/// list (`plan_within`).
-fn held_gos(t: &Tracker, pb: &Playbook, s: &State) -> [victris_engine::stayout::Gos; 2] {
-    let (e, me) = (&t.engine, t.me);
-    let mut gos = [0; 2];
-    if pb.plan_within > 0.0 {
-        gos[me] = crate::strategy::root(t, pb, s).map_or(0, |r| r.gos);
-    }
-    if pb.stay_out {
-        gos[me] = victris_engine::stayout::StayOut::ready(e).map_or(0, |o| o.keeps(e, s, me));
-    }
-    gos
-}
-
-/// What each of our moves costs at the root (`PvConfig::root_price`), wall pushes, shots and frost added up,
-/// each by its own price for an hp (`stay_out_price`, `shot_price`, `air_price`).
-fn dear_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [[f32; victris_engine::movemap::GOS]; 2] {
-    let mut out = [[0.0; victris_engine::movemap::GOS]; 2];
-    if let Some(c) = victris_engine::costs::Prices::ready(e).filter(|_| pb.priced()).map(|p| p.costs(e, s, me)) {
-        out[me] = std::array::from_fn(|g| c.push[g] * pb.stay_out_price as f32 + c.shot[g] * pb.shot_price as f32 + c.air[g] * pb.air_price as f32);
-    }
-    let mut add = |hp: [f32; victris_engine::movemap::GOS], price: f64| out[me].iter_mut().zip(&hp).for_each(|(o, hp)| *o += hp * price as f32);
-    if pb.setup_price > 0.0 {
-        if let Some(book) = setup_book(pb, e) {
-            add(victris_engine::searcher::setup_costs(e, book, s, me), pb.setup_price);
-        }
-    }
-    out
-}
-
-/// What holds and prices the root of a search from `s` (`PvConfig::root_gos`, `root_price`, `root_with`): `stay_out`, the
-/// prices of `dear_gos`, and the strategy layer.
+/// What the strategy layer asks of the root of a search from `s` (`PvConfig::root_gos`, `root_price`, `root_with`).
 fn root_of(t: &Tracker, pb: &Playbook, s: &State) -> victris_engine::pvsearch::PvConfig {
-    let (e, me) = (&t.engine, t.me);
-    let mut c = victris_engine::pvsearch::PvConfig { root_gos: held_gos(t, pb, s), root_price: dear_gos(pb, e, s, me), ..Default::default() };
+    let mut c = victris_engine::pvsearch::PvConfig::default();
     if let Some(r) = crate::strategy::root(t, pb, s) {
-        c.root_price[me].iter_mut().zip(&r.price).for_each(|(a, b)| *a += b);
-        c.root_with[me] = r.with;
+        (c.root_gos[t.me], c.root_price[t.me], c.root_with[t.me]) = (r.gos, r.price, r.with);
     }
     c
 }
 
-/// The playbook's setups and pad races as the search takes them, None when they are off or there are none for the map.
+/// The playbook's setups as the search takes them, None when they are off or there are none for the map.
 fn tactics(pb: &Playbook, e: &Engine) -> Option<victris_engine::pvsearch::Tactics> {
-    let book = if pb.setup_value > 0.0 || pb.setup_share > 0.0 { setup_book(pb, e) } else { None };
-    let heals = if pb.heal_value > 0.0 { Some(heal_races(e)) } else { None };
-    if book.is_none() && heals.is_none() {
-        return None;
-    }
-    Some(victris_engine::pvsearch::Tactics { book, value: pb.setup_value as f32, share: pb.setup_share as f32, heals, heal: pb.heal_value as f32 })
-}
-
-/// The races to the health pads of the map of `e`, worked out once (some seconds) and kept.
-fn heal_races(e: &Engine) -> &'static victris_engine::padrace::PadRaces {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static ALL: OnceLock<Mutex<HashMap<String, &'static victris_engine::padrace::PadRaces>>> = OnceLock::new();
-    let mut all = ALL.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
-    all.entry(e.map.name.clone()).or_insert_with(|| Box::leak(Box::new(victris_engine::padrace::PadRaces::new(e, victris_engine::map::PadKind::Health))))
+    let book = (pb.setup_value > 0.0 || pb.setup_share > 0.0).then(|| setup_book(pb, e)).flatten();
+    book.map(|book| victris_engine::pvsearch::Tactics { book, value: pb.setup_value as f32, share: pb.setup_share as f32 })
 }
 
 /// The playbook's setups for the map of `e`, read once and kept (`None` when there are none).
@@ -3869,7 +3761,7 @@ fn allowed(gos: victris_engine::stayout::Gos, t: &RawTurn) -> bool {
 /// took, or the one a lesson game's settings put in its place.
 fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32)>; 2]) -> Option<(RawTurn, f32)> {
     let me = t.me;
-    let gos = held_gos(t, pb, s)[me];
+    let gos = crate::strategy::root(t, pb, s).map_or(0, |r| r.gos);
     // (a kept tree has lines on moves this turn is held back from)
     let (mut turn, _, mut q) = root[me].iter().max_by_key(|a| (allowed(gos, &a.0), a.1)).copied()?;
     if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {

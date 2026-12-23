@@ -28,7 +28,7 @@ use victris_engine::pvnet::PvNet;
 use victris_engine::replay::parse_replay;
 use victris_engine::searcher::{setup_costs, Pushes, Spot};
 use victris_engine::map::PadKind;
-use victris_engine::padrace::PadRaces;
+use victris_engine::movemap::facts::{Facts, Stand};
 use victris_engine::reach::{ways, Way};
 use victris_engine::setupbook::Book;
 use victris_engine::state::{FState, State, NO_BUFF};
@@ -55,7 +55,7 @@ fn main() {
         eprintln!("{} setups, {} lines not used {:?}", b.lines, refused.len(), refused.first());
         b
     });
-    let races = args.iter().any(|a| a == "--pads").then(|| [PadKind::Power, PadKind::Health].map(|k| PadRaces::new(&e, k)));
+    let races = args.iter().any(|a| a == "--pads").then(|| Facts::of(&e));
     let reach = args.iter().position(|a| a == "--reach").map(|i| (args[i + 1].parse::<usize>().unwrap(), MoveMap::new(&e, |_| true)));
     let dangers = net.as_ref().and_then(|_| Prices::of(&e));
     let stay = net.as_ref().and_then(|_| StayOut::of(&e));
@@ -109,12 +109,17 @@ fn main() {
                         continue;
                     }
                     let mut pads = [-1.0f32, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0];
-                    for (i, r) in races.iter().flatten().enumerate() {
-                        for t in r.standings(e, s).unwrap_or_default() {
-                            let nth = e.map.pads[..t.pad].iter().filter(|p| p.kind == e.map.pads[t.pad].kind).count();
+                    for (i, kind) in [PadKind::Power, PadKind::Health].into_iter().enumerate() {
+                        let of_kind = (0..e.map.pads.len()).filter(|p| e.map.pads[*p].kind == kind);
+                        for (nth, pad) in of_kind.enumerate() {
+                            let Some(stand) = races.and_then(|r| r.pad(s, 0, pad)) else { continue };
                             let at = 4 * i + 2 * nth.min(1);
-                            pads[at] = t.left as f32;
-                            pads[at + 1] = t.sure.map_or(0.0, |f| if f == 0 { 1.0 } else { -1.0 });
+                            pads[at] = Facts::pad_clock(s, pad) as f32;
+                            pads[at + 1] = match stand {
+                                Stand::Sure => 1.0,
+                                Stand::Open => 0.0,
+                                Stand::Lost => -1.0,
+                            };
                         }
                     }
                     let w = [0, 1].map(|i| m.waits.iter().position(|w| *w == wait_of(s, i)));

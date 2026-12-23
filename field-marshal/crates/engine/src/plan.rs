@@ -13,7 +13,7 @@
 //! counts in full in every phase.
 
 use crate::map::PadKind;
-use crate::proposals::{Pads, Proposal};
+use crate::proposals::Proposal;
 use crate::state::{State, NO_BUFF};
 use crate::Engine;
 
@@ -44,21 +44,10 @@ pub const END: i32 = 400;
 /// Ahead or behind by so much hp, half a hp for every tick of power-up counted with it.
 pub const LEAD: f32 = 15.0;
 
-/// How much an hp or a chance counts for the plan.
-#[derive(Clone, Copy, Debug)]
-pub struct Weights {
-    /// an hp our setups win, and one theirs win
-    pub ours: f32,
-    pub theirs: f32,
-    /// a power-up of ours, and one kept from them, in hp
-    pub take: f32,
-    pub deny: f32,
-    /// an hp we can heal, and one kept from them
-    pub heal: f32,
-    pub starve: f32,
-    /// staying in their sight and near them; less than nothing: out of it and away
-    pub press: f32,
-}
+/// What a move is good for and what it risks, each as a number of its own; a plan is a weight for each (`Plan::weights`).
+pub const TERMS: usize = 13;
+pub const NAMES: [&str; TERMS] = ["setups of ours", "a reply like any other", "setups on us", "a reply like any other", "power-up ours", "power-up theirs", "healing", "their healing", "in sight", "apart", "we get away", "they get away", "hit in the air"];
+pub type Terms = [f32; TERMS];
 
 impl Plan {
     pub fn of(e: &Engine, s: &State, x: usize, had: [bool; 2]) -> Plan {
@@ -92,18 +81,22 @@ impl Plan {
         }
     }
 
-    pub fn weights(self) -> Weights {
-        let w = Weights { ours: 1.0, theirs: 1.0, take: 19.0, deny: 19.0, heal: 0.5, starve: 0.5, press: 0.0 };
+    /// What each of `NAMES` is worth in hp.
+    pub fn weights(self) -> Terms {
+        // our setups, theirs, a power-up taken and one kept from them, an hp healed and one kept from them, and
+        // staying near and in sight (less than nothing: away and out of it)
+        let (mut ours, mut theirs, mut take, mut deny, mut heal, mut starve, mut press) = (1.0, 1.0, 19.0, 19.0, 0.5, 0.5, 0.0);
         match self {
-            Plan::First => Weights { take: 25.0, deny: 25.0, ..w },
-            Plan::Second => Weights { ours: 1.25, press: 1.0, ..w },
-            Plan::Other => Weights { theirs: 1.25, take: 30.0, ..w },
-            Plan::Press => Weights { ours: 1.25, starve: 1.0, press: 2.0, ..w },
-            Plan::Engage | Plan::EndEven => Weights { press: 1.0, ..w },
-            Plan::Disengage => Weights { ours: 0.75, theirs: 1.5, heal: 1.0, press: -2.0, ..w },
-            Plan::Finish => Weights { ours: 1.25, starve: 1.0, press: 2.0, ..w },
-            Plan::Kite => Weights { ours: 0.75, theirs: 1.5, take: 25.0, heal: 1.0, press: -2.0, ..w },
+            Plan::First => (take, deny) = (25.0, 25.0),
+            Plan::Second => (ours, press) = (1.25, 1.0),
+            Plan::Other => (theirs, take) = (1.25, 30.0),
+            Plan::Press | Plan::Finish => (ours, starve, press) = (1.25, 1.0, 2.0),
+            Plan::Engage | Plan::EndEven => press = 1.0,
+            Plan::Disengage => (ours, theirs, heal, press) = (0.75, 1.5, 1.0, -2.0),
+            Plan::Kite => (ours, theirs, take, heal, press) = (0.75, 1.5, 25.0, 1.0, -2.0),
         }
+        let [exact, any] = [EXACT, 1.0 - EXACT];
+        [ours * exact, ours * any, -theirs * exact, -theirs * any, take, -deny, heal, -starve, press, -0.2 * press, (-press).max(0.0), -press.max(0.0), -1.0]
     }
 }
 
@@ -132,44 +125,72 @@ pub struct Ranked {
     pub worth: f32,
     /// what starting the setup that is on now adds with its attack
     pub start: f32,
-    /// the parts of `worth`: our setups, theirs, power pad, health pad, near or away, shots
-    pub parts: [f32; 6],
+    pub terms: Terms,
 }
 
-/// What is left of a pad's worth a step further away from it.
-const STEP: f32 = 0.95;
+impl Ranked {
+    pub fn all(&self) -> f32 {
+        self.worth + self.start
+    }
+
+    /// Where its worth comes from: every term that counts, in hp.
+    pub fn parts(&self, w: &Terms) -> String {
+        let all = (0..TERMS).map(|k| (NAMES[k], w[k] * self.terms[k])).chain([("starts a setup", self.start)]);
+        all.filter(|p| p.1.abs() > 0.05).map(|p| format!("{} {:+.1}", p.0, p.1)).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// What is left of a pad's worth a turn further away.
+const TURN: f32 = 0.975;
 
 /// How much of a way in or out counts where the other plays it well, the rest being for a reply like any other.
 const EXACT: f32 = 0.7;
 
+/// The terms of a proposal of fighter `x`.
+pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal) -> Terms {
+    let heals = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
+    // Being surely first is worth it in full only on the pad: every turn still to go takes something off, or a pad that
+    // is ours would never be walked to. A second health pad heals what the first leaves.
+    let pads = |kind: PadKind, k: usize| p.pads.iter().flatten().filter(move |q| q.kind == kind).map(move |q| q.first[k] * TURN.powf(q.turns[k].max(q.left as f32)));
+    let heal = |k: usize, i: usize| {
+        let mut all: Vec<f32> = pads(PadKind::Health, k).collect();
+        all.sort_by(|a, b| b.total_cmp(a));
+        let mut missing = e.rules.max_hp - s.fighters[i].hp;
+        all.iter().map(|c| {
+            let now = missing.clamp(0, heals);
+            missing -= now;
+            c * now as f32
+        }).sum::<f32>()
+    };
+    let share = |r: crate::movemap::facts::Replies| r.sure as f32 / r.all.max(1) as f32;
+    [
+        p.into.hp,
+        p.into.mean,
+        p.leaves.hp,
+        p.leaves.mean,
+        pads(PadKind::Power, 0).sum(),
+        pads(PadKind::Power, 1).sum(),
+        heal(0, x),
+        heal(1, 1 - x),
+        p.seen,
+        (p.apart - 5.0).max(0.0),
+        share(p.away),
+        share(p.flees),
+        p.air,
+    ]
+}
+
 /// The searcher's proposals for fighter `x` in the order of the plan, the best first.
 pub fn rank(e: &Engine, s: &State, x: usize, plan: Plan, list: &[Proposal]) -> Vec<Ranked> {
     let w = plan.weights();
-    let heals = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
-    let missing = [x, 1 - x].map(|i| (e.rules.max_hp - s.fighters[i].hp).clamp(0, heals) as f32);
-    let (power_left, theirs_on) = (power(s, 1 - x), power(s, 1 - x) > 0);
-    let way = |w: &crate::reach::Way| EXACT * w.hp + (1.0 - EXACT) * w.mean;
     let mut out: Vec<Ranked> = list
         .iter()
         .map(|p| {
-            // being surely first is worth it in full only on the pad: every step still to go takes something off,
-            // or a pad that is ours would never be walked to
-            let chance = |q: Option<Pads>, k: usize| q.map_or(0.0, |q| q.first[k] * if q.left[k] == 0 { STEP.powf(q.steps[k]) } else { 1.0 });
-            // near and in sight, up to 5 tiles; away counts double while their power-up runs
-            let near = p.seen - 0.2 * (p.apart - 5.0).max(0.0);
-            let press = if w.press < 0.0 && theirs_on && power_left > 0 { 2.0 * w.press } else { w.press };
-            let parts = [
-                w.ours * way(&p.into),
-                -w.theirs * way(&p.leaves),
-                w.take * chance(p.power, 0) - w.deny * chance(p.power, 1),
-                w.heal * missing[0] * chance(p.health, 0) - w.starve * missing[1] * chance(p.health, 1),
-                press * near,
-                -p.air - p.shot,
-            ];
-            let start = p.starts.map_or(0.0, |(_, hp)| (w.ours * hp - parts[0]).max(0.0));
-            Ranked { proposal: *p, worth: parts.iter().sum(), start, parts }
+            let terms = terms(e, s, x, p);
+            let start = p.starts.map_or(0.0, |(_, hp)| ((w[0] + w[1]) * hp - w[0] * terms[0] - w[1] * terms[1]).max(0.0));
+            Ranked { proposal: *p, worth: (0..TERMS).map(|k| w[k] * terms[k]).sum(), start, terms }
         })
         .collect();
-    out.sort_by(|a, b| (b.worth + b.start).total_cmp(&(a.worth + a.start)).then(a.proposal.go.cmp(&b.proposal.go)));
+    out.sort_by(|a, b| b.all().total_cmp(&a.all()).then(a.proposal.go.cmp(&b.proposal.go)));
     out
 }

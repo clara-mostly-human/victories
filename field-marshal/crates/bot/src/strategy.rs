@@ -117,7 +117,7 @@ pub fn trace(t: &Tracker, pb: &Playbook, s: &State, turn: &RawTurn, root: &[(Raw
     let all = |r: &Ranked| r.worth + r.start;
     let seen = |go: usize| root.iter().filter(|a| go_of(&a.0) == go).map(|a| (a.1, a.2)).fold((0, f32::MIN), |b, a| (b.0 + a.0, b.1.max(if a.0 > 0 { a.1 } else { f32::MIN })));
     if all(best) - all(mine) > over {
-        let show = |m: &Ranked| format!("{} | parts {:?} start {:.0} | search {:?}", m.proposal, m.parts.map(|p| (p * 10.0).round() / 10.0), m.start, seen(m.proposal.go));
+        let show = |m: &Ranked| format!("{} | {} | search {:?}", m.proposal, m.parts(&r.plan.weights()), seen(m.proposal.go));
         eprintln!("plan {} seat {} tick {} hp {} v {}: {}\n    best {:+.1} {}\n    mine {:+.1} {}", t.seed, t.me, s.tick, s.fighters[t.me].hp, s.fighters[1 - t.me].hp, r.plan.name(), all(best), show(best), all(mine), show(mine));
     }
 }
