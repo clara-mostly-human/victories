@@ -14,6 +14,7 @@ use crate::geom::P;
 use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pass, PvNet};
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
+use crate::movemap::GOS;
 use crate::stayout::{go_of, Gos};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
 use crate::Engine;
@@ -64,6 +65,10 @@ pub struct PvConfig {
     /// Moves a fighter may make at the root (`stayout::Gos`): its other turns there get no lines.
     /// 0: every move. Only the root is held to it; further on both play as ever.
     pub root_gos: [Gos; 2],
+    /// What each move costs a fighter at the root beyond what the search sees, in the network's value
+    /// (`stayout::StayOut::price`): taken off its turns' results where the root picks. What the root
+    /// tells of its turns stays as found.
+    pub root_price: [[f32; GOS]; 2],
 }
 
 /// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
@@ -79,7 +84,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2] }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2] }
     }
 }
 
@@ -671,7 +676,8 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
         let mut shots: Vec<usize> = (0..acts[x].len())
             .filter(|&i| {
                 let a = &acts[x][i];
-                a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
+                // (not one ruled out by `hold_root`, which has lines only from an older root)
+                a.n > 0 && a.prior >= 0.0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
             })
             .collect();
         if shots.is_empty() {
@@ -744,7 +750,7 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
             }
         }
         if added {
-            let total: f32 = acts[x].iter().map(|a| a.prior).sum();
+            let total: f32 = acts[x].iter().map(|a| a.prior.max(0.0)).sum();
             for a in acts[x].iter_mut() {
                 a.prior /= total.max(1e-9);
             }
@@ -805,7 +811,6 @@ pub fn hold_root(acts: &mut [Vec<Act>; 2], gos: &[Gos; 2]) {
         for a in acts[x].iter() {
             *if keeps(a) { &mut kept } else { &mut gone } += a.prior.max(0.0);
         }
-        // (`lead_turns` gives a copy of a ruled out shot a part of its share)
         let more = if gone > 0.0 && kept > 0.0 { (kept + gone) / kept } else { 1.0 };
         for a in acts[x].iter_mut() {
             a.prior = if keeps(a) { a.prior * more } else { OUT };
@@ -863,6 +868,19 @@ fn select_wide(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
     for (i, a) in list.iter().enumerate().skip(4 * whole) {
         let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
         let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
+        if u > best.0 {
+            best = (u, i);
+        }
+    }
+    best.1
+}
+
+/// `select_plain` with a price on each move (`PvConfig::root_price`).
+fn select_dear(list: &[Act], price: &[f32; GOS], c: f32, root_n: f32, unseen: f32) -> usize {
+    let mut best = (f32::MIN, 0);
+    for (i, a) in list.iter().enumerate() {
+        let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+        let u = q - price[go_of(&a.turn())] + c * a.prior * root_n / (1.0 + a.n as f32);
         if u > best.0 {
             best = (u, i);
         }
@@ -1078,6 +1096,12 @@ impl<'a> Search<'a> {
     }
 
     fn select(&self, node: usize, x: usize) -> usize {
+        let price = &self.cfg.root_price[x];
+        if node == 0 && price.iter().any(|p| *p != 0.0) {
+            let nd = &self.nodes[0];
+            let unseen = if x == 0 { nd.v } else { -nd.v } - self.cfg.fpu;
+            return select_dear(&nd.acts[x], price, self.cfg.c, (nd.n.max(1) as f32).sqrt(), unseen);
+        }
         select_in(&self.nodes[node], x, &self.cfg)
     }
 

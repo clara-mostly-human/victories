@@ -21,6 +21,7 @@ use victris_engine::geom::chebyshev;
 use victris_engine::movemap::wait_of;
 use victris_engine::observe::can_see;
 use victris_engine::replay::parse_replay;
+use victris_engine::rules::AttackKind;
 use victris_engine::stayout::{go_of, Labels, StayOut};
 use victris_engine::Engine;
 
@@ -40,6 +41,10 @@ struct Side {
     knocked: Vec<usize>,
     /// (--moves) the sure moves and all it had, as bits
     sure: Vec<[i64; 2]>,
+    /// hp it lost to shots, frost, pushes, walls and the zone
+    took: [i32; 5],
+    /// (--moves) of the other's replies to the go it played: all, those that leave it lost, and a guess
+    risk: Vec<[u32; 3]>,
 }
 
 fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], usize), String> {
@@ -83,6 +88,8 @@ fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], us
                     assert_eq!(bits != 0, label == b'S', "tick {}", s.tick);
                     assert!(label != b'S' || (bits >> go[v] & 1 != 0) == (played == b's'), "tick {}", s.tick);
                 }
+                let at = |i: usize| Some((m.tile_at(s.fighters[i].pos), w[i]?));
+                x.risk.push(at(v).zip(at(o)).and_then(|(a, b)| l.replies(p as usize, a, b, go[v])).unwrap_or_default());
                 x.sure.push([sure.map_or(-1, i64::from), stay.may(&s, v).map_or(-1, i64::from)]);
             }
             x.label.push(label);
@@ -94,6 +101,17 @@ fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], us
         let hp = [s.fighters[0].hp, s.fighters[1].hp];
         e.step_events(&mut s, &t.turns, &mut events);
         for ev in &events {
+            let (who, kind, lost) = match ev {
+                Event::Hit { target, attack, damage, .. } => (*target, match e.rules.attacks[*attack as usize].kind {
+                    AttackKind::Projectile { .. } => 0,
+                    AttackKind::Area { .. } => 1,
+                    AttackKind::Burst { .. } => 2,
+                }, *damage),
+                Event::WallSlam { target, damage, .. } => (*target, 3, *damage),
+                Event::ZoneDamage { fighter, damage } => (*fighter, 4, *damage),
+                _ => (1, 0, 0),
+            };
+            sides[who as usize - 1].took[kind] += lost;
             match ev {
                 Event::WallSlam { target, damage, .. } => {
                     let v = *target as usize - 1;
@@ -144,7 +162,7 @@ fn main() {
                     Ok((sides, odd)) => {
                         let side = |x: &Side| {
                             let s = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
-                            json!({ "label": s(&x.label), "played": s(&x.played), "seen": s(&x.seen), "gap": x.gap, "push": x.push, "slams": x.slams, "knocked": x.knocked, "sure": x.sure })
+                            json!({ "label": s(&x.label), "played": s(&x.played), "seen": s(&x.seen), "gap": x.gap, "push": x.push, "slams": x.slams, "took": x.took, "knocked": x.knocked, "sure": x.sure, "risk": x.risk })
                         };
                         json!({ "id": f[0], "other": f[2], "us": side(&sides[us]), "them": side(&sides[1 - us]), "odd": odd })
                     }

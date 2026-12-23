@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{aims_of, earned, hold_root, lead_turns, widen, Act, PvConfig};
+use victris_engine::stayout::go_of;
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -107,6 +108,7 @@ extern "C" {
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
     fn gs_flow_finish(f: *mut c_void);
     fn gs_flow_goal(f: *mut c_void, lines: u32);
+    fn gs_flow_dear(f: *mut c_void, x: u32, dear: *const f32, n: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
@@ -483,6 +485,7 @@ impl<C: Chip> Flow<C> {
             widen(a, cfg.even, cfg.even_root);
             hold_root(a, &cfg.root_gos);
         });
+        self.price_root(cfg);
         Ok(())
     }
     /// Where attacks at a fighter out of sight are aimed from now on: before a search from a root
@@ -518,6 +521,13 @@ impl<C: Chip> Flow<C> {
                 d.len = d.len & !(0xffff << (16 * x)) | (n as u32) << (16 * x);
                 d.hi[x] = n as u32;
             }
+        }
+    }
+    /// The prices of the root's moves (`PvConfig::root_price`), turn by turn: again whenever its lists change.
+    fn price_root(&mut self, cfg: &PvConfig) {
+        for (x, price) in cfg.root_price.iter().enumerate() {
+            let dear: Vec<f32> = if price.iter().any(|p| *p != 0.0) { self.lists()[x].iter().map(|a| price[go_of(&a.turn())]).collect() } else { Vec::new() };
+            unsafe { gs_flow_dear(self.f, x as u32, dear.as_ptr(), dear.len() as u32) };
         }
     }
     /// What the search did since the tree was planted, positions in the store, lines waiting.
@@ -634,6 +644,7 @@ impl<C: Chip> Flow<C> {
                         lead_turns(l.e, l.cfg, l.root, a);
                         hold_root(a, &l.cfg.root_gos);
                     });
+                    self.price_root(l.cfg);
                 }
             }
             if unsafe { gs_flow_full(self.f) } {
@@ -751,6 +762,7 @@ impl<C: Chip> Flow<C> {
             widen(a, cfg.even, cfg.even_root);
             hold_root(a, &cfg.root_gos);
         });
+        self.price_root(cfg);
         true
     }
 
