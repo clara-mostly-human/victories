@@ -285,6 +285,15 @@ pub fn score(games: &[Game]) -> (f64, f64) {
     (mean, 1.96 * (var / n).sqrt())
 }
 
+/// The same in words.
+pub fn points(games: &[Game]) -> String {
+    match (games.len(), score(games)) {
+        (0, _) => "no games".into(),
+        (n, (mean, off)) if off.is_nan() => format!("{:.1}% of {n} games, too few to say how far off that is", 100.0 * mean),
+        (n, (mean, off)) => format!("{:.1}% +-{:.1} of {n} games", 100.0 * mean, 100.0 * off),
+    }
+}
+
 /// New lines a move of every match in a bot's log, by map.
 pub fn lines(side: &Side) -> Vec<(String, f64)> {
     let files = side.logs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten();

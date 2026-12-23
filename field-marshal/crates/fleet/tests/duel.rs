@@ -1,6 +1,6 @@
 //! The play test's referee: a whole game between two processes that speak the ladder's protocol, and what it says of it.
 
-use fleet::duel::{duel, score, Game, Side};
+use fleet::duel::{duel, points, score, Game, Side};
 use victris_engine::observe::View;
 use victris_engine::state::Since;
 use victris_engine::{shipped, Engine};
@@ -40,6 +40,7 @@ fn the_games_of_a_pair_count_together() {
     // each pair is level, so there is no doubt that the two are
     let level: Vec<Game> = (0..10).flat_map(|k| [game(k, 1.0), game(k, 0.0)]).collect();
     assert_eq!(score(&level), (0.5, 0.0));
+    assert_eq!([&level[..], &level[..2], &[]].map(points), ["50.0% +-0.0 of 20 games", "50.0% of 2 games, too few to say how far off that is", "no games"]);
     let split: Vec<Game> = (0..10).flat_map(|k| [game(k, (k % 2) as f64); 2]).collect();
     let (mean, off) = score(&split);
     assert!(mean == 0.5 && off > 0.3, "{off}");

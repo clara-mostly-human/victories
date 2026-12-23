@@ -687,13 +687,9 @@ fn duel(root: &Path, a: &Args) -> Result<i32, String> {
             "a_timeouts": g.did[0].late, "b_timeouts": g.did[1].late, "a_refused": g.did[0].refused, "b_refused": g.did[1].refused, "a_ms": side(&g.did[0]), "b_ms": side(&g.did[1]),
         }));
     })?;
-    let points = |games: &[duel::Game]| {
-        let (score, off) = duel::score(games);
-        format!("{:.1}% +-{:.1} of {}", 100.0 * score, 100.0 * off, games.len())
-    };
-    eprintln!("the new one scores {} games", points(&played));
+    eprintln!("the new one scores {}", duel::points(&played));
     for m in victris_engine::shipped::MAP_NAMES {
-        eprintln!("  {m}: {}", points(&played.iter().filter(|g| g.map == m).cloned().collect::<Vec<_>>()));
+        eprintln!("  {m}: {}", duel::points(&played.iter().filter(|g| g.map == m).cloned().collect::<Vec<_>>()));
     }
     for (i, name) in ["new", "old"].iter().enumerate() {
         let (late, refused) = played.iter().fold((0, 0), |s, g| (s.0 + g.did[i].late, s.1 + g.did[i].refused));
