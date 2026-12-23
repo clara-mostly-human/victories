@@ -146,6 +146,8 @@ pub struct Tracker {
     /// how long the frame being decided waited before its decision started, in ms; u64::MAX
     /// when a newer observation already waits behind it (the ladder has moved on: answer at once)
     frame_wait_ms: std::cell::Cell<u64>,
+    /// what a turn costs on top of thinking, in ms, on average (`TRIPS`)
+    trip_ms: std::cell::Cell<f64>,
     /// the worst network time (charge minus think) of the match's last few turns, in ms;
     /// 0 when not known yet
     wire_worst_ms: std::cell::Cell<u64>,
@@ -153,11 +155,14 @@ pub struct Tracker {
     pub net_cap_ms: std::cell::Cell<u64>,
 }
 
-/// What a reply costs on top of thinking: network and server handling, as measured from
-/// this machine (median 105 ms, 90th percentile 136 ms).
-const TICK_OVERHEAD_MS: u64 = 125;
-/// Budget kept in hand for the rest of a match.
-const BUDGET_RESERVE_MS: u64 = 25_000;
+/// What a reply is taken to cost on top of thinking, network and server handling, until the match has shown its own.
+const TRIP_MS: f64 = 125.0;
+/// ... which is the average of about so many turns.
+const TRIPS: f64 = 64.0;
+/// Budget kept in hand until the last tick. The rest is planned for: what every tick to come costs on top of thinking is held back, and the cap goes down
+/// as the connection gets slower. (The clocks of 5,810 ladder games, one after another as games of 600 ticks: 15 of 896 ran out, and with 25 s and
+/// `TRIP_MS` throughout 21, but at tick 480 a turn had 234 ms then and has 399 now. Nearly a third of the games go past tick 400, one in 700 past 550.)
+const BUDGET_RESERVE_MS: u64 = 5_000;
 /// think plus the worst recent network time stays under this (the ladder's limit is 1000 ms)
 const NET_LIMIT_MS: u64 = 900;
 /// ... but the search always gets at least this much
@@ -272,6 +277,7 @@ impl Tracker {
             spent_ms: std::cell::Cell::new(0),
             budget_left_ms: std::cell::Cell::new(None),
             frame_wait_ms: std::cell::Cell::new(0),
+            trip_ms: std::cell::Cell::new(TRIP_MS),
             wire_worst_ms: std::cell::Cell::new(0),
             net_cap_ms: std::cell::Cell::new(0),
         })
@@ -306,6 +312,7 @@ impl Tracker {
             spent_ms: std::cell::Cell::new(0),
             budget_left_ms: std::cell::Cell::new(None),
             frame_wait_ms: std::cell::Cell::new(0),
+            trip_ms: std::cell::Cell::new(TRIP_MS),
             wire_worst_ms: std::cell::Cell::new(0),
             net_cap_ms: std::cell::Cell::new(0),
         }
@@ -318,7 +325,7 @@ impl Tracker {
 
     /// Records one decision's think time against the match budget.
     pub fn charge_think(&self, took: std::time::Duration) {
-        self.spent_ms.set(self.spent_ms.get() + took.as_millis() as u64 + TICK_OVERHEAD_MS);
+        self.spent_ms.set(self.spent_ms.get() + took.as_millis() as u64 + TRIP_MS as u64);
     }
 
     /// Takes the server's `budget_ms_left` from the latest observation, so the think cap
@@ -331,6 +338,11 @@ impl Tracker {
     pub fn note_frame_wait(&self, ms: u64) {
         self.frame_wait_ms.set(ms);
         self.net_cap_ms.set(0);
+    }
+
+    /// The last turn cost so much on top of the time we held it.
+    pub fn note_trip(&self, ms: u32) {
+        self.trip_ms.set(self.trip_ms.get() + (ms as f64 - self.trip_ms.get()) / TRIPS);
     }
 
     /// The worst network time of the last few turns (see `wire_worst_ms`).
@@ -348,11 +360,11 @@ impl Tracker {
         let left = self.budget_left_ms.get().unwrap_or_else(|| budget.saturating_sub(self.spent_ms.get())).saturating_sub(BUDGET_RESERVE_MS);
         let tick = self.belief.map(|s| s.tick).unwrap_or(0).max(0);
         let ticks_left = (rules.max_ticks - tick).max(1) as u64;
-        let sustainable = (left / ticks_left).saturating_sub(TICK_OVERHEAD_MS);
+        let sustainable = (left as f64 / ticks_left as f64 - self.trip_ms.get()).max(0.0);
         // Most games end long before the tick limit, so allow double the sustainable rate,
         // but never more than the tick deadline can carry.
         let per_tick_limit = (rules.limits.tick_ms.max(0) as u64).saturating_sub(400);
-        let mut cap = wanted.min(sustainable * 2).min(per_tick_limit);
+        let mut cap = wanted.min((sustainable * 2.0) as u64).min(per_tick_limit);
         // On a bad network spell the think leaves room for the worst recent trip, so the
         // answer still lands inside the ladder's second; it comes back by itself once the
         // trips are short again (2026-11-23: wire p99 up to 544 ms lost turns at 450 ms).

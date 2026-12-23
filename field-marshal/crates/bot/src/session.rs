@@ -589,7 +589,11 @@ impl Session {
                 let charge = (prev - b).clamp(0, 60_000) as u32;
                 m.charges.push(charge);
                 if let Some(held) = m.held {
-                    m.recent_wire.push_back(charge.saturating_sub(held.as_millis() as u32));
+                    let trip = charge.saturating_sub(held.as_millis() as u32);
+                    if let Some(tracker) = m.tracker.as_ref() {
+                        tracker.note_trip(trip);
+                    }
+                    m.recent_wire.push_back(trip);
                     if m.recent_wire.len() > 10 {
                         m.recent_wire.pop_front();
                     }
