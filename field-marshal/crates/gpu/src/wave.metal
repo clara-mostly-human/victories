@@ -62,7 +62,7 @@ struct WvNode {
     // Each guessed turn has a strip of cells: one for each of the other side's turns that aims no shot (among them, for each
     // body that can shoot, the gun used without a shot in the air), then one for each of its shots that is looked at
     // by itself. What all other shots can do is known in bulk.
-    uint strip[2][WG];
+    // (all that in a place of its own: `WvGuess`)
     uint list[2];          // where each side's turns begin in the lists, and how many there are, and are no shot (those first)
     ushort nt[2], few[2];
     ushort n[2], nx[2];    // turns in the guess, ours and theirs, and shots looked at by themselves
@@ -70,9 +70,6 @@ struct WvNode {
     uint fresh[2];         // those whose cells are not there yet
     uint xat[2];           // a side's shots that are looked at by themselves: where in `extras`
     uint full[2];          // the gun used without a shot, by body: like XFULL
-    ushort on[2][WG];      // which turns
-    float mix[2][WG];      // the last mix
-    uchar used[2][WG];     // and the last wave each was in the mix
     uint made;             // 1: there is a guess; 2 and 4: our floor, their ceiling is worked on in this wave
     float hope[2];         // what each side's guess could come to (as a worth to us), if all it hopes for were so (`ests`)
     uint now;              // how often it was worked on
@@ -96,11 +93,21 @@ struct WvNode {
     // known without the shots; the same for kin: of any on the list this one is the head of, and when this one last looked through its list.
     uint news, took, kin_news, kin_took;
     uint told;             // when what is known without the shots last told much of this one
-    uint spare[3];
+    uint spare[2];         // (its ticks to go; and 1: it has no lists yet, and nobody has asked for them)
+    uint guess;            // where its guess is, from here on in steps of 64 bytes (0: it has none; only those that are worked on do)
     // The mix behind each side's floor (their ceiling): which turns, and how likely of 65535 (0: none; the likeliest eight if there are more).
     ushort best[2][WKEPT], odds[2][WKEPT];
 };
-static_assert(sizeof(WvNode) == 192 + 22 * WG + 8 * WKEPT, "WvNode");
+static_assert(sizeof(WvNode) == 192 + 8 * WKEPT && sizeof(WvNode) % 64 == 0, "WvNode");
+struct WvGuess {           // (behind all positions, in the same buffer)
+    uint strip[2][WG];
+    ushort on[2][WG];      // which turns
+    float mix[2][WG];      // the last mix
+    uchar used[2][WG];     // and the last wave each was in the mix
+};
+static_assert(sizeof(WvGuess) == 22 * WG && sizeof(WvGuess) % 64 == 0, "WvGuess");
+inline device WvGuess& wv_g(device WvNode& q) { return *(device WvGuess*)((device uchar*)&q + 64 * (ulong)q.guess); }
+inline device const WvGuess& wv_g(device const WvNode& q) { return *(device const WvGuess*)((device const uchar*)&q + 64 * (ulong)q.guess); }
 // Something new is known of position `id`: for those with shots in the air that rest on the same one, and for its kin.
 inline void wv_news(device const WvNode* nodes, uint id, uint turn) {
     device WvNode* to = (device WvNode*)nodes;
@@ -187,6 +194,8 @@ struct WvHead {
     uint fresh;             // `heap` before `wave_lift`: plans from there on are being written in it (`fl_seen`)
     uint only;              // 1: of the first positions no more is asked than whether they are worth `goal`
     float goal;
+    atomic_uint guesses;    // places for guesses: given out, and in all
+    uint gmax;
     uint eager;             // 1: lists are asked for when a position is made
 };
 // (a new position that is the one a cell leads to without the shots in the air)
@@ -203,6 +212,17 @@ inline uint wv_add(device WvCount& c, uint k) {
     uint g = (i + k + 31) / 32 - (i + 31) / 32;
     if (g != 0) atomic_fetch_add_explicit(&c.groups, g, memory_order_relaxed);
     return i;
+}
+// Room for the guess of position `id`. False: there is no more.
+inline bool wv_new_guess(device WvHead& h, device WvNode& q, uint id) {
+    if (q.guess != 0) return true;
+    const uint g = atomic_fetch_add_explicit(&h.guesses, 1, memory_order_relaxed);
+    if (g >= h.gmax) {
+        atomic_fetch_or_explicit(&h.full, 32768, memory_order_relaxed);
+        return false;
+    }
+    q.guess = (h.nmid - id) * (sizeof(WvNode) / 64) + g * (sizeof(WvGuess) / 64);
+    return true;
 }
 inline uint wv_n(device WvCount& c, uint most) { return min(atomic_load_explicit(&c.n, memory_order_relaxed), most); }
 
@@ -506,14 +526,15 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device const WvState* st
     if (q.base != NONE && q.opened == 0) return;     // (`wave_veil` has asked for it without the shots)
     if (q.nt[0] == 0 || q.nt[1] == 0) return;        // (a list of its turns is not there yet)
     if (q.made == 0) {
+        if (!wv_new_guess(h, q, id)) return;
         for (int z = 0; z < 2; z++) {
             q.n[z] = 1;
             q.fresh[z] = 1;
-            q.on[z][0] = 0;
-            q.used[z][0] = 0;
+            wv_g(q).on[z][0] = 0;
+            wv_g(q).used[z][0] = 0;
             for (int i = 0; i < WG; i++) {
-                q.mix[z][i] = 0;
-                q.strip[z][i] = NONE;
+                wv_g(q).mix[z][i] = 0;
+                wv_g(q).strip[z][i] = NONE;
             }
             q.nx[z] = q.xcap[z] = q.ccap[z] = q.xdone[z] = 0;
             q.full[z] = 0;
@@ -529,12 +550,12 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device const WvState* st
                 if (q.list[z] != o.list[z] || q.nt[z] != o.nt[z]) continue;
                 uint n = 0;
                 for (uint i = 0; i < o.n[z] && n < 8; i++) {
-                    if (o.mix[z][i] > 0) q.on[z][n++] = o.on[z][i];
+                    if (wv_g(o).mix[z][i] > 0) wv_g(q).on[z][n++] = wv_g(o).on[z][i];
                 }
                 if (n == 0) continue;
                 q.n[z] = n;
                 q.fresh[z] = (1u << n) - 1;
-                for (uint i = 0; i < n; i++) q.used[z][i] = 0;
+                for (uint i = 0; i < n; i++) wv_g(q).used[z][i] = 0;
             }
         }
         q.hope[0] = 1000;
@@ -577,9 +598,9 @@ kernel void wave_open(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
         device uint* ex = extras + q.xat[y];
         uint own[WG], news = 0, needs[WX / 32 + 1], used = 0;
         for (int i = 0; i < guess; i++) {
-            own[i] = simd_broadcast_first(q.strip[z][i]);
+            own[i] = simd_broadcast_first(wv_g(q).strip[z][i]);
             news += own[i] == NONE;
-            used |= q.mix[z][i] != 0 ? 1u << i : 0;
+            used |= wv_g(q).mix[z][i] != 0 ? 1u << i : 0;
         }
         bool any_need = false;
         for (uint k = lane; k < nx; k += 32) {
@@ -624,7 +645,7 @@ kernel void wave_open(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
             if (own[i] == NONE || grows) {
                 if (own[i] == NONE) {
                     own[i] = s++;
-                    if (lane == 0) q.strip[z][i] = own[i];
+                    if (lane == 0) wv_g(q).strip[z][i] = own[i];
                 } else if (!fresh) {
                     const uint was = simd_broadcast_first(strips[own[i]].at);
                     for (uint k = lane; k < few + done; k += 32) cells[at + k] = cells[was + k];
@@ -637,7 +658,7 @@ kernel void wave_open(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
             }
             simdgroup_barrier(mem_flags::mem_device);
             if (fresh) {
-                if (lane == 0) strips[own[i]] = WvStrip{id, (uint)q.on[z][i] | (uint)z << 31, first, 0};
+                if (lane == 0) strips[own[i]] = WvStrip{id, (uint)wv_g(q).on[z][i] | (uint)z << 31, first, 0};
                 for (uint k = lane; k < few; k += 32) {
                     cells[first + k] = WvCell{BAD, 0, (ushort)k, 0, 0};
                     todo[to + k] = WvTodo{first + k, own[i]};

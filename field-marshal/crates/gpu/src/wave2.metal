@@ -45,6 +45,7 @@ kernel void wave_born(WV_WORLD, device WvState* states [[buffer(4)]], device WvN
         nodes[n].kin_first = nodes[n].kin_next = 0;
         nodes[n].veil = nodes[n].opened = nodes[n].next = 0;
         nodes[n].spare[0] = r - 1;
+        nodes[n].spare[1] = nodes[n].guess = 0;
         nodes[n].news = nodes[n].took = nodes[n].kin_news = nodes[n].kin_took = nodes[n].told = 0;
     }
     for (int z = 0; z < 2; z++) {
@@ -837,7 +838,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         const uint few = q.few[y];
         uint col[WG];          // (where our guessed turns are in their strips)
         for (int i = 0; i < q.n[z]; i++) {
-            const uint t = q.on[z][i];
+            const uint t = wv_g(q).on[z][i];
             uint at = t < q.few[z] ? t : 0xFFFFFFFF;
             for (uint k = lane; k < q.xdone[z] && t >= q.few[z] && at == 0xFFFFFFFF; k += 32) at = (extras[q.xat[z] + k] & XSHOT) == t ? q.few[z] + k : at;
             col[i] = (q.fresh[z] >> i) & 1 ? 0xFFFFFFFF : simd_min(at);
@@ -845,12 +846,12 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         for (uint k = few + lane; k < few + q.xdone[y]; k += 32) {
             const uint t = extras[q.xat[y] + k - few] & XSHOT;
             int j = q.n[y] - 1;
-            while (j >= 0 && (q.on[y][j] != t || ((q.fresh[y] >> j) & 1) != 0)) j--;
+            while (j >= 0 && (wv_g(q).on[y][j] != t || ((q.fresh[y] >> j) & 1) != 0)) j--;
             for (int i = 0; i < q.n[z] && j >= 0; i++) {
                 if (col[i] == 0xFFFFFFFF) continue;
-                device WvCell& to = cells[strips[q.strip[z][i]].at + k];
+                device WvCell& to = cells[strips[wv_g(q).strip[z][i]].at + k];
                 if (to.child != LATER) continue;
-                WvCell o = cells[strips[q.strip[y][j]].at + col[i]];
+                WvCell o = cells[strips[wv_g(q).strip[y][j]].at + col[i]];
                 if (o.child != NONE && o.child >= LATER) continue;
                 o.turn = t;
                 to = o;
@@ -873,7 +874,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             const uint body = list[extras[q.xat[1 - z] + k - few] & XSHOT] & 31, col = col_of[body];
             for (int i = 0; i < q.n[z] && col > 0; i++) {
                 if ((q.fresh[z] >> i) & 1) continue;
-                const uint at = strips[q.strip[z][i]].at;
+                const uint at = strips[wv_g(q).strip[z][i]].at;
                 const WvCell g = cells[at + col - 1], o = cells[at + k];
                 if (g.child >= LATER || (o.child != NONE && o.child >= LATER)) continue;     // (NONE: exactly its gain)
                 const float2 v = bounds[g.child], e = ests[g.child];
@@ -906,25 +907,25 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         const uint few = q.few[1 - z], many = few + q.nx[1 - z];
         device uint* ex = extras + q.xat[1 - z];
         uint strip[WG];
-        for (int i = 0; i < n; i++) strip[i] = strips[q.strip[z][i]].at;
+        for (int i = 0; i < n; i++) strip[i] = strips[wv_g(q).strip[z][i]].at;
         had.rows = (many + 31) / 32;
         had.there = 0;
         if (n * had.rows > HAD) had.rows = 0;
         const uint rows = n >= 32 ? 0xFFFFFFFF : (1u << n) - 1;
         uint support = 0;
-        for (int i = 0; i < n; i++) support |= q.mix[z][i] != 0 ? 1u << i : 0;
+        for (int i = 0; i < n; i++) support |= wv_g(q).mix[z][i] != 0 ? 1u << i : 0;
         int steps = 0;
         // The mix there was stays as long as it does for what is asked, or this one does not seem better: what was proven for it is
         // not lost.
         const float cap = z == 0 ? q.b : -q.a;
         float was = INFINITY, sum = 0;
-        for (int i = 0; i < n; i++) sum += q.mix[z][i];
+        for (int i = 0; i < n; i++) sum += wv_g(q).mix[z][i];
         if (sum > 0) {
             wv_read(had, support, many, cells, bounds, ests, aims2, strip, sign, lane);
             for (uint k = lane; k < many; k += 32) {
                 float v = 0;
                 for (int i = 0; i < n; i++) {
-                    if (q.mix[z][i] != 0) v += q.mix[z][i] * wv_had(had, i, k, cells, bounds, ests, aims2, strip[i], sign);
+                    if (wv_g(q).mix[z][i] != 0) v += wv_g(q).mix[z][i] * wv_had(had, i, k, cells, bounds, ests, aims2, strip[i], sign);
                 }
                 was = min(was, v / sum);
             }
@@ -952,7 +953,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             }
         }
         if (sum > 0 && (was >= cap - 0.125f * eps || was >= mix[z].holds - 0.25f * eps)) {
-            for (int i = 0; i < WG; i++) mix[z].p[i] = q.mix[z][i];
+            for (int i = 0; i < WG; i++) mix[z].p[i] = wv_g(q).mix[z][i];
             mix[z].holds = was;
             firm[z] = min(firm[z] + 1, 12u);
         } else {
@@ -1048,8 +1049,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             const bool gun = k < few && ((list[k] >> 5) & 7) == 4;
             float off = 2;
             for (int j = 0; j < q.n[1 - z]; j++) {
-                const uint o = q.on[1 - z][j];
-                if (o == t || (gun && (list[o] & 255) == ((list[t] & 31) | 1 << 5))) off = min(off, q.mix[1 - z][j] > 0 ? 0.0f : 1.0f);
+                const uint o = wv_g(q).on[1 - z][j];
+                if (o == t || (gun && (list[o] & 255) == ((list[t] & 31) | 1 << 5))) off = min(off, wv_g(q).mix[1 - z][j] > 0 ? 0.0f : 1.0f);
             }
             after[k / 32] = slack[k / 32] + off * eps;
         }
@@ -1106,10 +1107,10 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             const uint t = mix[z].reply[i];
             const bool any = ((list[t] >> 5) & 7) == 4;
             int k = q.n[y] - 1;
-            while (k >= 0 && (((q.fresh[y] >> k) & 1) != 0 || !(any ? (list[q.on[y][k]] & 255) == ((list[t] & 31) | 1 << 5) : q.on[y][k] == t))) k--;
+            while (k >= 0 && (((q.fresh[y] >> k) & 1) != 0 || !(any ? (list[wv_g(q).on[y][k]] & 255) == ((list[t] & 31) | 1 << 5) : wv_g(q).on[y][k] == t))) k--;
             all_there = k >= 0;
             if (k >= 0) {
-                at[i] = strips[q.strip[y][k]].at;
+                at[i] = strips[wv_g(q).strip[y][k]].at;
                 held[k] += mix[z].weight[i];
             }
         }
@@ -1128,7 +1129,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
             v /= sum;
             const uint t = k < few ? k : extras[q.xat[z] + k - few] & XSHOT;
             bool has = false;
-            for (int i = 0; i < q.n[z]; i++) has = has || q.on[z][i] == t;
+            for (int i = 0; i < q.n[z]; i++) has = has || wv_g(q).on[z][i] == t;
             if (has || v <= mix[z].holds + 0.1f * eps || v <= best) continue;
             best = v;
             who = t;
@@ -1186,8 +1187,8 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
         q.firm[z] = firm[z];
         for (int i = 0; i < WG; i++) {
             mixes[place * 2 * WG + z * WG + i] = mix[z].p[i];
-            if ((work >> (1 + z)) & 1) q.mix[z][i] = mix[z].p[i];
-            if (mix[z].p[i] > 0) q.used[z][i] = q.now & 255;
+            if ((work >> (1 + z)) & 1) wv_g(q).mix[z][i] = mix[z].p[i];
+            if (mix[z].p[i] > 0) wv_g(q).used[z][i] = q.now & 255;
         }
     }
     for (int z = 0; z < 2; z++) {
@@ -1210,7 +1211,7 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     for (int z = 0; z < 2; z++) {
         if (!((q.made >> (1 + z)) & 1)) continue;
         WvSup u;
-        wv_sup(u, mixes + place * 2 * WG + z * WG, &q.strip[z][0], strips, lane);
+        wv_sup(u, mixes + place * 2 * WG + z * WG, &wv_g(q).strip[z][0], strips, lane);
         thread float* p = u.p;
         thread const uint* strip = u.strip;
         const float whole = u.all;
@@ -1305,7 +1306,7 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
                 for (int i = 1; i < u.n; i++) {
                     if (p[i] > p[at]) at = i;
                 }
-                q.best[z][k] = q.on[z][u.who[at]];
+                q.best[z][k] = wv_g(q).on[z][u.who[at]];
                 q.odds[z][k] = p[at] > 0 ? (ushort)clamp(p[at] / whole * 65535, 1.0f, 65535.0f) : 0;
                 p[at] = 0;
             }

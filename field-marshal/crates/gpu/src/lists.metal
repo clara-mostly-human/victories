@@ -231,13 +231,13 @@ inline void wv_hint(thread Ctx& c, thread const Win& W, uint id, int d, device c
             n[z]++;
         }
     }
-    if (n[0] == 0 || n[1] == 0) return;
+    if (n[0] == 0 || n[1] == 0 || !wv_new_guess(h, q, id)) return;
     for (int z = 0; z < 2; z++) {
         for (uint i = 0; i < WG; i++) {
-            if (i < n[z]) q.on[z][i] = on[z][i];
-            q.used[z][i] = 0;
-            q.mix[z][i] = 0;
-            q.strip[z][i] = NONE;
+            if (i < n[z]) wv_g(q).on[z][i] = on[z][i];
+            wv_g(q).used[z][i] = 0;
+            wv_g(q).mix[z][i] = 0;
+            wv_g(q).strip[z][i] = NONE;
         }
         q.n[z] = (ushort)n[z];
         q.fresh[z] = (1u << n[z]) - 1;
@@ -311,9 +311,9 @@ kernel void wave_keep(device const WvState* states [[buffer(4)]], device const W
         const int j = z == 0 ? s.x : 1 - s.x;
         const int2 me = int2(s.f[j].px, s.f[j].py);
         uint last = 0, n = 0;
-        for (uint t = 0; t < q.n[z]; t++) last = max(last, (uint)q.used[z][t]);
+        for (uint t = 0; t < q.n[z]; t++) last = max(last, (uint)wv_g(q).used[z][t]);
         for (uint t = 0; t < q.n[z] && n < HTURNS; t++) {
-            if (q.used[z][t] == last) to.turn[z][n++] = wv_shown(turns[q.list[z] + q.on[z][t]], s.pic, me, false);
+            if (wv_g(q).used[z][t] == last) to.turn[z][n++] = wv_shown(turns[q.list[z] + wv_g(q).on[z][t]], s.pic, me, false);
         }
         to.n[z] = (ushort)n;
     }

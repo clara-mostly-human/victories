@@ -22,13 +22,13 @@ struct WvAims {
 inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uint wave) {
     int at = q.n[z];
     for (int i = 0; i < at; i++) {
-        if (q.on[z][i] == t) return;
+        if (wv_g(q).on[z][i] == t) return;
     }
     if (at == WG) {
         int old = 0;
         at = -1;
         for (int i = 0; i < WG; i++) {
-            int age = (int)((wave - q.used[z][i]) & 255);
+            int age = (int)((wave - wv_g(q).used[z][i]) & 255);
             if (mix[i] == 0 && age > old) {
                 old = age;
                 at = i;
@@ -38,8 +38,8 @@ inline void wv_new(device WvNode& q, int z, uint t, thread const float* mix, uin
     } else {
         q.n[z] = at + 1;
     }
-    q.on[z][at] = t;
-    q.used[z][at] = wave & 255;
+    wv_g(q).on[z][at] = t;
+    wv_g(q).used[z][at] = wave & 255;
     q.fresh[z] |= 1u << at;
 }
 
@@ -338,7 +338,7 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
     device const WvNode& q = nodes[id];
     const int pic = states[id].pic;
     WvSup u;
-    wv_sup(u, mixes + place * 2 * WG + z * WG, &q.strip[z][0], strips, lane);
+    wv_sup(u, mixes + place * 2 * WG + z * WG, &wv_g(q).strip[z][0], strips, lane);
     const uint few = q.few[1 - z], n = aims[at].n;
     device const uint* list = turns + q.list[1 - z];
     device const uint* ex = extras + q.xat[1 - z];
@@ -547,7 +547,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const int self = is_one ? own[lane] : -1;
     WvSup u_;
-    wv_sup(u_, mixes + (rate ? (h.lmax + place) * 2 * WG + (1 - z) * WG : place * 2 * WG + z * WG), &q.strip[z][0], strips, lane);
+    wv_sup(u_, mixes + (rate ? (h.lmax + place) * 2 * WG + (1 - z) * WG : place * 2 * WG + z * WG), &wv_g(q).strip[z][0], strips, lane);
     thread const float* p = u_.p;
     thread const uint* strip = u_.strip;
     const int n = u_.n;
@@ -770,7 +770,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             device const uint* list = turns + q.list[1 - z];
             if (((list[t] ^ list[worst]) & 31) != 0) continue;
             const uint col = col_of[list[t] & 31];
-            const WvCell o = cells[strips[q.strip[z][first]].at + col - 1];
+            const WvCell o = cells[strips[wv_g(q).strip[z][first]].at + col - 1];
             device const WvF& you = s.f[z == 0 ? 1 - x : x];
             const int2 there = int2(you.px, you.py), from = there + wv_come(o.where, 1 - z), before = there + wv_come(o.moved, 1 - z);
             const int2 me = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py) + wv_come(o.where, z);
@@ -853,13 +853,13 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             const float v = found[(from + k) * 32 + lane];
             if (v >= best) continue;
             bool has = false;
-            for (int i = 0; i < q.n[z]; i++) has = has || q.on[z][i] == t;
+            for (int i = 0; i < q.n[z]; i++) has = has || wv_g(q).on[z][i] == t;
             if (has) continue;
             best = v;
             who = t;
         }
         float p[WG];
-        for (int i = 0; i < WG; i++) p[i] = q.mix[z][i];
+        for (int i = 0; i < WG; i++) p[i] = wv_g(q).mix[z][i];
         for (uint k = 0; k < h.shots; k++) {
             const float m = simd_min(who == 0xFFFFFFFF ? INFINITY : best);
             if (m == INFINITY) break;
@@ -892,7 +892,7 @@ kernel void wave_hits(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         device const uint* list = turns + q.list[1 - z];
         const int2 here = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py), there = int2(s.f[z == 0 ? 1 - x : x].px, s.f[z == 0 ? 1 - x : x].py);
         for (int i = 0; i < q.n[z]; i++) {
-            const uint first = strips[q.strip[z][i]].at + few;
+            const uint first = strips[wv_g(q).strip[z][i]].at + few;
             for (uint k = lane; k < nx; k += 32) {
                 const WvCell a = cells[first + k];
                 if (a.child != LATER || a.moved != 0) continue;
