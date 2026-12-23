@@ -412,6 +412,8 @@ impl Ocean {
         }
     }
     /// For measuring, with nothing out: the store moved together with each step in a hand-over of its own.
+    /// For tests: from now on the store's moving together is given up after so many seconds, though the GPU goes on with it.
+    pub fn hasty(&mut self, patience: Option<f64>) { if let Some(g) = &mut self.gather { g.patience = patience; } }
     pub fn time_gather(&mut self, ask: Gathering) -> Result<Vec<(String, f64)>, Lost> { self.gather.as_mut().ok_or(Lost)?.time(ask) }
     /// For measuring, with nothing out: a wave with each stage in a hand-over of its own. The seconds the GPU worked on each. With
     /// `WAsk::both`: the second half of the last one beside the first half of this one, so the first call has only that.
@@ -501,7 +503,8 @@ impl Sea for Ocean {
         }
     }
     fn back(&mut self) -> bool {
-        let mut all = unsafe { gm_out(self.maps[self.now].g.0) == 0 };
+        // (a store that is moved together has a queue of its own)
+        let mut all = unsafe { gm_out(self.maps[self.now].g.0) == 0 } && self.gather.as_mut().is_none_or(|g| g.back());
         if let (true, Some(n)) = (all, &mut self.nine) {
             if let Some(h) = n.hand.take() { unsafe { gm_nine_done(n.q, h.0) }; }
             all = unsafe { gm_nine_drop(n.q) == 1 };

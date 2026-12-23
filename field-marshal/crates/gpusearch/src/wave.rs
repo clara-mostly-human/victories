@@ -4,7 +4,7 @@
 
 use crate::flow::{Lost, Not};
 use crate::share::{Part, Purse, Share, SHARE};
-use crate::tree::{GAct, NONE};
+use crate::tree::{can_be, spoilt, GAct, NONE};
 use crate::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -540,9 +540,19 @@ impl<C: Sea> Waves<C> {
         let ask = self.ask(1);
         self.send(&ask, true);
         if !self.wait(until)? { return Err(Not::Late); }
+        if !self.sound() { return Err(Not::Lost); }
         self.new_root();
         self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
         Ok(())
+    }
+    /// Whether the root's numbers can be true (`tree::can_be`). If not the search is lost, as after a silence.
+    pub fn sound(&mut self) -> bool {
+        let root = self.root as usize;
+        let k = self.sea.store();
+        let ok = k.nodes.get(root).is_some_and(|d| can_be(d.n, d.w, d.v, [0, 1].map(|x| { let from = d.at[x] as usize * ACT_STEP; k.acts.get(from..from + (d.len >> (16 * x) & 0xffff) as usize) })));
+        if !ok && !self.lost { spoilt(); }
+        self.lost |= !ok;
+        ok
     }
     /// Empties the table of children.
     fn forget(&mut self) {
@@ -607,7 +617,8 @@ impl<C: Sea> Waves<C> {
     /// GPU's time. The part may change with every wave.
     pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         let ask = self.ask(self.how.width);
-        self.go(ask, lines, until, ahead, lead)
+        let r = self.go(ask, lines, until, ahead, lead);
+        if self.sound() { r } else { Err(Lost) }
     }
     fn go(&mut self, mut ask: WAsk, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
         if self.lost { return Err(Lost); }
@@ -737,7 +748,7 @@ impl<C: Sea> Waves<C> {
         if !self.begin_with(Some((me, ours))) { return Ok(None); }
         let r = self.go(self.ask(self.how.width), lines, until, ahead, None);
         self.begin_with(None);
-        r.map(Some)
+        if self.sound() { r.map(Some) } else { Err(Lost) }
     }
     /// From now on every line begins with this turn of a fighter, and the other's first turns come in the shares that they have now. None: as ever. false: it is
     /// not one of the root's, or nothing was searched yet. Nothing may be out.
@@ -794,7 +805,7 @@ impl<C: Sea> Waves<C> {
     /// The position this pair of turns leads to becomes the root, with all that was searched under it. false, and nothing
     /// changed: it is not in the tree, or no second line came there. (`plant` is next then.)
     pub fn advance(&mut self, turns: &[RawTurn; 2], cfg: &PvConfig) -> bool {
-        if self.lost || !matches!(self.wait(None), Ok(true)) { return false; }
+        if self.lost || !matches!(self.wait(None), Ok(true)) || !self.sound() { return false; }
         let l = self.lists();
         let [Some(i), Some(j)] = [0, 1].map(|x| l[x].iter().position(|a| a.turn() == turns[x])) else { return false };
         self.move_to(i, j, cfg)
@@ -802,7 +813,7 @@ impl<C: Sea> Waves<C> {
     /// The same when only the position the game came to is known (`pvsearch::Search::advance_to`): of the pairs of turns that
     /// lead to `now`, the one most lines went through.
     pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
-        if self.lost || !matches!(self.wait(None), Ok(true)) { return false; }
+        if self.lost || !matches!(self.wait(None), Ok(true)) || !self.sound() { return false; }
         let l = self.lists();
         let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
         for i in (0..l[0].len()).filter(|i| l[0][*i].n > 0) {

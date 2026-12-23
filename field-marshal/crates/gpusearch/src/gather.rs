@@ -26,6 +26,10 @@ pub(crate) struct Gather {
     got: Buf<Got>,
     most: u32,
     most_acts: u32,
+    /// the GPU gave an error instead of an answer
+    broke: bool,
+    /// for tests: it gives up after so many seconds, whatever `go` is told
+    pub patience: Option<f64>,
 }
 impl Gather {
     /// `kernels`: all that `gather.metal` builds on; `lent`: the store's buffers with their slots, which are `of`'s.
@@ -41,7 +45,13 @@ impl Gather {
             g.buffer(slot, bytes, true)?;
         }
         let got = g.shared(8, 1)?;
-        Ok(Gather { g, got, most, most_acts })
+        Ok(Gather { g, got, most, most_acts, broke: false, patience: None })
+    }
+    /// After a loss: whether nothing of it is with the GPU any more, so that nothing goes over the tree that is planted next.
+    pub fn back(&mut self) -> bool {
+        let all = unsafe { gm_out(self.g.0) == 0 };
+        if all && std::mem::take(&mut self.broke) { unsafe { gm_anew(self.g.0) }; }
+        all
     }
     pub fn stay_ready(&self) { unsafe { gm_ready(self.g.0) } }
     fn steps(&self, n: u32) -> Vec<Step> {
@@ -57,7 +67,14 @@ impl Gather {
         let steps = self.steps(ask.n);
         self.got[0].m = 0;
         unsafe { gm_wave(self.g.0, &ask as *const Gathering as *const c_void, size_of::<Gathering>(), offset_of!(Gathering, level), steps.as_ptr(), steps.len() as i32, self.got.id, 0) };
-        if unsafe { gm_poll(self.g.0, patience, patience) } != 1 { return Err(Lost); }
+        let patience = self.patience.unwrap_or(patience);
+        match unsafe { gm_poll(self.g.0, patience, patience) } {
+            1 => {}
+            r => {
+                self.broke |= r == -1;
+                return Err(Lost);
+            }
+        }
         Ok((self.got[0].m, self.got[0].acts))
     }
     /// For measuring: the seconds each step takes.

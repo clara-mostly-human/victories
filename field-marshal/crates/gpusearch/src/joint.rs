@@ -1660,7 +1660,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     fn ready(&mut self, old: &State) -> bool {
         let _ = self.stop();
         if !self.how.keeps || self.late || self.here.as_ref() != Some(old) || !matches!(self.flow.closed(None), Ok(true)) { self.here = None; }
-        !self.late && !self.waves.lost() && matches!(self.waves.wait(None), Ok(true))
+        !self.late && !self.waves.lost() && matches!(self.waves.wait(None), Ok(true)) && self.sound()
     }
     /// Lines at pairs of turns after the shared positions that both halves went on from, each in its own tree: those of the half that has fewer there.
     /// They count above the pair, but no line of the other half goes on from what they found.
@@ -1719,6 +1719,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         // (of a wave that is out only the lines may be counted so far that ended at the core's pairs)
         let done = self.has_done(&trip).saturating_sub(was);
         self.wait = Some((me, *ours, trip));
+        if !self.sound() { return Err(Lost); }
         // (with none it would seem that there is nothing to do here)
         r.map(|_| Some(done.max(1)))
     }
@@ -1758,6 +1759,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.needs = self.waves.needed();
         let went = until.map_or(0.0, clock::since);
         self.end(until)?;
+        if !self.sound() { return Err(Lost); }
         let late = until.map_or(0.0, clock::since);
         if late > 0.008 && LATE.fetch_add(1, Relaxed) < 100 {
             eprintln!("gpu search: both halves ended {:.0} ms after their time, the last lines began {:.0} ms after it; the waves' store was moved together {} times in {:.0} ms, they told each other {} times, {:.0} ms at most; whole: {}",
@@ -1857,6 +1859,12 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     /// Where attacks at a fighter out of sight are aimed from now on (the core's half hears of it when a search begins).
     pub fn aim(&mut self, s: &State, cfg: &PvConfig) { self.waves.aim(s, cfg) }
     pub fn lost(&self) -> bool { self.waves.lost() || self.flow.lost() }
+    /// Whether both halves' numbers can be true (`Waves::sound`, `Flow::sound`).
+    pub fn sound(&mut self) -> bool {
+        // (with no wave back in time all that is said comes from the core)
+        let core = self.here.is_none() && !self.late || self.flow.sound();
+        self.waves.sound() && core
+    }
     /// (`Waves::recover`, and `Flow::recover`)
     pub fn recover(&mut self) -> bool {
         self.wait = None;

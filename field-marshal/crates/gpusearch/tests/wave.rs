@@ -4,8 +4,9 @@ use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::{FState, State};
 use victris_engine::Engine;
+use victris_gpusearch::flow::Lost;
 use victris_gpusearch::share::{Part, Share};
-use victris_gpusearch::wave::{Slow, WaveHow, Waves, WIDEST};
+use victris_gpusearch::wave::{Sea, Slow, WaveHow, Waves, WIDEST};
 use victris_gpusearch::Tables;
 
 /// A position some way into a game.
@@ -199,4 +200,34 @@ fn small_groups_go_to_the_best_turns() {
     assert!(groups > 200, "{groups} groups");
     assert!(crowds.is_empty(), "{} of {groups} groups: {:?}", crowds.len(), &crowds[..crowds.len().min(4)]);
     assert!(stray.is_empty(), "{} of {groups} groups: {:?}", stray.len(), &stray[..stray.len().min(4)]);
+}
+
+/// A root whose numbers cannot be true (a chip that writes too late, a network gone wrong) ends the search as a silence does, before a turn is chosen by it.
+#[test]
+fn a_tree_that_cannot_be_true_is_given_up() {
+    let (e, net, cfg) = (Engine::shipped("columns-21"), net("columns-21"), PvConfig::default());
+    let how = WaveHow { width: 256, ..WaveHow::with_room(60_000) };
+    let mut w = Waves::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how), &how);
+    let s = start(&e, &net, 3);
+    for spoil in 0..4 {
+        w.plant(0, &s, &cfg).unwrap();
+        w.run(3_000, None, 2, None).unwrap();
+        let best = w.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0);
+        let mut next = s;
+        e.step(&mut next, &best);
+        let root = w.at_root() as usize;
+        let k = w.sea.store();
+        match spoil {
+            0 => k.nodes[root].w = f32::NAN,
+            1 => k.acts[k.nodes[root].at[1] as usize * victris_gpusearch::wave::ACT_STEP].w = f32::NAN,
+            2 => k.nodes[root].at[0] = 986_124_728,
+            _ => k.nodes[root].len |= 0xffff,
+        }
+        if spoil == 1 { assert_eq!(w.run(1_000, None, 2, None), Err(Lost)); } else { assert!(!w.advance_to(&e, &s, &next, &cfg)); }
+        assert!(w.lost() && !w.sound());
+        assert!(w.recover());
+    }
+    w.plant(0, &s, &cfg).unwrap();
+    assert!(w.run(3_000, None, 2, None).unwrap() > 0 && w.sound());
+    w.adds_up().unwrap();
 }

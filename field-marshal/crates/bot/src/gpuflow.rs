@@ -157,6 +157,10 @@ impl Tree {
     fn lost(&self) -> bool {
         any!(self, t => t.lost())
     }
+    /// Whether what it says of the root can be true: a turn is never chosen by a tree that says no.
+    fn sound(&mut self) -> bool {
+        any!(self, t => t.sound())
+    }
     fn sharing(&mut self, how: Option<Sharing>) {
         // (a search in waves goes by the machine's router alone, `victris_gpusearch::share`)
         if let Tree::Flow(f) = self {
@@ -500,7 +504,7 @@ impl Seat {
             self.folder.stalled(&e.map.name);
             // With enough of the time left another search starts afresh; with little left the tree
             // as it stands is worth more (the lines still out count with their turns' averages).
-            if tree.visits() < ENOUGH || until.is_none_or(|u| Instant::now() + SHORT < u) {
+            if !tree.sound() || tree.visits() < ENOUGH || until.is_none_or(|u| Instant::now() + SHORT < u) {
                 return Err(Nothing::Silent);
             }
         }

@@ -332,6 +332,32 @@ fn it_moves_the_store_as_the_core_does() {
         }
     }
 }
+/// A search that gave up waiting while the GPU moved its store together plants no tree before that work is over: it would go over the new one.
+#[test]
+fn a_store_that_is_still_being_moved_spoils_no_new_tree() {
+    let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
+    let how = WaveHow { width: 4096, nodes: 400_000, grown: 200_000, acts: 1_600_000, ring: 1 << 18, known: 1 << 16, ..WaveHow::with_room(1) };
+    let Some(sea) = open(&nets, &engines, &how, false) else { return };
+    let mut w = Waves::new(sea, &how);
+    let cfg = PvConfig::default();
+    for round in 0..9 {
+        let m = round % 3;
+        let s = start(&engines[m], &nets[m], 40 + round as u64);
+        w.plant(m, &s, &cfg).unwrap();
+        w.run(90_000, None, 2, None).unwrap();
+        w.sea.hasty(Some(0.0));
+        assert!(!w.gather_now() && w.lost(), "round {round}: it did not give up");
+        w.sea.hasty(None);
+        let from = std::time::Instant::now();
+        while !w.recover() { assert!(from.elapsed().as_secs_f64() < 5.0, "it does not come back"); }
+        println!("round {round}: of use again after {:.1} ms", from.elapsed().as_secs_f64() * 1e3);
+        w.plant(m, &s, &cfg).unwrap();
+        for _ in 0..4 {
+            w.run(10_000, None, 2, None).unwrap();
+            w.adds_up().unwrap();
+        }
+    }
+}
 /// Every position's own numbers, its turns and what it is, whatever its place in the store.
 fn all_of(w: &mut Waves<Ocean>) -> Vec<(u64, u64, u64, u64)> {
     use std::hash::{DefaultHasher, Hash, Hasher};
