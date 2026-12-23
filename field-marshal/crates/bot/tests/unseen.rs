@@ -69,3 +69,48 @@ fn a_first_sighting_from_a_corner_takes_no_pads() {
     let b = t.belief.unwrap();
     assert!((0..4).all(|i| b.pads[i].available == s.pads[i].available));
 }
+
+/// `healing`: the other, hurt, steps onto a health pad and out of our sight with the same step. The pad must not be believed
+/// used up with nothing gained from it; and when we see the pad empty, it has healed.
+#[test]
+fn what_a_pad_gives_out_of_sight_is_not_lost() {
+    use victris_engine::geom::{add, DIR_VEC};
+    use victris_engine::observe::can_see;
+    for map in ["columns-21", "pillars-21", "arena-21"] {
+        let e = Engine::shipped(map);
+        let sees = |a, b| can_see(&e.rules, &e.map, a, b);
+        let floor: Vec<_> = e.map.floor_tiles().collect();
+        let (n, pad) = e.map.pads.iter().enumerate().find(|(_, p)| p.kind == PadKind::Health).map(|(n, p)| (n, p.pos)).unwrap();
+        // a tile next to the pad, and one of ours that sees it but not the pad
+        let Some((from, me)) = (0..8).map(|d| add(pad, DIR_VEC[d])).filter(|f| floor.contains(f))
+            .find_map(|f| floor.iter().find(|m| sees(**m, f) && !sees(**m, pad)).map(|m| (f, *m))) else { continue };
+        let onto = (0..8u8).find(|d| add(from, DIR_VEC[*d as usize]) == pad).unwrap();
+        let mut t = Tracker::for_engine(e.clone(), 0, 3);
+        (t.unseen_deeds, t.healing) = (true, true);
+        let mut s = e.new_match(3);
+        while s.tick < 40 {
+            t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
+            e.step(&mut s, &[RawTurn::IDLE; 2]);
+        }
+        (s.fighters[0].pos, s.fighters[1].pos, s.fighters[1].hp) = (me, from, 59);
+        t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
+        assert_eq!(t.belief.unwrap().fighters[1].hp, 59, "{map}");
+        let mut events = Vec::new();
+        e.step_events(&mut s, &[RawTurn::IDLE, RawTurn { mv: DirIn::Dir(onto), ..RawTurn::IDLE }], &mut events);
+        assert_eq!((s.fighters[1].hp, s.pads[n].available), (91, false), "{map}: it did not take the pad");
+        let view = View::from_state(&e, &s, 0);
+        assert!(view.enemy.is_none(), "{map}");
+        let told: Vec<Value> = visible_events(&e, &s, 0, &events).iter().map(|v| v.to_json(&e)).collect();
+        t.observe(&view, &told, Some(RawTurn::IDLE));
+        let b = t.belief.unwrap();
+        assert!(b.pads[n].available || b.fighters[1].hp == 91, "{map}: the pad is gone and it has {} hp", b.fighters[1].hp);
+        // we come to where the pad is in view and the other is not
+        e.step(&mut s, &[RawTurn::IDLE; 2]);
+        let look = floor.iter().find(|m| sees(**m, pad) && !sees(**m, s.fighters[1].pos)).copied();
+        s.fighters[1].pos = floor.iter().copied().find(|p| look.is_none() && !sees(pad, *p) && *p != me).unwrap_or(s.fighters[1].pos);
+        s.fighters[0].pos = look.unwrap_or(add(pad, DIR_VEC[(0..8).find(|d| floor.contains(&add(pad, DIR_VEC[*d])) && !sees(add(pad, DIR_VEC[*d]), s.fighters[1].pos)).unwrap()]));
+        t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
+        let b = t.belief.unwrap();
+        assert_eq!((b.fighters[1].hp, b.pads[n].available), (91, false), "{map}: a pad seen empty");
+    }
+}

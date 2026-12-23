@@ -269,6 +269,9 @@ pub struct Playbook {
     /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
     /// worked out from what is shown afterwards.
     pub track_unseen: bool,
+    /// `Tracker::healing`: a hidden opponent gets what the pads it walks onto give, in every guess for itself, and a pad seen
+    /// empty that we did not take tells what it got. Without it, it keeps the hp it was last seen with. Needs `track_unseen`.
+    pub track_healing: bool,
     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
@@ -724,6 +727,7 @@ impl Default for Playbook {
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
             track_unseen: false,
+            track_healing: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
             tree_pv_open: false,
@@ -1003,6 +1007,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("track_unseen").and_then(Value::as_bool) {
             p.track_unseen = x;
+        }
+        if let Some(x) = v.get("track_healing").and_then(Value::as_bool) {
+            p.track_healing = x;
         }
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
@@ -3695,6 +3702,17 @@ fn lines_by(search: &mut victris_engine::pvsearch::Search<'_>, root: &State, by:
     lines + if lines == 500 { search.iterate_threads(root, u32::MAX, 1, Some(by)) } else { 0 }
 }
 
+/// The damage fighter `x` took from the other in these events: all that the other is told of it when it cannot see it.
+fn hits_on(events: &[victris_engine::events::Event], x: usize) -> i32 {
+    use victris_engine::events::Event;
+    let no = x as u8 + 1;
+    events.iter().map(|v| match v {
+        Event::Hit { target, damage, .. } | Event::WallSlam { target, damage, .. } if *target == no => *damage,
+        Event::Collision { damage, .. } => *damage,
+        _ => 0,
+    }).sum()
+}
+
 /// The learned search's decision on a tick with the opponent out of sight (`tree_pv_fog_ticks`).
 ///
 /// A guess is the position with the opponent's fighter set down somewhere it could be. The
@@ -3738,7 +3756,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         }
     }
     // where that leaves the opponent now: (its fighter, weight)
-    let mut places: Vec<(victris_engine::state::Fighter, f32)> = Vec::new();
+    // (with `Tracker::healing` each with the pads as it left them)
+    let mut places: Vec<(victris_engine::state::Fighter, f32, [victris_engine::state::Pad; victris_engine::map::MAX_PADS])> = Vec::new();
+    let mut happened = Vec::new();
     for (from, weight, theirs, ours) in sources.iter() {
         let total: f32 = theirs.iter().map(|a| a.1 as f32).sum();
         if total <= 0.0 {
@@ -3749,8 +3769,34 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             turns[me] = *ours;
             turns[1 - me] = RawTurn { attack: victris_engine::turn::AttackIn::None, ..*turn };
             let mut next = *from;
-            e.step(&mut next, &turns);
-            let o = next.fighters[1 - me];
+            e.step_events(&mut next, &turns, &mut happened);
+            let mut o = next.fighters[1 - me];
+            let mut fits = 1.0;
+            let mut pads = s.pads;
+            if t.healing {
+                // Its hp and the pads are this guess's own: healed where it walked onto a pad, less what the zone took.
+                // Of our hits we are told, so those of the guess do not count, and one that differs there is hardly right.
+                let hurt = hits_on(&happened, 1 - me);
+                o.hp = (o.hp + hurt - t.told_hurt).max(1);
+                o.alive = true;
+                if hurt != t.told_hurt {
+                    fits = 0.01;
+                }
+                for (i, d) in e.map.pads.iter().enumerate() {
+                    if !can_see(&e.rules, &e.map, mine.pos, d.pos) {
+                        pads[i] = next.pads[i];
+                    } else if s.pads[i].available != next.pads[i].available {
+                        // the pad is in view and says otherwise
+                        fits *= 0.01;
+                        if next.pads[i].available {
+                            match d.kind {
+                                victris_engine::map::PadKind::Health => o.hp = (o.hp + e.rules.pickups.as_ref().and_then(|p| p.health.as_ref()).map_or(0, |h| h.amount)).min(e.rules.max_hp),
+                                victris_engine::map::PadKind::Power => o.power_until = s.fighters[1 - me].power_until,
+                            }
+                        }
+                    }
+                }
+            }
             let on_map = o.pos[0] >= 0 && o.pos[1] >= 0 && o.pos[0] < e.map.w && o.pos[1] < e.map.h;
             if !o.alive || !on_map || o.pos == mine.pos || can_see(&e.rules, &e.map, mine.pos, o.pos) {
                 continue;
@@ -3758,20 +3804,20 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             if !t.possible.get((o.pos[1] * e.map.w + o.pos[0]) as usize).copied().unwrap_or(false) {
                 continue;
             }
-            let w = weight * *n as f32 / total;
-            match places.iter_mut().find(|p| p.0 == o) {
+            let w = fits * weight * *n as f32 / total;
+            match places.iter_mut().find(|p| p.0 == o && p.2 == pads) {
                 Some(p) => p.1 += w,
-                None => places.push((o, w)),
+                None => places.push((o, w, pads)),
             }
         }
     }
     // For measuring only: the arena's true state (`ARENA_ORACLE`) in place of the guesses.
     if let Some(truth) = PV_ORACLE.with(|o| *o.borrow()) {
-        places = vec![(truth.fighters[1 - me], 1.0)];
+        places = vec![(truth.fighters[1 - me], 1.0, if t.healing { truth.pads } else { s.pads })];
     }
     if places.is_empty() {
         // nothing the search expected fits what we see: the tracker's own guess
-        places.push((s.fighters[1 - me], 1.0));
+        places.push((s.fighters[1 - me], 1.0, s.pads));
     }
     places.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     places.truncate(pb.tree_pv_fog_guesses.clamp(1, 8) as usize);
@@ -3819,7 +3865,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     }
     // for each search on the GPU: ms since the turn came at its start, its end, and when it ended
     let mut times: Vec<[u64; 3]> = Vec::new();
-    for (o, w) in places.iter() {
+    for (o, w, pads) in places.iter() {
         // A search on the GPU may end some ms after its time, waiting for the last answers. When that has used up
         // the move's time, the guesses left, which have the smallest weights, are not searched: each would take its
         // first batch, 3 ms and such a wait on top.
@@ -3828,9 +3874,10 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         }
         let weight = w / sum;
         let mut root = *s;
+        root.pads = *pads;
         // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
         let known = root.fighters[1 - me];
-        root.fighters[1 - me] = victris_engine::state::Fighter { hp: known.hp, ..*o };
+        root.fighters[1 - me] = victris_engine::state::Fighter { hp: if t.healing { o.hp } else { known.hp }, ..*o };
         spent += weight;
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };

@@ -42,6 +42,7 @@
     "tree_pv_flow_known": 524288,
     "tree_pv_carry": true,
     "track_unseen": true,
+    "track_healing": true,
     "maps": {
       "columns-21": {
         "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100",

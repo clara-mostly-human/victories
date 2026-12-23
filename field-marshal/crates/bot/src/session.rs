@@ -437,6 +437,7 @@ impl Session {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;
                     t.unseen_deeds |= playbook.track_unseen;
+                    t.healing |= playbook.track_healing;
                     Some(t)
                 }
                 Err(e) => {

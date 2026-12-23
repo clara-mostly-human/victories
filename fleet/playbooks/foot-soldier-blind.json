@@ -32,7 +32,8 @@
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
         "tree_pv_carry": true,
-        "track_unseen": true
+        "track_unseen": true,
+        "track_healing": true
       }
     }
   },
