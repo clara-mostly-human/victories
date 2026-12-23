@@ -4,7 +4,8 @@
 //! What is known of a fighter that is out of sight is a [`Guess`]: how likely each tile is with each wait of its feet. In
 //! sight it is one position. From then on it spreads tick by tick over the moves the fighter has, by how often real ones
 //! make them out of sight (`habits::Part::Dark`), and is narrowed by everything we are told: the tiles we see without it,
-//! the tile a shot of theirs was fired from and when, a pad we find empty and when it was taken.
+//! the tile a shot of theirs was fired from and when, a pad we find empty and when it was taken. One that leads, has the
+//! power-up or knows our dash spent comes after us more, one that knows us powered less (`STAND`; `bin/hidstep`).
 //!
 //! They hold the same picture of us. Sight goes both ways, so it starts from the same moment, and we know where they can
 //! be, so also what they can see. A shot at someone out of sight is aimed where that picture says it meets the most
@@ -13,6 +14,7 @@
 use crate::geom::{chebyshev, P};
 use crate::habits::{self, FEET, ZONE};
 use crate::map::PadKind;
+use crate::stillworth::Worth;
 use crate::movemap::dangers::{Dodge, Late};
 use crate::movemap::facts::Facts;
 use crate::movemap::{parallel, Board, Mirror, MoveMap, Wait, GOS};
@@ -46,6 +48,8 @@ const TURNS: usize = 3;
 const PLAN: usize = 5;
 /// Songbird's shots hit this much more often than `Unseen::risk` says (39 for 25 in 60 games).
 const REAL: f32 = 1.5;
+/// In the settled tables: hp a tick from songbird's shots without an aim, up to this many tiles away (1,674 games, columns-guns6-dec23.json).
+const BLIND: [(i32, f32); 6] = [(2, 0.491), (4, 0.237), (6, 0.148), (8, 0.1), (12, 0.043), (99, 0.033)];
 
 /// How likely a fighter is on each tile with each wait: by tile (its place in `MoveMap::tiles`), then wait. Adds up to 1.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +102,9 @@ pub struct Tables<'a> {
     pub n: usize,
     pub w: usize,
     weights: Vec<f32>,
+    /// how much the habits count beside the rest, and the rest (`COMES`)
+    habit: f32,
+    comes: [f32; COMES],
     /// what the weights make of every move, no pad near its time and the zone wide: by the home of the one it hides from, by
     /// what it may do and move, by its tile (`habits::sums`)
     plain: Vec<f32>,
@@ -149,8 +156,11 @@ fn kind(go: usize) -> usize {
 }
 
 impl<'a> Tables<'a> {
-    /// `weights`: those of `habits::Part::Dark`.
-    pub fn new(e: &'a Engine, facts: &'a Facts, weights: Vec<f32>) -> Tables<'a> {
+    /// `weights`: those of `habits::Part::Dark`, and after them how much they count and `COMES` (without: 1 and nothing).
+    pub fn new(e: &'a Engine, facts: &'a Facts, mut weights: Vec<f32>) -> Tables<'a> {
+        let rest = weights.split_off(habits::WEIGHTS);
+        let habit = rest.first().copied().unwrap_or(1.0);
+        let comes = std::array::from_fn(|k| rest.get(1 + k).copied().unwrap_or(0.0));
         let m = facts.m;
         let (n, w) = (m.tiles.len(), m.n_waits());
         let place = |t: u16| m.place(t) as u16;
@@ -175,7 +185,7 @@ impl<'a> Tables<'a> {
             std::array::from_fn(|k| f[k].map_or(NOWHERE, |p| p as u16))
         }).collect();
         let outlook = (0..n).map(|a| Outlook::new(e, facts, a)).collect();
-        Tables { e, m, facts, n, w, weights, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen }
+        Tables { e, m, facts, n, w, weights, habit, comes, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen }
     }
 
     /// How big it is.
@@ -193,7 +203,7 @@ impl<'a> Tables<'a> {
     /// As `meets`, with whoever is hit or has seen the shot taken out before the rest moves on.
     pub fn meets_once(&self, from: P, dir: P, g: &Guess, at: usize, tick: i32, pads: &[i32]) -> f32 {
         let (hits, seen) = self.dodge.late_by_tick(from, dir, &self.dodge.aimed(from, dir), &self.seen_from, FLIGHT);
-        let odds = self.odds(at, &Known { tick, pads: pads.to_vec(), missing: 0.0 });
+        let odds = self.odds(at, &Known { tick, pads: pads.to_vec(), missing: 0.0, stand: [0.0; STAND] });
         let (mut g, mut sum) = (g.clone(), 0.0);
         for (k, seen) in seen.iter().enumerate() {
             g = self.step(&g, &odds);
@@ -279,6 +289,11 @@ impl<'a> Tables<'a> {
             (due, on, by)
         });
         let feet = |can: usize| m.waits.iter().position(|w| w.held == 0 && w.step == (can & 1 == 0) as i32 && w.dash == 5 * (can & 2 == 0) as i32).unwrap_or(0);
+        let [near, sight, dash]: [f32; 3] = std::array::from_fn(|k| {
+            let by = &self.comes[k * (1 + STAND)..][..1 + STAND];
+            by[0] + by[1..].iter().zip(&b.stand).map(|x| x.0 * x.1).sum::<f32>()
+        });
+        let away: Vec<f32> = m.tiles.iter().map(|t| chebyshev(m.tile(*t), m.tile(m.tiles[from])) as f32).collect();
         let mut out = vec![0.0f32; 4 * GOS * n];
         out[..n].fill(1.0);
         for can in 1..4 {
@@ -301,6 +316,7 @@ impl<'a> Tables<'a> {
                         *x += self.weights[FEET + k] * by * (near(t, wait) - 1.0 - near(to, then)).clamp(-4.0, 4.0);
                         *x += self.weights[FEET + 2 + k] * by * on.contains(&to) as u8 as f32;
                     }
+                    *x = *x * self.habit + near * (away[t] - away[to]) + sight * self.sees[from][to] as u8 as f32 + dash * (go > 8) as u8 as f32;
                     most = most.max(*x);
                 }
                 let mut all = 0.0;
@@ -345,7 +361,7 @@ impl<'a> Tables<'a> {
     }
 
     /// The wait of the map nearest to this one (the map knows none that is stunned or slowed).
-    fn wait(&self, step: i32, dash: i32, held: bool) -> usize {
+    pub fn near(&self, step: i32, dash: i32, held: bool) -> usize {
         let far = |w: &Wait| 100 * (w.held != held as i32) as i32 + 10 * (w.step - step).abs() + (w.dash - dash).abs();
         (0..self.w).min_by_key(|x| far(&self.m.waits[*x])).unwrap()
     }
@@ -471,6 +487,12 @@ fn aims(d: &Dodge, from: P, sees: &[Board]) -> Vec<Aim> {
     kept
 }
 
+/// What of the way two fighters stand to each other makes the one out of sight come or stay away: its lead in hp (by 50, at most 75), whether it has
+/// the power-up, whether the other has it, whether the other's dash is spent, and whether it is out of sight for no more than 3 turns.
+const STAND: usize = 5;
+/// By what a move does, a step nearer (or away), one into the other's sight and a dash: how much it counts always, and by each of `STAND`.
+const COMES: usize = 3 * (1 + STAND);
+
 /// What a guess hangs on beside the tiles.
 #[derive(Clone, Debug)]
 pub(crate) struct Known {
@@ -479,6 +501,8 @@ pub(crate) struct Known {
     pads: Vec<i32>,
     /// the share of its hp the fighter lacks
     missing: f32,
+    /// how the two stand to each other
+    stand: [f32; STAND],
 }
 
 #[derive(Clone)]
@@ -581,15 +605,23 @@ impl<'a> Unseen<'a> {
             }
         }
         self.mine = (v.me.hp, v.tick + v.me.power_ticks_left.unwrap_or(0));
-        let known = Known { tick: v.tick, pads: self.pads.clone(), missing: (t.e.rules.max_hp - self.hp) as f32 / t.e.rules.max_hp as f32 };
-        let ours = Known { missing: (v.me.max_hp - v.me.hp) as f32 / v.me.max_hp as f32, ..known.clone() };
+        let lead = (self.hp - v.me.hp) as f32 / 50.0;
+        let has = |until: i32| (until > v.tick) as u8 as f32;
+        let early = self.seen.map_or(0.0, |s| (v.tick - s <= 3) as u8 as f32);
+        let stand = [lead.clamp(-1.5, 1.5), has(self.power), has(self.mine.1), (v.me.cd_dash > 0) as u8 as f32, early];
+        let known = Known { tick: v.tick, pads: self.pads.clone(), missing: (t.e.rules.max_hp - self.hp) as f32 / t.e.rules.max_hp as f32, stand };
+        let ours = Known { missing: (v.me.max_hp - v.me.hp) as f32 / v.me.max_hp as f32, stand: [-stand[0], stand[2], stand[1], has(self.dash), early], ..known.clone() };
         // both a tick on
         self.then = OnceLock::new();
         if self.tick != i32::MIN {
             let likeliest = self.likeliest();
+            // (they went by where we were before our move)
+            let before = self.past.back().filter(|_| gone == 1);
+            let theirs = before.map_or_else(|| t.odds(at, &known), |p| t.odds(p.at, &p.known));
+            let odds = t.odds(likeliest, &ours);
             for _ in 0..gone.min(20) {
-                self.them = t.step(&self.them, &t.odds(at, &known));
-                self.us = t.step(&self.us, &t.odds(likeliest, &ours));
+                self.them = t.step(&self.them, &theirs);
+                self.us = t.step(&self.us, &odds);
             }
         }
         self.tick = v.tick;
@@ -602,11 +634,11 @@ impl<'a> Unseen<'a> {
             let held = o.state == FState::Recovering;
             let fits = |x: usize| t.m.waits[x].dash == dash && (t.m.waits[x].held > 0) == held;
             if !self.them.narrowed(t.w, |b, x| (b == tile && fits(x)) as u8 as f32) {
-                let mut g = t.at(o.pos, t.wait(0, dash, held));
-                g.0.iter_mut().zip(t.at(o.pos, t.wait(1, dash, held)).0).for_each(|(a, b)| *a = (*a + b) / 2.0);
+                let mut g = t.at(o.pos, t.near(0, dash, held));
+                g.0.iter_mut().zip(t.at(o.pos, t.near(1, dash, held)).0).for_each(|(a, b)| *a = (*a + b) / 2.0);
                 self.them = g;
             }
-            self.us = t.at(v.me.pos, t.wait(v.me.cd_move, v.me.cd_dash, v.me.state == FState::Recovering));
+            self.us = t.at(v.me.pos, t.near(v.me.cd_move, v.me.cd_dash, v.me.state == FState::Recovering));
             self.hp = o.hp;
             self.power = v.tick + o.power_ticks_left.unwrap_or(0);
             self.dash = v.tick + dash;
@@ -661,6 +693,26 @@ impl<'a> Unseen<'a> {
     pub fn next(&self) -> Next {
         let now = self.past.back().unwrap();
         [self.t.ahead(&self.them, now.at, &now.known), self.t.ahead(&self.us, self.likeliest(), &now.known)]
+    }
+
+    /// How likely each of their moves is by habit from this place with this wait, and where it ends with which wait. None: a move there isn't.
+    pub fn their_moves(&self, odds: &[f32], at: usize, wait: usize) -> [Option<(f32, usize, usize)>; GOS] {
+        let t = self.t;
+        std::array::from_fn(|g| {
+            let p = odds[(t.can[wait] * GOS + g) * t.n + at];
+            (p > 0.0).then(|| (p, t.to[g][at] as usize, t.next[wait][kind(g)]))
+        })
+    }
+
+    /// How the two of us stand to each other, for what is out of sight of us (`STAND`).
+    pub fn stand(&self) -> [f32; STAND] {
+        self.past.back().map_or([0.0; STAND], |p| p.known.stand)
+    }
+
+    /// Their odds as the next step of the picture has them, for `their_moves`.
+    pub fn their_odds(&self) -> Vec<f32> {
+        let now = self.past.back().unwrap();
+        self.t.odds(now.at, &now.known)
     }
 
     /// A turn on: what they may have fired in the one just over is in the air now.
@@ -777,6 +829,34 @@ impl<'a> Unseen<'a> {
         Some(std::array::from_fn(|g| self.hits_after(&danger, &least, 0, at, wait, g).map(|h| h * REAL * gun.damage as f32 * more)))
     }
 
+    /// What the position after each of our moves is worth from there on, in hp, over where they can be then, without the shots from out of sight that
+    /// are in the tables on average for the turns `risk_hp` looks at.
+    pub fn settled(&self, worth: &Worth) -> Option<[Option<f32>; GOS]> {
+        let (t, m) = (self.t, self.t.m);
+        let (pos, wait) = self.feet?;
+        let at = m.place(m.tile_at(pos));
+        let them = &self.then().0[0][0].0;
+        let left = [self.mine.1, self.power].map(|p| p - self.tick - 1);
+        Some(std::array::from_fn(|g| {
+            let (step, dash, held) = t.dodge.waited((wait.step, wait.dash, wait.held), kind(g), false)?;
+            m.may(m.tiles[at], 0, g)?;
+            let to = t.to[g][at] as usize;
+            Some(worth.over(to, t.near(step.min(1), dash, held > 0), them, left) + self.blind_on_average(to))
+        }))
+    }
+
+    /// What the settled tables take for shots without an aim in the next turns, with us on tile `to`.
+    fn blind_on_average(&self, to: usize) -> f32 {
+        let (t, m) = (self.t, self.t.m);
+        let at = m.tile(m.tiles[to]);
+        self.then().0[0].iter().take(TURNS).map(|next| {
+            next.tiles(t.w).iter().enumerate().filter(|x| *x.1 > 1e-4 && !t.sees[to][x.0]).map(|(b, p)| {
+                let far = chebyshev(at, m.tile(m.tiles[b]));
+                p * BLIND.iter().find(|x| far <= x.0).map_or(0.0, |x| x.1)
+            }).sum::<f32>()
+        }).sum()
+    }
+
     /// How many of their shots hit us on average from tick `k` on if we make this move then and go the safest way after it.
     fn hits_after(&self, danger: &[Vec<f32>], least: &[Vec<f32>], k: usize, at: usize, wait: Wait, go: usize) -> Option<f32> {
         let (t, m) = (self.t, self.t.m);
@@ -784,7 +864,7 @@ impl<'a> Unseen<'a> {
         let (to, then) = (t.to[go][at] as usize, Wait { step, dash, held });
         m.may(m.tiles[at], 0, go)?;
         let on = m.waits.iter().position(|w| *w == then);
-        let near = on.unwrap_or_else(|| t.wait(step.min(1), dash, held > 0));
+        let near = on.unwrap_or_else(|| t.near(step.min(1), dash, held > 0));
         let later = match on {
             _ if k + 1 == PLAN => 0.0,
             Some(x) => least[k + 1][to * t.w + x],
@@ -958,7 +1038,8 @@ impl<'a> Unseen<'a> {
             self.past[k].them = g;
         }
         for k in k + 1..self.past.len() {
-            let (at, odds) = (self.past[k].at, t.odds(self.past[k].at, &self.past[k].known));
+            let (at, before) = (self.past[k].at, &self.past[k - 1]);
+            let odds = t.odds(before.at, &before.known);
             let mut g = t.step(&self.past[k - 1].them, &odds);
             if !g.narrowed(t.w, |b, _| (!t.sees[at][b] && b != at) as u8 as f32) {
                 g = t.anywhere(at);
@@ -987,7 +1068,7 @@ mod tests {
                 let to = m.tile(m.image(m.tile_at(d.pos), x));
                 pads[e.map.pads.iter().position(|p| p.pos == to).unwrap()] = 7 * k as i32;
             }
-            Known { tick: 230, pads, missing: 0.4 }
+            Known { tick: 230, pads, missing: 0.4, stand: [0.5, 1.0, 0.0, 1.0, 0.0] }
         };
         let plain = Mirror { x: false, y: false };
         let middle = |a: &usize| m.mirrors.iter().filter(|x| m.image(m.tiles[*a], **x) == m.tiles[*a]).count() > 1;

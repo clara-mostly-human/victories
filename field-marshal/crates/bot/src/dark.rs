@@ -7,6 +7,9 @@
 //!   saves the most hp, if by the search's own results it doesn't lose more than that (`unseen_worth` of the value for a hp, 0.01).
 //! - `unseen_seek`: with either, what a move gives up of going after the other or exploring (`victris_engine::seek`) counts beside
 //!   its risk, hp for hp times this.
+//! - `unseen_still`: with either, a file (`bin/hidworth --pack`) with what every position is worth from there on. Each move is then counted in full,
+//!   in hp and without weights (`Unseen::counted`), in place of `unseen_seek`. Lost 3-11 and 0-8 to the bot without it: the tables tell good
+//!   places from bad ones, but between the moves of one turn out of sight they tell nothing of what comes (`bin/hidworth --moves`).
 //! - `unseen_fire`: with either, the gun is fired blind at the best aim after the move from this chance of a sure hit on, when it is
 //!   ready and the turn has no other attack; and with `unseen_near` what that brings beyond the chance counts for the move. On 60
 //!   games against songbird our bots fired 10.9 blind shots a game with 0.9 sure hits; from 0.06 on it is 11.4 with 1.6.
@@ -21,6 +24,7 @@ use victris_engine::geom::{DIR_VEC, P};
 use victris_engine::rules::AttackKind;
 use victris_engine::state::State;
 use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
+use victris_engine::stillworth::Worth;
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
 
@@ -40,6 +44,15 @@ pub fn work_out(e: &Engine) -> Option<&'static Tables<'static>> {
         let weights = odds.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         Tables::new(e, Box::leak(Box::new(Facts::of_feet(e))), weights)
     }))
+}
+
+/// What every position is worth from there on, by the file the playbook names. (One map so far.)
+static STILL: OnceLock<Worth> = OnceLock::new();
+
+/// Reads that file if there is one and it isn't read yet.
+pub fn settle(pb: &Playbook, e: &Engine) {
+    let Some(t) = slot(&e.map.name).filter(|_| on(pb) && !pb.unseen_still.is_empty()).and_then(|s| s.0.get()) else { return };
+    STILL.get_or_init(|| std::fs::read(&pb.unseen_still).map_err(|x| x.to_string()).and_then(|b| Worth::unpacked(t.m, &b)).unwrap_or_else(|x| panic!("{}: {x}", pb.unseen_still)));
 }
 
 /// Whether the playbook asks for any of this.
@@ -86,6 +99,10 @@ impl Shots {
 /// the plan, less what our own best shot after it brings; and less the one that loses least.
 pub fn risks(t: &Tracker, pb: &Playbook, shots: Option<&Shots>) -> Option<[f32; GOS]> {
     let d = t.dark.as_ref().filter(|_| on(pb))?;
+    if let Some(worth) = STILL.get().filter(|_| !pb.unseen_still.is_empty()).and_then(|w| d.counted(w)) {
+        let best = worth.iter().flatten().copied().fold(f32::MIN, f32::max);
+        return Some(worth.map(|x| x.map_or(1000.0, |x| best - x)));
+    }
     let mut hp = d.risk_hp()?;
     if pb.unseen_seek > 0.0 {
         // (slowed or stunned: the danger alone)

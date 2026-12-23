@@ -18,7 +18,9 @@ use victris_engine::turn::{DirIn, RawTurn};
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
 
-const ARMS: [&str; 11] = ["record", "record, dodging", "least risk", "stand", "record unless 0.02 hp safer", "record unless 0.05 hp safer", "record unless 0.2 hp safer", "record unless 0.1 hp safer", "record unless 0.05 hp safer, then any move", "record unless 0.05 hp safer, then the worst", "any move in one turn of ten"];
+const ARMS: [&str; 13] = ["record", "record, dodging", "least risk", "stand", "record unless 0.02 hp safer", "record unless 0.05 hp safer", "record unless 0.2 hp safer", "record unless 0.1 hp safer", "record unless 0.05 hp safer, then any move", "record unless 0.05 hp safer, then the worst", "any move in one turn of ten", "counted in full", "record unless 0.5 hp better, counted in full"];
+/// What every position is worth from there on (the file in the environment's STILL), for the ways that count in full.
+static STILL: std::sync::OnceLock<victris_engine::stillworth::Worth> = std::sync::OnceLock::new();
 const TAIL: usize = 5;
 
 fn go(k: usize) -> RawTurn {
@@ -83,6 +85,9 @@ fn main() {
     let facts = &Facts::of_feet(&e);
     let w: Vec<f32> = std::fs::read(&args[3]).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     let t = Tables::new(&e, facts, w);
+    if let Ok(f) = std::env::var("STILL") {
+        STILL.get_or_init(|| victris_engine::stillworth::Worth::unpacked(t.m, &std::fs::read(f).unwrap()).unwrap());
+    }
     let gun = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap() as u8;
     let ice = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Area { .. })).unwrap() as u8;
     let list: Vec<String> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').next().unwrap().to_string()).take(games).collect();
@@ -188,6 +193,12 @@ fn run(e: &Engine, r: &victris_engine::replay::Replay, from: &State, u: &Unseen,
                 5 => unless(0.05),
                 6 => unless(0.2),
                 // (controls: its shots are aimed at the recorded way, so any other way loses less to them)
+                11 | 12 => {
+                    let all = STILL.get().filter(|_| hidden).and_then(|w| u.counted(w)).unwrap_or([None; GOS]);
+                    let hp = |g: usize| all[g].unwrap_or(-1000.0);
+                    let best = (0..GOS).max_by(|a, b| hp(*a).total_cmp(&hp(*b))).unwrap();
+                    if hp(best) - hp(real) > if arm == 11 { 0.0 } else { 0.5 } { best } else { real }
+                }
                 8 | 9 | 10 => {
                     let all: Vec<usize> = (0..GOS).filter(|g| may(*g) && *g != real).collect();
                     let dice = (s.tick as u64 * 0x9E37_79B9_7F4A_7C15 ^ r.seed as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 33;

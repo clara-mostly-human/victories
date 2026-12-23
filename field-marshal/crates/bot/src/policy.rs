@@ -452,6 +452,8 @@ pub struct Playbook {
     pub unseen_worth: f64,
     /// (`crate::dark`) With one of those two: how much going after the other or exploring counts beside the risk. 0: off.
     pub unseen_seek: f64,
+    /// (`crate::dark`) With one of those two: a file with what every position is worth from there on (`stillworth`). "": off.
+    pub unseen_still: String,
     /// (`crate::dark`) With one of the first two: a blind shot at the best aim from this chance of a sure hit on. 0: off.
     pub unseen_fire: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
@@ -826,6 +828,7 @@ impl Default for Playbook {
             unseen_near: 0.0,
             unseen_worth: 0.01,
             unseen_seek: 0.0,
+            unseen_still: String::new(),
             unseen_fire: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
@@ -1239,6 +1242,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_near").and_then(Value::as_f64) {
             p.unseen_near = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("unseen_still").and_then(Value::as_str) {
+            p.unseen_still = x.to_string();
         }
         if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
             p.unseen_seek = x.clamp(0.0, 4.0);
@@ -2413,6 +2419,7 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     }
     if crate::dark::on(&on) {
         crate::dark::work_out(&Engine::shipped(map));
+        crate::dark::settle(&on, &Engine::shipped(map));
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
