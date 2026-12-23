@@ -223,8 +223,8 @@ What is known of it on pillars, generation 140 at 800 lines: 85-100-15 in the fi
 of sight, `hidroll --changed`): 2.9 hp ahead after 10 ticks (1.8 to 3.9), 1.7 after 20 (0.4 to 3.0), 1.1 after 40 (-0.5 to 2.7). Where it gives up something at a pad it is ahead too.
 The whole 440 games: 206-202-32 (50.5% +-4.5).
 
-**Next build: c4e969217 (the joined program e64eb2391 with the two changes below), with the same playbooks and lists.** Not run on a chip yet: on the Mac,
-`whole_games_with_the_root_held_to_some_moves` has to pass first. Don't build 382ce3023, b2b0a5e0f or 6945e4ea7: with a plan (`plan_within`) they give the tree up on every move.
+**From the pull request of `unseen_open`'s rule beside the search on, with the same playbooks and lists.** Not on pillars before its games are in: against the same bot without
+the rule the new price stands at 39-16-5 on columns and 24-32-4 on pillars (Dec 23).
 
 - The rule's work runs beside the search. After the search it takes under 0.1 ms; before, it took 5 to 20 ms more than the move had, now and then 70. What isn't there 5 ms
   after the move's time is left out. It gives the same choice (2,494 hidden moves of games on both maps).
