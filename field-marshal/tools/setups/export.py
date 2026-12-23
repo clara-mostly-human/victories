@@ -40,6 +40,11 @@ for pl,D in P.items():
         elif m[1]: r['stunned']=True
         rows.append(r)
 rows.sort(key=lambda r:(-r['gain'],r['id']))
+seen=set(); one=[]
+for r in rows:
+    k=hashlib.md5(json.dumps({k:v for k,v in r.items() if k!='id'}).encode()).digest()   # two sets of waits can read the same once written
+    if k not in seen: seen.add(k); one.append(r)
+twice=len(rows)-len(one); rows=one
 with open(out+'.part','w') as o:
     for r in rows: o.write(json.dumps(r,separators=(',',':'))+'\n')
 import os; os.replace(out+'.part',out)
