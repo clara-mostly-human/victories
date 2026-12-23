@@ -129,6 +129,8 @@ pub struct MoveGpu<'a> {
     at: usize,
     /// how deep `FAR` is
     pub far: usize,
+    /// how many positions the last run went over, and in how many ticks
+    pub went: (u64, usize),
 }
 
 impl Drop for MoveGpu<'_> {
@@ -184,7 +186,7 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0 };
+        let g = MoveGpu { p, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0, went: (0, 0) };
         for v in V.into_iter().chain(FAR) {
             g.buf::<i16>(v, g.rows() * places);
         }
@@ -360,6 +362,7 @@ impl<'a> MoveGpu<'a> {
         assert!(arms.len() == needs.len() && arms.len() <= MOST_TICKS);
         let ww = self.waits * self.waits;
         let lists = self.buf::<u32>(LISTS, MOST_TICKS * (ww + self.m.mirrors.len() * (self.homes + self.places)));
+        self.went = (0, arms.len());
         let (mut runs, mut at, mut then) = (Vec::new(), 0, then);
         let mut put = |v: &[u32]| {
             lists[at..at + v.len()].copy_from_slice(v);
@@ -392,6 +395,7 @@ impl<'a> MoveGpu<'a> {
                 let waits = put(&w);
                 for (homes, n_homes, places, n_places) in &parts {
                     let consts = consts_of([k as u32, x.from, waits, *homes, *n_homes, *places]);
+                    self.went.0 += *n_places as u64 * *n_homes as u64 * w.len() as u64;
                     let kernel = if then.is_some() { x.back } else { self.ends };
                     runs.push(Run { kernel, bufs, from: [0; NARGS], consts, grid: [*n_places, w.len() as u32 * n_homes, 1], group: 64, by: NONE, alone });
                     alone = 1;
@@ -462,6 +466,21 @@ impl<'a> MoveGpu<'a> {
         self.run(far.then_some(FAR[power]), &arms, &needs)
     }
 
+    /// The whole search for one board: `ticks` is how far to look at least while weapons are not ready yet (14 are enough
+    /// after `settle`), then on through the far part.
+    pub fn turn(&mut self, now: &Now, ticks: usize) -> Result<Turn, String> {
+        self.search(now, ticks, 1, false)?;
+        let ([a, b], [wa, wb]) = (now.tiles, now.waits);
+        let goes = [(a, wa), (b, wb)].map(|(t, w)| (0..GOS).filter(|g| self.m.may(t, w, *g).is_some()).collect::<Vec<_>>());
+        let v = self.values();
+        let worth: Vec<Vec<f64>> = goes[0].iter().map(|ga| goes[1].iter().map(|gb| {
+            let (a2, b2) = self.m.after(a, b, *ga, *gb);
+            v[self.place(a2, b2, self.m.may(a, wa, *ga).unwrap(), self.m.may(b, wb, *gb).unwrap())] as f64 / HP as f64
+        }).collect()).collect();
+        let (value, x, y) = solve(&worth);
+        Ok(Turn { goes, worth, mix: [x, y], value })
+    }
+
     /// What every position is worth to us (in 1/`HP` hp), by our wait, their wait, our home and their place; `older`: a
     /// tick later.
     pub fn values(&self) -> &[i16] {
@@ -492,6 +511,47 @@ impl<'a> MoveGpu<'a> {
         let (h, by) = self.home_of[place(a)];
         self.index(h as usize, wa, wb, place(self.m.image(b, by)))
     }
+}
+
+/// The first turn of a search.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    /// our goes and theirs (0 stands still, 1 to 8 step, 9 to 16 dash, as `MoveMap::GOS`)
+    pub goes: [Vec<usize>; 2],
+    /// by our go and theirs, the worth in hp of the position after them, the setups of later ticks in it
+    pub worth: Vec<Vec<f64>>,
+    /// how often each side should make each of its goes, and what that is worth to us
+    pub mix: [Vec<f64>; 2],
+    pub value: f64,
+}
+
+/// What a game is worth to the side of the rows with both mixing, and the two mixes (the simplex).
+pub fn solve(a: &[Vec<f64>]) -> (f64, Vec<f64>, Vec<f64>) {
+    let (m, n) = (a.len(), a[0].len());
+    let low = a.iter().flatten().fold(f64::MAX, |x, y| x.min(*y)) - 10.0;
+    let mut t: Vec<Vec<f64>> = a.iter().enumerate().map(|(i, r)| r.iter().map(|v| (v - low) / 10.0).chain([1.0 + 1e-10 * (i as f64 * 0.618).fract()]).collect()).collect();
+    t.push((0..=n).map(|j| if j < n { -1.0 } else { 0.0 }).collect());
+    // (who is in the mix: below n a column, from n on a row)
+    let (mut rows, mut cols): (Vec<usize>, Vec<usize>) = ((n..n + m).collect(), (0..n).collect());
+    for _ in 0..1000 {
+        let Some(q) = (0..n).filter(|j| t[m][*j] < -1e-12).min_by(|x, y| t[m][*x].total_cmp(&t[m][*y])) else { break };
+        let p = (0..m).filter(|i| t[*i][q] > 1e-12).min_by(|x, y| (t[*x][n] / t[*x][q]).total_cmp(&(t[*y][n] / t[*y][q]))).unwrap();
+        let inv = 1.0 / t[p][q];
+        t[p].iter_mut().for_each(|x| *x *= inv);
+        let own = t[p].clone();
+        for i in (0..=m).filter(|i| *i != p) {
+            let f = t[i][q];
+            t[i].iter_mut().zip(&own).for_each(|(x, y)| *x -= f * y);
+            t[i][q] = -f * inv;
+        }
+        t[p][q] = inv;
+        std::mem::swap(&mut rows[p], &mut cols[q]);
+    }
+    let sum = t[m][n];
+    let (mut x, mut y) = (vec![0.0; m], vec![0.0; n]);
+    rows.iter().enumerate().filter(|r| *r.1 < n).for_each(|(i, j)| y[*j] = t[i][n].max(0.0) / sum);
+    cols.iter().enumerate().filter(|c| *c.1 >= n).for_each(|(j, i)| x[*i - n] = t[m][j].max(0.0) / sum);
+    (10.0 / sum + low, x, y)
 }
 
 fn text(err: &[c_char]) -> String {

@@ -3,14 +3,17 @@
 //! movegpu [MAP] --setups FILE [--ticks N] [--far N] [--anew] [--check N] [--boards N] [--again N] [--linger S]
 //!
 //! FILE: the setups (`setuppack::Pack`), as lines or packed (then it ends in .pack; one is written beside the lines).
+//! --games DIR: from --each ticks of every recorded game there on this map, only timed.
 //! --far: how deep the far part is worked out (kept beside FILE; --anew: not from there). --check: positions to work out again on the CPU from the tick after, trying
 //! every pair of moves. --boards: how many boards to search from.
 
 use std::time::Instant;
-use victris_engine::movemap::{MoveMap, GOS};
+use victris_engine::movemap::{wait_of, MoveMap, GOS};
+use victris_engine::replay::parse_replay;
+use victris_engine::setupbook::{waits, weapons};
 use victris_engine::setuppack::Pack;
 use victris_engine::Engine;
-use victris_movegpu::{Arms, MoveGpu, Now, HP};
+use victris_movegpu::{solve, Arms, MoveGpu, Now, HP};
 
 struct Dice(u64);
 impl Dice {
@@ -66,6 +69,9 @@ fn main() {
     }
     let mut dice = Dice(7);
     let n = m.n_waits();
+    if let Some(dir) = word("--games") {
+        return games(&e, &m, &mut g, dir, ticks, flag("--each", 3), flag("--again", 3), &mut dice);
+    }
     let (mut wrong, mut worst, mut checked, mut other, mut furthest) = (0, 0f64, 0, 0, 0);
     let (mut spent, mut most, mut clock) = (0.0, 0f64, 0.0);
     for board in 0..boards {
@@ -116,7 +122,7 @@ fn main() {
                 }).collect();
                 let [ours, theirs] = g.asks(arms(to), wa, wb);
                 let win = |a: u16, b: u16, q: u64| pack.best(a as usize, b as usize, q).map(|o| pack.win(o).net as f64).filter(|n| *n > 0.0);
-                let x = worth(&game);
+                let x = solve(&game).0;
                 let want = match (win(a, b, ours), win(b, a, theirs)) {
                     (Some(g), Some(h)) => x.clamp(-h, g),
                     (Some(g), None) => x.max(g),
@@ -146,24 +152,54 @@ fn main() {
     std::thread::sleep(std::time::Duration::from_secs(flag("--linger", 0) as u64));
 }
 
-/// What a game is worth to the side of the rows, each side mixing: the simplex, in f64.
-fn worth(a: &[Vec<f64>]) -> f64 {
-    let (m, n) = (a.len(), a[0].len());
-    let low = a.iter().flatten().fold(f64::MAX, |x, y| x.min(*y)) - 10.0;
-    let mut t: Vec<Vec<f64>> = a.iter().enumerate().map(|(i, r)| r.iter().map(|v| (v - low) / 10.0).chain([1.0 + 1e-10 * (i as f64 * 0.618).fract()]).collect()).collect();
-    t.push((0..=n).map(|j| if j < n { -1.0 } else { 0.0 }).collect());
-    for _ in 0..1000 {
-        let Some(q) = (0..n).filter(|j| t[m][*j] < -1e-12).min_by(|x, y| t[m][*x].total_cmp(&t[m][*y])) else { break };
-        let p = (0..m).filter(|i| t[*i][q] > 1e-12).min_by(|x, y| (t[*x][n] / t[*x][q]).total_cmp(&(t[*y][n] / t[*y][q]))).unwrap();
-        let inv = 1.0 / t[p][q];
-        t[p].iter_mut().for_each(|x| *x *= inv);
-        let own = t[p].clone();
-        for i in (0..=m).filter(|i| *i != p) {
-            let f = t[i][q];
-            t[i].iter_mut().zip(&own).for_each(|(x, y)| *x -= f * y);
-            t[i][q] = -f * inv;
+fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, ticks: usize, each: usize, again: usize, dice: &mut Dice) {
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
+    files.sort();
+    let kinds = weapons(e);
+    let (mut all, mut refused) = (Vec::new(), 0);
+    for f in files {
+        let Ok(r) = parse_replay(&std::fs::read_to_string(&f).unwrap()) else { continue };
+        if r.engine.map.name != e.map.name || r.ticks.len() < 20 {
+            continue;
         }
-        t[p][q] = inv;
+        let mut at: Vec<usize> = (0..each).map(|_| 5 + dice.below(r.ticks.len() - 6)).collect();
+        at.sort_unstable();
+        let mut s = r.engine.new_match(r.seed);
+        for (t, turn) in r.ticks.iter().enumerate() {
+            for _ in at.iter().filter(|x| **x == t) {
+                let feet = [0, 1].map(|i| { let w = wait_of(&s, i); m.waits.iter().position(|x| *x == w) });
+                let ([Some(wa), Some(wb)], [a, b]) = (feet, [0, 1].map(|i| { let (w, power) = waits(&s, i, &kinds); Arms { waits: [w[3] as i32, w[4] as i32, w[5] as i32], power } })) else {
+                    refused += 1;
+                    continue;
+                };
+                let now = Now { tiles: [0, 1].map(|i| m.tile_at(s.fighters[i].pos)), waits: [wa, wb], arms: [a, b] };
+                let (mut ms, mut clock) = (f64::MAX, f64::MAX);
+                for _ in 0..again {
+                    let t = Instant::now();
+                    ms = ms.min(g.search(&now, ticks, 1, false).unwrap());
+                    clock = clock.min(t.elapsed().as_secs_f64() * 1e3);
+                }
+                all.push((ms, clock, g.went, now, f.file_stem().unwrap().to_string_lossy().to_string(), t));
+            }
+            r.engine.step(&mut s, &turn.turns);
+        }
     }
-    10.0 / t[m][n] + low
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |share: f64| &all[((all.len() - 1) as f64 * share) as usize];
+    println!("{} real boards ({refused} with a fighter stunned or slowed left out), the best of {again}:", all.len());
+    for (name, share) in [("one in ten under", 0.1), ("half under", 0.5), ("one in ten over", 0.9), ("one in a hundred over", 0.99), ("slowest", 1.0)] {
+        println!("  {name}: {:.1} ms on the GPU, {:.1} on the clock", at(share).0, at(share).1);
+    }
+    println!("on average {:.1} ms on the GPU", all.iter().map(|x| x.0).sum::<f64>() / all.len() as f64);
+    for k in 0..=14 {
+        let v: Vec<_> = all.iter().filter(|x| x.2 .1 == k).collect();
+        if !v.is_empty() {
+            println!("  {k:>2} ticks live: {:>4} boards, {:>5.1} ms on average, the slowest {:>5.1}, {:>5.1} million positions", v.len(), v.iter().map(|x| x.0).sum::<f64>() / v.len() as f64, v.last().unwrap().0, v.iter().map(|x| x.2 .0 as f64).sum::<f64>() / v.len() as f64 / 1e6);
+        }
+    }
+    for x in all.iter().rev().take(5).chain(all.iter().filter(|x| x.2 .1 == 6).take(1)) {
+        println!("  {:.1} ms: {} ticks live, {:.1} million positions, {} tick {}, {:?}", x.0, x.2 .1, x.2 .0 as f64 / 1e6, x.4, x.5, x.3);
+    }
+    let x = &all[all.len() / 2];
+    println!("the turn of the middle one ({} tick {}): {:.2?}", x.4, x.5, g.turn(&x.3, ticks).unwrap());
 }
