@@ -120,7 +120,7 @@ fn both_halves_together_have_the_part_they_are_given() {
     let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow::default());
     let mut had = Vec::new();
     for (gpu, thin) in [(1.0, 0.0), (0.5, 0.0), (0.2, 0.0), (1.0, 1e12)] {
-        (q.how.thin, q.how.pause) = (thin, 1.0);
+        (q.how.thin, q.how.few) = (thin, 9.0);
         // (the largest part has full waves and never waits)
         share.set(if gpu == 1.0 { Part::WHOLE } else { Part { gpu, wave: 0.6, out: 1, ..Part::WHOLE } });
         let (mut on, mut used) = (0.0, [0.0; 2]);

@@ -40,15 +40,18 @@ pub struct JointHow {
     pub given: usize,
     /// it takes a pair by itself where the waves have had no more than this part of all lines
     pub little: f64,
-    /// Where the waves bring fewer than `thin` new lines a second of the GPU's time, that time is worth more to the core's batches: then one goes
-    /// at a time, and the GPU is free of them for `pause` times as long as it took. 0: never
+    /// Where one answer is clearly best a wave of 16,384 lines finds room for a few dozen, and takes the GPU nearly as long as ever, while the core's
+    /// batches wait. So where fewer than `few` of its lines are new ones, and they are fewer than `thin` for a second of the GPU's time, which is
+    /// what the core's batches bring, one goes at a time, and then none for so long that the waves have no more of the GPU's time than their
+    /// lines are worth against the core's (times `pause`; never less than a thirtieth). `thin` 0: never
+    pub few: f64,
     pub thin: f64,
     pub pause: f64,
     /// the core's batches out at once: more of them where the Neural Engine runs their network (`flow::open_beside`), which takes them longer
     pub out: usize,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 0, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01, thin: 0.0, pause: 0.0, out: 2 } }
+    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 0, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01, few: 0.03, thin: 0.0, pause: 1.0, out: 2 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -528,8 +531,9 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             let t = now.duration_since(t0).as_secs_f64();
             let hold = t >= next || self.waves.full();
             let cost = self.waves.costs();
-            let thin = self.brings < self.how.thin * cost;
-            let rests = thin && now < last + Duration::from_secs_f64(cost * (1.0 + self.how.pause));
+            let worse = self.how.thin * cost / self.brings.max(1.0);
+            let thin = worse > 1.0 && self.brings < self.how.few * self.waves.wide() as f64;
+            let rests = thin && now < last + Duration::from_secs_f64(cost * (1.0 + self.how.pause * (worse - 1.0).min(30.0)));
             let out = self.waves.turn(until, if rests { 0 } else if thin { 1 } else { ahead }, hold)?;
             if self.waves.waves != gone { (last, gone) = (now, self.waves.waves); }
             if hold && out == 0 {

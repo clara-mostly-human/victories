@@ -36,6 +36,7 @@ fn main() {
             "less" => how.less = v.parse().unwrap(),
             "little" => how.little = v.parse().unwrap(),
             "thin" => how.thin = v.parse().unwrap(),
+            "few" => how.few = v.parse().unwrap(),
             "pause" => how.pause = v.parse().unwrap(),
             "calm" => how.calm = v.parse().unwrap(),
             "share" => wide.share = v.parse().unwrap(),
