@@ -69,21 +69,33 @@ how the other side really moves: every entry worked out again on the cores from 
 
 ## The one-pass table: what we get and what they get
 
-Both sides going on by their real habits (`habits` in crates/engine, fitted on recorded games), every weapon and setup taken as
-often and worth as much as it really was in those games. In four steps, for a map MAP with its recorded games in DIR:
+We play our best move, the other its best answer to it in 35% of the ticks and else by its real habits (`habits` in crates/engine,
+fitted on recorded games); every weapon and setup is taken as often and worth as much as it really was in those games. Other forms:
+`habit` (both by habit), `answers:SHARE:ROUNDS` with `--flat X` (they answer our spread of moves). In four steps, for a map MAP with
+its recorded games in DIR:
 
 ```
 habits --map MAP ..                                              # how songbird and how our bots move there
-rates3 MAP PACK AIMS SONGBIRD.json OURS.json DIR RATES --waiting  # what each weapon and each setup really brings, by place
+rates3 MAP PACK AIMS SONGBIRD.json OURS.json DIR RATES --waiting --once --chains --from 60   # what each weapon and each setup really brings, by place
 onepass MAP PACK SONGBIRD.json --own OURS.json --three RATES-mean.f32 --waiting RATES-waiting.f32 --paid RATES.json \
-        --forms habit --here 0.25 --running PREFIX --fine 16 --judge --out PREFIX-nobody.still   # eleven tables: nobody powered, ours, theirs
-onepass .. --share habit --pads PREFIX PREFIX-pads               # power-ups on the board or up to 20 ticks away
-onepass .. --share habit --health --missing 0.5,0.5 --pads PREFIX OUT                     # the health pads, for what each is missing
+        --forms seesfor:0.35 --here 0.25 --running PREFIX --fine 16 --judge --out PREFIX-nobody.still   # eleven tables: nobody powered, ours, theirs
+onepass .. --share 0.35 --pads PREFIX PREFIX-pads                # power-ups on the board or up to 20 ticks away
+onepass .. --share 0.35 --health --missing 0.5,0.5 --pads PREFIX OUT                     # the health pads, for what each is missing
 ```
 
 `--out` and `--pads` work out every entry once more on the cores from the tick after (`once_more_by`) and say how many are off.
 `--judge` holds real moves against each other: is the move the table likes better really followed by more hp? `--dashes TABLE`
-holds its hp against what was really taken, by distance and by how long the other's dash still takes.
+holds its hp against what was really taken, by distance and by how long the other's dash still takes. `--table TABLE` does what
+`--judge` does for a finished table. `--roll 12 --from 60` plays the rule out from real boards, both by habit, and holds the hp
+against the real ones. `rates3 .. --rows FILE` writes every real tick as a line of numbers.
+
+`--once --chains` cuts a game into pieces, from one tick where both can move to the next; every hp counts in the one piece it was
+fired in, or for the frost, push or setup that held the other. A place then has one of 71 kinds a side (distance, and what the other
+may still do), and RATES-waiting.f32 holds that kind; what a setup brings by kind is in RATES.json (`paid.classes`).
+
+Always read the check: in this form what both get jumps where two moves are worth the same, so a thousand entries are off in what
+each gets by itself, but the difference has to be right (a few dozen off, 0.1 hp at most). `--pads` first lets the table without
+pads run one tick by its own rule and stops if it doesn't stay as it is.
 
 Memory: 0.4 GB beside the far part's file for a live search; the search of all positions (`whole`, `settle`) needs its seven
 tables of 44 MB besides.

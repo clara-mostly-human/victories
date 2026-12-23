@@ -119,6 +119,11 @@ fn main() {
         dashes(&m, &std::fs::read(f).unwrap(), &boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")), word("--ready").map_or(3, |x| x.parse().unwrap()));
         return;
     }
+    // (before anything that works out a table: without it every place counts as the first kind)
+    if let Some(f) = word("--waiting") {
+        WAITING.set(std::fs::read(f).unwrap().chunks_exact(4).map(|x| victris_movegpu::half(f32::from_le_bytes([x[0], x[1], x[2], x[3]]))).collect()).unwrap();
+        assert_eq!(WAITING.get().unwrap().len(), 2 * m.tiles.len() * m.tiles.len() * m.n_waits());
+    }
     // --pads PREFIX OUT: power-ups that lie on the board or are about to come, from the tables PREFIX-nobody, -ours-50 and -theirs-50
     if let Some(i) = args.iter().position(|a| a == "--pads") {
         let real = boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird"));
@@ -148,7 +153,7 @@ fn main() {
     // --table FILE (a block, 1/512 hp): how well it goes with the real moves by the first of --forms, and how well its odds foresee
     // them; and stops
     if let Some(f) = word("--table") {
-        let answer = match word("--forms").unwrap() { "habit" => Answer::Habit, x => { let v: Vec<&str> = x.split(':').collect(); Answer::Answers(v[1].parse().unwrap(), v[2].parse().unwrap()) } };
+        let answer = match word("--forms").unwrap() { "habit" => Answer::Habit, x if x.starts_with("seesfor:") => Answer::SeesFor(x[8..].parse().unwrap()), x => { let v: Vec<&str> = x.split(':').collect(); Answer::Answers(v[1].parse().unwrap(), v[2].parse().unwrap()) } };
         let (now, real) = (from_block(&m, &std::fs::read(f).unwrap()), boards(&e, &m, &pack, word("--games").unwrap(), word("--them").unwrap_or("songbird")));
         let of = |a: u16, b: u16, wa: usize, wb: usize| { let (h, by) = m.home_of(a); now[((wa * m.n_waits() + wb) * m.homes.len() + m.homes.binary_search(&h).unwrap()) * m.tiles.len() + m.place(m.image(b, by))] };
         let ready: i32 = word("--ready").map_or(0, |x| x.parse().unwrap());
@@ -191,10 +196,6 @@ fn main() {
         let p = aims.as_ref().map_or_else(|| far(a, b), |y| y[(a * places + b) * w + x]);
         half(rates.as_ref().map_or(p, |r| r[i].of(p, chebyshev(m.tile(m.tiles[a]), m.tile(m.tiles[b]))) / 2.0))
     };
-    if let Some(f) = word("--waiting") {
-        WAITING.set(std::fs::read(f).unwrap().chunks_exact(4).map(|x| half(f32::from_le_bytes([x[0], x[1], x[2], x[3]]))).collect()).unwrap();
-        assert_eq!(WAITING.get().unwrap().len(), 2 * places * places * w);
-    }
     waiting(&mut g, places, w);
     // --roll: from the real boards on by the table's rule, tick by tick: what is taken by what, and how far apart they get, beside
     // what really happened; and stops
@@ -961,7 +962,6 @@ fn pads(e: &Engine, m: &MoveMap, pack: &Pack, what: victris_engine::map::PadKind
     };
     // (a health pad: nothing changes but that the one who takes it has its hp, `gain`, on its number)
     let took = if health {
-        assert_eq!(answer, Answer::Habit);
         let more = |z: usize| read("nobody").into_iter().map(|mut x| { x[z] += if z == 0 && x[0] < 0.0 { -gain[z] * PER_HP } else { gain[z] * PER_HP }; x }).collect::<Vec<_>>();
         [more(0), more(1), read("nobody")]
     } else {
@@ -989,6 +989,20 @@ fn pads(e: &Engine, m: &MoveMap, pack: &Pack, what: victris_engine::map::PadKind
         g.pass_begin(0).unwrap();
         g.pads([&mine[0], &mine[1], &mine[2]], [&left[0], &left[1]]);
         g.pass_from(nobody);
+        // (with no pad there, and by the habits then, the table without one must stay as it is, else this rule isn't the one it was
+        // made by)
+        {
+            let plain_odds = odds_at(0, 0);
+            g.all_habits(|set, seen, can, go, b| plain_odds.sets[set].of(seen, can, go)[b]);
+            let typical: Vec<usize> = real.iter().filter(|b| b.power == 0 && b.tiles[0] != b.tiles[1] && b.songbird && b.ready <= 3 && b.game % 2 == 1).map(|b| at(m, b.tiles[0], b.tiles[1], b.waits[0], b.waits[1])).collect();
+            let mean = typical.iter().map(|i| plain(nobody[*i])).fold([0f64; 2], |s, x| [s[0] + x[0] as f64, s[1] + x[1] as f64]).map(|x| (x / typical.len() as f64) as f32);
+            g.pass(0, answer, 1, false, false, mean).unwrap();
+            let far = g.both()[0].iter().zip(nobody).filter(|(x, y)| { let (x, y) = (plain(**x), plain(**y)); ((x[0] - x[1]) - (y[0] - y[1])).abs() > 0.02 * PER_HP }).count();
+            println!("with none there {far} differences of {} move by more than 0.02 hp in a tick", nobody.len());
+            assert!(far < nobody.len() / 1000, "the table without a pad is by another rule");
+            g.all_habits(|set, seen, can, go, b| odds.sets[set].of(seen, can, go)[b]);
+            g.pass_from(nobody);
+        }
         // (what comes after a setup: the mean over the real places, all ticks of the games)
         let typical: Vec<usize> = real.iter().filter(|b| b.power == 0 && b.tiles[0] != b.tiles[1] && b.songbird && b.ready <= 3 && b.game % 2 == 1).map(|b| at(m, b.tiles[0], b.tiles[1], b.waits[0], b.waits[1])).collect();
         let later = |now: &[[f32; 2]]| typical.iter().map(|i| plain(now[*i])).fold([0f64; 2], |s, x| [s[0] + x[0] as f64, s[1] + x[1] as f64]).map(|x| (x / typical.len() as f64) as f32);
@@ -1050,11 +1064,18 @@ fn pads(e: &Engine, m: &MoveMap, pack: &Pack, what: victris_engine::map::PadKind
         // (in a byte: a quarter of a hp a step for one, a half for both: health is worth up to 32 hp, two of them more)
         let steps = if both { 2.0 } else { 4.0 };
         let write = |k: usize, add: &[[f32; 2]]| {
-            let over = add.iter().flatten().filter(|x| (*x / PER_HP * steps).abs() > 127.5).count();
+            // (what doesn't fit is moved for both alike: the difference, which decides the move, stays)
+            let room = 127.0 / steps * PER_HP;
+            let fits: Vec<[f32; 2]> = add.iter().map(|x| {
+                let by = (x[0].max(x[1]) - room).max(0.0) + (x[0].min(x[1]) + room).min(0.0);
+                x.map(|x| x - by)
+            }).collect();
+            let over = fits.iter().flatten().filter(|x| (*x / PER_HP * steps).abs() > 127.5).count();
+            let moved = add.iter().zip(&fits).filter(|(x, y)| x != y).count();
             let most = add.iter().flatten().fold(0f32, |x, y| x.max(y.abs())) / PER_HP;
-            println!("  in the file {} hp a step; the most {most:.2} hp{}", 1.0 / steps, if over > 0 { format!("; {over} numbers don't fit in a byte") } else { String::new() });
+            println!("  in the file {} hp a step; the most {most:.2} hp; {moved} places moved for both alike to fit{}", 1.0 / steps, if over > 0 { format!("; {over} numbers don't fit in a byte") } else { String::new() });
             let every = || (0..homes).flat_map(|h| (0..w * w).flat_map(move |x| (0..n).map(move |b| (x * homes + h) * n + b)));
-            let bytes: Vec<u8> = (0..2).flat_map(|z| every().map(move |i| (i, z))).flat_map(|(i, z)| ((add[i][z] / PER_HP * steps).round().clamp(-127.0, 127.0) as i8).to_le_bytes()).collect();
+            let bytes: Vec<u8> = (0..2).flat_map(|z| every().map(move |i| (i, z))).flat_map(|(i, z)| ((fits[i][z] / PER_HP * steps).round().clamp(-127.0, 127.0) as i8).to_le_bytes()).collect();
             std::fs::write(format!("{to}-{}-{k}.add", if both { "both" } else { "one" }), bytes).unwrap();
         };
         let mut news = add(now);

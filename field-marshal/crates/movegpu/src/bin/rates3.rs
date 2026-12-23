@@ -460,7 +460,7 @@ fn main() {
         std::fs::write(f, v).unwrap();
         return;
     }
-    let counted = once_only.then(|| once(&every_way, word("--from").map_or(0, |x| x.parse().unwrap()), &usual));
+    let counted = once_only.then(|| once(&every_way, word("--from").map_or(0, |x| x.parse().unwrap())));
     if ways {
         along(&mut every_way, &rates);
         used(&every_way);
@@ -687,9 +687,12 @@ struct Piece {
     long: usize,
     after: [f64; 2],
     usual: [f64; 2],
+    cell: [usize; 2],
 }
 
-fn once(games: &[Vec<Step>], from: usize, usual: &HashMap<(usize, usize, bool, bool), [f64; 3]>) -> Once {
+fn once(games: &[Vec<Step>], from: usize) -> Once {
+    let cell = |s: &Step| [0, 1].map(|q| ((s.hp[s.who.iter().position(|x| *x == q).unwrap()] / 20.0) as usize).min(6));
+    let mut usual: HashMap<[usize; 2], [f64; 3]> = HashMap::new();
     let mut o = Once { begin: [[[[0.0; 4]; MAY]; 7]; 2], plain: vec![[[[[0.0; 2]; CLASSES]; MAY]; 3]; 2], lost: [[[[0.0; 2]; MAY]; 7]; 2], setups: Vec::new(), ticks: Vec::new() };
     let (mut all, mut nowhere, mut plain_hp, mut setup_hp, mut before) = ([0f64; 2], [0f64; 2], [0f64; 2], [0f64; 2], [0f64; 2]);
     let mut early = [0f64; 2];
@@ -748,11 +751,8 @@ fn once(games: &[Vec<Step>], from: usize, usual: &HashMap<(usize, usize, bool, b
             if begins(p) {
                 in_setups += long;
                 for i in (0..2).filter(|i| s.begins[*i] > 0) {
-                    let hp = [0, 1].map(|q| ((s.hp[s.who.iter().position(|x| *x == q).unwrap()] / 20.0) as usize).min(6));
-                    let u = usual.get(&(hp[0], hp[1], false, false)).copied().unwrap_or_default();
                     let q = s.who[i];
-                    o.setups.push(Piece { who: q, net: s.nets[i], ready: s.on_ready[i] > 0.0, made: s.made[i], alone: s.begins[1 - i] == 0, place: (band(s.d), s.may[i]), d: s.d, lit: s.lit, late: p >= 60, hp: [of[p][i], of[p][1 - i]], long, after: [sum[i], sum[1 - i]],
-                        usual: [u[1 + q] / u[0].max(1.0), u[2 - q] / u[0].max(1.0)] });
+                    o.setups.push(Piece { who: q, net: s.nets[i], ready: s.on_ready[i] > 0.0, made: s.made[i], alone: s.begins[1 - i] == 0, place: (band(s.d), s.may[i]), d: s.d, lit: s.lit, late: p >= 60, hp: [of[p][i], of[p][1 - i]], long, after: [sum[i], sum[1 - i]], cell: cell(s), usual: [0.0; 2] });
                 }
             } else {
                 plain_ticks += 1;
@@ -767,9 +767,13 @@ fn once(games: &[Vec<Step>], from: usize, usual: &HashMap<(usize, usize, bool, b
                 }
             }
             sum = [0, 1].map(|i| sum[i] + of[p][i]);
+            let u = usual.entry(cell(s)).or_default();
+            *u = [u[0] + 1.0, u[1] + sum[s.who.iter().position(|x| *x == 0).unwrap()], u[2] + sum[s.who.iter().position(|x| *x == 1).unwrap()]];
             next = p;
         }
     }
+    // (what is usual: from any piece with as much hp left on both sides)
+    for x in &mut o.setups { let u = usual[&x.cell]; x.usual = [u[1 + x.who] / u[0], u[2 - x.who] / u[0]] }
     let n = games.len() as f64;
     println!("  before tick {from}: ours {:.1} hp a game, theirs {:.1}", early[0] / n, early[1] / n);
     println!("  every hp once: ours {:.1} hp a game, in setups {:.1}, at a place {:.1} (without a class {:.1}), before both were free {:.1}; theirs {:.1}, {:.1}, {:.1} ({:.1}), {:.1}; {:.1} pieces a game, {:.1} without a setup, {:.1} ticks a game in setups", all[0] / n, setup_hp[0] / n, plain_hp[0] / n, before[0] / n, nowhere[0] / n,
