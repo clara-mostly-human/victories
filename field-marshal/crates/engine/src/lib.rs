@@ -24,6 +24,7 @@ pub mod observe;
 pub mod plan;
 pub mod proposals;
 pub mod reach;
+pub mod routes;
 pub mod pvnet;
 pub mod pvsearch;
 pub mod rawnet;

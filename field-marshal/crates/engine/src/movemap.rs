@@ -303,6 +303,21 @@ impl MoveMap {
         self.solo[self.place[t as usize] as usize][go].unwrap_or(t)
     }
 
+    /// The home of a floor tile, and the mirror that takes it there.
+    pub fn home_of(&self, t: u16) -> (u16, Mirror) {
+        self.home_of[self.place(t)]
+    }
+
+    /// A tile in a mirror.
+    pub fn image(&self, t: u16, m: Mirror) -> u16 {
+        flip(self.w, self.h, t as usize, m) as u16
+    }
+
+    /// How far a dash goes.
+    pub fn dash(&self) -> i32 {
+        self.runs[0].len() as i32 - 1
+    }
+
     /// The place of a floor tile in `tiles`.
     pub fn place(&self, t: u16) -> usize {
         self.place[t as usize] as usize
@@ -771,7 +786,7 @@ fn learn_waits(e: &Engine) -> (Vec<Wait>, Vec<[Option<u8>; 3]>) {
 }
 
 /// `f(0), f(1), ...` worked out on every core.
-fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |x| x.get()).min(n.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
