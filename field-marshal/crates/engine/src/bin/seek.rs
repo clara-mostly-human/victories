@@ -2,14 +2,16 @@
 //! games. How often each plan is taken and how the moves really made agree with it, for WHO and for the bots against it; and the
 //! same turns played on for `ON` ticks with our fighter going by the nudge alone and the other one as it really went: how soon
 //! it is in sight and what we take on the way, against what really happened. Files as for `bin/unseen`.
+//! --show ID:TICK:SEAT..: these turns alone, with all that is made of them.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use victris_engine::map::PadKind;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::movemap::{turn_of, GOS};
+use victris_engine::movemap::{turn_of, wait_of, GOS};
 use victris_engine::observe::View;
 use victris_engine::replay::parse_replay;
+use victris_engine::searcher::go_name;
 use victris_engine::seek::Plan;
 use victris_engine::state::{FState, State};
 use victris_engine::stayout::go_of;
@@ -48,6 +50,10 @@ fn main() {
     let w: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[0]).unwrap()).unwrap();
     let t = Tables::new(&e, &facts, serde_json::from_value(w["weights"]["dark, after"].clone()).expect("the weights"));
     let list: Vec<String> = std::fs::read_to_string(&args[1]).unwrap().lines().filter(|l| l.contains(&who)).map(|l| l.split('\t').next().unwrap().to_string()).collect();
+    if args.iter().any(|a| a == "--show") {
+        args.iter().filter(|a| a.split(':').count() == 3).for_each(|a| show(&e, &t, &args[2], a));
+        return;
+    }
     let next = AtomicUsize::new(0);
     let all = Mutex::new(([[Made::default(); 2]; 2], [Went::default(); 2], 0.0f64));
     std::thread::scope(|sc| {
@@ -118,6 +124,46 @@ fn main() {
         let w = &a.1[plan as usize];
         for (x, name) in ["by the nudge", "as really gone"].iter().enumerate() {
             println!("{plan:?}, {:.0} turns played on, {name}: in sight within {ON} ticks {:.1}%, after {:.1} ticks; power pads {:.3}, health pads {:.3} each", w.n, 100.0 * w.seen[x] / w.n, w.ticks[x] / w.seen[x], w.power[x] / w.n, w.health[x] / w.n);
+        }
+    }
+}
+
+/// One turn: what we know, the plan, and by move the danger, what it gives up of the plan and our best shot; then what came.
+fn show(e: &Engine, t: &Tables, dir: &str, ask: &str) {
+    let f: Vec<&str> = ask.split(':').collect();
+    let (tick, i): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+    let r = parse_replay(&std::fs::read_to_string(format!("{dir}/{}.jsonl", f[0])).unwrap()).unwrap();
+    let mut u = Unseen::new(t);
+    let mut s = r.engine.new_match(r.seed);
+    for turn in &r.ticks[..tick] {
+        u.told(&View::from_state(e, &s, i));
+        e.step(&mut s, &turn.turns);
+    }
+    let v = View::from_state(e, &s, i);
+    u.told(&v);
+    let (us, them) = (&s.fighters[i], &s.fighters[1 - i]);
+    println!("{} tick {tick}: {} against {}, last seen at tick {:?}", f[0], r.bots[i], r.bots[1 - i], u.seen);
+    println!("  we: {} hp at {:?}, step in {}, dash in {}, attacks in {:?}, power for {:?}", us.hp, us.pos, us.cd_move, us.cd_dash, us.cd_attack, v.me.power_ticks_left);
+    println!("  pads as we know them: {:?}", v.pickups.iter().map(|p| (p.kind, p.pos, p.ready_in)).collect::<Vec<_>>());
+    println!("  it can be on {}", u.likely(8).iter().map(|x| format!("{:?} {:.0}%", x.0, 100.0 * x.2)).collect::<Vec<_>>().join(", "));
+    println!("  it really is at {:?} with {} hp, attacks in {:?}", them.pos, them.hp, them.cd_attack);
+    let (Some(why), Some((plan, gives)), Some(risk)) = (u.reasons(), u.nudge(), u.risk_hp()) else { return println!("  we can't act") };
+    println!("  {plan:?}: {why:?}");
+    let shots = u.shots(&u.next(), (us.pos, t.m.waits.iter().position(|w| *w == wait_of(&s, i)).unwrap()));
+    let mut moves: Vec<usize> = (0..GOS).filter(|g| risk[*g].is_some()).collect();
+    let all = |g: &usize| risk[*g].unwrap() + gives[*g].unwrap();
+    moves.sort_by(|a, b| all(a).total_cmp(&all(b)));
+    let played = go_of(&r.ticks[tick].turns[i]);
+    for g in moves {
+        let shot = shots[g].map_or(String::new(), |x| format!("; best shot {:?} hits {:.0}%", x.0, 100.0 * x.1));
+        println!("    {:<9} danger {:.2} hp, gives up {:.2} hp of the plan{shot}{}", go_name(g), risk[g].unwrap(), gives[g].unwrap(), if g == played { "   <- played" } else { "" });
+    }
+    for turn in r.ticks[tick..].iter().take(8) {
+        let hp = [s.fighters[i].hp, s.fighters[1 - i].hp];
+        println!("  tick {}: we {:?} {} {:?}, it {:?} {} {:?}", s.tick, s.fighters[i].pos, go_name(go_of(&turn.turns[i])), turn.turns[i].attack, s.fighters[1 - i].pos, go_name(go_of(&turn.turns[1 - i])), turn.turns[1 - i].attack);
+        e.step(&mut s, &turn.turns);
+        if hp != [s.fighters[i].hp, s.fighters[1 - i].hp] {
+            println!("      hp now {} and {}", s.fighters[i].hp, s.fighters[1 - i].hp);
         }
     }
 }

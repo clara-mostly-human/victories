@@ -443,6 +443,8 @@ pub struct Playbook {
     pub unseen_near: f64,
     /// (`crate::dark`) With one of those two: how much going after the other or exploring counts beside the risk. 0: off.
     pub unseen_seek: f64,
+    /// (`crate::dark`) With one of the first two: a blind shot at the best aim from this chance of a sure hit on. 0: off.
+    pub unseen_fire: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
     /// A setup that is on and best for the plan is started with its own turn when it wins at least this many hp more than
@@ -811,6 +813,7 @@ impl Default for Playbook {
             unseen_price: 0.0,
             unseen_near: 0.0,
             unseen_seek: 0.0,
+            unseen_fire: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
             plan_terms: Vec::new(),
@@ -1210,6 +1213,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
             p.unseen_seek = x.clamp(0.0, 4.0);
+        }
+        if let Some(x) = v.get("unseen_fire").and_then(Value::as_f64) {
+            p.unseen_fire = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);
@@ -4032,7 +4038,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         PV_GUESS_LAST.with(|l| l.set(Some(GuessSeen { on_truth: on, off_by: chebyshev(places[0].0.pos, real), guesses: places.len() as u32, possible: open, truth_possible: inside })));
     }
     // (what their shots from out of sight cost each of our moves)
-    let dark = crate::dark::risks(t, pb);
+    let blind_shots = crate::dark::shots(t, pb, s);
+    let dark = crate::dark::risks(t, pb, s, blind_shots.as_ref());
     let begun = started.elapsed().as_millis() as u64;
     let mut pooled: Vec<(RawTurn, f32, f32)> = Vec::new();
     let mut earned: Vec<(RawTurn, f32)> = Vec::new();
@@ -4224,6 +4231,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     }
     if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, pb.unseen_near as f32)) {
         (turn, q) = (pooled[i].0, pooled[i].2);
+    }
+    if let Some(shot) = blind_shots.as_ref().and_then(|b| b.fired(turn, mine.pos, pb.unseen_fire as f32)) {
+        turn = shot;
     }
     if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), false, &pooled) {
         (turn, q) = (pooled[i].0, pooled[i].2);

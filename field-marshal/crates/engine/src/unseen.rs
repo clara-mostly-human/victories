@@ -630,6 +630,11 @@ impl<'a> Unseen<'a> {
         Some(hits.map(|h| h.map(|h| h.1 * REAL * gun.damage as f32 * more)))
     }
 
+    /// `shots` for the board as it is.
+    pub fn best_shots(&self) -> Option<[Option<(P, f32)>; GOS]> {
+        Some(self.shots(&self.next(), self.me?))
+    }
+
     /// The danger by tick and place, and by tick the least of it that is still to come from there.
     fn safest(&self, next: &[Vec<Guess>; 2]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let t = self.t;
