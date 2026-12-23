@@ -20,6 +20,7 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_frost_reach` | the frost's range is judged from the tile the turn ends on, as the game judges it. Without it it is judged from the tile the turn begins on: a step that brings an opponent 8 tiles off into range never has the throw on offer, and a dash out of range has one that the game does not take |
 | `tree_pv_whole_list` | two kinds of turn the search never had on its list. A dash that brings a hidden opponent into view with the shot (or frost) at it, and the step onto the opponent's own tile, plain or with the repulsor: if it leaves we follow and push it, if it stays we stay beside it and push it all the same |
 | `tree_pv_dodge` | in the search whoever sees a shot that would hit it where it stands gets out of its way, for either fighter: its shares go to the turns that still get it past every shot it sees, with that turn alone or with one step or dash more, if there are any (5% stay spread over all its turns). Without it the network's shares leave many such hits standing |
+| `tree_pv_dodge_into` | with `tree_pv_dodge`: nor does it step or dash into the line of a shot it sees, where it could not get out again in time. Without it nearly half of the hits that are left in the search begin that way. Not in `isolation.json` |
 
 `isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and
 with `tree_pv_frost_reach`, `tree_pv_whole_list` and `tree_pv_dodge` on columns and pillars.
@@ -161,6 +162,32 @@ Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p2
 
 It is the network for the processor there too (`tree_pv_dir` in the map's section). Checked in the cloud with this playbook as it is, the processor in the chip's place and without the chip:
 whole games on the open map, every tick decided by the search, no turn the engine did not take (`tests/pvflow.rs` has such a game now).
+**Way back:** `isolation.json`.
+
+## The mixed final move (`isolation-mix.json`)
+
+`isolation.json` with `tree_pv_mix` 0.07 on every map, and `tree_pv_mix_read` 0.7 on pillars and the open map, for any build from 48068d8 on. Both sides move at once, so a turn that is always sent can be
+read. With the opponent in sight the last 7% of the move (31 ms) go to the pairs of our six most searched turns and the opponent's six, and the best answers to our first three.
+The small table is solved as a game. Where an opponent that knew our most searched turn could take 0.05 or more (results run from -1 to 1, so 2.5 points of the chance to win), the
+turn is drawn from the solution; elsewhere the most searched one is sent as before. A turn is never drawn where a pair has fewer than 250 lines.
+
+- An opponent with our own network that works out our next turn (columns 220, 800 lines of reading, same starts with and without the mix): it wins 81.3% of 75 games against us without it
+  and 39.3% with it at 3,200 lines a move, 83.0% and 65.5% of 100 at 800
+- Pillars and the open map (generation 50), the same reader at 800 lines: 84.0% to 60.0% (100 games on the same starts), 87.9% (99 games) to 67% (58)
+- Against the same bot without it, 3,200 lines a move: columns 52.4% +-8.0 (143 games), pillars 44.3% +-7.4 (159), the open map with the scouts' older network 44.5% +-10.3
+  (82). Pillars with `tree_pv_mix_read` 0.7: 53.8% +-10.9 (79), so that is what it plays there. On the open map 0.7 had not been played when this was handed over (Dec 23, 3:36 PM New York).
+  With only 25 lines a pair the mix lost (29% of 40 games on pillars): hence the 250
+- On the mini beside five bots (mix-and-lists-43e5fcf3b.txt in the shared folder): 5% fills 77 to 90% of the pairs to 1,000 lines, 10% all of them; latest move 4 and 10 ms over time
+
+| playbook key | what it does |
+|---|---|
+| `tree_pv_mix` | the share of the move's time or lines held back for the pairs; 0: off |
+| `tree_pv_mix_gain` | drawn from what gain on (0.05) |
+| `tree_pv_mix_lines` | lines for each pair (1,000); under a quarter of them for any, nothing is drawn |
+| `tree_pv_mix_read` | how far to count on being read (1: always). Below 1 a drawn turn has to do well against the opponent's usual turns too |
+
+**Look at after the start:** the tick log's `"mixed": [gain, share of the most searched turn, turns to choose from]`, there only where a turn was drawn: about 5 to 15% of the ticks in
+sight; and dashes and repulsors a game, which should stay where they were.
 **Way back:** `isolation.json`.
 
 ## The hidden-step rule on columns (`isolation-open-steps.json`)

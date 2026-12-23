@@ -199,6 +199,8 @@ pub struct Session {
     /// set by the frame loop before `handle`: how long this frame waited behind others, in
     /// ms, or u64::MAX when a newer observation is already queued (see Tracker::think_cap_ms)
     pub frame_wait_ms: u64,
+    /// new lines of the search that decided the last turn; none when no search did
+    pub last_lines: Option<u64>,
 }
 
 fn utc_day() -> String {
@@ -268,7 +270,7 @@ fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
 
 impl Session {
     pub fn new(cfg: Config) -> Session {
-        Session { cfg, cur: None, played: 0, wins: 0, losses: 0, draws: 0, stop_after_match: false, refusals: 0, remote: None, slow_streak: 0, early: None, log: None, log_day: String::new(), gateway_connection: None, frame_wait_ms: 0 }
+        Session { cfg, cur: None, played: 0, wins: 0, losses: 0, draws: 0, stop_after_match: false, refusals: 0, remote: None, slow_streak: 0, early: None, log: None, log_day: String::new(), gateway_connection: None, frame_wait_ms: 0, last_lines: None }
     }
 
     pub fn queue_frame(&self) -> String {
@@ -301,6 +303,12 @@ impl Session {
             }
             Err(_) => 0,
         }
+    }
+
+    /// Whether `ponder` has something to grow now: the most cores it can use, or none.
+    pub fn to_ponder(&self) -> Option<usize> {
+        let m = self.cur.as_ref()?;
+        crate::policy::pv_to_ponder(m.tracker.as_ref()?)
     }
 
     fn log(&mut self, mut line: Value) {
@@ -393,6 +401,7 @@ impl Session {
                 self.note("gateway_sync", json!({ "why": msg.get("why"), "match": msg.get("match"), "tick": msg.get("tick") }));
                 if msg.get("match").map(Value::is_null).unwrap_or(true) {
                     self.cur = None;
+                    crate::chip::over();
                 }
                 vec![]
             }
@@ -428,11 +437,15 @@ impl Session {
             };
             let base = self.cfg.playbooks.pick(&opponent).clone();
             let assigned = self.cfg.strategist.as_mut().and_then(|s| s.assign(&info, &base.name));
-            let playbook = match assigned {
+            let mut playbook = match assigned {
                 Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
                 None => base,
             }
             .on_map(&map);
+            // (the match's own seed is told to both sides, so a drawn turn needs dice the other can't know)
+            if playbook.tree_pv_mix > 0.0 {
+                playbook.tree_pv_wander_seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), &id);
+            }
             let tracker = match Tracker::new(msg) {
                 Ok(mut t) => {
                     t.shot_origin |= playbook.track_shot_origin;
@@ -454,6 +467,7 @@ impl Session {
                 "rules_version": msg.get("rules").and_then(|r| r.get("version")),
                 "rules_hash": tracker.as_ref().map(|t| t.engine.rules.hash.clone()),
             }));
+            crate::chip::game(&id, &map, &opponent);
             self.cur = Some(Match {
                 id,
                 opponent,
@@ -595,7 +609,7 @@ impl Session {
             // shows none).
             crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
             let d = decide(tracker, &view, &playbook);
-            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused)));
+            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused, r.mixed.clone())));
             (sync, d, seen)
         }));
         self.early = early;
@@ -666,12 +680,20 @@ impl Session {
             "budget_ms": msg.get("self").and_then(|s| s.get("budget_ms_left")),
             "truth_diff": truth_note,
         });
-        if let Some((fresh, reused)) = root_seen {
+        if let Some((fresh, reused, mixed)) = root_seen.as_ref() {
+            // the turn was drawn (`tree_pv_mix`): what for, and how often the turn sent before comes
+            if let Some(x) = mixed.as_ref().filter(|x| x.shares.len() > 1) {
+                line["mixed"] = json!([(x.gain * 1000.0).round() / 1000.0, (x.shares[0].1 * 100.0).round() / 100.0, x.shares.len()]);
+            }
             line["fresh"] = json!(fresh);
             line["reused"] = json!(reused);
             m.searched += 1;
-            m.fresh_sum += fresh as u64;
-            m.reused_sum += reused as u64;
+            m.fresh_sum += *fresh as u64;
+            m.reused_sum += *reused as u64;
+        }
+        self.last_lines = root_seen.as_ref().map(|r| r.0 as u64);
+        if let Some(gpu) = root_seen.and_then(|_| crate::chip::last_move()) {
+            line["gpu"] = json!(gpu);
         }
         let net_cap = tracker.net_cap_ms.get();
         if net_cap > 0 {
@@ -703,6 +725,7 @@ impl Session {
             _ => self.draws += 1,
         }
         let mut slow = false;
+        let chip = crate::chip::over();
         if let Some(mut m) = self.cur.take() {
             m.think_us.sort_unstable();
             let pct = |p: f64| m.think_us.get(((m.think_us.len() as f64 - 1.0) * p).max(0.0) as usize).copied().unwrap_or(0);
@@ -729,6 +752,7 @@ impl Session {
                 "sims": m.sims, "pondered": m.pondered, "frames_behind": m.frames_behind, "frames_waited": m.frames_waited, "net_capped": m.net_capped, "fresh_avg": if m.searched > 0 { json!((m.fresh_sum as f64 / m.searched as f64).round()) } else { Value::Null }, "reused_avg": if m.searched > 0 { json!((m.reused_sum as f64 / m.searched as f64).round()) } else { Value::Null }, "rejected_parts": m.rejected, "server_refusals": m.server_refusals, "panics": m.panics,
                 "min_budget_ms": if m.min_budget_ms == i64::MAX { Value::Null } else { json!(m.min_budget_ms) },
                 "charge_ms": if m.charges.is_empty() { Value::Null } else { json!({ "p50": charge(0.5), "p99": charge(0.99), "lost_turns": lost }) },
+                "chip": chip,
                 "remote": self.remote,
                 "slow_connection": slow,
                 "tracking": m.tracker.as_ref().map(|t| t.stats.to_json()),

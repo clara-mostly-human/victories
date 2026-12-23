@@ -7,3 +7,4 @@ build = "build.rs"
 
 [dependencies]
 victris-engine = { path = "../engine" }
+libc = "0.2"

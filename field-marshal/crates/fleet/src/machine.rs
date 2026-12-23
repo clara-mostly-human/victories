@@ -30,6 +30,11 @@ fn sysctl_raw(name: &str, buf: *mut libc::c_void, len: usize) -> bool {
     unsafe { libc::sysctlbyname(c.as_ptr(), buf, &mut l, std::ptr::null_mut(), 0) == 0 && l == len }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn sysctl_raw(_: &str, _: *mut libc::c_void, _: usize) -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn swap() -> Option<(u64, u64)> {
     let mut x: libc::xsw_usage = unsafe { std::mem::zeroed() };

@@ -188,7 +188,10 @@ fn whole_games_with_those_shots_shared_out_by_their_odds_to_hit() {
     as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 2, false);
 }
 #[test]
-fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
+fn one_store_serves_several_maps_and_comes_back_after_a_silence() { several_maps(false) }
+#[test]
+fn it_does_where_the_values_come_first() { several_maps(true) }
+fn several_maps(early: bool) {
     let maps = ["columns-21", "pillars-21"];
     let (nets, engines) = (maps.map(net), maps.map(Engine::shipped));
     let how = FlowHow { most: 64, ..FlowHow::with_room(10_000) };
@@ -197,7 +200,9 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
     // each map in a store of its own
     let own: Vec<_> = (0..2)
         .map(|m| {
-            let mut f = Flow::new(Slow::new(vec![part(m)], &how, 64, 2), &how);
+            let mut chip = Slow::new(vec![part(m)], &how, 64, 2);
+            chip.early = early;
+            let mut f = Flow::new(chip, &how);
             f.plant(0, &engines[m].new_match(5), &cfg).unwrap();
             f.run(1000, None, 2, None).unwrap();
             f.root()
@@ -205,7 +210,7 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
         .collect();
     let silent = AtomicBool::new(false);
     let mut chip = Slow::new(vec![part(0), part(1)], &how, 64, 2);
-    chip.silent = Some(&silent);
+    (chip.silent, chip.early) = (Some(&silent), early);
     let mut f: Flow<Box<dyn Chip>> = Flow::new(Box::new(chip), &how);
     let mut took = Vec::new();
     for m in [0, 1, 1, 0] {
@@ -235,6 +240,31 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
         assert_eq!(f.root().map(|l| counts(&l)), own[m].each_ref().map(|l| counts(l)), "{}", maps[m]);
     }
     in_time(took, 35);
+}
+
+/// Where a batch with few positions costs as much as a good one (`Chip::good`) the lines wait for others as long as any batch is out and more can go down: far fewer
+/// batches bring the same number of lines, and all of them are counted once.
+#[test]
+fn batches_wait_until_they_are_full_enough() {
+    let (map, how) = ("columns-21", FlowHow { most: 512, ..FlowHow::with_room(200_000) });
+    let (net, e) = (net(map), Engine::shipped(map));
+    let s = e.new_match(4);
+    let mut batches = Vec::new();
+    for good in [0, 100] {
+        let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 3);
+        chip.good = good;
+        let mut f = Flow::new(chip, &how);
+        f.plant(0, &s, &PvConfig::default()).unwrap();
+        // (a young tree has no room for so many lines at once)
+        f.run(5_000, None, 3, None).unwrap();
+        let was = (f.batches, f.worked);
+        assert_eq!(f.run(20_000, None, 3, None).unwrap(), 20_000);
+        assert_eq!((f.visits(), f.told().2), (25_000, 0));
+        let many = f.batches - was.0;
+        println!("{good}: {many} batches of {:.0} positions", (f.worked - was.1) as f64 / many as f64);
+        batches.push(many);
+    }
+    assert!((batches[1] as f64) < 0.8 * batches[0] as f64, "{batches:?}");
 }
 
 #[test]
@@ -280,6 +310,98 @@ fn the_ways_to_a_position_share_it() {
         }
     });
 }
+/// The results of a position's lines are its turns' results, of either fighter, however many they are and also in a tree kept from the moves before: large sums are
+/// rounded, but not all the same way (`flow_add`). Rounded to the nearest they are off by a multiple of what is allowed here.
+#[test]
+fn large_sums_of_results_stay_true() {
+    let (map, how) = ("columns-21", FlowHow { most: 2048, ..FlowHow::with_room(900_000) });
+    let (net, e, cfg) = (net(map), Engine::shipped(map), PvConfig { lead_at: 256, ..PvConfig::default() });
+    let game = recorded(&e, &net, cfg, 40);
+    let off = [false, true].map(|nearest| {
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 512, 2), &how);
+        if nearest { f.rounded_to_nearest(); }
+        f.plant(0, &game[30].0, &cfg).unwrap();
+        let (mut most, mut large) = (0f64, 0);
+        for t in 30..33 {
+            assert_eq!(f.run(300_000, None, 2, None), Ok(300_000));
+            let (_, n, waiting) = f.told();
+            assert_eq!(waiting, 0);
+            let root = f.root_at();
+            let (nodes, _, acts, _) = f.chip.tree();
+            // (what does not lie under the root is given up)
+            let lives = |mut i: usize| loop { if i == root { return true; } if nodes[i].parent == NONE { return false; } i = nodes[i].parent as usize; };
+            for d in (0..n).filter(|&i| nodes[i].n > 50_000 && lives(i)).map(|i| &nodes[i]) {
+                for x in 0..2 {
+                    let sum: f64 = list(d, acts, x).iter().map(|a| a.w as f64).sum();
+                    most = most.max((d.w as f64 - [sum, -sum][x]).abs() / d.n as f64);
+                }
+                large += 1;
+            }
+            let ([a, b], pair) = ([game[t].0, game[t + 1].0], game[t].1);
+            let mut s = a;
+            e.step(&mut s, &pair);
+            assert!(s == b && f.advance_to(&e, &a, &b, &cfg), "tick {t}: the tree is not kept");
+            f.aim(&b, &cfg);
+        }
+        println!("{}: {large} positions with 50,000 lines and more, off by {most:.6} a line at most", if nearest { "to the nearest" } else { "by chance" });
+        assert!(large > 3);
+        most
+    });
+    assert!(off[0] < 3e-5 && off[1] > 10.0 * off[0], "{off:?}");
+}
+// `Flow::weighing`: a turn is worth what is known after each of the other fighter's answers, as often as those are given. Where that is worked out once for each
+// line and all of them come one after another, a turn's own lines say nearly the same; with many lines under way it is another search, whose counts still add up.
+#[test]
+fn a_turn_is_worth_what_is_known_after_its_answers() {
+    let (mut most, mut checked) = (0.0f32, 0);
+    for (map, seed) in [("columns-21", 3), ("pillars-21", 4), ("arena-21", 5)] {
+        let (e, net, cfg) = (Engine::shipped(map), net(map), PvConfig { lead_at: 256, ..PvConfig::default() });
+        let how = FlowHow { most: 256, ..FlowHow::with_room(8_000) };
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 128, 3), &how);
+        f.weighing(100);
+        let (mut s, mut rng) = (e.new_match(seed), Rng::new(seed as u64));
+        for t in 0..12 {
+            // (the store is moved together on the way, which gives every position another number)
+            if t == 0 { f.plant(0, &s, &cfg).unwrap(); }
+            f.run(1500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
+            let at = f.root_at();
+            f.weigh_now(at as u32);
+            let (counted, n, waiting) = f.told();
+            assert!(counted.bad == 0 && waiting == 0);
+            let (nodes, _, acts, _) = f.chip.tree();
+            adds_up(&nodes[..n], acts, at).unwrap_or_else(|why| panic!("{map} tick {}: {why}", s.tick));
+            let d = &nodes[at];
+            let l = [0, 1].map(|x| &acts[d.acts[x] as usize..][..(d.len >> (16 * x) & 0xffff) as usize]);
+            let known: std::collections::HashMap<u32, f32> = nodes[..n].iter().filter(|c| c.parent == at as u32 && (c.q != 0 || c.n > 0)).map(|c| (c.pair, (c.w + c.v) / (c.n + 1) as f32)).collect();
+            for x in 0..2 {
+                // (all turns of a fighter may be off by the same, so that both fighters' come to one worth of the position)
+                let mut by = [f32::MAX, f32::MIN];
+                for (i, a) in l[x].iter().enumerate().filter(|a| a.1.n > 0) {
+                    let (mut sum, mut all) = (0.0, 0.0);
+                    for (j, b) in l[1 - x].iter().enumerate().filter(|b| b.1.n as f32 >= 0.01 * d.n as f32) {
+                        let Some(v) = known.get(&(if x == 0 { i << 16 | j } else { j << 16 | i } as u32)) else { all = -1.0; break };
+                        (sum, all) = (sum + b.n as f32 * v * [1.0, -1.0][x], all + b.n as f32);
+                    }
+                    if all > 0.0 { let off = a.w / a.n as f32 - sum / all; by = [by[0].min(off), by[1].max(off)]; }
+                }
+                if by[0] > by[1] { continue; }
+                checked += 1;
+                assert!(by[0].abs() < 0.01, "{map} tick {}: off by {by:?}", s.tick);
+                most = most.max(by[1] - by[0]);
+            }
+            let pair = f.root().map(|r| pick(&r.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng));
+            f.ponder(0, &pair[0], 300, None, 2).unwrap();
+            let old = s;
+            e.step(&mut s, &pair);
+            if s.result.is_some() { break; }
+            if f.advance_to(&e, &old, &s, &cfg) { f.aim(&s, &cfg) } else { f.plant(0, &s, &cfg).unwrap() }
+        }
+        assert!(f.moved.0 > 0, "{map}: the store was never moved together");
+    }
+    println!("{checked} mixes checked, off by {most} at most");
+    assert!(checked > 30 && most < 1e-4, "{checked} mixes checked, a turn is off by {most}");
+}
+
 /// Whether this machine does nothing else: GPUSEARCH_ALONE is set (with `--test-threads=1`). One that also builds and plays
 /// matches takes the core away for a tenth of a second and more, so there no single search is held to its time.
 fn alone() -> bool {
@@ -294,14 +416,18 @@ fn in_time(mut late: Vec<Duration>, most: u64) {
 }
 
 #[test]
-fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() { late_answers(false) }
+#[test]
+fn it_does_where_the_values_come_before_the_lists() { late_answers(true) }
+fn late_answers(early: bool) {
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
     // (room enough that no search ends because the store is full, before its time and with nothing under way: a fast machine asks
     // for some 25,000 positions a turn here)
     let (how, cfg, ms) = (FlowHow::with_room(400_000), PvConfig::default(), Duration::from_millis);
-    static SILENT: AtomicBool = AtomicBool::new(false);
+    static SILENT: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let silent_now = &SILENT[early as usize];
     let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2);
-    chip.silent = Some(&SILENT);
+    (chip.silent, chip.early) = (Some(silent_now), early);
     let mut f = Flow::new(chip, &how);
     let mut s = e.new_match(5);
     f.plant(0, &s, &cfg).unwrap();
@@ -312,7 +438,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
         let (took, silent) = std::thread::scope(|t| {
             let quiet = t.spawn(|| {
                 std::thread::sleep(ms(60));
-                SILENT.store(true, Relaxed);
+                silent_now.store(true, Relaxed);
                 Instant::now()
             });
             f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
@@ -327,7 +453,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
             assert!(took >= ms(14) && f.told().2 > 0, "nothing was under way at the end, {took:?} after its time");
         }
         let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
-        SILENT.store(false, Relaxed);
+        silent_now.store(false, Relaxed);
         // the tree is whole, whichever way it goes on
         let old = s;
         e.step(&mut s, &best);
@@ -412,6 +538,37 @@ fn a_short_wait_that_begins_with_tidying_the_store_still_has_lines() {
         }
     }
     panic!("ten waits without a line");
+}
+
+#[test]
+fn of_many_lines_every_one_comes_back() {
+    // (where many have been a few go down as one: each of them has a result all the same, and counts once)
+    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+    let cfg = PvConfig::default();
+    for (seed, tick, together, heavy, early) in [(3, 0, 1, 128, false), (8, 60, 4, 16, false), (3, 0, 16, 2, false), (8, 60, 21, 1, false), (3, 0, 1, 128, true), (8, 60, 8, 32, true)] {
+        let how = FlowHow { most: 1024, together, heavy, ..FlowHow::with_room(200_000) };
+        let mut s = e.new_match(seed);
+        for _ in 0..tick {
+            e.step(&mut s, &[RawTurn::IDLE; 2]);
+        }
+        let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 20);
+        chip.early = early;
+        let mut f = Flow::new(chip, &how);
+        f.plant(0, &s, &cfg).unwrap();
+        assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
+        assert_eq!(f.run(30_000, None, 2, None), Ok(30_000));
+        let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
+        for first in [0, 1] {
+            let turn = if first == 0 { ours } else { f.root()[1].iter().max_by_key(|a| a.1).unwrap().0 };
+            assert_eq!(f.ponder(first, &turn, 10_000, None, 2), Ok(Some(10_000)), "fighter {first}");
+        }
+        let (told, nodes, waiting) = f.told();
+        let at = f.root_at();
+        assert_eq!(waiting, 0);
+        let tree = f.chip.tree();
+        assert_eq!(tree.0[at].n, 80_000, "{told:?}");
+        adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+    }
 }
 
 /// A machine that takes the core away while the store is moved together, `long` at a time, as often as `times` says.
@@ -549,42 +706,72 @@ fn a_clearing_that_is_given_up_changes_nothing() {
     assert!(went_on >= if alone() { 10 } else { 3 }, "{went_on} of 10 searches went on");
 }
 
-/// The results of a position's lines are its turns' results, of either fighter, however many they are and also in a tree kept from the moves before: large sums are
-/// rounded, but not all the same way (`flow_add`). Rounded to the nearest they are off by a multiple of what is allowed here.
+/// Lines for given pairs of the root's turns (`mixturn`): one line at a time they are the live search's, and with many at once every pair gets as many as it
+/// is to have, hardly one more, and the tree's counts still fit each other.
 #[test]
-fn large_sums_of_results_stay_true() {
-    let (map, how) = ("columns-21", FlowHow { most: 2048, ..FlowHow::with_room(900_000) });
-    let (net, e, cfg) = (net(map), Engine::shipped(map), PvConfig { lead_at: 256, ..PvConfig::default() });
-    let game = recorded(&e, &net, cfg, 40);
-    let off = [false, true].map(|nearest| {
-        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 512, 2), &how);
-        if nearest { f.rounded_to_nearest(); }
-        f.plant(0, &game[30].0, &cfg).unwrap();
-        let (mut most, mut large) = (0f64, 0);
-        for t in 30..33 {
-            assert_eq!(f.run(300_000, None, 2, None), Ok(300_000));
-            let (_, n, waiting) = f.told();
-            assert_eq!(waiting, 0);
-            let root = f.root_at();
-            let (nodes, _, acts, _) = f.chip.tree();
-            // (what does not lie under the root is given up)
-            let lives = |mut i: usize| loop { if i == root { return true; } if nodes[i].parent == NONE { return false; } i = nodes[i].parent as usize; };
-            for d in (0..n).filter(|&i| nodes[i].n > 50_000 && lives(i)).map(|i| &nodes[i]) {
-                for x in 0..2 {
-                    let sum: f64 = list(d, acts, x).iter().map(|a| a.w as f64).sum();
-                    most = most.max((d.w as f64 - [sum, -sum][x]).abs() / d.n as f64);
+fn pairs_of_turns_get_their_lines() {
+    use victris_engine::mixturn::{How, Table};
+    let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
+    let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
+    let how = How { floor: 60, gain: 0.0, ..How::default() };
+    let (mut tables, mut alike, mut drawn) = (0, 0, 0);
+    for (map, seed) in [("columns-21", 1), ("pillars-21", 2), ("arena-21", 3)] {
+        let (e, net) = (Engine::shipped(map), net(map));
+        let cfg = PvConfig { lead_at: 256, reach: true, whole: true, dodge: true, corner: [3; 2], ..PvConfig::default() };
+        let (mut rng, mut s) = (Rng::new(seed), e.new_match(seed as i64));
+        // (the last as the Neural Engine does it: a batch's values come before its lists of turns)
+        let mut by = [(one, false), (many, false), (many, true)].map(|(how, early)| {
+            let mut slow = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 3);
+            slow.early = early;
+            (how, Flow::new(slow, &how))
+        });
+        while s.tick < 90 && s.result.is_none() {
+            let mut live = Search::new(&e, &net, cfg);
+            live.iterate(&s, 600);
+            let lists = live.root();
+            let me = (s.tick % 2) as usize;
+            if let Some(t) = Table::of(&e, &s, &lists, me, &how, &|i, j| live.pair(i, j)).filter(|_| s.tick % 6 < 2) {
+                tables += 1;
+                let asked = t.pairs();
+                let need: u32 = asked.iter().map(|p| how.floor.saturating_sub(live.pair(p.0, p.1).1)).sum();
+                assert_eq!(live.fill_pairs(&s, &asked, how.floor, u32::MAX, None), need, "{map} tick {}", s.tick);
+                assert!(asked.iter().all(|p| live.pair(p.0, p.1).1 >= how.floor));
+                live.adds_up().unwrap();
+                drawn += (t.solve(&how, &|i, j| live.pair(i, j)).unwrap().shares.len() > 1) as u32;
+                for (how_flow, f) in by.iter_mut() {
+                    f.plant(0, &s, &cfg).unwrap();
+                    f.run(600, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: Some(&net) })).unwrap();
+                    // (its lists stand by the shares of the turns, so the same turns have other places)
+                    let root = f.root();
+                    let place = |x: usize, i: usize| root[x].iter().position(|a| a.0 == lists[x][i].0);
+                    let Some(pairs) = asked.iter().map(|p| Some((place(0, p.0)?, place(1, p.1)?))).collect::<Option<Vec<_>>>() else { continue };
+                    let was: Vec<u32> = pairs.iter().map(|p| f.pair(p.0, p.1).1).collect();
+                    let ran = f.fill_pairs(&pairs, how.floor, u32::MAX, None, 2).unwrap();
+                    let now: Vec<u32> = pairs.iter().map(|p| f.pair(p.0, p.1).1).collect();
+                    assert!(now.iter().all(|n| *n >= how.floor), "{map} tick {}: {was:?} {now:?}", s.tick);
+                    let gave: u32 = was.iter().zip(&now).map(|(a, b)| b - a).sum();
+                    assert!(gave >= ran && gave <= ran + pairs.len() as u32, "{map} tick {}: {ran} lines, {gave} came to the pairs", s.tick);
+                    // (a line is counted at the position after the pair one step later, so those on their way together may take the same pair)
+                    assert!(was.iter().zip(&now).all(|(a, b)| *b <= (*a).max(how.floor + how_flow.walkers - 1)), "{map} tick {}: more lines than asked for: {was:?} {now:?}", s.tick);
+                    let (counted, nodes, waiting) = f.told();
+                    assert!(waiting == 0 && counted.bad == 0);
+                    let at = f.root_at();
+                    let tree = f.chip.tree();
+                    adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+                    if how_flow.most == 1 && [0, 1].iter().all(|x| counts(&root[*x]) == counts(&lists[*x])) {
+                        alike += pairs.iter().zip(&asked).all(|(p, q)| {
+                            let (a, b) = (f.pair(p.0, p.1), live.pair(q.0, q.1));
+                            a.1 == b.1 && (a.0 - b.0).abs() < 1e-3
+                        }) as u32;
+                    }
+                    // lines after it are free to begin with any turn again
+                    assert_eq!(f.run(50, None, 1, None).unwrap(), 50);
                 }
-                large += 1;
             }
-            let ([a, b], pair) = ([game[t].0, game[t + 1].0], game[t].1);
-            let mut s = a;
-            e.step(&mut s, &pair);
-            assert!(s == b && f.advance_to(&e, &a, &b, &cfg), "tick {t}: the tree is not kept");
-            f.aim(&b, &cfg);
+            let r = live.root();
+            e.step(&mut s, &[0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng)));
         }
-        println!("{}: {large} positions with 50,000 lines and more, off by {most:.6} a line at most", if nearest { "to the nearest" } else { "by chance" });
-        assert!(large > 3);
-        most
-    });
-    assert!(off[0] < 3e-5 && off[1] > 10.0 * off[0], "{off:?}");
+    }
+    println!("{tables} tables, {alike} filled as the live search fills them, {drawn} with a turn to draw");
+    assert!(tables >= 20 && alike * 2 > tables && drawn > 3);
 }

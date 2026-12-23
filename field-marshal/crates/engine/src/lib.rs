@@ -21,6 +21,7 @@ pub mod mcts;
 pub mod models;
 pub mod modes;
 pub mod models_own;
+pub mod mixturn;
 pub mod movefeat;
 pub mod movemap;
 pub mod observe;

@@ -57,6 +57,9 @@ pub struct PvConfig {
     /// get it out of the way (`ways_out`), if there are any. `even` of the shares stays spread over all its turns, so that a hit may still be
     /// taken where it pays.
     pub dodge: bool,
+    /// With `dodge`: who sees a shot that would miss it where it stands doesn't step or dash into its line either, where it could not get out again in time
+    /// (`ways_past`). Without it nearly half of the hits that `dodge` leaves in the lines of the search begin that way.
+    pub dodge_into: bool,
     /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`lines_of_fire`):
     /// the ones that hit for most of the moves the search expects of the other. 0: none.
     pub rays: usize,
@@ -178,7 +181,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, dodge: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2], tactics: None }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, dodge: false, dodge_into: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2], tactics: None }
     }
 }
 
@@ -694,11 +697,11 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
     });
     let bit = |on: bool, b: u8| if on { b } else { 0 };
-    let more = bit(cfg.reach, crate::pvnet::REACH) + bit(cfg.whole, crate::pvnet::WHOLE) + bit(cfg.dodge, crate::pvnet::DODGE);
+    let more = bit(cfg.reach, crate::pvnet::REACH) + bit(cfg.whole, crate::pvnet::WHOLE) + bit(cfg.dodge, crate::pvnet::DODGE) + bit(cfg.dodge && cfg.dodge_into, crate::pvnet::INTO);
     Aims { tiles, corner: cfg.corner.map(|c| c + more), tactics: cfg.tactics }
 }
 
-/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach`, `whole` and `dodge`.
+/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach`, `whole`, `dodge` and `dodge_into`.
 pub fn aims_of(cfg: &PvConfig, root: &State) -> ([Aim; 2], [u8; 2]) {
     let a = aims(cfg, root);
     (a.tiles, a.corner)
@@ -746,7 +749,7 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
             a.prior = (a.prior - top).exp();
             total += a.prior;
         }
-        if let Some(out) = if aim.corner[f] & crate::pvnet::DODGE != 0 { ways_out(e, s, f) } else { None } {
+        if let Some(out) = if aim.corner[f] & crate::pvnet::DODGE != 0 { ways_past(e, s, f, aim.corner[f] & crate::pvnet::INTO != 0) } else { None } {
             let saved: f32 = list.iter().filter(|a| out[feet(&a.turn())]).map(|a| a.prior).sum();
             if saved > 1e-6 * total {
                 list.iter_mut().filter(|a| !out[feet(&a.turn())]).for_each(|a| a.prior = 0.0);
@@ -778,6 +781,12 @@ pub fn feet(t: &RawTurn) -> usize {
 /// the other standing: with that alone, or with one step or one dash more as soon as it is ready. None: no such shot would hit it where it stands, or
 /// nothing it can do gets it out.
 pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
+    ways_past(e, s, f, false)
+}
+
+/// `ways_out`, and with `into` (`PvConfig::dodge_into`) also where no such shot would hit it as it stands: the ways that are not among them then are those
+/// that take it into the line of a shot it sees, too late to leave it again. None: all of them get it past.
+pub fn ways_past(e: &Engine, s: &State, f: usize, into: bool) -> Option<[bool; 17]> {
     const DEEP: usize = 9;
     let (rules, map, me) = (&e.rules, &e.map, &s.fighters[f]);
     if s.n_projectiles == 0 || me.state != FState::Idle || me.invulnerable {
@@ -799,7 +808,7 @@ pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
             }
         }
     }
-    if !crossed.iter().any(|c| c.1 == me.pos) {
+    if crossed.is_empty() || !into && !crossed.iter().any(|c| c.1 == me.pos) {
         return None;
     }
     // is a fighter on `at` from tick `a` to before tick `b` missed?
@@ -843,7 +852,7 @@ pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
             out[0]
         };
     }
-    out.contains(&true).then_some(out)
+    (out.contains(&true) && !(into && out == [true; 17])).then_some(out)
 }
 
 /// `PvConfig::frosts`: copies of fighter `x`'s most searched frost throws at the other's tile, thrown at the eight tiles around it, so that the
@@ -2622,6 +2631,11 @@ impl<'a> Search<'a> {
         value
     }
 
+    /// The root's lists as they stand (for holding trees kept elsewhere against them: `victris_gpusearch`).
+    pub fn root_acts(&self) -> [&[Act]; 2] {
+        self.nodes.first().map_or([&[]; 2], |nd| [&nd.acts[0], &nd.acts[1]])
+    }
+
     /// Each fighter's turns at the root with their visits and mean result (from its own side).
     pub fn root(&self) -> [Vec<(RawTurn, u32, f32)>; 2] {
         let list = |x: usize| match self.nodes.first() {
@@ -2715,6 +2729,34 @@ impl<'a> Search<'a> {
             }
         }
         out
+    }
+
+    /// More lines that begin with given pairs of the root's turns (fighter 0's and fighter 1's, by their places in `root()`), the pair with the fewest
+    /// lines first, until each has `floor` of them, `lines` are run or `until` has come. Returns how many it was. (`mixturn`)
+    pub fn fill_pairs(&mut self, root: &State, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<std::time::Instant>) -> u32 {
+        self.aim = aims(&self.cfg, root);
+        if self.nodes.is_empty() || root.result.is_some() {
+            return 0;
+        }
+        let mut have: Vec<u32> = pairs.iter().map(|p| self.pair(p.0, p.1).1).collect();
+        let mut done = 0;
+        while done < lines && (done % 16 != 0 || until.is_none_or(|u| std::time::Instant::now() < u)) {
+            let Some(k) = (0..pairs.len()).filter(|k| have[*k] < floor).min_by_key(|k| have[*k]) else { break };
+            self.room(self.cfg.max_nodes);
+            self.line(root, Some(pairs[k]));
+            done += 1;
+            // (a pair that ends the game has no position, and one line says all there is to say)
+            have[k] = match self.pair(pairs[k].0, pairs[k].1).1 {
+                0 => u32::MAX,
+                n => n,
+            };
+        }
+        done
+    }
+
+    /// The mean result for fighter 0 of the lines that began with its turn `i` and fighter 1's turn `j`, and how many it was.
+    pub fn pair(&self, i: usize, j: usize) -> (f32, u32) {
+        self.cell(0, i, j)
     }
 
     /// The root as a table for fighter `x`: its turns down (in the order of `root()`), the

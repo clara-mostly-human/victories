@@ -59,7 +59,7 @@ impl Rest {
         let n = self.stalls.fetch_add(1, Relaxed) + 1;
         let long = n % GIVE_UP == 0;
         *lock(&self.until) = if once && n == 1 { None } else { Some(now + if long { LONG_REST } else { REST }) };
-        eprintln!("gpu: no answer in time on {what} ({n} so far){}", if long { "; off for 10 minutes" } else { "" });
+        victris_gpusearch::rank::say(format!("gpu: no answer in time on {what} ({n} so far){}", if long { "; off for 10 minutes" } else { "" }));
     }
 }
 

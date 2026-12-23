@@ -796,6 +796,7 @@ dependencies = [
 name = "victris-gpusearch"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "victris-engine",
 ]
 
