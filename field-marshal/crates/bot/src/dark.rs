@@ -1,12 +1,19 @@
 //! Turns out of the other's sight: the risk of each of our moves (`victris_engine::unseen`) in the search's choice.
 //!
-//! Playbook, both 0 (off) by default, on the maps in `ODDS`:
+//! Playbook, all off by default, on the maps in `ODDS`:
+//! - `unseen_open`: a folder with the setups lists of the map (`setuppack`: MAP-12hp.pack, MAP-5hp.pack), a switch of its own. The search chooses as without
+//!   it; only where another move leaves the other `OPEN` hp less of the setups on that list, over where it can be then, and is the better one
+//!   with all else we know of it, that one is played (`closed`). On 120 songbird games our hidden moves left it 35 hp of such setups a game, it takes
+//!   nearly all it sees (22 hp lost for one of 19), and 1.02 hp was really open for each hp said, over all 204,000 moves there were
+//!   (`bin/hidopen`). Changing a move where it is 1 hp less makes that 19 hp, with 5 other moves a game.
 //! - `unseen_price`: every hp a move loses on average to the other's shots from out of sight, over the next ticks, costs it this
 //!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
 //! - `unseen_near`: the moves with at least this share of the lines of the most searched one can be played in its place: the one that
 //!   saves the most hp, if by the search's own results it doesn't lose more than that (`unseen_worth` of the value for a hp, 0.01).
-//! - `unseen_seek`: with either, what a move gives up of going after the other or exploring (`victris_engine::seek`) counts beside
-//!   its risk, hp for hp times this.
+//!   Of a hp the search says a move out of sight is better than another 0.33 comes in the next 20 ticks (0.19 to 0.46, 1,200 moves picked by
+//!   chance and played on, `bin/hidroll`). 0.033 for `unseen_worth` counts it so.
+//! - `unseen_seek`: with either, what a move gives up of going after the other or exploring, and of meeting it again with the dash ready
+//!   (`victris_engine::seek`), counts beside its risk, hp for hp times this.
 //! - `unseen_still`: with either, a file (`bin/hidworth --pack`) with what every position is worth from there on. Each move is then counted in full,
 //!   in hp and without weights (`Unseen::counted`), in place of `unseen_seek`. Lost 3-11 and 0-8 to the bot without it: the tables tell good
 //!   places from bad ones, but between the moves of one turn out of sight they tell nothing of what comes (`bin/hidworth --moves`).
@@ -25,6 +32,10 @@ use victris_engine::rules::AttackKind;
 use victris_engine::state::State;
 use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::stillworth::Worth;
+use victris_engine::observe::can_see;
+use victris_engine::openings::Open;
+use victris_engine::setupbook::weapons;
+use victris_engine::setuppack::Pack;
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
 
@@ -49,15 +60,29 @@ pub fn work_out(e: &Engine) -> Option<&'static Tables<'static>> {
 /// What every position is worth from there on, by the file the playbook names. (One map so far.)
 static STILL: OnceLock<Worth> = OnceLock::new();
 
-/// Reads that file if there is one and it isn't read yet.
+/// The setups lists, by map as in `ODDS`.
+static SETUPS: [OnceLock<Vec<Pack>>; ODDS.len()] = [const { OnceLock::new() }; ODDS.len()];
+
+fn setups(map: &str) -> Option<&'static OnceLock<Vec<Pack>>> {
+    ODDS.iter().zip(&SETUPS).find(|x| x.0 .0 == map).map(|x| x.1)
+}
+
+/// Reads the files the playbook names that aren't read yet.
 pub fn settle(pb: &Playbook, e: &Engine) {
+    if let Some(slot) = setups(&e.map.name).filter(|_| !pb.unseen_open.is_empty()) {
+        let name = format!("{}/{}", pb.unseen_open, e.map.name.split('-').next().unwrap_or(""));
+        slot.get_or_init(|| ["-12hp.pack", "-5hp.pack"].map(|end| {
+            let file = format!("{name}{end}");
+            std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).unwrap_or_else(|x| panic!("{file}: {x}"))
+        }).into());
+    }
     let Some(t) = slot(&e.map.name).filter(|_| on(pb) && !pb.unseen_still.is_empty()).and_then(|s| s.0.get()) else { return };
     STILL.get_or_init(|| std::fs::read(&pb.unseen_still).map_err(|x| x.to_string()).and_then(|b| Worth::unpacked(t.m, &b)).unwrap_or_else(|x| panic!("{}: {x}", pb.unseen_still)));
 }
 
 /// Whether the playbook asks for any of this.
 pub fn on(pb: &Playbook) -> bool {
-    pb.unseen_price > 0.0 || pb.unseen_near > 0.0
+    pb.unseen_price > 0.0 || pb.unseen_near > 0.0 || !pb.unseen_open.is_empty()
 }
 
 /// What a match begins with: the picture of both fighters, if the playbook asks for it and the tables are there.
@@ -98,7 +123,7 @@ impl Shots {
 /// What each of our moves loses to their shots from out of sight on average, in hp, and with `unseen_seek` what it gives up of
 /// the plan, less what our own best shot after it brings; and less the one that loses least.
 pub fn risks(t: &Tracker, pb: &Playbook, shots: Option<&Shots>) -> Option<[f32; GOS]> {
-    let d = t.dark.as_ref().filter(|_| on(pb))?;
+    let d = t.dark.as_ref().filter(|_| pb.unseen_price > 0.0 || pb.unseen_near > 0.0)?;
     if let Some(worth) = STILL.get().filter(|_| !pb.unseen_still.is_empty()).and_then(|w| d.counted(w)) {
         let best = worth.iter().flatten().copied().fold(f32::MIN, f32::max);
         return Some(worth.map(|x| x.map_or(1000.0, |x| best - x)));
@@ -107,9 +132,7 @@ pub fn risks(t: &Tracker, pb: &Playbook, shots: Option<&Shots>) -> Option<[f32; 
     if pb.unseen_seek > 0.0 {
         // (slowed or stunned: the danger alone)
         let gives = d.nudge().map_or([None; GOS], |n| n.1);
-        // (half way is no way: of the moves that don't go the plan's way none is better than another)
-        let off = gives.iter().flatten().copied().filter(|g| *g > ON_WAY).fold(f32::INFINITY, f32::min);
-        hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += if g > ON_WAY { off } else { g } * pb.unseen_seek as f32 });
+        hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += g * pb.unseen_seek as f32 });
     }
     if let Some(b) = shots {
         hp.iter_mut().zip(&b.aims).for_each(|(x, a)| if let (Some(x), Some(a)) = (x.as_mut(), a) { *x -= b.damage * (a.1 - pb.unseen_fire as f32).max(0.0) });
@@ -126,7 +149,7 @@ pub fn in_the_air(t: &Tracker, s: &State) -> [i32; GOS] {
 
 /// The turn to play of these (each with its share of the lines and its result): among the moves with `near` of the lines of the most
 /// searched one that by the search's own results lose less than they save, the one that saves the most, if that is enough to count;
-/// with what is searched most of its attacks. A move that `air` hits harder than the first is none. None: the search's own.
+/// with what is searched most of its attacks. What `air` surely hits it with counts beside the risk. None: the search's own.
 pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS], near: f32, worth: f32) -> Option<usize> {
     let mut lines = [0.0f32; GOS];
     let mut most: [Option<usize>; GOS] = [None; GOS];
@@ -139,15 +162,60 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS]
     }
     let first = (0..GOS).max_by(|a, b| lines[*a].total_cmp(&lines[*b]))?;
     let had = turns[most[first]?].2;
-    let saves = |g: usize| risks[first] - risks[g];
-    let good = |g: &usize| lines[*g] >= near * lines[first] && air[*g] <= air[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + worth * saves(*g) >= had);
+    let saves = |g: usize| risks[first] + air[first] as f32 - risks[g] - air[g] as f32;
+    let good = |g: &usize| lines[*g] >= near * lines[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + worth * saves(*g) >= had);
     (0..GOS).filter(good).max_by(|a, b| saves(*a).total_cmp(&saves(*b))).and_then(|g| most[g])
+}
+
+/// What the other takes of a setup it has on us right after a turn out of its sight, by whether it sees us then: songbird, 473 games, hp we lost in 5 ticks
+/// more than without one, for each hp of the setup (`bin/hidopen`).
+const TAKES: f32 = 1.1;
+const TAKES_HIDDEN: f32 = 0.45;
+/// So many hp less open are a reason for another move.
+const OPEN: f32 = 1.0;
+/// What a hp of the search is worth out of sight, and its value of a hp.
+const SEARCH: f32 = 0.33 * 100.0;
+
+/// What each of our moves leaves open to the other on average, in hp. None: we can't move, or no lists.
+pub fn opened(t: &Tracker, pb: &Playbook, s: &State) -> Option<[Option<f32>; GOS]> {
+    let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
+    let packs = setups(&t.engine.map.name)?.get()?;
+    let [gun, push, frost] = weapons(&t.engine);
+    let of = |i: usize| s.fighters[i].cd_attack;
+    let open = d.openings(packs, [gun, push, frost].map(|w| of(t.me)[w]), [push, frost].map(|w| of(1 - t.me)[w]))?;
+    Some(open.map(|o| o.map(|o: Open| TAKES * o.seen + TAKES_HIDDEN * o.hidden)))
+}
+
+/// The same for a board as it is: what the best setup that is on for the other brings it on average. (For checks: `bin/hidbot --opens`.)
+pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
+    let gain = setups(&e.map.name)?.get()?.iter().filter_map(|p| p.on(s, 1 - me).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain);
+    let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
+    Some(gain * if sees { TAKES } else { TAKES_HIDDEN })
+}
+
+/// The turn to play in place of `had`, out of the other's sight, if one leaves it `OPEN` hp less and is the better one with what the search says of
+/// both, their shots in the air and those it may fire from where we can't see it.
+pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32)], had: &RawTurn) -> Option<usize> {
+    let open = opened(t, pb, s)?;
+    let (risk, air) = (t.dark.as_ref()?.risk_hp()?, in_the_air(t, s));
+    let sure: [Option<f32>; GOS] = std::array::from_fn(|g| Some(open[g]? + risk[g]? + air[g] as f32));
+    less_open(turns, had, &open, &sure)
+}
+
+fn less_open(turns: &[(RawTurn, f32, f32)], had: &RawTurn, open: &[Option<f32>; GOS], cost: &[Option<f32>; GOS]) -> Option<usize> {
+    let first = go_of(had);
+    let left = open[first]?;
+    // (a move by its most searched turn, that of the move we had by the one we had)
+    let result = |g: usize| if g == first { turns.iter().find(|a| a.0 == *had) } else { turns.iter().filter(|a| go_of(&a.0) == g).max_by(|a, b| a.1.total_cmp(&b.1)) };
+    let worth = |g: usize| Some(SEARCH * result(g)?.2 - cost[g]?);
+    let least = worth(first)?;
+    let (go, _) = (0..GOS).filter(|g| open[*g].is_some_and(|o| o + OPEN <= left)).filter_map(|g| Some((g, worth(g)?))).filter(|x| x.1 > least).max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let turn = result(go)?.0;
+    turns.iter().position(|a| a.0 == turn)
 }
 
 /// Less hp than this is no reason to play another move.
 const COUNTS: f32 = 0.05;
-/// A move that gives up no more hp of the plan's than this goes the plan's way.
-const ON_WAY: f32 = 0.5;
 
 #[cfg(test)]
 mod tests {
@@ -173,6 +241,27 @@ mod tests {
         assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(1));
         risks[1] = 0.04;
         assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), None);
+        // (it hits the first of the search too: out of there)
+        air[1] = 12;
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(1));
+    }
+
+    #[test]
+    fn a_step_that_leaves_less_open() {
+        let turn = |d: u8| RawTurn::step(d);
+        let turns = [(turn(0), 0.7, 0.10), (turn(1), 0.2, 0.08), (turn(2), 0.1, -0.4)];
+        let (mut open, mut cost) = ([None; GOS], [None; GOS]);
+        (open[1], open[2], open[3]) = (Some(6.0), Some(1.0), Some(0.0));
+        (cost[1], cost[2], cost[3]) = (Some(6.0), Some(1.5), Some(0.0));
+        // (the third is safer still, but by the search far worse)
+        assert_eq!(less_open(&turns, &turn(0), &open, &cost), Some(1));
+        // a hp less or nothing
+        open[1] = Some(1.9);
+        open[3] = Some(1.5);
+        assert_eq!(less_open(&turns, &turn(0), &open, &cost), None);
+        // a shot in the air where it would go
+        (open[1], cost[2]) = (Some(6.0), Some(13.0));
+        assert_eq!(less_open(&turns, &turn(0), &open, &cost), None);
     }
 
     #[test]

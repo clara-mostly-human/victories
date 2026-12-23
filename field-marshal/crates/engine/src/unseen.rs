@@ -695,6 +695,21 @@ impl<'a> Unseen<'a> {
         [self.t.ahead(&self.them, now.at, &now.known), self.t.ahead(&self.us, self.likeliest(), &now.known)]
     }
 
+    /// How likely they are on each tile with each wait after the turn now to come.
+    pub(crate) fn after_next(&self) -> &[f32] {
+        &self.then().0[0][0].0
+    }
+
+    /// How likely their gun is ready after it.
+    pub(crate) fn loaded_next(&self) -> f32 {
+        self.loads[0] + self.loads.get(1).copied().unwrap_or(0.0)
+    }
+
+    /// The tick to which their power-up lasts, as far as we know.
+    pub(crate) fn power_until(&self) -> i32 {
+        self.power
+    }
+
     /// How likely each of their moves is by habit from this place with this wait, and where it ends with which wait. None: a move there isn't.
     pub fn their_moves(&self, odds: &[f32], at: usize, wait: usize) -> [Option<(f32, usize, usize)>; GOS] {
         let t = self.t;

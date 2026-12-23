@@ -3,13 +3,15 @@
 //! by where it is, hp dealt less taken in the next 10, 20 and 40 ticks (each tick 2% less),
 //! and the two worths for fighters as good as each other (`Worth::even`; --pack-even OUT writes it). --pack OUT: only writes the three tables in one
 //! file, for `unseen_still` of a playbook. --parts: how far our moves are apart in each part of `Unseen::counted`, and whether the best move is another without it.
-//! --moves: a line for each turn out of sight, of the move played: its parts beside the mean of all moves, and what came in 5, 10, 20 and 40 ticks.
+//! --moves: a line for each turn out of sight, of the move played: its parts beside the mean of all moves, what came in 5, 10,
+//! 20 and 40 ticks, the waits of our weapons and dash, whether the plan is to track, and how the two stand (`Unseen::stand`).
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use victris_engine::events::Event;
 use victris_engine::movemap::facts::Facts;
 use victris_engine::observe::View;
 use victris_engine::replay::parse_replay;
+use victris_engine::seek::Plan;
 use victris_engine::stillworth::Worth;
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
@@ -72,7 +74,8 @@ fn main() {
                                 let mean: [f32; 5] = std::array::from_fn(|j| all.iter().flatten().map(|x| x[j]).sum::<f32>() / n);
                                 let top = all.iter().flatten().map(|x| x.iter().sum::<f32>()).fold(f32::MIN, f32::max);
                                 let me = &s.fighters[i];
-                                played.push((k, since, go, mean, all[go].unwrap(), top, me.cd_attack.clone(), me.cd_dash));
+                                let track = u.reasons().is_some_and(|r| r.plan() == Plan::Track);
+                                played.push((k, since, go, mean, all[go].unwrap(), top, me.cd_attack.clone(), me.cd_dash, track, u.stand()));
                             }
                         }
                         if k % every == 0 {
@@ -89,10 +92,10 @@ fn main() {
                         hp.push(hit(1 - i) - hit(i));
                     }
                     let mut out = String::new();
-                    for (k, since, go, mean, had, top, loads, dash) in played {
+                    for (k, since, go, mean, had, top, loads, dash, track, stand) in played {
                         let came = [5, 10, 20, 40].map(|n| hp[k..(k + n).min(hp.len())].iter().enumerate().map(|(j, h)| h * 0.98f32.powi(j as i32)).sum::<f32>());
                         let list = |x: &[f32]| x.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join("\t");
-                        out += &format!("M\t{id}-{i}\t{k}\t{since}\t{go}\t{}\t{}\t{top:.3}\t{}\t{}\t{dash}\n", list(&mean), list(&had), list(&came), loads.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+                        out += &format!("M\t{id}-{i}\t{k}\t{since}\t{go}\t{}\t{}\t{top:.3}\t{}\t{}\t{dash}\t{}\t{}\n", list(&mean), list(&had), list(&came), loads.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","), track as u8, list(&stand));
                     }
                     for (k, since, [[x, y], [p, q]]) in rows {
                         let came = [10, 20, 40].map(|n| hp[k..(k + n).min(hp.len())].iter().enumerate().map(|(j, h)| h * 0.98f32.powi(j as i32)).sum::<f32>());

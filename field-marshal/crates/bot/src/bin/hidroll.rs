@@ -1,0 +1,219 @@
+//! hidroll: what each move out of sight is really worth. From hidden turns of real games one side makes a move of our choice, then the same bot plays both
+//! sides on. Moves are tried whatever the search thinks of them, so what comes of them says what the search, the danger and the plan are worth, which the
+//! moves a bot made of its own accord don't: it made them for reasons.
+//!
+//!   hidroll LIST DIR --book A.json [--who NAME] [--iters 300] [--first-iters 800] [--every 40] [--turns 20] [--moves 3] [--from K] [--threads 3] > OUT
+//!
+//! LIST has a line for each game: id, our seat (--who NAME: both sides whose opponent's name begins so). For every K-th turn in which that side does
+//! not see the other: the search's first move, the one `victris_engine::unseen` and `seek` like best, and as many others by chance, all from the same
+//! position. A line for each: game and side, tick, turns since last seen, why it was tried (first, plan, any), the move; the search's hp of it (by 100 of its
+//! value) and its share of the lines; the hp of danger, of what is in the air, of its goal, of the next time in sight; whether the plan is to track; and our hp less
+//! theirs won 5, 10, 15 and 20 ticks on (every five of --turns).
+//!
+//! --follow C.json (as often as wanted): only the search's first move, and for each such book the game in which our side plays by it from that turn on, search and
+//! all, until the two see each other, and only then as the other side does: a plan is a walk of several turns, and one step of it alone, then left, shows nothing.
+//! The line says the book's name for why it was tried, and its first move. --show: after it a line for each tick of that game: both places, hp, waits of gun, frost,
+//! push, dash and step, what both do, whether they see each other, and what hits.
+
+use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
+use marshal::tracker::Tracker;
+use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use victris_engine::events::{visible_events, Event};
+use victris_engine::movemap::{turn_of, GOS};
+use victris_engine::observe::View;
+use victris_engine::replay::{parse_replay, Replay};
+use victris_engine::seek::Plan;
+use victris_engine::state::State;
+use victris_engine::stayout::go_of;
+use victris_engine::turn::{AttackIn, RawTurn};
+
+fn book(path: &str, iters: usize) -> Playbook {
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"))).unwrap();
+    v["tree_iters"] = Value::from(iters);
+    Playbook::from_json("roll", &v)
+}
+
+/// A game up to a turn, for both sides.
+#[derive(Clone)]
+struct Now {
+    s: State,
+    t: [Tracker; 2],
+    prev: [Option<RawTurn>; 2],
+    events: Vec<Event>,
+}
+
+impl Now {
+    /// What a side is told now.
+    fn told(&mut self, i: usize) -> View {
+        let e = &self.t[i].engine;
+        let view = View::from_state(e, &self.s, i);
+        let told: Vec<Value> = visible_events(e, &self.s, i, &self.events).iter().map(|x| x.to_json(e)).collect();
+        self.t[i].observe(&view, &told, self.prev[i]);
+        view
+    }
+
+    fn step(&mut self, r: &Replay, both: &[RawTurn; 2]) {
+        r.engine.step_events(&mut self.s, both, &mut self.events);
+        self.prev = both.map(Some);
+    }
+
+    fn ahead(&self, i: usize) -> i32 {
+        self.s.fighters[i].hp - self.s.fighters[1 - i].hp
+    }
+}
+
+/// A side's move by the bot, thinking from nothing.
+fn plays(n: &Now, i: usize, view: &View, pb: &Playbook) -> RawTurn {
+    pv_forget();
+    watch(&n.t[i], view, pb);
+    decide(&n.t[i], view, pb).turn
+}
+
+/// The lines of one position.
+fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[Playbook; 2], follow: &[(String, Playbook)], turns: usize, moves: usize, show: bool) -> Option<String> {
+    let mut n = now.clone();
+    let views = [0, 1].map(|j| n.told(j));
+    LAST_ROOT.with(|l| l.borrow_mut().take());
+    plays(&n, i, &views[i], &books[0]);
+    let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
+    let dark = n.t[i].dark.as_ref()?;
+    let (risk, (plan, worth)) = (dark.risk_hp()?, dark.plans()?);
+    let air = marshal::dark::in_the_air(&n.t[i], &root.root);
+    let (mut lines, mut sum, mut most) = ([0.0f64; GOS], [0.0f64; GOS], [(0u32, RawTurn::IDLE); GOS]);
+    for (turn, visits, result) in &root.acts[i] {
+        let g = go_of(turn);
+        lines[g] += *visits as f64;
+        sum[g] += *visits as f64 * result * 100.0;
+        if *visits > most[g].0 {
+            most[g] = (*visits, *turn);
+        }
+    }
+    let all: f64 = lines.iter().sum();
+    let first = (0..GOS).max_by(|a, b| lines[*a].total_cmp(&lines[*b]))?;
+    let may: Vec<usize> = (0..GOS).filter(|g| risk[*g].is_some() && worth[*g].is_some() && lines[*g] > 0.0).collect();
+    let count = |g: &usize| worth[*g].unwrap().iter().sum::<f32>() - risk[*g].unwrap() - air[*g] as f32;
+    let best = may.iter().copied().max_by(|a, b| count(a).total_cmp(&count(b)))?;
+    if may.len() < 3 || !may.contains(&first) {
+        return None;
+    }
+    let mut tried: Vec<(usize, &str, Option<&Playbook>)> = vec![(first, "first", None)];
+    if best != first && follow.is_empty() {
+        tried.push((best, "plan", None));
+    }
+    for (name, pb) in follow {
+        let g = go_of(&plays(&n, i, &views[i], pb));
+        tried.push((if may.contains(&g) { g } else { first }, name, Some(pb)));
+    }
+    // (by chance, the same for the same position)
+    let mut dice = (now.s.tick as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ r.seed as u64;
+    let mut left: Vec<usize> = may.iter().copied().filter(|g| *g != first && *g != best).collect();
+    while follow.is_empty() && tried.len() < moves + 2 && !left.is_empty() {
+        dice = (dice ^ dice >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        tried.push((left.swap_remove((dice >> 33) as usize % left.len()), "any", None));
+    }
+    // (the other side's turn is the same whatever ours is)
+    let theirs = plays(&n, 1 - i, &views[1 - i], &books[1]);
+    let mut out = String::new();
+    for (g, why, mut by) in tried {
+        let mut m = n.clone();
+        if by.is_none() {
+            m.t[i].dark = None;
+        }
+        let ours = if most[g].0 > 0 { most[g].1 } else { turn_of(g) };
+        let mut both = [theirs; 2];
+        both[i] = ours;
+        let (from, mut came, mut shown) = (m.ahead(i), Vec::new(), String::new());
+        for k in 1..=turns {
+            if show {
+                let side = |j: usize| {
+                    let f = &m.s.fighters[j];
+                    let turn = format!("{} {}", victris_engine::searcher::go_name(go_of(&both[j])), match both[j].attack { AttackIn::Named { attack, target } => format!("{attack}@{target:?}"), _ => "-".to_string() });
+                    format!("{:?} hp {} waits {:?} dash {} step {} {turn}", f.pos, f.hp, &f.cd_attack[..3], f.cd_dash, f.cd_move)
+                };
+                let seen = View::from_state(&r.engine, &m.s, i).enemy.is_some();
+                shown += &format!("    {:3} {} we {} | it {}", m.s.tick, if seen { "SEEN" } else { "    " }, side(i), side(1 - i));
+            }
+            m.step(r, &both);
+            if show {
+                let hits: Vec<String> = m.events.iter().filter_map(|x| match x { Event::Hit { target, damage, attack, .. } => Some(format!("{} hit by {attack} for {damage}", if *target as usize == i + 1 { "we" } else { "it" })), Event::WallSlam { target, damage, .. } => Some(format!("{} slammed for {damage}", if *target as usize == i + 1 { "we" } else { "it" })), _ => None }).collect();
+                shown += &format!(" {}\n", hits.join(", "));
+            }
+            if m.s.result.is_none() && k < turns {
+                let views = [0, 1].map(|j| m.told(j));
+                if by.is_some() && views[i].enemy.is_some() {
+                    (by, m.t[i].dark) = (None, None);
+                }
+                both = [0, 1].map(|j| plays(&m, j, &views[j], by.filter(|_| j == i).unwrap_or(&books[1])));
+            }
+            if k % 5 == 0 {
+                came.push((m.ahead(i) - from).to_string());
+            }
+            if m.s.result.is_some() {
+                break;
+            }
+        }
+        while came.len() < turns / 5 {
+            came.push((m.ahead(i) - from).to_string());
+        }
+        let [goal, met] = worth[g].unwrap();
+        out += &format!("{name}-{i}\t{}\t{since}\t{why}\t{g}\t{:.3}\t{:.4}\t{:.3}\t{}\t{goal:.3}\t{met:.3}\t{}\t{}\n", now.s.tick, sum[g] / lines[g], lines[g] / all, risk[g].unwrap(), air[g], (plan == Plan::Track) as u8, came.join("\t"));
+        out += &shown;
+    }
+    Some(out)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let text = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
+    let opt = |name: &str, or: usize| text(name).map_or(or, |v| v.parse().unwrap());
+    let (every, from, turns, moves, who) = (opt("--every", 40), opt("--from", 0), opt("--turns", 20), opt("--moves", 3), text("--who"));
+    let show = args.iter().any(|a| a == "--show");
+    let path = text("--book").expect("--book");
+    let books = [book(&path, opt("--first-iters", 800)), book(&path, opt("--iters", 300))];
+    let follow: Vec<(String, Playbook)> = args.windows(2).filter(|a| a[0] == "--follow").map(|a| {
+        let name = std::path::Path::new(&a[1]).file_stem().unwrap().to_string_lossy().to_string();
+        (name, book(&a[1], opt("--iters", 300)))
+    }).collect();
+    marshal::policy::ready(&books[0], &["columns-21".to_string()]);
+    let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
+        let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
+        sides.into_iter().map(move |i| (f[0].to_string(), i))
+    }).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..opt("--threads", 3) {
+            sc.spawn(|| loop {
+                let Some((id, i)) = list.get(next.fetch_add(1, Relaxed)) else { return };
+                let Some(r) = std::fs::read_to_string(format!("{}/{id}.jsonl", args[1])).ok().and_then(|t| parse_replay(&t).ok()) else { continue };
+                if who.as_ref().is_some_and(|w| !r.bots[1 - i].starts_with(w)) {
+                    continue;
+                }
+                let t = [0, 1].map(|j| {
+                    let (mut t, pb) = (Tracker::for_engine(r.engine.clone(), j, r.seed), &books[0]);
+                    (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (pb.track_shot_origin, pb.track_heard_shot, pb.track_unseen, pb.track_healing);
+                    t.dark = marshal::dark::begin(pb, &r.engine).filter(|_| j == *i);
+                    t
+                });
+                let mut now = Now { s: r.engine.new_match(r.seed), t, prev: [None; 2], events: Vec::new() };
+                let (mut since, mut nth) = (0, 0);
+                for turn in &r.ticks {
+                    if now.s.result.is_some() {
+                        break;
+                    }
+                    since = if View::from_state(&r.engine, &now.s, *i).enemy.is_none() { since + 1 } else { 0 };
+                    if since > 0 {
+                        if nth % every == from % every {
+                            if let Some(x) = position(&r, &now, *i, id, since, &books, &follow, turns, moves, show) {
+                                print!("{x}");
+                            }
+                        }
+                        nth += 1;
+                    }
+                    (0..2).for_each(|j| drop(now.told(j)));
+                    now.step(&r, &turn.turns);
+                }
+            });
+        }
+    });
+}

@@ -8,15 +8,30 @@
 //! the real one or the one played on, sees each other: from then on only shots fired before it count, for five more ticks.
 //! A line for each: game, tick, turns since last seen, book, hp lost to such shots, how many hit, how many were fired, turns
 //! played, the first move, the pads we took, the ticks since each of the first shots hit, the hp the pads gave us.
+//!
+//! With --price nothing is played on: for such turns of the real games (--who NAME: all games of LIST, from both sides whose opponent's name begins
+//! so) what the search, the danger and the plan of the first book say of the move that was made beside the others, and what came of it. A line for
+//! each: game and side, tick, turns since last seen, the move, the search's first; the search's hp (by 100 of its value) of the move made, of all by
+//! their lines, of the first and of the best with 2% of the lines, the share of the lines of the move made; the hp of the danger of the move made,
+//! of all on average and of the safest; the same of what each gives up of the plan; our hp less theirs won in 5, 10, 20 and 40 ticks; whether the
+//! plan is to track; how the two stand (`Unseen::stand`); what each gives up of the next time in sight; and
+//! how many moves a shot or blast of theirs in the air hits, and how many of theirs there are (seen by us or not);
+//! the moves hit as far as our side knows, and the hp the move made loses to them as far as it knows and in truth.
+//!
+//! With --opens nothing is played on either: for such turns the move of the first book without its `unseen_open` and with it, both beside songbird's own turn.
+//! A line for each: game, tick, turns since last seen; for the one and then the other: the move, what it leaves open as said and as it was, the hp of danger
+//! and what it takes on the tick; and the search's hp of the other less that of the one.
 
-use marshal::policy::{decide, pv_forget, watch, Playbook};
+use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use victris_engine::events::{visible_events, Event};
+use victris_engine::movemap::GOS;
 use victris_engine::observe::View;
 use victris_engine::replay::{parse_replay, Replay};
 use victris_engine::searcher::go_name;
+use victris_engine::seek::Plan;
 use victris_engine::state::State;
 use victris_engine::stayout::go_of;
 use victris_engine::turn::RawTurn;
@@ -109,13 +124,83 @@ fn play(r: &Replay, i: usize, mut n: Now, at: usize, open: usize, turns: usize, 
     format!("{hp}\t{hits}\t{}\t{played}\t{first}\t{}\t{}\t{landed:?}\t{healed}", shots.len(), pads[0], pads[1])
 }
 
+/// The line of `--price` for the turn made from board `k`.
+fn price(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
+    pv_forget();
+    LAST_ROOT.with(|l| l.borrow_mut().take());
+    let view = n.told(i);
+    watch(&n.t, &view, pb);
+    decide(&n.t, &view, pb);
+    let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
+    let dark = n.t.dark.as_ref()?;
+    let (risk, plan) = (dark.risk_hp()?, dark.plans()?);
+    // (as what each gives up of the best)
+    let gives = [0, 1].map(|part: usize| plan.1.map(|x| x.map(|x| -x[part])));
+    let (mut lines, mut sum) = ([0.0f64; GOS], [0.0f64; GOS]);
+    for (turn, visits, result) in &root.acts[i] {
+        let g = go_of(turn);
+        lines[g] += *visits as f64;
+        sum[g] += *visits as f64 * result * 100.0;
+    }
+    let made = go_of(&r.ticks[k].turns[i]);
+    let (all, hp) = (lines.iter().sum::<f64>(), |g: usize| sum[g] / lines[g]);
+    if lines[made] == 0.0 || risk[made].is_none() {
+        return None;
+    }
+    let first = (0..GOS).max_by(|a, b| lines[*a].total_cmp(&lines[*b]))?;
+    let best = (0..GOS).filter(|g| lines[*g] >= 0.02 * all).map(hp).fold(f64::MIN, f64::max);
+    let three = |x: &[Option<f32>; GOS]| {
+        let there: Vec<f32> = x.iter().flatten().copied().collect();
+        format!("{:.3}\t{:.3}\t{:.3}", x[made].unwrap_or(0.0), there.iter().sum::<f32>() / there.len().max(1) as f32, there.iter().copied().fold(f32::MAX, f32::min))
+    };
+    let ahead = |k: usize| boards[k.min(boards.len() - 1)].fighters[i].hp - boards[k.min(boards.len() - 1)].fighters[1 - i].hp;
+    let came = [5, 10, 20, 40].map(|n| (ahead(k + n) - ahead(k)).to_string()).join("\t");
+    let air = marshal::dark::in_the_air(&n.t, &boards[k]);
+    let known = marshal::dark::in_the_air(&n.t, &root.root);
+    let b = &boards[k];
+    let theirs = b.projectiles().iter().filter(|p| p.owner as usize != i).count() + b.areas[..b.n_areas as usize].iter().filter(|a| a.owner as usize != i).count();
+    let stand = dark.stand().map(|x| x.to_string()).join("\t");
+    Some(format!("{made}\t{first}\t{:.3}\t{:.3}\t{:.3}\t{best:.3}\t{:.4}\t{}\t{}\t{came}\t{}\t{stand}\t{}\t{}\t{}\t{}\t{}\t{}\n", hp(made), sum.iter().sum::<f64>() / all, hp(first), lines[made] / all, three(&risk), three(&gives[0]), (plan.0 == Plan::Track) as u8, three(&gives[1]), air.iter().filter(|x| **x > 0).count(), theirs, known.iter().filter(|x| **x > 0).count(), known[made], air[made]))
+}
+
+/// The line of `--opens` for the turn made from board `k`.
+fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
+    let view = n.told(i);
+    let bare = Playbook { unseen_open: String::new(), ..pb.clone() };
+    let mut out = Vec::new();
+    let mut results = Vec::new();
+    for pb in [&bare, pb] {
+        pv_forget();
+        LAST_ROOT.with(|l| l.borrow_mut().take());
+        watch(&n.t, &view, pb);
+        let turn = decide(&n.t, &view, pb).turn;
+        let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
+        let g = go_of(&turn);
+        let dark = n.t.dark.as_ref()?;
+        let said = marshal::dark::opened(&n.t, &Playbook { unseen_open: "on".into(), ..bare.clone() }, &root.root)?[g]?;
+        let (mut s, mut both) = (n.s, r.ticks[k].turns);
+        both[i] = turn;
+        r.engine.step(&mut s, &both);
+        let real = marshal::dark::open_on(&r.engine, &s, i)?;
+        results.push(root.acts[i].iter().filter(|a| go_of(&a.0) == g).max_by_key(|a| a.1).map_or(f64::NAN, |a| a.2 * 100.0));
+        out.push(format!("{g}\t{said:.3}\t{real:.3}\t{:.3}\t{}", dark.risk_hp()?[g]?, n.s.fighters[i].hp - s.fighters[i].hp));
+    }
+    Some(format!("{}\t{:.3}\n", out.join("\t"), results[1] - results[0]))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |name: &str, or: usize| args.iter().position(|a| a == name).map_or(or, |i| args[i + 1].parse().unwrap());
     let (turns, every, games) = (opt("--turns", 5), opt("--every", 10), opt("--games", 10000));
     let books: Vec<(String, Playbook)> = args.windows(2).filter(|a| a[0] == "--book").map(|a| book(&a[1], opt("--iters", 800) as u64)).collect();
     books.iter().for_each(|b| marshal::policy::ready(&b.1, &["columns-21".to_string()]));
-    let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().take(games).map(|l| l.split('\t').collect::<Vec<_>>()).map(|f| (f[0].to_string(), f[1].parse().unwrap())).collect();
+    let who = args.iter().position(|a| a == "--who").map(|i| args[i + 1].clone());
+    let opening = args.iter().any(|a| a == "--opens");
+    let prices = args.iter().any(|a| a == "--price");
+    let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().take(games).map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
+        let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
+        sides.into_iter().map(move |i| (f[0].to_string(), i))
+    }).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..opt("--threads", 3) {
@@ -123,6 +208,9 @@ fn main() {
                 let Some((id, i)) = list.get(next.fetch_add(1, Relaxed)) else { return };
                 let i = *i;
                 let Some(r) = std::fs::read_to_string(format!("{}/{id}.jsonl", args[1])).ok().and_then(|t| parse_replay(&t).ok()) else { continue };
+                if who.as_ref().is_some_and(|w| !r.bots[1 - i].starts_with(w)) {
+                    continue;
+                }
                 // the real game's boards, and by turn for how many turns from it on the two don't see each other
                 let mut boards = vec![r.engine.new_match(r.seed)];
                 for t in &r.ticks {
@@ -151,7 +239,15 @@ fn main() {
                             past.remove(0);
                         }
                         since = if open[k] > 0 { since + 1 } else { 0 };
-                        if since > 0 && (since - 1) % every == 0 {
+                        if opening {
+                            if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| opens(&r, i, k, &mut now.clone(), pb)) {
+                                out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
+                            }
+                        } else if prices {
+                            if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| price(&r, &boards, i, k, &mut now.clone(), pb)) {
+                                out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
+                            }
+                        } else if since > 0 && (since - 1) % every == 0 {
                             out += &format!("{id}\t{k}\t{since}\t{name}\t{}\n", play(&r, i, past[0].clone(), k, open[k], turns, pb));
                         }
                         now.told(i);

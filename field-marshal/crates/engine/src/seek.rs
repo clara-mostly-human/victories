@@ -25,6 +25,9 @@ const FADE: f32 = 0.95;
 /// Hp for finding the other one, and for the best tile to look out from.
 const FIND: f32 = 4.0;
 const LOOKOUT: f32 = 2.0;
+/// What a dash that still waits costs when both come into each other's sight again, by the ticks it waits, in hp: the hp less won in the next 10 to 20
+/// ticks than with it ready, on 34,000 such moments of the ladder and 12,000 against songbird (`bin/hidmeet`). 11 and 12: it dashes into their sight.
+const SPENT: [f32; 13] = [0.0, 0.4, 0.8, 1.5, 2.1, 2.8, 3.4, 4.0, 4.4, 4.7, 4.9, 6.5, 7.0];
 /// Turns to the last place that are close by, and far; hp apart that count as level; ticks before a pad fills that count as soon.
 const CLOSE: usize = 5;
 const FAR: usize = 10;
@@ -94,28 +97,48 @@ impl Unseen<'_> {
         }
     }
 
-    /// The goals of the plan: a tile (its place), from which turn on it is one, and its hp. When tracking: by turn from the next one on and tile,
-    /// how likely the other is seen from there.
-    fn goals(&self, plan: Plan) -> (Vec<(usize, usize, f32)>, Vec<Vec<f32>>) {
+    /// The goals of exploring: a tile (its place), from which turn on it is one, and its hp.
+    fn goals(&self) -> Vec<(usize, usize, f32)> {
         let t = self.t;
-        if plan == Plan::Track {
-            let now = self.past.back().unwrap();
-            let odds = t.odds(now.at, &now.known);
-            let mut there = self.them.clone();
-            let seen = (0..DEEP).map(|_| {
-                there = t.step(&there, &odds);
-                let mut seen = vec![0.0f32; t.n];
-                for (b, p) in there.tiles(t.w).iter().enumerate().filter(|x| *x.1 > 1e-4) {
-                    // (one that stands on the tile is found too)
-                    t.sees[b].iter().zip(&mut seen).for_each(|(x, s)| *s += p * *x as u8 as f32);
-                }
-                seen
-            });
-            return (Vec::new(), seen.collect());
-        }
         let best = t.outlook.iter().map(|o| o.worth(t.n)).fold(1e-6, f32::max);
         let looks = t.outlook.iter().enumerate().map(|(a, o)| (a, 1, LOOKOUT * o.worth(t.n) / best));
-        (self.pad_goals().into_iter().chain(looks).filter(|g| g.2 > 0.0).collect(), Vec::new())
+        self.pad_goals().into_iter().chain(looks).filter(|g| g.2 > 0.0).collect()
+    }
+
+    /// By turn from the next one on and tile, how likely the other is seen from there, and that times what the wait of its dash costs it then.
+    fn found(&self) -> Vec<Vec<[f32; 2]>> {
+        let t = self.t;
+        let odds = self.their_odds();
+        let spent: Vec<f32> = t.m.waits.iter().map(|w| SPENT[(w.dash as usize).min(12)]).collect();
+        let mut there = self.them.clone();
+        (0..DEEP).map(|_| {
+            there = t.step(&there, &odds);
+            let mut seen = vec![[0.0f32; 2]; t.n];
+            for (b, row) in there.0.chunks(t.w).enumerate() {
+                let p: f32 = row.iter().sum();
+                if p > 1e-4 {
+                    let costs: f32 = row.iter().zip(&spent).map(|x| x.0 * x.1).sum();
+                    // (one that stands on the tile is found too)
+                    t.sees[b].iter().zip(&mut seen).filter(|x| *x.0).for_each(|(_, s)| *s = [s[0] + p, s[1] + costs]);
+                }
+            }
+            seen
+        }).collect()
+    }
+
+    /// What the next time in each other's sight brings us with our feet on tile `to` and the dash waiting `dash` ticks, if we stay there: what
+    /// the wait of their dash costs them then less what that of ours costs us.
+    fn met(&self, found: &[Vec<[f32; 2]>], to: usize, dash: usize) -> f32 {
+        let (mut before, mut sum) = (0.0, 0.0);
+        for (k, found) in found.iter().enumerate() {
+            let [seen, costs] = found[to];
+            // (whoever has been in sight once is not met again)
+            if seen > before {
+                sum += (seen - before) * FADE.powi(k as i32 + 1) * (costs / seen - SPENT[dash.saturating_sub(k).min(12)]);
+                before = seen;
+            }
+        }
+        sum
     }
 
     /// What the best round of the pads left is worth from pad `at` on, there in turn `k`: one after the other, each when it is full.
@@ -128,13 +151,20 @@ impl Unseen<'_> {
         }).fold(0.0, f32::max)
     }
 
-    /// Track or explore, and what each of our moves gives up of the best goal that is left after the best of them, in hp.
-    /// None: we are slowed or stunned.
+    /// Track or explore, and what each of our moves gives up of the best goal that is left after the best of them, in hp; and with it of the
+    /// next time in each other's sight, by whose dash waits then. None: we are slowed or stunned.
     pub fn nudge(&self) -> Option<(Plan, [Option<f32>; GOS])> {
+        let (plan, worth) = self.plans()?;
+        let best = worth.iter().flatten().map(|x| x[0] + x[1]).fold(f32::MIN, f32::max);
+        Some((plan, worth.map(|x| x.map(|x| best - x[0] - x[1]))))
+    }
+
+    /// The plan, and by move its goal and the next time in sight, in hp.
+    pub fn plans(&self) -> Option<(Plan, [Option<[f32; 2]>; GOS])> {
         let (t, me) = (self.t, self.me?);
         let (m, e) = (t.m, t.e);
         let plan = self.reasons()?.plan();
-        let (goals, seen) = self.goals(plan);
+        let (goals, found) = (if plan == Plan::Track { Vec::new() } else { self.goals() }, self.found());
         let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
         let fade = |k: usize| fades.get(k).copied().unwrap_or(0.0);
         // (where the zone has closed by the time we are there is no goal)
@@ -142,25 +172,32 @@ impl Unseen<'_> {
         let far: Vec<i32> = m.tiles.iter().map(|a| chebyshev(m.tile(*a), e.map.center)).collect();
         let at = m.tile_at(me.0);
         let pads: Vec<(usize, usize, f32)> = goals.iter().filter(|g| self.t.e.map.pads.iter().any(|p| m.place(m.tile_at(p.pos)) == g.0) && g.2 > LOOKOUT).copied().collect();
-        let worth: [Option<f32>; GOS] = std::array::from_fn(|g| {
-            let then = (m.alone(at, g), m.may(at, me.1, g)?);
+        Some((plan, std::array::from_fn(|g| {
+            let (to, wait) = (m.alone(at, g), m.may(at, me.1, g)?);
+            let after = &m.waits[wait];
+            let dash = after.dash as usize;
+            // (on foot from there: a dash is only worth its wait now or not at all)
+            let then = (to, t.near(after.step, if after.held > 0 { after.dash } else { 12 }, after.held > 0));
             let turns = |a: usize| 1 + t.facts.turns_to(then, m.tile(m.tiles[a]));
             let open = |a: usize, k: usize| k < 64 && far[a] <= radius[k];
+            let met = self.met(&found, m.place(to), dash);
             Some(if plan == Plan::Track {
-                (0..t.n).map(|a| {
+                // (it is met where we go, or if that is worth less where we stay)
+                let goal = (0..t.n).map(|a| {
                     let k = turns(a);
-                    if open(a, k) { FIND * fade(k) * seen[k.min(DEEP) - 1][a] } else { 0.0 }
-                }).fold(0.0, f32::max)
+                    let [seen, costs] = found[k.min(DEEP) - 1][a];
+                    if open(a, k) { fade(k) * (seen * (FIND - SPENT[(dash + 1).saturating_sub(k).min(12)]) + costs) } else { 0.0 }
+                }).fold(f32::MIN, f32::max);
+                [(goal - met).max(0.0), met]
             } else {
-                goals.iter().map(|(a, from, hp)| {
+                let goal = goals.iter().map(|(a, from, hp)| {
                     let k = turns(*a).max(*from);
                     let on = pads.iter().position(|p| p.0 == *a).map_or(0.0, |p| self.round(&pads, 1 << p, p, k, &fades, &|a, k| open(a, k)));
                     if open(*a, k) { hp * fade(k) + on } else { 0.0 }
-                }).fold(0.0, f32::max)
+                }).fold(0.0, f32::max);
+                [goal, met]
             })
-        });
-        let best = worth.iter().flatten().copied().fold(0.0, f32::max);
-        Some((plan, worth.map(|x| x.map(|x| best - x))))
+        })))
     }
 
     /// What each of our moves is worth in hp, all counted once: the position after it over where they can be then (`worth`, which has the zone wide,
@@ -176,7 +213,7 @@ impl Unseen<'_> {
         let (m, e) = (t.m, t.e);
         let (settled, risk) = (self.settled(worth)?, self.risk_hp()?);
         let plan = self.reasons()?.plan();
-        let (goals, seen) = self.goals(plan);
+        let (goals, found) = if plan == Plan::Track { (Vec::new(), self.found()) } else { (self.goals(), Vec::new()) };
         let pads: Vec<(usize, usize, f32)> = self.pad_goals().into_iter().filter(|p| p.2 > 0.0).collect();
         let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
         let radius: Vec<i32> = (0..64).map(|k| zone_radius_at(&e.rules, &e.map, self.tick + k + 6)).collect();
@@ -191,7 +228,7 @@ impl Unseen<'_> {
                 let k = turns(*a).max(*full);
                 if open(*a, k) { hp * fade(k) + self.round(&pads, 1 << p, p, k, &fades, &open) } else { 0.0 }
             });
-            let nudge = (0..t.n).filter(|_| plan == Plan::Track).map(|a| (a, turns(a))).filter(|x| open(x.0, x.1)).map(|(a, k)| FIND * fade(k) * seen[k.min(DEEP) - 1][a]);
+            let nudge = (0..t.n).filter(|_| plan == Plan::Track).map(|a| (a, turns(a))).filter(|x| open(x.0, x.1)).map(|(a, k)| FIND * fade(k) * found[k.min(DEEP) - 1][a][0]);
             let look = goals.iter().filter(|x| !pads.iter().any(|p| p.0 == x.0)).map(|(a, _, hp)| (hp, *a, turns(*a))).filter(|x| open(x.1, x.2)).map(|(hp, _, k)| hp * fade(k));
             // (a step inwards every second tick)
             let to = far[m.place(then.0)];
@@ -241,7 +278,7 @@ mod tests {
         u.pads = e.map.pads.iter().map(|p| if p.pos == [10, 8] { 150 } else { 0 }).collect();
         let (plan, gives) = u.nudge().unwrap();
         assert_eq!(plan, Plan::Explore);
-        // (a step onto it, or a dash that ends there)
-        assert!((0..GOS).all(|g| (gives[g] == Some(0.0)) == (t.m.tile(t.m.alone(t.m.tile_at([11, 11]), g)) == [10, 12])), "{gives:?}");
+        // (a step onto it: a dash that ends there leaves us without one for the next time in sight)
+        assert!((0..GOS).all(|g| gives[g].is_some_and(|x| x < 1e-3) == ((1..=8).contains(&g) && t.m.tile(t.m.alone(t.m.tile_at([11, 11]), g)) == [10, 12])), "{gives:?}");
     }
 }
