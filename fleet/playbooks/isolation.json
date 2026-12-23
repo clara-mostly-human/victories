@@ -55,7 +55,8 @@
         "tree_pv_unseen_frost": true,
         "tree_pv_unseen_lanes": true,
         "tree_pv_frost_reach": true,
-        "tree_pv_whole_list": true
+        "tree_pv_whole_list": true,
+        "tree_pv_dodge": true
       },
       "pillars-21": {
         "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
@@ -65,10 +66,11 @@
         "tree_pv_unseen_frost": true,
         "tree_pv_unseen_lanes": true,
         "tree_pv_frost_reach": true,
-        "tree_pv_whole_list": true
+        "tree_pv_whole_list": true,
+        "tree_pv_dodge": true
       }
     }
   },
   "opponents": {},
-  "_note": "spy-master v16's playbook (each side of the self-play taught from its own view only) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and two more settings on columns and pillars: turns that were missing from the search's list (tree_pv_frost_reach, tree_pv_whole_list), which older programs pass over. Networks, checks and the way back: isolation.md beside this file."
+  "_note": "spy-master v16's playbook (each side of the self-play taught from its own view only) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and three more settings on columns and pillars: turns that were missing from the search's list (tree_pv_frost_reach, tree_pv_whole_list), and whoever sees a shot in the search gets out of its way when it can (tree_pv_dodge). Older programs pass over them. Networks, checks and the way back: isolation.md beside this file."
 }

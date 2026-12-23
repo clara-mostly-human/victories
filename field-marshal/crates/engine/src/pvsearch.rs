@@ -49,6 +49,10 @@ pub struct PvConfig {
     /// network's shares, in place of the share of the lines that go to the tile it is aimed at this tick (`by_odds`). 1: the other never learns of the shot;
     /// 2: once the shot comes into its sight it gets out of the way if a step or dash can. 0: off.
     pub odds: u8,
+    /// At every position, for either fighter: one that sees a shot which would hit it where it stands has its shares on the turns that still
+    /// get it out of the way (`ways_out`), if there are any. `even` of the shares stays spread over all its turns, so that a hit may still be
+    /// taken where it pays.
+    pub dodge: bool,
     /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`lines_of_fire`):
     /// the ones that hit for most of the moves the search expects of the other. 0: none.
     pub rays: usize,
@@ -94,7 +98,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, dodge: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], reach: false, whole: false, known: false }
     }
 }
 
@@ -608,11 +612,12 @@ fn aims(cfg: &PvConfig, root: &State) -> Aims {
         (true, true) => cfg.blind_tiles[f],
         (true, false) => [Some(root.fighters[1 - f].pos), None, None],
     });
-    let more = if cfg.reach { crate::pvnet::REACH } else { 0 } + if cfg.whole { crate::pvnet::WHOLE } else { 0 };
+    let bit = |on: bool, b: u8| if on { b } else { 0 };
+    let more = bit(cfg.reach, crate::pvnet::REACH) + bit(cfg.whole, crate::pvnet::WHOLE) + bit(cfg.dodge, crate::pvnet::DODGE);
     Aims { tiles, corner: cfg.corner.map(|c| c + more) }
 }
 
-/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach` and `whole`.
+/// `aims` as its parts: each fighter's tiles, and `pvnet::turns_full`'s `corner`, with the bits of `reach`, `whole` and `dodge`.
 pub fn aims_of(cfg: &PvConfig, root: &State) -> ([Aim; 2], [u8; 2]) {
     let a = aims(cfg, root);
     (a.tiles, a.corner)
@@ -660,6 +665,13 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
             a.prior = (a.prior - top).exp();
             total += a.prior;
         }
+        if let Some(out) = if aim.corner[f] & crate::pvnet::DODGE != 0 { ways_out(e, s, f) } else { None } {
+            let saved: f32 = list.iter().filter(|a| out[feet(&a.turn())]).map(|a| a.prior).sum();
+            if saved > 1e-6 * total {
+                list.iter_mut().filter(|a| !out[feet(&a.turn())]).for_each(|a| a.prior = 0.0);
+                total = saved;
+            }
+        }
         let flat = 1.0 / list.len() as f32;
         for a in list.iter_mut() {
             a.prior = (1.0 - even) * a.prior / total.max(1e-9) + even * flat;
@@ -667,6 +679,87 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
         acts[f] = list;
     }
     acts
+}
+
+/// What a turn does with its feet: 0 stay, 1 to 8 a step, 9 to 16 a dash.
+pub fn feet(t: &RawTurn) -> usize {
+    match (t.dash, t.mv) {
+        (crate::turn::DirIn::Dir(d), _) => 9 + (d as usize & 7),
+        (_, crate::turn::DirIn::Dir(d)) => 1 + (d as usize & 7),
+        _ => 0,
+    }
+}
+
+/// `PvConfig::dodge`: which of fighter `f`'s 17 ways to use its feet this tick (`feet`) still get it past every shot of the other that is in its sight now,
+/// the other standing: with that alone, or with one step or one dash more as soon as it is ready. None: no such shot would hit it where it stands, or
+/// nothing it can do gets it out.
+pub fn ways_out(e: &Engine, s: &State, f: usize) -> Option<[bool; 17]> {
+    const DEEP: usize = 9;
+    let (rules, map, me) = (&e.rules, &e.map, &s.fighters[f]);
+    if s.n_projectiles == 0 || me.state != FState::Idle || me.invulnerable {
+        return None;
+    }
+    // the tiles those shots cross, tick by tick
+    let mut crossed: Vec<(usize, P)> = Vec::new();
+    let mut tiles = Vec::new();
+    for p in s.projectiles() {
+        if p.owner as usize == f || !crate::observe::can_see(rules, map, me.pos, p.pos) {
+            continue;
+        }
+        let mut p = *p;
+        for k in 0..DEEP {
+            let flies = crate::step::fly_on(map, &mut p, &mut tiles);
+            crossed.extend(tiles.iter().map(|t| (k, *t)));
+            if !flies {
+                break;
+            }
+        }
+    }
+    if !crossed.iter().any(|c| c.1 == me.pos) {
+        return None;
+    }
+    // is a fighter on `at` from tick `a` to before tick `b` missed?
+    let clear = |at: P, a: usize, b: usize| !crossed.iter().any(|c| c.1 == at && c.0 >= a && c.0 < b);
+    let there = s.fighters[1 - f];
+    let step = |at: P, d: u8| {
+        let to = [at[0] + crate::geom::DIR_VEC[d as usize][0], at[1] + crate::geom::DIR_VEC[d as usize][1]];
+        (!map.step_blocked(at, d) && !(there.alive && there.pos == to)).then_some(to)
+    };
+    // (a dash against a wall goes nowhere, but no shot hits it in that tick either)
+    let dash = |at: P, d: u8| {
+        let mut to = at;
+        for _ in 0..rules.dash_distance {
+            match step(to, d) {
+                Some(next) => to = next,
+                None => break,
+            }
+        }
+        to
+    };
+    // from tick `k` on, on `at`, its step ready at tick `m`, its dash at tick `n`
+    let later = |at: P, k: usize, m: usize, n: usize| {
+        let (m, n) = (m.max(k), n.max(k));
+        clear(at, k, DEEP)
+            || clear(at, k, m) && (0..8).any(|d| step(at, d).is_some_and(|to| clear(to, m, DEEP)))
+            || clear(at, k, n) && (0..8).any(|d| clear(dash(at, d), n + 1, DEEP))
+    };
+    let (walks, dashes) = (me.cd_move.max(0) as usize, me.cd_dash.max(0) as usize);
+    let mut out = [false; 17];
+    out[0] = clear(me.pos, 0, 1) && later(me.pos, 1, walks, dashes);
+    for d in 0..8u8 {
+        out[1 + d as usize] = match step(me.pos, d) {
+            Some(to) if walks == 0 => clear(to, 0, 1) && later(to, 1, rules.move_cooldown.max(0) as usize, dashes),
+            _ => out[0],
+        };
+        // no shot hits a fighter in the tick of its dash
+        out[9 + d as usize] = if dashes == 0 {
+            let up = 1 + rules.dash_recovery.max(0) as usize;
+            later(dash(me.pos, d), 1, walks.max(up), rules.dash_cooldown.max(0) as usize)
+        } else {
+            out[0]
+        };
+    }
+    out.contains(&true).then_some(out)
 }
 
 /// `PvConfig::frosts`: copies of fighter `x`'s most searched frost throws at the other's tile, thrown at the eight tiles around it, so that the

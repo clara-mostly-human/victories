@@ -854,3 +854,14 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     }
     rec.sum
 }
+
+/// `p` flies one tick with nobody in its way; `out`: the open tiles it crosses. False: its
+/// flight ended.
+pub fn fly_on(map: &MapData, p: &mut Projectile, out: &mut Vec<P>) -> bool {
+    out.clear();
+    let f = advance_projectile(map, p, &mut ShotBuf::new(), |t| {
+        out.push(t);
+        false
+    });
+    matches!(f, Flight::Flying | Flight::Bounce(_))
+}

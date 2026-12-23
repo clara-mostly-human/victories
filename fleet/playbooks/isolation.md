@@ -19,9 +19,10 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_unseen_odds` | a step's shots at an opponent out of sight are first shared out by each one's odds to hit over the ticks it flies. 1: the opponent goes by the network's shares and never learns of the shot. 2: once the shot comes into its sight it gets out of the way if one step or one dash can. Needs `tree_pv_unseen_lanes`. Without it they are shared out by the tile the opponent goes to in this tick, whether the shot flies one tick or five |
 | `tree_pv_frost_reach` | the frost's range is judged from the tile the turn ends on, as the game judges it. Without it it is judged from the tile the turn begins on: a step that brings an opponent 8 tiles off into range never has the throw on offer, and a dash out of range has one that the game does not take |
 | `tree_pv_whole_list` | two kinds of turn the search never had on its list. A dash that brings a hidden opponent into view with the shot (or frost) at it, and the step onto the opponent's own tile, plain or with the repulsor: if it leaves we follow and push it, if it stays we stay beside it and push it all the same |
+| `tree_pv_dodge` | in the search whoever sees a shot that would hit it where it stands gets out of its way, for either fighter: its shares go to the turns that still get it past every shot it sees, with that turn alone or with one step or dash more, if there are any (5% stay spread over all its turns). Without it the network's shares leave many such hits standing |
 
 `isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and
-with `tree_pv_frost_reach` and `tree_pv_whole_list` on columns and pillars.
+with `tree_pv_frost_reach`, `tree_pv_whole_list` and `tree_pv_dodge` on columns and pillars.
 (`tree_pv_unseen_odds` is off again: with columns 220 and pillars 140 form 2 was level with none, 46.8% +-6.9 and 50.0% +-6.6 over 200 games each.) Version 16 was
 5c7c8a28c (generation 220 on columns) with the opponent's ages mended in the network of pillars (below), and nothing else changed. 5c7c8a28c was shock-trooper's version 20 (Dec 23: 00434b5f7) with generation 220 on columns in place of 200, and nothing else changed. That was
 spy-master's version 15 (ee898bbaf) with `tree_pv_unseen_lanes` on columns and pillars, which version 15's program
@@ -101,14 +102,37 @@ sets together columns 54.8% +-4.9, pillars 53.5% +-4.5 (400 games each). How oft
 None of these networks had been taught with them; self-play has both on both sides since 16:44Z (pillars, open map) and 16:48Z (columns) on Dec 23.
 With everything the bot isn't told made up anew it plays the same game byte for byte, on all three maps.
 A line of the search costs up to 8% more on a processor (4,000 lines at positions of real games). The time a turn is the playbook's, as before.
+On the chip 7b186c03a had about 0.85 of the lines on columns. Since then a dash has a shot or a frost only where its last tile really sees the other: in real games of songbirdx_com
+the ones past a corner or off a wall after a dash hit 16 times in 400 games, and they made the list out of sight longer on every line. Turns on the list, both settings
+off, on as in 7b186c03a, on now: columns out of sight 18.0, 21.4, 19.5; pillars 20.1, 24.4, 22.7; in sight on is one turn shorter than off on both.
 **Way back:** the two lines taken out.
+
+**Getting out of the way of a shot** (`tree_pv_dodge`). Every gun shot sent in sight in 69 real games of the scouts with songbirdx_com, played on from the tick
+it was fired with the target moving by the network's shares (what the search counts on until a position has had many lines), against what became of it:
+
+| | shots | really hit | by the shares | with the rule |
+|---|---|---|---|---|
+| pillars, ours at it | 775 | 29.5% | 37.8% | 31.9% |
+| pillars, its at us | 683 | 38.2% | 48.0% | 40.6% |
+| columns, ours at it | 655 | 31.6% | 41.2% | 35.2% |
+| columns, its at us | 615 | 39.7% | 52.3% | 41.5% |
+
+(+-3 to 4 points each.) So the search thought too well of a shot at one who can still get away, most of all with the dash ready (pillars 17.6% real, 26.7% by the shares,
+19.0% with the rule) and from 5 tiles on (6.3%, 21.1%, 13.5%), and feared the other's shots too much. The rule is worked out at every position the search
+opens, and only where a shot in sight would hit: half a microsecond there on a processor. The chip's own code gives the same shares as the ordinary search
+(`tests/kernels.rs`, 2,400 such positions in games of drawn turns on the three maps) and makes the same choices (`tests/flow.rs`).
+The same network with it against without it, 200 games each at 800 lines, both from their own view: columns 240 48.5% +-5.9, pillars 200 52.5% +-6.1: level. In
+those games hits taken on purpose fell from 39 to 7 (columns) and from 28 to 4 (pillars) in 24 games. Self-play has not had it so far. The scouts' own two networks with it:
+isolation/columns-21/matches.txt and pillars-21/matches.txt, lines "--dodge, the scouts' file". Nothing measured on the open map, so it is off there. It does not make the search step
+in as it shoots: at 306 turns of real games at 3 to 4 tiles on pillars the search does the same with it as without.
+**Way back:** the line taken out.
 
 **The other three settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
 two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map 50.0% +-6.9 (160 games).
 
 `scout-nets/wide` stays the folder for the processor on the open map.
 
-**Build** (on the Mac): the commit that adds `tree_pv_whole_list` or later, for all the settings (738751a7f for all but `tree_pv_frost_reach` and `tree_pv_whole_list`); an older program passes over those it does not know. Networks with 663 inputs need
+**Build** (on the Mac): the commit that adds `tree_pv_dodge` or later, for all the settings (7b186c03a for all but that one); an older program passes over those it does not know. Networks with 663 inputs need
 249e0e4 or later.
 **Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
 **Way back**: spy-master v16's playbook and its networks' folder `isolation-c220-p140-mix`; the release stays; `tree_pv_unseen_lanes` false, or spy-master v15's playbook and release (ee898bbaf); the networks and their folder are the same.
