@@ -35,10 +35,18 @@ fn whole_games_in_two_halves() {
     assert_eq!(wait(dir, with.flow_ways()), 3, "a network for each map");
     std::fs::remove_dir_all(&gpu).unwrap();
 
+    // (and with threads that make the core's batches, so that the GPU has the waves alone: a folder of its own, for a search is opened once a folder)
+    let own = std::env::temp_dir().join(format!("pvjoint-cores-{}", std::process::id()));
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::copy(format!("{nets}/pillars-21.json"), own.join("pillars-21.json")).unwrap();
+    let threads = Playbook { tree_pv_flow_cores: 3, tree_pv_gpu_dir: own.to_str().unwrap().into(), ..with.clone() };
+    assert_eq!(wait(own.to_str().unwrap(), threads.flow_ways()), 1);
+    std::fs::remove_dir_all(&own).unwrap();
+
     let hidden = PV_GUESS_STATS[0].load(Relaxed);
-    for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
+    for (map, seed, with) in [("columns-21", 11, &with), ("pillars-21", 12, &with), ("arena-21", 13, &with), ("pillars-21", 15, &threads)] {
         let before = counts();
-        let g = play(&Engine::shipped(map), seed, [&with, &with]);
+        let g = play(&Engine::shipped(map), seed, [with, with]);
         let after = counts();
         let [searches, kept, lines, waiting, lost, waves] = [0, 1, 2, 3, 4, 5].map(|i| after[i] - before[i]);
         println!("{map}: {} ticks, winner {:?}; {searches} searches, {kept} went on from a kept tree, {lines} lines and {waiting} while waiting, {waves} waves", g.ticks, g.winner);
