@@ -1,4 +1,4 @@
-//! rates3 MAP PACK AIMS HABITS HABITS2 GAMES OUT [--them NAME] [--all]
+//! rates3 MAP PACK AIMS HABITS HABITS2 GAMES OUT [--them NAME] [--all] [--waiting]
 //!
 //! What gun, push (with its wall hit) and frost really bring outside the setups of PACK, each for itself, in recorded games
 //! against NAME (songbird): hp a tick (without a power-up) for a tick in which that weapon is ready, by where the two stand and
@@ -6,6 +6,7 @@
 //! other half is the check. Also what comes after a setup is started.
 //!
 //! OUT.f32: ours (whoever isn't NAME) then theirs; of each gun, push, frost; [shooter's tile][other's tile][other's wait].
+//! With --waiting OUT-waiting.f32, in the same order: how often in a tick a setup is on that would not be with every weapon ready.
 //! OUT-used.f32: the same, the share of these ready ticks in which it was used.
 //! OUT-mean.f32: ours then theirs, all three together as they are ready on average. OUT.json: the counts behind them.
 
@@ -63,7 +64,7 @@ struct Cell {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = |n: &str| args.iter().position(|a| a == n).map(|i| args[i + 1].clone());
-    let (them, whole) = (word("--them").unwrap_or("songbird".into()), args.iter().any(|a| a == "--all"));
+    let (them, whole, elsewhere) = (word("--them").unwrap_or("songbird".into()), args.iter().any(|a| a == "--all"), args.iter().any(|a| a == "--waiting"));
     let e = Engine::shipped(&args[0]);
     let m = MoveMap::new(&e, |_| true);
     let pack = Pack::from_bytes(&e, &std::fs::read(&args[1]).unwrap()).unwrap();
@@ -138,6 +139,10 @@ fn main() {
     let mut started: Vec<Start> = Vec::new();
     // where a setup would be on with every weapon ready: how often one is, by [who][its net][was one so the tick before]
     let mut there = [[[[0f64; 7]; 2]; 6]; 2];
+    // where none would be: how often one is all the same, as a weapon of the other's waits: by [who][how far][what the other may do]
+    // ticks, starts, their net
+    let mut else_on = [[[[0f64; 3]; MAY]; 6]; 2];
+    let mut by_place = [[[[0f64; 7]; MAY]; 6]; 2];
     let mut usual: HashMap<(usize, usize, bool, bool), [f64; 3]> = HashMap::new();
     let (mut games, mut events, mut wrong) = (0usize, Vec::new(), 0);
     for f in files {
@@ -174,6 +179,12 @@ fn main() {
                     let z = if said <= 0.0 { 0 } else { 1 + [6.0, 9.0, 13.0, 18.0, 999.0].iter().position(|t| said < *t).unwrap() };
                     let c = &mut there[who[i]][z][was[i] as usize];
                     *c = [c[0] + 1.0, c[1] + said, c[2] + (is > 0.0) as u8 as f64, c[3] + is.max(0.0), c[4] + (arms[i].0[3] == 0) as u8 as f64, c[5] + (arms[i].0[4] == 0) as u8 as f64, c[6] + (arms[i].0[5] == 0) as u8 as f64];
+                    let c = &mut by_place[who[i]][far(d)][may[wb]];
+                    *c = [c[0] + 1.0, c[1] + (z > 0) as u8 as f64, c[2] + (z > 0 && is > 0.0) as u8 as f64, c[3] + if z > 0 { said } else { 0.0 }, c[4] + if z > 0 { is.max(0.0) } else { 0.0 }, c[5] + (z == 0 && is > 0.0) as u8 as f64, c[6] + if z == 0 { is.max(0.0) } else { 0.0 }];
+                    if z == 0 {
+                        let c = &mut else_on[who[i]][far(d)][may[wb]];
+                        *c = [c[0] + 1.0, c[1] + (is > 0.0) as u8 as f64, c[2] + is.max(0.0)];
+                    }
                     was[i] = said > 0.0;
                 }
             } else {
@@ -186,7 +197,7 @@ fn main() {
                     if s.tick > until[i] {
                         let did = |t: &RawTurn| (go_of(t), if let AttackIn::Named { attack, .. } = t.attack { attack as usize + 1 } else { 0 });
                         let made = pack.turns(on).iter().any(|(_, t)| did(t) == did(&turn.turns[i]));
-                        starts.push(Start { who: who[i], half: (games - 1) % 2, net: win.net as f64, gain: win.gain as f64, ticks: win.ticks, made, took: [0.0; 2], early: [0.0; 2], usual: [0.0; 2], cell: (0, 0, false, false) });
+                        starts.push(Start { place: (far(d), may[feet[1 - i].unwrap_or(0)]), who: who[i], half: (games - 1) % 2, net: win.net as f64, gain: win.gain as f64, ticks: win.ticks, made, took: [0.0; 2], early: [0.0; 2], usual: [0.0; 2], cell: (0, 0, false, false) });
                     }
                     until[i] = until[i].max(s.tick + win.ticks as i32);
                 }
@@ -336,6 +347,20 @@ fn main() {
         }
     }
 
+    // what comes after one, by where it starts
+    for q in 0..2 {
+        for z in 0..3 {
+            for (from, to) in [(0, 1), (2, 5), (6, 9)] {
+                for dying in [false, true] {
+                    let v: Vec<&Start> = started.iter().filter(|x| x.who == q && (q == 1 || x.made) && x.place.0 == z && (from..=to).contains(&x.place.1) && !(x.cell.2 || x.cell.3) && (x.cell.0.min(x.cell.1) < 4) == dying).collect();
+                    let mean = |f: &dyn Fn(&Start) -> f64| v.iter().map(|x| f(x)).sum::<f64>() / v.len().max(1) as f64;
+                    println!("  after {} setup from {} or less, the other may {from} to {to}, {}: {} times; ours {:.1}, theirs {:.1}; usual with that hp {:.1} and {:.1}", ["our", "their"][q], FAR[z], if dying { "one under 80 hp" } else { "both 80 hp and more" }, v.len(),
+                        mean(&|x| x.took[0] - x.early[0]), mean(&|x| x.took[1] - x.early[1]), mean(&|x| x.usual[0]), mean(&|x| x.usual[1]));
+                }
+            }
+        }
+    }
+
     // the same by who has a power-up (theirs: started or not)
     for q in 0..2 {
         for (lit, name) in [((false, false), "nobody"), ((true, false), "ours"), ((false, true), "theirs"), ((true, true), "both")] {
@@ -356,7 +381,31 @@ fn main() {
         ([y - slope * x, slope], v.iter().map(|z| z.early[1 - q]).sum::<f64>() / k, after)
     };
     let (ours, theirs) = (line(0), line(1));
-    let paid = json!({"ours": [ours.0[0], ours.0[1], 11.3, 0.6], "theirs": theirs.0, "cost": [ours.1, theirs.1], "after": [ours.2, theirs.2]});
+    let paid = json!({"ready": if elsewhere { ready_of(&there) } else { [1.0; 2] }, "ours": [ours.0[0], ours.0[1], 11.3, 0.6], "theirs": theirs.0, "cost": [ours.1, theirs.1], "after": [ours.2, theirs.2]});
+    // how often a setup that is there with every weapon ready really is, and what those bring in a tick that are on elsewhere
+    let ready = ready_of(&there);
+    let extra: Vec<Vec<Vec<f64>>> = (0..2).map(|q| {
+        let all = else_on[q].iter().flatten().fold([0.0; 3], |s, c| [0, 1, 2].map(|k| s[k] + c[k]));
+        let net = all[2] / all[1];
+        println!("  {} setups on where none would be with every weapon ready: {:.0} in {:.0} ticks, net {net:.1}; how often in a tick, by how far and what the other may do:", ["our", "their"][q], all[1], all[0]);
+        (0..6).map(|z| {
+            let row = else_on[q][z].iter().fold([0.0; 2], |s, c| [s[0] + c[0], s[1] + c[1]]);
+            let v: Vec<f64> = (0..MAY).map(|c| { let x = else_on[q][z][c]; (x[1] + HOLD * row[1] / row[0].max(1.0)) / (x[0] + HOLD) }).collect();
+            println!("    {} or less: {:.3?}", FAR[z], v);
+            v
+        }).collect()
+    }).collect();
+    println!("  a setup there is really on in {ready:.3?}");
+    let nets = [0, 1].map(|q| { let all = else_on[q].iter().flatten().fold([0.0; 3], |s, c| [0, 1, 2].map(|k| s[k] + c[k])); all[2] / all[1] });
+    let mut paid = paid;
+    paid["other"] = json!(if elsewhere { nets } else { [0.0; 2] });
+    for q in 0..2 {
+        for z in 0..3 {
+            for (c, x) in by_place[q][z].iter().enumerate() {
+                println!("  {} {} or less, other may {c}: {:.0} ticks; one with every weapon ready in {:.3}, of these really on {:.2}, net {:.1}, really {:.1}; else on in {:.3}, net {:.1}", ["our", "their"][q], FAR[z], x[0], x[1] / x[0], x[2] / x[1], x[3] / x[1], x[4] / x[2], x[5] / (x[0] - x[1]), x[6] / x[5]);
+            }
+        }
+    }
     println!("  paid: {paid}");
 
     // and gun, push and frost by who has one, the rates held against it
@@ -390,17 +439,26 @@ fn main() {
         v
     };
     let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    let (mut one, mut mean, mut used) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut one, mut mean, mut used, mut chance) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for q in 0..2 {
         (0..3).for_each(|k| one.extend(bytes(&fill(q, k, 0))));
         (0..3).for_each(|k| used.extend(bytes(&fill(q, k, 2))));
         let three = [0, 1, 2].map(|k| fill(q, k, 1));
+        let extra = |i: usize| if i / w / n == i / w % n { 0.0 } else { extra[q][far(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n])))][may[i % w]] as f32 };
         mean.extend(bytes(&(0..n * n * w).map(|i| three[0][i] + three[1][i] + three[2][i]).collect::<Vec<f32>>()));
+        chance.extend(bytes(&(0..n * n * w).map(extra).collect::<Vec<f32>>()));
     }
     std::fs::write(format!("{}.f32", args[6]), one).unwrap();
     std::fs::write(format!("{}-mean.f32", args[6]), mean).unwrap();
     std::fs::write(format!("{}-used.f32", args[6]), used).unwrap();
+    if elsewhere {
+        std::fs::write(format!("{}-waiting.f32", args[6]), chance).unwrap();
+    }
     std::fs::write(format!("{}.json", args[6]), serde_json::to_string_pretty(&json!({"map": args[0], "games": games, "them": them, "paid": paid, "counts": said})).unwrap()).unwrap();
+}
+
+fn ready_of(there: &[[[[f64; 7]; 2]; 6]; 2]) -> [f64; 2] {
+    [0, 1].map(|q| { let c = (1..6).flat_map(|z| there[q][z]).fold([0.0; 2], |s, c| [s[0] + c[0], s[1] + c[2]]); c[1] / c[0] })
 }
 
 #[derive(Clone, Copy)]
@@ -411,6 +469,8 @@ enum Where {
 }
 
 struct Start {
+    /// how far apart, and what the other may do
+    place: (usize, usize),
     who: usize,
     half: usize,
     net: f64,

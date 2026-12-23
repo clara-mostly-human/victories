@@ -115,7 +115,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
                  device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], constant uint* lists [[buffer(9)]],
                  device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(17)]], device const ushort2* many [[buffer(18)]],
                  constant uint2* feet [[buffer(19)]], device const float* odds [[buffer(20)]], constant uint* seen [[buffer(21)]],
-                 device uchar* went [[buffer(22)]], device const float* shots [[buffer(23)]], device ushort* reply [[buffer(24)]],
+                 device uchar* went [[buffer(22)]], device const half2* shots [[buffer(23)]], device ushort* reply [[buffer(24)]],
                  constant uchar* our_pads [[buffer(8), function_constant(PADS)]], constant uchar* their_pads [[buffer(10), function_constant(PADS)]],
                  device const uchar* hit_pads [[buffer(11), function_constant(PADS)]], device const float2* took [[buffer(12), function_constant(PADS)]],
                  device const float2* left [[buffer(13), function_constant(PADS)]], constant Which& which [[buffer(30)]],
@@ -175,7 +175,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
                 if (who != 0) after = taken(end, who, there, took, left);
             }
             const bool on = after.x < 0;
-            const float q = CB == 0 ? 1.0f : on ? p[gb] * CLEAR : p[gb];
+            const float q = CB == 0 ? 1.0f : on ? p[gb] * (CB & 2 ? CLEAR : CLEAR_WAITING) : p[gb];
             const float x = on ? -1 - after.x : after.x;
             if (HELD ? gb == said >> 5 : x - after.y < bad.x - bad.y) {
                 bad = float2(x, after.y);
@@ -253,19 +253,23 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     v *= FADE;
     const short2 mark = marks_of(r, starts, hots, many, feet);
     const float g = mark.x, l = mark.y;
-    const float s = shots[(place * PLACES + r.b) * WAITS + r.w % WAITS] * (which.pad[1] & 1 ? 18.0f : 12.0f) * SHOT;
-    const float z = shots[((PLACES + r.b) * PLACES + place) * WAITS + r.w / WAITS] * (which.pad[1] & 2 ? 18.0f : 12.0f) * SHOT;
+    // (each entry: hits a tick, and how often a setup is on in a tick that is not one with every weapon ready)
+    const float2 our_shots = float2(shots[(place * PLACES + r.b) * WAITS + r.w % WAITS]), their_shots = float2(shots[((PLACES + r.b) * PLACES + place) * WAITS + r.w / WAITS]);
+    const float s = our_shots.x * (which.pad[1] & 1 ? 18.0f : 12.0f) * SHOT, z = their_shots.x * (which.pad[1] & 2 ? 18.0f : 12.0f) * SHOT;
     // (`Which::kind` and `from`: both numbers at a place like any other; 4: what a setup brings is not counted)
-    const float2 paid = played(float2(g, l), float2(as_type<float>(which.kind), as_type<float>(which.from)), which.pad[1] & 4);
+    const float2 usual = mix(float2(as_type<float>(which.kind), as_type<float>(which.from)), v + float2(s, z), HERE);
+    const float2 paid = played(float2(g, l), usual, which.pad[1] & 4);
+    const float2 waiting = float2(our_shots.y, their_shots.y);
+    const float2 on = (v + float2(s, z)) * (1 - waiting.x - waiting.y) + waiting.x * played(float2(OTHER_NET.x * (which.pad[1] & 1 ? 1.5f : 1.0f), 0), usual, which.pad[1] & 4)
+                      + waiting.y * played(float2(0, OTHER_NET.y * (which.pad[1] & 2 ? 1.5f : 1.0f)), usual, which.pad[1] & 4);
     if (HELD) {
         const uint first = went[r.at];
         const bool start = first == START_IT;
-        v = start || first == ENDS_IT ? paid : v + float2(s, z);
+        v = start || first == ENDS_IT ? mix(on, paid, start ? OURS_READY : THEIRS_READY) : on;
         now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
         return;
     }
     // (the gun, push and frost beside setups count only where none is started)
-    const float2 on = v + float2(s, z);
     bool start = false, ends = false;
     if (g > 0 && l > 0) {
         start = true;
@@ -274,7 +278,8 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     } else if (g > 0) {
         start = answer == 5 || paid.x - paid.y >= on.x - on.y;
     }
-    v = start || ends ? paid : on;
+    // (it is there with every weapon ready: this often it really is, else the turn goes on as any other)
+    v = start || ends ? mix(on, paid, start ? OURS_READY : THEIRS_READY) : on;
     now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
     went[r.at] = start ? START_IT : ends ? ENDS_IT : go;
     if (!MIXING) reply[r.at] = go | answered << 5;

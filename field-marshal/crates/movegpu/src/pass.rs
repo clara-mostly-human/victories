@@ -28,13 +28,34 @@ pub enum Answer {
     Habit,
 }
 
+/// The nearest number of 16 bits (0 to 65,504; nothing below 0, and what is under 0.00006 is 0).
+fn to_half(x: f32) -> u16 {
+    assert!((0.0..65504.0).contains(&x), "{x}");
+    if x < 6.2e-5 { 0 } else { (((x.to_bits() + 0x1000) >> 13) - (112 << 10)) as u16 }
+}
+
+/// The number as the GPU has it after `to_half`.
+pub fn half(x: f32) -> f32 {
+    let h = to_half(x) as u32;
+    if h == 0 { 0.0 } else { f32::from_bits((h + (112 << 10)) << 13) }
+}
+
 impl MoveGpu<'_> {
     /// How likely a shot of the one on place `a` hits the one on `b` with the wait `w`: `of(a, b, w)`, ours and theirs. (What
     /// counts is a sixth of 12 hp, or 18, of it a tick.)
     pub fn shots(&mut self, of: [&dyn Fn(usize, usize, usize) -> f32; 2]) {
         let (n, w) = (self.places, self.waits);
-        for (to, of) in self.buf::<f32>(SHOTS, 2 * n * n * w).chunks_mut(n * n * w).zip(of) {
-            to.iter_mut().enumerate().for_each(|(i, x)| *x = of(i / w / n, i / w % n, i % w));
+        for (to, of) in self.buf::<[u16; 2]>(SHOTS, 2 * n * n * w).chunks_mut(n * n * w).zip(of) {
+            to.iter_mut().enumerate().for_each(|(i, x)| x[0] = to_half(of(i / w / n, i / w % n, i % w)));
+        }
+    }
+
+    /// How often in a tick a setup is on for the one on place `a` against the one on `b` with the wait `w` that is not one with
+    /// every weapon ready, ours and theirs; what it brings is `Paid::other`.
+    pub fn waiting(&mut self, of: [&dyn Fn(usize, usize, usize) -> f32; 2]) {
+        let (n, w) = (self.places, self.waits);
+        for (to, of) in self.buf::<[u16; 2]>(SHOTS, 2 * n * n * w).chunks_mut(n * n * w).zip(of) {
+            to.iter_mut().enumerate().for_each(|(i, x)| x[1] = to_half(of(i / w / n, i / w % n, i % w)));
         }
     }
 

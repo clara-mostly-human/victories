@@ -7,7 +7,7 @@ use victris_engine::movemap::{Mirror, MoveMap, GOS};
 use victris_engine::setuppack::{query, Pack};
 
 mod pass;
-pub use pass::Answer;
+pub use pass::{half, Answer};
 mod seek;
 mod turn;
 use turn::Turns;
@@ -111,7 +111,7 @@ pub struct Form {
     /// tables of floats (`fine`) in place of 16 bits (`values`), only for `far_part`
     pub fine: bool,
     /// how often the other makes a move after which a setup of ours is on it, as a share of its odds (`pass`)
-    pub clear: f32,
+    pub clear: [f32; 2],
     pub paid: Paid,
     /// the tiles of the power-ups that may lie there in `pass`: two that are each other's mirror image where the map uses that
     /// mirror, else one (the second `u16::MAX`); none: `[u16::MAX; 2]`
@@ -130,16 +130,23 @@ pub struct Paid {
     pub cost: [f32; 2],
     /// what we and they get after ours, and after theirs
     pub after: [[f32; 2]; 2],
+    /// how often a setup that is there with every weapon ready really is on, ours and theirs
+    pub ready: [f32; 2],
+    /// what those are sure of on average that are only on because a weapon still waits (`MoveGpu::waiting`)
+    pub other: [f32; 2],
+    /// after a setup the game goes on from where they stood: so much of what comes after is what that place is worth without it, the
+    /// rest what any place is worth
+    pub here: f32,
 }
 impl Paid {
     /// from 1,835 setups songbird's opponents started on columns and 5,448 that songbird had on (it does as well with those it
     /// doesn't start)
-    pub const COLUMNS: Paid = Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]] };
+    pub const COLUMNS: Paid = Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]], ready: [1.0; 2], other: [0.0; 2], here: 0.0 };
 
     fn lines(&self, hp: f32) -> String {
-        let Paid { ours: o, theirs: t, cost: c, after: [a, b] } = self;
-        format!("#define OURS_BRING float4({:?}f, {:?}f, {:?}f, {:?}f)\n#define THEIRS_BRING float2({:?}f, {:?}f)\n#define OURS_COST {:?}f\n#define THEIRS_COST {:?}f\n#define OURS_AFTER float2({:?}f, {:?}f)\n#define THEIRS_AFTER float2({:?}f, {:?}f)\n",
-            o[0] * hp, o[1], o[2] * hp, o[3], t[0] * hp, t[1], c[0] * hp, c[1] * hp, a[0], a[1], b[0], b[1])
+        let Paid { ours: o, theirs: t, cost: c, after: [a, b], ready: r, other: w, here } = self;
+        format!("#define OURS_BRING float4({:?}f, {:?}f, {:?}f, {:?}f)\n#define THEIRS_BRING float2({:?}f, {:?}f)\n#define OURS_COST {:?}f\n#define THEIRS_COST {:?}f\n#define OURS_AFTER float2({:?}f, {:?}f)\n#define THEIRS_AFTER float2({:?}f, {:?}f)\n#define OURS_READY {:?}f\n#define THEIRS_READY {:?}f\n#define OTHER_NET float2({:?}f, {:?}f)\n#define HERE {:?}f\n",
+            o[0] * hp, o[1], o[2] * hp, o[3], t[0] * hp, t[1], c[0] * hp, c[1] * hp, a[0], a[1], b[0], b[1], r[0], r[1], w[0] * hp, w[1] * hp, here)
     }
 
     /// Both numbers once a setup is started: `net` what each one's is sure of (0: none is on), `mean` both numbers at a place like
@@ -157,7 +164,7 @@ impl Paid {
 }
 impl Default for Form {
     fn default() -> Form {
-        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: victris_engine::crossing::CLEAR, paid: Paid::COLUMNS, pads: [u16::MAX; 2] }
+        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: [victris_engine::crossing::CLEAR; 2], paid: Paid::COLUMNS, pads: [u16::MAX; 2] }
     }
 }
 
@@ -236,7 +243,7 @@ impl<'a> MoveGpu<'a> {
     }
     pub fn open_as(m: &'a MoveMap, off: bool, form: Form) -> Result<MoveGpu<'a>, String> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n#define CLEAR {:?}f\n#define SHOT {:?}f\n{}{}", form.fade, form.clear, form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n#define CLEAR {:?}f\n#define CLEAR_WAITING {:?}f\n#define SHOT {:?}f\n{}{}", form.fade, form.clear[0], form.clear[1], form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let parts = m.parts();
         // the pairs of waits by what they allow
