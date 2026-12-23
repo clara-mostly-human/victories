@@ -166,7 +166,33 @@ pub struct Layer {
     boards: Vec<Board>,
 }
 
+/// What a program needs to make the step back by itself, the GPU's for one (crates/movegpu).
+pub struct Parts<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub next: &'a [[Option<u8>; 3]],
+    /// by tile, its place in `tiles` (MAX: a wall)
+    pub place: &'a [u16],
+    /// by tile, the place of a home in `homes`
+    pub home_nr: &'a [u16],
+    /// by the tile's place: its home and the mirror that takes it there
+    pub home_of: &'a [(u16, Mirror)],
+    /// by the tile's place and go: where it leads with nobody in the way
+    pub solo: &'a [[Option<u16>; GOS]],
+    pub runs: &'a [Vec<Board>],
+    pub steps: &'a [Board],
+    /// by home, our go and theirs: (their tile, where we end, where they end) if the two get in each other's way
+    pub clashes: Vec<Vec<(u16, u16, u16)>>,
+}
+
 impl Layer {
+    /// By our tile's place, our wait and theirs.
+    pub fn boards(&self) -> &[Board] {
+        &self.boards
+    }
+    pub fn of(boards: Vec<Board>) -> Layer {
+        Layer { boards }
+    }
     /// The positions in this set or in the other.
     pub fn or(&self, other: &Layer) -> Layer {
         let mut out = self.clone();
@@ -207,6 +233,24 @@ impl MoveMap {
         let mut m = MoveMap { w, h, waits, next, floor, tiles, place, mirrors, homes, home_nr, home_of, solo: Vec::new(), runs: Vec::new(), steps: Vec::new(), clashes: Vec::new() };
         m.learn_moves(e);
         m
+    }
+
+    pub fn parts(&self) -> Parts<'_> {
+        Parts {
+            w: self.w,
+            h: self.h,
+            next: &self.next,
+            place: &self.place,
+            home_nr: &self.home_nr,
+            home_of: &self.home_of,
+            solo: &self.solo,
+            runs: &self.runs,
+            steps: &self.steps,
+            clashes: self.clashes.iter().map(|c| c.iter().map(|c| (c.b, c.a2, c.b2)).collect()).collect(),
+        }
+    }
+    pub fn image(&self, t: u16, m: Mirror) -> u16 {
+        flip(self.w, self.h, t as usize, m) as u16
     }
 
     pub fn tile(&self, t: u16) -> P {

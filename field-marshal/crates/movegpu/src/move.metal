@@ -1,0 +1,266 @@
+// One tick back over every position of the movement map, both moving at once (WAITS, PLACES, GOS, HOMES come from lib.rs).
+//
+// A worth goes from -32767 to 32767, ours above 0. A table is by our wait, their wait, our home, then their place: what is
+// read for the homes of one pair of waits lies together.
+
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint NONE = 0xFFFFFFFF;
+constant uint WALL = 0xFFFF;
+constant short UNMARKED = -32768;
+
+// What the waits of this run allow each side (ours, theirs): 0 stands still, 1 may step, 2 may dash, 3 both.
+constant uint CA [[function_constant(0)]];
+constant uint CB [[function_constant(1)]];
+constant uint NA = 1 + 8 * (CA & 1) + 8 * (CA >> 1);
+constant uint NB = 1 + 8 * (CB & 1) + 8 * (CB >> 1);
+constant uint BGOES = 1 | (CB & 1 ? 0x1FEu : 0u) | (CB >> 1 ? 0x1FE00u : 0u);
+constant bool OFF [[function_constant(2)]];
+static inline uint go_a(uint i) { return CA == 2 && i > 0 ? i + 8 : i; }
+static inline uint go_b(uint i) { return CB == 2 && i > 0 ? i + 8 : i; }
+static inline uint kind(uint go) { return go == 0 ? 0 : go < 9 ? 1 : 2; }
+
+static inline short marked(short x, short mark) {
+    if (mark == UNMARKED) return x;
+    const short is = mark & ~1;
+    return mark & 1 ? min(x, is) : max(x, is);
+}
+
+struct Row {
+    uint b, h, at, pair;
+    uint wa[3], wb[3];
+};
+// (`waits`: the pairs of waits of this kind)
+static inline Row row_of(uint2 id, constant uint* waits, constant uchar* next, device const uint* pairs) {
+    Row r;
+    r.b = id.x;
+    r.h = id.y % HOMES;
+    const uint w = waits[id.y / HOMES], wa = w / WAITS, wb = w % WAITS;
+    r.at = (w * HOMES + r.h) * PLACES + r.b;
+    r.pair = pairs[r.h * PLACES + r.b];
+    for (uint k = 0; k < 3; k++) {
+        r.wa[k] = next[wa * 3 + k] * WAITS * HOMES * PLACES;
+        r.wb[k] = next[wb * 3 + k] * HOMES * PLACES;
+    }
+    return r;
+}
+
+// Where a pair of moves leads: in `then`, without the part of the waits.
+static inline uint ends_at(uint ga, uint gb, uint h, uint b, uint pair, constant uint* ours, device const ushort* theirs, device const uint2* rows,
+                           device const uint* hits) {
+    const uint to = ours[h * GOS + ga];
+    if (pair != 0) {
+        const uint2 way = rows[(pair - 1) * GOS + ga];
+        if (way.x >> gb & 1) {
+            const uint hit = hits[way.y + popcount(way.x & ((1u << gb) - 1))];
+            return (hit >> 16) * PLACES + (hit & 0xFFFF);
+        }
+    }
+    return (to & 0xFFFF) * PLACES + theirs[((to >> 16) * PLACES + b) * GOS + gb];
+}
+
+struct Which {
+    uint kind, from;   // which kind of waits this run has, and where its part of the list begins
+};
+
+// The worth of a position where a side can choose for certain without losing by it; the others are put on the list with
+// the middle of their floor and ceiling.
+kernel void back(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
+                 device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+                 device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const short* marks [[buffer(8)]],
+                 constant uint* waits [[buffer(9)]], device uint* open [[buffer(10)]], device atomic_uint* opens [[buffer(11)]],
+                 constant Which& which [[buffer(30)]], uint2 id [[thread_position_in_grid]]) {
+    const Row r = row_of(id, waits, next, pairs);
+    bool mixes = false;
+    if (r.pair == NONE) {
+        now[r.at] = 0;
+    } else {
+        uint b2s[GOS];
+        short most[GOS];
+#pragma unroll
+        for (uint j = 0; j < NB; j++) {
+            b2s[j] = theirs[r.b * GOS + go_b(j)];
+            most[j] = -32767;
+        }
+        // (a go that is blocked reads the value of standing still, and is left out)
+        short lo = -32767;
+        for (uint i = 0; i < NA; i++) {
+            const uint ga = go_a(i), to = ours[r.h * GOS + ga];
+            if (to == NONE) continue;
+            const uint home = (to & 0xFFFF) * PLACES, mirror = to >> 16, wa = r.wa[kind(ga)];
+            const uint2 way = r.pair == 0 ? uint2(0) : rows[(r.pair - 1) * GOS + ga];
+            short least = 32767;
+            if (mirror == 0 && !simd_any((way.x & BGOES) != 0)) {
+#pragma unroll
+                for (uint j = 0; j < NB; j++) {
+                    const bool can = b2s[j] != WALL;
+                    const short v = then[wa + r.wb[kind(go_b(j))] + home + (can ? b2s[j] : b2s[0])];
+                    least = can ? min(least, v) : least;
+                    most[j] = max(most[j], v);
+                }
+            } else {
+#pragma unroll
+                for (uint j = 0; j < NB; j++) {
+                    const uint gb = go_b(j);
+                    if (b2s[j] == WALL) continue;
+                    const short v = then[wa + r.wb[kind(gb)] + ends_at(ga, gb, r.h, r.b, r.pair, ours, theirs, rows, hits)];
+                    least = min(least, v);
+                    most[j] = max(most[j], v);
+                }
+            }
+            lo = max(lo, least);
+        }
+        short hi = 32767;
+#pragma unroll
+        for (uint j = 0; j < NB; j++) {
+            if (b2s[j] != WALL) hi = min(hi, most[j]);
+        }
+        const short mark = marks[r.at];
+        lo = marked(lo, mark);
+        hi = marked(hi, mark);
+        mixes = lo < hi;
+        now[r.at] = (short)((int(lo) + int(hi)) / 2);
+    }
+    if (CA != 0 && CB != 0) {
+        const uint n = simd_sum(uint(mixes)), mine = simd_prefix_exclusive_sum(uint(mixes));
+        if (n > 0) {
+            uint at = 0;
+            if (simd_is_first()) at = atomic_fetch_add_explicit(&opens[which.kind], n, memory_order_relaxed);
+            at = simd_broadcast_first(at);
+            if (mixes) open[which.from + at + mine] = id.y * PLACES + id.x;
+        }
+    }
+}
+
+// How many groups each list needs; the counts begin anew.
+struct Groups {
+    uint x, y, z, n;
+};
+kernel void mix_groups(device uint* opens [[buffer(11)]], device Groups* groups [[buffer(12)]], uint id [[thread_position_in_grid]]) {
+    groups[id] = Groups{(opens[id] + 31) / 32, 1, 1, opens[id]};
+    opens[id] = 0;
+}
+
+// Both sides mix: the simplex on the small table of the game, then what both mixes are sure of against every answer (after
+// `by_lane` in crates/gpu/games, branch claude/many-games).
+template <uint NA_MOST, uint NB_MOST>
+[[kernel]] void mix(device const short* then [[buffer(0)]], device short* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
+                device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+                device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const short* marks [[buffer(8)]],
+                constant uint* waits [[buffer(9)]], device const uint* open [[buffer(10)]], device const Groups* groups [[buffer(12)]],
+                device float* off [[buffer(13)]], constant Which& which [[buffer(30)]], uint id [[thread_position_in_grid]]) {
+    if (id >= groups[which.kind].n) return;
+    const uint is = open[which.from + id];
+    const Row r = row_of(uint2(is % PLACES, is / PLACES), waits, next, pairs);
+    constexpr float NUDGE = 1e-5f;
+    short a[NA_MOST * NB_MOST];
+    uint m = 0, n = 0;
+    uchar gbs[NB_MOST];
+    for (uint j = 0; j < NB; j++) {
+        if (theirs[r.b * GOS + go_b(j)] != WALL) gbs[n++] = go_b(j);
+    }
+    int low = 32767, top = -32767;
+    for (uint i = 0; i < NA; i++) {
+        const uint ga = go_a(i);
+        if (ours[r.h * GOS + ga] == NONE) continue;
+        for (uint j = 0; j < n; j++) {
+            const short v = then[r.wa[kind(ga)] + r.wb[kind(gbs[j])] + ends_at(ga, gbs[j], r.h, r.b, r.pair, ours, theirs, rows, hits)];
+            a[m * NB_MOST + j] = v;
+            low = min(low, int(v));
+            top = max(top, int(v));
+        }
+        m++;
+    }
+    const uint w = NB_MOST + 1;
+    float t[(NA_MOST + 1) * (NB_MOST + 1)];
+    uchar row[NA_MOST], col[NB_MOST];   // who is in the mix: 0.. columns, 128.. rows
+    const float scale = 1.0f / float(top - low);
+    for (uint i = 0; i < m; i++) {
+        for (uint j = 0; j < n; j++) t[i * w + j] = fma(float(a[i * NB_MOST + j] - low), scale, 1.0f);
+        t[i * w + n] = 1.0f + NUDGE * fract(i * 0.6180340f + 0.1f);
+        row[i] = 128 + i;
+    }
+    for (uint j = 0; j < n; j++) {
+        t[m * w + j] = -1.0f;
+        col[j] = j;
+    }
+    t[m * w + n] = 0;
+    for (uint step = 0; step < 40; step++) {
+        int q = -1, p = -1;
+        float best = -1e-6f, ratio = INFINITY;
+        for (uint j = 0; j < n; j++) {
+            const float v = t[m * w + j];
+            if (v < best) {
+                best = v;
+                q = j;
+            }
+        }
+        if (q < 0) break;
+        for (uint i = 0; i < m; i++) {
+            const float v = t[i * w + q];
+            if (v > 1e-5f) {
+                const float x = max(t[i * w + n], 0.0f) / v;
+                if (x < ratio) {
+                    ratio = x;
+                    p = i;
+                }
+            }
+        }
+        if (p < 0) break;
+        const float inv = 1.0f / t[p * w + q];
+        for (uint j = 0; j <= n; j++) t[p * w + j] *= inv;
+        for (uint i = 0; i <= m; i++) {
+            if (int(i) == p) continue;
+            const float f = t[i * w + q];
+            t[i * w + q] = 0;
+            for (uint j = 0; j <= n; j++) t[i * w + j] = fma(-f, t[p * w + j], t[i * w + j]);
+            t[i * w + q] = -f * inv;
+        }
+        t[p * w + q] = inv;
+        const uchar s = row[p];
+        row[p] = col[q];
+        col[q] = s;
+    }
+    float x[NA_MOST], y[NB_MOST], sx = 0, sy = 0;
+    for (uint i = 0; i < m; i++) x[i] = 0;
+    for (uint j = 0; j < n; j++) y[j] = 0;
+    for (uint i = 0; i < m; i++) {
+        if (row[i] < 128) {
+            const float v = max(t[i * w + n], 0.0f);
+            y[row[i]] = v;
+            sy += v;
+        }
+    }
+    for (uint j = 0; j < n; j++) {
+        if (col[j] >= 128) {
+            const float v = max(t[m * w + j], 0.0f);
+            x[col[j] - 128] = v;
+            sx += v;
+        }
+    }
+    float lo = INFINITY, hi = -INFINITY, up[NB_MOST];
+    for (uint j = 0; j < n; j++) up[j] = 0;
+    for (uint i = 0; i < m; i++) {
+        float s = 0;
+        for (uint j = 0; j < n; j++) {
+            const float v = float(a[i * NB_MOST + j] - low);
+            s = fma(y[j], v, s);
+            up[j] = fma(x[i], v, up[j]);
+        }
+        hi = max(hi, s);
+    }
+    for (uint j = 0; j < n; j++) lo = min(lo, up[j]);
+    lo = lo / sx + low;
+    hi = hi / sy + low;
+    const short mark = marks[r.at];
+    now[r.at] = marked((short)rint((lo + hi) * 0.5f), mark);
+    if (OFF) off[which.from + id] = hi - lo;
+}
+
+// (the size of an array has to be known before the constants are)
+#define MIX(name, m, n) template [[host_name(name)]] [[kernel]] decltype(mix<m, n>) mix<m, n>
+MIX("mix_9_9", 9, 9);
+MIX("mix_9_17", 9, 17);
+MIX("mix_17_9", 17, 9);
+MIX("mix_17_17", 17, 17);
