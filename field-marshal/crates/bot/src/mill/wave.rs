@@ -60,6 +60,12 @@ pub struct Went {
     /// lists made in this solve, and those looked at again that were not the ones the CPU has there
     pub made: u64,
     pub lists_checked: [u64; 2],
+    /// With `Hints::stream`: positions known from the solve before, and first positions of that that go on; those kept for the next; ms for both;
+    /// and, if it ended for want of room, how much of each kind was used (`wave_used`).
+    pub carried: (usize, usize),
+    pub left: usize,
+    pub carry_ms: [f64; 2],
+    pub short: Option<[f32; 8]>,
     /// how many were solved after how many waves, ms on the GPU and ms in all
     pub when: Vec<[u32; 4]>,
 }
@@ -126,6 +132,20 @@ pub struct Hints {
     known: Known,
     /// or, after a solve in whole waves, the number of that: the GPU has kept it
     of: u64,
+    /// `Some`: solves in whole waves go on from what the last one with as many ticks left (`Carry`), and each ends when its room is nearly used up,
+    /// or as soon as no more than `enough` of its first positions are left.
+    pub stream: Option<Stream>,
+}
+#[derive(Default)]
+pub struct Stream {
+    pub enough: usize,
+    /// of the room: what the positions that are kept may take up
+    pub share: f32,
+    pub left: victris_gpu::wave::Carry,
+    /// (the maps and rules they belong to, by number)
+    pub worlds: Vec<usize>,
+    /// after a solve: did it end by itself, with all it knows kept for the next one?
+    pub sound: bool,
 }
 
 /// A position as it stands (the store's fingerprint is the same for its pictures too, and there the turns point elsewhere).
@@ -688,6 +708,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
     gpu.wave_open(room, &there, depth, eps, tries);
+    let mut went = Went::default();
     let goals: Vec<f32> = all.iter().filter_map(|g| g.goal).collect();
     if !goals.is_empty() {
         if goals.len() < all.len() {
@@ -702,6 +723,23 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     }
     let most = if window > 0 { most * (all.len() as u32).div_ceil(window) + 100 } else { most };
     let near = eps * (1.0 + 0.8 * (depth as f32 - 2.0));
+    let mut worlds = Vec::new();
+    for (g, t) in all.iter().zip(&there) {
+        worlds.resize(worlds.len().max(t.0.world as usize + 1), 0);
+        worlds[t.0.world as usize] = g.e as *const _ as usize;
+    }
+    if let Some(on) = hints.stream.as_mut() {
+        on.sound = false;
+        if on.worlds != worlds {
+            (on.left, on.worlds) = (Default::default(), worlds);
+        }
+        let t = Instant::now();
+        went.carried = gpu.wave_restore(&on.left);
+        went.carry_ms[0] = t.elapsed().as_secs_f64() * 1e3;
+        if !goals.is_empty() {
+            gpu.wave_goals(&goals);
+        }
+    }
     gpu.wave_begin_from(hints.of);
     // (any position of that map and those rules, seen from the same seat)
     let of_world: HashMap<(u8, u8), usize> = there.iter().enumerate().map(|(i, t)| ((t.0.world, t.0.x), i)).collect();
@@ -709,7 +747,8 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let rounds = [rounds[0], rounds[1]];
     // (WAVE_AT_ONCE: waves in a commit, at the most)
     let at_once: u32 = std::env::var("WAVE_AT_ONCE").map_or(8, |v| v.parse().unwrap());
-    let mut went = Went::default();
+    // (of each kind of room: what was used before the last waves, and how many those were)
+    let (mut used, mut ran) = (gpu.wave_used(&room), 1u32);
     went.ms[0] = t0.elapsed().as_secs_f64() * 1e3;
     let l = gpu.wave_first();
     went.run(gpu, &l)?;
@@ -793,12 +832,26 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             if done || went.told.waves >= most || stuck && window == 0 {
                 break;
             }
+            if hints.stream.as_ref().is_some_and(|on| all.len() - solved as usize <= on.enough) {
+                break;
+            }
             if stuck {
                 gpu.wave_give_up();
             }
         }
         first = false;
         n = if lacks.len() + new_lacks.len() > 32 { 1 } else { (2 * n).min(at_once) };
+        if hints.stream.is_some() {
+            // (never into the middle of a wave that has no room: what is known would be of no use then)
+            let now = gpu.wave_used(&room);
+            let fits = (1..=n).rev().find(|n| now.iter().zip(&used).all(|(a, b)| a + 1.5 * (a - b) / ran as f32 * *n as f32 <= 0.97));
+            let Some(fits) = fits else {
+                went.short = Some(now);
+                break;
+            };
+            n = fits;
+            (used, ran) = (now, n);
+        }
         gpu.wave_ends_ready(false);
         let l = gpu.wave_whole(arrived, n.min(most - went.told.waves), rounds);
         let ms = went.gpu_ms;
@@ -870,6 +923,14 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         }
     }
     let number = SOLVES.fetch_add(1, Ordering::Relaxed);
+    if let Some(on) = hints.stream.as_mut() {
+        let t = Instant::now();
+        let open: Vec<bool> = all.iter().zip(&sound).map(|(g, v)| !g.settled(v, near + 1e-4)).collect();
+        on.left = gpu.wave_carry(&open, on.share);
+        on.sound = true;
+        went.carry_ms[1] = t.elapsed().as_secs_f64() * 1e3;
+        went.left = on.left.len();
+    }
     let t = Instant::now();
     let l = gpu.wave_keep(number);
     went.run(gpu, &l)?;
@@ -893,7 +954,8 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             let b = gpu.wave_bounds(n);
             out += &format!("{{\"state\":{one},\"us\":{},\"game\":\"n{n}\",\"r\":{r},\"lo\":{},\"hi\":{},\"about\":{:?}}}\n", g.x, b[0], b[1], gpu.wave_about(n));
         }
-        std::fs::write(v[0], out).unwrap();
+        // (each solve that goes on from the one before has a file of its own)
+        std::fs::write(if hints.stream.is_some() { format!("{}.{number}", v[0]) } else { v[0].to_string() }, out).unwrap();
     }
     Ok(((0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect(), went))
 }

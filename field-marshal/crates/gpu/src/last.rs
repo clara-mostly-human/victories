@@ -349,6 +349,7 @@ pub struct LastGpu {
     pub ends: crate::ends::Ends,
     /// words of the lists of turns that stay from solve to solve, and how many lists; what a solve left for the next one (its number)
     pub(crate) held_turns: usize,
+    pub(crate) restored: usize,
     pub(crate) held_lists: usize,
     pub(crate) hints_of: u64,
 }
@@ -375,7 +376,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, kill: 0, depth: 1, twos: 0, ends_runs: Vec::new(), ends_games: 0, ends: Default::default(), held_turns: 0, held_lists: 0, hints_of: 0 })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, kill: 0, depth: 1, twos: 0, ends_runs: Vec::new(), ends_games: 0, ends: Default::default(), held_turns: 0, restored: 0, held_lists: 0, hints_of: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {

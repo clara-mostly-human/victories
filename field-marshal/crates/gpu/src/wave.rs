@@ -7,6 +7,9 @@ use crate::last::{at_place, as_told, kernel, LastGpu};
 use crate::trio::places;
 use crate::*;
 
+mod carry;
+pub use carry::Carry;
+
 const V_STATES: i32 = 96;
 const V_NODES: i32 = 97;
 const V_BOUNDS: i32 = 98;

@@ -9055,10 +9055,18 @@ fn main() {
             // (what was still open when there was no more room goes again, with the next, up to --wave-again times: then it is given up as it
             // stands, for the hard ones would gather and leave no room for the others. Where that settled none, fewer at a time)
             let goes = num("--wave-again", 1.0) as u32;
+            // (--wave-stream F: the last depth goes on from solve to solve with all that is known (`Hints::stream`), and new ones come in as soon as
+            // no more than that share of a batch is left, or the room is used up; --wave-keep: how much of the room what is known may take)
+            let stream = num("--wave-stream", 0.0) as f32;
+            let mut on = (stream > 0.0).then(|| marshal::mill::wave::Stream { share: num("--wave-keep", 0.5) as f32, ..Default::default() });
             let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, 0)).collect();
             let mut size = size;
             while !left.is_empty() {
-                let (part, seen): (Vec<_>, Vec<u32>) = left.drain(..size.min(left.len())).unzip();
+                // (those that go on last)
+                let (mut part, old): (Vec<_>, Vec<_>) = left.drain(..size.min(left.len())).partition(|g| on.is_none() || g.1 == 0);
+                let fresh = part.len();
+                part.extend(old);
+                let (part, seen): (Vec<_>, Vec<u32>) = part.into_iter().unzip();
                 let part = &part[..];
                 let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
@@ -9088,7 +9096,7 @@ fn main() {
                 // (--wave-from N: with so many ticks first, then one more at a time, each from what the last came to)
                 // (--shelf FILE: what is known of positions already, and where all that is found out goes)
                 let mut shelf = opt("--shelf").map(|p| marshal::mill::shelf::Shelf::open(&p).expect("the shelf"));
-                let mut hints = Default::default();
+                let mut hints = marshal::mill::wave::Hints::default();
                 // (WAVE_AGAIN=N: the last depth N times more, each from what the one before came to: what the best of guesses would do)
                 let again: u32 = std::env::var("WAVE_AGAIN").map_or(0, |v| v.parse().unwrap());
                 for d in (num("--wave-from", max as f64) as u32).max(2)..=max + again {
@@ -9096,7 +9104,17 @@ fn main() {
                         std::env::set_var("WAVE_ROSY", if d > max { "7" } else { "1" });
                     }
                     let d = d.min(max);
-                    match marshal::mill::wave::solve(&given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut()) {
+                    let given = if d < max { &given[..fresh] } else { &given[..] };
+                    if given.is_empty() {
+                        continue;
+                    }
+                    if let Some(on) = on.take_if(|_| d == max) {
+                        hints.stream = Some(marshal::mill::wave::Stream { enough: if left.is_empty() { 0 } else { (stream * part.len() as f32) as usize }, ..on });
+                    }
+                    let solved = marshal::mill::wave::solve(given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut());
+                    let sound = hints.stream.as_ref().map(|s| s.sound);
+                    on = hints.stream.take().or(on);
+                    match solved {
                         Ok((v, went)) => {
                             eprintln!("{d} ticks: {went:?}");
                             if std::env::var("VLAST_PROF").is_ok() {
@@ -9105,20 +9123,20 @@ fn main() {
                             let mut f = out.lock().unwrap();
                             let near = num("--wave-eps", 0.004) as f32 * (1.0 + 0.8 * (d as f32 - 2.0)) + 1e-4;
                             // (only if that settled some: otherwise it would come to the same again)
-                            let again = d == max && went.told.full != 0 && {
-                                let some = v.iter().zip(&given).any(|(v, g)| g.settled(v, near));
+                            let again = d == max && (went.told.full != 0 || sound == Some(true)) && {
+                                let some = sound == Some(true) || v.iter().zip(given).any(|(v, g)| g.settled(v, near));
                                 if !some && part.len() > 1 {
                                     size = part.len().div_ceil(2);
                                 }
-                                part.len() > 1
+                                part.len() > 1 || sound == Some(true)
                             };
                             let mut rest = Vec::new();
-                            for (((g, v), asked), &tried) in part.iter().zip(v).zip(&given).zip(&seen) {
+                            for (((g, v), asked), &tried) in part.iter().zip(v).zip(given).zip(&seen) {
                                 if again && !asked.settled(&v, near) && tried < goes {
                                     rest.push((g.clone(), tried + 1));
                                     continue;
                                 }
-                                if tried > 0 && d < max {
+                                if tried > 0 && d < max && on.is_none() {
                                     continue;
                                 }
                                 let _ = writeln!(f, "{}", json!({"g": g.0, "t": g.1.tick, "x": g.2, "d": d, "lo": v[0], "hi": v[1]}));
