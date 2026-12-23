@@ -16,8 +16,10 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
 | `tree_pv_unseen_frost` | frost at an opponent out of sight, thrown at the wall or corner that the shots from cover are aimed at. Needs `tree_pv_corner_shots` and `tree_pv_wall_shots`. Without it the search never throws one there, and real opponents throw 1 to 2 a game at us |
 | `tree_pv_unseen_lanes` | shots at every tile an opponent out of sight can be on after its own turn, past corners and off a wall, however far off. Needs `tree_pv_unseen_lead`. Without it there is only the shot at the tile it is believed to stand on now, and none where no line reaches that tile or it is further off than sight goes; about 40% of songbirdx_com's shots from out of sight are of those kinds |
+| `tree_pv_unseen_odds` | a step's shots at an opponent out of sight are first shared out by each one's odds to hit over the ticks it flies. 1: the opponent goes by the network's shares and never learns of the shot. 2: once the shot comes into its sight it gets out of the way if one step or one dash can. Needs `tree_pv_unseen_lanes`. Without it they are shared out by the tile the opponent goes to in this tick, whether the shot flies one tick or five |
 
-`isolation.json` is shock-trooper's version 20 (Dec 23: 00434b5f7) with generation 220 on columns in place of 200, and nothing else changed. That was
+`isolation.json` is spy-master's version 16 (c6cd49c22) with `tree_pv_unseen_odds` 2 on columns and pillars, and nothing else changed. Version 16 was
+5c7c8a28c (generation 220 on columns) with the opponent's ages mended in the network of pillars (below), and nothing else changed. 5c7c8a28c was shock-trooper's version 20 (Dec 23: 00434b5f7) with generation 220 on columns in place of 200, and nothing else changed. That was
 spy-master's version 15 (ee898bbaf) with `tree_pv_unseen_lanes` on columns and pillars, which version 15's program
 passes over, and nothing else changed. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
 512x256 from blank). There the search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden
@@ -27,15 +29,24 @@ passes over, and nothing else changed. Columns and pillars have the networks tha
 **On the GPU:** `tree_pv_flow_out` 2 and `tree_pv_flow_waiting` 2,048, as spy-master and as in versions 17 to 19. Its store is 800,000 positions, about
 0.9 GB.
 
-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140/`:
+**The opponent's ages, mended on pillars only.** A network is told how long ago each side last saw the other and the pads, in one place for the side whose
+view it is and in a second place for its opponent. The lessons teach the moves of the side itself only, so the opponent's moves, which the search asks for
+with the second place filled in, were read through inputs no lesson had taught. In a mended file the second place has the weights of the first
+(`PvNet::one_ages`), so the opponent's moves are asked the way they were taught. No program changes, on the processor or the chip: the switch is the file.
+The same network with it against without it, 200 games each at 800 lines, both from their own view: pillars 140 60.8% +-6.6, pillars 195 57.5% +-7.2;
+columns 220 45.5% +-6.7, columns 240 52.0% +-6.4 (together 48.8% +-4.6). So the scouts play it on pillars and not on columns.
+**Way back:** the unmended pillars file, `isolation/scout/pillars-21-g140.json`.
+
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-mix/`:
 
 - `columns-21.json`: `isolation/scout/columns-21-g220.json` of the shared folder, generation 220 of the self-play, sha256
   `de314bc7b627895a622757ee1ac0e08fa712e0bb0e34da15d83c76a3d3d0e3df`. Taught with frost at an opponent out of sight since generation 177 and with the
   shots into its lanes since about 218. Against generation 180, both with the same search: 58.0% +-4.7 at 800 lines (400 games). Against the older
   live columns network at 800 lines: 85.0% +-7.0 (100 games). It takes the place of generation 200 (versions 15 of spy-master and 20 of
   shock-trooper), against which it has not played by itself. Generation 230 is level with 190 (52.5% +-4.6, 400 games), so 220 goes on
-- `pillars-21.json`: `isolation/scout/pillars-21-g140.json` of the shared folder, the file of version 19, sha256
-  `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`. The newer ones are not clearly better: generation 170 against 140, both
+- `pillars-21.json`: `isolation/scout/pillars-21-g140-ages.json` of the shared folder, sha256
+  `6bc0e6b4f830c4a1a895eeb911b15f564605c561d96e220609425988a5c8af46`: the file of version 19 (`pillars-21-g140.json`, sha256
+  `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`) with the mend. The newer ones are not clearly better: generation 170 against 140, both
   with the frost 51.2% +-6.7, 170 with it against 140 without it 52.8% +-6.6 (200 games each at 800 lines)
 - `arena-21.json`: the file of versions 17 to 19, a copy out of `scout-nets/big-gpu-v11d`
 
@@ -52,15 +63,27 @@ The shots are added to the root's list by the same code for the processor and th
 chip; with its kernels run on the processor it makes the same choices as the ordinary search, line for line, in 40 of 40 positions on columns
 and 36 of 40 on pillars (39 of 40 there without them). In the engine every one of 12,609 such shots hits a fighter that stands where its turn takes it (`tests/pvnet.rs`).
 
+**Shots at an opponent out of sight shared out by their odds to hit** (`tree_pv_unseen_odds`). The most searched shot had 2.5 times the first share of
+the best one on offer, and as the search finds both equally good, more lines never put that right: played on by the exact rule, the most searched shot
+hits 6 to 12% without the setting, 6 to 14% with 1 and 8 to 18% with 2. The same network with it against without it, 200 games each at 800 lines, both
+from their own view: form 1 against none, columns 240 54.8% +-6.8, pillars 198 54.0% +-6.1; form 2 against form 1, columns 240 50.5% +-6.1, pillars 200
+53.0% +-6.0. With everything the bot isn't told made up anew it plays the same game byte for byte, in both forms on both maps. Not played with the
+scouts' own two networks, nor at more lines. Self-play has form 1 on both sides since 15:24Z and form 2 since 15:45Z on Dec 23, so the networks here
+were not taught with it.
+It runs on the processor, for the root only (`pvsearch::by_odds`), also where the chip searches: about 3 ms a guess on a cloud processor, for up to three
+guesses a move, less for the later doublings of the lines, since each shot is worked out once. The chip makes the same choices as the ordinary search with
+it (`tests/flow.rs`), and a whole columns game is decided on every tick (`tests/pvflow.rs`).
+**Way back:** `tree_pv_unseen_odds` 0 or the line taken out.
+
 **The other three settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
 two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map 50.0% +-6.9 (160 games).
 
 `scout-nets/wide` stays the folder for the processor on the open map.
 
-**Build** (on the Mac): commit 96a125c30 or later, for all the settings; an older program passes over those it does not know. Networks with 663 inputs need
+**Build** (on the Mac): the commit that adds `tree_pv_unseen_odds` or later, for all the settings (96a125c30 for all but that one); an older program passes over those it does not know. Networks with 663 inputs need
 249e0e4 or later.
 **Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
-**Way back**: `tree_pv_unseen_lanes` false, or spy-master v15's playbook and release (ee898bbaf); the networks and their folder are the same.
+**Way back**: spy-master v16's playbook and release (c6cd49c22); `tree_pv_unseen_lanes` false, or spy-master v15's playbook and release (ee898bbaf); the networks and their folder are the same.
 
 **Checked in the cloud, on the processor (no Mac at hand):**
 
