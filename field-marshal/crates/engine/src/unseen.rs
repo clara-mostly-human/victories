@@ -97,6 +97,18 @@ pub struct Tables<'a> {
     seen_from: Vec<Board>,
 }
 
+/// The wait of the gun, and how often its shots turn.
+fn gun_of(e: &Engine) -> (i32, i32) {
+    e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Projectile { bounces, .. } => Some((a.cooldown, bounces)), _ => None }).unwrap()
+}
+
+/// A turn on, in which it is fired as often as `fires` if it is ready: how likely it is ready then, in one tick, in two ...
+fn loaded(now: &[f32], fires: f32) -> Vec<f32> {
+    let mut then = [&now[1..], &[now[0] * fires]].concat();
+    then[0] += now[0] * (1.0 - fires);
+    then
+}
+
 fn kind(go: usize) -> usize {
     (go > 0) as usize + (go > 8) as usize
 }
@@ -450,6 +462,10 @@ pub struct Unseen<'a> {
     pub seen: Option<i32>,
     /// ticks until their gun may be ready again, as far as we know
     pub gun: i32,
+    /// how likely it is ready now, in one tick, in two ...: what they fire out of our sight we are not told
+    loads: Vec<f32>,
+    /// shots they may have fired in the turns before, not seen: by tick from this turn on and place in `Aims`, how many hit there
+    flying: Vec<f32>,
     pub(crate) tick: i32,
     pub(crate) past: VecDeque<Tick>,
     shots: Vec<u32>,
@@ -471,7 +487,9 @@ pub struct Unseen<'a> {
 impl<'a> Unseen<'a> {
     pub fn new(t: &'a Tables<'a>) -> Unseen<'a> {
         let nowhere = Guess(vec![0.0; t.n * t.w]);
-        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, power: 0, dash: 0, last: None, pads: vec![i32::MAX; t.e.map.pads.len()], me: None, feet: None, mine: (0, 0) }
+        let mut loads = vec![0.0; gun_of(t.e).0 as usize];
+        loads[0] = 1.0;
+        Unseen { t, loads, flying: vec![0.0; PLAN * t.aims.sets.len() * t.n], them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, power: 0, dash: 0, last: None, pads: vec![i32::MAX; t.e.map.pads.len()], me: None, feet: None, mine: (0, 0) }
     }
 
     /// What we are told before each turn, in sight or not.
@@ -489,6 +507,13 @@ impl<'a> Unseen<'a> {
         } else {
             self.pads.iter_mut().for_each(|c| *c = (*c - gone).max(0));
             self.gun = (self.gun - gone).max(0);
+            // (one they fired as they went out of sight too: in sight we would have been told)
+            if v.enemy.is_none() && gone == 1 {
+                self.fire_unseen();
+            } else {
+                self.flying.fill(0.0);
+                (0..gone.min(20)).for_each(|_| self.loads = loaded(&self.loads, 0.0));
+            }
         }
         let mut taken = Vec::new();
         for p in &v.pickups {
@@ -580,30 +605,50 @@ impl<'a> Unseen<'a> {
         [self.t.ahead(&self.them, now.at, &now.known), self.t.ahead(&self.us, self.likeliest(), &now.known)]
     }
 
-    /// By our place and wait after each of the next ticks: how many of their shots from out of sight hit there on average.
+    /// A turn on: what they may have fired in the one just over is in the air now.
+    fn fire_unseen(&mut self) {
+        let next = self.next();
+        let one = self.t.aims.sets.len() * self.t.n;
+        let mut hits = std::mem::take(&mut self.flying);
+        self.fire(&next, &self.t.sums(&next[1]), 0, FIRES * self.loads[0], &mut hits);
+        hits.drain(..one);
+        hits.resize(PLAN * one, 0.0);
+        self.flying = hits;
+        self.loads = loaded(&self.loads, FIRES);
+    }
+
+    /// Adds what a shot fired in this turn from now hits, times `by`: by tick from now on and place in `Aims`.
+    fn fire(&self, next: &[Vec<Guess>; 2], sums: &Sums, turn: usize, by: f32, hits: &mut [f32]) {
+        let t = self.t;
+        let one = t.aims.sets.len() * t.n;
+        let mut keen = Vec::new();
+        let there = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum::<f32>());
+        for (b, p) in there.enumerate().filter(|x| x.1 > LEAST) {
+            let aims = t.aims.of(b);
+            keen.clear();
+            keen.extend(aims.clone().map(|a| t.aims.meets(a, &sums[turn * one..])));
+            let best = keen.iter().copied().fold(1e-6, f32::max);
+            keen.iter_mut().for_each(|c| *c = (KEEN * *c / best).exp());
+            let all: f32 = keen.iter().sum();
+            for (a, k) in aims.clone().zip(&keen) {
+                let p = p * by * ((1.0 - ANY) * k / all + ANY / keen.len() as f32);
+                t.aims.hits(a).iter().for_each(|h| if let Some(x) = hits.get_mut(turn * one + *h as usize) { *x += p });
+            }
+        }
+    }
+
+    /// By our place and wait after each of the next ticks: how many of their shots from out of sight hit there on average, those
+    /// that may be in the air already with them.
     fn danger(&self, next: &[Vec<Guess>; 2]) -> Vec<Vec<f32>> {
         let t = self.t;
         let one = t.aims.sets.len() * t.n;
         let sums = t.sums(&next[1]);
-        let mut hits = vec![0.0f32; PLAN * one];
-        // (how likely the gun has not been fired in the turns before)
-        let mut ready = 1.0;
-        let mut keen = Vec::new();
-        for turn in (self.gun as usize)..TURNS {
-            let there = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum::<f32>());
-            for (b, p) in there.enumerate().filter(|x| x.1 > LEAST) {
-                let aims = t.aims.of(b);
-                keen.clear();
-                keen.extend(aims.clone().map(|a| t.aims.meets(a, &sums[turn * one..])));
-                let best = keen.iter().copied().fold(1e-6, f32::max);
-                keen.iter_mut().for_each(|c| *c = (KEEN * *c / best).exp());
-                let all: f32 = keen.iter().sum();
-                for (a, k) in aims.clone().zip(&keen) {
-                    let p = p * FIRES * ready * ((1.0 - ANY) * k / all + ANY / keen.len() as f32);
-                    t.aims.hits(a).iter().for_each(|h| if let Some(x) = hits.get_mut(turn * one + *h as usize) { *x += p });
-                }
-            }
-            ready *= 1.0 - FIRES;
+        let mut hits = self.flying.clone();
+        let mut loads = self.loads.clone();
+        for turn in 0..TURNS {
+            self.fire(next, &sums, turn, FIRES * loads[0], &mut hits);
+            // (a second shot comes too late to matter here)
+            loads = loaded(&loads, FIRES);
         }
         hits.chunks(one).map(|hits| {
             let mut out = vec![0.0f32; t.n * t.w];
@@ -747,7 +792,7 @@ impl<'a> Unseen<'a> {
     /// Their shots new in sight that have not turned yet: the tile each was fired from, and in which turn.
     fn fired(&mut self, v: &View) -> Vec<(usize, i32)> {
         let e = self.t.e;
-        let (reload, full) = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Projectile { bounces, .. } => Some((a.cooldown, bounces)), _ => None }).unwrap();
+        let (reload, full) = gun_of(e);
         let mut out = Vec::new();
         for p in v.projectiles.iter().filter(|p| p.owner != v.me.id && p.speed > 0) {
             if self.shots.contains(&p.id) {
@@ -761,6 +806,12 @@ impl<'a> Unseen<'a> {
             let far = (p.exact_pos[axis] - p.origin[axis] * 1000).abs();
             let age = ((far + p.speed * 1000 - 1) / (p.speed * 1000)).max(1);
             self.gun = self.gun.max(reload - age);
+            // (then they had no other shot since)
+            if age <= reload {
+                self.flying.fill(0.0);
+                self.loads.fill(0.0);
+                self.loads[(reload - age) as usize] = 1.0;
+            }
             out.push((self.t.m.place(self.t.m.tile_at(p.origin)), v.tick - age));
         }
         out
