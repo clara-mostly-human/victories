@@ -285,7 +285,12 @@ impl MoveGpu<'_> {
         }
     }
     fn try_search(&mut self, now: &Now, to: usize) -> Result<Option<f64>, String> {
-        let settled = now.arms.iter().map(|a| a.settles()).max().unwrap() as usize;
+        // in how many ticks nothing changes any more
+        let mut settled = now.arms.iter().flat_map(|a| a.waits).max().unwrap();
+        for _ in 0..2 {
+            settled = now.arms.iter().filter(|a| a.power < settled + self.lasts).fold(settled, |s, a| s.max(a.power));
+        }
+        let settled = settled as usize;
         let last = settled.max(to + 1) - 1;
         let lasts = now.arms.map(|a| a.power > settled as i32);
         let power = lasts[0] as usize + 2 * lasts[1] as usize;

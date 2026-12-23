@@ -4,6 +4,10 @@
 //!
 //! FILE: the setups (`setuppack::Pack`), as lines or packed (then it ends in .pack; one is written beside the lines).
 //! --games DIR: from --each ticks of every recorded game there on this map, only timed.
+//! --at: after how many ticks the positions that are checked come up (1,2,5,9,13).
+//! --lasts: a power-up that lasts this many ticks longer than every wait counts as there for good (8); 99: none does.
+//! --powers: with --games, what that costs and spoils.
+//! --power: up to how long the power-ups of the made-up boards last; over 12: always.
 //! --far: how deep the far part is worked out (kept beside FILE; --anew: not from there). --check: positions to work out again on the CPU from the tick after, trying
 //! every pair of moves. --boards: how many boards to search from.
 
@@ -67,17 +71,21 @@ fn main() {
             println!("the far part, all four, {far} ticks deep: {:.1?}", t.elapsed());
         }
     }
-    let mut dice = Dice(7);
+    let tos: Vec<usize> = word("--at").map_or(vec![1, 2, 5, 9, 13], |x| x.split(',').map(|x| x.parse().unwrap()).collect());
+    let longest = flag("--power", 12);
+    let mut dice = Dice(flag("--seed", 7) as u64);
     let n = m.n_waits();
+    g.lasts = flag("--lasts", g.lasts as usize) as i32;
+    let has = |n: &str| args.iter().any(|a| a == n);
     if let Some(dir) = word("--games") {
-        return games(&e, &m, &mut g, dir, flag("--each", 3), flag("--again", 3), args.iter().any(|a| a == "--spread"), &mut dice);
+        return games(&e, &m, &mut g, dir, flag("--each", 3), flag("--again", 3), has("--spread"), has("--powers"), &mut dice);
     }
-    let (mut wrong, mut worst, mut checked, mut other, mut furthest) = (0, 0f64, 0, 0, 0);
+    let (mut wrong, mut worst, mut checked, mut other, mut furthest, mut apart) = (0, 0f64, 0, 0, 0, 0f64);
     let (mut spent, mut most, mut clock) = (0.0, 0f64, 0.0);
     for board in 0..boards {
         let now = loop {
             let (a, b) = (m.tiles[dice.below(m.tiles.len())], m.tiles[dice.below(m.tiles.len())]);
-            let mut arms = || Arms { waits: [dice.below(7) as i32, dice.below(13) as i32, dice.below(15) as i32], power: if dice.below(4) == 0 { dice.below(12) as i32 } else { 0 } };
+            let mut arms = || Arms { waits: [dice.below(7) as i32, dice.below(13) as i32, dice.below(15) as i32], power: if longest > 12 || dice.below(4) == 0 { dice.below(longest) as i32 } else { 0 } };
             let arms = [arms(), arms()];
             if a != b {
                 break Now { tiles: [a, b], waits: [dice.below(n), dice.below(n)], arms };
@@ -94,12 +102,12 @@ fn main() {
         spent += least;
         most = most.max(least);
         // positions that really come up after `to` ticks, worked out again from the tick after; and the same search without leaving anything out
-        for to in [1, 2, 5, 9, 13].into_iter().filter(|_| check > 0) {
+        for to in tos.iter().copied().filter(|_| check > 0) {
             g.search(&now, to).unwrap();
             let settled = now.arms.iter().map(|a| a.waits.iter().copied().max().unwrap().max(a.power)).max().unwrap() as usize;
             let arms = |j: usize| now.arms.map(|a| a.after(j as i32));
             let mut at = Vec::new();
-            for _ in 0..check / 5 / boards {
+            for _ in 0..check / tos.len() / boards {
                 let ([mut a, mut b], [mut wa, mut wb]) = (now.tiles, now.waits);
                 for _ in 0..to {
                     let some = |t: u16, w: usize, d: &mut Dice| { let v: Vec<usize> = (0..GOS).filter(|g| m.may(t, w, *g).is_some()).collect(); v[d.below(v.len())] };
@@ -138,19 +146,20 @@ fn main() {
                 let p = g.place(a, b, wa, wb);
                 let d = (whole[p] as i32 - v as i32).abs();
                 furthest = furthest.max(d);
+                apart += d as f64;
                 other += (d > 2) as usize;
             }
         }
     }
     println!("{boards} boards: {:.1} ms on average, the longest {most:.1}", spent / boards as f64);
     if check > 0 {
-        println!("{wrong} of {checked} wrong against trying every pair of moves on the CPU (largest difference {worst:.4} hp); {other} unlike the search of all positions (largest difference {:.4} hp)", furthest as f32 / HP);
+        println!("{wrong} of {checked} wrong against trying every pair of moves on the CPU (largest difference {worst:.4} hp); {other} unlike the search of all positions (largest difference {:.4} hp, {:.4} on average)", furthest as f32 / HP, apart / checked as f64 / HP as f64);
     }
     println!("all done");
     std::thread::sleep(std::time::Duration::from_secs(flag("--linger", 0) as u64));
 }
 
-fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again: usize, spread: bool, dice: &mut Dice) {
+fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again: usize, spread: bool, powers: bool, dice: &mut Dice) {
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     files.sort();
     let kinds = weapons(e);
@@ -199,6 +208,26 @@ fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again
     }
     for x in all.iter().rev().take(5).chain(all.iter().filter(|x| x.2 .1 == 6).take(1)) {
         println!("  {:.1} ms: {} ticks live, {:.1} million positions, {} tick {}, {:?}", x.0, x.2 .1, x.2 .0 as f64 / 1e6, x.4, x.5, x.3);
+    }
+    if powers {
+        // the first turn with power-ups counted as there for good earlier, against the slowest way
+        let powered: Vec<_> = all.iter().filter(|x| x.3.arms.iter().any(|a| a.power > 0)).collect();
+        g.lasts = 99;
+        let right: Vec<_> = powered.iter().map(|x| g.turn(&x.3).unwrap()).collect();
+        for lasts in [1, 2, 3, 4, 5, 6, 8] {
+            g.lasts = lasts;
+            let (mut most, mut sum, mut some, mut worst, mut ms, mut slowest) = (0f64, 0.0, 0, 0f64, 0.0, 0f64);
+            for (x, y) in powered.iter().zip(&right) {
+                let t = Instant::now();
+                let z = g.turn(&x.3).unwrap();
+                let t = t.elapsed().as_secs_f64() * 1e3;
+                (ms, slowest) = (ms + t, slowest.max(t));
+                let off = z.worth.iter().flatten().zip(y.worth.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                (most, sum, some, worst) = (most.max(off), sum + (z.value - y.value).abs(), some + (off > 0.02) as usize, worst.max((z.value - y.value).abs()));
+            }
+            println!("  power-ups that last {lasts} ticks longer count as there for good: {some} of {} boards with one have a wrong entry in the first turn (by {most:.2} hp at most), the turn's worth off by {worst:.2} at most and {:.4} on average; {:.1} ms on the clock on average, {slowest:.1} at most", powered.len(), sum / powered.len() as f64, ms / powered.len() as f64);
+        }
+        return;
     }
     if spread {
         for x in all.iter().rev().take(6).chain(all.iter().filter(|x| x.2 .1 == 8).take(3)) {

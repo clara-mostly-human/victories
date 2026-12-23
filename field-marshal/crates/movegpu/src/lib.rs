@@ -67,8 +67,9 @@ const FEET: u32 = 19;
 const SETUPS: usize = 1 << 21;
 const KINDS: usize = 16;
 const MOST_TICKS: usize = 128;
-/// The longest wait there is for a weapon.
-const LONG: i32 = 14;
+/// `MoveGpu::lasts` to begin with: no entry of the first turn of 718 real boards with a power-up comes out
+/// different from what it is when none counts as there for good (with 6 one does, with 1 to 5 three).
+const LASTS: i32 = 8;
 /// What 1 hp is in the tables.
 pub const HP: f32 = 250.0;
 
@@ -110,10 +111,6 @@ impl Arms {
     pub fn after(&self, ticks: i32) -> Arms {
         Arms { waits: self.waits.map(|w| (w - ticks).max(0)), power: (self.power - ticks).max(0) }
     }
-    /// In how many ticks nothing of it changes any more. A power-up that lasts longer than `LONG` is taken to last.
-    fn settles(&self) -> i32 {
-        self.waits.iter().copied().max().unwrap().max(if self.power <= LONG { self.power } else { 0 })
-    }
 }
 
 /// Where a search begins: both tiles, both waits (places in `MoveMap::waits`), what each has beside; ours first.
@@ -149,6 +146,8 @@ pub struct MoveGpu<'a> {
     next: Vec<[Option<u8>; 3]>,
     /// which of the two tables is the newest
     at: usize,
+    /// a power-up that lasts this many ticks longer than every wait counts as there for good
+    pub lasts: i32,
     /// how deep the far part is
     pub far: usize,
     /// how many positions the last run went over, and in how many ticks
@@ -217,7 +216,7 @@ impl<'a> MoveGpu<'a> {
             out
         })).collect();
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
-        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
+        let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, next: parts.next.to_vec(), at: 0, lasts: LASTS, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
         g.buf::<u32>(OPENS, 128);
         g.buf::<[u32; 4]>(GROUPS, 3 * KINDS);
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));
