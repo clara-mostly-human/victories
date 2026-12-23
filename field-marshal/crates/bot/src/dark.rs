@@ -1,7 +1,7 @@
 //! Turns out of the other's sight: the risk of each of our moves (`victris_engine::unseen`) in the search's choice.
 //!
 //! Playbook, all off by default, on the maps in `ODDS`:
-//! - `unseen_open`: a folder with the setups lists of the map (`setuppack`: MAP-12hp.pack, MAP-5hp.pack, with FOLDER@MARK MAP-5hp-MARK.pack), a switch of its own. The search chooses as without
+//! - `unseen_open`: a folder with the setups lists of the map (`setuppack`: MAP-12hp.pack, MAP-5hp.pack; with FOLDER@MARK MAP-5hp-MARK.pack, and MAP-12hp-MARK.pack where there is one), a switch of its own. The search chooses as without
 //!   it; only where another move's cheapest way on costs `OPEN` hp less, in setups on that list it leaves the other over where that can be then,
 //!   shots from out of sight, frost and the zone, and it is the better one with all else we know of it, that one is played (`closed`). On 120 songbird games our hidden moves left it 35 hp of such setups a game, it takes
 //!   nearly all it sees (22 hp lost for one of 19), and 1.02 hp was really open for each hp said, over all 204,000 moves there were
@@ -85,11 +85,12 @@ pub fn settle(pb: &Playbook, e: &Engine) -> Result<(), String> {
         let (folder, mark) = folder.split_once('@').map_or((folder.as_str(), String::new()), |(f, m)| (f, format!("-{m}")));
         let name = format!("{folder}/{}", e.map.name.split('-').next().unwrap_or(""));
         if slot.get().is_none() {
-            let read = |end: String| {
-                let file = format!("{name}{end}");
+            let read = |file: String| {
                 std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).map_err(|x| format!("{file}: {x}"))
             };
-            let packs = ["-12hp.pack".to_string(), format!("-5hp{mark}.pack")].into_iter().map(read).collect::<Result<Vec<Pack>, String>>()?;
+            // (not every newer list of 5 hp and more has one of 12 hp and more beside it)
+            let most = Some(format!("{name}-12hp{mark}.pack")).filter(|f| std::path::Path::new(f).exists()).unwrap_or(format!("{name}-12hp.pack"));
+            let packs = [most, format!("{name}-5hp{mark}.pack")].into_iter().map(read).collect::<Result<Vec<Pack>, String>>()?;
             // (another thread may have been quicker with the same files)
             let _ = slot.set(packs);
         }
@@ -384,6 +385,14 @@ mod tests {
         for (map, file) in [("columns-21", "/nowhere/columns-12hp.pack: "), ("pillars-21", "/nowhere/pillars-12hp.pack: ")] {
             assert!(settle(&pb, &Engine::shipped(map)).unwrap_err().starts_with(file));
         }
+        // (a list of 12 hp and more with the mark goes before the one without)
+        let folder = std::env::temp_dir().join(format!("setups-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("columns-12hp-x.pack"), b"no pack").unwrap();
+        let pb = Playbook { unseen_open: format!("{}@x", folder.display()), ..pb };
+        let what = settle(&pb, &Engine::shipped("columns-21")).unwrap_err();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(what.contains("columns-12hp-x.pack: "), "{what}");
         assert_eq!(settle(&pb, &Engine::shipped("arena-21")), Ok(()));
         assert_eq!(settle(&Playbook::default(), &Engine::shipped("columns-21")), Ok(()));
     }
