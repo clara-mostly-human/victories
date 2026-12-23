@@ -159,11 +159,18 @@ impl Sea for Beside<'_> {
 /// A sum of results counts in 4096ths. A number of 32 bits has them exactly up to 4096. A larger sum is rounded each time that something is added, so it hangs on the order
 /// of the threads, which is another one each time on a GPU. Such a sum, and no other, may be some last steps off what it is on the processor. The processor's tree then goes
 /// on with the GPU's.
+/// A sum that comes to less may have been above 4096 while the wave was under way. A line counts as what its turn is worth so far on its way down, that is 1 at most, and is
+/// put right once it is back, by 2 at most. So a sum is never further than 3 for each line of the wave from what it comes to, and from `ROUNDED` on it may have been there.
+/// All below that must be the same to the last bit.
+const ROUNDED: f32 = 4096.0 - 3.0 * WIDTH as f32;
+/// The lines that a wave of this test begins with, at most.
+const WIDTH: u32 = 1024;
 fn round_alike(k: &mut Store, gpu: &HashMap<u64, Place>, rounded: &mut (u32, f32)) {
     let mut near = |own: &mut f32, gpu: f32| {
-        let last = f32::from_bits(gpu.abs().to_bits() + 1) - gpu.abs();
-        // (some lines are counted before they are back, so a sum of a little less has been above it)
-        if *own == gpu || gpu.abs() < 4000.0 || (*own - gpu).abs() > 16.0 * last { return; }
+        // (the last step where it was rounded)
+        let at = gpu.abs().max(4096.0);
+        let last = f32::from_bits(at.to_bits() + 1) - at;
+        if *own == gpu || gpu.abs() < ROUNDED || (*own - gpu).abs() > 16.0 * last { return; }
         *rounded = (rounded.0 + 1, rounded.1.max((*own - gpu).abs() / last));
         *own = gpu;
     };
@@ -207,7 +214,7 @@ fn difference(before: &HashMap<u64, Place>, gpu: &HashMap<u64, Place>, own: &Has
 #[test]
 fn it_is_the_processors_tree() {
     let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
-    let how = WaveHow { both: false, width: 1024, ring: 1 << 18, ..WaveHow::with_room(200_000) };
+    let how = WaveHow { both: false, width: WIDTH, ring: 1 << 18, ..WaveHow::with_room(200_000) };
     let Some(sea) = open(&nets, &engines, &how, true) else { return };
     let mut w = Waves::new(Heard(sea, HashMap::new(), vec![]), &how);
     let mut steps = vec![30u32];
@@ -273,7 +280,7 @@ fn it_is_the_processors_tree() {
                 assert!(a.iter().zip(&b).all(|(a, b)| a.0 == b.0), "{map}, start {seed}: a list of other turns");
                 most = a.iter().zip(&b).fold(most, |m, (a, b)| m.max((a.1 - b.1).abs() / b.1));
             }
-            println!("{map}, start {seed}: {} lines, {} lists with shares off by up to {most:.1e} of them, {} sums above 4000 rounded otherwise by up to {:.0} last steps; {}", p.visits(), own.len(), p.sea.rounded.0, p.sea.rounded.1, p.sea.parted.as_deref().unwrap_or("the same tree"));
+            println!("{map}, start {seed}: {} lines, {} lists with shares off by up to {most:.1e} of them, {} large sums rounded otherwise by up to {:.1} last steps; {}", p.visits(), own.len(), p.sea.rounded.0, p.sea.rounded.1, p.sea.parted.as_deref().unwrap_or("the same tree"));
             assert!(most < 1e-5, "more than rounding");
             parted += p.sea.parted.is_some() as u32;
         }
