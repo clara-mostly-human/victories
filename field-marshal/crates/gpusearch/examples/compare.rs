@@ -10,9 +10,9 @@
 //!      `f512` positions that a batch waits for.
 //!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
 //!      hundredths (10); `h1` the last of them with the Neural Engine.
-//!      `u25` a quarter of the picks are usual turns, at positions with `v500` lines and more (`Flow::usually`); in games, `y50`: the move is drawn from the solved
-//!      table of the pairs already played (`mixturn`; a pair with few lines counts as its two turns say), where an opponent who knew the most searched turn could
-//!      take 50 thousandths; else, and without `y`, that turn is sent. `y1`: always drawn, and no turn stands lower than it came out.
+//!      In games, `y50`: the move is drawn from the solved table of the pairs already played (`mixturn`; a pair with few lines counts as its two turns say), where an
+//!      opponent who knew the most searched turn could take 50 thousandths; else, and without `y`, that turn is sent. `y1`: always drawn, and no turn stands lower
+//!      than it came out.
 //!      `p`: what the chip does is done on the processor by the chip's own code (any machine). An answer comes when no more lines can go meanwhile, as good as always
 //!      so on a chip; with `l2` when it was asked for a third time.
 //! A line PLACE for each: its number, game, tick, whose knowledge, whether the two see each other, how many ticks the game had. A line SAID for each way: new lines,
@@ -93,7 +93,6 @@ fn tree<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize, engine: bool, p
     let mut f = Flow::new(chip, &how);
     f.ahead_of(1);
     f.fewest = set(w, 'f', 0);
-    f.usually(set(w, 'u', 0) as f32 / 100.0, set(w, 'v', 500));
     f.under_way(how.most);
     f.together(set(w, 't', if engine { 8 } else { 1 }), 128);
     f.chip.look_up(how.known > 0);

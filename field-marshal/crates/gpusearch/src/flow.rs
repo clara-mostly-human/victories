@@ -149,7 +149,6 @@ extern "C" {
     fn gs_flow_to_come(f: *const c_void) -> u32;
     fn gs_flow_coarse(f: *mut c_void, from: f32);
     fn gs_flow_weigh(f: *mut c_void, from: u32);
-    fn gs_flow_usual(f: *mut c_void, often: f32, from: u32);
     fn gs_flow_weigh_every(f: *mut c_void, lines: u32);
     fn gs_flow_weigh_now(f: *mut c_void, node: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
@@ -565,11 +564,6 @@ impl<C: Chip> Flow<C> {
     /// own lines brought: the lines that found no room are missing there (`flow_weigh`). 0, as it begins: none are.
     pub fn weighing(&mut self, from: u32) {
         unsafe { gs_flow_weigh(self.f, from) };
-    }
-    /// At positions with `from` lines and more each fighter takes one of its usual turns so `often`, from 0 to 1, whatever the other does, and else its best one:
-    /// without that the two step in time where both have to mix their turns (`flow_usual`). 0, as it begins: never.
-    pub fn usually(&mut self, often: f32, from: u32) {
-        unsafe { gs_flow_usual(self.f, often, from) };
     }
     /// Large sums of results are rounded to the nearest, all the same way, as they were until Dec 23 2026 (`flow_add`): to measure what that did.
     pub fn rounded_to_nearest(&mut self) {

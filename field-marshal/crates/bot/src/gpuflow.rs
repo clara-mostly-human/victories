@@ -114,8 +114,6 @@ pub struct Ways {
     pub cores_spare: rank::Leaves,
     /// so many lines at most from one turn to the next, those in the wait for the next tick too; 0: as many as the time allows
     pub most: u32,
-    /// `Flow::usually`
-    pub usual: (f32, u32),
     /// `Flow::weighing`
     pub weigh: u32,
     /// today's search alone, without waves: so many whole trees side by side (`victris_gpusearch::many`), from the first search on like `nodes`, and all of the settings
@@ -182,7 +180,6 @@ impl Tree {
             f.joining(ways.join);
             f.pulling(ways.pull * pull);
             f.weighing(ways.weigh);
-            f.usually(ways.usual.0, ways.usual.1);
         }
         !self.lost() || any!(self, t => t.recover())
     }
