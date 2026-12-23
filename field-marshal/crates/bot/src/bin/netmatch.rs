@@ -94,7 +94,9 @@ fn main() {
     let (map, out) = (&a[0], std::path::PathBuf::from(&a[3]));
     let (first, pairs, ms): (i64, i64, u64) = (a[4].parse().unwrap(), a[5].parse().unwrap(), a[6].parse().unwrap());
     let e = Engine::shipped(map);
-    marshal::gpuflow::STORES.store(2, std::sync::atomic::Ordering::Relaxed);
+    // (a tree for each fighter that plays with a folder: two folders need one each, which halves the memory)
+    let trees = if a[1].split_once(':').unwrap().1 == a[2].split_once(':').unwrap().1 { 2 } else { 1 };
+    marshal::gpuflow::STORES.store(trees, std::sync::atomic::Ordering::Relaxed);
     for side in [&a[1], &a[2]] {
         let b = book(side, ms, 0);
         marshal::gpu::wait(&b.tree_pv_gpu_dir);
