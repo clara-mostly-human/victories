@@ -104,6 +104,12 @@ pub struct How {
     pub further: u32,
     /// hp a turn may give up and still be searched
     pub margin: f64,
+    /// with the opponent out of sight: how closely is found out what a turn gives up (0: by margins). By margins one that gives up
+    /// one and a half may stand, as the best turn is known only to give up less than one.
+    pub fine: f64,
+    /// the same, with `twice`: over this many ticks the costs count by themselves, not only when a tick less says so too (0: never).
+    /// Over three they are often gone a tick later, over four seldom, and the fifth is not always reached in time.
+    pub alone: u32,
     /// lines a position inside the tree needs to be asked about
     pub least: u32,
     /// after each pair of turns the root is left with, the ticks up to `ticks` are played as they
@@ -135,6 +141,12 @@ pub struct How {
     pub end: Instant,
 }
 
+impl How {
+    fn step(&self) -> f64 {
+        if self.fine > 0.0 { self.fine.min(self.margin) } else { self.margin }
+    }
+}
+
 /// Starts the solver on `s`, seen by fighter `me`, on threads of its own. They end by themselves
 /// when the time is up; nobody waits for them.
 pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net: &'static PvNet, cfg: PvConfig, how: How) -> Beside {
@@ -159,22 +171,52 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
 }
 
 /// The same for the positions the board may be in while the opponent is out of sight, likeliest first, each with its likelihood and
-/// a search of its own that may begin later. One thread goes round them: all are solved for a tick more before any goes on.
+/// a search of its own that may begin later. A thread goes round them: all are solved for a tick more before any goes on. With more
+/// (`How::threads`) the first has the likeliest to itself and the others share the rest.
 /// A turn of ours is refused on all of them alike: when what it gives up on each, by the likelihoods, comes to `How::margin` more
 /// than for the best turn. (It may be sure to lose on one position and right on the others.) Until each is solved for `LEAST`
 /// ticks nothing is said.
 pub fn start_round(e: &Engine, at: &[(State, f32)], me: usize, how: How) -> Vec<Beside> {
     let e = solver::lasting(e);
     let shared: Vec<Arc<Shared>> = at.iter().map(|_| Arc::new(Shared { guide: Arc::new(Guide::new(u32::MAX, 0, None)), view: None, waiting: Default::default(), said: Default::default() })).collect();
-    let (sh, at) = (shared.clone(), at.to_vec());
-    std::thread::spawn(move || round(e, &at, me, &how, &sh));
+    let all = Arc::new(Mutex::new(Round { ours: Vec::new(), found: at.iter().map(|_| None).collect() }));
+    let threads = how.threads.clamp(1, at.len().max(1));
+    for n in 0..threads {
+        let of = move |i: &usize| threads == 1 || (*i == 0) == (n == 0) && (n == 0 || (i - 1) % (threads - 1) == n - 1);
+        let (sh, at, how, all) = (shared.clone(), at.to_vec(), how.clone(), all.clone());
+        std::thread::spawn(move || round(e, &at, me, &how, &sh, &(0..at.len()).filter(of).collect::<Vec<_>>(), &all));
+    }
     shared.into_iter().map(|shared| Beside { guide: shared.guide.clone(), shared }).collect()
+}
+
+/// What the threads of `start_round` know together.
+struct Round {
+    /// our turns in all the searches, in the order they came up
+    ours: Vec<RawTurn>,
+    /// by position: what each of these turns gives up there, once it was asked about
+    found: Vec<Option<Costs>>,
+}
+
+/// The last word on one of the positions.
+#[derive(Clone, Default)]
+struct Costs {
+    /// its likelihood, all together 1
+    odds: f64,
+    depth: u32,
+    worth: f64,
+    /// the lists of its search that were asked about, ours first; whether it has begun
+    lists: [Vec<RawTurn>; 2],
+    begun: bool,
+    judged: [Judged; 2],
+    cost: Vec<[f64; 2]>,
+    less: Vec<[f64; 2]>,
 }
 
 /// One of the positions of `start_round`.
 struct Place {
     live: Live,
-    /// its likelihood, all together 1
+    /// which of them
+    i: usize,
     odds: f64,
     depth: u32,
     worths: Vec<f64>,
@@ -198,42 +240,43 @@ struct Place {
 /// The steps by which it is found out how much a refused turn gives up, in margins.
 const STEPS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 
-fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>]) {
-    let all: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
-    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false).save_to(&how.saver), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
-    let mut places: Vec<Place> = at.iter().map(new).collect();
-    // our turns in all the searches, in the order they came up
-    let mut ours: Vec<RawTurn> = Vec::new();
+fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>], mine: &[usize], all: &Mutex<Round>) {
+    let sum: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
+    let new = |i: &usize| Place { live: Live::new(e, &at[*i].0, me, left(how), None, false).save_to(&how.saver), i: *i, odds: at[*i].1 as f64 / sum, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
+    let mut places: Vec<Place> = mine.iter().map(new).collect();
     while left(how) > 0.001 {
-        for (p, sh) in places.iter_mut().zip(sh) {
-            if let Some((n, l)) = sh.guide.root(p.seen) {
-                (p.seen, p.lists) = (n, ours_first(l, me));
-                p.lists[0].iter().for_each(|t| if !ours.contains(t) { ours.push(*t) });
+        // our turns in all the searches so far
+        let ours = {
+            let mut all = held(all);
+            for p in places.iter_mut() {
+                if let Some((n, l)) = sh[p.i].guide.root(p.seen) {
+                    (p.seen, p.lists) = (n, ours_first(l, me));
+                    p.lists[0].iter().for_each(|t| if !all.ours.contains(t) { all.ours.push(*t) });
+                }
             }
-        }
+            all.ours.clone()
+        };
         // first what is solved but was not asked about every turn, the likeliest before the others
         let due = |p: &Place| !ours.is_empty() && p.depth >= LEAST && p.asked != (ours.len(), p.lists[1].len(), p.depth);
-        if let Some(i) = places.iter().position(due) {
-            let p = &mut places[i];
+        if let Some(p) = places.iter_mut().find(|p| due(p)) {
             let asked = (ours.len(), p.lists[1].len(), p.depth);
             if p.judge(&ours, how).is_none() {
                 break;
             }
             p.asked = asked;
+            let mut all = held(all);
             if let Some(j) = &p.judged {
                 // (turns only the solver knows are looked at on every position)
-                j[0].more.iter().for_each(|t| if !ours.contains(t) { ours.push(*t) });
+                j[0].more.iter().for_each(|t| if !all.ours.contains(t) { all.ours.push(*t) });
             }
-            if !places.iter().any(|p| p.judged.is_none()) {
-                say_round(&places, &ours, how, me, sh);
-            }
+            all.found[p.i] = p.found();
+            say_round(&all, how, me, sh);
             continue;
         }
-        let Some(i) = (0..places.len()).filter(|i| !places[*i].over).min_by_key(|i| places[*i].depth) else {
+        let Some(p) = places.iter_mut().filter(|p| !p.over).min_by_key(|p| p.depth) else {
             std::thread::sleep(Duration::from_micros(50));
             continue;
         };
-        let p = &mut places[i];
         p.live.go_on(left(how));
         let Some(v) = p.live.worth(p.depth + 1) else { break };
         p.depth += 1;
@@ -249,7 +292,7 @@ impl Place {
         let (d, v) = (self.depth, self.worths[self.depth as usize - 1]);
         // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
         let anew = (how.twice && self.judged.is_some()).then(|| again(&self.kept));
-        let mut j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, [&[]; 2], how.ahead, anew.as_ref().or(self.judged.as_ref()))?;
+        let mut j = self.live.judge(d, v, [ours, &self.lists[1]], how.step(), [&[]; 2], how.ahead, anew.as_ref().or(self.judged.as_ref()))?;
         let cost = costs(&mut self.live, d, v, &j[0], ours, how)?;
         if how.twice {
             if self.judged.is_none() {
@@ -269,7 +312,7 @@ impl Place {
         let known = self.less.len();
         if how.twice && d > LEAST && known < ours.len() {
             let (l, new) = (self.worths[d as usize - 2], &ours[known..]);
-            let less = self.live.judge(d - 1, l, [new, &[]], how.margin, [&[]; 2], how.ahead, Some(&again(&self.kept)));
+            let less = self.live.judge(d - 1, l, [new, &[]], how.step(), [&[]; 2], how.ahead, Some(&again(&self.kept)));
             if let Some(less) = less.and_then(|j| costs(&mut self.live, d - 1, l, &j[0], new, how)) {
                 self.less.extend(less);
             }
@@ -278,12 +321,19 @@ impl Place {
         Some(())
     }
 
+    fn found(&self) -> Option<Costs> {
+        let judged = self.judged.clone()?;
+        Some(Costs { odds: self.odds, depth: self.depth, worth: self.worths[self.depth as usize - 1], lists: self.lists.clone(), begun: self.seen > 0, judged, cost: self.cost.clone(), less: self.less.clone() })
+    }
+}
+
+impl Costs {
     /// What turn `i` gives up here, at least (`k` 0) or at most. (One that came up since the last question is not known.)
-    fn gives(&self, i: usize, k: usize, twice: bool) -> f64 {
+    fn gives(&self, i: usize, k: usize, how: &How) -> f64 {
         let none = [0.0, 100.0];
         let now = self.cost.get(i).unwrap_or(&none)[k];
         // (over two numbers of ticks the lesser counts, and nothing where only one was asked about)
-        if twice { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
+        if how.twice && self.depth != how.alone { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
     }
 }
 
@@ -292,27 +342,29 @@ fn costs(live: &mut Live, d: u32, v: f64, j: &Judged, turns: &[RawTurn], how: &H
     // (one that stands only as an answer to a turn of theirs costs more than the margin too)
     let out: Vec<usize> = (0..turns.len()).filter(|i| !j.open[*i] || j.answers.contains(&turns[*i])).collect();
     let ruled: Vec<RawTurn> = out.iter().map(|i| turns[*i]).collect();
-    let low = live.at_least(d, v, &ruled, &STEPS.map(|s| s * how.margin), how.ahead)?;
+    let low = live.at_least(d, v, &ruled, &STEPS.map(|s| s * how.step()), how.ahead)?;
     let best = live.best(d)?;
-    let mut cost: Vec<[f64; 2]> = turns.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
+    let mut cost: Vec<[f64; 2]> = turns.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.step()] }).collect();
     // (what one leaves more is taken off what it gives up, place by place)
     let less = spared(live, d, 0, &ruled, how.ends);
     for (n, (i, low)) in out.into_iter().zip(low).enumerate() {
         let less = less.get(n).copied().unwrap_or(0.0);
-        let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
+        let next = STEPS.iter().map(|s| s * how.step()).find(|s| *s > low).unwrap_or(100.0);
         cost[i] = [low, next].map(|c| (c - less).max(0.0));
     }
     Some(cost)
 }
 
-/// Tells each search which turns stand.
-fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc<Shared>]) {
-    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.gives(i, k, how.twice)).sum::<f64>();
+/// Tells each search which turns stand, once every position was asked about.
+fn say_round(all: &Round, how: &How, me: usize, sh: &[Arc<Shared>]) {
+    let Some(places) = all.found.iter().map(|f| f.as_ref()).collect::<Option<Vec<&Costs>>>() else { return };
+    let ours = &all.ours;
+    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.gives(i, k, how)).sum::<f64>();
     let best = (0..ours.len()).map(|i| sum(i, 1)).fold(f64::MAX, f64::min);
     let stands: Vec<bool> = (0..ours.len()).map(|i| sum(i, 0) < best + how.margin - 1e-6).collect();
     let ok = |t: &RawTurn| ours.iter().position(|q| q == t).is_none_or(|i| stands[i]);
-    for (p, sh) in places.iter().zip(sh) {
-        let Some(j) = p.judged.as_ref().filter(|_| p.seen > 0) else { continue };
+    for (p, sh) in places.iter().zip(sh).filter(|(p, _)| p.begun) {
+        let j = &p.judged;
         // (the search on this position has to know of the answers to turns of theirs, played or not)
         let look = |t: &RawTurn| ok(t) || j[0].answers.contains(t);
         let us = Keep::Open(p.lists[0].iter().map(look).collect(), j[0].more.iter().filter(|t| look(t)).copied().collect());
@@ -320,7 +372,7 @@ fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc
         let left = [p.lists[0].iter().filter(|t| ok(t)).count(), j[1].open.iter().filter(|o| **o).count() + j[1].more.len()];
         sh.guide.tell(Told { node: 0, ticks: p.depth, keep: if me == 0 { [us, them] } else { [them, us] }, further: Vec::new() });
         held(&sh.said).only = j[0].answers.iter().filter(|t| !ok(t)).copied().collect();
-        held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worths[p.depth as usize - 1], at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
+        held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worth, at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
     }
 }
 

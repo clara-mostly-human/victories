@@ -610,6 +610,10 @@ pub struct Playbook {
     /// `store_guide_hidden`: on how many of the likely tiles the solver weighs our turns (0: on those the search goes to,
     /// `tree_pv_fog_guesses`). On the ones past the search's it finds the opponent's answers by itself.
     pub store_guide_tiles: u32,
+    /// `guide::How::fine` in hp
+    pub store_guide_fine: f64,
+    /// `guide::How::alone`
+    pub store_guide_alone: u32,
     /// where the solver's answers of a move and the positions the search spent most lines on are
     /// written, a line each ("": nowhere; `gather`)
     pub store_found: String,
@@ -914,6 +918,8 @@ impl Default for Playbook {
             store_worked_gb: 5.0,
             store_bits: 0,
             store_guide_tiles: 0,
+            store_guide_fine: 0.0,
+            store_guide_alone: 0,
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
@@ -1138,7 +1144,7 @@ impl Playbook {
         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
             p.store_check_ticks = x.min(7) as u32;
         }
-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits), ("store_guide_tiles", &mut p.store_guide_tiles)] {
+        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits), ("store_guide_tiles", &mut p.store_guide_tiles), ("store_guide_alone", &mut p.store_guide_alone)] {
             if let Some(x) = v.get(name).and_then(Value::as_u64) {
                 *to = x as u32;
             }
@@ -1150,6 +1156,9 @@ impl Playbook {
             if let Some(x) = v.get(name).and_then(Value::as_bool) {
                 *to = x;
             }
+        }
+        if let Some(x) = v.get("store_guide_fine").and_then(Value::as_f64) {
+            p.store_guide_fine = x.max(0.0);
         }
         if let Some(x) = v.get("store_guide_end").and_then(Value::as_f64) {
             p.store_guide_end = x.max(0.0);
@@ -4035,7 +4044,7 @@ pub fn solver_as(pb: &Playbook, started: Instant, end: Instant) -> crate::guide:
 
 /// How the playbook wants the solver beside a search (`store_guide`).
 fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, saver: Option<crate::worked::Saver>, started: Instant, end: Instant) -> crate::guide::How {
-    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
+    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, fine: pb.store_guide_fine, alone: pb.store_guide_alone, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
 }
 
 /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
