@@ -120,10 +120,10 @@ fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool, held: bool) {
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
         let cfg = PvConfig { lead_at: [256, 100][g], corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], ..PvConfig::default() };
-        // some moves ruled out at the root for one fighter, or a price on some of them for both (0.06: some 6 hp)
+        // some moves ruled out at the root for one fighter, or a price on some of them and on attacks for both (0.06: some 6 hp)
         let cfg = match (held, g) {
             (true, 0) => PvConfig { root_gos: [0, 0b1_0010_1001_0110_1001], ..cfg },
-            (true, _) => PvConfig { root_price: [0, 1].map(|x| std::array::from_fn(|go| if go % 3 == x { 0.06 } else { 0.0 })), ..cfg },
+            (true, _) => PvConfig { root_price: [0, 1].map(|x| std::array::from_fn(|go| if go % 3 == x { 0.06 } else { 0.0 })), root_with: [[[-0.04; 17]; 4], [[0.03; 17]; 4]], ..cfg },
             _ => cfg,
         };
         for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
