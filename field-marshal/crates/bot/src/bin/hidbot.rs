@@ -7,7 +7,7 @@
 //! it. Songbird's turns are the recorded ones: it does not see us, so nothing we do changes them. That holds until either pair,
 //! the real one or the one played on, sees each other: from then on only shots fired before it count, for five more ticks.
 //! A line for each: game, tick, turns since last seen, book, hp lost to such shots, how many hit, how many were fired, turns
-//! played, the first move, the pads we took, the ticks since each of the first shots hit.
+//! played, the first move, the pads we took, the ticks since each of the first shots hit, the hp the pads gave us.
 
 use marshal::policy::{decide, pv_forget, watch, Playbook};
 use marshal::tracker::Tracker;
@@ -67,7 +67,7 @@ fn play(r: &Replay, i: usize, mut n: Now, at: usize, open: usize, turns: usize, 
     pv_forget();
     let gun = r.engine.rules.attacks.iter().position(|a| a.name == "ranged").unwrap() as u8;
     let (mut shots, mut over, mut first, mut landed) = (Vec::new(), None, String::new(), Vec::new());
-    let (mut hp, mut hits, mut played, mut pads) = (0, 0, 0, [0, 0]);
+    let (mut hp, mut hits, mut played, mut pads, mut healed) = (0, 0, 0, [0, 0], 0);
     for k in n.s.tick as usize.. {
         if n.s.result.is_some() || over.is_some_and(|o| k >= o + TAIL) {
             break;
@@ -86,6 +86,7 @@ fn play(r: &Replay, i: usize, mut n: Now, at: usize, open: usize, turns: usize, 
         if k == at {
             first = go_name(go_of(&ours)).replace(' ', "_");
         }
+        let before = n.s.fighters[i].hp;
         n.step(r, i, &both);
         let ended = |id: u32| n.events.iter().any(|x| matches!(x, Event::ProjectileEnd { projectile, reason: "hit", .. } if *projectile == id));
         if shots.iter().any(|(id, _)| ended(*id)) {
@@ -97,12 +98,15 @@ fn play(r: &Replay, i: usize, mut n: Now, at: usize, open: usize, turns: usize, 
         for x in n.events.iter().filter(|_| k >= at && over.is_none()) {
             match x {
                 Event::ProjectileSpawn { projectile, owner, .. } if *owner as usize == 2 - i => shots.push((*projectile, k)),
-                Event::Pickup { fighter, kind, .. } if *fighter as usize == i + 1 => pads[(kind.name() == "power") as usize] += 1,
+                Event::Pickup { fighter, kind, .. } if *fighter as usize == i + 1 => {
+                    pads[(kind.name() == "power") as usize] += 1;
+                    healed += (n.s.fighters[i].hp - before).max(0) as i32;
+                }
                 _ => {}
             }
         }
     }
-    format!("{hp}\t{hits}\t{}\t{played}\t{first}\t{}\t{}\t{landed:?}", shots.len(), pads[0], pads[1])
+    format!("{hp}\t{hits}\t{}\t{played}\t{first}\t{}\t{}\t{landed:?}\t{healed}", shots.len(), pads[0], pads[1])
 }
 
 fn main() {

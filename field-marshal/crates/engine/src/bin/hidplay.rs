@@ -119,7 +119,7 @@ fn main() {
                         let b = t.m.place(t.m.tile_at(x.fighters[1 - i].pos));
                         // the tiles with half a percent and up: chance and best shot
                         let list: Vec<String> = all.iter().enumerate().filter(|x| x.1 .0 > 0.002 || x.0 == b).map(|(k, x)| format!("{}{:.4}:{:.4}", if k == b { "*" } else { "" }, x.0, x.1)).collect();
-                        println!("F\t{}\t{}\t{}\t{:.3}\t{}", ready as u8, shot.is_some() as u8, since, shot.map_or(-1.0, |f| u.made_of(f.0, f.1).2), list.join(" "));
+                        println!("F\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}", ready as u8, shot.is_some() as u8, since, shot.map_or(-1.0, |f| u.made_of(f.0, f.1).2), list.join(" "), go_of(&turn.turns[1 - i]), o.cd_move, o.cd_dash);
                     }
                     if hidden && (since - 1) % every == 0 {
                         let first = u.risk_hp();

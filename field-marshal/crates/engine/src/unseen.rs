@@ -123,6 +123,20 @@ fn gun_of(e: &Engine) -> (i32, i32) {
     e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Projectile { bounces, .. } => Some((a.cooldown, bounces)), _ => None }).unwrap()
 }
 
+/// How often they fire from out of sight when they can, by the waits after their move, for a fighter that fires as often as
+/// `fires` on the whole. Songbird, 120 games: 84% of its turns with a step and 86% of those with a dash, 34% when it stands with
+/// its dash ready and 53% with its dash waiting, none in the turn after a dash; 60% of all.
+fn share(fires: f32, after: &Wait, dash: i32) -> f32 {
+    let more = match after {
+        w if w.held > 0 || w.step > 0 => 1.25,
+        w if w.dash == dash - 2 => return 0.0,
+        w if w.dash > 0 => -0.3,
+        _ => -1.05,
+    };
+    let odds = fires / (1.0 - fires) * f32::exp(more);
+    odds / (1.0 + odds)
+}
+
 /// A turn on, in which it is fired as often as `fires` if it is ready: how likely it is ready then, in one tick, in two ...
 fn loaded(now: &[f32], fires: f32) -> Vec<f32> {
     let mut then = [&now[1..], &[now[0] * fires]].concat();
@@ -654,11 +668,11 @@ impl<'a> Unseen<'a> {
         self.then();
         let (next, sums) = std::mem::take(&mut self.then).into_inner().unwrap();
         let mut flying = std::mem::take(&mut self.flying);
-        self.fire(&next, &sums, 0, self.fires * self.loads[0], |aim, chance| flying.push(Shot { aim: aim as u32, flown: 0, chance }));
+        let on = self.fire(&next, &sums, 0, self.loads[0], |aim, chance| flying.push(Shot { aim: aim as u32, flown: 0, chance }));
         flying.iter_mut().for_each(|s| s.flown += 1);
         flying.retain(|s| (s.flown as usize) < FLIGHT);
         self.flying = flying;
-        self.loads = loaded(&self.loads, self.fires);
+        self.loads = loaded(&self.loads, on);
     }
 
     /// What would be in our sight by now, or would have hit us, was not fired. `at`: where we are.
@@ -687,12 +701,12 @@ impl<'a> Unseen<'a> {
     }
 
     /// The shots they fire in this turn from now, how likely each is, times `by`.
-    fn fire(&self, next: &Next, sums: &Sums, turn: usize, by: f32, mut shot: impl FnMut(usize, f32)) {
+    fn fire(&self, next: &Next, sums: &Sums, turn: usize, ready: f32, mut shot: impl FnMut(usize, f32)) -> f32 {
         let t = self.t;
         let one = t.aims.sets.len() * t.n;
         let mut keen = Vec::new();
-        let there = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum::<f32>());
-        for (b, p) in there.enumerate().filter(|x| x.1 > LEAST) {
+        let from = self.from(&next[0][turn].0);
+        for (b, p) in from.iter().enumerate().filter(|x| *x.1 > LEAST) {
             let aims = t.aims.of(b);
             keen.clear();
             keen.extend(aims.clone().map(|a| t.aims.meets(a, &sums[turn * one..])));
@@ -700,9 +714,16 @@ impl<'a> Unseen<'a> {
             keen.iter_mut().for_each(|c| *c = (KEEN * *c / best).exp());
             let all: f32 = keen.iter().sum();
             for (a, k) in aims.clone().zip(&keen) {
-                shot(a, p * by * ((1.0 - ANY) * k / all + ANY / keen.len() as f32));
+                shot(a, p * ready * ((1.0 - ANY) * k / all + ANY / keen.len() as f32));
             }
         }
+        from.iter().sum()
+    }
+
+    /// By tile, how likely they fire from there with a loaded gun, where `then` says where they are after their move.
+    fn from(&self, then: &[f32]) -> Vec<f32> {
+        let shares: Vec<f32> = self.t.m.waits.iter().map(|x| share(self.fires, x, self.t.e.rules.dash_cooldown)).collect();
+        then.chunks(self.t.w).map(|r| r.iter().zip(&shares).map(|x| x.0 * x.1).sum()).collect()
     }
 
     /// By our place and wait after each of the next ticks: how many of their shots from out of sight hit there on average, those
@@ -717,11 +738,11 @@ impl<'a> Unseen<'a> {
         }
         let mut loads = self.loads.clone();
         for turn in 0..TURNS {
-            self.fire(next, sums, turn, self.fires * loads[0], |aim, p| {
+            let on = self.fire(next, sums, turn, loads[0], |aim, p| {
                 t.aims.hits(aim).iter().for_each(|h| if let Some(x) = hits.get_mut(turn * one + *h as usize) { *x += p });
             });
             // (a second shot comes too late to matter here)
-            loads = loaded(&loads, self.fires);
+            loads = loaded(&loads, on);
         }
         hits.chunks(one).map(|hits| {
             let mut out = vec![0.0f32; t.n * t.w];
@@ -818,23 +839,26 @@ impl<'a> Unseen<'a> {
         })
     }
 
-    /// By tile (its place), how likely they are on it after this turn with a gun to fire, and how likely their best shot from
-    /// there meets us.
+    /// By tile (its place), how likely it is the one they fire from if they do in this turn, and how likely their best shot from there
+    /// meets us.
     pub fn best_from(&self) -> Vec<(f32, f32)> {
         let (t, next) = (self.t, self.next());
         let sums = t.sums(&next[1][..FLIGHT]);
-        next[0][0].0.chunks(t.w).enumerate().map(|(b, r)| {
-            let p = r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum::<f32>();
+        let from = self.from(&next[0][0].0);
+        let all = from.iter().sum::<f32>().max(1e-9);
+        from.iter().enumerate().map(|(b, p)| {
+            let p = p / all;
             (p, if p > 1e-6 { t.aims.of(b).map(|a| t.aims.meets(a, &sums)).fold(0.0, f32::max) } else { 0.0 })
         }).collect()
     }
 
-    /// What we made of a shot they fire in this turn: how likely they are on that tile after their move, how likely their gun is
+    /// What we made of a shot they fire in this turn: how likely they fire from that tile if they do, how likely their gun is
     /// ready, and how much the shot meets of what their best one from there would.
     pub fn made_of(&self, from: P, dir: P) -> (f32, f32, f32) {
         let (t, next) = (self.t, self.next());
         let b = t.m.place(t.m.tile_at(from));
-        let there = next[0][0].0[b * t.w..][..t.w].iter().sum::<f32>();
+        let all = self.from(&next[0][0].0);
+        let there = all[b] / all.iter().sum::<f32>().max(1e-9);
         let best = t.all_aims(b, &next[1]).iter().map(|a| a.1).fold(1e-6, f32::max);
         (there, self.loads[0], t.meets(&t.aim(from, dir), &next[1]) / best)
     }
