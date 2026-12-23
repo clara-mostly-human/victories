@@ -123,6 +123,35 @@ pub struct Tables<'a> {
     pub outlook: Vec<Outlook>,
     dodge: Dodge<'a>,
     seen_from: Vec<Board>,
+    /// by tick, from the first on at which a fighter can be late: what the zone takes at the least from one that stands on a tile with a wait after its turn on
+    /// that tick, on it and on all the ticks after it, in hp (`zone_costs`)
+    zone: (i32, Vec<Vec<u8>>),
+}
+
+/// `Tables::zone`, worked out from the last tick back. (That the hp it takes grows with the ticks in a row outside is left out.)
+fn zone_costs(e: &Engine, m: &MoveMap, to: &[Vec<u16>], next: &[[usize; 3]]) -> (i32, Vec<Vec<u8>>) {
+    let (n, w, full) = (m.tiles.len(), next.len(), zone_radius_at(&e.rules, &e.map, 0));
+    let far: Vec<i32> = m.tiles.iter().map(|t| chebyshev(m.tile(*t), e.map.center)).collect();
+    let mut by_tick: Vec<Vec<u8>> = vec![vec![0; n * w]];
+    for tick in (0..e.rules.max_ticks).rev() {
+        // (the zone of a tick is the one that the tick before left)
+        let radius = zone_radius_at(&e.rules, &e.map, tick - 1);
+        let then = by_tick.last().unwrap();
+        let now: Vec<u8> = (0..n).flat_map(|a| {
+            let lost = if far[a] > radius { e.rules.zone.damage_base as u8 } else { 0 };
+            next.iter().map(move |x| {
+                let of = |kind: usize, moves: std::ops::Range<usize>| if x[kind] == usize::MAX { u8::MAX } else { moves.map(|g| then[to[g][a] as usize * w + x[kind]]).min().unwrap() };
+                lost.saturating_add(of(0, 0..1).min(of(1, 1..9)).min(of(2, 9..GOS)))
+            }).collect::<Vec<_>>()
+        }).collect();
+        if radius == full && now.iter().all(|x| *x == 0) {
+            by_tick.reverse();
+            return (tick + 1, by_tick);
+        }
+        by_tick.push(now);
+    }
+    by_tick.reverse();
+    (0, by_tick)
 }
 
 /// The wait of the gun, and how often its shots turn.
@@ -185,7 +214,14 @@ impl<'a> Tables<'a> {
             std::array::from_fn(|k| f[k].map_or(NOWHERE, |p| p as u16))
         }).collect();
         let outlook = (0..n).map(|a| Outlook::new(e, facts, a)).collect();
-        Tables { e, m, facts, n, w, weights, habit, comes, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen }
+        let zone = zone_costs(e, m, &to, &next);
+        Tables { e, m, facts, n, w, weights, habit, comes, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen, zone }
+    }
+
+    /// What the zone takes at the least from a fighter that stands at this place with this wait after its turn on `tick`, on that tick and all after it.
+    pub fn zone_from(&self, tick: i32, at: usize, wait: usize) -> f32 {
+        let (first, by_tick) = &self.zone;
+        by_tick.get((tick - first).max(0) as usize).map_or(0.0, |z| z[at * self.w + wait] as f32)
     }
 
     /// How big it is.

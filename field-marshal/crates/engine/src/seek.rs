@@ -238,7 +238,7 @@ impl Unseen<'_> {
         }))
     }
 
-    /// By our move, what the best round of the pads is worth to us from there, and what the closing zone costs us if we go inwards from there on, in hp.
+    /// By our move, what the best round of the pads is worth to us from there, and what the closing zone takes from us at the least from there on, in hp.
     /// None: we can't make it.
     pub fn pads_and_zone(&self) -> Option<[Option<[f32; 2]>; GOS]> {
         let (t, me) = (self.t, self.nearly()?);
@@ -255,12 +255,7 @@ impl Unseen<'_> {
                 let k = (1 + t.facts.turns_to(then, m.tile(m.tiles[*a]))).max(*full);
                 if open(*a, k) { hp * fades[k] + self.round(&pads, 1 << p, p, k, &fades, &open) } else { 0.0 }
             });
-            // (a step inwards every second tick)
-            let to = far(m.place(then.0));
-            let z = &e.rules.zone;
-            let ticks = (1..24).filter(|k| to - k / 2 > zone_radius_at(&e.rules, &e.map, self.tick + k)).count() as i32;
-            let outside: i32 = (0..ticks).map(|k| z.damage_base + z.damage_step * (k / z.damage_step_ticks)).sum();
-            Some([round.fold(0.0, f32::max), outside as f32])
+            Some([round.fold(0.0, f32::max), t.zone_from(self.tick, m.place(then.0), then.1)])
         }))
     }
 
@@ -293,6 +288,47 @@ mod tests {
     }
 
     /// A full power pad a step away comes first, a health pad further off after it.
+    #[test]
+    fn the_zone_takes_what_it_says() {
+        use crate::unseen::Tables;
+        use crate::Engine;
+        for map in ["columns-21", "pillars-21"] {
+            let e = Engine::shipped(map);
+            let facts = crate::movemap::facts::Facts::of_feet(&e);
+            let t = Tables::new(&e, &facts, vec![0.0; crate::habits::WEIGHTS]);
+            let m = t.m;
+            let mut late = 0;
+            for (k, tile) in m.tiles.iter().enumerate().step_by(7) {
+                let start = [255, 262, 316, 377, 438, 497, 499, 500][k / 7 % 8];
+                let mut s = e.new_match(1);
+                (s.tick, s.zone_radius) = (start, zone_radius_at(&e.rules, &e.map, start - 1));
+                s.fighters[0].pos = m.tile(*tile);
+                (s.fighters[1].pos, s.fighters[1].hp) = (m.tile(m.tiles[(k + m.tiles.len() / 2) % m.tiles.len()]), 5000);
+                // (the other far out of the way)
+                if chebyshev(s.fighters[0].pos, s.fighters[1].pos) < 6 {
+                    continue;
+                }
+                let (mut at, mut wait, mut said, mut lost) = (*tile, m.waits.iter().position(|w| (w.step, w.dash, w.held) == (0, 0, 0)).unwrap(), None, 0);
+                while s.tick < start + 80 && s.tick < e.rules.max_ticks {
+                    let goes = (0..GOS).filter_map(|g| m.may(at, wait, g).map(|x| (g, m.alone(at, g), x)));
+                    let (g, to, x) = goes.min_by_key(|(_, to, x)| t.zone_from(s.tick, m.place(*to), *x) as i32).unwrap();
+                    said.get_or_insert(t.zone_from(s.tick, m.place(to), x));
+                    let tick = s.tick;
+                    s.fighters.iter_mut().for_each(|f| f.hp = 100);
+                    e.step(&mut s, &[crate::movemap::turn_of(g), Default::default()]);
+                    // (a health pad on the way gives more)
+                    lost += (100 - s.fighters[0].hp).max(0);
+                    assert_eq!((s.tick, s.fighters[0].pos), (tick + 1, m.tile(to)));
+                    (at, wait) = (to, x);
+                }
+                let rest = if s.tick < e.rules.max_ticks { (0..GOS).filter_map(|g| m.may(at, wait, g).map(|x| t.zone_from(s.tick, m.place(m.alone(at, g)), x))).fold(f32::MAX, f32::min) } else { 0.0 };
+                assert_eq!(said.unwrap() - rest, lost as f32, "{map} {:?} at {start}", m.tile(*tile));
+                late += (said.unwrap() > 0.0) as i32;
+            }
+            assert!(late > 5, "{map}: {late}");
+        }
+    }
+
     #[test]
     fn the_pads_one_after_the_other() {
         let e = crate::Engine::shipped("columns-21");
