@@ -6,6 +6,9 @@
 //!   shots from out of sight, frost and the zone, and it is the better one with all else we know of it, that one is played (`closed`). On 120 songbird games our hidden moves left it 35 hp of such setups a game, it takes
 //!   nearly all it sees (22 hp lost for one of 19), and 1.02 hp was really open for each hp said, over all 204,000 moves there were
 //!   (`bin/hidopen`). Changing a move where it is 1 hp less makes that 19 hp, with 5 other moves a game.
+//! - `seen_open`: the same folder, for turns in sight, a switch of its own (`seen_closed`): where the search only wants to step or stand, another step is made if
+//!   it is `SEEN_OPEN` hp less open to these setups and gives nothing up in the exact solver's next 3 turns. On 185 songbird games such a step cost our bots
+//!   3.1 hp in the next 8 turns on pillars (2.4 to 3.7), 1.4 on columns.
 //! - `unseen_price`: every hp a move loses on average to the other's shots from out of sight, over the next ticks, costs it this
 //!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
 //! - `unseen_near`: the moves with at least this share of the lines of the most searched one can be played in its place: the one that
@@ -25,11 +28,11 @@ use crate::policy::Playbook;
 use crate::tracker::Tracker;
 use std::sync::OnceLock;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::movemap::GOS;
+use victris_engine::movemap::{turn_of, GOS};
 use victris_engine::stayout::go_of;
 use victris_engine::geom::{DIR_VEC, P};
 use victris_engine::rules::AttackKind;
-use victris_engine::state::State;
+use victris_engine::state::{FState, State};
 use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::stillworth::Worth;
 use victris_engine::observe::can_see;
@@ -39,6 +42,7 @@ use victris_engine::setupbook::weapons;
 use victris_engine::setuppack::Pack;
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
+use victris_exact::{Ask, Exact};
 
 /// How fighters move out of sight, by map: the weights of `habits::Part::Dark`, from songbird's games (`bin/habits --hidden`).
 const ODDS: [(&str, &[u8]); 2] = [
@@ -73,8 +77,9 @@ fn setups(map: &str) -> Option<&'static OnceLock<Vec<Pack>>> {
 
 /// Reads the files the playbook names that aren't read yet.
 pub fn settle(pb: &Playbook, e: &Engine) {
-    if let Some(slot) = setups(&e.map.name).filter(|_| !pb.unseen_open.is_empty()) {
-        let name = format!("{}/{}", pb.unseen_open, e.map.name.split('-').next().unwrap_or(""));
+    let folder = [&pb.unseen_open, &pb.seen_open].into_iter().find(|f| !f.is_empty());
+    if let (Some(slot), Some(folder)) = (setups(&e.map.name), folder) {
+        let name = format!("{folder}/{}", e.map.name.split('-').next().unwrap_or(""));
         slot.get_or_init(|| ["-12hp.pack", "-5hp.pack"].map(|end| {
             let file = format!("{name}{end}");
             std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).unwrap_or_else(|x| panic!("{file}: {x}"))
@@ -86,7 +91,7 @@ pub fn settle(pb: &Playbook, e: &Engine) {
 
 /// Whether the playbook asks for any of this.
 pub fn on(pb: &Playbook) -> bool {
-    pb.unseen_price > 0.0 || pb.unseen_near > 0.0 || !pb.unseen_open.is_empty()
+    pb.unseen_price > 0.0 || pb.unseen_near > 0.0 || !pb.unseen_open.is_empty() || !pb.seen_open.is_empty()
 }
 
 /// What a match begins with: the picture of both fighters, if the playbook asks for it and the tables are there.
@@ -216,9 +221,14 @@ pub fn ways(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Option<
     d.ways(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), takes)
 }
 
+/// Hp of the best setup that is on for the other on a board. (For checks.)
+pub fn gain_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
+    Some(setups(&e.map.name)?.get()?.iter().filter_map(|p| p.on(s, 1 - me).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain))
+}
+
 /// The same for a board as it is: what the best setup that is on for the other brings it on average. (For checks: `bin/hidbot --opens`.)
 pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
-    let gain = setups(&e.map.name)?.get()?.iter().filter_map(|p| p.on(s, 1 - me).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain);
+    let gain = gain_on(e, s, me)?;
     let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
     Some(gain * if sees { TAKES } else { hidden_takes(s.fighters[me].cd_move) })
 }
@@ -254,6 +264,73 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
         Some((way, SEARCH * found + pads - way))
     }).collect();
     less_open(&worth).map(|k| most[k])
+}
+
+/// So many hp less open are a reason for another step in sight, and what of it comes on average (3.1 hp lost in the next 8 turns for a step 5.7 more open).
+const SEEN_OPEN: f32 = 3.0;
+const SEEN_TAKES: f32 = 0.5;
+/// What a step may give up by the exact solver and still count as free, in hp, the turns it looks ahead and the seconds it may take.
+const FREE: f32 = 0.05;
+const SOLVED: u32 = 3;
+const SECS: f64 = 0.05;
+
+/// The exact solver for the map of `e`.
+fn solver(e: &Engine) -> Option<&'static Exact> {
+    static ALL: [OnceLock<Exact>; ODDS.len()] = [const { OnceLock::new() }; ODDS.len()];
+    ODDS.iter().zip(&ALL).find(|x| x.0 .0 == e.map.name).map(|x| x.1.get_or_init(|| Exact::new(e)))
+}
+
+/// By move on foot, standing first: hp of the best setup the other has on us after it, over all its moves alike. None: we can't move so.
+pub fn seen_opens(t: &Tracker, s: &State) -> Option<[Option<f32>; 9]> {
+    let (e, me, packs) = (&t.engine, t.me, setups(&t.engine.map.name)?.get()?);
+    let m = t.dark.as_ref()?.t.m;
+    let may = |i: usize, g: usize| {
+        let f = &s.fighters[i];
+        g == 0 || f.state == FState::Idle && if g < 9 { f.cd_move == 0 } else { f.cd_dash == 0 } && m.alone(m.tile_at(f.pos), g) != m.tile_at(f.pos)
+    };
+    let theirs: Vec<RawTurn> = (0..GOS).filter(|g| may(1 - me, *g)).map(turn_of).collect();
+    Some(std::array::from_fn(|g| {
+        may(me, g).then(|| {
+            let sum: f32 = theirs.iter().map(|o| {
+                let (mut n, mut both) = (*s, [*o; 2]);
+                both[me] = turn_of(g);
+                e.step(&mut n, &both);
+                packs.iter().filter_map(|p| p.on(&n, 1 - me).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain)
+            }).sum();
+            sum / theirs.len() as f32
+        })
+    }))
+}
+
+/// The turn to play in place of `had` with the other in sight, by its place in `turns` (each with its lines and its result). Only where the search wants no dash and
+/// no attack: for those it leaves itself open on purpose. The other step is `SEEN_OPEN` hp less open, no worse for what is in the air, free by the exact
+/// solver, and by the search's own result it loses less than it saves.
+pub fn seen_closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, u32, f32)], had: &RawTurn) -> Option<usize> {
+    let first = go_of(had);
+    if pb.seen_open.is_empty() || first > 8 || attack_of(had).is_some() || s.result.is_some() {
+        return None;
+    }
+    let open = seen_opens(t, s)?;
+    let less = |g: usize| Some(open[first]? - open[g]?);
+    if !(0..9).any(|g| less(g).is_some_and(|x| x >= SEEN_OPEN)) {
+        return None;
+    }
+    let (air, was) = (in_the_air(t, s), turns.iter().find(|x| x.0 == *had)?.2);
+    let gains = |i: usize| SEEN_TAKES * less(go_of(&turns[i].0)).unwrap_or(0.0) + 100.0 * (turns[i].2 - was);
+    let mut may: Vec<usize> = (0..turns.len()).filter(|i| {
+        let (turn, lines, _) = &turns[*i];
+        let g = go_of(turn);
+        *lines > 0 && g < 9 && attack_of(turn).is_none() && less(g).is_some_and(|x| x >= SEEN_OPEN) && air[g] <= air[first] && gains(*i) > 0.0
+    }).collect();
+    may.sort_by(|a, b| gains(*b).total_cmp(&gains(*a)));
+    let goes: Vec<usize> = std::iter::once(first).chain(may.iter().map(|i| go_of(&turns[*i].0))).collect();
+    if may.is_empty() {
+        return None;
+    }
+    let told = solver(&t.engine)?.ask(s, t.me, &Ask { ticks: SOLVED, goes: &goes, attacks: true, secs: SECS, ..Default::default() })?;
+    let gives = |g: usize| told.attacks[g][0].filter(|r| r.exact).map(|r| r.gives);
+    let had = gives(first)?;
+    may.into_iter().find(|i| gives(go_of(&turns[*i].0)).is_some_and(|x| x <= had + FREE))
 }
 
 /// Of turns with what each leaves open and what it is worth with that: the best one that leaves `OPEN` less than the first, if it is better.

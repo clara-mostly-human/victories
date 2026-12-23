@@ -464,6 +464,9 @@ pub struct Playbook {
     /// (`crate::dark`) A folder with the setups lists (MAP-12hp.pack, MAP-5hp.pack): on turns out of the other's sight a move is changed where another one
     /// leaves the other at least a hp less of these setups. Works alone, whatever the others are. "": off.
     pub unseen_open: String,
+    /// (`crate::dark`) The same folder, for turns in sight: a step of the search's own is changed where another one is `SEEN_OPEN` hp less open to the setups on
+    /// those lists and gives nothing up. A switch of its own. "": off.
+    pub seen_open: String,
     /// (`crate::dark`) With one of the first two: a blind shot at the best aim from this chance of a sure hit on. 0: off.
     pub unseen_fire: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
@@ -842,6 +845,7 @@ impl Default for Playbook {
             unseen_seek: 0.0,
             unseen_still: String::new(),
             unseen_open: String::new(),
+            seen_open: String::new(),
             unseen_fire: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
@@ -1267,6 +1271,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_open").and_then(Value::as_str) {
             p.unseen_open = x.to_string();
+        }
+        if let Some(x) = v.get("seen_open").and_then(Value::as_str) {
+            p.seen_open = x.to_string();
         }
         if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
             p.unseen_seek = x.clamp(0.0, 4.0);
@@ -3939,6 +3946,9 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
         turn = start;
     }
     crate::strategy::trace(t, pb, s, &turn, &root[me]);
+    if let Some(i) = crate::dark::seen_closed(t, pb, s, &root[me], &turn) {
+        (turn, q) = (root[me][i].0, root[me][i].2);
+    }
     if pb.sure_push > 0 {
         if let Some(push) = victris_engine::searcher::sure_push(&t.engine, s, me, &turn, pb.sure_push, pb.sure_push_dash) {
             // (worth what the search made of it, where it looked at it at all)
