@@ -28,3 +28,10 @@ had, by the first move they ask for: what it did instead and what was left 3 to 
 `cooldown_race.py`: what the loser of a 12+ setup had used, and how long before; how often a turn is one by what the other one has cooling.
 `new_lines.py LEAST FILE OUT SPREAD-RESULTS..`: the lines of a finished file that come from the last spreading only, for the checker.
 `cash_in.py`: what playing our own setups right would have been worth in real hp 5 to 30 ticks later.
+
+Frost (a frost hits 6 ticks after the throw, so the 3-tick setups can't hold one). `fr/` is the work folder of these:
+`frost_windows.py`: how often a side can throw at someone whose dash is gone for 7+ ticks, throws and hits; `frost_after.py`: the hp 7 and 15 ticks later.
+`frost_kinds.py MAP LETTER N`: every kind of such a turn in the real games (placement, how the other is held, both steps), most frequent first, one real turn
+of each as solver jobs, 7 ticks, with the frost ready (F) and not (N). `frost_file.py MAP KINDS OUT ANSWERS..` writes the file: F less N is what the frost adds.
+`frost_worth.py`: the same difference by the state of the other's dash. `frost_follow.py`, `frost_follow_read.py`: the turns after a real throw, exact, with
+the frost on the ground: on which turn its worth is given away.
