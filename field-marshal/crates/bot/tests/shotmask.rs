@@ -2,7 +2,7 @@
 //! found by playing every way to go on. `POSITIONS=20000 SEED=7 TICKS=7 cargo test --release --test shotmask -- --nocapture`
 //! for more of them, over 2 to 7 ticks, with the time a position takes.
 
-use marshal::shotmask::{Air, DYING};
+use marshal::shotmask::{costs_with_frost, Air, DYING};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use victris_engine::state::FState;
@@ -117,6 +117,16 @@ fn positions(e: &Engine, dice: &mut Dice, n: usize) -> Vec<State> {
 
 #[test]
 fn the_same_as_the_engine() {
+    check(false);
+}
+
+/// The same laid on an answer without the frost in the air.
+#[test]
+fn the_same_as_the_engine_with_frost() {
+    check(true);
+}
+
+fn check(frost: bool) {
     let opt = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let (n, mut dice) = (opt("POSITIONS", 90), Dice(opt("SEED", 5) as u64 * 0x9E37_79B9 + 1));
     let most = opt("TICKS", 4);
@@ -129,11 +139,17 @@ fn the_same_as_the_engine() {
             // (for the engine the game ends when the other dies, by a shot or frost of `x`: no matter of the mask's)
             let mut s = s;
             s.fighters[1 - x].hp = e.rules.max_hp;
-            let (with, bare) = (without(&s, x), without(&s, 2));
+            let (mut with, mut bare) = (without(&s, x), without(&s, 2));
+            if frost {
+                // (frost of its own takes nothing from it: left out, as its shots are)
+                let theirs: Vec<_> = s.areas().iter().filter(|a| a.owner as usize != x).copied().collect();
+                with.areas[..theirs.len()].copy_from_slice(&theirs);
+                (with.n_areas, bare.n_areas) = (theirs.len() as u8, 0);
+            }
             let t0 = Instant::now();
-            let costs = Air::new(&e, &with, ticks).costs(x);
+            let costs = if frost { costs_with_frost(&e, &with, x, ticks) } else { Air::new(&e, &with, ticks).costs(x) };
             took += t0.elapsed();
-            if with.n_projectiles == 0 {
+            if with.n_projectiles == 0 && (!frost || with.n_areas == 0) {
                 assert_eq!(costs, [0; 17]);
                 continue;
             }

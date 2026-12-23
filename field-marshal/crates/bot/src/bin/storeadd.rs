@@ -165,6 +165,11 @@ fn lines_of(maps: &Maps, bytes: &[u8], file: &str, games: &HashMap<String, PathB
                     (&maps.all[*i].0, *all.get(t).filter(|s| s.tick as usize == t).ok_or("its game has no such tick")?)
                 }
             };
+            // (`grow3 --no-shots 1`: the answer is of the game's position without its shots)
+            let mut s = s;
+            if v.get("no_shots").and_then(Value::as_bool) == Some(true) {
+                s.n_projectiles = 0;
+            }
             let win = &wins[maps.all.iter().position(|(o, _)| std::ptr::eq(o, e)).unwrap()];
             let x = v.get(if joined { "us" } else { "x" }).and_then(Value::as_u64).ok_or("no seat")? as usize;
             let mut put = Vec::new();

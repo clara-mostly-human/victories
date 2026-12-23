@@ -231,7 +231,7 @@ fn load(path: &Path) -> std::io::Result<Open> {
 }
 
 /// The window of an engine's map and rules, made once.
-fn window(e: &Engine) -> &'static Window<'static> {
+pub(crate) fn window(e: &Engine) -> &'static Window<'static> {
     type Kept = (String, String, bool, &'static Window<'static>);
     static ALL: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
     let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());

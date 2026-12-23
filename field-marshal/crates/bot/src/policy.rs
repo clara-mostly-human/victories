@@ -486,6 +486,9 @@ pub struct Playbook {
     /// Play from the store of solved positions (`storeplay`): with the opponent in sight and near,
     /// the stored answer is played; off: none of the `store_*` settings below does anything.
     pub store_play: bool,
+    /// a position with shots in the air that the store does not have is looked up without them, and they are laid on top as a mask:
+    /// the least of what a move gives up there and what the shots cost it is played (`laidon`)
+    pub store_mask: bool,
     /// the store of the fill (read only), and the bot's own, where its live solves go ("": none)
     pub store_path: String,
     pub store_own: String,
@@ -794,6 +797,7 @@ impl Default for Playbook {
             tree_iters: 0,
             engine_023: false,
             store_play: false,
+            store_mask: true,
             store_path: String::new(),
             store_own: String::new(),
             store_misses: String::new(),
@@ -1021,6 +1025,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_play").and_then(Value::as_bool) {
             p.store_play = x;
+        }
+        if let Some(x) = v.get("store_mask").and_then(Value::as_bool) {
+            p.store_mask = x;
         }
         for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_found", &mut p.store_found), ("store_busy", &mut p.store_busy), ("store_searched", &mut p.store_searched), ("store_worked", &mut p.store_worked), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
             if let Some(x) = v.get(name).and_then(Value::as_str) {
@@ -2335,7 +2342,7 @@ fn store_decide(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             liked.extend(acts.iter().filter(|a| a.0 != usual.turn && a.1 * 100 >= all).take(7).map(|a| a.0));
         }
     });
-    let (turn, note) = crate::storeplay::among_equals(&t.engine, &s, t.me, pb, said, &liked);
+    let (turn, note) = crate::storeplay::among_equals(&t.engine, &s, t.me, t.seed, pb, said, &liked);
     Decision { turn, sims: usual.sims.max(sims), score, note }
 }
 

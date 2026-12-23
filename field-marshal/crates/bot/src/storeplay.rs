@@ -21,6 +21,7 @@
 //! With the opponent out of sight there is no position to look up (its tile and timers are part
 //! of the fingerprint): those ticks stay with whatever the playbook does when it sees nobody.
 
+use crate::laidon::{GivesBook, Laid};
 use crate::policy::Playbook;
 use crate::store::Store;
 use std::collections::HashMap;
@@ -702,6 +703,10 @@ pub struct Stats {
     /// the store had it: by depth 0..=7
     pub hit: [AtomicU64; 8],
     pub own_hit: AtomicU64,
+    /// of the hits: the answer is of the position without its shots (or without the frost in the air too), with the shots laid on
+    /// top (`laidon`); and the hp these turns gave up in all, in hundredths
+    pub laid: AtomicU64,
+    pub laid_hp: AtomicU64,
     /// misses solved here, by depth reached (0: not even `store_least` ticks), and their time
     pub solved: [AtomicU64; 8],
     pub solve_us: AtomicU64,
@@ -737,12 +742,13 @@ impl Stats {
         let q = |v: f64| 100.0 * v / asked.max(1.0);
         let by = |l: &[AtomicU64; 8]| (1..8).filter(|d| g(&l[*d]) > 0.0).map(|d| format!("{d} ticks {:.1}%", q(g(&l[d])))).collect::<Vec<_>>().join(", ");
         let n = (solved + failed).max(1.0);
+        let laid = g(&self.laid);
         Some(format!(
             "store play, of {all:.0} ticks it could act on: out of sight {:.1}% (really within reach {:.1}%), too far {:.1}%, nobody can hit anybody {:.1}%, asked the store {:.1}%\n\
-             of the {asked:.0} asked: the store had {:.1}% ({}; {:.0} from its own file), solved live {:.1}% ({}; mean {:.0} ms, worst {:.0} ms), solve not finished {:.1}%, to the network {:.1}%; answers that were a mix {:.1}%\n\
+             of the {asked:.0} asked: the store had {:.1}% ({}; {:.0} from its own file; {:.1}% with the shots laid on top, {:.2} hp given up a turn), solved live {:.1}% ({}; mean {:.0} ms, worst {:.0} ms), solve not finished {:.1}%, to the network {:.1}%; answers that were a mix {:.1}%\n\
              the network's own turn: just as good {:.0}, worse {:.0}, not settled {:.0} | believed position not the true one {:.2}% of {:.0}",
             p(g(&self.hidden)), p(g(&self.hidden_near)), p(g(&self.far)), p(g(&self.quiet)), p(asked),
-            q(hits), by(&self.hit), g(&self.own_hit), q(solved), by(&self.solved), g(&self.solve_us) / n / 1e3, g(&self.solve_worst_us) / 1e3, q(failed), q(net), q(g(&self.mixed)),
+            q(hits), by(&self.hit), g(&self.own_hit), q(laid), g(&self.laid_hp) / 100.0 / laid.max(1.0), q(solved), by(&self.solved), g(&self.solve_us) / n / 1e3, g(&self.solve_worst_us) / 1e3, q(failed), q(net), q(g(&self.mixed)),
             g(&self.same), g(&self.other), g(&self.unsure), 100.0 * g(&self.wrong_belief) / g(&self.asked).max(1.0), g(&self.asked),
         ))
     }
@@ -765,6 +771,31 @@ fn shelf(path: &str) -> Option<&'static RwLock<Store>> {
             None
         }
     })
+}
+
+/// What every move gives up beside the answers of the store at `path`: the file `path`.gives, once there is one.
+fn gives_of(path: &str) -> Option<&'static GivesBook> {
+    static ALL: Mutex<Option<HashMap<String, &'static GivesBook>>> = Mutex::new(None);
+    let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some(b) = all.get(path) {
+        return Some(b);
+    }
+    let file = format!("{path}.gives");
+    if !Path::new(&file).exists() {
+        return None;
+    }
+    let b: &'static GivesBook = Box::leak(Box::new(GivesBook::open(&file).ok()?));
+    all.insert(path.to_string(), b);
+    Some(b)
+}
+
+/// The store's answer without the shots in the air, and these laid on top. `liked`: the search's own turns, most first.
+fn laid(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, liked: &[RawTurn]) -> Option<Laid> {
+    if !pb.store_mask || (s.n_projectiles == 0 && s.n_areas == 0) {
+        return None;
+    }
+    crate::laidon::ask(e, s, me, crate::solvedplay::book(pb)?, gives_of(&pb.store_path), liked, draw(seed, s.tick, me))
 }
 
 pub fn note_miss(path: &str, line: String) {
@@ -815,6 +846,8 @@ pub struct Said {
     pub note: &'static str,
     depth: u32,
     live: Option<solver::Live>,
+    /// an answer without the shots, these laid on top
+    laid: bool,
 }
 
 /// The answer for `s`, the position fighter `me` believes in, with the opponent in sight. None:
@@ -858,8 +891,15 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
             if mix.len() > 1 {
                 add(&st.mixed);
             }
-            return Some(Said { turn, worth: a.worth as f64, note: "store", depth: a.depth as u32, live: None });
+            return Some(Said { turn, worth: a.worth as f64, note: "store", depth: a.depth as u32, live: None, laid: false });
         }
+    }
+    if let Some(l) = laid(e, s, me, seed, pb, &[]) {
+        add(&st.hit[(l.depth as usize).min(7)]);
+        add(&st.laid);
+        st.laid_hp.fetch_add((l.hp * 100.0).max(0.0) as u64, Relaxed);
+        // (the answer's worth is that of the position without the shots: it says nothing of this one)
+        return Some(Said { turn: l.turn, worth: 0.0, note: "store-laid", depth: l.depth, live: None, laid: true });
     }
     let mut said = None;
     let mut line = serde_json::json!({ "map": e.map.name, "seed": seed, "tick": s.tick, "seat": me + 1, "dist": dist, "key": format!("{top:032x}") });
@@ -891,7 +931,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
                 live.go_on(pb.store_solve_ms as f64 / 1e3);
                 if let Some((turn, _)) = live.any_of(g.depth, g.worth - 1e-3, |n| draw(seed ^ (n as i64 + 1) << 32, s.tick, me)) {
                     add(if turn == g.mix[0].0 { &st.same } else { &st.other });
-                    return Some(Said { turn, worth: g.worth, note: "solve-any", depth: g.depth, live: None });
+                    return Some(Said { turn, worth: g.worth, note: "solve-any", depth: g.depth, live: None, laid: false });
                 }
                 add(&st.unsure);
             }
@@ -899,7 +939,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
                 if g.mix.len() > 1 {
                     add(&st.mixed);
                 }
-                said = Some(Said { turn, worth: g.worth, note: "solve", depth: g.depth, live: Some(live) });
+                said = Some(Said { turn, worth: g.worth, note: "solve", depth: g.depth, live: Some(live), laid: false });
             }
         }
     } else if let Some(net) = (pb.store_miss == "net-end").then(|| crate::policy::pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name))).flatten() {
@@ -912,7 +952,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
         if mix.len() > 1 {
             add(&st.mixed);
         }
-        said = drawn(&mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth, note: "net-end", depth: 1, live: None });
+        said = drawn(&mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth, note: "net-end", depth: 1, live: None, laid: false });
     } else if let Some(net) = (pb.store_miss == "net-all").then(|| crate::policy::pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name))).flatten() {
         // every turn of both for `store_depth` ticks, the network judging the ends
         let t0 = std::time::Instant::now();
@@ -927,7 +967,7 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
             if a.mix.len() > 1 {
                 add(&st.mixed);
             }
-            said = drawn(&a.mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth: a.worth, note: "net-all", depth: pb.store_depth, live: None });
+            said = drawn(&a.mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth: a.worth, note: "net-all", depth: pb.store_depth, live: None, laid: false });
         }
     } else {
         add(&st.to_net);
@@ -938,8 +978,13 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
 
 /// `store_ties` net: of the learned search's turns, most looked at first, the first that is for
 /// certain worth as much over the answer's ticks as the answer; else the answer itself.
-pub fn among_equals(e: &Engine, s: &State, me: usize, pb: &Playbook, said: Said, liked: &[RawTurn]) -> (RawTurn, &'static str) {
+pub fn among_equals(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, said: Said, liked: &[RawTurn]) -> (RawTurn, &'static str) {
     let st = &*STATS;
+    if said.laid {
+        let turn = laid(e, s, me, seed, pb, liked).map_or(said.turn, |l| l.turn);
+        if liked.contains(&turn) { &st.same } else { &st.other }.fetch_add(1, Relaxed);
+        return (turn, said.note);
+    }
     let mut live = said.live.unwrap_or_else(|| solver::Live::new(e, s, me, pb.store_solve_ms as f64 / 1e3, shelf(&pb.store_path), false));
     for t in liked {
         match live.holds_turn(*t, said.depth, said.worth - 0.01) {

@@ -55,6 +55,26 @@ pub fn costs(e: &Engine, s: &State, x: usize, ticks: u32) -> [i32; 17] {
     Air::new(e, s, ticks).costs(x)
 }
 
+/// The same with frost in the air counted too, what it takes and how it slows: for an answer solved with neither.
+pub fn costs_with_frost(e: &Engine, s: &State, x: usize, ticks: u32) -> [i32; 17] {
+    let mut bare = *s;
+    (bare.n_projectiles, bare.n_areas) = (0, 0);
+    let (mut air, mut calm) = (Air::empty(e, s, ticks), Air::empty(e, &bare, ticks));
+    air.frost = true;
+    for p in s.projectiles() {
+        air.fire(p, 0);
+    }
+    if air.outside.is_empty() {
+        air.beside();
+    }
+    calm.beside();
+    if air.slow[x].is_empty() && !air.harms.iter().any(|h| h.of == x) {
+        return [0; 17];
+    }
+    let (feet, other) = (Feet::of(s, x), s.fighters[1 - x].pos);
+    Walk::new(&air, x, &feet, other, 0, 0).costs(Some(&Walk::new(&calm, x, &feet, other, 0, 0)))
+}
+
 /// Tiles of the rows around a fighter, a bit each.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(align(64))]
@@ -194,6 +214,8 @@ pub struct Air<'a> {
     outside: Vec<Option<Tiles>>,
     /// health pads: their tile, and from which tick there is something on them
     pads: Vec<(P, i32)>,
+    /// frost is laid on as the shots are, and not taken to be in the answer (`costs_with_frost`)
+    frost: bool,
 }
 
 /// The ways of a fighter that lost the same hp and used the same things up: its tiles by the ticks until
@@ -217,14 +239,18 @@ impl Ways {
 impl<'a> Air<'a> {
     /// `ticks`: how far the answer it is laid on looks ahead (1 to `TICKS`).
     pub fn new(e: &'a Engine, s: &'a State, ticks: u32) -> Air<'a> {
-        assert!((1..=TICKS).contains(&(ticks as usize)) && e.map.w <= 32 && e.map.h <= 32, "shotmask: {ticks} ticks on {}", e.map.name);
-        let ticks = ticks as usize;
-        let speed = s.projectiles().first().map_or(0, |p| p.speed);
-        let mut air = Air { e, s, ground: ground(&e.map), rays: if speed > 0 { Rays::of(speed) } else { None }, ticks, harms: Vec::new(), slow: Default::default(), outside: Vec::new(), pads: Vec::new() };
+        let mut air = Air::empty(e, s, ticks);
         for p in s.projectiles() {
             air.fire(p, 0);
         }
         air
+    }
+
+    fn empty(e: &'a Engine, s: &'a State, ticks: u32) -> Air<'a> {
+        assert!((1..=TICKS).contains(&(ticks as usize)) && e.map.w <= 32 && e.map.h <= 32, "shotmask: {ticks} ticks on {}", e.map.name);
+        let ticks = ticks as usize;
+        let speed = s.projectiles().first().map_or(0, |p| p.speed);
+        Air { e, s, ground: ground(&e.map), rays: if speed > 0 { Rays::of(speed) } else { None }, ticks, harms: Vec::new(), slow: Default::default(), outside: Vec::new(), pads: Vec::new(), frost: false }
     }
 
     /// Whether a shot is in the air that can hit fighter `x`.
@@ -284,7 +310,7 @@ impl<'a> Air<'a> {
             }
             let lands = (a.explodes_tick - s.tick) as usize;
             if a.explodes_tick >= s.tick && lands < self.ticks {
-                let mut h = Harm { of, shot: false, by_tick: [Tiles::NONE; TICKS], takes: [0; TICKS] };
+                let mut h = Harm { of, shot: self.frost, by_tick: [Tiles::NONE; TICKS], takes: [0; TICKS] };
                 (h.by_tick[lands], h.takes[lands]) = (on, self.takes(1 - of, a.damage, lands));
                 self.harms.push(h);
             }
@@ -328,7 +354,7 @@ impl<'a> Air<'a> {
         if gone >= self.ticks || !self.harms.iter().enumerate().any(|(j, h)| h.shot && h.of == x && used >> j & 1 == 0) {
             return [0; 17];
         }
-        Walk::new(self, x, feet, other, gone, used).costs()
+        Walk::new(self, x, feet, other, gone, used).costs(None)
     }
 }
 
@@ -711,17 +737,19 @@ impl<'a> Walk<'a> {
         !has(&self.outside[k], p) && (dashed || self.harms.iter().all(|h| !has(&h.2[k], p))) && has(&safe[k + 1][wait][dashed as usize], p)
     }
 
-    fn costs(&self) -> [i32; 17] {
+    /// `calm`: the same fighter with nothing in the air, where what is laid on is more than the shots.
+    fn costs(&self, calm: Option<&Walk>) -> [i32; 17] {
         let mut costs = [0; 17];
-        if !self.harms.iter().any(|h| h.1) {
+        if calm.is_none() && !self.harms.iter().any(|h| h.1) {
             return costs;
         }
+        let calm = calm.unwrap_or(self);
         // where it can keep out of everything there is nothing to pay (but for a health pad it might have got)
         let k = self.gone;
-        let whole = self.pads.is_empty() || self.feet.hp >= self.air.e.rules.max_hp;
+        let whole = self.pads.is_empty() && calm.pads.is_empty() || self.feet.hp >= self.air.e.rules.max_hp;
         let safe = self.safe(k + 1);
         let start = [self.start()];
-        let beside = !self.pads.is_empty() || self.harms.iter().any(|h| !h.1) || self.outside.iter().any(|on| !on.none());
+        let beside = !calm.pads.is_empty() || calm.harms.iter().any(|h| !h.1) || calm.outside.iter().any(|on| !on.none());
         for m in 0..17 {
             if whole && self.clear(m, &safe) {
                 continue;
@@ -736,8 +764,8 @@ impl<'a> Walk<'a> {
             costs[m] = self.least(after, k + 1, true, &safe, least);
             if beside {
                 let mut least = i32::MAX;
-                let after = self.tick(&start, k, Some(m), false, &mut least);
-                costs[m] -= self.least(after, k + 1, false, &safe, least);
+                let after = calm.tick(&start, k, Some(m), false, &mut least);
+                costs[m] -= calm.least(after, k + 1, false, &safe, least);
             }
         }
         costs

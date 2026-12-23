@@ -4,6 +4,8 @@
 use marshal::policy::Playbook;
 use marshal::storeplay::{ask, STATS};
 use std::sync::atomic::Ordering::Relaxed;
+use victris_engine::state::FState;
+use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 
 fn near(e: &Engine) -> State {
@@ -59,5 +61,41 @@ fn a_miss_is_solved_once_and_then_looked_up() {
     assert!(ask(&e, &far, 0, 7, &pb, None).is_none());
     let bare = Playbook { store_play: true, store_miss: "net".into(), ..Playbook::default() };
     assert!(ask(&e, &s, 0, 7, &bare, None).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mike's shot mask: a position with shots in the air is played from the answer without them, the shots laid on top.
+#[test]
+fn a_position_with_shots_is_played_from_the_one_without() {
+    std::env::set_var("VICTRIS_STORE_SALT", "1");
+    std::env::set_var("VICTRIS_STORE_BITS", "16");
+    let dir = std::env::temp_dir().join(format!("storelaid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |n: &str| dir.join(n).to_string_lossy().to_string();
+    let e = Engine::shipped("arena-21");
+    // the opponent's shot is on its way, past us or at us
+    let mut s = near(&e);
+    s.fighters[1].pos[0] += 3;
+    let shot = RawTurn::IDLE.with_attack(e.rules.attack_index("ranged").unwrap(), s.fighters[0].pos);
+    e.step(&mut s, &[RawTurn::IDLE, shot]);
+    s.fighters.iter_mut().for_each(|f| f.state = FState::Idle);
+    assert!(s.n_projectiles > 0, "a shot in the air");
+    let bare = marshal::laidon::without(&s, false);
+    let solving = Playbook { store_play: true, store_own: at("bare.store"), store_miss: "solve".into(), store_solve_ms: 60_000, store_depth: 2, ..Playbook::default() };
+    ask(&e, &bare, 0, 7, &solving, None).expect("solved without the shot");
+
+    let looking = Playbook { store_play: true, store_path: at("bare.store"), store_miss: "net".into(), store_depth: 2, ..Playbook::default() };
+    let costs = marshal::shotmask::costs(&e, &s, 0, 2);
+    assert!(costs.iter().any(|c| *c > 0), "the shot costs some move: {costs:?}");
+    let said = ask(&e, &s, 0, 7, &looking, None);
+    if let Some(l) = &said {
+        assert_eq!(l.note, "store-laid");
+        // (nothing is known of what the other moves give up, so only a solved turn that the shot leaves alone is played)
+        assert_eq!(costs[marshal::shotmask::slot(&l.turn)], 0);
+    }
+    // the mask off: not in the store
+    assert!(ask(&e, &s, 0, 7, &Playbook { store_mask: false, ..looking }, None).is_none());
+    assert!(said.is_some(), "a solved turn that the shot leaves alone: {costs:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
