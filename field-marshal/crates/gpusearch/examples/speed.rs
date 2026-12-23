@@ -89,7 +89,7 @@ fn main() {
                 f.plant(m, s, &cfg).unwrap();
             }
             let had = if kept { f.visits() } else { 0 };
-            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
+            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             late = late.max(over);
             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
