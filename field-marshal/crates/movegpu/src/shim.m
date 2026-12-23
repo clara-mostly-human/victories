@@ -7,8 +7,8 @@
 #include <string.h>
 
 #define NBUF 48
-#define NKERNELS 64
-#define NARGS 22
+#define NKERNELS 128
+#define NARGS 25
 
 typedef struct {
     uint32_t kernel;

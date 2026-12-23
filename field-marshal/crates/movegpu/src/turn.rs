@@ -15,6 +15,9 @@ const TURN_HOTS: u32 = 33;
 const TURN_MANY: u32 = 34;
 const ROOMS: u32 = 35;
 const TURN_OPEN: u32 = 36;
+const REPLY: u32 = 37;
+const SURE: u32 = 38;
+const REST: u32 = 39;
 
 /// The far part in blocks: only the pairs of places that have a worth above or below 0 with any waits.
 #[derive(Default)]
@@ -23,14 +26,17 @@ pub(super) struct Far {
     idx: Vec<u32>,
     /// block after block, the block of zeros not among them
     data: Vec<i16>,
+    /// for each worth, our go and theirs (<< 8) that settle it
+    sure: Vec<u16>,
 }
 impl Far {
     /// The table of the next power, by waits and pair.
-    pub(super) fn add(&mut self, v: &[i16], block: usize, pairs: usize) {
+    pub(super) fn add(&mut self, v: &[i16], sure: &[u16], block: usize, pairs: usize) {
         for p in 0..pairs {
             let some = (0..block).any(|w| v[w * pairs + p] != 0);
             if some {
                 self.data.extend((0..block).map(|w| v[w * pairs + p]));
+                self.sure.extend((0..block).map(|w| sure[w * pairs + p]));
             }
             self.idx.push(if some { (self.data.len() / block) as u32 } else { 0 });
         }
@@ -39,10 +45,12 @@ impl Far {
 
 pub(super) struct Turns {
     hot: u32,
+    reply: u32,
     plan: u32,
     groups: u32,
-    /// by kind: `turn_look`, `turn_mix`
-    look: Vec<(u32, Option<u32>)>,
+    rest: u32,
+    /// by kind: `turn_try`; `turn_look` and `turn_mix` where both have a choice
+    look: Vec<(u32, Option<[u32; 2]>)>,
     put: u32,
     /// by kind, how many positions there are of it at most
     most: Vec<usize>,
@@ -54,6 +62,8 @@ pub(super) struct Turns {
     better: Vec<u32>,
     /// the most any list held, and the blocks written, in the last search
     pub(super) used: (f64, usize),
+    /// ms on the GPU of `turn_hot`, `turn_reply`, `turn_plan`, `turn_try`, `turn_look`, `turn_mix`, `turn_put` and the small ones, if asked for
+    pub(super) each: Vec<f64>,
 }
 
 /// What turn.metal needs to know of the waits, `can`: what each allows.
@@ -70,14 +80,16 @@ impl Turns {
     pub(super) fn new(kernel: &impl Fn(&str, [u32; 2]) -> Result<u32, String>, kinds: &[([u32; 2], usize)]) -> Result<Turns, String> {
         let look = kinds.iter().map(|(c, _)| {
             let many = |c: u32| if c == 3 { 17 } else { 9 };
-            let mix = if c[0] > 0 && c[1] > 0 { Some(kernel(&format!("turn_mix_{}_{}", many(c[0]), many(c[1])), *c)?) } else { None };
-            Ok((kernel("turn_look", *c)?, mix))
+            let both = if c[0] > 0 && c[1] > 0 { Some([kernel("turn_look", *c)?, kernel(&format!("turn_mix_{}_{}", many(c[0]), many(c[1])), *c)?]) } else { None };
+            Ok((kernel("turn_try", *c)?, both))
         }).collect::<Result<_, String>>()?;
         let none = [0; 2];
         Ok(Turns {
             hot: kernel("turn_hot", none)?,
+            reply: kernel("turn_reply", none)?,
             plan: kernel("turn_plan", none)?,
             groups: kernel("turn_groups", none)?,
+            rest: kernel("turn_rest", none)?,
             look,
             put: kernel("turn_put", none)?,
             most: kinds.iter().map(|k| k.1).collect(),
@@ -86,6 +98,7 @@ impl Turns {
             setups: 0,
             better: Vec::new(),
             used: (0.0, 0),
+            each: Vec::new(),
         })
     }
 }
@@ -140,13 +153,15 @@ impl MoveGpu<'_> {
         }
         self.buf::<u32>(LIST, from);
         self.buf::<u32>(TURN_OPEN, from);
+        self.buf::<u32>(REST, from);
         self.buf::<i16>(FRESH, from);
         self.buf::<u32>(IDX, pairs);
         self.buf::<u8>(WHEN, pairs);
-        for b in [CHANGED[0], CHANGED[1], TURNED] {
+        for b in [CHANGED[0], CHANGED[1], TURNED, REPLY] {
             self.buf::<u32>(b, pairs * (1 + self.waits));
         }
         self.buf::<i16>(DATA, self.blocks() * block)[block..][..t.far.data.len()].copy_from_slice(&t.far.data);
+        self.buf::<u16>(SURE, self.blocks() * block)[block..][..t.far.sure.len()].copy_from_slice(&t.far.sure);
     }
     /// The first block a search writes, and how many blocks there are.
     fn own(&self) -> usize {
@@ -158,16 +173,19 @@ impl MoveGpu<'_> {
 
     /// The far part as bytes, and from bytes (for the same map and setups).
     pub fn far_bytes(&self) -> Vec<u8> {
-        self.turns.far.idx.iter().flat_map(|x| x.to_le_bytes()).chain(self.turns.far.data.iter().flat_map(|x| x.to_le_bytes())).collect()
+        let f = &self.turns.far;
+        f.idx.iter().flat_map(|x| x.to_le_bytes()).chain(f.data.iter().flat_map(|x| x.to_le_bytes())).chain(f.sure.iter().flat_map(|x| x.to_le_bytes())).collect()
     }
     pub fn read_far(&mut self, bytes: &[u8], ticks: usize) -> Result<(), String> {
         let n = 16 * self.pairs();
-        if bytes.len() < n || (bytes.len() - n) % (2 * self.block()) != 0 {
+        if bytes.len() < n || (bytes.len() - n) % (4 * self.block()) != 0 {
             return Err(format!("{} bytes for the far part", bytes.len()));
         }
+        let half = (bytes.len() - n) / 2;
         let far = Far {
             idx: bytes[..n].chunks(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect(),
-            data: bytes[n..].chunks(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect(),
+            data: bytes[n..n + half].chunks(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect(),
+            sure: bytes[n + half..].chunks(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect(),
         };
         if far.idx.iter().any(|x| *x as usize > far.data.len() / self.block()) {
             return Err("the far part does not fit together".into());
@@ -175,6 +193,53 @@ impl MoveGpu<'_> {
         self.far = ticks;
         self.turn_far(far);
         Ok(())
+    }
+
+    /// For every position of the last tick of a dense run, our go and theirs that settle it (0 for both where both mix).
+    pub(super) fn sure_goes(&self) -> Vec<u16> {
+        let (m, then, w, n) = (self.m, self.older(), self.waits, self.places);
+        let goes = |t: u16, w: usize| (0..GOS).filter_map(|g| Some((g, m.may(t, w, g)?))).collect::<Vec<_>>();
+        let home: Vec<(usize, usize)> = self.home_of.iter().map(|(h, by)| (*h as usize, m.mirrors.iter().position(|x| x == by).unwrap())).collect();
+        let image: Vec<Vec<usize>> = m.mirrors.iter().map(|x| m.tiles.iter().map(|t| m.place(m.image(*t, *x))).collect()).collect();
+        let (homes, index) = (self.homes, {
+            let homes = self.homes;
+            move |h: usize, wa: usize, wb: usize, b: usize| ((wa * w + wb) * homes + h) * n + b
+        });
+        let rows = victris_engine::movemap::parallel(homes * w, |k| {
+            let (h, wa) = (k / w, k % w);
+            let a = m.homes[h];
+            let ours = goes(a, wa);
+            let mut out = vec![0u16; w * n];
+            for wb in 0..w {
+                for (b, tile) in m.tiles.iter().enumerate().filter(|x| *x.1 != a) {
+                    let theirs = goes(*tile, wb);
+                    let (mut lo, mut most) = ((i16::MIN, 0), [i16::MIN; GOS]);
+                    for (ga, wa2) in &ours {
+                        let mut least = i16::MAX;
+                        for (gb, wb2) in &theirs {
+                            let (a2, b2) = m.after(a, *tile, *ga, *gb);
+                            let (h2, by) = home[m.place(a2)];
+                            let v = then[index(h2, *wa2, *wb2, image[by][m.place(b2)])];
+                            least = least.min(v);
+                            most[*gb] = most[*gb].max(v);
+                        }
+                        if least > lo.0 {
+                            lo = (least, *ga);
+                        }
+                    }
+                    let hi = theirs.iter().map(|x| x.0).min_by_key(|g| most[*g]).unwrap();
+                    out[wb * n + b] = (lo.1 | hi << 8) as u16;
+                }
+            }
+            out
+        });
+        let mut all = vec![0; self.rows() * n];
+        for (k, r) in rows.iter().enumerate() {
+            for wb in 0..w {
+                all[index(k / w, k % w, wb, 0)..][..n].copy_from_slice(&r[wb * n..][..n]);
+            }
+        }
+        all
     }
 
     /// By tile, in how many ticks a fighter can be there at the earliest, whatever the other does (255: not in `ticks`).
@@ -254,7 +319,7 @@ impl MoveGpu<'_> {
             let changed = arms != before || j == last;
             let mut bufs = [NONE; NARGS];
             for (at, b) in [(0, IDX), (1, DATA), (2, OURS), (3, THEIRS), (4, NEXT), (5, PAIRS), (6, ROWS), (7, HITS), (8, WHEN), (9, LIST), (10, TURN_OPEN), (11, OPENS), (12, GROUPS),
-                (13, FRESH), (14, STARTS), (15, SETS), (16, CHANGED[then]), (17, CHANGED[1 - then]), (18, TURNED), (19, TURN_HOTS), (20, TURN_MANY), (21, ROOMS)] {
+                (13, FRESH), (14, STARTS), (15, SETS), (16, CHANGED[then]), (17, CHANGED[1 - then]), (18, TURNED), (19, TURN_HOTS), (20, TURN_MANY), (21, ROOMS), (22, REPLY), (23, SURE), (24, REST)] {
                 bufs[at] = b;
             }
             let run = |kernel: u32, k: usize, grid: [u32; 3], group: u32, by: u32, alone: bool| Run {
@@ -264,18 +329,35 @@ impl MoveGpu<'_> {
             if changed {
                 runs.push(run(t.hot, 0, [pairs as u32, 1, 1], 32, NONE, false));
             }
+            runs.push(run(t.reply, 0, [pairs as u32, 1, 1], 32, NONE, false));
             runs.push(run(t.plan, 0, [pairs as u32, 1, 1], 32, NONE, false));
             runs.push(run(t.groups, 0, [t.look.len() as u32, 1, 1], 16, NONE, false));
             t.look.iter().enumerate().for_each(|(k, x)| runs.push(run(x.0, k, [16 * (16 + k as u32), 0, 0], 64, GROUPS, k > 0)));
+            let both: Vec<_> = t.look.iter().enumerate().filter_map(|(k, x)| Some((k, x.1?))).collect();
+            runs.push(run(t.rest, 0, [KINDS as u32, 1, 1], KINDS as u32, NONE, false));
+            both.iter().enumerate().for_each(|(i, (k, x))| runs.push(run(x[0], *k, [16 * (32 + *k as u32), 0, 0], 64, GROUPS, i > 0)));
             runs.push(run(self.mix_groups, 0, [KINDS as u32, 1, 1], KINDS as u32, NONE, false));
-            t.look.iter().enumerate().filter_map(|(k, x)| Some((k, x.1?))).enumerate().for_each(|(i, (k, x))| runs.push(run(x, k, [16 * k as u32, 0, 0], 32, GROUPS, i > 0)));
+            both.iter().enumerate().for_each(|(i, (k, x))| runs.push(run(x[1], *k, [16 * *k as u32, 0, 0], 32, GROUPS, i > 0)));
             (0..t.look.len()).for_each(|k| runs.push(run(t.put, k, [16 * (16 + k as u32), 0, 0], 64, GROUPS, k > 0)));
             (before, then) = (arms, 1 - then);
         }
         let (mut ms, mut err) = (0.0, [0 as c_char; 4096]);
-        if unsafe { mg_run(self.p, runs.as_ptr(), runs.len() as i32, &mut ms, err.as_mut_ptr(), err.len()) } != 0 {
-            return Err(text(&err));
+        // (each run by itself, to see where the time goes)
+        let each = if self.turns.each.is_empty() { runs.len().max(1) } else { 1 };
+        for part in runs.chunks(each) {
+            let mut one = 0.0;
+            if unsafe { mg_run(self.p, part.as_ptr(), part.len() as i32, &mut one, err.as_mut_ptr(), err.len()) } != 0 {
+                return Err(text(&err));
+            }
+            ms += one;
+            if each == 1 && !self.turns.each.is_empty() {
+                let t = &self.turns;
+                let k = part[0].kernel;
+                let at = if k == t.hot { 0 } else if k == t.reply { 1 } else if k == t.plan { 2 } else if t.look.iter().any(|x| x.0 == k) { 3 } else if t.look.iter().any(|x| x.1.is_some_and(|y| y[0] == k)) { 4 } else if t.look.iter().any(|x| x.1.is_some_and(|y| y[1] == k)) { 5 } else if k == t.put { 6 } else { 7 };
+                self.turns.each[at] += one;
+            }
         }
+        let t = &self.turns;
         let rooms = self.buf::<u32>(ROOMS, 32);
         let full = (0..t.look.len()).map(|k| counts[64 + k] as f64 / t.most[k] as f64).fold(0.0, f64::max);
         let fits = (0..t.look.len()).all(|k| counts[64 + k] <= rooms[16 + k]) && self.own() + counts[32] as usize <= self.blocks();
@@ -285,9 +367,19 @@ impl MoveGpu<'_> {
         Ok(fits.then_some(ms))
     }
 
+    /// How many positions of the last search had to be looked at with all goes against all.
+    pub fn in_full(&self) -> u64 {
+        self.buf::<u32>(OPENS, 128)[96..112].iter().map(|x| *x as u64).sum()
+    }
+
     /// The most any list was filled in the last search, of all there could be in it, and how many blocks it wrote.
     pub fn used(&self) -> (f64, usize) {
         self.turns.used
+    }
+
+    /// From here on every step is timed by itself (slower); what they took until now.
+    pub fn each(&mut self) -> Vec<f64> {
+        std::mem::replace(&mut self.turns.each, vec![0.0; 8])
     }
 
     /// The worth of a position after `search`, in 1/`HP` hp.

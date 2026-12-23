@@ -10,7 +10,7 @@ mod turn;
 use turn::Turns;
 
 const NONE: u32 = u32::MAX;
-const NARGS: usize = 22;
+const NARGS: usize = 25;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -217,7 +217,7 @@ impl<'a> MoveGpu<'a> {
         let home_of = parts.home_of.iter().map(|(h, by)| (parts.home_nr[*h as usize], *by)).collect();
         let g = MoveGpu { p, form, m, kinds, mix_groups: kernel("mix_groups", [0; 2])?, ends: kernel("ends", [0; 2])?, hot: kernel("hot", [0; 2])?, homes, waits, places, home_of, paths, at: 0, far: 0, went: (0, 0), mixes: from as usize, off, turns: Turns::new(&kernel, &is)? };
         g.buf::<u32>(OPENS, 128);
-        g.buf::<[u32; 4]>(GROUPS, 2 * KINDS);
+        g.buf::<[u32; 4]>(GROUPS, 3 * KINDS);
         g.buf::<u32>(LISTS, MOST_TICKS * (waits * waits + m.mirrors.len() * (homes + places)));
         for (w, x) in g.buf::<[u32; 2]>(FEET, waits * waits).iter_mut().enumerate() {
             // (the feet's fields of what `asks` gives, which the weapons don't change)
@@ -421,7 +421,7 @@ impl<'a> MoveGpu<'a> {
         let mut far = turn::Far::default();
         for power in 0..4 {
             ms += self.far_part(power, ticks)?;
-            far.add(self.values(), self.waits * self.waits, self.homes * self.places);
+            far.add(self.values(), &self.sure_goes(), self.waits * self.waits, self.homes * self.places);
         }
         self.far = ticks;
         self.turn_far(far);

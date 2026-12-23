@@ -63,53 +63,91 @@ kernel void turn_hot(device const uchar* when [[buffer(8)]], device const uint4*
     for (uint w = 0; w < WAITS; w++) turned[masks(id) + w] = out[w];
 }
 
-// Which positions of a pair have to be looked at; they go on the lists, and the pair gets a block of its own.
+// The waits after which a go of this kind leaves one of those in `row`.
+static inline uint before(uint row, uint kind, constant uchar* next) {
+    uint bits = 0;
+    if (row == 0) return 0;
+    for (uint x = 0; x < WAITS; x++) {
+        const uint to = next[x * 3 + kind];
+        bits |= to == 255 ? 0 : (row >> to & 1) << x;
+    }
+    return bits;
+}
+
+// First half: by where we are after our go and where they are before theirs, the waits (ours after, theirs before) from which one of
+// their goes leads to a changed position.
+kernel void turn_reply(device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uchar* when [[buffer(8)]],
+                       device const uint* then [[buffer(16)]], device uint* reply [[buffer(22)]], constant Look& look [[buffer(30)]],
+                       uint id [[thread_position_in_grid]]) {
+    reply[id] = 0;
+    const uint h = id / PLACES, b = id % PLACES;
+    uint after[3 * WAITS], got = 0;
+    for (uint gb = 0; gb < GOS; gb++) {
+        const uint b2 = theirs[b * GOS + gb];
+        if (b2 == WALL) continue;
+        const uint to = h * PLACES + b2;
+        if (then[to] == 0) continue;
+        const uint k = kind(gb), at = masks(to);
+        const bool first = !(got >> k & 1);
+        got |= 1u << k;
+        for (uint w = 0; w < WAITS; w++) after[k * WAITS + w] = (first ? 0 : after[k * WAITS + w]) | then[at + w];
+    }
+    if (got == 0) return;
+    reply[id] = 1;
+    for (uint w = 0; w < WAITS; w++) {
+        uint bits = 0;
+        for (uint k = 0; k < 3; k++) bits |= got >> k & 1 ? before(after[k * WAITS + w], k, next) : 0;
+        reply[masks(id) + w] = bits;
+    }
+}
+
+// Which positions of a pair have to be looked at (a few more where the two could get in each other's way); they go on the
+// lists, and the pair gets a block of its own.
 kernel void turn_plan(device uint* idx [[buffer(0)]], device short* data [[buffer(1)]], constant uint* ours [[buffer(2)]],
                       device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
                       device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uchar* when [[buffer(8)]],
                       device uint* list [[buffer(9)]], device atomic_uint* counts [[buffer(11)]], device const uint* then [[buffer(16)]],
-                      device uint* now [[buffer(17)]], device const uint* turned [[buffer(18)]], constant uint* rooms [[buffer(21)]], constant Look& look [[buffer(30)]],
+                      device uint* now [[buffer(17)]], device const uint* turned [[buffer(18)]], constant uint* rooms [[buffer(21)]],
+                      device const uint* reply [[buffer(22)]], device ushort* sure [[buffer(23)]], constant Look& look [[buffer(30)]],
                       uint id [[thread_position_in_grid]]) {
     now[id] = 0;
     const uint pair = pairs[id];
     if (when[id] > look.tick || pair == NONE) return;
     const uint h = id / PLACES, b = id % PLACES;
-    uint act[WAITS], after[9 * WAITS], got = 0;
-    const bool turn = look.changed != 0 && turned[id] != 0;
-    for (uint w = 0; w < WAITS; w++) act[w] = turn ? turned[masks(id) + w] : 0;
-    ushort b2s[GOS];
-    for (uint gb = 0; gb < GOS; gb++) b2s[gb] = theirs[b * GOS + gb];
+    uint act[WAITS], after[3 * WAITS], got = 0;
+    bool some = look.changed != 0 && turned[id] != 0;
+    for (uint w = 0; w < WAITS; w++) act[w] = some ? turned[masks(id) + w] : 0;
     for (uint ga = 0; ga < GOS; ga++) {
-        if (ours[h * GOS + ga] == NONE) continue;
-        for (uint gb = 0; gb < GOS; gb++) {
-            if (b2s[gb] == WALL) continue;
-            const uint to = ends_at(ga, gb, h, b, pair, ours, theirs, rows, hits);
-            if (then[to] == 0) continue;
-            const uint cell = kind(ga) * 3 + kind(gb), at = masks(to);
-            const bool first = !(got >> cell & 1);
-            got |= 1u << cell;
-            for (uint w = 0; w < WAITS; w++) after[cell * WAITS + w] = (first ? 0 : after[cell * WAITS + w]) | then[at + w];
+        const uint to = ours[h * GOS + ga];
+        if (to == NONE) continue;
+        const uint k = kind(ga), mid = (to & 0xFFFF) * PLACES + theirs[((to >> 16) * PLACES + b) * GOS];
+        if (reply[mid] != 0) {
+            const uint at = masks(mid);
+            const bool first = !(got >> k & 1);
+            got |= 1u << k;
+            for (uint w = 0; w < WAITS; w++) after[k * WAITS + w] = (first ? 0 : after[k * WAITS + w]) | reply[at + w];
         }
-    }
-    if (!turn && got == 0) return;
-    for (uint cell = 0; cell < 9; cell++) {
-        if (!(got >> cell & 1)) continue;
-        const uint ka = cell / 3, kb = cell % 3;
-        uint back[WAITS];
-        for (uint w = 0; w < WAITS; w++) {
-            const uint row = after[cell * WAITS + w];
-            uint bits = 0;
-            if (row != 0) {
-                for (uint x = 0; x < WAITS; x++) {
-                    const uint to = next[x * 3 + kb];
-                    bits |= to == 255 ? 0 : (row >> to & 1) << x;
+        if (pair != 0) {
+            const uint2 way = rows[(pair - 1) * GOS + ga];
+            uint nr = way.y;
+            for (uint bits = way.x; bits != 0; bits &= bits - 1) {
+                const uint hit = hits[nr++], p = (hit >> 16) * PLACES + (hit & 0xFFFF);
+                if (then[p] == 0) continue;
+                some = true;
+                const uint kb = kind(ctz(bits));
+                for (uint w = 0; w < WAITS; w++) {
+                    const uint w2 = next[w * 3 + k];
+                    if (w2 != 255) act[w] |= before(then[masks(p) + w2], kb, next);
                 }
             }
-            back[w] = bits;
         }
+    }
+    if (!some && got == 0) return;
+    for (uint k = 0; k < 3; k++) {
+        if (!(got >> k & 1)) continue;
         for (uint w = 0; w < WAITS; w++) {
-            const uint to = next[w * 3 + ka];
-            if (to != 255) act[w] |= back[to];
+            const uint to = next[w * 3 + k];
+            if (to != 255) act[w] |= after[k * WAITS + to];
         }
     }
     uint any = 0;
@@ -122,7 +160,10 @@ kernel void turn_plan(device uint* idx [[buffer(0)]], device short* data [[buffe
     if (block < look.own) {
         const uint mine = look.own + atomic_fetch_add_explicit(&counts[32], 1, memory_order_relaxed);
         if (mine >= look.blocks) return;
-        for (uint k = 0; k < BLOCK; k++) data[mine * BLOCK + k] = data[block * BLOCK + k];
+        for (uint k = 0; k < BLOCK; k++) {
+            data[mine * BLOCK + k] = data[block * BLOCK + k];
+            sure[mine * BLOCK + k] = sure[block * BLOCK + k];
+        }
         idx[id] = mine;
     }
     for (uint ca = 0; ca < 4; ca++) {
@@ -151,6 +192,12 @@ kernel void turn_groups(device uint* counts [[buffer(11)]], device Groups* group
     counts[16 + id] = 0;
     counts[48 + id] += n;
 }
+kernel void turn_rest(device uint* counts [[buffer(11)]], device Groups* groups [[buffer(12)]], uint id [[thread_position_in_grid]]) {
+    const uint n = counts[80 + id];
+    groups[32 + id] = Groups{(n + 63) / 64, 1, 1, n};
+    counts[80 + id] = 0;
+    counts[96 + id] += n;
+}
 
 struct Spot {
     uint pair, h, b, wa, wb, clash;
@@ -173,15 +220,18 @@ static inline short2 marks_at(Spot r, device const uint4* starts, device const u
     return short2(best_on(s.x, n.x, r.wa, r.wb, hots), best_on(s.z + setups, n.y, r.wb, r.wa, hots));
 }
 
-// The worth of the positions on a list; those in which both have to mix go on the list of open ones.
-kernel void turn_look(device const uint* idx [[buffer(0)]], device const short* data [[buffer(1)]], constant uint* ours [[buffer(2)]],
-                      device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
-                      device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* list [[buffer(9)]],
-                      device uint* open [[buffer(10)]], device atomic_uint* counts [[buffer(11)]], device const Groups* groups [[buffer(12)]],
-                      device short* fresh [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(19)]],
-                      device const ushort2* many [[buffer(20)]], constant uint* rooms [[buffer(21)]], constant Look& look [[buffer(30)]], uint id [[thread_position_in_grid]]) {
+// Where one of the two has no choice, the worth of the positions on a list. Else a first try: the go of ours and the go of theirs
+// that settled the position the last time (`sure`) are gone through against all goes of the other. If they still say the
+// same, that is the worth; the others go on the list of the rest.
+kernel void turn_try(device const uint* idx [[buffer(0)]], device const short* data [[buffer(1)]], constant uint* ours [[buffer(2)]],
+                     device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+                     device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* list [[buffer(9)]],
+                     device atomic_uint* counts [[buffer(11)]], device const Groups* groups [[buffer(12)]],
+                     device short* fresh [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(19)]],
+                     device const ushort2* many [[buffer(20)]], constant uint* rooms [[buffer(21)]], device const ushort* sure [[buffer(23)]],
+                     device uint* rest [[buffer(24)]], constant Look& look [[buffer(30)]], uint id [[thread_position_in_grid]]) {
     const uint from = rooms[look.kind];
-    bool mixes = false;
+    bool open = false;
     if (id < groups[16 + look.kind].n) {
         const Spot r = spot_of(list[from + id], pairs);
         uint va[3], vb[3];
@@ -189,8 +239,66 @@ kernel void turn_look(device const uint* idx [[buffer(0)]], device const short* 
             va[k] = next[r.wa * 3 + k] * WAITS;
             vb[k] = next[r.wb * 3 + k];
         }
+        const ushort last = CA != 0 && CB != 0 ? sure[idx[r.pair] * BLOCK + r.wa * WAITS + r.wb] : 0;
+        const uint sa = last & 0xFF, sb = last >> 8;
+        short lo = 32767, hi = -32767;
+        if (CB != 0 || CA == 0) {
+            const uint wa = va[kind(sa)];
+            for (uint j = 0; j < NB; j++) {
+                const uint gb = go_b(j);
+                if (theirs[r.b * GOS + gb] == WALL) continue;
+                lo = min(lo, data[idx[ends_at(sa, gb, r.h, r.b, r.clash, ours, theirs, rows, hits)] * BLOCK + wa + vb[kind(gb)]]);
+            }
+        }
+        if (CA != 0) {
+            const uint wb = vb[kind(sb)];
+            for (uint i = 0; i < NA; i++) {
+                const uint ga = go_a(i);
+                if (ours[r.h * GOS + ga] == NONE) continue;
+                hi = max(hi, data[idx[ends_at(ga, sb, r.h, r.b, r.clash, ours, theirs, rows, hits)] * BLOCK + va[kind(ga)] + wb]);
+            }
+        }
+        if (CA == 0) hi = lo;
+        if (CB == 0) lo = hi;
+        const short2 mark = marks_at(r, starts, hots, many, look.setups);
+        lo = marked(later(lo), mark);
+        hi = marked(later(hi), mark);
+        open = lo != hi;
+        fresh[from + id] = lo;
+    }
+    if (CA != 0 && CB != 0) {
+        const uint n = simd_sum(uint(open)), mine = simd_prefix_exclusive_sum(uint(open));
+        if (n > 0) {
+            uint at = 0;
+            if (simd_is_first()) at = atomic_fetch_add_explicit(&counts[80 + look.kind], n, memory_order_relaxed);
+            at = simd_broadcast_first(at);
+            if (open) rest[from + at + mine] = from + id;
+        }
+    }
+}
+
+// The worth of the positions of the rest, all goes against all; those in which both have to mix go on the list of open ones.
+kernel void turn_look(device const uint* idx [[buffer(0)]], device const short* data [[buffer(1)]], constant uint* ours [[buffer(2)]],
+                      device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
+                      device const uint2* rows [[buffer(6)]], device const uint* hits [[buffer(7)]], device const uint* list [[buffer(9)]],
+                      device uint* open [[buffer(10)]], device atomic_uint* counts [[buffer(11)]], device const Groups* groups [[buffer(12)]],
+                      device short* fresh [[buffer(13)]], device const uint4* starts [[buffer(14)]], device const uint2* hots [[buffer(19)]],
+                      device const ushort2* many [[buffer(20)]], constant uint* rooms [[buffer(21)]], device ushort* sure [[buffer(23)]],
+                      device const uint* rest [[buffer(24)]], constant Look& look [[buffer(30)]], uint id [[thread_position_in_grid]]) {
+    const uint from = rooms[look.kind];
+    bool mixes = false;
+    uint k = 0;
+    if (id < groups[32 + look.kind].n) {
+        k = rest[from + id];
+        const Spot r = spot_of(list[k], pairs);
+        uint va[3], vb[3];
+        for (uint k = 0; k < 3; k++) {
+            va[k] = next[r.wa * 3 + k] * WAITS;
+            vb[k] = next[r.wb * 3 + k];
+        }
         short most[GOS], lo = -32767, hi = 32767;
         bool can[GOS];
+        uint sa = 0, sb = 0;
         for (uint j = 0; j < NB; j++) {
             can[j] = theirs[r.b * GOS + go_b(j)] != WALL;
             most[j] = -32767;
@@ -206,16 +314,23 @@ kernel void turn_look(device const uint* idx [[buffer(0)]], device const short* 
                 least = min(least, v);
                 most[j] = max(most[j], v);
             }
-            lo = max(lo, least);
+            if (least > lo) {
+                lo = least;
+                sa = ga;
+            }
         }
         for (uint j = 0; j < NB; j++) {
-            if (can[j]) hi = min(hi, most[j]);
+            if (can[j] && most[j] < hi) {
+                hi = most[j];
+                sb = go_b(j);
+            }
         }
         const short2 mark = marks_at(r, starts, hots, many, look.setups);
         lo = marked(later(lo), mark);
         hi = marked(later(hi), mark);
         mixes = lo < hi;
-        fresh[from + id] = (short)((int(lo) + int(hi)) / 2);
+        sure[idx[r.pair] * BLOCK + r.wa * WAITS + r.wb] = sa | sb << 8;
+        fresh[k] = (short)((int(lo) + int(hi)) / 2);
     }
     if (CA != 0 && CB != 0) {
         const uint n = simd_sum(uint(mixes)), mine = simd_prefix_exclusive_sum(uint(mixes));
@@ -223,7 +338,7 @@ kernel void turn_look(device const uint* idx [[buffer(0)]], device const short* 
             uint at = 0;
             if (simd_is_first()) at = atomic_fetch_add_explicit(&counts[look.kind], n, memory_order_relaxed);
             at = simd_broadcast_first(at);
-            if (mixes) open[from + at + mine] = from + id;
+            if (mixes) open[from + at + mine] = k;
         }
     }
 }

@@ -49,7 +49,7 @@ fn main() {
     let mut g = MoveGpu::open(&m, check > 0).unwrap();
     g.setups(&pack);
     println!("ready in {:.0?}", t.elapsed());
-    let file = format!("{file}.blocks{far}");
+    let file = format!("{file}.sure{far}");
     match std::fs::read(&file).ok().filter(|_| args.iter().all(|a| a != "--anew")) {
         Some(b) => g.read_far(&b, far).unwrap(),
         None => {
@@ -201,6 +201,13 @@ fn games(e: &Engine, m: &MoveMap, g: &mut MoveGpu, dir: &str, each: usize, again
         println!("  {:.1} ms: {} ticks live, {:.1} million positions, {} tick {}, {:?}", x.0, x.2 .1, x.2 .0 as f64 / 1e6, x.4, x.5, x.3);
     }
     if spread {
+        for x in all.iter().rev().take(6).chain(all.iter().filter(|x| x.2 .1 == 8).take(3)) {
+            g.each();
+            g.search(&x.3, 1).unwrap();
+            let e = g.each();
+            println!("  {:.1} ms, {} ticks, {:.2} million, {:.2} looked at in full: hot {:.2}, reply {:.2}, plan {:.2}, try {:.2}, look {:.2}, mix {:.2}, put {:.2}, small {:.2}; {} blocks", x.0, x.2 .1, x.2 .0 as f64 / 1e6, g.in_full() as f64 / 1e6, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], g.used().1);
+        }
+        return;
         for x in all.iter().rev().take(6) {
             spread_of(m, g, &x.3, x.2 .1);
         }
