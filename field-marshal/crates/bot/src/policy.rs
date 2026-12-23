@@ -671,6 +671,10 @@ pub struct Playbook {
     /// that one gives them, and not what their own lines brought (`Flow::weighing`). Lines that want to go where there is no room stop, so a turn whose good
     /// answers have none looks better than it is. 0, the default: off. 250: on.
     pub tree_pv_flow_weigh: u32,
+    /// How often, from 0 to 1, each fighter takes one of its usual turns in the search and not its best one, at positions with `tree_pv_flow_usual_from` lines
+    /// (500) and more (`Flow::usually`). Without it the two step in time where both have to mix, and more lines don't mend that. 0, the default: never.
+    pub tree_pv_flow_usual: f64,
+    pub tree_pv_flow_usual_from: u32,
     /// With `tree_pv_flow`: a batch waits until so many positions want to go, or no line can go down any more (`Flow::fewest`). A MacBook Air without a fan makes a
     /// quarter more lines a move with 512, where it had 4,000 batches a move of 95 to 200 positions. 0, the default: it goes as soon as there is one and a place is free.
     pub tree_pv_flow_few: u32,
@@ -1007,6 +1011,8 @@ impl Default for Playbook {
             tree_pv_flow_least: 0.0,
             tree_pv_flow_ahead: 1,
             tree_pv_flow_weigh: 0,
+            tree_pv_flow_usual: 0.0,
+            tree_pv_flow_usual_from: 500,
             tree_pv_flow_few: 0,
             tree_pv_flow_trees: 1,
             tree_pv_flow_trees_apart: 0.1,
@@ -1059,7 +1065,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, cores: self.tree_pv_flow_cores, cores_spare: self.tree_pv_flow_cores_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, fewest: self.tree_pv_flow_few, trees: self.tree_pv_flow_trees, trees_apart: self.tree_pv_flow_trees_apart, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, cores: self.tree_pv_flow_cores, cores_spare: self.tree_pv_flow_cores_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, usual: (self.tree_pv_flow_usual as f32, self.tree_pv_flow_usual_from), fewest: self.tree_pv_flow_few, trees: self.tree_pv_flow_trees, trees_apart: self.tree_pv_flow_trees_apart, sharing }
     }
     /// How `tree_pv_mix` weighs the pairs of turns.
     pub fn mix_how(&self) -> victris_engine::mixturn::How {
@@ -1580,6 +1586,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_weigh").and_then(Value::as_u64) {
             p.tree_pv_flow_weigh = x.min(1 << 20) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_usual").and_then(Value::as_f64) {
+            p.tree_pv_flow_usual = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("tree_pv_flow_usual_from").and_then(Value::as_u64) {
+            p.tree_pv_flow_usual_from = x.min(1 << 24) as u32;
         }
         if let Some(x) = v.get("tree_pv_flow_few").and_then(Value::as_u64) {
             p.tree_pv_flow_few = x.min(1024) as u32;

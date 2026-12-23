@@ -402,6 +402,42 @@ fn a_turn_is_worth_what_is_known_after_its_answers() {
     assert!(checked > 30 && most < 1e-4, "{checked} mixes checked, a turn is off by {most}");
 }
 
+/// Two fighters who both take what is best by the same counts step in time with each other: some pairs of their turns get far more lines than two who choose for
+/// themselves would give them, others far less (`Flow::usually`).
+#[test]
+fn two_who_take_a_usual_turn_now_and_then_are_not_in_step() {
+    let mut in_step = [0.0; 2];
+    for (map, seed) in [("columns-21", 3), ("pillars-21", 4), ("arena-21", 5)] {
+        let (e, net, cfg) = (Engine::shipped(map), net(map), PvConfig { lead_at: 256, ..PvConfig::default() });
+        let how = FlowHow { most: 32, ..FlowHow::with_room(20_000) };
+        let mut by = [0.0, 0.5].map(|often| {
+            let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 32, 1), &how);
+            f.usually(often, 100);
+            f
+        });
+        let (mut s, mut rng) = (e.new_match(seed), Rng::new(seed as u64));
+        while s.result.is_none() && s.tick < 40 {
+            for (f, sum) in by.iter_mut().zip(&mut in_step) {
+                f.plant(0, &s, &cfg).unwrap();
+                f.run(4000, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
+                let at = f.root_at();
+                let (counted, n, waiting) = f.told();
+                assert!(counted.bad == 0 && waiting == 0);
+                let (nodes, _, acts, _) = f.chip.tree();
+                adds_up(&nodes[..n], acts, at).unwrap_or_else(|why| panic!("{map} tick {}: {why}", s.tick));
+                let d = &nodes[at];
+                let lines = |x: usize, i: u32| acts[(d.acts[x] + i) as usize].n as f64;
+                let pairs = nodes[..n].iter().filter(|c| c.parent == at as u32 && c.n > 0);
+                *sum += pairs.map(|c| (c.n as f64 - lines(0, c.pair >> 16) * lines(1, c.pair & 0xffff) / d.n as f64).max(0.0)).sum::<f64>() / d.n as f64;
+            }
+            let pair = by[0].root().map(|r| pick(&r.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng));
+            e.step(&mut s, &pair);
+        }
+    }
+    println!("lines in step: {in_step:?}");
+    assert!(in_step[1] < 0.8 * in_step[0], "lines that go with what the other took: {in_step:?}");
+}
+
 /// Whether this machine does nothing else: GPUSEARCH_ALONE is set (with `--test-threads=1`). One that also builds and plays
 /// matches takes the core away for a tenth of a second and more, so there no single search is held to its time.
 fn alone() -> bool {

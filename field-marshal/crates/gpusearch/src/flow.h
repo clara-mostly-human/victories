@@ -167,6 +167,8 @@ struct Flow {
     uint weigh;                                 // from so many lines on a position is weighed (`flow_weigh`), 0: none is
     uint weigh_every;                           // and again after so many more, or a quarter more where that is less
     std::vector<uint> weighed;                  // and how many it has when that is done the next time
+    float usual;                                // how often a fighter takes one of its usual turns in place of its best (`flow_usual`), 0: never
+    uint usual_from;                            // at positions with so many lines and more
     bool apart;                                 // one half of a search (`FlowAbroad`)
     // This half takes a pair that a line of its picks and nobody has, while less than `core` of its picks since the last recall are its own, and
     // while the other half can't have had more than `little` lines there.
@@ -632,6 +634,25 @@ static void flow_split(Flow& f, FlowLine& l) {
     std::copy(l.step, l.step + l.len, t.step);
     f.walk.push_back(slot);
 }
+// A turn by chance, each as often as lines took it so far.
+// Two fighters who both take what is best by the same counts step in time with each other. Where neither has one best turn, some pairs of turns never meet
+// then, and the results are not those of the mixes the counts show: a table solved to +.20 came to +.12, after 1,000 lines as after 50,000. Where each of
+// them now and then takes a usual turn whatever the other does, that ends. At positions with few lines the counts are not yet worth following.
+static inline float flow_dice(Flow& f) {
+    f.chance = f.chance * 1664525 + 1013904223;
+    return (float)(mix(f.chance) >> 8) * 0x1p-24f;
+}
+static inline uint flow_usual(Flow& f, const GAct* a, uint hi, uint best) {
+    if (flow_dice(f) >= f.usual) return best;
+    uint all = 0;
+    for (uint k = 0; k < hi; k++) all += a[k].n;
+    uint at = (uint)(flow_dice(f) * (float)all);
+    for (uint k = 0; k < hi; k++) {
+        if (at < a[k].n) return k;
+        at -= a[k].n;
+    }
+    return best;
+}
 // One position on; `v`: the result when the line is done.
 // The line counts as one that waits, at every position on its way from the moment it comes by. Until it has its result it counts
 // with the average of the pair of turns it took, without itself: that is known at the position they lead to.
@@ -678,6 +699,10 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
         bool top = node == f.root;
         i = top && !f.dear[0].empty() ? flow_best_dear(a, d.len & 0xffff, f.dear[0], c_root, un0) : flow_best(a, d.len & 0xffff, d.hi[0], c_root, un0);
         j = top && !f.dear[1].empty() ? flow_best_dear(b, d.len >> 16, f.dear[1], c_root, un1) : flow_best(b, d.len >> 16, d.hi[1], c_root, un1);
+        if (f.usual > 0.0f && n >= f.usual_from) {
+            i = flow_usual(f, a, d.hi[0], i);
+            j = flow_usual(f, b, d.hi[1], j);
+        }
     }
     uint pair = i << 16 | j;
     a += i;

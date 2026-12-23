@@ -46,6 +46,8 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->left = f->least = 0.0f;
     f->weigh = 0;
     f->weigh_every = 256;
+    f->usual = 0.0f;
+    f->usual_from = 0;
     f->coarse = 1024.0f;
     f->chance = 1;
     f->direct = false;
@@ -61,6 +63,8 @@ void gs_flow_weigh(Flow* f, unsigned from) {
     if (from != 0 && f->weigh == 0) f->weighed.assign(f->H.max_nodes, 0);
     f->weigh = from;
 }
+// at positions with `from` lines and more each fighter takes one of its usual turns so often (`flow_usual`)
+void gs_flow_usual(Flow* f, float often, unsigned from) { f->usual = often; f->usual_from = from; }
 void gs_flow_weigh_every(Flow* f, unsigned lines) { f->weigh_every = lines; }
 void gs_flow_weigh_now(Flow* f, unsigned node) { flow_weigh(*f, node); }
 // a new tree: the first position is in `pos[0]`, its answer is the first thing asked for
