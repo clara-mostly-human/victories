@@ -106,6 +106,7 @@ struct WCfg {
     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
     uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
     uint fill;                    // lines that a turn or a pair has no room for: 2: there are fewer, 0: those of a turn go to the next best ones, 1: and those of a pair to other pairs
+    float keen;                   // a turn gets at most so many times the part of a wave's lines that it had of all lines so far, and one more; 0: no such limit
     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
 };
 // what a hand-over says (slot 30)
@@ -628,6 +629,9 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
     // meets the turns of the other in proportion.
     // With `cut` the lines that a turn has no room for are left out of the wave, not given to the next best ones: those are worse, and
     // the position would be worth less than its best answer is, for as long as that has few lines. There a danger would look small.
+    // With `keen` no turn gets more than so many times the part of the wave that it had of all lines so far. One after another they would
+    // go to all the turns that a fighter mixes, since each line moves the averages. Here all of them see the same ones, and went to the
+    // one turn that was best at the moment, on down to a few positions that had no room for them.
     float c_root = c * sqrt((float)max(n, 1u) + 0.5f * (float)q), most = (float)q;
     vf worth[2 * R], pull[2 * R], room[2 * R], add[2 * R];
     uint got[2];
@@ -643,6 +647,7 @@ inline void wave_split_by(thread const Wave& t, uint item, thread const WItem& I
             worth[a] = select(vf(-1e20f), select(vf(un[x]), w[a] / lines, had[a] > vu(0u)), in);
             pull[a] = select(vf(0.0f), vf(c_root) * prior[a], in);
             room[a] = select(vf(0.0f), cut ? vf(most) : clamp(floor(vf(1.0f) + vf(t.A->bold * t.C->cap) * lines), 0.0f, most), in);
+            if (t.C->keen > 0.0f) room[a] = min_of(room[a], floor(vf(1.0f) + vf(t.C->keen * most / (float)max(n, 1u)) * lines));
             lo = max(lo, simd_max(worth[a] + pull[a] / (lines + vf(most))));
             up = max(up, simd_max(worth[a] + pull[a] / (lines + vf(1.0f))));
             least = min(least, -simd_max(select(vf(-1e30f), vf(0.0f) - worth[a] - pull[a] / (lines + room[a]), in)));

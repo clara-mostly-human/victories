@@ -153,7 +153,7 @@ fn orders(both: bool) {
 /// group of five a fifth of the lines, at every step down the tree, and dangers were seen late.)
 #[test]
 fn small_groups_go_to_the_best_turns() {
-    let (mut groups, mut stray) = (0, Vec::new());
+    let (mut groups, mut stray, mut crowds) = (0, Vec::new(), Vec::new());
     for map in ["columns-21", "pillars-21"] {
         let (e, n) = (Engine::shipped(map), net(map));
         let how = WaveHow { width: 1024, first: 1024, ring: 1 << 18, ..WaveHow::with_room(60_000) };
@@ -178,13 +178,17 @@ fn small_groups_go_to_the_best_turns() {
                         let (_, had, mean) = before[x][i];
                         (if had > 0 { mean } else { un }) + c * priors[x][i] / (had + more) as f32
                     };
-                    let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q.min(1 + (how.cap * before[x][i].1 as f32) as u32)).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
+                    // (none gets more than `keen` times the part of them that it had of all lines so far, and one)
+                    let most = |i: usize| 1 + (how.keen * q as f32 / visits as f32 * before[x][i].1 as f32) as u32;
+                    let mut all: Vec<f32> = (0..before[x].len()).flat_map(|i| (1..=q.min(most(i))).map(move |m| (i, m))).map(|(i, m)| worth(i, m)).collect();
                     all.sort_by(|a, b| b.total_cmp(a));
                     let (last, top) = (all[(q as usize).min(all.len()) - 1], all[0]);
                     let slack = 2e-5 + 2e-3 * (top - last).abs();
                     // (one fighter's turns have exactly their lines, the other's are met by them in proportion: with luck, one more or less)
                     for i in 0..before[x].len() {
                         let got = after[x][i].1 - before[x][i].1;
+                        // (seldom two)
+                        if got > most(i) + 2 { crowds.push((map, seed, q, x, i, got, most(i))); }
                         if got > 0 && worth(i, 1) < last - slack { stray.push((map, seed, q, x, i, got, worth(i, 1), last, top)); }
                     }
                     groups += 1;
@@ -193,5 +197,6 @@ fn small_groups_go_to_the_best_turns() {
         }
     }
     assert!(groups > 200, "{groups} groups");
+    assert!(crowds.is_empty(), "{} of {groups} groups: {:?}", crowds.len(), &crowds[..crowds.len().min(4)]);
     assert!(stray.is_empty(), "{} of {groups} groups: {:?}", stray.len(), &stray[..stray.len().min(4)]);
 }

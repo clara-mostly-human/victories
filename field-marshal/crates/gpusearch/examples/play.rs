@@ -1,10 +1,10 @@
 //! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
 //! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
 //!   play MAP NET.json PAIRS FIRST_PAIR MS A B
-//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `b1`: two at once (`WaveHow::both`);
+//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `K30`: `keen` 3.0, `b1`: two at once (`WaveHow::both`);
 //!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
-//!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go), `l15`: `ends` 1.5 million, `e4`: the
+//!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go, `u9999`: they are never called), `l15`: `ends` 1.5 million, `e4`: the
 //!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS);
 //!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one; `@250000l`: so many
 //!          new lines a move, however long they take.
@@ -51,7 +51,7 @@ fn main() {
     let waves = |w: &str, letter: char| {
             let d = WaveHow::with_room(rooms[0]);
             let part = |c: char, of: f32, or: f32| set(w, c, (or * of).round() as u32) as f32 / of;
-            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), ..d };
+            let how = WaveHow { width: set(w, letter, 16384), several: set(w, 'k', 1), fill: set(w, 'f', 2), both: set(w, 'b', 0) != 0, share: part('s', 100.0, d.share), cap: part('c', 10.0, d.cap), grow: part('g', 10.0, d.grow), bold: part('v', 10.0, d.bold), keen: part('K', 10.0, d.keen), ..d };
             Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)
     };
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.chars().next() {
@@ -65,7 +65,7 @@ fn main() {
             f.chip.look_up(how.known > 0);
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
-            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, pays: set(w, 'u', (d.pays * 100.0) as u32) as f64 / 100.0, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
+            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, pays: match set(w, 'u', (d.pays * 100.0) as u32) { 9999 => f64::INFINITY, v => v as f64 / 100.0 }, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
             Side::Joint(Box::new(Joint::new(f, waves(w, 'j'), how)), set(w, 'o', 2) as usize)
         }
         _ => {

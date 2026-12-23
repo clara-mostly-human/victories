@@ -45,7 +45,7 @@ pub struct WKid { pub from: u32, pub id: u32, pub at: [u32; 2] }
 pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub odds: [f32; LISTS + 1] }
+pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub keen: f32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub both: u32, pub pieces: [u32; 4], pub bold: f32, pub more: f32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
@@ -115,6 +115,10 @@ pub struct WaveHow {
     /// 1: and those of a pair to other pairs of the position. (With 0 and 1 a position whose best answer has few lines yet is worth
     /// what the worse ones are, so that a danger looks small.)
     pub fill: u32,
+    /// All lines of a wave see the same averages, so all would go to the turns that are best at this moment, and on to the same few positions, which have no
+    /// room for them. (Dec 23, at positions with few good turns: nine of ten.) One after another they go to all the turns that a fighter mixes, as the averages
+    /// move. So a turn gets at most so many times the part of them that it had of all lines so far, and one more; 0: any
+    pub keen: f32,
     /// positions, those of them that have lists of turns, and turns (in eights) there is room for
     pub nodes: u32,
     pub grown: u32,
@@ -132,7 +136,7 @@ impl WaveHow {
     pub fn with_room(nodes: u32) -> WaveHow {
         let d = PvConfig::default();
         let grown = nodes / 2;
-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.03, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 0.3, grow: 0.3, bold: 3.3, calm: 0.4, pair_n: 64, seq: 4, other: 1, fill: 2, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 16384, share: 0.03, first: 32, several: 2, lap: true, both: false, pieces: [1, 2, 4, 4], cap: 0.3, grow: 0.3, bold: 3.3, calm: 0.4, pair_n: 64, seq: 4, other: 1, fill: 2, keen: 3.0, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
     }
     pub(crate) fn buckets(&self) -> usize {
         (self.nodes as usize * 2 / KIDS).next_power_of_two()
@@ -143,7 +147,7 @@ impl WaveHow {
     }
     pub(crate) fn cfg(&self) -> WCfg {
         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WIDEST);
-        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, fill: self.fill, odds: [0.0; LISTS + 1] }
+        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, fill: self.fill, keen: self.keen, odds: [0.0; LISTS + 1] }
     }
 }
 
@@ -340,6 +344,8 @@ pub struct Waves<C: Sea> {
     pub time: &'static dyn Clock,
     pub(crate) how: WaveHow,
     root: u32,
+    /// whose first turn is given, and which (`begin_with`)
+    first: Option<(i32, u32)>,
     out: usize,
     lost: bool,
     led: u32,
@@ -401,7 +407,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -530,8 +536,9 @@ impl<C: Sea> Waves<C> {
         }
     }
     fn ask(&self, width: u32) -> WAsk {
+        let (first_x, first_turn) = self.first.unwrap_or((-1, 0));
         let both = self.how.both && width > 0;
-        WAsk { both: both as u32, pieces: if both { self.how.pieces.map(|p| p.max(1)) } else { [1; 4] }, bold: self.bold, more: self.more, ..WAsk::new(self.root, width) }
+        WAsk { both: both as u32, pieces: if both { self.how.pieces.map(|p| p.max(1)) } else { [1; 4] }, bold: self.bold, more: self.more, first_x, first_turn, ..WAsk::new(self.root, width) }
     }
     /// The root's lists go where they have room to grow.
     fn new_root(&mut self) {
@@ -704,10 +711,18 @@ impl<C: Sea> Waves<C> {
     pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
         if self.lost { return Err(Lost); }
         if !self.wait(until)? { return Ok(Some(0)); }
-        let n = self.visits();
-        if n == 0 { return Ok(None); }
-        let l = self.lists();
-        let Some(i) = l[me].iter().position(|a| a.turn() == *ours) else { return Ok(None) };
+        if !self.begin_with(Some((me, ours))) { return Ok(None); }
+        let r = self.go(self.ask(self.how.width), lines, until, ahead, None);
+        self.begin_with(None);
+        r.map(Some)
+    }
+    /// From now on every line begins with this turn of a fighter, and the other's first turns come in the shares that they have now. None: as ever. false: it is
+    /// not one of the root's, or nothing was searched yet. Nothing may be out.
+    pub(crate) fn begin_with(&mut self, first: Option<(usize, &RawTurn)>) -> bool {
+        self.first = None;
+        let Some((me, ours)) = first else { return true };
+        let (n, l) = (self.visits(), self.lists());
+        let Some(i) = l[me].iter().position(|a| a.turn() == *ours).filter(|_| n > 0) else { return false };
         let k = self.sea.store();
         let mut sum = 0;
         for (j, a) in l[1 - me].iter().enumerate() {
@@ -715,8 +730,8 @@ impl<C: Sea> Waves<C> {
             sum += a.n;
             k.cfg.odds[j + 1] = sum as f32 / n as f32;
         }
-        let ask = WAsk { first_x: me as i32, first_turn: i as u32, ..self.ask(self.how.width) };
-        self.go(ask, lines, until, ahead, None).map(Some)
+        self.first = Some((me as i32, i as u32));
+        true
     }
 
     /// The position the pair of the root's turns leads to, when it has lists.

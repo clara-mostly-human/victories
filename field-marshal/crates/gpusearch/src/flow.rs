@@ -1009,6 +1009,15 @@ impl<C: Chip> Flow<C> {
         r.map(Some)
     }
 
+    /// From now on every line begins with this turn of a fighter, as in `ponder`. None: as ever. false: it is not one of the root's. Nothing may be out.
+    pub(crate) fn begin_with(&mut self, first: Option<(usize, &RawTurn)>) -> bool {
+        unsafe { gs_flow_first(self.f, -1, 0) };
+        let Some((me, ours)) = first else { return true };
+        let Some(i) = self.lists()[me].iter().position(|a| a.turn() == *ours) else { return false };
+        unsafe { gs_flow_first(self.f, me as i32, i as u32) };
+        true
+    }
+
     /// The position this pair of turns leads to becomes the root, with all that was searched under
     /// it. false, and nothing changed: it is not in the tree, or the game ends there. (`plant` is
     /// next then.)

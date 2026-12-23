@@ -124,6 +124,8 @@ impl Tree {
             Tree::Flow(f) => f.chip.stay_ready(),
             Tree::Waves(w) => w.sea.stay_ready(),
             Tree::Joint(j) => {
+                // (it may still wait for the next move of a match that is over)
+                if j.stop().is_err() { return; }
                 j.flow.chip.stay_ready();
                 j.waves.sea.stay_ready();
             }
@@ -442,7 +444,8 @@ impl Seat {
             reused = tree.visits();
         } else {
             match tree.plant_by(map, s, cfg, self.by) {
-                Ok(()) => {}
+                // (of two halves the core's goes on where only that one had been)
+                Ok(()) => reused = if kept { tree.visits() } else { 0 },
                 Err(Not::Late) => return Err(Nothing::Late),
                 Err(Not::Lost) => {
                     self.folder.stalled(&e.map.name);

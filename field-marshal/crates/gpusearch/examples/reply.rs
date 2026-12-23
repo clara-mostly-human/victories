@@ -6,7 +6,7 @@
 //!   d         that part of the lines (an `e` before the way: as many lines as the last way without one came to)
 //!   m         (waves) those of an M1 Max for so many ms and not so many lines
 //!   f k i     `WaveHow::fill`, `seq`, `first`
-//!   h c g v q its `share` in hundredths, `cap`, `grow` and `bold` in tenths, `calm` in hundredths
+//!   h c g v K q its `share` in hundredths, `cap`, `grow`, `bold` and `keen` in tenths, `calm` in hundredths
 //!   z l s r t u `JointHow`: exchanges, `core` in hundredths, `step` in hundredths, `grain` in thousandths, `trust` in tenths, y `pays` in hundredths; `b0`: not `hands`; `w0`: not `follows`; `x4096`: so many lines of the core's under way at once; `n64`: `patient`; `G1`: `guess`; `p0`: the core takes nothing over
 //! DEEP=c3,w16384h2c2g2: the deep searches. SHOW=k: only position k, and what each way has there and down the turns that most lines of the first deep one took.
 //! For each way, over the positions down to eight turns from the root that had at least a hundredth of its lines (and 500), each by its part of the lines:
@@ -114,7 +114,7 @@ fn main() {
             seen(n, root, least, |i| { let d = &nodes[i]; (d.parent, d.pair, d.n, d.w as f64, d.v as f64) }, |i, x| acts[nodes[i].acts[x] as usize..][..long(nodes[i].len, x)].iter().map(|a| (a.code, a.n, a.w as f64)).collect())
         } else {
             let d = WaveHow::with_room(lines + lines / 2 + 100_000);
-            let how = WaveHow { width: most, fill: set('f', 2), cap: set('c', (d.cap * 10.0).round() as u32) as f32 / 10.0, grow: set('g', (d.grow * 10.0).round() as u32) as f32 / 10.0, share: set('h', (d.share * 100.0).round() as u32) as f32 / 100.0, bold: set('v', (d.bold * 10.0) as u32) as f32 / 10.0, calm: set('q', 40) as f32 / 100.0, seq: set('k', 4), first: set('i', 32), ..d };
+            let how = WaveHow { width: most, fill: set('f', 2), cap: set('c', (d.cap * 10.0).round() as u32) as f32 / 10.0, grow: set('g', (d.grow * 10.0).round() as u32) as f32 / 10.0, share: set('h', (d.share * 100.0).round() as u32) as f32 / 100.0, bold: set('v', (d.bold * 10.0) as u32) as f32 / 10.0, calm: set('q', 40) as f32 / 100.0, seq: set('k', 4), first: set('i', 32), keen: set('K', (d.keen * 10.0) as u32) as f32 / 10.0, ..d };
             let mut w = Waves::new(wave::Slow::new(tables.clone(), &how), &how);
             let mut both;
             let mut theirs = Seen::new();
@@ -122,7 +122,7 @@ fn main() {
                 let one = FlowHow { most: set('x', 2048), kids: 0, together: 8, own: if set('p', 1) != 0 { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(lines + 100_000) };
                 let ms = set('m', 75);
                 w.toll = Some([0.446, 0.000115, ms as f64, 0.0]);
-                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, one.most as usize / 2, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, follows: set('w', 1) != 0, core: set('l', 97) as f64 / 100.0, pays: set('y', 100) as f64 / 100.0, ends: set('e', 15) as f64 * 1e5, patient: set('n', JointHow::default().patient), guess: set('G', 0), step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, one.most as usize / 2, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, follows: set('w', 1) != 0, core: set('l', 97) as f64 / 100.0, pays: set('y', (JointHow::default().pays * 100.0) as u32) as f64 / 100.0, ends: set('e', 15) as f64 * 1e5, patient: set('n', JointHow::default().patient), guess: set('G', 0), step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
                 both.plant_by(0, s, &cfg, None).unwrap();
                 both.join(0, s, &cfg, None).unwrap();
                 both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], 2, Some(&lead)).unwrap();
