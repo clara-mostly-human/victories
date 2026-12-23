@@ -53,35 +53,21 @@ jobs:
       - name: Test
         run: cargo test --locked ${{ matrix.packages }} --lib --test '*' --no-fail-fast
 
-  # The Objective-C and Metal parts exist only here. The runner has no Neural Engine to speak of and may have no GPU: the tests say so and pass.
+  # GitHub has too few Macs at times, and gives a job up that has waited for one for 15 minutes. It asks again then, twice.
   mac:
-    name: builds on a Mac
-    runs-on: macos-26
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-        working-directory: field-marshal
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust (rust-toolchain.toml)
-        run: rustup toolchain install && rustc --version | tee rustc.txt
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            field-marshal/target
-          key: ${{ runner.os }}-mac-${{ hashFiles('field-marshal/rustc.txt', 'field-marshal/Cargo.lock') }}
-      - name: Build the bot
-        run: cargo build --locked -p marshal --bin marshal 2>&1 | tee build.txt && ! grep "did not compile" build.txt
-      - name: A scout's whole games, with the GPU if there is one
-        run: cargo test --locked -p marshal --test whole
-      - name: The kernels against the engine
-        run: cargo test --locked -p victris-gpusearch --test kernels --test metal -- --nocapture
+    uses: ./.github/workflows/mac.yml
+  mac_again:
+    needs: mac
+    if: ${{ !cancelled() && needs.mac.result == 'cancelled' }}
+    uses: ./.github/workflows/mac.yml
+  mac_once_more:
+    needs: mac_again
+    if: ${{ !cancelled() && needs.mac_again.result == 'cancelled' }}
+    uses: ./.github/workflows/mac.yml
 
   green:
     runs-on: ubuntu-latest
     if: always()
-    needs: [linux, mac]
+    needs: [linux, mac, mac_again, mac_once_more]
     steps:
-      - run: test "${{ needs.linux.result }}" = success && test "${{ needs.mac.result }}" = success
+      - run: test "${{ needs.linux.result }}" = success && echo "${{ needs.mac.result }} ${{ needs.mac_again.result }} ${{ needs.mac_once_more.result }}" | grep -w success
