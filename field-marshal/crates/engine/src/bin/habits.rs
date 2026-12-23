@@ -2,6 +2,7 @@
 //! recorded games in DIR and tells on games left out how well they foresee the moves made.
 //!
 //! --of: only the moves of bots whose name starts so (default: everybody's). Every K-th tick of a game with a choice.
+//! --hidden: only the moves made while neither saw the other; the weights are the ones of `Part::Dark`.
 //! --net: a network's own odds beside them. --from OUT: starts from the weights of another run, held to them by --hold.
 
 use std::path::Path;
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use victris_engine::habits::{fit, marks, odds, Part, Seen, WEIGHTS};
 use victris_engine::movemap::facts::Facts;
+use victris_engine::observe::can_see;
 use victris_engine::pvnet::{class_of, turns_full, PvNet, ATTACKS};
 use victris_engine::replay::parse_replay;
 use victris_engine::stayout::go_of;
@@ -19,6 +21,7 @@ fn main() {
     let all = |n: &str| args.windows(2).filter(|a| a[0] == n).map(|a| a[1].clone()).collect::<Vec<_>>();
     let number = |n: &str, or: usize| all(n).first().map_or(or, |v| v.parse().unwrap());
     let (every, most, of) = (number("--every", 7), number("--games", 1500), all("--of").first().cloned().unwrap_or_default());
+    let hidden = args.iter().any(|a| a == "--hidden");
     let e = Engine::shipped("columns-21");
     let facts = Facts::of(&e);
     let nets: Vec<PvNet> = all("--net").iter().map(|p| PvNet::load(Path::new(p)).expect("a network")).collect();
@@ -46,7 +49,7 @@ fn main() {
                     if s.result.is_some() {
                         break;
                     }
-                    for i in (0..2).filter(|i| who[*i] && (t + 3 * i + k) % every == 0) {
+                    for i in (0..2).filter(|i| who[*i] && (t + 3 * i + k) % every == 0 && !(hidden && can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos))) {
                         let moves = marks(facts, &e, &s, i, s.fighters[1 - i].pos, Part::All);
                         // the same with the other where its own move of this turn takes it
                         let mut n = s;
@@ -110,7 +113,8 @@ fn main() {
     let (hold, rounds) = (all("--hold").first().map_or(1e-5, |v| v.parse().unwrap()), number("--rounds", 6));
     let mut kept = serde_json::Map::new();
     std::thread::scope(|sc| {
-        let hands: Vec<_> = [("map", Part::Map), ("weapons", Part::Weapons), ("all", Part::All)]
+        let parts = if hidden { vec![("map", Part::Map), ("dark", Part::Dark)] } else { vec![("map", Part::Map), ("weapons", Part::Weapons), ("all", Part::All)] };
+        let hands: Vec<_> = parts
             .into_iter()
             .flat_map(|(name, part)| [(format!("{name}, now"), part, &rows, false), (format!("{name}, after"), part, &after, true)])
             .map(|(name, part, rows, later)| {

@@ -355,7 +355,7 @@ impl<'a> Crossing<'a> {
 }
 
 /// A position with no pad near its time and both at full hp.
-fn calm(e: &Engine) -> State {
+pub(crate) fn calm(e: &Engine) -> State {
     let mut s = e.new_match(0);
     s.tick = 100;
     s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));

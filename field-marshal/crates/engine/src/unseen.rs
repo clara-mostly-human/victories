@@ -1,0 +1,562 @@
+//! The turns in which neither fighter sees the other: where they can be, where they think we are, what their shots
+//! from out of sight cost us move by move, and what ours are worth.
+//!
+//! What is known of a fighter that is out of sight is a [`Guess`]: how likely each tile is with each wait of its feet. In
+//! sight it is one position. From then on it spreads tick by tick over the moves the fighter has, by how often real ones
+//! make them out of sight (`habits::Part::Dark`), and is narrowed by everything we are told: the tiles we see without it,
+//! the tile a shot of theirs was fired from and when, a pad we find empty and when it was taken.
+//!
+//! They hold the same picture of us. Sight goes both ways, so it starts from the same moment, and we know where they can
+//! be, so also what they can see. A shot at someone out of sight is aimed where that picture says it meets the most
+//! ([`Aim`]: only what it hits before the one it is shot at sees it and has a way out left, `dangers::late_hits`).
+
+use crate::geom::{chebyshev, P};
+use crate::habits::{self, FEET, ZONE};
+use crate::map::PadKind;
+use crate::movemap::dangers::{Dodge, Late};
+use crate::movemap::facts::Facts;
+use crate::movemap::{parallel, Board, Mirror, MoveMap, Wait, GOS};
+use crate::observe::{can_see, View};
+use crate::rules::AttackKind;
+use crate::state::FState;
+use crate::step::zone_radius_at;
+use crate::Engine;
+use std::collections::VecDeque;
+
+/// The ticks kept to go back to when a shot or a pad tells where they were.
+const PAST: usize = 48;
+/// Ticks of flight looked at: what a shot meets later than that is not counted.
+pub const FLIGHT: usize = 4;
+
+/// How they shoot at someone out of sight: the share of the turns with the gun ready in which they do, and how much likelier
+/// they take an aim that meets more (`e` to the power of `KEEN` times its share of the best one's chance), all but a part
+/// `ANY` that goes anywhere. Counted from songbird's shots (`bin/unseen`).
+pub const FIRES: f32 = 0.6;
+const KEEN: f32 = 3.5;
+const ANY: f32 = 0.2;
+/// The turns in which a shot of theirs is reckoned with, and the ticks our own moves are planned for.
+const TURNS: usize = 3;
+const PLAN: usize = 5;
+
+/// How likely a fighter is on each tile with each wait: by tile (its place in `MoveMap::tiles`), then wait. Adds up to 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guess(pub Vec<f32>);
+
+/// One way to shoot at someone who does not see it coming, from one tile.
+#[derive(Clone, Debug)]
+pub struct Aim {
+    /// the shortest direction to aim in
+    pub dir: P,
+    pub hits: Vec<Late>,
+}
+
+/// What stays the same for a map.
+pub struct Tables<'a> {
+    pub e: &'a Engine,
+    pub m: &'a MoveMap,
+    /// tiles and waits
+    pub n: usize,
+    pub w: usize,
+    weights: Vec<f32>,
+    /// what the weights make of every move, no pad near its time and the zone wide: by the home of the one it hides from, by
+    /// what it may do and move, by its tile (`habits::sums`)
+    plain: Vec<f32>,
+    /// by move and tile, where it leads
+    to: Vec<Vec<u16>>,
+    /// by wait: what it may do (1 step, 2 dash, 3 both), and the wait after standing, a step, a dash
+    can: Vec<usize>,
+    next: Vec<[usize; 3]>,
+    /// by tile, what is seen from there, by place
+    pub sees: Vec<Vec<bool>>,
+    /// by pad, tile and wait: the turns to it
+    turns: Vec<Vec<u8>>,
+    /// by the shooter's tile
+    pub aims: Vec<Vec<Aim>>,
+    dodge: Dodge<'a>,
+    seen_from: Vec<Board>,
+}
+
+fn kind(go: usize) -> usize {
+    (go > 0) as usize + (go > 8) as usize
+}
+
+impl<'a> Tables<'a> {
+    /// `weights`: those of `habits::Part::Dark`.
+    pub fn new(e: &'a Engine, facts: &'a Facts, weights: Vec<f32>) -> Tables<'a> {
+        let m = facts.m;
+        let (n, w) = (m.tiles.len(), m.n_waits());
+        let place = |t: u16| m.place(t) as u16;
+        let to: Vec<Vec<u16>> = (0..GOS).map(|go| m.tiles.iter().map(|t| place(m.alone(*t, go))).collect()).collect();
+        let open = *m.tiles.iter().find(|t| (0..GOS).all(|g| m.may(**t, 0, g).is_some())).unwrap();
+        let next: Vec<[usize; 3]> = (0..w).map(|x| [0, 1, 9].map(|g| m.may(open, x, g).unwrap_or(usize::MAX))).collect();
+        let can = next.iter().map(|n| (n[1] != usize::MAX) as usize | ((n[2] != usize::MAX) as usize) << 1).collect();
+        let homes: Vec<usize> = m.homes.iter().map(|t| m.place(*t)).collect();
+        let plain = habits::sums_of(facts, e, &crate::crossing::calm(e), 0, &weights, habits::Part::Dark, &homes);
+        let sees = m.tiles.iter().map(|a| m.tiles.iter().map(|b| can_see(&e.rules, &e.map, m.tile(*a), m.tile(*b))).collect()).collect();
+        let turns = e.map.pads.iter().map(|p| (0..n * w).map(|k| facts.turns_to((m.tiles[k / w], k % w), p.pos).min(255) as u8).collect()).collect();
+        let dodge = Dodge::without_aims(e, m);
+        let seen: Vec<Board> = parallel(n, |i| dodge.seen_from(m.tile(m.tiles[i])));
+        let at_home = parallel(m.homes.len(), |h| aims(&dodge, m.tile(m.homes[h]), &seen));
+        let aims = parallel(n, |i| {
+            let (home, x) = m.home_of(m.tiles[i]);
+            at_home[m.homes.binary_search(&home).unwrap()].iter().map(|a| mirrored(m, a, x)).collect()
+        });
+        Tables { e, m, n, w, weights, plain, to, can, next, sees, turns, aims, dodge, seen_from: seen }
+    }
+
+    /// The shot fired from tile `from` in this direction.
+    pub fn aim(&self, from: P, dir: P) -> Aim {
+        Aim { dir, hits: self.dodge.late_by_tick(from, dir, &self.dodge.aimed(from, dir), &self.seen_from, FLIGHT).0 }
+    }
+
+    /// As `meets`, with whoever is hit or has seen the shot taken out before the rest moves on.
+    pub fn meets_once(&self, from: P, dir: P, g: &Guess, at: usize, tick: i32, pads: &[i32]) -> f32 {
+        let (hits, seen) = self.dodge.late_by_tick(from, dir, &self.dodge.aimed(from, dir), &self.seen_from, FLIGHT);
+        let odds = self.odds(at, &Known { tick, pads: pads.to_vec(), missing: 0.0 });
+        let (mut g, mut sum) = (g.clone(), 0.0);
+        for (k, seen) in seen.iter().enumerate() {
+            g = self.step(&g, &odds);
+            for h in hits.iter().filter(|h| h.tick as usize == k) {
+                for x in (0..self.w).filter(|x| h.waits >> x & 1 != 0) {
+                    sum += std::mem::take(&mut g.0[h.tile as usize * self.w + x]);
+                }
+            }
+            for (t, tile) in self.m.tiles.iter().enumerate().filter(|t| seen[*t.1 as usize >> 6] >> (t.1 & 63) & 1 != 0) {
+                let _ = tile;
+                g.0[t * self.w..][..self.w].fill(0.0);
+            }
+        }
+        sum
+    }
+
+    /// Where someone is after each of the next `FLIGHT` ticks. `from`: the tile of the one it hides from.
+    fn ahead(&self, g: &Guess, from: usize, known: &Known) -> Vec<Guess> {
+        let odds = self.odds(from, known);
+        let mut out = vec![self.step(g, &odds)];
+        while out.len() < FLIGHT {
+            out.push(self.step(out.last().unwrap(), &odds));
+        }
+        out
+    }
+
+    /// How likely a shot meets someone who is on these places after each tick of its flight.
+    pub fn meets(&self, a: &Aim, there: &[Guess]) -> f32 {
+        let of = |h: &Late| {
+            let Some(g) = there.get(h.tick as usize) else { return 0.0 };
+            let row = &g.0[h.tile as usize * self.w..][..self.w];
+            row.iter().enumerate().filter(|x| h.waits >> x.0 & 1 != 0).map(|x| x.1).sum::<f32>()
+        };
+        a.hits.iter().map(of).sum()
+    }
+
+    /// How likely each move is for a fighter on each tile: by what it may do and move, then tile. `from`: the tile of the
+    /// one it hides from.
+    fn odds(&self, from: usize, b: &Known) -> Vec<f32> {
+        let (m, n, e) = (self.m, self.n, self.e);
+        let (home, x) = m.home_of(m.tiles[from]);
+        let rows = &self.plain[m.homes.binary_search(&home).unwrap() * 4 * GOS * n..][..4 * GOS * n];
+        let image: Vec<usize> = m.tiles.iter().map(|t| m.place(m.image(*t, x))).collect();
+        let flips: [usize; GOS] = std::array::from_fn(|g| m.flip_go(g, x));
+        let far = |tick: i32| -> Vec<f32> {
+            let r = zone_radius_at(&e.rules, &e.map, tick);
+            m.tiles.iter().map(|t| (chebyshev(m.tile(*t), e.map.center) - r).max(0) as f32).collect()
+        };
+        let zone = [far(b.tick + 1), far(b.tick + 16)];
+        let pads = [(PadKind::Power, 1.0), (PadKind::Health, b.missing)].map(|(k, by)| {
+            let due: Vec<usize> = (0..e.map.pads.len()).filter(|p| e.map.pads[*p].kind == k && b.pads[*p] < 20).collect();
+            let on: Vec<usize> = e.map.pads.iter().filter(|p| p.kind == k).map(|p| m.place(m.tile_at(p.pos))).collect();
+            (due, on, by)
+        });
+        let feet = |can: usize| m.waits.iter().position(|w| w.held == 0 && w.step == (can & 1 == 0) as i32 && w.dash == 5 * (can & 2 == 0) as i32).unwrap_or(0);
+        let mut out = vec![0.0f32; 4 * GOS * n];
+        out[..n].fill(1.0);
+        for can in 1..4 {
+            let wait = feet(can);
+            for t in 0..n {
+                let mut x = [f32::MIN; GOS];
+                let mut most = f32::MIN;
+                for (go, x) in x.iter_mut().enumerate() {
+                    let plain = rows[(can * GOS + flips[go]) * n + image[t]];
+                    if plain == f32::MIN {
+                        continue;
+                    }
+                    let (to, then) = (self.to[go][t] as usize, self.next[wait][kind(go)]);
+                    *x = plain;
+                    for (k, z) in zone.iter().enumerate() {
+                        *x += self.weights[ZONE.start + k] * z[to];
+                    }
+                    for (k, (due, on, by)) in pads.iter().enumerate().filter(|p| !p.1 .0.is_empty()) {
+                        let near = |t: usize, w: usize| due.iter().map(|p| self.turns[*p][t * self.w + w]).min().unwrap() as f32;
+                        *x += self.weights[FEET + k] * by * (near(t, wait) - 1.0 - near(to, then)).clamp(-4.0, 4.0);
+                        *x += self.weights[FEET + 2 + k] * by * on.contains(&to) as u8 as f32;
+                    }
+                    most = most.max(*x);
+                }
+                let mut all = 0.0;
+                for x in x.iter_mut().filter(|x| **x > f32::MIN) {
+                    *x = (*x - most).exp();
+                    all += *x;
+                }
+                (0..GOS).filter(|g| x[*g] > f32::MIN).for_each(|g| out[(can * GOS + g) * n + t] = x[g] / all);
+            }
+        }
+        out
+    }
+
+    /// Where a fighter is a tick later.
+    fn step(&self, g: &Guess, odds: &[f32]) -> Guess {
+        let mut out = vec![0.0; g.0.len()];
+        for (t, row) in g.0.chunks(self.w).enumerate() {
+            for (x, p) in row.iter().enumerate().filter(|x| *x.1 > 1e-7) {
+                let can = self.can[x];
+                for go in 0..GOS {
+                    let then = self.next[x][kind(go)];
+                    if then != usize::MAX {
+                        out[self.to[go][t] as usize * self.w + then] += p * odds[(can * GOS + go) * self.n + t];
+                    }
+                }
+            }
+        }
+        Guess(out)
+    }
+
+    fn at(&self, p: P, wait: usize) -> Guess {
+        let mut g = vec![0.0; self.n * self.w];
+        g[self.m.place(self.m.tile_at(p)) * self.w + wait] = 1.0;
+        Guess(g)
+    }
+
+    /// Anywhere it can't be seen from `from`, all alike.
+    fn anywhere(&self, from: usize) -> Guess {
+        let mut g = Guess((0..self.n * self.w).map(|k| (!self.sees[from][k / self.w] && k / self.w != from) as u8 as f32).collect());
+        g.whole();
+        g
+    }
+
+    /// The wait of the map nearest to this one (the map knows none that is stunned or slowed).
+    fn wait(&self, step: i32, dash: i32, held: bool) -> usize {
+        let far = |w: &Wait| 100 * (w.held != held as i32) as i32 + 10 * (w.step - step).abs() + (w.dash - dash).abs();
+        (0..self.w).min_by_key(|x| far(&self.m.waits[*x])).unwrap()
+    }
+}
+
+impl Guess {
+    /// Made to add up to 1. False: nothing was left.
+    fn whole(&mut self) -> bool {
+        let all: f32 = self.0.iter().sum();
+        if all < 1e-9 {
+            return false;
+        }
+        self.0.iter_mut().for_each(|p| *p /= all);
+        true
+    }
+
+    /// Weighed by what is known of each tile. False (and as it was): that leaves nothing.
+    fn narrowed(&mut self, w: usize, by: impl Fn(usize, usize) -> f32) -> bool {
+        let was = self.0.clone();
+        self.0.iter_mut().enumerate().for_each(|(k, p)| *p *= by(k / w, k % w));
+        if self.whole() {
+            return true;
+        }
+        self.0 = was;
+        false
+    }
+
+    /// By tile alone.
+    pub fn tiles(&self, w: usize) -> Vec<f32> {
+        self.0.chunks(w).map(|r| r.iter().sum()).collect()
+    }
+}
+
+fn mirrored(m: &MoveMap, a: &Aim, x: Mirror) -> Aim {
+    let dir = [if x.x { -a.dir[0] } else { a.dir[0] }, if x.y { -a.dir[1] } else { a.dir[1] }];
+    Aim { dir, hits: a.hits.iter().map(|h| Late { tile: m.place(m.image(m.tiles[h.tile as usize], x)) as u16, ..*h }).collect() }
+}
+
+/// Every way to shoot from `from` that is not worse than another one whatever the one shot at does.
+fn aims(d: &Dodge, from: P, sees: &[Board]) -> Vec<Aim> {
+    let mut all: Vec<Aim> = d.aims_from(from).iter().map(|(dir, t)| Aim { dir: *dir, hits: d.late_by_tick(from, *dir, t, sees, FLIGHT).0 }).filter(|a| !a.hits.is_empty()).collect();
+    all.sort_by_key(|a| std::cmp::Reverse(a.hits.iter().map(|h| h.waits.count_ones()).sum::<u32>()));
+    let mut kept: Vec<Aim> = Vec::new();
+    for a in all {
+        let within = |b: &Aim| a.hits.iter().all(|h| b.hits.iter().any(|g| g.tick == h.tick && g.tile == h.tile && h.waits & !g.waits == 0));
+        if !kept.iter().any(within) {
+            kept.push(a);
+        }
+    }
+    kept
+}
+
+/// What a guess hangs on beside the tiles.
+#[derive(Clone, Debug)]
+struct Known {
+    tick: i32,
+    /// by pad, the ticks until something is on it
+    pads: Vec<i32>,
+    /// the share of its hp the fighter lacks
+    missing: f32,
+}
+
+#[derive(Clone)]
+struct Tick {
+    /// our tile, by place
+    at: usize,
+    known: Known,
+    them: Guess,
+}
+
+/// Both pictures through a game, from what one fighter is told.
+pub struct Unseen<'a> {
+    pub t: &'a Tables<'a>,
+    /// where they are
+    pub them: Guess,
+    /// where they think we are
+    pub us: Guess,
+    /// the tick they were last in sight, if ever
+    pub seen: Option<i32>,
+    /// ticks until their gun may be ready again, as far as we know
+    pub gun: i32,
+    tick: i32,
+    past: VecDeque<Tick>,
+    shots: Vec<u32>,
+    hp: i32,
+    pads: Vec<i32>,
+}
+
+impl<'a> Unseen<'a> {
+    pub fn new(t: &'a Tables<'a>) -> Unseen<'a> {
+        let nowhere = Guess(vec![0.0; t.n * t.w]);
+        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, pads: vec![i32::MAX; t.e.map.pads.len()] }
+    }
+
+    /// What we are told before each turn, in sight or not.
+    pub fn told(&mut self, v: &View) {
+        let t = self.t;
+        let at = t.m.place(t.m.tile_at(v.me.pos));
+        // (what a pad is doing is told when it is in sight and runs on from there)
+        let gone = (v.tick - self.tick).max(1);
+        if self.tick == i32::MIN {
+            let first = t.e.new_match(0);
+            self.pads = (0..t.e.map.pads.len()).map(|p| Facts::pad_clock(&first, p) as i32).collect();
+            let start = t.e.map.spawns.iter().find(|p| v.tick == 0 && **p != v.me.pos);
+            self.them = start.map_or(t.anywhere(at), |p| t.at(*p, 0));
+            self.us = t.at(v.me.pos, 0);
+        } else {
+            self.pads.iter_mut().for_each(|c| *c = (*c - gone).max(0));
+            self.gun = (self.gun - gone).max(0);
+        }
+        let mut taken = Vec::new();
+        for p in &v.pickups {
+            let k = p.id as usize - 1;
+            if p.ready_in > 0 && self.pads[k] == 0 && at != t.m.place(t.m.tile_at(p.pos)) {
+                taken.push((k, v.tick + p.ready_in - self.respawn(p.kind)));
+            }
+            self.pads[k] = p.ready_in;
+        }
+        let known = Known { tick: v.tick, pads: self.pads.clone(), missing: (t.e.rules.max_hp - self.hp) as f32 / t.e.rules.max_hp as f32 };
+        let ours = Known { missing: (v.me.max_hp - v.me.hp) as f32 / v.me.max_hp as f32, ..known.clone() };
+        // both a tick on
+        if self.tick != i32::MIN {
+            let likeliest = self.likeliest();
+            for _ in 0..gone.min(20) {
+                self.them = t.step(&self.them, &t.odds(at, &known));
+                self.us = t.step(&self.us, &t.odds(likeliest, &ours));
+            }
+        }
+        self.tick = v.tick;
+        if let Some(o) = &v.enemy {
+            // what its step waits for is not told: as far as that follows from where we took it to be
+            let (tile, dash) = (t.m.place(t.m.tile_at(o.pos)), o.dash_cooldown);
+            let held = o.state == FState::Recovering;
+            let fits = |x: usize| t.m.waits[x].dash == dash && (t.m.waits[x].held > 0) == held;
+            if !self.them.narrowed(t.w, |b, x| (b == tile && fits(x)) as u8 as f32) {
+                let mut g = t.at(o.pos, t.wait(0, dash, held));
+                g.0.iter_mut().zip(t.at(o.pos, t.wait(1, dash, held)).0).for_each(|(a, b)| *a = (*a + b) / 2.0);
+                self.them = g;
+            }
+            self.us = t.at(v.me.pos, t.wait(v.me.cd_move, v.me.cd_dash, v.me.state == FState::Recovering));
+            self.hp = o.hp;
+            self.seen = Some(v.tick);
+        } else {
+            self.narrow(at);
+        }
+        let shots = self.fired(v);
+        self.past.push_back(Tick { at, known, them: self.them.clone() });
+        if self.past.len() > PAST {
+            self.past.pop_front();
+        }
+        if v.enemy.is_none() {
+            // where a shot or a pad says they were: from there on again
+            for (tile, fired) in shots {
+                self.again(fired + 1, |b, _| (b == tile) as u8 as f32);
+            }
+            for (pad, turn) in taken {
+                let p = t.e.map.pads[pad].pos;
+                self.again(turn + 1, |b, x| {
+                    let d = chebyshev(t.m.tile(t.m.tiles[b]), p);
+                    if d == 0 { 1.0 } else if d <= 2 && t.m.waits[x].held > 0 { 0.2 } else { 0.0 }
+                });
+            }
+        }
+    }
+
+    fn respawn(&self, k: PadKind) -> i32 {
+        let p = self.t.e.rules.pickups.as_ref();
+        match k {
+            PadKind::Health => p.and_then(|p| p.health).map_or(0, |h| h.respawn),
+            PadKind::Power => p.and_then(|p| p.power).map_or(0, |h| h.respawn),
+        }
+    }
+
+    /// Where they are after each of the next ticks, as far as we know, and where they think we are.
+    pub fn next(&self) -> [Vec<Guess>; 2] {
+        let now = self.past.back().unwrap();
+        [self.t.ahead(&self.them, now.at, &now.known), self.t.ahead(&self.us, self.likeliest(), &now.known)]
+    }
+
+    /// By our place and wait after each of the next ticks: how many of their shots from out of sight hit there on average.
+    fn danger(&self, next: &[Vec<Guess>; 2]) -> Vec<Vec<f32>> {
+        let t = self.t;
+        let mut out = vec![vec![0.0f32; t.n * t.w]; TURNS + FLIGHT];
+        // (how likely the gun has not been fired in the turns before)
+        let mut ready = 1.0;
+        for turn in (self.gun as usize)..TURNS {
+            let there: Vec<f32> = next[0][turn].0.chunks(t.w).map(|r| r.iter().zip(&t.m.waits).filter(|x| x.1.held == 0).map(|x| x.0).sum()).collect();
+            for (b, p) in there.iter().enumerate().filter(|x| *x.1 > 0.002) {
+                let chances: Vec<f32> = t.aims[b].iter().map(|a| t.meets(a, &next[1][turn..])).collect();
+                let best = chances.iter().copied().fold(1e-6, f32::max);
+                let keen: Vec<f32> = chances.iter().map(|c| (KEEN * c / best).exp()).collect();
+                let all: f32 = keen.iter().sum();
+                for (a, k) in t.aims[b].iter().zip(&keen) {
+                    let p = p * FIRES * ready * ((1.0 - ANY) * k / all + ANY / keen.len() as f32);
+                    for h in &a.hits {
+                        let row = &mut out[turn + h.tick as usize][h.tile as usize * t.w..][..t.w];
+                        row.iter_mut().enumerate().filter(|x| h.waits >> x.0 & 1 != 0).for_each(|x| *x.1 += p);
+                    }
+                }
+            }
+            ready *= 1.0 - FIRES;
+        }
+        out
+    }
+
+    /// By our move: how many of their shots from out of sight hit us on average, in this turn's tick and in all of the next
+    /// ones if we then go where the fewest do. None: we can't make it now.
+    pub fn risk(&self, next: &[Vec<Guess>; 2], me: (P, usize)) -> [Option<(f32, f32)>; GOS] {
+        let (danger, least) = self.safest(next);
+        let (t, a) = (self.t, self.t.m.place(self.t.m.tile_at(me.0)));
+        std::array::from_fn(|g| {
+            let to = t.to[g][a] as usize * t.w + t.m.may(t.m.tiles[a], me.1, g)?;
+            Some((danger[0][to], danger[0][to] + least[1][to]))
+        })
+    }
+
+    /// The danger by tick and place, and by tick the least of it that is still to come from there.
+    fn safest(&self, next: &[Vec<Guess>; 2]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let t = self.t;
+        let danger = self.danger(next);
+        let mut least = vec![vec![0.0f32; t.n * t.w]; PLAN + 1];
+        for k in (1..PLAN).rev() {
+            least[k] = (0..t.n * t.w).map(|at| self.goes(at).map(|(_, to)| danger[k][to] + least[k + 1][to]).fold(f32::MAX, f32::min)).collect();
+        }
+        (danger, least)
+    }
+
+    fn goes(&self, at: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (t, a, x) = (self.t, at / self.t.w, at % self.t.w);
+        (0..GOS).filter(move |g| t.next[x][kind(*g)] != usize::MAX).map(move |g| (g, t.to[g][a] as usize * t.w + t.next[x][kind(g)]))
+    }
+
+    /// The way of least danger, tick by tick: places and waits.
+    pub fn way(&self, next: &[Vec<Guess>; 2], me: (P, usize)) -> Vec<(usize, usize)> {
+        let (danger, least) = self.safest(next);
+        let mut at = self.t.m.place(self.t.m.tile_at(me.0)) * self.t.w + me.1;
+        (0..PLAN).map(|k| {
+            at = self.goes(at).map(|x| x.1).min_by(|a, b| (danger[k][*a] + least[k + 1][*a]).total_cmp(&(danger[k][*b] + least[k + 1][*b]))).unwrap();
+            (at / self.t.w, at % self.t.w)
+        }).collect()
+    }
+
+    /// Our best shot at where they can be, fired after each of our moves (not after a dash): the aim and how likely it is a
+    /// sure hit.
+    pub fn shots(&self, next: &[Vec<Guess>; 2], me: (P, usize)) -> [Option<(P, f32)>; GOS] {
+        let t = self.t;
+        let a = t.m.place(t.m.tile_at(me.0));
+        std::array::from_fn(|g| {
+            if g > 8 {
+                return None;
+            }
+            t.m.may(t.m.tiles[a], me.1, g)?;
+            t.aims[t.to[g][a] as usize].iter().map(|x| (x.dir, t.meets(x, &next[0]))).max_by(|x, y| x.1.total_cmp(&y.1))
+        })
+    }
+
+    /// The tile they are most likely on, by place.
+    pub fn likeliest(&self) -> usize {
+        self.them.tiles(self.t.w).iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+    }
+
+    /// We see them on none of the tiles in our sight, and they don't see us.
+    fn narrow(&mut self, at: usize) {
+        let t = self.t;
+        if !self.them.narrowed(t.w, |b, _| (!t.sees[at][b] && b != at) as u8 as f32) {
+            self.them = t.anywhere(at);
+        }
+        let there = self.them.tiles(t.w);
+        let mut seen = vec![0.0f32; t.n];
+        for (b, p) in there.iter().enumerate().filter(|x| *x.1 > 1e-4) {
+            t.sees[b].iter().zip(&mut seen).filter(|x| *x.0).for_each(|x| *x.1 += p);
+        }
+        if !self.us.narrowed(t.w, |a, _| (1.0 - seen[a]).max(0.0)) {
+            self.us = t.at(t.m.tile(t.m.tiles[at]), 0);
+        }
+    }
+
+    /// Their shots new in sight that have not turned yet: the tile each was fired from, and in which turn.
+    fn fired(&mut self, v: &View) -> Vec<(usize, i32)> {
+        let e = self.t.e;
+        let (reload, full) = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Projectile { bounces, .. } => Some((a.cooldown, bounces)), _ => None }).unwrap();
+        let mut out = Vec::new();
+        for p in v.projectiles.iter().filter(|p| p.owner != v.me.id && p.speed > 0) {
+            if self.shots.contains(&p.id) {
+                continue;
+            }
+            self.shots.push(p.id);
+            if p.bounces_left != full {
+                continue;
+            }
+            let axis = ((p.target[0] - p.origin[0]).abs() < (p.target[1] - p.origin[1]).abs()) as usize;
+            let far = (p.exact_pos[axis] - p.origin[axis] * 1000).abs();
+            let age = ((far + p.speed * 1000 - 1) / (p.speed * 1000)).max(1);
+            self.gun = self.gun.max(reload - age);
+            out.push((self.t.m.place(self.t.m.tile_at(p.origin)), v.tick - age));
+        }
+        out
+    }
+
+    /// Their places from the board of tick `from` on once more, weighed there by `by`.
+    fn again(&mut self, from: i32, by: impl Fn(usize, usize) -> f32) {
+        let t = self.t;
+        if self.seen.is_some_and(|s| from <= s) {
+            return;
+        }
+        let Some(k) = self.past.iter().position(|p| p.known.tick == from) else { return };
+        if !self.past[k].them.narrowed(t.w, &by) {
+            // (not where we thought at all: with any wait there)
+            let mut g = Guess((0..t.n * t.w).map(|k| by(k / t.w, k % t.w)).collect());
+            if !g.whole() {
+                return;
+            }
+            self.past[k].them = g;
+        }
+        for k in k + 1..self.past.len() {
+            let (at, odds) = (self.past[k].at, t.odds(self.past[k].at, &self.past[k].known));
+            let mut g = t.step(&self.past[k - 1].them, &odds);
+            if !g.narrowed(t.w, |b, _| (!t.sees[at][b] && b != at) as u8 as f32) {
+                g = t.anywhere(at);
+            }
+            self.past[k].them = g;
+        }
+        self.them = self.past.back().unwrap().them.clone();
+    }
+}

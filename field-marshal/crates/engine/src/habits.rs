@@ -20,6 +20,10 @@ use crate::Engine;
 const FAR: usize = 6;
 pub const FEET: usize = 7 * FAR + 4;
 pub const NUMBERS: usize = FEET + 20;
+/// A move ends where a shot from out of sight can hit whatever the fighter then does, and the gun is ready.
+pub const BLIND: usize = FEET + 4;
+/// How far outside the zone a move ends, by the zone of the next tick and by that of 16 ticks on.
+pub const ZONE: std::ops::Range<usize> = FEET + 5..FEET + 7;
 pub type Numbers = [f32; NUMBERS];
 
 fn bucket(d: i32) -> usize {
@@ -133,10 +137,11 @@ pub fn numbers(facts: &Facts, e: &Engine, s: &State, i: usize, other: P, part: P
         .collect()
 }
 
-/// What a weight is for: the tiles, the feet and the pads, or the weapons, the power-up and the hp too.
+/// What a weight is for: the tiles, the feet and the pads (`Dark`: and shots from out of sight and the zone), or the weapons, the power-up and the hp too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Map,
+    Dark,
     Weapons,
     All,
 }
@@ -160,6 +165,7 @@ impl Part {
         match self {
             Part::All => true,
             Part::Map => weight < FEET + 4 || (AT_SPOT..ARMED).contains(&weight),
+            Part::Dark => Part::Map.has(weight) || weight == BLIND || ZONE.contains(&weight),
             Part::Weapons => !(FEET + 4..FEET + 10).contains(&weight),
         }
     }
@@ -253,9 +259,16 @@ pub struct Odds {
 /// What the weights make of every move over the whole map, before it is turned into odds, as `Odds` has them; `f32::MIN`
 /// for a move there is not.
 pub fn sums(facts: &Facts, e: &Engine, s: &State, i: usize, w: &[f32]) -> Vec<f32> {
+    let all: Vec<usize> = (0..facts.m.tiles.len()).collect();
+    sums_of(facts, e, s, i, w, Part::Map, &all)
+}
+
+/// The same for the other on some tiles only (their places in `MoveMap::tiles`), with the weights of any part.
+pub fn sums_of(facts: &Facts, e: &Engine, s: &State, i: usize, w: &[f32], part: Part, others: &[usize]) -> Vec<f32> {
     let m = facts.m;
     let n = m.tiles.len();
-    let rows = crate::movemap::parallel(n, |a| {
+    let rows = crate::movemap::parallel(others.len(), |k| {
+        let a = others[k];
         let other = m.tile(m.tiles[a]);
         let mut out = vec![f32::MIN; 4 * GOS * n];
         for (b, tile) in m.tiles.iter().enumerate().filter(|b| b.0 != a) {
@@ -264,7 +277,7 @@ pub fn sums(facts: &Facts, e: &Engine, s: &State, i: usize, w: &[f32]) -> Vec<f3
                 let f = &mut s.fighters[i];
                 (f.pos, f.state, f.cd_move, f.cd_dash) = (m.tile(*tile), FState::Idle, (can & 1 == 0) as i32, 5 * (can & 2 == 0) as i32);
                 s.fighters[1 - i].pos = other;
-                for (go, x) in marks(facts, e, &s, i, other, Part::Map) {
+                for (go, x) in marks(facts, e, &s, i, other, part) {
                     out[(can * GOS + go) * n + b] = x.iter().map(|(k, x)| w[*k as usize] * x).sum();
                 }
             }
