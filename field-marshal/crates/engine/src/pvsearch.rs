@@ -69,6 +69,28 @@ pub struct PvConfig {
     /// (`stayout::StayOut::price`): taken off its turns' results where the root picks. What the root
     /// tells of its turns stays as found.
     pub root_price: [[f32; GOS]; 2],
+    /// The same for a move together with an attack, by the attack's place in the rules' list, on top of
+    /// the move's own: less than nothing for a turn that wins more than the search sees.
+    pub root_with: [[[f32; GOS]; ATTACKS]; 2],
+}
+
+/// Room for the rules' attacks in `PvConfig::root_with`.
+pub const ATTACKS: usize = 4;
+
+impl PvConfig {
+    /// What turn `t` of fighter `x` costs at the root (`root_price`, `root_with`).
+    pub fn price(&self, x: usize, t: &RawTurn) -> f32 {
+        let go = go_of(t);
+        let with = match t.attack {
+            AttackIn::Named { attack, .. } => self.root_with[x].get(attack as usize).map_or(0.0, |w| w[go]),
+            _ => 0.0,
+        };
+        self.root_price[x][go] + with
+    }
+    /// Whether some turn of fighter `x` has a price at the root.
+    pub fn priced(&self, x: usize) -> bool {
+        self.root_price[x].iter().chain(self.root_with[x].iter().flatten()).any(|p| *p != 0.0)
+    }
 }
 
 /// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
@@ -84,7 +106,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2] }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2] }
     }
 }
 
@@ -875,12 +897,12 @@ fn select_wide(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
     best.1
 }
 
-/// `select_plain` with a price on each move (`PvConfig::root_price`).
-fn select_dear(list: &[Act], price: &[f32; GOS], c: f32, root_n: f32, unseen: f32) -> usize {
+/// `select_plain` for the root of fighter `x` with a price on its turns (`PvConfig::price`).
+fn select_dear(list: &[Act], cfg: &PvConfig, x: usize, root_n: f32, unseen: f32) -> usize {
     let mut best = (f32::MIN, 0);
     for (i, a) in list.iter().enumerate() {
         let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
-        let u = q - price[go_of(&a.turn())] + c * a.prior * root_n / (1.0 + a.n as f32);
+        let u = q - cfg.price(x, &a.turn()) + cfg.c * a.prior * root_n / (1.0 + a.n as f32);
         if u > best.0 {
             best = (u, i);
         }
@@ -1096,11 +1118,10 @@ impl<'a> Search<'a> {
     }
 
     fn select(&self, node: usize, x: usize) -> usize {
-        let price = &self.cfg.root_price[x];
-        if node == 0 && price.iter().any(|p| *p != 0.0) {
+        if node == 0 && self.cfg.priced(x) {
             let nd = &self.nodes[0];
             let unseen = if x == 0 { nd.v } else { -nd.v } - self.cfg.fpu;
-            return select_dear(&nd.acts[x], price, self.cfg.c, (nd.n.max(1) as f32).sqrt(), unseen);
+            return select_dear(&nd.acts[x], &self.cfg, x, (nd.n.max(1) as f32).sqrt(), unseen);
         }
         select_in(&self.nodes[node], x, &self.cfg)
     }

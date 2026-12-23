@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::pvsearch::{aims_of, earned, hold_root, lead_turns, widen, Act, PvConfig};
-use victris_engine::stayout::go_of;
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -523,10 +522,10 @@ impl<C: Chip> Flow<C> {
             }
         }
     }
-    /// The prices of the root's moves (`PvConfig::root_price`), turn by turn: again whenever its lists change.
+    /// The prices of the root's turns (`PvConfig::price`), one by one: again whenever its lists change.
     fn price_root(&mut self, cfg: &PvConfig) {
-        for (x, price) in cfg.root_price.iter().enumerate() {
-            let dear: Vec<f32> = if price.iter().any(|p| *p != 0.0) { self.lists()[x].iter().map(|a| price[go_of(&a.turn())]).collect() } else { Vec::new() };
+        for x in 0..2 {
+            let dear: Vec<f32> = if cfg.priced(x) { self.lists()[x].iter().map(|a| cfg.price(x, &a.turn())).collect() } else { Vec::new() };
             unsafe { gs_flow_dear(self.f, x as u32, dear.as_ptr(), dear.len() as u32) };
         }
     }
