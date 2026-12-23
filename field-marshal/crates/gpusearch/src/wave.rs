@@ -315,9 +315,23 @@ const PATIENT: f64 = f64::MAX;
 /// Shots ahead of a moving target at the root (`pvsearch::Search::lead`).
 pub type Lead<'a> = crate::flow::Lead<'a>;
 
+/// What tells a search the time.
+pub trait Clock: Sync {
+    fn now(&self) -> Instant;
+    fn sleep(&self, time: Duration);
+}
+/// The machine's.
+pub struct Machine;
+impl Clock for Machine {
+    fn now(&self) -> Instant { Instant::now() }
+    fn sleep(&self, time: Duration) { std::thread::sleep(time) }
+}
+
 /// A search and its tree.
 pub struct Waves<C: Sea> {
     pub sea: C,
+    /// (a test may have one of its own, which goes on only when everybody waits: `chipwaves.rs` of the bot)
+    pub time: &'static dyn Clock,
     how: WaveHow,
     root: u32,
     out: usize,
@@ -328,7 +342,7 @@ pub struct Waves<C: Sea> {
     /// what it may use of the chip (`share`), and the GPU's time that it has left of that
     pub share: &'static Share,
     purse: Purse,
-    clock: Instant,
+    since: Instant,
     /// when each hand-over that is out went, with how many waves, and when the last one came back
     began: VecDeque<(Instant, u32)>,
     ended: Instant,
@@ -377,7 +391,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -403,7 +417,7 @@ impl<C: Sea> Waves<C> {
     pub(crate) fn wait(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
         self.close();
         while self.out > 0 {
-            let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()));
+            let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(self.time.now()).as_secs_f64()));
             self.lost |= r.is_err();
             if !r? { return Ok(false); }
             self.came();
@@ -415,7 +429,7 @@ impl<C: Sea> Waves<C> {
         let some = !self.lost && self.sea.close();
         if some {
             self.out += 1;
-            self.began.push_back((Instant::now(), 0));
+            self.began.push_back((self.time.now(), 0));
             self.paid.push_back((0.0, 0));
         }
         some
@@ -427,7 +441,7 @@ impl<C: Sea> Waves<C> {
         let ask = &WAsk { levels: (unsafe { std::ptr::read_volatile(&self.sea.store().count.reach) } + 5).clamp(10, LEVELS as u32), ..*ask };
         self.sea.go(ask, plant);
         self.out += 1;
-        self.began.push_back((Instant::now(), ask.waves));
+        self.began.push_back((self.time.now(), ask.waves));
         let cost = self.cost * ask.waves as f64;
         self.purse.pays(cost);
         self.paid.push_back((cost, ask.waves));
@@ -435,7 +449,7 @@ impl<C: Sea> Waves<C> {
     /// The oldest wave is back. Those that have told how long the GPU worked on them have cost that and not what was paid.
     fn came(&mut self) {
         self.out -= 1;
-        let now = Instant::now();
+        let now = self.time.now();
         let (from, waves) = self.began.pop_front().map_or((self.ended, 1), |(b, waves)| (b.max(self.ended), waves));
         // (one that hung for once must not end the moves after it early)
         if waves > 0 { self.pace += 0.3 * (now.saturating_duration_since(from).min(GRACE).as_secs_f64() / waves as f64 - self.pace); }
@@ -454,7 +468,7 @@ impl<C: Sea> Waves<C> {
     /// Its part of the chip now, and whether a wave may go.
     pub(crate) fn may(&mut self) -> (Part, bool) {
         let part = self.share.now();
-        (part, self.purse.may(self.clock.elapsed().as_secs_f64(), &part))
+        (part, self.purse.may(self.time.now().saturating_duration_since(self.since).as_secs_f64(), &part))
     }
 
     /// `wait`, until the Neural Engine has nothing of the tree's any more.
@@ -571,7 +585,7 @@ impl<C: Sea> Waves<C> {
                 real = n;
             }
             // (a wave that is out ends after the time is up by as long as is left of it)
-            let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+            let left = until.map(|u| u.saturating_duration_since(self.time.now()).as_secs_f64());
             // (and with two at once the last one's second half comes after that)
             let ahead_of_it = self.began.iter().map(|b| b.1).sum::<u32>() as f64 + if ask.both != 0 { 1.0 } else { 0.5 };
             // (lines count as they go down: some may be dropped, so `visits` is only sure once nothing is out)
@@ -579,19 +593,19 @@ impl<C: Sea> Waves<C> {
             if over { self.close(); }
             let (part, may) = self.may();
             if self.out > 0 && (over || self.out >= if part.out >= 2 { ahead } else { 1 }) {
-                let t = Instant::now();
+                let t = self.time.now();
                 let r = self.sea.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(t).as_secs_f64()));
                 self.lost |= r.is_err();
                 if !r? { break; }
-                self.idle += t.elapsed().as_secs_f64();
+                self.idle += self.time.now().saturating_duration_since(t).as_secs_f64();
                 self.came();
                 continue;
             }
             if over { break; }
             if !may {
-                let t = Instant::now();
-                if !self.sea.idle() { std::thread::sleep(Duration::from_secs_f64(self.purse.wait(&part).clamp(20e-6, LOOK).min(left.unwrap_or(LOOK)))); }
-                self.idle += t.elapsed().as_secs_f64();
+                let t = self.time.now();
+                if !self.sea.idle() { self.time.sleep(Duration::from_secs_f64(self.purse.wait(&part).clamp(20e-6, LOOK).min(left.unwrap_or(LOOK)))); }
+                self.idle += self.time.now().saturating_duration_since(t).as_secs_f64();
                 continue;
             }
             ask.width = part.lines(self.how.width, self.how.width / 4);
@@ -608,12 +622,12 @@ impl<C: Sea> Waves<C> {
             if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
                 if !self.settle(until)? || self.held { break; }
                 // (what the time left is not enough for is done in the next move, whose tree is smaller too)
-                let t = Instant::now();
+                let t = self.time.now();
                 // (not where there would be no line at all: held up once, it would seem to take too long for ever after)
                 if ask.first_x < 0 && self.visits() > from && until.is_some_and(|u| u.saturating_duration_since(t).as_secs_f64() < self.takes.min(0.03)) { break; }
                 full += 1;
                 if full > 8 || !self.make_room(None) { break; }
-                self.takes = t.elapsed().as_secs_f64();
+                self.takes = self.time.now().saturating_duration_since(t).as_secs_f64();
                 ask.root = self.root;
                 continue;
             }
@@ -641,7 +655,7 @@ impl<C: Sea> Waves<C> {
             if !r? { break; }
             self.came();
         }
-        let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        let left = until.map(|u| u.saturating_duration_since(self.time.now()).as_secs_f64());
         let on_the_way = self.began.iter().map(|b| b.1).sum::<u32>() as f64 + if self.how.both { 1.0 } else { 0.5 };
         if hold || left.is_some_and(|l| l <= self.pace * on_the_way) {
             self.close();
