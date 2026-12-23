@@ -190,6 +190,23 @@ fn kind(go: usize) -> usize {
     (go > 0) as usize + (go > 8) as usize
 }
 
+/// How likely each aim from a tile is the one of a shot fired from there out of sight (`KEEN`): `meets`, how likely each meets us where they think we are, and where
+/// we are.
+fn aims_taken(meets: [&[f32]; 2], share: &mut Vec<f32>) {
+    let n = meets[0].len();
+    share.clear();
+    share.resize(n, ANY / n as f32);
+    for (meets, part) in meets.iter().zip([1.0 - KNOWS, KNOWS]) {
+        let best = meets.iter().copied().fold(1e-6, f32::max);
+        let keen = (KEEN.0 + KEEN.1 * (best.max(1e-3) / 0.1).ln()).max(0.1);
+        // (most meet nothing: what is left of those keeps a tile from which no aim meets anything from being none)
+        let none = 1e-4f32.powf(keen);
+        let odds = |x: f32| if x > 0.0 { (x / best + 1e-4).powf(keen) } else { none };
+        let all: f32 = meets.iter().map(|x| odds(*x)).sum();
+        share.iter_mut().zip(*meets).for_each(|(s, x)| *s += (1.0 - ANY) * part * odds(*x) / all);
+    }
+}
+
 impl<'a> Tables<'a> {
     /// `weights`: those of `habits::Part::Dark`, and after them how much they count and `COMES` (without: 1 and nothing).
     pub fn new(e: &'a Engine, facts: &'a Facts, mut weights: Vec<f32>) -> Tables<'a> {
@@ -314,19 +331,8 @@ impl<'a> Tables<'a> {
 
     /// How likely each aim from this tile is the one of a shot they fire from there out of sight, by where they think we are from then on and where we are.
     fn aimed(&self, from: usize, sums: [&[f32]; 2], share: &mut Vec<f32>) {
-        let aims = self.aims.of(from);
-        share.clear();
-        share.resize(aims.len(), ANY / aims.len() as f32);
-        for (sums, part) in sums.iter().zip([1.0 - KNOWS, KNOWS]) {
-            let meets: Vec<f32> = aims.clone().map(|a| self.aims.meets(a, sums)).collect();
-            let best = meets.iter().copied().fold(1e-6, f32::max);
-            let keen = (KEEN.0 + KEEN.1 * (best.max(1e-3) / 0.1).ln()).max(0.1);
-            // (most meet nothing: what is left of those keeps a tile from which no aim meets anything from being none)
-            let none = 1e-4f32.powf(keen);
-            let odds = |x: f32| if x > 0.0 { (x / best + 1e-4).powf(keen) } else { none };
-            let all: f32 = meets.iter().map(|x| odds(*x)).sum();
-            share.iter_mut().zip(&meets).for_each(|(s, x)| *s += (1.0 - ANY) * part * odds(*x) / all);
-        }
+        let meets = sums.map(|sums| self.aims.of(from).map(|a| self.aims.meets(a, sums)).collect::<Vec<f32>>());
+        aims_taken([&meets[0], &meets[1]], share);
     }
 
     /// How likely a shot meets someone who is on these places after each tick of its flight.
@@ -1223,6 +1229,34 @@ mod tests {
                 let sum = |a: usize| (t.aims.of(a).len(), t.aims.of(a).map(|k| t.aims.hits(k).len()).sum::<usize>());
                 assert_eq!(sum(a), sum(m.place(m.image(m.tiles[a], *x))));
             }
+        }
+    }
+
+    /// The aims are taken as strictly as songbird takes them. The numbers: 4,600 of its shots from out of sight, from the half of the games that nothing was fitted
+    /// on. By map and by how likely the best aim of the tile meets us: that chance on average, how many aims meet us not at all, up to 0.1, 0.3, 0.6, 0.9 times and
+    /// as often as the best one, how often those do beside it on average, and how many of its shots went into the first two and into the last two of these.
+    /// (Taken as it was before, by e to the power of 3.5 times that, half of its shots went into the first two: a shot was on us 2.5 times as often as said on pillars.)
+    #[test]
+    fn songbird_takes_the_aims_that_meet_us() {
+        let counted: [(f32, [usize; 6], [f32; 6], f32, f32); 8] = [
+            (0.026, [58, 38, 10, 6, 3, 3], [0.0, 0.027, 0.174, 0.438, 0.730, 1.0], 0.198, 0.478),
+            (0.092, [58, 48, 8, 5, 2, 2], [0.0, 0.018, 0.181, 0.434, 0.738, 1.0], 0.161, 0.564),
+            (0.243, [60, 48, 6, 4, 3, 2], [0.0, 0.013, 0.187, 0.428, 0.752, 1.0], 0.117, 0.662),
+            (0.559, [60, 41, 6, 4, 4, 4], [0.0, 0.014, 0.177, 0.465, 0.746, 1.0], 0.113, 0.774),
+            (0.030, [71, 44, 12, 7, 4, 2], [0.0, 0.023, 0.180, 0.429, 0.742, 1.0], 0.123, 0.441),
+            (0.094, [65, 57, 10, 6, 4, 3], [0.0, 0.022, 0.177, 0.434, 0.748, 1.0], 0.166, 0.458),
+            (0.236, [71, 49, 9, 7, 4, 4], [0.0, 0.017, 0.181, 0.435, 0.751, 1.0], 0.134, 0.585),
+            (0.555, [66, 45, 11, 9, 6, 6], [0.0, 0.018, 0.200, 0.430, 0.746, 1.0], 0.088, 0.685),
+        ];
+        for (best, many, beside, far, near) in counted {
+            let meets: Vec<f32> = many.iter().zip(beside).flat_map(|(n, x)| std::iter::repeat_n(x * best, *n)).collect();
+            let mut share = Vec::new();
+            aims_taken([&meets, &meets], &mut share);
+            assert!((share.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+            let said = |on: &dyn Fn(f32) -> bool| share.iter().zip(&meets).filter(|x| on(x.1 / best)).map(|x| x.0).sum::<f32>();
+            let (low, high) = (said(&|x| x <= 0.1), said(&|x| x > 0.6));
+            assert!((low - far).abs() < 0.08, "best aim {best}: {low:.3} of the shots on aims that hardly meet us, counted {far}");
+            assert!((high - near).abs() < 0.12, "best aim {best}: {high:.3} of the shots on the good aims, counted {near}");
         }
     }
 }
