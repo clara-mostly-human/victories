@@ -22,14 +22,14 @@ fn main() {
     let (book, _) = Book::read(&e, &text);
     println!("the file has {}", book.lines);
     // positions near setups: a line's tiles, turned or not, and waits drawn so that many are on
-    let lines: Vec<serde_json::Value> = text.lines().step_by(3).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<&str> = text.lines().step_by(3).collect();
     let mut dice = 5u64;
     let mut below = |n: usize| {
         dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((dice >> 33) % n as u64) as usize
     };
     let states: Vec<_> = (0..400_000).map(|_| {
-        let l = &lines[below(lines.len())];
+        let l: serde_json::Value = serde_json::from_str(lines[below(lines.len())]).unwrap();
         let (x, y, swap) = (below(2) == 0, below(2) == 0, below(2));
         let at = |k: &str| {
             let v = |i: usize| l[k][i].as_i64().unwrap() as i32;
