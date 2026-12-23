@@ -336,6 +336,23 @@ impl MapData {
         }
     }
 
+    /// Works out the aims of `shot_aim`, and with `walls` those of `shot_aim_off_wall`, from every
+    /// tile now: some 8 ms a tile and kind, 3 to 5 s a map in all, which a search that meets the
+    /// tiles for the first time would otherwise pay in the middle of a turn. They are kept for the
+    /// process, so once is enough for every match on a map with these walls.
+    pub fn work_out_shots(&self, walls: bool) {
+        for i in 0..self.w * self.h {
+            let from = [i % self.w, i / self.w];
+            if self.is_wall(from) {
+                continue;
+            }
+            self.reach[i as usize].get_or_init(|| self.reach_from(from));
+            if walls {
+                self.bounce[i as usize].get_or_init(|| self.bounce_from(from));
+            }
+        }
+    }
+
     fn bounce_from(&self, from: P) -> Box<[[i8; 2]]> {
         let n = (self.w * self.h) as usize;
         let mut aim = vec![[0i8; 2]; n];

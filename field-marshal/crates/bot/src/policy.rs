@@ -47,6 +47,9 @@ use victris_engine::Engine;
 #[derive(Clone, Debug)]
 pub struct Playbook {
     pub name: String,
+    /// `"maps": {"<map>": {...}}`: settings of one map, laid over the others when a match is played there
+    /// (`Playbook::on_map`); here the whole settings of that map, as JSON.
+    pub maps: std::collections::HashMap<String, Value>,
     /// what a ranged shot must be worth before it is fired (it costs the cooldown)
     pub fire_cost: f64,
     pub repulsor_cost: f64,
@@ -263,6 +266,9 @@ pub struct Playbook {
     pub tree_pv_fog_ticks: u32,
     /// The tracker reads where a hidden opponent stands off its own shots (`Tracker::shot_origin`).
     pub track_shot_origin: bool,
+    /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
+    /// worked out from what is shown afterwards.
+    pub track_unseen: bool,
     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
@@ -667,6 +673,7 @@ impl Default for Playbook {
     fn default() -> Self {
         Playbook {
             name: "matrix-5".into(),
+            maps: Default::default(),
             fire_cost: 3.0,
             repulsor_cost: 1.0,
             frost_cost: 0.5,
@@ -758,6 +765,7 @@ impl Default for Playbook {
             tree_pv_fog: false,
             tree_pv_fog_ticks: 0,
             track_shot_origin: false,
+            track_unseen: false,
             tree_pv_fog_maps: Vec::new(),
             tree_pv_fog_guesses: 3,
             tree_pv_open: false,
@@ -885,9 +893,21 @@ impl Playbook {
         b
     }
 
+    /// The settings for a match on `map`: these, or with the map's own laid over them.
+    pub fn on_map(&self, map: &str) -> Playbook {
+        self.maps.get(map).map_or_else(|| self.clone(), |v| Playbook::from_json(&self.name, v))
+    }
+
     /// The default playbook with any fields in `v` replaced.
     pub fn from_json(name: &str, v: &Value) -> Playbook {
         let mut p = Playbook { name: name.to_string(), ..Playbook::default() };
+        for (map, over) in v.get("maps").and_then(Value::as_object).into_iter().flatten() {
+            let (Some(all), Some(over)) = (v.as_object(), over.as_object()) else { continue };
+            let mut all = all.clone();
+            all.remove("maps");
+            all.extend(over.clone());
+            p.maps.insert(map.clone(), Value::Object(all));
+        }
         // "book": {"<map>/<seat>": {"book": [{"tick", "pos", "turn"}, ...]} or [...] }
         if let Some(books) = v.get("book").and_then(Value::as_object) {
             for (key, b) in books {
@@ -1040,6 +1060,9 @@ impl Playbook {
         }
         if let Some(a) = v.get("tree_pv_fog_maps").and_then(Value::as_array) {
             p.tree_pv_fog_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        }
+        if let Some(x) = v.get("track_unseen").and_then(Value::as_bool) {
+            p.track_unseen = x;
         }
         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
             p.track_shot_origin = x;
@@ -2318,6 +2341,50 @@ pub fn warm(pb: &Playbook) {
     }
 }
 
+/// Reads the networks the playbook's searches use on the processor, every map's, on a thread of its own, before the
+/// first match: a big one is 10 MB of text, which at the first decision on its map would cost ticks. Then it works
+/// out the aims of the shots past corners and off walls (`MapData::work_out_shots`), some seconds a map: the searches
+/// of the first match met them one tile after the other, and a turn could take 1.3 s in place of 450 ms.
+pub fn read_ahead(pb: &Playbook) {
+    let pb = pb.clone();
+    std::thread::spawn(move || {
+        read_networks(&pb);
+        // (a thread a map: the first match can be seconds away)
+        std::thread::scope(|sc| {
+            for map in victris_engine::shipped::MAP_NAMES {
+                sc.spawn(|| work_out_shots(&pb, map));
+            }
+        });
+    });
+}
+
+fn read_networks(pb: &Playbook) {
+    for map in victris_engine::shipped::MAP_NAMES {
+        let dir = pb.on_map(map).tree_pv_dir;
+        if !dir.is_empty() {
+            pv_net(&format!("{dir}/{map}.json"));
+        }
+    }
+}
+
+/// The aims past corners and off walls that the playbook's searches on `map` ask for, all of them.
+fn work_out_shots(pb: &Playbook, map: &str) {
+    let on = pb.on_map(map);
+    let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
+    if level > 0 && !on.tree_pv_dir.is_empty() {
+        Engine::shipped(map).map.work_out_shots(level > 1);
+    }
+}
+
+/// `read_ahead`'s work on the maps named, done when it returns: for matches between playbooks, whose
+/// moves are to take what they take in a bot that has been up for a minute.
+pub fn ready(pb: &Playbook, maps: &[String]) {
+    read_networks(pb);
+    for map in maps {
+        work_out_shots(pb, map);
+    }
+}
+
 fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
     let idle = Decision { turn: RawTurn::IDLE, sims: 0, score: 0.0, note: "cannot act" };
     let Some(s) = t.belief else { return idle };
@@ -2611,13 +2678,16 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
                 done += search.iterate_threads(&s, count, threads, Some(started + std::time::Duration::from_millis(plain_until)));
             } else {
-                loop {
-                    let chunk = if pb.tree_iters > 0 { (plain_iters.max(1).saturating_sub(done)).min(500) } else if note == "pv-gpu-late" { 50 } else { 500 };
+                while pb.tree_iters > 0 {
+                    let chunk = plain_iters.max(1).saturating_sub(done).min(500);
                     search.iterate(&s, chunk);
                     done += chunk;
-                    if (pb.tree_iters > 0 && done >= plain_iters) || started.elapsed().as_millis() as u64 >= plain_until {
+                    if done >= plain_iters || started.elapsed().as_millis() as u64 >= plain_until {
                         break;
                     }
+                }
+                if pb.tree_iters == 0 {
+                    done += lines_by(&mut search, &s, started + std::time::Duration::from_millis(plain_until));
                 }
             }
             let root = search.root();
@@ -3775,6 +3845,16 @@ fn stake(t: &Tracker, s: &State) -> u16 {
     near + (50 - (us.hp as i32 - them.hp as i32).clamp(0, 20) * 5 / 2) as u16
 }
 
+/// Lines from `root` on one thread until `by`, the clock looked at before each of them; the first 2 are played whatever
+/// it says, and up to 500 in 3 ms more, for a search that begins with no time left. Returns how many. (In blocks of 500
+/// with a look at the clock after each, a block of the first moves of a bot just started took a second.)
+fn lines_by(search: &mut victris_engine::pvsearch::Search<'_>, root: &State, by: Instant) -> u32 {
+    let least = by.max(Instant::now() + std::time::Duration::from_millis(3));
+    search.iterate(root, 2);
+    let lines = 2 + search.iterate_threads(root, 498, 1, Some(least));
+    lines + if lines == 500 { search.iterate_threads(root, u32::MAX, 1, Some(by)) } else { 0 }
+}
+
 /// The learned search's decision on a tick with the opponent out of sight (`tree_pv_fog_ticks`).
 ///
 /// A guess is the position with the opponent's fighter set down somewhere it could be. The
@@ -3987,14 +4067,16 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
                     lines = 0;
                 }
             }
-            while !on_gpu {
-                // (with no time left a few lines are enough)
-                let chunk = if share > 0 { share.saturating_sub(lines).min(500) } else if seat.is_some() { 50 } else { 500 };
+            while !on_gpu && share > 0 {
+                let chunk = share.saturating_sub(lines).min(500);
                 search.iterate(&root, chunk);
                 lines += chunk;
-                if (share > 0 && lines >= share) || (share == 0 && started.elapsed().as_millis() as u64 >= until) {
+                if lines >= share {
                     break;
                 }
+            }
+            if !on_gpu && share == 0 {
+                lines += lines_by(&mut search, &root, started + std::time::Duration::from_millis(until));
             }
             let found = (search.root(), search.root_earned(), search.value(), lines);
             search.end();

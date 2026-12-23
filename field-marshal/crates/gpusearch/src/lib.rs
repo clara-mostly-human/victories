@@ -39,6 +39,8 @@ pub const DIR_EXTRA: usize = DIRW * DIRW;
 pub const EXTRA: usize = 32;
 pub const LISTS: usize = 160;
 pub const CAPIN: usize = 192;
+/// ticks since a thing was seen that are told apart
+const AGES: i32 = 40;
 /// numbers of a view: its score, 68 kinds of turn, 3 spare
 pub const OUT: usize = 72;
 
@@ -53,7 +55,9 @@ pub struct GShot { pub meta: u8, pub k: u8, pub px: u8, pub py: u8, pub ox: u8, 
 pub struct GArea { pub owner: u8, pub attack: u8, pub px: u8, pub py: u8, pub launched: i16, pub explodes: i16 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GPos { pub tick: i16, pub zone: u8, pub n_shot: u8, pub n_area: u8, pub avail: u8, pub result: u8, pub flags: u8, pub respawn: [i16; PADS], pub f: [GF; 2], pub s: [GShot; SHOTS], pub a: [GArea; AREAS] }
+pub struct GPos { pub tick: i16, pub zone: u8, pub n_shot: u8, pub n_area: u8, pub avail: u8, pub result: u8, pub flags: u8, pub respawn: [i16; PADS], pub f: [GF; 2], pub s: [GShot; SHOTS], pub a: [GArea; AREAS],
+    /// whose knowledge it is (2: nobody's) and for how many ticks that one has not seen the other fighter and each pad, 40 at most
+    pub who: u8, pub other: u8, pub seen: [u8; PADS], pub spare: [u8; 2] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GSweep { pub a: u32, pub b: u32, pub fx: u16, pub fy: u16 }
@@ -94,7 +98,10 @@ impl GAims {
 #[derive(Clone)]
 pub struct Tables { pub rules: GRules, pub walls: Vec<u8>, pub free: Vec<u32>, pub los: Vec<u8>, pub near: Vec<u64>, pub sweeps: Vec<GSweep>, pub dirs: Vec<GDir>, pub reach: Vec<i8>, pub bounce: Vec<i8>, speed: i32,
     /// whether `encode` lists three groups (`rows`) for the inputs that hang on tiles alone; the graphics chip always does
-    pub sums: bool }
+    pub sums: bool,
+    /// whether positions carry how long ago each thing was seen (`State::since`): only for a network that has learned from it, since
+    /// positions that differ in that alone are different ones then
+    pub told: bool }
 
 impl Tables {
     /// Err: rules or a map the kernels do not cover (they are the shipped ones today), said in words. `corners`: fill the
@@ -156,7 +163,7 @@ impl Tables {
             }
         }
         let near = (0..w * h).map(|i| m.walls_near(at(i))).collect();
-        let mut t = Tables { rules: g, walls, free, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, sums: false };
+        let mut t = Tables { rules: g, walls, free, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, told: false, sums: false };
         t.sweeps = vec![GSweep::default(); t.dirs.len() * g.kmax as usize];
         for dy in -REACH..=REACH { for dx in -REACH..=REACH { t.direction((dy + REACH) as usize * DIRW + (dx + REACH) as usize, dx, dy)?; } }
         if corners {
@@ -254,6 +261,8 @@ impl Tables {
         g.n_shot = s.n_projectiles;
         for (i, a) in s.areas().iter().enumerate() { g.a[i] = GArea { owner: a.owner, attack: a.attack, px: a.pos[0] as u8, py: a.pos[1] as u8, launched: a.launched_tick as i16, explodes: a.explodes_tick as i16 }; }
         g.n_area = s.n_areas;
+        let ago = |seen: i16| (s.tick - seen as i32).clamp(0, AGES) as u8;
+        (g.who, g.other, g.seen) = if self.told && s.since.who < 2 { (s.since.who, ago(s.since.other), std::array::from_fn(|i| if i < self.rules.n_pads as usize { ago(s.since.pads[i]) } else { 0 })) } else { (2, 0, [0; PADS]) };
         Ok(g)
     }
 
@@ -283,6 +292,14 @@ impl Tables {
             if ([q.px as i32, q.py as i32], q.owner, q.attack, q.launched as i32, q.explodes as i32) != (a.pos, a.owner, a.attack, a.launched_tick, a.explodes_tick) { return differ(format!("blast {i}")); }
         }
         Ok(())
+    }
+
+    /// `same`, and what is told of how long ago each thing was seen as well.
+    pub fn told_same(&mut self, g: &GPos, s: &State) -> Result<(), String> {
+        self.same(g, s)?;
+        let want = self.pack(s)?;
+        // (once it is over nobody reads it)
+        if s.result.is_some() || (g.who, g.other, g.seen) == (want.who, want.other, want.seen) { Ok(()) } else { Err(format!("seen how long ago: kernel {:?}, engine {:?}", (g.who, g.other, g.seen), (want.who, want.other, want.seen))) }
     }
 
     pub fn raw(&self) -> RawTables { RawTables { rules: &self.rules, walls: self.walls.as_ptr(), free: self.free.as_ptr(), los: self.los.as_ptr(), near: self.near.as_ptr(), sweeps: self.sweeps.as_ptr(), dirs: self.dirs.as_ptr(), reach: self.reach.as_ptr(), bounce: self.bounce.as_ptr(), sums: self.sums as i32 } }

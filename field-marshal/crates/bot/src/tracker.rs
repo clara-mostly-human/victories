@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use victris_engine::geom::{add, chebyshev, DIR_VEC, P};
 use victris_engine::observe::{as_tile, can_see, View};
 use victris_engine::rules::AttackKind;
-use victris_engine::state::{Area, FState, Pad, Projectile, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
+use victris_engine::state::{Area, FState, Pad, Projectile, Since, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
 use victris_engine::step::UNLIMITED_TRAVEL;
 use victris_engine::turn::RawTurn;
 use victris_engine::{shipped, Engine, MapData, Rules};
@@ -368,6 +368,12 @@ impl Tracker {
         let sync = self.observe_inner(view, events, my_prev);
         if self.unseen_deeds {
             self.work_out(view, events, before);
+        }
+        // when it last saw the other and each pad, for the network's inputs
+        let mut since = before.0.map_or(Since::new(self.me), |b| b.since);
+        since.look(&self.engine.rules, &self.engine.map, view.tick, view.me.pos, view.enemy.as_ref().map(|x| x.pos));
+        if let Some(b) = self.belief.as_mut() {
+            b.since = Since { who: self.me as u8, ..since };
         }
         self.stats.count(&sync);
         let their_id = self.enemy_id();

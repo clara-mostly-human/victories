@@ -111,7 +111,7 @@ impl GpuNet {
                     x.idx[i] = (i * step + rng.below(step)) as u16;
                     x.val[i] = rng.unit() as f32;
                 }
-                (x.n, x.n0, x.n1) = (60, 60, 60);
+                (x.n, x.n0, x.n1, x.n2) = (60, 60, 60, 60);
                 self.put(k, v, &x);
                 net.forward(&x, &mut pass);
                 want.push((pass.g, pass.logits));
