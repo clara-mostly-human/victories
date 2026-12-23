@@ -1,4 +1,4 @@
-//! plan LIST DIR SETUPS [--ticks N] [--every K] [--show N] [--of NAME] [--rows OUT]: the searcher's proposals and the
+//! plan LIST DIR SETUPS [--ticks N] [--every K] [--show N] [--of NAME] [--rows OUT] [--net N --search LINES]: the searcher's proposals and the
 //! strategy's ranking of them on real turns.
 //!
 //! LIST has a game a line: id, date, the two bots' names with | between them. Prints --show turns of each plan (of the
@@ -12,17 +12,19 @@ use std::sync::Mutex;
 use std::time::Instant;
 use victris_engine::plan::{rank, Plan, Ranked, TERMS};
 use victris_engine::pvnet::PvNet;
+use victris_engine::pvsearch::{PvConfig, Search};
 use victris_engine::proposals::Searcher;
 use victris_engine::replay::parse_replay;
 use victris_engine::setupbook::Book;
 use victris_engine::state::{State, NO_BUFF};
+use victris_engine::movemap::GOS;
 use victris_engine::stayout::go_of;
 use victris_engine::Engine;
 
 /// game, seat, tick, plan, hp lead before, after 5, 10, 20 and 40 turns, the result (1 won, -1 lost, 0), the network's
 /// value, the seat's bot and the other's by their place in OUT.names, how many moves there were; then of the worth in all,
-/// of the start of a setup and of each term: what the move played has, the middle over all moves, the least and the most.
-const ROWS: usize = 14 + 4 * (2 + TERMS);
+/// of the start of a setup, of each term, and of what a search of --search lines makes of it: what the move played has, the middle over all moves, the least and the most.
+const ROWS: usize = 14 + 4 * (3 + TERMS);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,7 +51,7 @@ fn main() {
         Mutex::new(std::io::BufWriter::new(std::fs::File::create(o).unwrap()))
     });
     let (times, shown, next) = (Mutex::new(Vec::new()), Mutex::new(HashMap::<&str, usize>::new()), AtomicUsize::new(0));
-    let of = opt("--of");
+    let (of, lines) = (opt("--of"), number("--search", 0));
     std::thread::scope(|sc| {
         for _ in 0..number("--threads", 4) {
             sc.spawn(|| loop {
@@ -79,7 +81,7 @@ fn main() {
                         let t0 = Instant::now();
                         let Some(list) = searcher.propose(&e, s, x) else { continue };
                         let plan = Plan::of(&e, s, x, had);
-                        let ranked = rank(&e, s, x, plan, &list);
+                        let ranked = rank(&e, s, x, &plan.weights(), &list);
                         times.lock().unwrap().push(t0.elapsed().as_secs_f64() * 1e3);
                         let played = go_of(&r.ticks[k].turns[x]);
                         let Some(mine) = ranked.iter().find(|r| r.proposal.go == played) else { continue };
@@ -114,6 +116,19 @@ fn main() {
                             four(&all);
                             four(&|r| r.start);
                             (0..TERMS).for_each(|t| four(&|r| r.terms[t]));
+                            // by move, what its most looked at turn is worth
+                            let mut made = [(0, 0.0); GOS];
+                            if let (Some(net), true) = (&net, lines > 0) {
+                                let mut search = Search::new(&e, net, PvConfig { even_root: 0.5, max_nodes: 100_000, ..Default::default() });
+                                search.iterate(s, lines as u32);
+                                for (turn, n, q) in &search.root()[x] {
+                                    let to = &mut made[go_of(turn)];
+                                    if *n > to.0 {
+                                        *to = (*n, *q);
+                                    }
+                                }
+                            }
+                            four(&|r| made[r.proposal.go].1);
                         }
                     }
                 }
@@ -130,4 +145,4 @@ fn main() {
     println!("\n{} turns, both layers, ms: middle {:.2}, 90% {:.2}, 99% {:.2}, most {:.2}", times.len(), at(0.5), at(0.9), at(0.99), at(1.0));
 }
 
-const _: () = assert!(ROWS == 9 + 5 + 4 * (2 + TERMS));
+const _: () = assert!(ROWS == 9 + 5 + 4 * (3 + TERMS));

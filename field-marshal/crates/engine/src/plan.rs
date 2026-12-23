@@ -180,9 +180,8 @@ pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal) -> Terms {
     ]
 }
 
-/// The searcher's proposals for fighter `x` in the order of the plan, the best first.
-pub fn rank(e: &Engine, s: &State, x: usize, plan: Plan, list: &[Proposal]) -> Vec<Ranked> {
-    let w = plan.weights();
+/// The searcher's proposals for fighter `x` in the order of a plan's weights, the best first.
+pub fn rank(e: &Engine, s: &State, x: usize, w: &Terms, list: &[Proposal]) -> Vec<Ranked> {
     let mut out: Vec<Ranked> = list
         .iter()
         .map(|p| {

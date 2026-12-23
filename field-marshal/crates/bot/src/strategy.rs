@@ -3,7 +3,8 @@
 //!
 //! Playbook: `plan_within` (hp): the search's root is held to the moves that do at most so much less for the plan than
 //! the best one. `plan_price`: every hp a move is behind the best also costs it this much of the network's value.
-//! `plan_ticks`: how far ahead ways into setups are looked for. `setups`: the folder of the setups.
+//! `plan_ticks`: how far ahead ways into setups are looked for. `plan_terms`: every weight of the plans times this one
+//! (`plan::NAMES`), to see what each does in games. `setups`: the folder of the setups.
 
 use crate::policy::{setup_book, Playbook};
 use crate::tracker::Tracker;
@@ -11,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use victris_engine::movemap::GOS;
-use victris_engine::plan::{rank, Plan, Ranked};
+use victris_engine::plan::{rank, Plan, Ranked, Terms};
 use victris_engine::proposals::Searcher;
 use victris_engine::pvsearch::ATTACKS;
 use victris_engine::state::{State, NO_BUFF};
@@ -30,6 +31,7 @@ pub struct Root {
 #[derive(Clone, Debug)]
 pub struct Ranking {
     pub plan: Plan,
+    pub weights: Terms,
     pub list: Vec<Ranked>,
 }
 
@@ -71,7 +73,9 @@ pub fn ranking(t: &Tracker, pb: &Playbook, s: &State) -> Option<Ranking> {
         return Some(r);
     }
     let plan = Plan::of(e, s, me, had);
-    let r = Ranking { plan, list: rank(e, s, me, plan, &searcher.propose(e, s, me)?) };
+    let mut weights = plan.weights();
+    weights.iter_mut().zip(&pb.plan_terms).for_each(|(w, by)| *w *= *by as f32);
+    let r = Ranking { plan, weights, list: rank(e, s, me, &weights, &searcher.propose(e, s, me)?) };
     LAST.with(|l| {
         let mut l = l.borrow_mut();
         if l.len() >= 16 {
@@ -88,12 +92,12 @@ pub fn root(t: &Tracker, pb: &Playbook, s: &State) -> Option<Root> {
         return None;
     }
     let r = ranking(t, pb, s)?;
-    let all = |r: &Ranked| r.worth + r.start;
-    let best = r.list.iter().map(all).fold(f32::MIN, f32::max);
-    let mut out = Root { gos: 0, price: [0.0; GOS], with: [[0.0; GOS]; ATTACKS] };
+    let (best, worst) = (r.list[0].all(), r.list.last()?.all());
+    // (a move that is not on the list costs as much as the last one that is)
+    let mut out = Root { gos: 0, price: [(best - worst) * pb.plan_price as f32; GOS], with: [[0.0; GOS]; ATTACKS] };
     for m in &r.list {
         let go = m.proposal.go;
-        if pb.plan_within > 0.0 && best - all(m) <= pb.plan_within as f32 {
+        if pb.plan_within > 0.0 && best - m.all() <= pb.plan_within as f32 {
             out.gos |= 1 << go;
         }
         // (what an attack starts is taken off for that attack alone)
@@ -107,6 +111,24 @@ pub fn root(t: &Tracker, pb: &Playbook, s: &State) -> Option<Root> {
     Some(out)
 }
 
+/// The turn of the setup that is on, where starting it is the best move for the plan: one of its turns by the shares
+/// they were worked out with (`dice`: evenly from 0 to 1). The search has hardly any lines on such a turn, or none.
+pub fn starts(t: &Tracker, pb: &Playbook, s: &State, dice: f64) -> Option<RawTurn> {
+    if pb.plan_within <= 0.0 && pb.plan_price <= 0.0 {
+        return None;
+    }
+    if ranking(t, pb, s)?.list.first()?.start <= 0.0 {
+        return None;
+    }
+    let book = setup_book(pb, &t.engine)?;
+    let turns = book.turns(&book.on(s, t.me)?);
+    let mut left = dice as f32 * turns.iter().map(|t| t.0).sum::<f32>();
+    turns.iter().find(|t| {
+        left -= t.0;
+        left <= 0.0
+    }).map(|t| t.1)
+}
+
 /// With VICTRIS_PLAN_TRACE=HP in the environment: a line on stderr for every move the search chose in sight that is more
 /// than HP behind the plan's best one, with both and what the search made of each.
 pub fn trace(t: &Tracker, pb: &Playbook, s: &State, turn: &RawTurn, root: &[(RawTurn, u32, f32)]) {
@@ -114,10 +136,9 @@ pub fn trace(t: &Tracker, pb: &Playbook, s: &State, turn: &RawTurn, root: &[(Raw
     let Some(over) = *OVER.get_or_init(|| std::env::var("VICTRIS_PLAN_TRACE").ok()?.parse().ok()) else { return };
     let Some(r) = (pb.plan_within > 0.0 || pb.plan_price > 0.0).then(|| ranking(t, pb, s)).flatten() else { return };
     let (best, Some(mine)) = (&r.list[0], r.list.iter().find(|m| m.proposal.go == go_of(turn))) else { return };
-    let all = |r: &Ranked| r.worth + r.start;
     let seen = |go: usize| root.iter().filter(|a| go_of(&a.0) == go).map(|a| (a.1, a.2)).fold((0, f32::MIN), |b, a| (b.0 + a.0, b.1.max(if a.0 > 0 { a.1 } else { f32::MIN })));
-    if all(best) - all(mine) > over {
-        let show = |m: &Ranked| format!("{} | {} | search {:?}", m.proposal, m.parts(&r.plan.weights()), seen(m.proposal.go));
-        eprintln!("plan {} seat {} tick {} hp {} v {}: {}\n    best {:+.1} {}\n    mine {:+.1} {}", t.seed, t.me, s.tick, s.fighters[t.me].hp, s.fighters[1 - t.me].hp, r.plan.name(), all(best), show(best), all(mine), show(mine));
+    if best.all() - mine.all() > over {
+        let show = |m: &Ranked| format!("{} | {} | search {:?}", m.proposal, m.parts(&r.weights), seen(m.proposal.go));
+        eprintln!("plan {} seat {} tick {} hp {} v {}: {}\n    best {:+.1} {}\n    mine {:+.1} {}", t.seed, t.me, s.tick, s.fighters[t.me].hp, s.fighters[1 - t.me].hp, r.plan.name(), best.all(), show(best), mine.all(), show(mine));
     }
 }

@@ -1,5 +1,6 @@
 //! The searcher's list: every move a fighter has in a position, each with what it is good for and what it risks, in hp
-//! or as a chance, and nothing said about which of it matters now. That is the strategy's to say (`strategy::rank`).
+//! or as a chance, and nothing said about which of it matters now. That is the strategy's to say (`plan::rank`). A move
+//! that loses hp in the ticks looked at, against another there is, is not on the list.
 
 use crate::events::Event;
 use crate::geom::chebyshev;
@@ -61,12 +62,22 @@ pub struct Proposal {
     pub replies: u32,
 }
 
+/// A move is sound that is at most so many hp behind the best one in the ticks looked at.
+const SOUND: f32 = 4.0;
+
+impl Proposal {
+    /// The hp it wins or loses in the ticks looked at, both sides playing them well.
+    pub fn tactics(&self) -> f32 {
+        self.starts.map_or(self.into.hp, |s| s.1.max(self.into.hp)) - self.leaves.hp - self.air
+    }
+}
+
 impl Searcher {
     pub fn new(e: &Engine, book: &'static Book, ticks: usize) -> Searcher {
         Searcher { facts: Facts::of(e), book, ticks }
     }
 
-    /// Every move fighter `x` has. None when one of the two is dead or `x` has no move but to stand. While either is
+    /// The sound moves of fighter `x`. None when one of the two is dead or `x` has no move but to stand. While either is
     /// slowed or stunned no ways into setups are looked for.
     pub fn propose(&self, e: &Engine, s: &State, x: usize) -> Option<Vec<Proposal>> {
         let (o, facts) = (1 - x, self.facts);
@@ -126,6 +137,8 @@ impl Searcher {
             }
             out.push(p);
         }
+        let best = out.iter().map(Proposal::tactics).fold(f32::MIN, f32::max);
+        out.retain(|p| p.tactics() >= best - SOUND);
         Some(out)
     }
 }
@@ -213,7 +226,7 @@ mod tests {
             let start = s.tick;
             while s.pads[pads[n % 2]].available {
                 assert!(s.tick - start <= 2 * way + 1, "{from:?} to pad {} takes more than {way} steps", pads[n % 2]);
-                let list = rank(&e, &s, 0, Plan::First, &searcher.propose(&e, &s, 0).unwrap());
+                let list = rank(&e, &s, 0, &Plan::First.weights(), &searcher.propose(&e, &s, 0).unwrap());
                 e.step(&mut s, &[turn_of(list[0].proposal.go), RawTurn::IDLE]);
             }
             assert!(s.fighters[0].power_until > s.tick);

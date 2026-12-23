@@ -429,6 +429,8 @@ pub struct Playbook {
     pub plan_price: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
+    /// Every weight of the plans times this one, in the order of `plan::NAMES`; empty: as they are.
+    pub plan_terms: Vec<f64>,
     /// The same setups inside the learned search, in every position of its tree where the two see each
     /// other (`pvsearch::Tactics`): what an hp of one that is on adds to the network's value, before the
     /// `tanh` (0.008 is what real games say), and the share of the turn weights its own turns get. Only
@@ -778,6 +780,7 @@ impl Default for Playbook {
             plan_within: 0.0,
             plan_price: 0.0,
             plan_ticks: 3,
+            plan_terms: Vec::new(),
             setup_value: 0.0,
             setup_share: 0.0,
             tree_pv_corner_maps: Vec::new(),
@@ -1134,6 +1137,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("plan_ticks").and_then(Value::as_u64) {
             p.plan_ticks = x.clamp(1, 5) as usize;
+        }
+        if let Some(a) = v.get("plan_terms").and_then(Value::as_array) {
+            p.plan_terms = a.iter().filter_map(Value::as_f64).collect();
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);
@@ -3781,6 +3787,10 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
         if let Some(forced) = pv_snipe(t, pb, s, &offered) {
             turn = forced;
         }
+    }
+    if let Some(start) = crate::strategy::starts(t, pb, s, PvDice::new(t.seed, s.tick, pb, me, 0x5a17_93c4_e6b2_0d8f).next()) {
+        q = root[me].iter().find(|a| a.0 == start && a.1 > 0).map_or(q, |a| a.2);
+        turn = start;
     }
     crate::strategy::trace(t, pb, s, &turn, &root[me]);
     if pb.sure_push > 0 {
