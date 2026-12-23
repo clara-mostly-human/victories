@@ -119,6 +119,8 @@ struct Flow {
     std::vector<GAsk> asks;                     // wanted, not handed over yet
     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
     FlowTold told;
+    float coarse;                               // sums of results from here on are rounded up or down by chance (`flow_add`)
+    uint chance;
 };
 
 // where the lists of part `p` begin
@@ -288,13 +290,30 @@ PART static uint flow_new(Flow& f, uint from, uint pair) {
     }
     return id;
 }
+// `v` more for a sum of results. The larger the sum, the coarser are 32 bits: by .06 at 500,000 and more. Every line changes the sums by about as much
+// as the line before it, so rounded to the nearest they would all be rounded the same way, and with a million lines a turn's average came out up to .013
+// too high or too low, where good turns are .001 apart. So a large sum goes up or down by chance, as often as is right on average: what is left of
+// a million of them is some .00003.
+static inline void flow_add(Flow& f, float& w, float v) {
+    if (fabsf(w) < f.coarse) {
+        w += v;
+        return;
+    }
+    uint b;
+    float step;
+    memcpy(&b, &w, 4);
+    b &= 0x7f800000;
+    memcpy(&step, &b, 4);
+    f.chance = f.chance * 1664525 + 1013904223;
+    w = (float)((double)w + v + ((double)f.chance * 0x1p-32 - 0.5) * (step * 0x1p-23f));
+}
 // the line counts as (a, b) at step `s` from now on
 static inline void flow_as(Flow& f, FlowStep& s, float a, float b) {
     GNode& d = f.nodes[s.at];
     GAct &x = f.acts[d.acts[0] + (s.pair >> 16)], &y = f.acts[d.acts[1] + (s.pair & 0xffff)];
-    d.w += a - s.a;
-    x.w += a - s.a;
-    y.w += b - s.b;
+    flow_add(f, d.w, a - s.a);
+    flow_add(f, x.w, a - s.a);
+    flow_add(f, y.w, b - s.b);
     s.a = a;
     s.b = b;
 }
@@ -372,11 +391,11 @@ PART static inline int flow_on(Flow& f, uint slot, float& v) {
     float ga = alone ? 0.0f : (a->n > 0 ? a->w / (float)a->n : un0), gb = alone ? 0.0f : (b->n > 0 ? b->w / (float)b->n : un1);
     l.step[l.len++] = {node, pair, ga, gb};
     d.n++;
-    d.w += ga;
+    flow_add(f, d.w, ga);
     a->n++;
-    a->w += ga;
+    flow_add(f, a->w, ga);
     b->n++;
-    b->w += gb;
+    flow_add(f, b->w, gb);
     if (d.hi[0] <= i) d.hi[0] = i + 1;
     if (d.hi[1] <= j) d.hi[1] = j + 1;
     FlowKid* k = flow_next(f, node, pair);

@@ -25,7 +25,7 @@
       "columns-21",
       "pillars-21"
     ],
-    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-mix",
+    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
     "tree_pv_flight": 1024,
     "tree_pv_flight_loss": 0.0,
     "tree_pv_gpu_nodes": 300000,
@@ -48,25 +48,27 @@
     "track_heard_shot": true,
     "maps": {
       "columns-21": {
-        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-mix",
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
         "tree_pv_open": true,
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
         "tree_pv_unseen_frost": true,
         "tree_pv_unseen_lanes": true,
-        "tree_pv_unseen_odds": 2
+        "tree_pv_frost_reach": true,
+        "tree_pv_whole_list": true
       },
       "pillars-21": {
-        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-mix",
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
         "tree_pv_open": true,
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
         "tree_pv_unseen_frost": true,
         "tree_pv_unseen_lanes": true,
-        "tree_pv_unseen_odds": 2
+        "tree_pv_frost_reach": true,
+        "tree_pv_whole_list": true
       }
     }
   },
   "opponents": {},
-  "_note": "spy-master v15's playbook (columns 200 and pillars 140 of the isolation self-play, each side taught from its own view only) with one more setting on both maps: shots into the lanes an opponent out of sight can step into (tree_pv_unseen_lanes), which v15's program passes over. Networks, checks and the way back: isolation.md beside this file."
+  "_note": "spy-master v16's playbook (each side of the self-play taught from its own view only) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and two more settings on columns and pillars: turns that were missing from the search's list (tree_pv_frost_reach, tree_pv_whole_list), which older programs pass over. Networks, checks and the way back: isolation.md beside this file."
 }

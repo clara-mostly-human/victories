@@ -11,7 +11,7 @@ use victris_engine::state::{Since, State};
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::game::game as recorded;
-use victris_gpusearch::tree::{adds_up, adds_up_joined, once, GAct, GNode};
+use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, GAct, GNode, NONE};
 use victris_gpusearch::{GAims, GPos, Tables};
 
 fn net(map: &str) -> PvNet {
@@ -124,7 +124,8 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, held: bool, c: f3
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
-        let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
+        // (the wider lists, `reach` and `whole`, with the shots into the lanes: the scouts play them together)
+        let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, reach: lanes, whole: lanes, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
         // some moves ruled out at the root for one fighter, or a price on some of them and on attacks for both (0.06: some 6 hp)
         let cfg = match (held, g) {
             (true, 0) => PvConfig { root_gos: [0, 0b1_0010_1001_0110_1001], ..cfg },
@@ -541,4 +542,44 @@ fn a_clearing_that_is_given_up_changes_nothing() {
         adds_up(&tree.0[..nodes], tree.2, at).unwrap();
     }
     assert!(went_on >= if alone() { 10 } else { 3 }, "{went_on} of 10 searches went on");
+}
+
+/// The results of a position's lines are its turns' results, of either fighter, however many they are and also in a tree kept from the moves before: large sums are
+/// rounded, but not all the same way (`flow_add`). Rounded to the nearest they are off by a multiple of what is allowed here.
+#[test]
+fn large_sums_of_results_stay_true() {
+    let (map, how) = ("columns-21", FlowHow { most: 2048, ..FlowHow::with_room(900_000) });
+    let (net, e, cfg) = (net(map), Engine::shipped(map), PvConfig { lead_at: 256, ..PvConfig::default() });
+    let game = recorded(&e, &net, cfg, 40);
+    let off = [false, true].map(|nearest| {
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 512, 2), &how);
+        if nearest { f.rounded_to_nearest(); }
+        f.plant(0, &game[30].0, &cfg).unwrap();
+        let (mut most, mut large) = (0f64, 0);
+        for t in 30..33 {
+            assert_eq!(f.run(300_000, None, 2, None), Ok(300_000));
+            let (_, n, waiting) = f.told();
+            assert_eq!(waiting, 0);
+            let root = f.root_at();
+            let (nodes, _, acts, _) = f.chip.tree();
+            // (what does not lie under the root is given up)
+            let lives = |mut i: usize| loop { if i == root { return true; } if nodes[i].parent == NONE { return false; } i = nodes[i].parent as usize; };
+            for d in (0..n).filter(|&i| nodes[i].n > 50_000 && lives(i)).map(|i| &nodes[i]) {
+                for x in 0..2 {
+                    let sum: f64 = list(d, acts, x).iter().map(|a| a.w as f64).sum();
+                    most = most.max((d.w as f64 - [sum, -sum][x]).abs() / d.n as f64);
+                }
+                large += 1;
+            }
+            let ([a, b], pair) = ([game[t].0, game[t + 1].0], game[t].1);
+            let mut s = a;
+            e.step(&mut s, &pair);
+            assert!(s == b && f.advance_to(&e, &a, &b, &cfg), "tick {t}: the tree is not kept");
+            f.aim(&b, &cfg);
+        }
+        println!("{}: {large} positions with 50,000 lines and more, off by {most:.6} a line at most", if nearest { "to the nearest" } else { "by chance" });
+        assert!(large > 3);
+        most
+    });
+    assert!(off[0] < 3e-5 && off[1] > 10.0 * off[0], "{off:?}");
 }
