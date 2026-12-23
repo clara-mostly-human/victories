@@ -243,6 +243,7 @@ pub struct Metal {
     // (the first map's buffers, lent to the others)
     pos: Buf<GPos>,
     acts: Buf<GAct>,
+    max_acts: u32,
     /// what the network said before, None: that is not kept
     known: Option<Buf<GKnown>>,
     look_up: bool,
@@ -281,7 +282,7 @@ impl Metal {
         assert!(size * SLOTS < 1 << 16, "a batch's place has 16 bits");
         let maps = maps.into_iter().enumerate().map(|(i, (net, t))| Map::open(net, t, how, size, side, i)).collect::<Result<Vec<_>, _>>()?;
         let first = maps.first().ok_or("no map")?;
-        let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, how.max_acts as usize)?);
+        let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, (how.max_acts + how.own) as usize)?);
         let boards = how.known as usize;
         assert!(boards == 0 || boards.is_power_of_two(), "the number of boards that are kept must be a power of two");
         let known: Buf<GKnown> = first.g.shared(16, boards.max(1))?;
@@ -292,7 +293,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, early: false, late: Vec::new(), silent: None };
+        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, max_acts: how.max_acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, early: false, late: Vec::new(), silent: None };
         // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
         let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
         m.apart = side && ahead <= 0;
@@ -461,7 +462,7 @@ impl Chip for Metal {
         self.size
     }
     fn clear(&mut self) {
-        let max_acts = self.acts.len as u32;
+        let max_acts = self.max_acts;
         let m = &mut self.maps[self.now];
         let k = m.t.rules.kmax as usize;
         m.dirs[DIR_EXTRA..].copy_from_slice(&m.t.dirs[DIR_EXTRA..]);

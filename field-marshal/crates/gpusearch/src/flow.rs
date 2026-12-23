@@ -49,6 +49,8 @@ pub struct FlowHow {
     /// So many batches (24 at most) wait on the GPU before anybody knows what will be in them, written down by a thread of
     /// their own, and the core only gives the word: 10,000 cycles of its time a batch and not 50,000. 0: it writes each down
     pub armed: u32,
+    /// turns there is room for behind `max_acts`, for positions that the other half of a search found (`joint::OWN`)
+    pub own: u32,
 }
 
 impl FlowHow {
@@ -56,7 +58,7 @@ impl FlowHow {
     /// position has about 45 turns for both fighters together.)
     pub fn with_room(nodes: u32) -> FlowHow {
         let d = PvConfig::default();
-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 128, armed: 0 }
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0, together: 1, heavy: 128, armed: 0, own: 0 }
     }
 }
 
@@ -117,10 +119,13 @@ extern "C" {
     fn gs_flow_took(f: *mut c_void, core: f32, little: f32, out: *mut u32, most: u32) -> u32;
     fn gs_flow_kid(f: *mut c_void, node: u32, pair: u32, add: bool) -> u32;
     fn gs_flow_cut(f: *mut c_void, node: u32);
+    fn gs_flow_known(f: *mut c_void, from: u32, pair: u32, v: f32, result: u32) -> bool;
+    fn gs_flow_put(f: *mut c_void, from: u32, pair: u32, pos: *const GPos, v: f32, n: u32, w: f32, len: u32, a: *const GAct, b: *const GAct) -> u32;
     fn gs_flow_busy(f: *const c_void, out: *mut u32, most: u32) -> u32;
     fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
     fn gs_flow_recall(f: *mut c_void, most: u32);
     fn gs_flow_far(f: *const c_void) -> u32;
+    fn gs_flow_lent(f: *const c_void) -> u32;
     fn gs_flow_plant(f: *mut c_void);
     fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
     fn gs_flow_finish(f: *mut c_void);
@@ -454,11 +459,11 @@ impl<C: Chip> Flow<C> {
     pub fn new(mut chip: C, how: &FlowHow) -> Flow<C> {
         let sizes = [std::mem::size_of::<GAct>(), std::mem::size_of::<GNode>(), std::mem::size_of::<Kid>() / 8, std::mem::size_of::<FlowHow>()];
         assert!(cpu::sizes_agree() && cpu::sizes(6..10).eq(sizes), "a struct is laid out otherwise in C++");
-        assert!(how.max_nodes < 1 << NODE_BITS && how.max_acts <= 8 << 24, "the table of children has 21 bits for a position and 24 for a list's place");
+        assert!(how.max_nodes < 1 << NODE_BITS && how.max_acts + how.own <= 8 << 24, "the table of children has 21 bits for a position and 24 for a list's place");
         // (a position's name is of use only with its lists)
         let how = &FlowHow { join: if chip.early() { 0 } else { how.join }, ..*how };
         let t = chip.tree();
-        assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
+        assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= (how.max_acts + how.own) as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
         Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
@@ -875,6 +880,15 @@ impl<C: Chip> Flow<C> {
     }
     /// Position `node` and what comes after it are forgotten.
     pub(crate) fn cut(&mut self, node: u32) { unsafe { gs_flow_cut(self.f, node) }; }
+    /// What the other half found after the position `from` by `pair`: lines, results, value, lists. It counts here too, on top of what is there. None: no room,
+    /// or the answer is out.
+    pub(crate) fn put(&mut self, from: u32, pair: u32, pos: &GPos, v: f32, n: u32, w: f32, lists: [&[GAct]; 2]) -> Option<u32> {
+        let len = lists[0].len() as u32 | (lists[1].len() as u32) << 16;
+        let id = unsafe { gs_flow_put(self.f, from, pair, pos, v, n, w, len, lists[0].as_ptr(), lists[1].as_ptr()) };
+        (id != NONE).then_some(id)
+    }
+    /// The same for a position that no line went on from there: worth `v`, or the game ended with `result`. false: no room.
+    pub(crate) fn known(&mut self, from: u32, pair: u32, v: f32, result: u32) -> bool { unsafe { gs_flow_known(self.f, from, pair, v, result) } }
     /// The positions that this half is to give away (`D_LEAVES`) and that lines are still under way after.
     pub(crate) fn busy(&self) -> Vec<u32> {
         let mut v = vec![0u32; unsafe { gs_flow_busy(self.f, std::ptr::null_mut(), 0) } as usize];
@@ -893,6 +907,8 @@ impl<C: Chip> Flow<C> {
     }
     /// How many positions such lines came by.
     pub(crate) fn far(&self) -> u32 { unsafe { gs_flow_far(self.f) } }
+    /// The lines it counts for the other half since then.
+    pub(crate) fn lent(&self) -> u32 { unsafe { gs_flow_lent(self.f) } }
     /// They are not counted here any more. Until the next time they count for `most` lines at most, or as many as there are.
     pub(crate) fn recall(&mut self, most: u32) {
         unsafe { gs_flow_recall(self.f, most) };
@@ -1064,6 +1080,7 @@ pub struct Slow<'a> {
     acts: Vec<GAct>,
     table: Vec<Kid>,
     n_acts: [u32; SLOTS],
+    max_acts: u32,
     asks: Vec<GAsk>,
     got: Vec<GGot>,
     idx: Vec<u16>,
@@ -1080,7 +1097,7 @@ impl<'a> Slow<'a> {
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
             maps, now: 0, aim: GAims::default(), lag, asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], silent: None, even: how.even, size,
-            nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); how.max_acts as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts),
+            nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); (how.max_acts + how.own) as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts), max_acts: how.max_acts,
             asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
             idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT * SLOTS], x: Inputs::default(), p: Pass::default(),
         }
@@ -1104,7 +1121,7 @@ impl Chip for Slow<'_> {
         self.size
     }
     fn clear(&mut self) {
-        self.n_acts = parts(self.acts.len() as u32);
+        self.n_acts = parts(self.max_acts);
     }
     fn lists_from(&mut self, at: [u32; SLOTS]) {
         self.n_acts = at;
@@ -1118,7 +1135,7 @@ impl Chip for Slow<'_> {
         let out = &mut self.out[slot * 2 * self.size * OUT..];
         let (net, tables) = &self.maps[self.now];
         let (w, asks, got) = (tables.raw(), &self.asks[slot * self.size..][..n], &mut self.got[slot * self.size..][..n]);
-        assert!(self.n_acts[slot] as usize + n * 2 * LISTS <= (slot + 1) * part_len(self.acts.len() as u32) as usize);
+        assert!(self.n_acts[slot] as usize + n * 2 * LISTS <= (slot + 1) * part_len(self.max_acts) as usize);
         unsafe { gs_flow_step(&w, self.pos.as_mut_ptr(), asks.as_ptr(), got.as_mut_ptr(), n as u32, self.idx.as_mut_ptr(), self.val.as_mut_ptr(), self.cnt.as_mut_ptr()) };
         for v in 0..2 * n {
             let k = self.cnt[v] as usize;

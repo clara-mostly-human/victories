@@ -106,7 +106,8 @@ fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), 
         if i != at && !joined {
             under[d.parent as usize] += 1 + d.n;
         }
-        if d.result != 0 {
+        // (nor does one go on from where the other half of a search was and this one has no lists yet: `flow_known`)
+        if d.result != 0 || (d.place == NONE && d.len == 0 && d.n == 0) {
             continue;
         }
         for x in 0..2 {

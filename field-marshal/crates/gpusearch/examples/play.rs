@@ -4,7 +4,7 @@
 //! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over, `f1`: `WaveHow::fill`, `s25`: `share` 0.25, `c10`: `cap` 1.0, `g10`: `grow` 1.0, `v33`: `bold` 3.3, `b1`: two at once (`WaveHow::both`);
 //!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
-//!          eight of its lines go down as one (`FlowHow::together`), `u20p1`: `JointHow::thin` 2.0 million a second and `pause` 1, `e4`: the
+//!          eight of its lines go down as one (`FlowHow::together`), `u20p1`: `JointHow::thin` 2.0 million a second and `pause` 1, `l15`: `ends` 1.5, `e4`: the
 //!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS);
 //!          else a way of `speed`, such as 2t8h128w2048n512. `@450` behind either: so many ms a move for that one; `@250000l`: so many
 //!          new lines a move, however long they take.
@@ -56,14 +56,14 @@ fn main() {
     let mut by: Vec<Side> = a[5..].iter().map(|w| w.split('@').next().unwrap()).map(|w| match w.chars().next() {
         Some('w') => Side::Waves(Box::new(waves(w, 'w'))),
         Some('j') => {
-            let how = FlowHow { most: 2048, together: set(w, 't', 1), known: set(w, 'n', 512) * 1024, ..FlowHow::with_room(rooms[1]) };
+            let how = FlowHow { most: 2048, together: set(w, 't', 1), known: set(w, 'n', 512) * 1024, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(rooms[1]) };
             let (parts, nine) = (vec![(&net, Tables::new(&e, true).unwrap())], set(w, 'e', 0) as usize);
             let chip = if nine > 0 { open_beside(parts, &how, 1024, std::env::var("PLAY_MODELS").expect("PLAY_MODELS").as_ref(), &NEVER) } else { open(parts, &how, 1024, false, &NEVER) };
             let mut f = Flow::new(chip.expect("the GPU"), &how);
             f.chip.look_up(how.known > 0);
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
-            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', 1) as f64, ..d };
+            let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, ends: set(w, 'l', (d.ends * 10.0) as u32) as f64 / 10.0, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, ..d };
             Side::Joint(Box::new(Joint::new(f, waves(w, 'j'), how)), set(w, 'o', 2) as usize)
         }
         _ => {

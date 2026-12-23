@@ -2,12 +2,12 @@
 //! both halves together, to as many lines, and by two deep searches to many more.
 //!   reply NET.json MAP FIRST_GAME POSITIONS THREADS LINES DEEP_LINES WAY..
 //! WAY: `c1` one line after another; `c2048` as many of them waiting at once, up to eight going down as one; `wWIDTH` waves; `jWIDTHm75a1100` both halves
-//! (`Joint::as_if`): waves of an M1 Max for 75 ms beside 1,100 picks a millisecond, however many lines that is. Behind it a letter with a number each:
+//! (`Joint::as_if`): waves of an M1 Max for 75 ms beside 1,100 picks a millisecond (2,000 while they rest), however many lines that is. Behind it a letter with a number each:
 //!   d         that part of the lines (an `e` before the way: as many lines as the last way without one came to)
 //!   m         (waves) those of an M1 Max for so many ms and not so many lines
 //!   f k i     `WaveHow::fill`, `seq`, `first`
 //!   h c g v q its `share` in hundredths, `cap`, `grow` and `bold` in tenths, `calm` in hundredths
-//!   z s r t u `JointHow`: exchanges, `step` in hundredths, `grain` in thousandths, `trust` in tenths; `b0`: not `hands`
+//!   z l s r t u `JointHow`: exchanges, `core` in hundredths, `step` in hundredths, `grain` in thousandths, `trust` in tenths, y `thin` in hundred thousands; `b0`: not `hands`; `p0`: the core takes nothing over
 //! DEEP=c3,w16384h2c2g2: the deep searches. SHOW=k: only position k, and what each way has there and down the turns that most lines of the first deep one took.
 //! For each way, over the positions down to eight turns from the root that had at least a hundredth of its lines (and 500), each by its part of the lines:
 //!   flatters  how much more a turn is worth by its lines than by the answers that the other fighter gives at that position (as often as the other's list says): the
@@ -65,6 +65,29 @@ fn seen(n: usize, root: usize, least: u32, node: impl Fn(usize) -> (u32, u32, u3
     }
     all
 }
+/// What a search saw, as one line for each position, and back: one that does not change from run to run is done once (`CACHE`).
+fn save(all: &Seen) -> String {
+    let mut out = String::new();
+    for (key, p) in all {
+        out += &format!("{key} {} {} {} {} {} {} {}", p.deep, p.n, p.w, p.v, p.turns[0].len(), p.turns[1].len(), p.kids.len());
+        for t in p.turns.iter().flatten() { out += &format!(" {} {} {}", t.0, t.1, t.2); }
+        for k in &p.kids { out += &format!(" {} {} {} {}", k.0[0], k.0[1], k.1, k.2); }
+        out += "\n";
+    }
+    out
+}
+fn load(text: &str) -> Seen {
+    text.lines().map(|l| {
+        let mut v = l.split(' ');
+        let mut num = || v.next().expect("a number");
+        let key = num().parse().unwrap();
+        let (deep, n, w, own) = (num().parse().unwrap(), num().parse().unwrap(), num().parse().unwrap(), num().parse().unwrap());
+        let long: [usize; 3] = std::array::from_fn(|_| num().parse().unwrap());
+        let turns = [0, 1].map(|x| (0..long[x]).map(|_| (num().parse().unwrap(), num().parse().unwrap(), num().parse().unwrap())).collect());
+        let kids = (0..long[2]).map(|_| ([num().parse().unwrap(), num().parse().unwrap()], num().parse().unwrap(), num().parse().unwrap())).collect();
+        (key, Spot { deep, n, w, v: own, turns, kids })
+    }).collect()
+}
 fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
 
 fn main() {
@@ -74,7 +97,7 @@ fn main() {
     let e = Engine::shipped(map);
     let net = PvNet::load(std::path::Path::new(&a[0])).expect("the map's network").widened();
     let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
-    let search = |way: &str, s: &State, lines: u32| -> Seen {
+    let anew = |way: &str, s: &State, lines: u32| -> Seen {
         let lead = Lead { e: &e, cfg: &cfg, root: s };
         let tables = vec![(&net, Tables::new(&e, true).unwrap())];
         let set = |c: char, or: u32| way[1..].split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap());
@@ -96,16 +119,17 @@ fn main() {
             let mut both;
             let mut theirs = Seen::new();
             let w = if way.starts_with('j') {
-                let one = FlowHow { most: 2048, kids: 0, together: 8, ..FlowHow::with_room(lines + 100_000) };
+                let one = FlowHow { most: 2048, kids: 0, together: 8, own: if set('p', 1) != 0 { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(lines + 100_000) };
                 let ms = set('m', 75);
                 w.toll = Some([0.446, 0.000115, ms as f64, 0.0]);
-                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, 1024, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, step: set('s', 10) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, 1024, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, core: set('l', 97) as f64 / 100.0, thin: set('y', 10) as f64 * 1e5, ends: set('e', 15) as f64 / 10.0, step: set('s', 10) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
                 both.plant_by(0, s, &cfg, None).unwrap();
                 both.join(0, s, &cfg, None).unwrap();
-                both.as_if(set('z', 15), set('a', 1100) as f64, 2, Some(&lead)).unwrap();
+                both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], 2, Some(&lead)).unwrap();
                 let n = both.visits();
                 let twice = both.twice();
-                println!("JOINT {way}: {:?}, {n} lines, {twice} of them where the other half has more", both.did);
+                let told = both.waves.told();
+                println!("JOINT {way}: {:?}, {n} lines, {twice} of them where the other half has more; {} waves, {} of their lines new, {} ended at the core's pairs, {} had no room", both.did, told.waves, told.lines - told.lent, told.lent + told.unpaid, told.stopped);
                 // (what comes after the pairs that are the core's stands in its tree)
                 let (root, n) = (both.flow.root_at(), both.flow.told().1);
                 let (nodes, _, acts, _) = { use victris_gpusearch::flow::Chip; both.flow.chip.tree() };
@@ -115,7 +139,9 @@ fn main() {
                 w.plant(0, s, &cfg).unwrap();
                 let ms = set('m', 0);
                 if ms > 0 { w.toll = Some([0.446, 0.000115, ms as f64, 0.0]); }
-                w.run(if ms > 0 { 3 * lines } else { lines }, None, if ms > 0 { 1 } else { 2 }, Some(&lead)).unwrap();
+                // (where one answer is forced it may never have so many)
+                w.run(if ms > 0 { 3 * lines } else { lines }, Some(std::time::Instant::now() + std::time::Duration::from_secs(30)), if ms > 0 { 1 } else { 2 }, Some(&lead)).unwrap();
+                if ms > 0 { println!("WAVES {way}: {} lines in {} waves", w.visits(), w.told().waves); }
                 &mut w
             };
             let root = w.at_root() as usize;
@@ -126,6 +152,15 @@ fn main() {
             }
             all
         }
+    };
+    // CACHE=folder: what the searches that take no part in a test saw is kept there (the deep ones, and today's)
+    let cache = std::env::var("CACHE").ok();
+    let search = |way: &str, place: usize, s: &State, lines: u32| -> Seen {
+        let file = cache.as_ref().filter(|_| way.starts_with('c') || lines == long_lines).map(|c| format!("{c}/{map}-{first}-{place}-{way}-{lines}"));
+        if let Some(text) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) { return load(&text); }
+        let all = anew(way, s, lines);
+        if let Some(f) = file { std::fs::write(f, save(&all)).expect("the folder"); }
+        all
     };
     // (from games of a search of 300 lines with itself, one every 20 ticks)
     let mut places = Vec::new();
@@ -153,9 +188,9 @@ fn main() {
             t.spawn(|| loop {
                 let i = next.fetch_add(1, SeqCst);
                 let Some(s) = places.get(i).filter(|_| only.is_none_or(|k| k == i)) else { break };
-                let mut deeps: Vec<Seen> = judges.iter().map(|w| search(w, s, long_lines)).collect();
+                let mut deeps: Vec<Seen> = judges.iter().map(|w| search(w, i, s, long_lines)).collect();
                 if only.is_some() {
-                    let all: Vec<(&str, Seen)> = std::iter::once(("deep", deeps.remove(0))).chain(ways.iter().map(|w| (w.as_str(), search(w, s, lines)))).collect();
+                    let all: Vec<(&str, Seen)> = std::iter::once(("deep", deeps.remove(0))).chain(ways.iter().map(|w| (w.as_str(), search(w, i, s, lines)))).collect();
                     let mut key = 1;
                     for down in 0..5 {
                         let Some(d) = all[0].1.get(&key) else { break };
@@ -175,7 +210,7 @@ fn main() {
                 }
                 let mut same = lines;
                 for (k, way) in ways.iter().enumerate() {
-                    let got = search(way.trim_start_matches('e'), s, if way.starts_with('e') { same } else { lines });
+                    let got = search(way.trim_start_matches('e'), i, s, if way.starts_with('e') { same } else { lines });
                     if !way.starts_with('e') { same = got.get(&1).map_or(0, |p| p.n); }
                     // (with all deep searches, and with each of them alone)
                     let mut sums = vec![[0f64; 8]; judges.len() + 1];

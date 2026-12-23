@@ -262,7 +262,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             _ => eprintln!("gpu search: {} is not a network of a map this release knows", path.display()),
         }
     }
-    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, armed: ways.armed, ..FlowHow::with_room(ways.nodes) };
+    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, armed: ways.armed, own: if ways.core { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(ways.nodes) };
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
     // (a wave needs room for all its lines, whatever they come to)
     let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };

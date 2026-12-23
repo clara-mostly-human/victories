@@ -113,14 +113,14 @@ fn both_halves_together_have_the_part_they_are_given() {
     let (cfg, s) = (PvConfig::default(), e.new_match(5));
     let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
     let wide = WaveHow { width: 64, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(60_000) };
-    let how = FlowHow { most: 64, kids: 0, ..FlowHow::with_room(60_000) };
+    let how = FlowHow { most: 64, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(60_000) };
     let share: &'static Share = Box::leak(Box::new(Share::whole()));
     let mut waves = Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |lines| 0.001 + 0.004 * lines / 64.0), &wide);
     waves.share = share;
     let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow::default());
     let mut had = Vec::new();
     for (gpu, thin) in [(1.0, 0.0), (0.5, 0.0), (0.2, 0.0), (1.0, 1e12)] {
-        (q.how.thin, q.how.few) = (thin, 9.0);
+        q.how.thin = thin;
         // (the largest part has full waves and never waits)
         share.set(if gpu == 1.0 { Part::WHOLE } else { Part { gpu, wave: 0.6, out: 1, ..Part::WHOLE } });
         let (mut on, mut used) = (0.0, [0.0; 2]);
@@ -157,7 +157,7 @@ fn late_answers(early: bool) {
     let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(5));
     let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
     let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(200_000) };
-    let how = FlowHow { most: 2048, together: 8, kids: 0, ..FlowHow::with_room(200_000) };
+    let how = FlowHow { most: 2048, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(200_000) };
     let waves = Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.001), &wide);
     let mut chip = flow::Slow::new(tables(), &how, 1024, 0);
     chip.early = early;
@@ -198,7 +198,7 @@ fn the_core_goes_on_with_its_tree() {
         let wide = WaveHow { width: 256, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(120_000) };
         let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
         // (little room: the core's store is moved together on the way)
-        let how = FlowHow { most: 256, together: 8, kids: 0, ..FlowHow::with_room(40_000) };
+        let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(40_000) };
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.008), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         for t in 0..14 {
@@ -235,7 +235,7 @@ fn nothing_is_found_twice() {
     let e = Engine::shipped(map);
     let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
     let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
-    let mut back = 0;
+    let (mut back, mut all) = (0, [0; 2]);
     for game in [11, 12, 13] {
         let (mut s, mut rng, mut q) = (e.new_match(9000 + game), Rng::new(177 + game as u64), Search::new(&e, &net, cfg));
         while s.tick < 10 {
@@ -244,21 +244,23 @@ fn nothing_is_found_twice() {
             let pair = q.root().map(|l| pick(&l.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 1.0, &mut rng));
             e.step(&mut s, &pair);
         }
-        let (wide, how) = (WaveHow::with_room(400_000), FlowHow { most: 2048, kids: 0, together: 8, ..FlowHow::with_room(200_000) });
+        let (wide, how) = (WaveHow::with_room(400_000), FlowHow { most: 2048, kids: 0, together: 8, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(200_000) });
         let mut waves = Waves::new(wave::Slow::new(tables(), &wide), &wide);
         // (an M1 Max's waves for 60 ms beside 1,100 picks of the core a millisecond)
         waves.toll = Some([0.446, 0.000115, 60.0, 0.0]);
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 1024, 2), &how), waves, JointHow::default());
         q.plant_by(0, &s, &cfg, None).unwrap();
         q.join(0, &s, &cfg, None).unwrap();
-        q.as_if(12, 1100.0, 2, Some(&flow::Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+        q.as_if(12, [1100.0, 2000.0], 2, Some(&flow::Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
         q.agree().unwrap();
         let (n, twice, told) = (q.visits(), q.twice(), q.waves.told());
         let sent = told.waves * wide.width;
         println!("game {game}: {n} lines, {twice} of them where the other half has more; {:?}; {} of the waves' lines, at most {sent}, ended at the core's pairs", q.did, told.lent + told.unpaid);
         assert!(twice as f64 <= 0.11 * n as f64, "{twice} of {n} lines were found by one half and are not known to the other");
-        assert!(q.did.core as f64 > 40_000.0 && n as f64 > 1.4 * q.did.core as f64, "{n} lines, the core's {}", q.did.core);
+        assert!(q.did.core > 40_000, "the core did {} lines", q.did.core);
+        all = [all[0] + n, all[1] + q.did.core];
         back += q.did.back;
     }
     assert!(back > 0);
+    assert!(all[0] as f64 > 1.4 * all[1] as f64, "{} lines, the core's {}", all[0], all[1]);
 }

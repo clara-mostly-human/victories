@@ -37,7 +37,6 @@ fn main() {
             "keeps" => how.keeps = v != "0",
             "little" => how.little = v.parse().unwrap(),
             "thin" => how.thin = v.parse().unwrap(),
-            "few" => how.few = v.parse().unwrap(),
             "pause" => how.pause = v.parse().unwrap(),
             "calm" => how.calm = v.parse().unwrap(),
             "share" => wide.share = v.parse().unwrap(),
@@ -55,7 +54,7 @@ fn main() {
     let models = std::env::var("JOINT_MODELS").unwrap_or(a[0].clone());
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let one = FlowHow { most: waiting, together, known: 512 << 10, ..FlowHow::with_room(number(6, 1_200_000)) };
+    let one = FlowHow { most: waiting, together, known: 512 << 10, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(number(6, 1_200_000)) };
     let chip = if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
     let chip: Box<dyn Chip + Send> = chip.unwrap_or_else(|why| {
         println!("on this processor: {why}");

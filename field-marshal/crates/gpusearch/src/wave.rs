@@ -28,6 +28,8 @@ pub const PLACES: usize = 32;
 pub const PLACE_VIEWS: usize = 512;
 pub const PLACES_MOST: usize = 8;
 const AWAY: u32 = 4;
+/// in `spare`: what was found at the position and after it is with the other half of the search (`joint.rs`)
+pub(crate) const MOVED: u32 = 1 << 31;
 const ENDED: u32 = 0xff_ffff;
 /// Turns the root's lists have room for (`TURNS_MAX`).
 const ROOT_ROOM: usize = LISTS;
@@ -46,7 +48,7 @@ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
 pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub fill: u32, pub odds: [f32; LISTS + 1] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub both: u32, pub pieces: [u32; 4], pub bold: f32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
+pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub both: u32, pub pieces: [u32; 4], pub bold: f32, pub more: f32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WCount {
@@ -69,7 +71,7 @@ impl WCount {
 pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
 
 impl WAsk {
-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, waves: 1, both: 0, pieces: [1; 4], bold: 1.0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
+    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, waves: 1, both: 0, pieces: [1; 4], bold: 1.0, more: 1.0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
 }
 /// A board with the Neural Engine.
 #[repr(C)]
@@ -336,7 +338,7 @@ pub struct Waves<C: Sea> {
     pub sea: C,
     /// (a test may have one of its own, which goes on only when everybody waits: `chipwaves.rs` of the bot)
     pub time: &'static dyn Clock,
-    how: WaveHow,
+    pub(crate) how: WaveHow,
     root: u32,
     out: usize,
     lost: bool,
@@ -362,6 +364,8 @@ pub struct Waves<C: Sea> {
     pub toll: Option<[f64; 4]>,
     /// how many times as large as usual the steps are now
     pub(crate) bold: f32,
+    /// the lines sent for one that does not end at a pair of the other half's (`WAsk::more`)
+    pub(crate) more: f32,
     /// seconds the core stood waiting
     pub idle: f64,
     to: Vec<u32>,
@@ -397,7 +401,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -529,7 +533,7 @@ impl<C: Sea> Waves<C> {
     }
     fn ask(&self, width: u32) -> WAsk {
         let both = self.how.both && width > 0;
-        WAsk { both: both as u32, pieces: if both { self.how.pieces.map(|p| p.max(1)) } else { [1; 4] }, bold: self.bold, ..WAsk::new(self.root, width) }
+        WAsk { both: both as u32, pieces: if both { self.how.pieces.map(|p| p.max(1)) } else { [1; 4] }, bold: self.bold, more: self.more, ..WAsk::new(self.root, width) }
     }
     /// The root's lists go where they have room to grow.
     fn new_root(&mut self) {
@@ -625,7 +629,7 @@ impl<C: Sea> Waves<C> {
                 let by_lines = (self.visits() - from) as f64 / lines.max(1) as f64;
                 self.dare(by_time.max(by_toll).max(by_lines));
             }
-            ask.bold = self.bold;
+            (ask.bold, ask.more) = (self.bold, self.more);
             if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
@@ -907,7 +911,7 @@ impl<C: Sea> Waves<C> {
         self.bold = self.how.bold.max(1.0).powf(left);
     }
     /// The lines of a wave that goes now (`wave_open`).
-    pub(crate) fn wide(&mut self) -> u32 { ((self.bold * self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
+    pub(crate) fn wide(&mut self) -> u32 { ((self.bold * self.more * self.how.share * self.visits() as f32) as u32).max(self.how.first).min(self.how.width) }
 
     /// `make_room` where the store lies, if that can do it.
     #[cfg(gpusearch)]
@@ -1021,6 +1025,8 @@ impl<C: Sea> Waves<C> {
         }
         // (what lies before the root is not counted any more)
         for (i, u) in under.iter().enumerate().skip(root) {
+            // (its own lines are with the other half of the search: `joint.rs`)
+            if k.nodes[i].spare == MOVED { continue; }
             if *u > k.nodes[i].n as u64 { return Err(format!("position {i}: {} lines, {u} after it", k.nodes[i].n)); }
         }
         Ok(())

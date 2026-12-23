@@ -150,6 +150,7 @@ struct WAsk {
     uint levels, waves;           // steps of `wave_split` that are handed over; waves in the hand-over
     uint both, pieces[PIECES];    // 1: the next wave goes down while this one is worked out; pieces of `wave_grow`, `_lists`, `_leaf`, `_back`
     float bold;                   // so many times `WCfg::share`, `cap` and `grow`, for this wave
+    float more;                   // and so many times `share`: that many of its lines are for one that will not end at the other half's pairs
     uint into[PLACES_MOST], from[PLACES_MOST];
     HALVES x_at[PLACES_MOST];     // and where they lie: the inputs of those to fill, the answers of those to empty
     HALVES y_at[PLACES_MOST];
@@ -313,7 +314,7 @@ inline void wave_open(thread const Wave& t) {
     device const WNode& d = t.nodes[t.A->root];
     uint n = d.n;
     // (two at once: neither knows what the other one's lines come to, so together they are no more than one alone would be)
-    float share = t.A->bold * t.C->share * (t.A->both != 0 ? 0.5f : 1.0f);
+    float share = t.A->bold * t.A->more * t.C->share * (t.A->both != 0 ? 0.5f : 1.0f);
     uint wide = min(min(t.A->width, WIDEST), max(t.C->first, (uint)(share * (float)n)));
     if (n >= t.A->stop) wide = 0;
     else wide = min(wide, t.A->stop - n);

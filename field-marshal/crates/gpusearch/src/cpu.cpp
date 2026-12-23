@@ -88,7 +88,7 @@ void gs_flow_plant(Flow* f) {
     f->first = -1;
     f->cuts.clear();
     f->root = 0;
-    for (uint p = 0; p < PARTS; p++) f->tops[p] = flow_part(*f, p);
+    for (uint p = 0; p < ALL_PARTS; p++) f->tops[p] = flow_part(*f, p);
     f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
     f->walk.clear();
     f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
@@ -115,7 +115,8 @@ void gs_flow_share(Flow* f, unsigned k, unsigned node) { flow_share(*f, k, node)
 // what `pair` leads to from position `node`, NONE: nothing yet; with `add` it is asked for then, if there is room
 unsigned gs_flow_kid(Flow* f, unsigned node, unsigned pair, bool add) {
     FlowKid* k = flow_kid(*f, node, pair, false);
-    return k != NULL ? k->id - 1 : (add && !flow_full(*f) ? flow_new(*f, node, pair) : NONE);
+    if (!add || flow_full(*f)) return k != NULL ? k->id - 1 : NONE;
+    return k == NULL ? flow_new(*f, node, pair) : f->nodes[k->id - 1].place == NONE ? flow_wake(*f, node, pair, k->id - 1) : k->id - 1;
 }
 // what comes after `node` is forgotten: the pair that leads there leads nowhere until somebody asks for it anew. (Its lines under way end where they are)
 void gs_flow_cut(Flow* f, unsigned node) {
@@ -127,6 +128,9 @@ void gs_flow_cut(Flow* f, unsigned node) {
     d.parent = NONE;
     d.same = 0;
 }
+// (`flow_put`)
+unsigned gs_flow_put(Flow* f, unsigned from, unsigned pair, const GPos* pos, float v, unsigned n, float w, unsigned len, const GAct* a, const GAct* b) { return flow_put(*f, from, pair, *pos, v, n, w, len, a, b); }
+bool gs_flow_known(Flow* f, unsigned from, unsigned pair, float v, unsigned result) { return flow_known(*f, from, pair, v, result); }
 unsigned gs_flow_busy(const Flow* f, unsigned* out, unsigned most) { return flow_busy(*f, out, most); }
 // for how many lines that were for the other half, position by position: where they ended, the pair they picked. Returns how many there are
 unsigned gs_flow_abroad(const Flow* f, unsigned* node, unsigned* pair, unsigned* many, unsigned most) {
@@ -153,6 +157,7 @@ unsigned gs_flow_took(Flow* f, float core, float little, unsigned* out, unsigned
     return n;
 }
 unsigned gs_flow_far(const Flow* f) { return (uint)f->abroad.size(); }
+unsigned gs_flow_lent(const Flow* f) { return f->lent; }
 // lines until `lines` have gone down or there is nothing to do before the next answers; returns how many went down
 int gs_flow_walk(Flow* f, int lines) { return flow_walk(*f, lines); }
 // the lines on their way go to their end, no new ones start

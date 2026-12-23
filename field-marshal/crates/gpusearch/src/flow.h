@@ -34,6 +34,7 @@ struct GGot {
 // Batches may be worked on side by side, so each of those out at once has a part of the store of lists to itself.
 #define PARTS 4
 #define PART_LEN(max_acts) ((max_acts) / PARTS / LIST_STEP * LIST_STEP)
+#define ALL_PARTS (PARTS + 1)   /* and one more behind them that only the core writes (`FlowHow::own`) */
 #define FLOW_VALUE(at, n) ((uint)(at) | (uint)(n) << 16)
 
 #ifndef __METAL_VERSION__
@@ -64,6 +65,7 @@ struct FlowHow {
     uint known;           // boards whose numbers from the network the chip keeps, a power of two; 0: none (`net.metal`)
     uint together, heavy; // up to so many lines go down as one, one for every `heavy` lines that both turns have had; 1: each by itself
     uint armed;           // hand-overs written down ahead (the chip's part, `shim.m`)
+    uint own;             // turns there is room for behind `max_acts`, for the lists of positions that `flow_put` brings
 };
 struct FlowStep {
     uint at, x, y;        // the position, and where the two turns taken there lie in the store of lists
@@ -109,7 +111,7 @@ struct Flow {
     FlowKid* table;
     uint buckets, n_nodes, waiting, tired, walking;
     uint settled;                               // positions whose answers came
-    uint part, tops[PARTS];                     // the length of a part of the store of lists; where the last list in each ends
+    uint part, tops[ALL_PARTS];                     // the length of a part of the store of lists; where the last list in each ends
     uint root, round;
     uint goal;                                  // no more lines than this, counted as `FlowTold::lines`
     int first;                                  // the fighter whose first turn is given (`flow_ponder`), -1 none
@@ -127,8 +129,8 @@ struct Flow {
     std::vector<uint> to, ways, order;          // (for `flow_keep`: `to` is where each position goes)
     std::vector<uint> stay;                     // (and those that stay)
     std::vector<FlowWay> way;
-    std::vector<std::array<uint, PARTS>> pasts; // (and there: before where in each part no list of each batch lies)
-    std::vector<std::array<uint, PARTS>> helds; // (and how much each batch's lists take in each part)
+    std::vector<std::array<uint, ALL_PARTS>> pasts; // (and there: before where in each part no list of each batch lies)
+    std::vector<std::array<uint, ALL_PARTS>> helds; // (and how much each batch's lists take in each part)
     std::vector<GAct> hold;
     std::vector<FlowLine> lines;
     std::vector<uint> room, ghosts;             // lines not in use; lines stopped
@@ -316,6 +318,16 @@ PART static uint flow_new(Flow& f, uint from, uint pair) {
     }
     return id;
 }
+// Position `id`, which `pair` leads to from `from`, is known from the other half only (`flow_known`): it gets lists of its own, in a new place. Returns that.
+PART static uint flow_wake(Flow& f, uint from, uint pair, uint id) {
+    float v = f.nodes[id].v;
+    f.nodes[id].parent = NONE;
+    uint now = flow_new(f, from, pair);
+    f.nodes[now].v = v;
+    f.nodes[now].hi[0] = 1;
+    f.told.asked++;
+    return now;
+}
 // `a` more for a position and fighter 0's turn there, and `b` for fighter 1's, where it is shared
 static inline void flow_exact(Flow& f, const FlowStep& s, double a, double b) {
     const GNode& d = f.nodes[s.at];
@@ -472,10 +484,14 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     if (f.apart && (d.same & 3) == D_SHARED && (k == NULL || f.nodes[k->id - 1].same == 0 || (f.nodes[k->id - 1].same & 3) == D_LATER)) {
         float there = (float)(a->n - many) * (float)(b->n - many) / (float)(n > 0 ? n : 1);
         if ((float)f.owned > f.core * (float)(f.owned + f.lent) || there > f.little || (k != NULL && (f.nodes[k->id - 1].result != 0 || f.nodes[k->id - 1].same != 0))) return L_ABROAD;
-        if (k == NULL) {
+        if (k == NULL || f.nodes[k->id - 1].place == NONE) {
             if (flow_full(f)) return L_FULL;
-            flow_new(f, node, pair);
-            f.told.asked++;
+            if (k == NULL) {
+                flow_new(f, node, pair);
+                f.told.asked++;
+            } else {
+                flow_wake(f, node, pair, k->id - 1);
+            }
             k = flow_next(f, node, pair);
         }
         f.nodes[k->id - 1].same = D_OWN;
@@ -493,11 +509,15 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
         // no lists: its answer is not there, or the game ends there, or its value came first (`flow_settle`)
         GNode& t = f.nodes[to];
         if (t.q == N_AWAY) {
-            if (t.place != 0) return L_FULL;
+            if ((t.place | t.hi[0]) != 0) return L_FULL;
             t.place = slot + 1;
             return L_WAITS;
         }
-        if (t.result == 0) return L_FULL;
+        if (t.result == 0) {
+            // (a position of the other half's, `flow_known`, gets its lists when a line wants to go on from there)
+            if (t.place == NONE && !flow_full(f)) flow_wake(f, node, pair, to);
+            return L_FULL;
+        }
         t.q = N_SEEN;
         v = t.v;
         return L_DONE;
@@ -636,6 +656,75 @@ static uint flow_busy(const Flow& f, uint* out, uint most) {
         n++;
     }
     return n;
+}
+// What the other half found at the position that `pair` leads to from `from` counts here too, on top of what is there: `n` lines with results `w`, its lists
+// `a` and `b` of `len` turns with theirs. Returns its place, NONE: there is no room, or its answer is out.
+static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, uint n, float w, uint len, const GAct* a, const GAct* b) {
+    const GAct* l[2] = {a, b};
+    FlowKid* k = flow_kid(f, from, pair, false);
+    uint id;
+    if (k != NULL && f.nodes[k->id - 1].place != NONE) {
+        id = k->id - 1;
+        GNode& d = f.nodes[id];
+        if (d.q != N_SEEN || d.result != 0 || d.len != len) return NONE;
+        for (uint x = 0; x < 2; x++)
+            for (uint i = 0; i < (len >> (16 * x) & 0xffff); i++) {
+                GAct& t = f.acts[d.acts[x] + i];
+                if (t.code != l[x][i].code) return NONE;
+                t.n += l[x][i].n;
+                t.w += l[x][i].w;
+                if (t.n > 0) d.hi[x] = std::max(d.hi[x], i + 1);
+            }
+    } else {
+        uint room[2], at = f.tops[PARTS];
+        for (uint x = 0; x < 2; x++) room[x] = ((len >> (16 * x) & 0xffff) + LIST_STEP - 1) / LIST_STEP * LIST_STEP;
+        if (f.H.join != 0 || flow_full(f) || at + room[0] + room[1] > PARTS * f.part + f.H.own) return NONE;
+        id = f.n_nodes++;
+        f.settled++;
+        GNode& d = f.nodes[id];
+        memset((void*)&d, 0, sizeof d);
+        d.parent = from;
+        d.pair = pair;
+        d.v = v;
+        d.len = len;
+        d.q = N_SEEN;
+        for (uint x = 0; x < 2; x++) {
+            d.acts[x] = at;
+            at += room[x];
+            for (uint i = 0; i < (len >> (16 * x) & 0xffff); i++) {
+                f.acts[d.acts[x] + i] = l[x][i];
+                if (l[x][i].n > 0) d.hi[x] = i + 1;
+            }
+        }
+        f.tops[PARTS] = at;
+        k = flow_kid(f, from, pair, true);
+        *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24 | d.acts[0] / LIST_STEP, (pair & 0xffff) << 24 | d.acts[1] / LIST_STEP}};
+        d.spare = (uint)(k - f.table);
+        f.pos[id] = pos;
+    }
+    GNode& d = f.nodes[id];
+    d.n += n;
+    d.w += w;
+    return id;
+}
+// The same for a position where no line went on from: the other half knows what it is worth, `v`, or how the game ended there, and has counted that.
+static bool flow_known(Flow& f, uint from, uint pair, float v, uint result) {
+    if (flow_kid(f, from, pair, false) != NULL) return true;
+    if (f.H.join != 0 || flow_full(f)) return false;
+    uint id = f.n_nodes++;
+    f.settled++;
+    GNode& d = f.nodes[id];
+    memset((void*)&d, 0, sizeof d);
+    d.parent = from;
+    d.pair = pair;
+    d.v = v;
+    d.result = result;
+    d.q = N_SEEN;
+    d.place = result == 0 ? NONE : 0;
+    FlowKid* k = flow_kid(f, from, pair, true);
+    *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24, (pair & 0xffff) << 24}};
+    d.spare = (uint)(k - f.table);
+    return true;
 }
 // position `id` is shared as the `k`th from now on, with the results that stand there
 static void flow_share(Flow& f, uint k, uint id) {
@@ -779,14 +868,14 @@ static int flow_keep(Flow& f, int x, uint turn, uint most, double seconds) {
     auto room = [](const GNode& d, uint x) { return ((d.len >> (16 * x) & 0xffff) + LIST_STEP - 1) / LIST_STEP * LIST_STEP; };
     // are the batches' lists one behind the other in their parts? and how much is there of each batch
     f.cuts.push_back(n);
-    std::array<uint, PARTS> at;
-    for (uint p = 0; p < PARTS; p++) at[p] = flow_part(f, p);
-    std::array<uint, PARTS> past = at;
+    std::array<uint, ALL_PARTS> at;
+    for (uint p = 0; p < ALL_PARTS; p++) at[p] = flow_part(f, p);
+    std::array<uint, ALL_PARTS> past = at;
     f.pasts.clear();
     f.helds.clear();
     uint s = 0;
     for (size_t c = 0; c + 1 < f.cuts.size(); c++) {
-        std::array<uint, PARTS> next = past, held;
+        std::array<uint, ALL_PARTS> next = past, held;
         held.fill(0);
         for (; s < m && stay[s] < f.cuts[c + 1]; s++) {
             if (s + 12 < m) fetch(f.nodes + stay[s + 12]);
@@ -814,16 +903,16 @@ static int flow_keep(Flow& f, int x, uint turn, uint most, double seconds) {
     }
     s = 0;
     for (size_t c = 0; c + 1 < f.cuts.size(); c++) {
-        const std::array<uint, PARTS>& held = f.helds[c];
+        const std::array<uint, ALL_PARTS>& held = f.helds[c];
         // Straight to their new place, unless that reaches into where this batch's own lie now.
-        GAct* out[PARTS];
-        std::array<uint, PARTS> start = at;
+        GAct* out[ALL_PARTS];
+        std::array<uint, ALL_PARTS> start = at;
         uint aside = 0;
-        for (uint p = 0; p < PARTS; p++)
+        for (uint p = 0; p < ALL_PARTS; p++)
             if (at[p] + held[p] > f.pasts[c][p]) aside += held[p];
         if (f.hold.size() < aside) f.hold.resize(2 * aside);
         aside = 0;
-        for (uint p = 0; p < PARTS; p++) {
+        for (uint p = 0; p < ALL_PARTS; p++) {
             bool straight = at[p] + held[p] <= f.pasts[c][p];
             out[p] = straight ? f.acts + at[p] : f.hold.data() + aside;
             if (!straight) aside += held[p];
@@ -864,7 +953,7 @@ static int flow_keep(Flow& f, int x, uint turn, uint most, double seconds) {
             }
             if (d.q != N_SAME) f.pos[s] = f.pos[i];
         }
-        for (uint p = 0; p < PARTS; p++)
+        for (uint p = 0; p < ALL_PARTS; p++)
             if (held[p] > 0 && out[p] != f.acts + start[p]) memcpy((void*)(f.acts + start[p]), (const void*)out[p], held[p] * sizeof(GAct));
     }
     // what is still wanted
@@ -884,7 +973,7 @@ static int flow_keep(Flow& f, int x, uint turn, uint most, double seconds) {
     f.kids.resize(k);
     f.n_nodes = m;
     f.root = root = to[root];
-    for (uint p = 0; p < PARTS; p++) f.tops[p] = at[p];
+    for (uint p = 0; p < ALL_PARTS; p++) f.tops[p] = at[p];
     f.settled = m - (uint)f.asks.size();
     f.cuts.clear();
     for (uint i = 0; i < f.settled; i += 1024) f.cuts.push_back(i);
@@ -1022,7 +1111,9 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n, uint
                 f.table[d.spare].acts[1] |= g.acts[1] / LIST_STEP;
             }
         }
-        if (values) d.q = N_READY;
+        // (what is known of old has been counted: no line ends there for that again)
+        if (values) d.q = d.hi[0] != 0 ? N_SEEN : N_READY;
+        if (values) d.hi[0] = 0;
         if (id == f.root) {
             if (lists) flow_root(f, id);
             continue;

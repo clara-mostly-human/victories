@@ -177,7 +177,7 @@ fn main() {
                                     j.plant_by(0, &s, &cfg, None).unwrap();
                                     j.waves.toll.as_mut().unwrap()[3] = 0.0;
                                     j.join(0, &s, &cfg, None).unwrap();
-                                    j.as_if(*slices, *rate, 2, lead.as_ref()).unwrap();
+                                    j.as_if(*slices, [*rate, 2.0 * *rate], 2, lead.as_ref()).unwrap();
                                     j.waves.adds_up().unwrap();
                                     let (t, d) = (j.waves.told(), j.did);
                                     println!("DROPPED {i} {p} {} of {} in {} waves, deepest {}", t.capped, t.lines - t.lent + d.core, t.waves, t.deep);
@@ -295,7 +295,7 @@ fn main() {
                                         j.waves.toll.as_mut().unwrap()[3] = 0.0;
                                         let (was, had) = (j.waves.told(), j.waves.visits());
                                         j.join(0, &s, &cfg, None).unwrap();
-                                        j.as_if(*slices, *rate, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        j.as_if(*slices, [*rate, 2.0 * *rate], 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
                                         let is = j.waves.told();
                                         for (t, x) in did[p.min(1)].iter_mut().zip([1, j.waves.visits() - had, is.waves - was.waves, is.capped - was.capped]) { *t += x as u64; }
                                         *on = true;

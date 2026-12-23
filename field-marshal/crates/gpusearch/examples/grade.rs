@@ -125,7 +125,7 @@ fn main() {
         let most = limit.strip_suffix('l').map_or(u32::MAX, |v| v.parse().expect("lines"));
         let think = if most < u32::MAX { Duration::from_secs(still) } else if limit.is_empty() { Duration::from_millis(ms) } else { Duration::from_millis(limit.parse().expect("ms")) };
         let (kind, d) = (w.chars().next().unwrap(), JointHow::default());
-        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, ..d };
+        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, thin: set(w, 'u', (d.thin / 1e5) as u32) as f64 * 1e5, ends: set(w, 'l', (d.ends * 10.0) as u32) as f64 / 10.0, keeps: set(w, 'y', 1) != 0, pause: set(w, 'p', d.pause as u32) as f64, ..d };
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
         let room = WaveHow::with_room(rooms[0]);
         let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };
@@ -134,7 +134,7 @@ fn main() {
         let key = if both { format!("{wide:?} {known} {together}") } else { w.to_string() };
         let side = kit.sides.iter().position(|s| s.0 == key).unwrap_or_else(|| {
             let side = if both {
-                let one = FlowHow { most: 2048, together, known: known * 1024, ..FlowHow::with_room(rooms[1]) };
+                let one = FlowHow { most: 2048, together, known: known * 1024, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(rooms[1]) };
                 let mut f = Flow::new(chip(&one, 1024), &one);
                 f.chip.look_up(known > 0);
                 let sea: AnySea = wave::open(parts(), &wide, 0, "".as_ref()).unwrap_or_else(|_| Box::new(wave::Slow::new(parts(), &wide)));

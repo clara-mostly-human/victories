@@ -24,7 +24,7 @@ struct GNode {
     uint len;           // fighter 0's length | fighter 1's << 16
     uint hi[2];         // no turn at or past this place has been tried
     uint q;             // N_AWAY, N_READY, N_SEEN or N_SAME (`flow.h`)
-    uint place;         // the line that waits for it + 1
+    uint place;         // the line that waits for it + 1; NONE: known from the other half of a search only, without lists (`flow_known`)
     uint weave;         // lines that wait below it
     uint result;        // as `GPos::result`
     uint same;          // with N_SAME: the place of the same position, that this way leads to; else 1 when several ways lead here
