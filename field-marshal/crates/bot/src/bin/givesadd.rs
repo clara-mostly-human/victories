@@ -9,6 +9,7 @@
 //! A move that gives up the most that was asked for or more is kept as that much. Of two for one position the one worked out over
 //! more ticks stays. A file taken once is not read again (STORE.gives.took). The file is written beside itself and moved into place.
 
+use marshal::answers::{bytes, lines, Places};
 use marshal::laidon::{both, Give, Gives};
 use marshal::store::{Answer, Store, Sure, RECORD, VERSION};
 use marshal::window::Window;
@@ -16,21 +17,7 @@ use marshal::worked::{gives, read, Said};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use victris_engine::replay::parse_replay;
 use victris_engine::turn::RawTurn;
-use victris_engine::{Engine, State};
-
-fn bytes(p: &Path) -> std::io::Result<Vec<u8>> {
-    if p.extension().is_some_and(|x| x == "gz") {
-        let out = std::process::Command::new("gzip").arg("-dc").arg(p).output()?;
-        return if out.status.success() { Ok(out.stdout) } else { Err(std::io::Error::other("cannot be unpacked")) };
-    }
-    std::fs::read(p)
-}
-
-fn lines(b: &[u8]) -> impl Iterator<Item = Value> + '_ {
-    b.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice(l).ok())
-}
 
 /// All answers of a file as `Store::write_all` writes it. None: not such a file, or of another version.
 fn whole(b: &[u8]) -> Option<BTreeMap<u128, Answer>> {
@@ -51,27 +38,6 @@ fn whole(b: &[u8]) -> Option<BTreeMap<u128, Answer>> {
         }
     }
     Some(all)
-}
-
-/// A position's name in a list: its game and tick.
-fn name(g: Option<&Value>, tick: Option<&Value>) -> Option<(String, i64)> {
-    Some((g?.as_str()?.to_string(), tick?.as_i64()?))
-}
-
-/// The game's position at each tick.
-fn played(path: &Path, engines: &[&'static Engine]) -> Option<(usize, Vec<State>)> {
-    let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
-    let i = engines.iter().position(|e| e.map.name == r.engine.map.name && e.rules.hash == r.engine.rules.hash && e.rules.legacy_pickups == r.engine.rules.legacy_pickups)?;
-    let mut s = r.engine.new_match(r.seed);
-    let mut all = vec![s];
-    for t in r.ticks.iter() {
-        if s.result.is_some() {
-            break;
-        }
-        r.engine.step(&mut s, &t.turns);
-        all.push(s);
-    }
-    Some((i, all))
 }
 
 /// The bare turn with move `m`, by the place of `shotmask::costs`.
@@ -106,26 +72,11 @@ fn main() {
         l
     };
     let least: u32 = opt("--least").last().map_or(5, |v| v.parse().expect("--least TICKS"));
-    let known = opt("--positions");
-    let games: HashMap<String, PathBuf> = opt("--games")
-        .iter()
-        .flat_map(|d| std::fs::read_dir(d).expect("--games").flatten())
-        .filter_map(|f| Some((f.path().file_stem()?.to_str()?.to_string(), f.path())))
-        .collect();
-    let mut met: HashMap<String, Option<(usize, Vec<State>)>> = HashMap::new();
+    let mut places = Places::new(&opt("--positions"), &opt("--games"));
     let to = PathBuf::from(args.remove(0));
     let took_file = PathBuf::from(format!("{}.took", to.display()));
     let mut took: HashSet<String> = std::fs::read_to_string(&took_file).unwrap_or_default().lines().map(str::to_string).collect();
-    let engines: Vec<&'static Engine> = ["columns-21", "pillars-21", "arena-21"].iter().map(|m| &*Box::leak(Box::new(Engine::shipped(m)))).collect();
-    let windows: Vec<Window> = engines.iter().map(|e| Window::new(e)).collect();
-    let mut at: HashMap<(String, i64), Value> = HashMap::new();
-    for f in &known {
-        for v in lines(&bytes(Path::new(f)).expect("--positions")) {
-            if let Some(n) = name(v.get("g"), v["state"].get("tick")) {
-                at.insert(n, v);
-            }
-        }
-    }
+    let windows: Vec<Window> = places.engines.iter().map(|e| Window::new(e)).collect();
     let mut all: BTreeMap<u128, Answer> = BTreeMap::new();
     if to.exists() {
         all = whole(&bytes(&to).expect("the old one")).unwrap_or_else(|| panic!("{}: not a store of this version", to.display()));
@@ -175,24 +126,8 @@ fn main() {
                 if depth < least {
                     continue;
                 }
-                let its = name(v.get("g"), v["real_turn"].get("tick"));
-                let of = v.get("state").is_some().then_some(&v).or_else(|| at.get(its.as_ref()?));
-                let of = match of {
-                    Some(q) => (|| {
-                        let i = engines.iter().position(|e| Some(e.map.name.as_str()) == q["map"].as_str())?;
-                        Some((i, marshal::situation::from_json(engines[i], &q["state"])?, q.get("x")))
-                    })(),
-                    None => its.and_then(|(g, t)| {
-                        let (i, all) = met.entry(g.clone()).or_insert_with(|| played(games.get(&g)?, &engines)).as_ref()?;
-                        let mut s = *all.get(t as usize).filter(|s| s.tick as i64 == t)?;
-                        if v.get("no_shots").and_then(Value::as_bool) == Some(true) {
-                            s.n_projectiles = 0;
-                        }
-                        Some((*i, s, v.get("x")))
-                    }),
-                };
+                let of = places.of(&v);
                 let got = of.and_then(|(i, s, x)| {
-                    let x = x.and_then(Value::as_u64).unwrap_or(0) as usize;
                     let worth = v["rows"].as_array()?.iter().find(|r| r["d"].as_u64() == Some(depth as u64))?["worth"].as_f64()? as f32;
                     let (us, them) = (side(&r["ours"], depth, worth)?, side(&r["theirs"], depth, -worth)?);
                     Some(both(&windows[i], &s, if x == 0 { [&us, &them] } else { [&them, &us] }))

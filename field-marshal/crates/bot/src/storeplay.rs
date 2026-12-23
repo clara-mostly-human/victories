@@ -21,6 +21,7 @@
 //! With the opponent out of sight there is no position to look up (its tile and timers are part
 //! of the fingerprint): those ticks stay with whatever the playbook does when it sees nobody.
 
+use crate::family::FamilyBook;
 use crate::laidon::{GivesBook, Laid};
 use crate::policy::Playbook;
 use crate::store::Store;
@@ -788,12 +789,30 @@ fn gives_of(path: &str) -> Option<&'static GivesBook> {
     Some(b)
 }
 
-/// The store's answer without the shots in the air, and these laid on top. `liked`: the search's own turns, most first.
-fn laid(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, liked: &[RawTurn]) -> Option<Laid> {
-    if !pb.store_mask || (s.n_projectiles == 0 && s.n_areas == 0) {
+/// The relatives of the solved positions of the store at `path`: the file `path`.kin, once there is one.
+fn kin_of(path: &str) -> Option<&'static FamilyBook> {
+    static ALL: Mutex<Option<HashMap<String, &'static FamilyBook>>> = Mutex::new(None);
+    let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some(b) = all.get(path) {
+        return Some(b);
+    }
+    let file = format!("{path}.kin");
+    if !Path::new(&file).exists() {
         return None;
     }
-    crate::laidon::ask(e, s, me, crate::solvedplay::book(pb)?, gives_of(&pb.store_path), liked, draw(seed, s.tick, me))
+    let b: &'static FamilyBook = Box::leak(Box::new(FamilyBook::open(&file).ok()?));
+    all.insert(path.to_string(), b);
+    Some(b)
+}
+
+/// The store's answer without the shots in the air, and these laid on top, or that of a relative (`laidon`). `liked`: the search's
+/// own turns, most first. Not where we have more at hand than in the solved position: there the search can find better.
+fn laid(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, liked: &[RawTurn]) -> Option<Laid> {
+    if !pb.store_mask {
+        return None;
+    }
+    crate::laidon::ask(e, s, me, crate::solvedplay::book(pb)?, gives_of(&pb.store_path), kin_of(&pb.store_path), liked, draw(seed, s.tick, me)).filter(Laid::sure)
 }
 
 pub fn note_miss(path: &str, line: String) {
@@ -903,6 +922,11 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
         }
     }
     if let Some(l) = laid(e, s, me, seed, pb, &[]) {
+        // (a relative's answer, and nothing at stake: as above)
+        if still && l.least.abs() < 1e-3 {
+            add(&st.quiet);
+            return None;
+        }
         add(&st.hit[(l.depth as usize).min(7)]);
         add(&st.laid);
         st.laid_hp.fetch_add((l.hp * 100.0).max(0.0) as u64, Relaxed);

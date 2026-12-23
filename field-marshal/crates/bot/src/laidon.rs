@@ -3,7 +3,9 @@
 //!
 //!     let book = Book::open("solved.store", 5, 7)?;              // the answers
 //!     let gives = GivesBook::open("solved.store.gives")?;        // what every move gives up beside each answer
-//!     if let Some(l) = laidon::ask(&engine, &believed, seat, &book, Some(&gives), &[], u) { l.turn }   // u in 0..1
+//!     let kin = FamilyBook::open("solved.store.kin")?;           // the solved positions' relatives
+//!     let l = laidon::ask(&engine, &believed, seat, &book, Some(&gives), Some(&kin), &[], u);                      // u in 0..1
+//!     l.filter(|l| l.sure()).map(|l| l.turn)
 //!
 //! THE RULE: the position as it is, where the store has it. Else the position without its shots: each move has what it gives up there
 //! (`grow3 --values`) plus what the shots cost it (`shotmask::costs`), and the least sum is played. Of the solved turns that come to
@@ -13,9 +15,17 @@
 //! An answer from before `--values` only says which turns are best. Then one of these is played if no shot costs it anything; else
 //! there is no answer here (None), and the search decides.
 //!
+//! RELATIVES: where none of these is solved, an answer of a position on the same tiles does that is no better for the fighter in what
+//! the two have at hand (`crate::family`: waits, frost in the air, power-up, hp): what it makes sure of there it makes sure of here.
+//! `Laid::kin` says so. Where the fighter has more at hand than there (`Laid::sure` is false) the answer never uses it: look for
+//! something better, with `Laid::least` as what the known turn makes sure of.
+//! Priced at 5 ticks with all that is in the air, positions lost to a strong opponent: own answers right in 29 of 33 (0.6 hp given
+//! up), sure relatives in 18 of 21 (0.6), the others in 21 of 33 (3.4). Without shots in the air: 8 of 8, and 23 of 32 (0.8).
+//!
 //! The numbers are in a store file of their own beside the answers, under the same keys (`Gives::answer`), made by `givesadd`.
 //! As with `solved`: pass what the seat believes, with the opponent in sight.
 
+use crate::family::FamilyBook;
 use crate::shotmask::{costs, costs_with_frost, slot};
 use crate::solved::{Book, Choice, Found};
 use crate::store::{pack, unpack, Answer, Store, Sure, Sym, Table, MOVES, PARTS};
@@ -26,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime};
 use victris_engine::geom::P;
-use victris_engine::turn::RawTurn;
+use victris_engine::turn::{AttackIn, DirIn, RawTurn};
 use victris_engine::{Engine, State};
 
 /// Sums no farther apart than this many hp are the same.
@@ -151,6 +161,20 @@ pub enum Of {
     WithoutShotsAndFrost,
 }
 
+/// Whose answer it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kin {
+    /// the position's own
+    Same,
+    /// a relative's, where only the other has less at hand here than there
+    Theirs,
+    /// a relative's, where the fighter itself has more at hand here (the other may have less too): there can be a better turn, one
+    /// that uses it
+    Ours,
+    /// as `Ours`, and other relatives say that there is no better turn
+    OursSettled,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Laid {
     pub turn: RawTurn,
@@ -159,6 +183,28 @@ pub struct Laid {
     /// ticks solved
     pub depth: u32,
     pub of: Of,
+    pub kin: Kin,
+    /// the worth of the answer: what the fighter makes sure of without what `of` leaves out
+    pub least: f32,
+    /// the most it could get, where a relative says so (of its own answer: the same as `least`)
+    pub most: Option<f32>,
+}
+
+impl Laid {
+    /// Is it as good an answer as one of the position itself? Else it is the least there is, and the search can find better.
+    pub fn sure(&self) -> bool {
+        self.kin != Kin::Ours
+    }
+}
+
+/// Can fighter `x` make this turn in `s`, as far as what it has to wait for goes?
+fn ready(s: &State, x: usize, t: &RawTurn) -> bool {
+    let f = &s.fighters[x];
+    let weapon = match t.attack {
+        AttackIn::Named { attack, .. } => f.cd_attack.get(attack as usize).is_some_and(|c| *c <= 0),
+        _ => true,
+    };
+    weapon && (t.dash == DirIn::None || f.cd_dash <= 0) && (t.dash != DirIn::None || t.mv == DirIn::None || f.cd_move <= 0)
 }
 
 /// The rule: the turn and the hp it gives up in all. `shots`: what each move costs beside the answer `f` with its `gives`. `liked`:
@@ -175,12 +221,16 @@ pub fn lay_on(shots: &[i32; 17], f: &Found, gives: Option<&Gives>, liked: &[RawT
             let nothing = |t: &RawTurn| gives.is_some_and(|g| g.all.iter().any(|g| slot(&g.turn) == slot(t) && g.hp <= SAME));
             liked.iter().copied().filter(nothing).collect()
         }
-        Choice::Free { .. } => liked.iter().copied().chain((0..8).flat_map(|d| [RawTurn::step(d), RawTurn::dash(d)])).chain([RawTurn::IDLE]).collect(),
+        // (without the numbers: the solved turn, and what the search likes. Any other turn is a guess: dashes that no shot meets
+        // gave up 14 hp on average in 11 hard positions, Dec 22)
+        Choice::Free { known: false } => liked.to_vec(),
+        // (steps first: a dash is gone for 12 ticks)
+        Choice::Free { known: true } => liked.iter().copied().chain((0..8).map(RawTurn::step)).chain([RawTurn::IDLE]).chain((0..8).map(RawTurn::dash)).collect(),
     };
     let solved = f.mix.iter().map(|m| m.0).chain(good.iter().copied()).map(|t| of(&t)).fold(f32::INFINITY, f32::min);
     let beside = gives.map_or(&[][..], |g| &g.all).iter().map(|g| g.hp + of(&g.turn)).fold(f32::INFINITY, f32::min);
     let least = solved.min(beside);
-    if gives.is_none() && !matches!(choice, Choice::Free { .. }) && least > SAME {
+    if gives.is_none() && choice != (Choice::Free { known: true }) && least > SAME {
         return None;
     }
     let fits = |t: &RawTurn| of(t) <= least + SAME;
@@ -199,31 +249,70 @@ pub fn lay_on(shots: &[i32; 17], f: &Found, gives: Option<&Gives>, liked: &[RawT
     if let Some(t) = good.iter().find(|t| fits(t)) {
         return Some((*t, of(t)));
     }
-    // (of the same sum the one that was worked out deepest, then the one with less to fear from a shot)
+    // (of the same sum the one that was worked out deepest, then the one with less to fear from a shot, then a step before a dash)
     let l = gives?.all.iter().filter(|g| g.hp + of(&g.turn) <= least + SAME);
-    l.min_by(|a, b| (a.fewer, of(&a.turn)).partial_cmp(&(b.fewer, of(&b.turn))).unwrap()).map(|g| (g.turn, g.hp + of(&g.turn)))
+    let key = |g: &Give| (g.fewer, of(&g.turn), slot(&g.turn) > 8);
+    l.min_by(|a, b| key(a).partial_cmp(&key(b)).unwrap()).map(|g| (g.turn, g.hp + of(&g.turn)))
 }
 
 /// What fighter `x` is to play in `s`. None: not solved, or every solved turn runs into a shot and what the others give up is not known.
-pub fn ask(e: &Engine, s: &State, x: usize, book: &Book, gives: Option<&GivesBook>, liked: &[RawTurn], u: f64) -> Option<Laid> {
+/// `kin`: also by a relative's answer.
+#[allow(clippy::too_many_arguments)]
+pub fn ask(e: &Engine, s: &State, x: usize, book: &Book, gives: Option<&GivesBook>, kin: Option<&FamilyBook>, liked: &[RawTurn], u: f64) -> Option<Laid> {
     if let Some(f) = book.find(e, s, x) {
-        let turn = match f.choice() {
-            Choice::Drawn => f.draw(u),
-            Choice::Among(l) => *liked.iter().find(|t| l.contains(t)).unwrap_or(&f.draw(u)),
-            Choice::Free { .. } => liked.first().copied().unwrap_or(f.draw(u)),
-        };
-        return Some(Laid { turn, hp: 0.0, depth: f.depth, of: Of::Whole });
+        return Some(Laid { turn: as_it_is(&f, liked, u), hp: 0.0, depth: f.depth, of: Of::Whole, kin: Kin::Same, least: f.worth, most: Some(f.worth) });
     }
-    for (of, there) in [(Of::WithoutShots, s.n_projectiles > 0), (Of::WithoutShotsAndFrost, s.n_areas > 0)] {
+    let without_what = [(Of::WithoutShots, s.n_projectiles > 0), (Of::WithoutShotsAndFrost, s.n_areas > 0)];
+    // `bare`: the position solved, `f` the answer to it; what is in the air in `s` and not in it is laid on
+    let laid_on = |bare: &State, of: Of, f: &Found, liked: &[RawTurn]| {
+        let g = gives.and_then(|g| g.find(e, bare, x, f.depth));
+        let mut full = *bare;
+        (full.projectiles, full.n_projectiles) = (s.projectiles, s.n_projectiles);
+        // (a relative can lack less hp than there is lacking here, and what a shot takes hangs on that)
+        for (f, real) in full.fighters.iter_mut().zip(&s.fighters) {
+            (f.hp, f.power_until) = (real.hp, real.power_until);
+        }
+        let laid = if of == Of::WithoutShots {
+            costs(e, &full, x, f.depth)
+        } else {
+            (full.areas, full.n_areas) = (s.areas, s.n_areas);
+            costs_with_frost(e, &full, x, f.depth)
+        };
+        lay_on(&laid, f, g.as_ref(), liked, u)
+    };
+    for (of, there) in without_what {
         let bare = without(s, of == Of::WithoutShotsAndFrost);
         let Some(f) = there.then(|| book.find(e, &bare, x)).flatten() else { continue };
-        let g = gives.and_then(|g| g.find(e, &bare, x, f.depth));
-        let laid = if of == Of::WithoutShots { costs(e, s, x, f.depth) } else { costs_with_frost(e, s, x, f.depth) };
-        if let Some((turn, hp)) = lay_on(&laid, &f, g.as_ref(), liked, u) {
-            return Some(Laid { turn, hp, depth: f.depth, of });
+        if let Some((turn, hp)) = laid_on(&bare, of, &f, liked) {
+            return Some(Laid { turn, hp, depth: f.depth, of, kin: Kin::Same, least: f.worth, most: Some(f.worth) });
+        }
+    }
+    let kin = kin?;
+    for (of, there) in [(Of::Whole, true)].into_iter().chain(without_what) {
+        let bare = if of == Of::Whole { *s } else { without(s, of == Of::WithoutShotsAndFrost) };
+        let Some(r) = there.then(|| kin.find(e, &bare, x, book)).flatten() else { continue };
+        // (only turns that can be made there too are sure to hold here)
+        let liked: Vec<RawTurn> = liked.iter().filter(|t| ready(&r.state, x, t)).copied().collect();
+        let got = if of == Of::Whole {
+            Some((as_it_is(&r.found, &liked, u), 0.0))
+        } else {
+            laid_on(&r.state, of, &r.found, &liked)
+        };
+        if let Some((turn, hp)) = got {
+            let kin = if !r.ours { Kin::Theirs } else if r.settled() { Kin::OursSettled } else { Kin::Ours };
+            return Some(Laid { turn, hp, depth: r.found.depth, of, kin, least: r.found.worth, most: r.most });
         }
     }
     None
+}
+
+/// The turn of an answer to the position as it is.
+fn as_it_is(f: &Found, liked: &[RawTurn], u: f64) -> RawTurn {
+    match f.choice() {
+        Choice::Drawn => f.draw(u),
+        Choice::Among(l) => *liked.iter().find(|t| l.contains(t)).unwrap_or(&f.draw(u)),
+        Choice::Free { .. } => liked.first().copied().unwrap_or(f.draw(u)),
+    }
 }
 
 /// The keys of both fighters over `depth` ticks and the answers to keep under them.
@@ -275,6 +364,11 @@ mod tests {
         // the one solved turn runs into the shot: without the numbers there is no answer
         let one = found(vec![(turn(hit), 1.0)]);
         assert_eq!(lay_on(&c, &one, None, &[], 0.5), None);
+        // also where nothing is at stake and nobody looked at the other turns: only what the search likes is played then
+        let quiet = Found { worth: 0.0, ..one.clone() };
+        assert_eq!(quiet.choice(), Choice::Free { known: false });
+        assert_eq!(lay_on(&c, &quiet, None, &[], 0.5), None);
+        assert_eq!(lay_on(&c, &quiet, None, &[turn(hit), turn(free)], 0.5), Some((turn(free), 0.0)));
         // with them the next best is played, unless it gives up more than the shot costs
         let with = |hp: f32| Gives { depth: 5, worth: 2.0, all: vec![Give { turn: turn(hit), hp: 0.0, fewer: 0 }, Give { turn: turn(free), hp, fewer: 1 }] };
         let l = lay_on(&c, &one, Some(&with(1.5)), &[], 0.5).unwrap();

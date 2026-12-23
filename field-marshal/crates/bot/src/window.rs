@@ -28,8 +28,8 @@ use crate::store::{Sym, SYMS};
 use victris_engine::geom::{DIR_VEC, P};
 use std::sync::{Arc, Mutex};
 use victris_engine::map::{MapData, PadKind};
-use victris_engine::rules::AttackKind;
-use victris_engine::state::NO_BUFF;
+use victris_engine::rules::{AttackKind, MAX_ATTACKS};
+use victris_engine::state::{Area, NO_BUFF};
 use victris_engine::step::zone_radius_at;
 use victris_engine::{Engine, FState, State};
 
@@ -283,6 +283,82 @@ struct Wait {
     frost: i32,
 }
 
+/// The things a fighter can have to wait for: its step, dash, gun, repulsor and frostburst.
+pub const THINGS: usize = 5;
+
+/// What two fighters have at hand where they stand: first the one it is told for, then the other. Only what can matter in the
+/// ticks looked at; the rest is 0. More for the one or less for the other is never worse for the one (`Means::no_better`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Means {
+    /// ticks until each of its things is ready
+    pub waits: [[u8; THINGS]; 2],
+    /// its frost in the air: where from the other, in the picture, and when it goes off (`Means::frost`). 0: none
+    pub frost: [u16; 2],
+    /// ticks its power-up lasts
+    pub power: [u8; 2],
+    /// its hp; where it cannot lose all of it whatever is at hand, and lacks more than the health pads it can get to give, as if it
+    /// lacked just that much
+    pub hp: [u8; 2],
+    /// the most hp it can lose with what is at hand
+    pub most: [u8; 2],
+}
+
+impl Means {
+    /// Is the first fighter no better off with these than with `to`? Then it gets no more, on the same tiles.
+    ///
+    /// Hp: a pad is taken in any case and gives the more the more is lacking, so to lack more is no worse as long as neither hp can be
+    /// lost: for the first with what the other has at hand in `to` (no more than here), for the other with what the first has here.
+    /// `full`: `Family::full` of both.
+    pub fn no_better(&self, to: &Means, full: &[u8; 2]) -> bool {
+        // (what `i` has in `b` is no less than in `a`)
+        let of = |a: &Means, b: &Means, i: usize| {
+            let ready = a.waits[i].iter().zip(&b.waits[i]).all(|w| w.0 >= w.1);
+            let (v, w) = (a.hp[i], b.hp[i]);
+            let hp = v == w || v.min(w) > b.most[i] && v.max(full[i]) >= w.max(full[i]);
+            ready && (a.frost[i] == 0 || a.frost[i] == b.frost[i]) && a.power[i] <= b.power[i] && hp
+        };
+        of(self, to, 0) && of(to, self, 1)
+    }
+
+    /// How many of these are as in `to`.
+    pub fn alike(&self, to: &Means) -> usize {
+        let of = |i: usize| {
+            let waits = self.waits[i].iter().zip(&to.waits[i]).filter(|w| w.0 == w.1).count();
+            waits + (self.frost[i] == to.frost[i]) as usize + (self.power[i] == to.power[i]) as usize + (self.hp[i] == to.hp[i]) as usize
+        };
+        of(0) + of(1)
+    }
+
+    /// Frost `at` tiles from the one it is meant for that goes off after `left` ticks (0: in the next one).
+    fn frost(at: P, left: i32) -> u16 {
+        1 << 15 | (left as u16 & 7) << 12 | ((at[0] + 32) as u16 & 63) << 6 | (at[1] + 32) as u16 & 63
+    }
+}
+
+/// The positions that are the same but for what the two have at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Family {
+    pub name: u128,
+    /// for each, the hp from which on less of it changes what the health pads it can get to give
+    pub full: [u8; 2],
+}
+
+/// What a family's name leaves out, as far as `Means` needs it.
+#[derive(Clone, Copy, Default)]
+struct Left {
+    /// the most hp it can lose
+    most: [i32; 2],
+    /// what the health pads it can get to give
+    heals: [i32; 2],
+    /// can be hit by the other's weapons
+    hit: [bool; 2],
+    /// the other's frost that can matter to it: which one, and that somewhere there is more than one
+    frost: [Option<u8>; 2],
+    more: bool,
+    /// nothing can happen: one name for all such positions
+    quiet: bool,
+}
+
 /// The radii `Window::around` holds: the last one is the whole map.
 const RADII: usize = 21;
 
@@ -466,6 +542,111 @@ impl<'a> Window<'a> {
         }
     }
 
+    /// Ticks until each thing of fighter `i` is ready, no more than the `most` that there are.
+    #[inline]
+    fn wait(&self, s: &State, i: usize, most: i32) -> Wait {
+        let f = &s.fighters[i];
+        let busy = if f.state == FState::Idle { 0 } else { (f.state_end - s.tick + 1).max(1) };
+        let on = |a: Arm| if a.at < 0 { most } else { f.cd_attack[a.at as usize].max(busy).clamp(0, most) };
+        Wait { step: f.cd_move.max(busy).clamp(0, most), dash: f.cd_dash.max(busy).clamp(0, most), gun: on(self.gun), burst: on(self.burst), frost: on(self.frost) }
+    }
+
+    /// What all positions have in common that are the same but for what the two have at hand (`Means`), as a name, and what that is
+    /// in `s`; for fighter `x` over the next `d` ticks. The name is that of the position where neither has to wait and both have the
+    /// power-up: what cannot matter there cannot matter where one has less. None: more than one frost of a fighter in the air, or
+    /// more than the hp counts at the end.
+    pub fn family(&self, s: &State, x: usize, d: u32) -> Option<(Family, Means)> {
+        let (name, means, _, left) = self.kin(s, x, d)?;
+        Some((Family { name, full: [x, 1 - x].map(|i| (self.e.rules.max_hp - left.heals[i]).clamp(0, 255) as u8) }, means))
+    }
+
+    fn kin(&self, s: &State, x: usize, d: u32) -> Option<(u128, Means, Sym, Left)> {
+        // (where more than the hp counts at the end nobody has looked whether more at hand can hurt)
+        if self.ends {
+            return None;
+        }
+        let mut free = *s;
+        for f in &mut free.fighters {
+            f.state = FState::Idle;
+            (f.cd_move, f.cd_dash) = (0, 0);
+            f.cd_attack = [0; MAX_ATTACKS];
+        }
+        let look = self.look(&free, d);
+        let mut left = Left::default();
+        let (name, t) = self.pictured(&free, x, |ts| match *ts {
+            (t, None) => [self.prints(&free, x, &look, [t], Some((&mut left, true))).0[0]; 2],
+            (t, Some(u)) => self.prints(&free, x, &look, [t, u], Some((&mut left, true))).0,
+        });
+        if left.more {
+            return None;
+        }
+        let mut m = Means::default();
+        if left.quiet {
+            return Some((name, m, t, left));
+        }
+        let di = look.d as i32;
+        let mut real = Left::default();
+        self.prints(s, x, &self.look(s, d), [t], Some((&mut real, false)));
+        for (k, i) in [x, 1 - x].into_iter().enumerate() {
+            let (f, o, can) = (&s.fighters[i], 1 - i, &look.sides[i]);
+            let w = self.wait(s, i, di);
+            let when = |on: bool, v: i32| if on { v as u8 } else { 0 };
+            m.waits[k] = [w.step as u8, w.dash as u8, when(can.gun, w.gun), when(can.burst, w.burst), when(can.frost, w.frost)];
+            if let Some(a) = left.frost[o] {
+                let (a, on) = (&s.areas[a as usize], s.fighters[o].pos);
+                m.frost[k] = Means::frost(t.v([a.pos[0] - on[0], a.pos[1] - on[1]]), (a.explodes_tick - s.tick).clamp(0, di));
+            }
+            if left.hit[o] && f.power_until != NO_BUFF {
+                m.power[k] = ((f.power_until - s.tick).clamp(0, di - 1) + 1) as u8;
+            }
+            let hp = if f.hp > left.most[i] { f.hp.max(self.e.rules.max_hp - left.heals[i]) } else { f.hp };
+            (m.hp[k], m.most[k]) = (hp.clamp(0, 255) as u8, real.most[i].min(255) as u8);
+        }
+        Some((name, m, t, left))
+    }
+
+    /// `s` with other `means` for the two, those of a position of the same family.
+    pub fn with(&self, s: &State, x: usize, d: u32, means: &Means) -> Option<State> {
+        let (_, here, t, left) = self.kin(s, x, d)?;
+        let old = s.areas;
+        let mut s = *s;
+        s.n_areas = 0;
+        for (k, i) in [x, 1 - x].into_iter().enumerate() {
+            let (w, o) = (means.waits[k], 1 - i);
+            let (from, on) = (s.fighters[i].pos, s.fighters[o].pos);
+            let f = &mut s.fighters[i];
+            f.state = FState::Idle;
+            (f.cd_move, f.cd_dash) = (w[0] as i32, w[1] as i32);
+            for (a, v) in [self.gun, self.burst, self.frost].iter().zip(&w[2..]) {
+                if a.at >= 0 {
+                    f.cd_attack[a.at as usize] = *v as i32;
+                }
+            }
+            // (also where it is as here: what does not matter here can matter there)
+            f.power_until = if means.power[k] == 0 { NO_BUFF } else { s.tick + means.power[k] as i32 - 1 };
+            f.hp = means.hp[k] as i32;
+            let v = means.frost[k];
+            let frost = if v == here.frost[k] {
+                left.frost[o].map(|a| old[a as usize])
+            } else if v == 0 {
+                None
+            } else {
+                let atk = self.e.rules.attacks.get(usize::try_from(self.frost.at).ok()?)?;
+                let AttackKind::Area { fuse, radius, slow, .. } = atk.kind else { return None };
+                let at = t.back().v([(v >> 6 & 63) as i32 - 32, (v & 63) as i32 - 32]);
+                let off = s.tick + (v >> 12 & 7) as i32;
+                let id = s.next_projectile_id;
+                s.next_projectile_id += 1;
+                Some(Area { id, owner: i as u8, attack: self.frost.at as u8, pos: [on[0] + at[0], on[1] + at[1]], origin: from, launched_tick: off - fuse, explodes_tick: off, radius, damage: atk.damage, slow })
+            };
+            if let Some(a) = frost {
+                s.areas[s.n_areas as usize] = a;
+                s.n_areas += 1;
+            }
+        }
+        Some(s)
+    }
+
     /// What can come about between the two in the next `d` ticks.
     pub fn look(&self, s: &State, d: u32) -> Look {
         let d = (d as usize).min(TICKS);
@@ -473,14 +654,7 @@ impl<'a> Window<'a> {
         let n = TICKS + 1;
         let pos = [s.fighters[0].pos, s.fighters[1].pos];
         let apart = cheb(pos[0], pos[1]);
-        // ticks until each thing is ready, no more than the ticks there are
-        let wait = |i: usize| {
-            let f = &s.fighters[i];
-            let busy = if f.state == FState::Idle { 0 } else { (f.state_end - s.tick + 1).max(1) };
-            let on = |a: Arm| if a.at < 0 { di } else { f.cd_attack[a.at as usize].max(busy).clamp(0, di) };
-            Wait { step: f.cd_move.max(busy).clamp(0, di), dash: f.cd_dash.max(busy).clamp(0, di), gun: on(self.gun), burst: on(self.burst), frost: on(self.frost) }
-        };
-        let wait = [wait(0), wait(1)];
+        let wait = [self.wait(s, 0, di), self.wait(s, 1, di)];
         let own = |i: usize, k: usize| self.far[(k * n + wait[i].step as usize) * n + wait[i].dash as usize];
         let still = |i: usize, k: usize| self.still[(k * n + wait[i].step as usize) * n + wait[i].dash as usize];
         let burst = |i: usize| wait[i].burst < di && apart <= own(i, d) + still(1 - i, d) + 1;
@@ -611,21 +785,30 @@ impl<'a> Window<'a> {
 
     /// `key` of a position already looked at.
     pub fn key_of(&self, s: &State, x: usize, look: &Look) -> (u128, Sym) {
+        self.pictured(s, x, |ts| match *ts {
+            (t, None) => [self.print(s, x, look, t).0; 2],
+            (t, Some(u)) => self.prints(s, x, look, [t, u], None).0,
+        })
+    }
+
+    /// The picture that `s` is shown in and its number there: `numbers` gives those of one picture or of two.
+    #[inline]
+    fn pictured(&self, s: &State, x: usize, mut numbers: impl FnMut(&(Sym, Option<Sym>)) -> [u128; 2]) -> (u128, Sym) {
         let pos = [s.fighters[0].pos, s.fighters[1].pos];
         // the picture: the other fighter to the right, no higher than it is far (where they
         // stand on a line or a diagonal two pictures show that: the lesser key is taken)
         let rel = [pos[1 - x][0] - pos[x][0], pos[1 - x][1] - pos[x][1]];
         if rel == [0, 0] {
-            return (self.print(s, x, look, SYMS[0]).0, SYMS[0]);
+            return (numbers(&(SYMS[0], None))[0], SYMS[0]);
         }
         let mut l = SYMS.into_iter().filter(|t| {
             let v = t.v(rel);
             v[0] >= v[1] && v[1] >= 0
         });
         match (l.next().unwrap(), l.next()) {
-            (t, None) => (self.print(s, x, look, t).0, t),
+            (t, None) => (numbers(&(t, None))[0], t),
             (t, Some(u)) => {
-                let k = self.prints(s, x, look, [t, u]).0;
+                let k = numbers(&(t, Some(u)));
                 if k[1] < k[0] { (k[1], u) } else { (k[0], t) }
             }
         }
@@ -740,12 +923,7 @@ impl<'a> Window<'a> {
         let f = &s.fighters;
         let apart = cheb(f[0].pos, f[1].pos);
         let t16 = TICKS as i32;
-        let wait = [0, 1].map(|i| {
-            let f = &f[i];
-            let busy = if f.state == FState::Idle { 0 } else { (f.state_end - s.tick + 1).max(1) };
-            let on = |a: Arm| if a.at < 0 { t16 } else { f.cd_attack[a.at as usize].max(busy).clamp(0, t16) };
-            Wait { step: f.cd_move.max(busy).clamp(0, t16), dash: f.cd_dash.max(busy).clamp(0, t16), gun: on(self.gun), burst: on(self.burst), frost: on(self.frost) }
-        });
+        let wait = [0, 1].map(|i| self.wait(s, i, t16));
         // (a wait of as many ticks as there are, or more, is never over in them: the same reach)
         let reach = [0, 1].map(|i| &self.quick.reach[wait[i].step as usize * (TICKS + 1) + wait[i].dash as usize]);
         let mut near = Near { least, n, wait, reach, shoved: [[[0; TICKS + 1]; 2]; 2], at: [Deed::default(); DEPTHS] };
@@ -1058,12 +1236,14 @@ impl<'a> Window<'a> {
 
     /// The key in one picture, and whether a fighter can lose all it has in the time.
     fn print(&self, s: &State, x: usize, look: &Look, t: Sym) -> (u128, bool) {
-        let ([k], dies) = self.prints(s, x, look, [t]);
+        let ([k], dies) = self.prints(s, x, look, [t], None);
         (k, dies)
     }
 
-    /// `print` in several pictures at a time.
-    fn prints<const N: usize>(&self, s: &State, x: usize, look: &Look, ts: [Sym; N]) -> ([u128; N], bool) {
+    /// `print` in several pictures at a time. With `left` also what is needed to tell `Means`; and if it says so the name of a
+    /// family (`Window::family`), without what `Means` tells.
+    fn prints<const N: usize>(&self, s: &State, x: usize, look: &Look, ts: [Sym; N], left: Option<(&mut Left, bool)>) -> ([u128; N], bool) {
+        let name = left.as_ref().is_some_and(|l| l.1);
         let (d, sides) = (look.d, &look.sides);
         let (e, map, di) = (self.e, &self.e.map, d as i32);
         let mut h = [0; N].map(|_| Mix(0x5BD1_E995_9D1C_A3E5 ^ self.seed, 0x27D4_EB2F_1656_67C5));
@@ -1090,6 +1270,9 @@ impl<'a> Window<'a> {
             heals: i32,
             /// something can change its hp whatever the other does
             stir: bool,
+            /// the other's frost that can matter to it, and that there is more than one
+            frost: Option<u8>,
+            more: bool,
         }
         // what counts at the end by the place they are on (`endworth`)
         let place = if self.ends { endworth::matters(e, s, d as u32, [sides[0].far[d], sides[1].far[d]]) } else { Default::default() };
@@ -1139,11 +1322,20 @@ impl<'a> Window<'a> {
             // could be followed by another in time
             // (where the pads count at the end, so does every step still to wait for)
             let steps = if place.any { me.wait.step < di } else { me.wait.step + e.rules.move_cooldown < di };
-            for a in s.areas().iter().filter(|a| a.owner as usize == o) {
+            let (mut frost, mut more) = (None, false);
+            for (n, a) in s.areas().iter().enumerate().filter(|a| a.1.owner as usize == o) {
                 let left = (a.explodes_tick - s.tick).max(0);
                 let (blast, slow) = (left < di, a.slow > 0 && steps);
                 let by = if blast && !slow { hit[left as usize + 1] } else { far[d] };
                 if !(blast || slow) || cheb(a.pos, f.pos) > by + a.radius {
+                    continue;
+                }
+                more |= frost.replace(n as u8).is_some();
+                if name {
+                    if blast {
+                        lose((a.damage - e.rules.armor).max(1), 1);
+                        hurt = true;
+                    }
                     continue;
                 }
                 let v = left.min(di) as u64 | (if blast { a.damage as u64 & 0xFF } else { 0 }) << 5 | (if slow { a.slow as u64 & 15 } else { 0 }) << 13 | (a.radius as u64 & 15) << 17;
@@ -1194,14 +1386,17 @@ impl<'a> Window<'a> {
                 most[1] += all;
                 stir = true;
             }
-            Around { sum, most, hurt, heals, stir }
+            Around { sum, most, hurt, heals, stir, frost, more }
         };
         let both = [gather(x), gather(1 - x)];
         // the ticks, and the game's last one when it is among them
-        let any = look.act || both[0].stir || both[1].stir || place.any;
-        let touch = any && (look.act || look.meet);
+        // (a family where only frost in the air can matter has a name of its own, with all that is around the two)
+        let alone = name && !look.act && (both[0].frost.is_some() || both[1].frost.is_some());
+        let any = look.act || both[0].stir || both[1].stir || alone || place.any;
+        let touch = any && (look.act || look.meet || alone);
+        let mut told = Left { more: both[0].more || both[1].more, quiet: !any, ..Default::default() };
         for (h, t) in h.iter_mut().zip(&ts) {
-            h.add(d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16);
+            h.add(d as u64 | ((e.rules.max_ticks - s.tick).clamp(0, di) as u64) << 8 | (touch as u64) << 16 | (alone as u64) << 17);
             if touch {
                 let (a, b) = (s.fighters[x].pos, s.fighters[1 - x].pos);
                 let v = t.v([b[0] - a[0], b[1] - a[1]]);
@@ -1245,7 +1440,7 @@ impl<'a> Window<'a> {
             }
         }
         let mut dies = false;
-        for (i, Around { mut sum, mut most, hurt, heals, stir }) in [x, 1 - x].into_iter().zip(both) {
+        for (i, Around { mut sum, mut most, hurt, heals, stir, frost, .. }) in [x, 1 - x].into_iter().zip(both) {
             let (f, o) = (&s.fighters[i], 1 - i);
             let (me, it) = (&sides[i], &sides[o]);
             let far = &me.far;
@@ -1257,6 +1452,9 @@ impl<'a> Window<'a> {
             // the map's edge, as far as it can be moved, or a shot can come back from
             let mut wide = far[d] + if sides[0].gun || sides[1].gun { self.gun.far * di / 2 + 1 } else { 0 };
             let mut wall = true;
+            if name {
+                wide = wide.max(far[d] + self.frost.far / 2 + 2);
+            }
             if self.walls {
                 // (frost is thrown only at what is in sight)
                 if sides[0].frost || sides[1].frost {
@@ -1298,9 +1496,11 @@ impl<'a> Window<'a> {
             let left = s.fighters[o].power_until;
             let runs = if hits && left != NO_BUFF { (left - s.tick).clamp(0, di - 1) + 1 } else { 0 };
             let gets = map.pads.iter().enumerate().any(|(k, p)| matches!(p.kind, PadKind::Power) && cheb(p.pos, s.fighters[o].pos) <= it.far[d] && (s.pads[k].available || s.pads[k].respawn_tick - s.tick < di));
-            let most = if runs > 0 || gets { most[1] } else { most[0] };
+            let most = if name || runs > 0 || gets { most[1] } else { most[0] };
             dies |= f.hp <= most;
             let hp = if f.hp <= most || (heals > 0 && f.hp + heal * heals > e.rules.max_hp) { f.hp.max(0) as u64 + 1 } else { 0 };
+            let (runs, hp) = if name { (0, 0) } else { (runs, hp) };
+            (told.most[i], told.heals[i], told.hit[i], told.frost[i]) = (most, heal * heals, hits, frost);
             let w = &me.wait;
             let when = |on: bool, v: i32| (if on { v } else { di }) as u64;
             let own = w.step as u64 | (w.dash as u64) << 5 | when(me.gun, w.gun) << 10 | when(me.burst, w.burst) << 15 | when(me.frost, w.frost) << 20 | (runs as u64) << 25 | hp << 30 | (wide as u64) << 40 | (f.alive as u64) << 50 | (f.invulnerable as u64) << 51;
@@ -1311,8 +1511,11 @@ impl<'a> Window<'a> {
             }
         }
         // (where nobody can die an answer is the same whatever a kill is worth)
-        if dies && kill() != 0 {
+        if dies && kill() != 0 && !name {
             h.iter_mut().for_each(|h| h.add(KILLS << 56 | kill() as u32 as u64));
+        }
+        if let Some((left, _)) = left {
+            *left = told;
         }
         (h.map(|h| ((h.0 as u128) << 64) | h.1 as u128), dies)
     }

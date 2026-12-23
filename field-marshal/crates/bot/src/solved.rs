@@ -251,6 +251,11 @@ impl Book {
         Ok(Book { open: Arc::new(RwLock::new(Arc::new(load(&path)?))), path, least: least.max(1), most, start: Instant::now(), looked: AtomicU64::new(0), left_out: AtomicU64::new(0) })
     }
 
+    /// The numbers of ticks looked for.
+    pub fn depths(&self) -> std::ops::RangeInclusive<u32> {
+        self.least..=self.most
+    }
+
     /// Records in the file.
     pub fn len(&self) -> usize {
         self.open.read().unwrap_or_else(|p| p.into_inner()).store.len()
