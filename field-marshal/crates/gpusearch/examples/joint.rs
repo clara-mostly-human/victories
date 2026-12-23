@@ -5,7 +5,7 @@
 //! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
 //! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_AS_IF=1100: as if the time passed as on a Mac where the core does so many lines a ms (`Joint::as_if`; `1100,1900`: and so many while no wave goes), JOINT_COSTS=0.19,0.00027: and a wave costs that many ms, and that many for each new line, JOINT_TAKES=0.15,0.0004: a batch of the core's comes back after so many ms, and so many for each position; JOINT_OFF=0.01: with the network's numbers off by up to that much for the core's half. JOINT_LINES=400000: so many lines a move, and a fifth of that between two, whatever time they take. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
-//! runs on the processor, far slower. JOINT_EACH=1: a line for every move.
+//! runs on the processor, far slower. JOINT_EACH=1: a line for every move. JOINT_SPARE=1 or 2: the search leaves the fast cores to others, as `rank` has it.
 
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
@@ -15,7 +15,7 @@ use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, Lead};
 use victris_gpusearch::game::game;
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
-use victris_gpusearch::{notes, Tables};
+use victris_gpusearch::{clock, notes, rank, Tables};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -68,6 +68,8 @@ fn main() {
     let parts: Vec<_> = nets.iter().zip(&engines).map(|(n, e)| (*n, Tables::new(e, true).unwrap())).collect();
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let one = FlowHow { most: waiting, together, known: 512 << 10, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(number(6, 1_200_000)) };
+    let leaves: rank::Leaves = std::env::var("JOINT_SPARE").map_or(0, |v| v.parse().unwrap());
+    rank::spare_helpers(leaves);
     let chip = if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
     let chip: Box<dyn Chip + Send> = chip.unwrap_or_else(|why| {
         println!("on this processor: {why}");
@@ -95,6 +97,7 @@ fn main() {
     });
     #[cfg(target_os = "macos")]
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
+    let _spare = rank::spare(leaves);
     let mut rng = Rng::new(5);
     let mut wrong = 0;
     for (m, map) in maps.iter().enumerate() {
@@ -104,11 +107,11 @@ fn main() {
         let (mut late, mut fewest) = (0f64, u32::MAX);
         q.flow.chip.engine_did();
         let mut nine = [0f64; 4];
-        let mut stood = [0f64; 2];
+        let (mut stood, mut on) = ([0f64; 2], 0f64);
         // times that the waves' store was moved together in the moves and in the waits, and the longest of either in ms; moves that ended without it
         let (mut moved, mut moving, mut rested) = ([0; 2], [0f64; 2], 0);
         for (t, (s, pair)) in games[m].iter().enumerate() {
-            let begun = Instant::now();
+            let (begun, ran) = (Instant::now(), clock::cpu());
             let kept = t > 0 && !new && q.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
             if kept { q.aim(s, &cfg) } else { q.plant_by(m, s, &cfg, None).unwrap(); }
             let (had, was) = (q.visits(), q.waves.told());
@@ -125,6 +128,7 @@ fn main() {
                 q.how.think = think.as_secs_f64();
                 q.run(n, None, out, &lead).unwrap()
             } else { q.run(u32::MAX, Some(begun + think), out, &lead).unwrap() };
+            on += (clock::cpu() - ran) / think.as_secs_f64() / ticks as f64;
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             if let Some(f) = file { println!("{map}: {} notes", notes::write(f)); }
             for (s, v) in nine.iter_mut().zip(q.flow.chip.engine_did()) { *s += v / ticks as f64; }
@@ -154,6 +158,7 @@ fn main() {
         }
         println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0} ({:.0} more stopped, and it stood idle for {:.0} ms), the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times ({:.0} by the clock, {:.0} as the tree grew, {:.0} as the waves starved, {:.0} as the core ran ahead), {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most; the waves' store was moved together {} times in the moves, {:.1} ms at most, and {} times in the waits, {:.1} ms at most; {rested} moves had no time left for it",
             think.as_millis(), sum[0], sum[1], stood[0], stood[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], why[0], why[1], why[2], why[3], sum[8], sum[9], moved[0], moving[0], moved[1], moving[1]);
+        println!("{map}: the search was on a processor for {:.0}% of the move, and the Neural Engine's own threads for {:.0}%", on * 100.0, nine[3] / think.as_secs_f64() * 100.0);
         if nine[0] > 0.0 { println!("{map}: the Neural Engine read {:.0} boards a move for the core's half in {:.0} runs, {:.0} ms of work", nine[1], nine[0], nine[2] * 1e3); }
     }
     if check { println!("{wrong} wrong"); }
