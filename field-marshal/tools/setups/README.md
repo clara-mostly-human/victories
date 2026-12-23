@@ -1,0 +1,20 @@
+# Winning setups out of played games
+
+A setup is a pattern both fighters stand in from which one of them makes sure of some hp, whatever the other does: the tiles,
+the most we may still wait for a step, a dash and each weapon, and the least they must. The format is in `crates/engine/src/setups.rs`;
+the results are in the project's shared folder, `setups/README.md`.
+
+Everything runs from one work folder. `HITREAD` = `target/release/hitread` (`cargo build --release -p victris-engine --bin hitread`),
+`GROW3` = the solver, `GAMES` = a folder with one folder of games a map, `REPO` = a clone with `origin/corpus`.
+
+1. `pullmap.py MAP`: the games out of the corpus. `ls GAMES/MAP/* | hitread > ticks-MAP.jsonl`: every tick and every hit.
+2. `keys.py MAP`, `hitread --clean --map MAP`: the different positions, without shots, pads and zone; `grow3 --max 3 --no-shots 1` solves them.
+3. `place.py`: the winning ones by placement. `reduceq.py`: eases every wait for as long as the gain holds (exact solves).
+4. `mkspread.py`, `spreadq.py`: tries every shape found on every placement within 7 tiles.
+5. `export.py`: the lines the bot and the movement map read.
+
+`queue-*.sh` are the words `setup4` and `setup5` of the solving machines' queue.
+
+Checks: `hold.py` (turns covered in games the setups weren't made from), `hold45.py` (is the gain still there after 4 and 5 ticks),
+`first.py` (count, share of songbird's hp), `prog.py` (reached and taken by program), `after.py`, `after2.py` (hp 5 to 20 ticks after one was
+cashed in, by what it spent), `steps.py`, `steps2.py` (what each real move gave up), `lines.py` (where both stand after it).
