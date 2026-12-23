@@ -75,6 +75,17 @@ fn main() {
         }
         return;
     }
+    if let Some(k) = args.iter().position(|a| a == "--sure") {
+        c.read_sure(&std::fs::read(&args[k + 1]).unwrap()).unwrap();
+        for (name, s, x) in &boards {
+            for i in [*x, 1 - x] {
+                let t = Instant::now();
+                let l = c.look(&e, s, i, true);
+                println!("{name} seeker {i}: {} ticks, {:.0} ms", l.map_or(0, |l| l.deep()), t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        return;
+    }
     let t = Instant::now();
     let a = Ahead::new(&e, &c);
     println!("small tables: {:.1} MB, made in {:.1} s", a.bytes() as f64 / 1e6, t.elapsed().as_secs_f64());
@@ -98,7 +109,7 @@ fn main() {
             plain.n_areas = 0;
             let l = a.look(&plain, i);
             let t = Instant::now();
-            let Some(whole) = c.look(&e, &plain, i) else { continue };
+            let Some(whole) = c.look(&e, &plain, i, false) else { continue };
             let was = t.elapsed().as_secs_f64() * 1e3;
             let (is, want) = (l.firsts(), c.firsts(&whole));
             let both: Vec<(f32, f32)> = is.iter().zip(&want).filter_map(|(a, b)| Some(((*a)?, (*b)?))).collect();
