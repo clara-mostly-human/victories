@@ -25,7 +25,7 @@ use crate::policy::Playbook;
 use crate::tracker::Tracker;
 use std::sync::OnceLock;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::movemap::GOS;
+use victris_engine::movemap::{turn_of, GOS};
 use victris_engine::stayout::go_of;
 use victris_engine::geom::{DIR_VEC, P};
 use victris_engine::rules::AttackKind;
@@ -171,9 +171,10 @@ pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS]
 }
 
 /// What the other takes of a setup it has on us right after a turn out of its sight, by whether it sees us then: songbird, 473 games, hp we lost in 5 ticks
-/// more than without one, for each hp of the setup (`bin/hidopen`).
+/// more than without one, for each hp of the setup (`bin/hidopen`). Not in its sight and slowed by its frost (`bin/hidfrost`, 260 such steps): less.
 const TAKES: f32 = 1.1;
-const TAKES_HIDDEN: f32 = 0.45;
+const TAKES_HIDDEN: f32 = 0.5;
+const TAKES_SLOWED: f32 = 0.2;
 /// So many hp less open are a reason for another move.
 const OPEN: f32 = 1.0;
 /// What a hp of the search is worth out of sight, and its value of a hp.
@@ -192,15 +193,37 @@ pub fn opened(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Optio
     let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
     let packs = setups(&t.engine.map.name)?.get()?;
     let [_, push, frost] = weapons(&t.engine);
-    let open = d.openings(packs, &stands(&t.engine, d.t.m, s, t.me, turns), [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]));
-    Some(open.iter().map(|o| o.map(|o| TAKES * o.seen + TAKES_HIDDEN * o.hidden)).collect())
+    let after = stands(&t.engine, d.t.m, s, t.me, turns);
+    let open = d.openings(packs, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]));
+    Some(open.iter().zip(after).map(|(o, x)| Some(TAKES * o.as_ref()?.seen + hidden_takes(x?.1 .0[1] as i32) * o.as_ref()?.hidden)).collect())
+}
+
+/// By what our step waits for after the turn: more than a tick is a slowed one.
+fn hidden_takes(step: i32) -> f32 {
+    if step > 1 { TAKES_SLOWED } else { TAKES_HIDDEN }
+}
+
+/// For each of these moves what it only puts off: on a frost of theirs that is still to go off we will have to leave it, for what that opens then as it does
+/// now, or take the hit. (Without this it stood hidden on a frost until it went off 31 times in 200 games, the bot without the switch 8 times.)
+fn put_off(t: &Tracker, pb: &Playbook, s: &State, goes: &[usize]) -> Vec<f32> {
+    let (e, me) = (&t.engine, &s.fighters[t.me]);
+    let lie: Vec<_> = s.areas().iter().filter(|b| b.owner as usize != t.me && b.explodes_tick > s.tick).collect();
+    let Some(d) = t.dark.as_ref().filter(|_| !lie.is_empty()) else { return vec![0.0; goes.len()] };
+    let hit = |g: usize| {
+        let at = d.t.m.tile(d.t.m.alone(d.t.m.tile_at(me.pos), g));
+        lie.iter().filter(|b| e.map.in_blast(b.pos, b.radius, at)).map(|b| b.damage as f32).fold(0.0, f32::max)
+    };
+    let out: Vec<usize> = (0..GOS).filter(|g| hit(*g) == 0.0).collect();
+    let open = opened(t, pb, s, &out.iter().map(|g| turn_of(*g)).collect::<Vec<_>>()).unwrap_or_default();
+    let Some(least) = open.iter().flatten().copied().reduce(f32::min) else { return vec![0.0; goes.len()] };
+    goes.iter().map(|g| least.min(hit(*g))).collect()
 }
 
 /// The same for a board as it is: what the best setup that is on for the other brings it on average. (For checks: `bin/hidbot --opens`.)
 pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
     let gain = setups(&e.map.name)?.get()?.iter().filter_map(|p| p.on(s, 1 - me).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain);
     let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
-    Some(gain * if sees { TAKES } else { TAKES_HIDDEN })
+    Some(gain * if sees { TAKES } else { hidden_takes(s.fighters[me].cd_move) })
 }
 
 /// The turn to play in place of `had`, out of the other's sight, if one leaves it `OPEN` hp less and is the better one with what the search says of
@@ -225,9 +248,10 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
     let open = opened(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>())?;
     let dark = t.dark.as_ref()?;
     let (risk, map, air) = (dark.risk_hp()?, dark.pads_and_zone()?, in_the_air(t, s));
-    let worth: Vec<Option<(f32, f32)>> = most.iter().zip(&open).map(|(i, open)| {
+    let late = put_off(t, pb, s, &most.iter().map(|i| go_of(&turns[*i].0)).collect::<Vec<_>>());
+    let worth: Vec<Option<(f32, f32)>> = most.iter().zip(open.iter().zip(late)).map(|(i, (open, late))| {
         let g = go_of(&turns[*i].0);
-        let ([pads, zone], open) = (map[g]?, (*open)?);
+        let ([pads, zone], open) = (map[g]?, (*open)? + late);
         Some((open, SEARCH * turns[*i].2 + pads - open - risk[g]? - air[g] as f32 - zone))
     }).collect();
     less_open(&worth).map(|k| most[k])
@@ -246,7 +270,6 @@ const COUNTS: f32 = 0.05;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use victris_engine::movemap::turn_of;
 
     #[test]
     fn the_least_risk_of_the_moves_about_as_good() {
