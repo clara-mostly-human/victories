@@ -2729,7 +2729,11 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 let _ = pv_guess_decide(t, &short, net, &s, started, t.think_cap_ms(pb.tree_ms) / 8);
             }
         }
-        return idle;
+        // (with the other in sight the learned search goes on with its tree, in which our only turn is this one, and the next search goes on from there)
+        let goes_on = view.enemy.is_some() && my.alive && en.alive && pb.search && pb.tree_ms > 0 && pb.layers.is_empty() && !pb.tree_pv_dir.is_empty();
+        if !goes_on || pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)).is_none() || t.think_cap_ms(pb.tree_ms) < 20 {
+            return idle;
+        }
     }
     // The opening book, while we are on its line and the opponent is out of sight (it only
     // places us; once the opponent is seen, the search decides).

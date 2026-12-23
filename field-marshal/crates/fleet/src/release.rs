@@ -8,8 +8,7 @@
 //!        \-> rejected
 //!
 //! - `build`: export the commit, build it in its own directory, run the tests.
-//! - `gate`: the candidate plays the live release build against build (`fleet/duel.mjs`,
-//!   the official simulator as referee) until a sequential test says it is better or not.
+//! - `gate`: the candidate plays the live release build against build (`fleet duel`) until a sequential test says it is better or not.
 //! - `canary`: deploy to the scout bots, on the ladder, under a new version label.
 //! - `evidence`: compare its ladder results with the live release, opponent by opponent.
 //! - `promote`: deploy to the flagship. Refused unless the evidence passed.
@@ -287,7 +286,6 @@ pub fn gate(root: &Path, store: &Store, id: &str, o: &GateOptions) -> Result<Val
     if base.id == cand.id {
         return Err("a release cannot be gated against itself".into());
     }
-    let playbooks = |r: &Release| Path::new(&r.path).join("playbooks").join("default.json");
     // Batch work: low priority, and never more than two workers (four search processes)
     // on a machine whose four fast cores are shared with the live bots.
     let workers = o.workers.clamp(1, 2);
@@ -296,30 +294,22 @@ pub fn gate(root: &Path, store: &Store, id: &str, o: &GateOptions) -> Result<Val
     }
     let mut child = Command::new("/usr/sbin/taskpolicy")
         .current_dir(root)
-        .args(["-b", "/usr/bin/nice", "-n", "15", "node"])
-        .arg(root.join("fleet").join("duel.mjs"))
-        .arg("--a").arg(Path::new(&cand.path).join("marshal"))
-        .arg("--a-playbooks").arg(playbooks(&cand))
-        .arg("--b").arg(Path::new(&base.path).join("marshal"))
-        .arg("--b-playbooks").arg(playbooks(&base))
+        .args(["-b", "/usr/bin/nice", "-n", "15"])
+        .arg(std::env::current_exe().map_err(|e| e.to_string())?)
+        .arg("duel").arg(&cand.path).arg(&base.path)
         .arg("--games").arg(o.max_games.to_string())
-        .arg("--workers").arg(workers.to_string())
+        .arg("--at-once").arg(workers.to_string())
         .arg("--seed").arg(o.seed.to_string())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start node fleet/duel.mjs: {e}"))?;
+        .map_err(|e| format!("cannot start `fleet duel`: {e}"))?;
     let mut rec = Record::default();
     let (mut timeouts, mut base_timeouts, mut max_ms, mut ticks) = (0i64, 0i64, 0f64, 0i64);
     let mut verdict = Verdict::Undecided;
     let mut llr = 0.0;
-    let mut error: Option<String> = None;
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let Ok(line) = line else { break };
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Some(e) = v.get("error").and_then(Value::as_str) {
-            error = Some(e.to_string());
-            break;
-        }
         let Some(result) = v.get("result").and_then(Value::as_str) else { continue };
         rec.add(result);
         timeouts += v.get("a_timeouts").and_then(Value::as_i64).unwrap_or(0);
@@ -338,11 +328,8 @@ pub fn gate(root: &Path, store: &Store, id: &str, o: &GateOptions) -> Result<Val
     }
     let _ = child.kill();
     let _ = child.wait();
-    if let Some(e) = error {
-        return Err(format!("the arena could not run: {e}"));
-    }
     if rec.games() == 0 {
-        return Err("the arena produced no games".into());
+        return Err("`fleet duel` played no game; what it said stands above".into());
     }
     let (lo, hi) = rec.interval();
     let word = match verdict {
