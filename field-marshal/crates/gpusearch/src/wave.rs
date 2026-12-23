@@ -333,8 +333,8 @@ pub trait Clock: Sync {
 /// The machine's.
 pub struct Machine;
 impl Clock for Machine {
-    fn now(&self) -> Instant { Instant::now() }
-    fn sleep(&self, time: Duration) { std::thread::sleep(time) }
+    fn now(&self) -> Instant { clock::now() }
+    fn sleep(&self, time: Duration) { clock::pass(time.as_secs_f64()) }
 }
 
 /// A search and its tree.
@@ -407,7 +407,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, waves: 0, idle: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -825,11 +825,11 @@ impl<C: Sea> Waves<C> {
     /// that the most lines went through. (The turns above a position that goes keep its lines and results; a line that comes there
     /// again asks for it again.) Nothing may be out. false: the store is as full as before.
     fn make_room(&mut self, first: Option<(usize, usize)>) -> bool {
-        let t0 = Instant::now();
+        let t0 = clock::now();
         let root = self.root as usize;
         #[cfg(gpusearch)]
         if let Some(room) = self.make_room_there(first) {
-            self.moved = (self.moved.0 + 1, self.moved.1 + t0.elapsed().as_secs_f64());
+            self.moved = (self.moved.0 + 1, self.moved.1 + clock::since(t0));
             return room;
         }
         let mut to = std::mem::take(&mut self.to);
@@ -916,7 +916,7 @@ impl<C: Sea> Waves<C> {
             d.place = at as u32;
         }
         self.to = to;
-        self.moved = (self.moved.0 + 1, self.moved.1 + t0.elapsed().as_secs_f64());
+        self.moved = (self.moved.0 + 1, self.moved.1 + clock::since(t0));
         self.enough(m)
     }
 
@@ -994,9 +994,9 @@ impl<C: Sea> Waves<C> {
     pub fn at_root(&self) -> u32 { self.root }
     pub fn set_root(&mut self, root: u32) { self.root = root; }
     pub fn gather_now(&mut self) -> bool {
-        let t = Instant::now();
+        let t = clock::now();
         let room = matches!(self.settle(None), Ok(true)) && self.make_room(None);
-        self.takes = t.elapsed().as_secs_f64();
+        self.takes = clock::since(t);
         room
     }
     /// For measuring: what the next hand-over of one wave would say, two at once or not.

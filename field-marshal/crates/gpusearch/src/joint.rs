@@ -10,7 +10,7 @@
 //! Who gets what goes by where the core's lines want to go: it is given pairs until about as many of its picks are its own as it can do of
 //! all lines. A pair with more than that is shared, and what comes after it is given out one by one.
 
-use crate::notes;
+use crate::{clock, notes};
 use crate::flow::{soon, Chip, Flow, Lead, Lost, Not, ROOT_ROOM};
 use crate::share::Part;
 use crate::tree::{GAct, NONE};
@@ -1330,7 +1330,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.stop()?;
         if self.waves.lost() || self.flow.lost() { return Err(Lost); }
         if !self.waves.wait(until)? { return Ok(0); }
-        let (t0, from) = (Instant::now(), self.waves.visits());
+        let (t0, from) = (clock::now(), self.waves.visits());
         let told = self.waves.told();
         let whole = until.map_or(self.how.think, |u| u.saturating_duration_since(t0).as_secs_f64());
         // (too short for two halves, as a tick in which nobody can do anything)
@@ -1353,7 +1353,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     fn sets_out(&mut self, whole: f64) -> Trip {
         self.begins(whole.min(self.how.think));
         self.stood = 0.0;
-        let now = Instant::now();
+        let now = clock::now();
         let slices = if self.how.slices > 0 { self.how.slices as f64 } else { (whole / SLICE).max(LEAST) };
         Trip { from: now, whole, slices, k: 1, next: 0.0, told_at: 0.0, longest: 0.0, went: now, stands: None, paid: self.flow.batches, own: [self.waves.own_lines(), self.flow.told().0.lines], noted: notes::now(), idle: 0.0 }
     }
@@ -1365,9 +1365,9 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     }
     /// ... until it has `lines` in all or `until` is past. `on`: it goes on after that, and nothing has to be back by then.
     fn goes(&mut self, trip: &mut Trip, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>, on: bool) -> Result<(), Lost> {
-        (trip.went, trip.stands) = (Instant::now(), None);
+        (trip.went, trip.stands) = (clock::now(), None);
         loop {
-            let now = Instant::now();
+            let now = clock::now();
             if let Some(s) = trip.stands.take() { self.stood += now.duration_since(s).as_secs_f64(); }
             let done = self.has_done(trip);
             if until.is_some_and(|u| now >= u) || done >= lines { break; }
@@ -1390,13 +1390,13 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 }
                 self.next = ((trip.next - t) / (t - trip.told_at).max(1e-6)).clamp(0.1, 10.0);
                 trip.told_at = t;
-                let (a, told) = (Instant::now(), notes::now());
+                let (a, told) = (clock::now(), notes::now());
                 self.exchange();
                 notes::note(notes::TOLD, [0; 4], told);
-                let took = a.elapsed().as_secs_f64();
+                let took = clock::since(a);
                 self.did.took += took;
                 trip.longest = trip.longest.max(took);
-                trip.went = Instant::now();
+                trip.went = clock::now();
                 continue;
             }
             // (beside others its batches wait as the waves do while the two have had their part of the GPU's time)
@@ -1418,7 +1418,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 // (nothing came for a long time: whether the GPU is silent is found by who waits for it)
                 if !self.waves.wait(until)? { break; }
                 self.flow.pause(until)?;
-                trip.went = Instant::now();
+                trip.went = clock::now();
             } else {
                 std::hint::spin_loop();
             }
@@ -1531,9 +1531,9 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                     while when(k) <= now { k += 1; }
                     self.next = ((when(k) - now) / (now - told_at).max(1e-6)).clamp(0.1, 10.0);
                     told_at = now;
-                    let a = Instant::now();
+                    let a = clock::now();
                     self.exchange();
-                    self.did.took += a.elapsed().as_secs_f64();
+                    self.did.took += clock::since(a);
                     self.waves.toll.as_mut().unwrap()[3] += TELLS;
                     (lines, far) = (self.flow.told().0, self.flow.far());
                 }

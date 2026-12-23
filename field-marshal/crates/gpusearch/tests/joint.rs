@@ -1,5 +1,5 @@
-//! The search in two halves (`joint`) by the clock: this processor works the positions out, and a made-up GPU says when it would have been
-//! done with them. Beside others, what the waves and the core's batches take of the GPU's time together is the part that the router gave
+//! The search in two halves (`joint`) by a clock of its own: this processor works the positions out, a made-up GPU says when it would have been done with
+//! them, and the time goes by what is done, not by how busy this machine is (`clock::by_count`). Beside others, what the waves and the core's batches take of the GPU's time together is the part that the router gave
 //! the search (`share`). Waves that bring little leave the GPU to the core's batches. And where the core's answers come late its counts stay right.
 
 use std::collections::VecDeque;
@@ -9,12 +9,16 @@ use victris_engine::pvnet::{PvNet, IN, IN_SOON};
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::Since;
 use victris_engine::Engine;
+use victris_gpusearch::clock;
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::share::{Part, Share};
 use victris_gpusearch::tree::{GAct, GNode};
 use victris_gpusearch::wave::{self, Sea, Store, WAsk, WaveHow, Waves};
 use victris_gpusearch::{GAims, GPos, Tables};
+
+/// What the core does between two looks at the time.
+const LOOK: Duration = Duration::from_micros(5);
 
 /// Takes what both halves hand over one after another.
 struct Gpu {
@@ -32,17 +36,17 @@ impl Way {
     fn new(gpu: &Arc<Mutex<Gpu>>) -> Way { Way { gpu: gpu.clone(), out: VecDeque::new(), told: (0, 0.0), used: 0.0 } }
     fn go(&mut self, takes: f64) {
         let mut g = self.gpu.lock().unwrap();
-        g.free = g.free.max(g.from.elapsed().as_secs_f64()) + takes;
+        g.free = g.free.max(clock::since(g.from)) + takes;
         self.out.push_back((g.free, takes));
     }
     /// Beside all that is out, done `takes` seconds from now.
     fn beside(&mut self, takes: f64) {
-        let now = self.gpu.lock().unwrap().from.elapsed().as_secs_f64();
+        let now = clock::since(self.gpu.lock().unwrap().from);
         self.out.push_back((now + takes, takes));
     }
     fn done(&mut self, wait: f64) -> bool {
-        let left = self.out[0].0 - self.gpu.lock().unwrap().from.elapsed().as_secs_f64();
-        if left > 0.0 { std::thread::sleep(Duration::from_secs_f64(left.min(wait.max(0.0)))) }
+        let left = self.out[0].0 - clock::since(self.gpu.lock().unwrap().from);
+        if left > 0.0 { clock::pass(left.min(wait.max(0.0))) }
         if left > wait { return false }
         let takes = self.out.pop_front().unwrap().1;
         self.used += takes;
@@ -107,19 +111,20 @@ impl Chip for Batches<'_> {
 
 #[test]
 fn both_halves_together_have_the_part_they_are_given() {
+    clock::by_count(LOOK);
     let (map, think) = ("columns-21", Duration::from_millis(400));
     let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
     let e = Engine::shipped(map);
     let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
     let (cfg, s) = (PvConfig::default(), e.new_match(5));
-    let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+    let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
     let wide = WaveHow { width: 64, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(60_000) };
     let how = FlowHow { most: 64, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(60_000) };
     let share: &'static Share = Box::leak(Box::new(Share::whole()));
     let mut waves = Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |lines| 0.001 + 0.004 * lines / 64.0), &wide);
     waves.share = share;
     let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow::default());
-    let (mut had, mut whole) = (Vec::new(), 0);
+    let mut had = Vec::new();
     for (gpu, pays, out) in [(1.0, 0.0, 2), (0.5, 0.0, 1), (0.2, 0.0, 1), (1.0, 1e12, 2)] {
         q.how.pays = pays;
         // (the largest part has full waves and never waits)
@@ -127,18 +132,17 @@ fn both_halves_together_have_the_part_they_are_given() {
         let (mut on, mut used) = (0.0, [0.0; 2]);
         for _ in 0..4 {
             q.plant_by(0, &s, &cfg, None).unwrap();
-            let (t, was) = (Instant::now(), [q.waves.sea.1.used, q.flow.chip.1.used]);
+            let (t, was) = (clock::now(), [q.waves.sea.1.used, q.flow.chip.1.used]);
             let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
             q.run(u32::MAX / 2, Some(t + think), 2, &lead).unwrap();
-            on += t.elapsed().as_secs_f64();
+            on += clock::since(t);
             used = [used[0] + q.waves.sea.1.used - was[0], used[1] + q.flow.chip.1.used - was[1]];
-            // (else this machine was busy with something else, and what the waves had out at the end is not in yet)
-            if q.did.whole { q.waves.adds_up().unwrap(); whole += 1; }
+            assert!(q.did.whole, "what the waves had out at the end of a move did not come in");
+            q.waves.adds_up().unwrap();
         }
         println!("given {gpu}, {out} out, waves pay from {pays} times the core's lines on: the waves had {:.3} of the GPU's time, the core's batches {:.3}", used[0] / on, used[1] / on);
         had.push([used[0] / on, used[1] / on]);
     }
-    assert!(whole >= 4, "only {whole} of 16 moves ended in time");
     assert!(had[0][0] + had[0][1] > 0.8, "alone it leaves the GPU waiting: {had:?}");
     assert!(had[3][0] < 0.55 && had[3][1] > 1.2 * had[0][1], "waves that don't pay don't make room for the core: {had:?}");
     for (had, given) in had[1..].iter().zip([0.5, 0.2]) {
@@ -153,12 +157,13 @@ fn late_answers_leave_the_counts_right() { late_answers(false) }
 #[test]
 fn values_that_come_before_the_lists_do_too() { late_answers(true) }
 fn late_answers(early: bool) {
+    clock::by_count(LOOK);
     let map = "columns-21";
     let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
     let e = Engine::shipped(map);
     let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
     let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(5));
-    let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+    let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
     let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(200_000) };
     let how = FlowHow { most: 2048, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(200_000) };
     let waves = Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.001), &wide);
@@ -166,26 +171,18 @@ fn late_answers(early: bool) {
     chip.early = early;
     let mut q = Joint::new(Flow::new(Batches(chip, Way::new(&gpu), Some(0.005), Way::new(&gpu), 0), &how), waves, JointHow { out: if early { 3 } else { 4 }, ..JointHow::default() });
     q.plant_by(0, &s, &cfg, None).unwrap();
-    let mut whole = 0;
     for t in 0..12 {
         let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
-        q.run(u32::MAX / 2, Some(Instant::now() + Duration::from_millis(150)), 2, &lead).unwrap();
+        q.run(u32::MAX / 2, Some(clock::now() + Duration::from_millis(150)), 2, &lead).unwrap();
         println!("move {t}: {} lines, the core's half {}, and {} picks for the waves; whole: {}", q.visits(), q.did.core, q.did.abroad, q.did.whole);
-        if q.did.whole {
-            q.waves.adds_up().unwrap();
-            whole += 1;
-        } else {
-            // (this machine was busy with something else)
-            q.plant_by(0, &s, &cfg, None).unwrap();
-            q.run(500, None, 2, &lead).unwrap();
-        }
+        assert!(q.did.whole, "what the waves had out at the end of move {t} did not come in");
+        q.waves.adds_up().unwrap();
         let r = q.root();
         let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
         let old = s.clone();
         e.step(&mut s, &best);
         if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }
     }
-    assert!(whole >= 4, "only {whole} of 12 moves ended in time");
 }
 
 // The next position is most often the one after the pair of turns that most lines went to, and that pair is the core's or shared. What the core had there
@@ -199,7 +196,7 @@ fn the_core_goes_on_with_its_tree() {
         let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
         let (cfg, mut s) = (PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() }, e.new_match(seed));
         let wide = WaveHow { width: 256, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(120_000) };
-        let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+        let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
         // (little room: the core's store is moved together on the way)
         let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(40_000) };
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.008), &wide), JointHow { think: 0.1, ..JointHow::default() });
@@ -281,7 +278,7 @@ fn what_stays_with_the_waves_is_found_again() {
         // (little room for both)
         let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(24_000) };
         let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(24_000) };
-        let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+        let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.004), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         for _ in 0..12 {
@@ -359,7 +356,7 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
         s.since = Since { other: 13, ..Since::new(me) };
         let wide = WaveHow { width: 512, ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(150_000) };
         let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(150_000) };
-        let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0 }));
+        let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.004), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         let (first, since) = (s.tick, s.tick - s.since.other as i32);

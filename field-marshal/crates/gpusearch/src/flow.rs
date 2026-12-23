@@ -482,7 +482,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= (how.max_acts + how.own) as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -580,7 +580,7 @@ impl<C: Chip> Flow<C> {
     }
     /// The same after a wait that is over `GRACE` after `until`.
     fn done_by(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
-        self.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()))
+        self.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(clock::now()).as_secs_f64()))
     }
     fn settle(&mut self) {
         let from = notes::now();
@@ -711,7 +711,7 @@ impl<C: Chip> Flow<C> {
     /// given up before anything is moved when what then comes would not be over by that time: a program
     /// that takes the core meanwhile may hold it up for a tenth of a second and more.
     fn make_room(&mut self, first: Option<(usize, usize)>, until: Option<Instant>) -> Room {
-        let t0 = Instant::now();
+        let t0 = clock::now();
         // (the lists may run out before the positions do)
         let (mut n, mut acts) = (0, 0);
         unsafe { gs_flow_room(self.f, &mut n, &mut acts) };
@@ -731,7 +731,7 @@ impl<C: Chip> Flow<C> {
         if kept {
             self.chip.lists_from(ends);
         }
-        let took = t0.elapsed().as_secs_f64();
+        let took = clock::since(t0);
         self.tidy.rotate_left(1);
         self.tidy[4] = took;
         self.quick = self.quick.min(took);
@@ -756,16 +756,16 @@ impl<C: Chip> Flow<C> {
     /// Lines still waiting at the end get their results too (one or two batches), if those come
     /// within `GRACE`. Returns how many it was.
     pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
-        let (t0, was) = (Instant::now(), self.worked);
+        let (t0, was) = (clock::now(), self.worked);
         let r = self.go(lines, until, 0.0, ahead, lead);
-        let took = t0.elapsed().as_secs_f64();
+        let took = clock::since(t0);
         if until.is_some() && r.is_ok() && took > 0.02 {
             (self.pace, self.think) = ((self.worked - was) as f64 / took, took);
             self.lines = r.unwrap_or(0) as f64 / took;
         }
-        let late = until.map_or(0.0, |u| u.elapsed().as_secs_f64() * 1e3);
+        let late = until.map_or(0.0, |u| clock::since(u) * 1e3);
         if late > 8.0 && LATE.fetch_add(1, Relaxed) < 100 {
-            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", self.last.elapsed().as_secs_f64() * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy() * 1e3);
+            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", clock::since(self.last) * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy() * 1e3);
         }
         r
     }
@@ -792,7 +792,7 @@ impl<C: Chip> Flow<C> {
         if self.chip.tree().0[at].result != 0 {
             return Ok(0);
         }
-        let whole = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        let whole = until.map(|u| u.saturating_duration_since(clock::now()).as_secs_f64());
         // the oldest batch has been waited for: its word is taken, and it is not asked again
         let mut waited = false;
         loop {
@@ -800,7 +800,7 @@ impl<C: Chip> Flow<C> {
                 self.settle();
                 waited = false;
             }
-            if until.is_some_and(|u| Instant::now() >= u) || self.told().0.lines >= to {
+            if until.is_some_and(|u| clock::now() >= u) || self.told().0.lines >= to {
                 break;
             }
             // (once a batch: the others begin and end their moves in the middle of ours)
@@ -820,7 +820,7 @@ impl<C: Chip> Flow<C> {
             }
             if self.full() {
                 // (not so late that it would end after `until`, and only for as long a search after it as it takes)
-                let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+                let left = until.map(|u| u.saturating_duration_since(clock::now()).as_secs_f64());
                 if left.zip(whole).is_some_and(|(left, whole)| self.too_late(left, whole)) {
                     break;
                 }
@@ -832,7 +832,7 @@ impl<C: Chip> Flow<C> {
             }
             if self.may(ahead) && unsafe { gs_flow_wants(self.f) } > 0 {
                 if self.least > 0.0 {
-                    let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
+                    let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(clock::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
                 }
                 if self.hand_over() {
@@ -846,12 +846,12 @@ impl<C: Chip> Flow<C> {
                 if self.out.is_empty() {
                     break;
                 }
-                let t = Instant::now();
+                let t = clock::now();
                 waited = self.done_by(until)?;
-                self.idle += t.elapsed().as_secs_f64();
+                self.idle += clock::since(t);
             }
         }
-        self.last = Instant::now();
+        self.last = clock::now();
         self.drain(until)?;
         Ok(self.told().0.lines - from)
     }
@@ -991,7 +991,7 @@ impl<C: Chip> Flow<C> {
             return Ok(None);
         }
         let Some(i) = self.lists()[me].iter().position(|a| a.turn() == *ours) else { return Ok(None) };
-        let wait = until.map_or(0.0, |u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        let wait = until.map_or(0.0, |u| u.saturating_duration_since(clock::now()).as_secs_f64());
         // (what stayed last time stays again: not before it is the smaller part)
         if self.told().1 as u32 >= 2 * self.tidied && !self.room_for(wait + self.think) {
             // Now is the cheap time to make room for the next search: the turn is sent, so nothing
@@ -1001,7 +1001,7 @@ impl<C: Chip> Flow<C> {
                 self.tidied = self.told().1 as u32;
             }
             // (the bot waits in slices shorter than this takes, and one without a line ends its wait)
-            until = until.map(|u| u.max(Instant::now() + Duration::from_millis(2)));
+            until = until.map(|u| u.max(clock::now() + Duration::from_millis(2)));
         }
         unsafe { gs_flow_first(self.f, me as i32, i as u32) };
         let r = self.go(lines, until, self.think, ahead, None);
@@ -1096,8 +1096,8 @@ impl<C: Chip> Flow<C> {
 /// `patience` seconds: the time goes by, and nothing comes.
 pub(crate) fn silence(wait: f64, patience: f64) -> Result<bool, Lost> {
     // (awake, as when a real chip is silent: a Mac sleeps up to half as long again as it was asked to)
-    let from = Instant::now();
-    while from.elapsed().as_secs_f64() < wait.min(patience) {
+    let from = clock::now();
+    while clock::since(from) < wait.min(patience) {
         std::hint::spin_loop();
     }
     if wait >= patience { Err(Lost) } else { Ok(false) }
