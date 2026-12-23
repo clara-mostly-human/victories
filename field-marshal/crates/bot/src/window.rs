@@ -170,6 +170,14 @@ pub struct Look {
     act: bool,
 }
 
+impl Look {
+    /// Whether they can come to do with each other: then the key holds how they stand to each other
+    /// and what lies around both.
+    pub fn touch(&self) -> bool {
+        self.act || self.meet
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Wait {
     step: i32,
