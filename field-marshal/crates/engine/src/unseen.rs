@@ -14,7 +14,6 @@
 use crate::geom::{chebyshev, P};
 use crate::habits::{self, FEET, ZONE};
 use crate::map::PadKind;
-use crate::stillworth::Worth;
 use crate::movemap::dangers::{Dodge, Late};
 use crate::movemap::facts::Facts;
 use crate::movemap::{parallel, Board, Mirror, MoveMap, Wait, GOS};
@@ -51,8 +50,6 @@ const TURNS: usize = 3;
 pub(crate) const PLAN: usize = 5;
 /// Songbird's shots hit this much more often than `Unseen::risk` says (39 for 25 in 60 games).
 const REAL: f32 = 1.5;
-/// In the settled tables: hp a tick from songbird's shots without an aim, up to this many tiles away (1,674 games, columns-guns6-dec23.json).
-const BLIND: [(i32, f32); 6] = [(2, 0.491), (4, 0.237), (6, 0.148), (8, 0.1), (12, 0.043), (99, 0.033)];
 
 /// How likely a fighter is on each tile with each wait: by tile (its place in `MoveMap::tiles`), then wait. Adds up to 1.
 #[derive(Clone, Debug, PartialEq)]
@@ -966,34 +963,6 @@ impl<'a> Unseen<'a> {
         Some(std::array::from_fn(|g| self.hits_after(&danger, &least, 0, at, wait, g).map(|h| h * hp)))
     }
 
-    /// What the position after each of our moves is worth from there on, in hp, over where they can be then, without the shots from out of sight that
-    /// are in the tables on average for the turns `risk_hp` looks at.
-    pub fn settled(&self, worth: &Worth) -> Option<[Option<f32>; GOS]> {
-        let (t, m) = (self.t, self.t.m);
-        let (pos, wait) = self.feet?;
-        let at = m.place(m.tile_at(pos));
-        let them = &self.then().0[0][0].0;
-        let left = [self.mine.1, self.power].map(|p| p - self.tick - 1);
-        Some(std::array::from_fn(|g| {
-            let (step, dash, held) = t.dodge.waited((wait.step, wait.dash, wait.held), kind(g), false)?;
-            m.may(m.tiles[at], 0, g)?;
-            let to = t.to[g][at] as usize;
-            Some(worth.over(to, t.near(step.min(1), dash, held > 0), them, left) + self.blind_on_average(to))
-        }))
-    }
-
-    /// What the settled tables take for shots without an aim in the next turns, with us on tile `to`.
-    fn blind_on_average(&self, to: usize) -> f32 {
-        let (t, m) = (self.t, self.t.m);
-        let at = m.tile(m.tiles[to]);
-        self.then().0[0].iter().take(TURNS).map(|next| {
-            next.tiles(t.w).iter().enumerate().filter(|x| *x.1 > 1e-4 && !t.sees[to][x.0]).map(|(b, p)| {
-                let far = chebyshev(at, m.tile(m.tiles[b]));
-                p * BLIND.iter().find(|x| far <= x.0).map_or(0.0, |x| x.1)
-            }).sum::<f32>()
-        }).sum()
-    }
-
     /// How many of their shots hit us on average from tick `k` on if we make this move then and go the safest way after it.
     fn hits_after(&self, danger: &[Vec<f32>], least: &[Vec<f32>], k: usize, at: usize, wait: Wait, go: usize) -> Option<f32> {
         let (t, m) = (self.t, self.t.m);
@@ -1008,11 +977,6 @@ impl<'a> Unseen<'a> {
             None => (0..GOS).filter_map(|g| self.hits_after(danger, least, k + 1, to, then, g)).fold(f32::MAX, f32::min),
         };
         Some(danger[k][to * t.w + near] + later)
-    }
-
-    /// `shots` for the board as it is.
-    pub fn best_shots(&self) -> Option<[Option<(P, f32)>; GOS]> {
-        Some(self.shots(&self.then().0, self.me?))
     }
 
     /// The danger by tick and place, and by tick the least of it that is still to come from there.
@@ -1054,30 +1018,6 @@ impl<'a> Unseen<'a> {
             t.m.may(t.m.tiles[a], me.1, g)?;
             t.aims.of(t.to[g][a] as usize).map(|x| (t.aims.dir[x], t.aims.meets(x, &sums))).max_by(|x, y| x.1.total_cmp(&y.1))
         })
-    }
-
-    /// By tile (its place), how likely it is the one they fire from if they do in this turn, and how likely their best shot from there
-    /// meets us.
-    pub fn best_from(&self) -> Vec<(f32, f32)> {
-        let (t, next) = (self.t, self.next());
-        let sums = t.sums(&next[1][..FLIGHT]);
-        let from = self.from(&next[0][0].0);
-        let all = from.iter().sum::<f32>().max(1e-9);
-        from.iter().enumerate().map(|(b, p)| {
-            let p = p / all;
-            (p, if p > 1e-6 { t.aims.of(b).map(|a| t.aims.meets(a, &sums)).fold(0.0, f32::max) } else { 0.0 })
-        }).collect()
-    }
-
-    /// What we made of a shot they fire in this turn: how likely they fire from that tile if they do, how likely their gun is
-    /// ready, and how much the shot meets of what their best one from there would.
-    pub fn made_of(&self, from: P, dir: P) -> (f32, f32, f32) {
-        let (t, next) = (self.t, self.next());
-        let b = t.m.place(t.m.tile_at(from));
-        let all = self.from(&next[0][0].0);
-        let there = all[b] / all.iter().sum::<f32>().max(1e-9);
-        let best = t.all_aims(b, &next[1]).iter().map(|a| a.1).fold(1e-6, f32::max);
-        (there, self.loads[0], t.meets(&t.aim(from, dir), &next[1]) / best)
     }
 
     /// Everywhere they can be with which wait and how likely, the likeliest first.

@@ -30,15 +30,10 @@
 //! and a star if it hits us where we really stood.
 //! With --claims nothing is searched: for the turns really made out of sight (--who NAME: as in --price) what `unseen_open` says their way on costs, what it brings at the pads and
 //! what the turn itself costs, the same three for the turn it likes best, then hp lost to hits and to the zone in the next 3, 5 and 8 turns of the real game.
-//!
-//! With --seen the same for turns in sight and `seen_open`: game, tick; the move of the search and 1 if it goes with an attack, how open it is over all the other's
-//! moves and the least of the others on foot, how open it was with the other's own turn; the same three of the move `seen_closed` puts in its place (-1: none), the
-//! search's hp of that one less that of its own; milliseconds for it; hp our side lost in the real game's next 8 turns.
 
 use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use victris_engine::events::{visible_events, Event};
 use victris_engine::geom::{chebyshev, P};
@@ -222,37 +217,6 @@ fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<S
     Some(format!("{}\t{:.3}{all}\n", out.join("\t"), results[1] - results[0]))
 }
 
-/// The line of `--seen` for the turn made from board `k`.
-fn seen(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
-    let view = n.told(i);
-    let bare = Playbook { seen_open: String::new(), ..pb.clone() };
-    pv_forget();
-    LAST_ROOT.with(|l| l.borrow_mut().take());
-    watch(&n.t, &view, &bare);
-    let had = decide(&n.t, &view, &bare).turn;
-    let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
-    let turns: Vec<(RawTurn, u32, f32)> = root.acts[i].iter().map(|a| (a.0, a.1, a.2 as f32)).collect();
-    let begun = std::time::Instant::now();
-    let other = marshal::dark::seen_closed(&n.t, pb, &root.root, &turns, &had).map(|x| turns[x]);
-    let took = begun.elapsed().as_secs_f64() * 1000.0;
-    let open = marshal::dark::seen_opens(&n.t, &root.root)?;
-    let real = |turn: RawTurn| {
-        let (mut s, mut both) = (n.s, r.ticks[k].turns);
-        both[i] = turn;
-        r.engine.step(&mut s, &both);
-        marshal::dark::gain_on(&r.engine, &s, i)
-    };
-    let g = go_of(&had);
-    let result = turns.iter().find(|x| x.0 == had).map_or(f32::NAN, |x| x.2);
-    let lost = n.s.fighters[i].hp - boards[(k + 8).min(boards.len() - 1)].fighters[i].hp;
-    let new = match other {
-        Some((turn, _, q)) => format!("{}\t{:.3}\t{:.3}\t{:.3}", go_of(&turn), open[go_of(&turn)]?, real(turn)?, (q - result) * 100.0),
-        None => "-1\t0\t0\t0".into(),
-    };
-    let least = open.iter().flatten().copied().fold(f32::MAX, f32::min);
-    Some(format!("{g}\t{}\t{:.3}\t{least:.3}\t{:.3}\t{new}\t{took:.2}\t{lost}\n", (had.attack != RawTurn::IDLE.attack) as u8, open.get(g).copied().flatten().unwrap_or(-1.0), real(had)?))
-}
-
 /// The line of `--claims` for the turn really made from board `k`: what `unseen_open` says its way on costs, what the cheapest turn's does, what both ways bring at the
 /// pads, and what hits and the zone really cost us 3, 5 and 8 turns on, with the hits by themselves that came after a setup was open.
 fn claims(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
@@ -356,7 +320,6 @@ fn main() {
     let who = args.iter().position(|a| a == "--who").map(|i| args[i + 1].clone());
     let opening = args.iter().any(|a| a == "--opens");
     let prices = args.iter().any(|a| a == "--price");
-    let sight = args.iter().any(|a| a == "--seen");
     let said = args.iter().any(|a| a == "--claims");
     let [shot, aims] = ["--blind", "--aims"].map(|x| args.iter().any(|a| a == x));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().take(games).map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
@@ -405,11 +368,7 @@ fn main() {
                             past.remove(0);
                         }
                         since = if open[k] > 0 { since + 1 } else { 0 };
-                        if sight {
-                            if let Some(x) = Some(()).filter(|_| since == 0 && k % every == 0).and_then(|_| seen(&r, &boards, i, k, &mut now.clone(), pb)) {
-                                out += &format!("{id}-{i}\t{k}\t{x}");
-                            }
-                        } else if said {
+                        if said {
                             if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| claims(&r, &boards, i, k, &mut now.clone(), pb)) {
                                 out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
                             }
