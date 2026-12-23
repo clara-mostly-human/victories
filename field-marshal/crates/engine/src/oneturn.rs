@@ -1,7 +1,7 @@
 //! The one pass on the board: from what is there now, with the real waits of both, to the settled tables (`onepass`).
 //! It is gone through once for each of our own weapons that is ready, with that weapon used, and once with none.
 
-use super::{answered, case, first, shot_pay, OnePass, Worths, SEEN};
+use super::{answered, case, first, more, OnePass, Worths, BEGIN, SEEN};
 use crate::crossing::{kind, Cell, Crossing, Feet, Places, Target, FADE, NONE, PER_HP};
 use crate::geom::{chebyshev, P};
 use crate::habits::{ARMED, FAR, FEET, KINDS};
@@ -17,6 +17,8 @@ use crate::Engine;
 
 /// How often a move into a frost about to go off is made, as a share of what habit says.
 const ICY: f32 = 0.05;
+/// How much of `OnePass::rates` is the gun's; the rest is the frost's (3,730 hp by songbird on us in 60 games on columns: shots 86%).
+const GUN: f32 = 0.86;
 
 /// One of our moves with one of our weapons, or none.
 #[derive(Clone, Debug)]
@@ -74,6 +76,8 @@ struct Pass {
 struct Tick {
     ours: Vec<f32>,
     theirs: Vec<f32>,
+    /// whether we start a setup there
+    begun: Vec<bool>,
 }
 
 /// The moves of all of the other's places at a tick, one after another.
@@ -90,8 +94,6 @@ struct Goes {
 
 /// What the live turn looks up, worked out once a map.
 pub struct Kept {
-    /// by both tiles, how far apart
-    far: Vec<u8>,
     /// by the other's move, our tile and its own: how near it is, how much nearer the move brings it, whether next to us and in sight of us
     class: Vec<u8>,
     /// by our tile and theirs: its place in `Crossing::near`
@@ -127,7 +129,7 @@ impl Kept {
             }
             out
         }).collect());
-        Kept { far, class, near, clash }
+        Kept { class, near, clash }
     }
 }
 
@@ -178,12 +180,12 @@ impl OnePass<'_> {
         let feet = c.feet_of(e, s, [x, 1 - x]);
         let wb = feet.near[feet.waits.iter().position(|w| *w == wait_of(s, 1 - x)).unwrap()];
         let power = waits(s, x, &weapons(e)).1 > 0;
-        let pay = shot_pay(e, power) * e.rules.attacks[weapons(e)[0]].cooldown as f32;
+        let pay = GUN * more(e, power) * e.rules.attacks[weapons(e)[0]].cooldown as f32;
         self.leads(e, then, x, icy).into_iter().map(|(go, after)| {
             let odds = |h: usize| if after.len() == 1 { 1.0 } else { replies.iter().find(|r| r.0 == h).map_or(0.0, |r| r.1) };
             let (g, l) = answered(self.guard, after.iter().map(|x| (odds(x.go) * x.often, x.ours, x.theirs)));
             // (the gun is fired from where the move ends, at where the other is now and goes blindly)
-            let shot = if shot { pay * self.hits[(c.to[go][a] as usize * c.m.tiles.len() + b) * c.m.n_waits() + wb] } else { 0.0 };
+            let shot = if shot { pay * self.rates[0][(c.to[go][a] as usize * c.m.tiles.len() + b) * c.m.n_waits() + wb] } else { 0.0 };
             Way { go, attack: *attack, aim: *aim, ours: g + shot, theirs: l }
         }).collect()
     }
@@ -200,7 +202,7 @@ impl OnePass<'_> {
         c.moves(&p.feet, 0, 0, a, wa).map(|(go, wa2)| (go, theirs.iter().map(|(h, wb2)| {
             let (a2, b2) = c.meet(a, b, go, *h);
             let k = p.places[0][1].at[a2 * w + wa2] as usize * wide + p.places[1][1].at[b2 * w + wb2] as usize;
-            After { go: *h, often: p.shy(1, (b2 as u16, *wb2 as u8)) * if p.on[0][0][k] > 0.0 { c.clear } else { 1.0 }, ours: FADE * first.ours[k], theirs: FADE * first.theirs[k] }
+            After { go: *h, often: p.shy(1, (b2 as u16, *wb2 as u8)) * if first.begun[k] { c.clear } else { 1.0 }, ours: FADE * first.ours[k], theirs: FADE * first.theirs[k] }
         }).collect())).collect()
     }
 
@@ -223,7 +225,7 @@ impl OnePass<'_> {
         let ((a, wa), (b, wb)) = (at(x), at(1 - x));
         let places = [c.ahead(&feet, 0, a, wa, deep), c.ahead(&feet, 1, b, wb, deep)];
         let zone = c.zone(e, s, x, deep);
-        let settled = case(s, x, deep as i32);
+        let settled = if self.worths.len() == 1 { 0 } else { case(s, x, deep as i32) };
         let on = self.on_board(&feet, &places, &with);
         let lead = (s.fighters[1 - x].hp - s.fighters[x].hp) as f32 / 30.0;
         let armed = (0..deep).map(|t| self.armed(&with, t as u8, lead)).collect();
@@ -252,13 +254,17 @@ impl OnePass<'_> {
     /// What the places after this turn are worth.
     fn back_to_now(&self, e: &Engine, p: &Pass) -> Tick {
         let deep = p.places[0].len() - 1;
-        let pay = [0, 1].map(|k| (shot_pay(e, p.with[k].1 > 0), p.with[k].0[3] as usize));
+        // (by what is ready by then)
+        let pay = |t: usize| [0, 1].map(|k| {
+            let ready = |w: usize| (p.with[k].0[w] as usize <= t) as u8 as f32;
+            more(e, p.with[k].1 > t as i32) * (GUN * ready(3) + (1.0 - GUN) * ready(5))
+        });
         let plain = |t: usize, then: Option<&Tick>| {
             let mut now = match then {
                 None => self.end(p, t),
                 Some(then) => {
                     let mut now = self.back(p, t, then);
-                    self.come_first(p, t, &p.on[t - 1], pay, &mut now);
+                    self.come_first(p, t, &p.on[t - 1], pay(t), &mut now);
                     now
                 }
             };
@@ -432,23 +438,24 @@ impl OnePass<'_> {
                 let k = (row + p.feet.near[*wb as usize]) * n + c.mirrored[mirror][*b as usize] as usize;
                 out.ours.push(table.ours[k] as f32 / PER_HP);
                 out.theirs.push(table.theirs[k] as f32 / PER_HP);
+                out.begun.push(table.go[k] == BEGIN);
             }
         }
         out
     }
 
     /// Whose setup is first, and the shots of a tick.
-    fn come_first(&self, p: &Pass, t: usize, on: &[Vec<f32>; 2], pay: [(f32, usize); 2], now: &mut Tick) {
+    fn come_first(&self, p: &Pass, t: usize, on: &[Vec<f32>; 2], pay: [f32; 2], now: &mut Tick) {
         let c = self.c;
         let (n, w) = (c.m.tiles.len(), c.m.n_waits());
         let (ours, theirs) = (&p.places[0][t].list, &p.places[1][t].list);
-        let pay = pay.map(|p| if p.1 <= t { p.0 } else { 0.0 });
         for (i, (a, wa)) in ours.iter().enumerate() {
             let (a, wa) = (*a as usize, p.feet.near[*wa as usize]);
             for (j, (b, wb)) in theirs.iter().enumerate() {
                 let (b, wb, k) = (*b as usize, p.feet.near[*wb as usize], i * theirs.len() + j);
-                let [g, l] = first([on[0][k], on[1][k]], [now.ours[k], now.theirs[k]], self.after).0;
-                (now.ours[k], now.theirs[k]) = (g + pay[0] * self.hits[(a * n + b) * w + wb], l + pay[1] * self.hits[(b * n + a) * w + wa]);
+                let ([g, l], begun) = first([on[0][k], on[1][k]], [now.ours[k], now.theirs[k]], self.after);
+                now.begun[k] = begun;
+                (now.ours[k], now.theirs[k]) = (g + pay[0] * self.rates[0][(a * n + b) * w + wb], l + pay[1] * self.rates[1][(b * n + a) * w + wa]);
             }
         }
     }
@@ -471,13 +478,13 @@ impl OnePass<'_> {
         let (wide, wide2) = (theirs.list.len(), theirs2.list.len());
         let into: Vec<f32> = theirs2.list.iter().map(|b| p.shy(t + 1, *b)).collect();
         // by place of ours and theirs a tick later: what we get and what they get, by how often they go there; how often; what it is worth to us
-        let on = &p.on[t][0];
         let leads: Vec<[f32; 4]> = (0..ours2.list.len() * wide2).map(|k| {
-            let q = if on[k] > 0.0 { c.clear * into[k % wide2] } else { into[k % wide2] };
+            let q = if then.begun[k] { c.clear * into[k % wide2] } else { into[k % wide2] };
             [q * then.ours[k], q * then.theirs[k], q, then.ours[k] - then.theirs[k]]
         }).collect();
         let keep = 1.0 - self.guard;
-        let mut out = Tick { ours: vec![0.0; ours.list.len() * wide], theirs: vec![0.0; ours.list.len() * wide] };
+        let size = ours.list.len() * wide;
+        let mut out = Tick { ours: vec![0.0; size], theirs: vec![0.0; size], begun: vec![false; size] };
         // the odds of all their moves with us on one tile, our dash ready or not
         let mut odds: Vec<f32> = vec![0.0; goes.go.len()];
         let mut of = (usize::MAX, false);
@@ -562,12 +569,13 @@ impl Worths {
         self.ours.iter().chain(&self.theirs).flat_map(|v| v.to_le_bytes()).chain(self.go.iter().copied()).collect()
     }
 
-    /// Reads four of `n` positions each (`bytes`).
+    /// Reads the tables of `n` positions each (`bytes`): four, or the one with nobody powered.
     pub fn read(all: &[u8], n: usize) -> Result<Vec<Worths>, String> {
-        if all.len() != 4 * 5 * n {
-            return Err(format!("{} bytes for four tables of {n} positions", all.len()));
+        let tables = all.len() / (5 * n);
+        if all.len() != tables * 5 * n || ![1, 4].contains(&tables) {
+            return Err(format!("{} bytes for tables of {n} positions", all.len()));
         }
         let words = |b: &[u8]| b.chunks(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
-        Ok(parallel(4, |k| { let b = &all[k * 5 * n..]; Worths { ours: words(&b[..2 * n]), theirs: words(&b[2 * n..4 * n]), go: b[4 * n..5 * n].to_vec() } }))
+        Ok(parallel(tables, |k| { let b = &all[k * 5 * n..]; Worths { ours: words(&b[..2 * n]), theirs: words(&b[2 * n..4 * n]), go: b[4 * n..5 * n].to_vec() } }))
     }
 }

@@ -1,8 +1,8 @@
 //! The three layers as the bot's whole decision on a tick with the opponent in sight (`victris_exact::layers`): no
 //! network and no search of ours in it.
 //!
-//! Playbook: `layers`: the folder with the tables of each map, MAP-5hp.pack (setups), MAP.habits.json (how the other moves) and
-//! MAP.onepass (what every position is worth to both once every weapon is ready); a map without them is played as before. `layers_ms`: the time the exact solver gets, `layers_threads` its
+//! Playbook: `layers`: the folder with the tables of each map, MAP-5hp.pack (setups), MAP.habits.json (how the other moves),
+//! MAP.rates (what gun and frost bring) and MAP.onepass (what every position is worth to both once every weapon is ready); a map without them is played as before. `layers_ms`: the time the exact solver gets, `layers_threads` its
 //! cores, `layers_deep`: the ticks gone through with the real waits.
 
 use crate::policy::Playbook;
@@ -26,8 +26,8 @@ pub fn work_out(pb: &Playbook, e: &Engine) -> Option<&'static Layers> {
     slot(pb, e).get_or_init(|| {
         let name = format!("{}/{}", pb.layers, e.map.name.split('-').next().unwrap_or(""));
         let read = |end: &str| std::fs::read(format!("{name}{end}"));
-        let (pack, habits, tables) = (read("-5hp.pack").ok()?, read(".habits.json").ok()?, read(".onepass").ok()?);
-        match Layers::new(e, &pack, &String::from_utf8(habits).ok()?, &tables, pb.layers_deep) {
+        let (pack, habits, rates, tables) = (read("-5hp.pack").ok()?, read(".habits.json").ok()?, read(".rates").ok()?, read(".onepass").ok()?);
+        match Layers::new(e, &pack, &String::from_utf8(habits).ok()?, &rates, &tables, pb.layers_deep) {
             Ok(l) => Some(l),
             Err(why) => {
                 eprintln!("layers: {name}: {why}");

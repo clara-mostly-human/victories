@@ -34,7 +34,7 @@ fn main() {
     let facts = Facts::of(&e);
     let mut c = Crossing::new(&e, facts, &pack, weights("weapons, now"));
     c.real = number("--deep", 6.0) as usize;
-    let mut o = OnePass::new(&e, &c, all("--shots").first().map(|p| std::fs::read(p).unwrap()).as_deref());
+    let mut o = OnePass::new(&e, &c, all("--rates").first().map(|p| std::fs::read(p).unwrap()).as_deref()).unwrap();
     o.guard = number("--guard", o.guard);
     o.after = [number("--goes-on-us", 0.0), number("--goes-on-them", 0.0)];
     let one = c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits();

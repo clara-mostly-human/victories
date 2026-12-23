@@ -1,10 +1,10 @@
-//! oneturn PACK HABITS TABLES LIST [--after] [--guard SHARE] [--deep TICKS] [--check N]: turns of real games by the one pass
+//! oneturn PACK HABITS TABLES LIST [--rates FILE] [--goes-on-us HP --goes-on-them HP] [--guard SHARE] [--deep TICKS] [--check N]: turns of real games by the one pass
 //! (`crossing::onepass::oneturn`): every way to play them, what we get and what they get, and the time it takes.
 //! LIST: group, replay, tick, our seat, the move played. --check N: on N random positions with nothing on the board the
 //! pass gone through for a few ticks has to say what the settled table says.
 
 use std::time::Instant;
-use victris_engine::crossing::{onepass::{first, oneturn::Way, shot_pay, OnePass, Worths}, Crossing};
+use victris_engine::crossing::{onepass::{first, oneturn::Way, OnePass, Worths}, Crossing};
 use victris_engine::habits::{marks, odds, Part};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::replay::parse_replay;
@@ -27,25 +27,50 @@ fn main() {
     let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
     let weights = |k: &str| -> Vec<f32> { serde_json::from_value(habits["weights"][k].clone()).unwrap() };
     let now = weights("all, now");
+    let goes_on = [number("--goes-on-us", 0.0), number("--goes-on-them", 0.0)];
     let facts = Facts::of(&e);
     let mut c = Crossing::new(&e, facts, &pack, weights(all("--weights").first().map_or("weapons, now", |w| w)));
     c.real = number("--deep", 10.0) as usize;
-    let mut o = OnePass::new(&e, &c, all("--shots").first().map(|p| std::fs::read(p).unwrap()).as_deref());
+    eprintln!("the setups crossed in {:.1} s", start.elapsed().as_secs_f32());
+    let mut o = OnePass::new(&e, &c, all("--rates").first().map(|p| std::fs::read(p).unwrap()).as_deref()).unwrap();
     o.guard = number("--guard", o.guard);
-    o.after = [number("--goes-on-us", 0.0), number("--goes-on-them", 0.0)];
+    o.after = goes_on;
     let (n, w) = (c.m.tiles.len(), c.m.n_waits());
-    let mut tables = std::fs::read(&args[2]).unwrap();
-    // (one case alone: taken for all four)
-    let one = 5 * c.m.homes.len() * n * w * w;
-    if tables.len() == one {
-        tables = tables.repeat(4);
-    }
+    o.worths = Worths::read(&std::fs::read(&args[2]).unwrap(), c.m.homes.len() * n * w * w).unwrap();
     eprintln!("read in {:.1} s", start.elapsed().as_secs_f32());
-    o.worths = Worths::read(&tables, one / 5).unwrap();
     let replies = |s: &State, x: usize, w: &[f32], part: Part| -> Vec<(usize, f32)> {
         let moves = marks(facts, &e, s, 1 - x, s.fighters[x].pos, part);
         moves.iter().map(|m| m.0).zip(odds(w, &moves)).collect()
     };
+    // one position by hand: our tile, our step and dash wait, theirs
+    for p in all("--place") {
+        println!("{p}");
+        let v: Vec<i32> = p.split(',').map(|x| x.parse().unwrap()).collect();
+        let mut s = e.new_match(0);
+        s.tick = 20;
+        s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 900));
+        for i in 0..2 {
+            let f = &mut s.fighters[i];
+            (f.pos, f.cd_move, f.cd_dash) = ([v[4 * i], v[4 * i + 1]], v[4 * i + 2], v[4 * i + 3]);
+        }
+        let r = replies(&s, 0, &weights(all("--weights").first().map_or("weapons, now", |w| w)), Part::Weapons);
+        let (a, b) = (c.m.place(c.m.tile_at(s.fighters[0].pos)), c.m.place(c.m.tile_at(s.fighters[1].pos)));
+        let can = (v[6] == 0) as usize | ((v[7] == 0) as usize) << 1;
+        for (g, q) in &r {
+            println!("{:<9} {q:.4} {:.4}", go_name(*g), o.odds[(v[3] == 0) as usize].of(a, can, *g)[b]);
+        }
+        for (go, after) in o.leads(&e, &s, 0, None) {
+            for x in after {
+                let mut n = s;
+                e.step(&mut n, &[victris_engine::movemap::turn_of(go), victris_engine::movemap::turn_of(x.go)]);
+                let on = |i: usize| pack.on(&n, i).map_or(0.0, |on| pack.win(on).net);
+                println!("  {} v {:<9} often {:.2}, we get {:.2}, they {:.2}; at {:?} {:?}, on {:.1} {:.1}", go_name(go), go_name(x.go), x.often, x.ours, x.theirs, n.fighters[0].pos, n.fighters[1].pos, on(0), on(1));
+            }
+        }
+        for w in o.ways(&e, &s, 0, &r, 1).iter().filter(|w| w.attack.is_none()) {
+            println!("{} {:.2} {:.2}", go_name(w.go), w.ours, w.theirs);
+        }
+    }
     if let Some(n_check) = all("--check").first() {
         let (map, mut rng) = (weights(all("--weights").first().map_or("weapons, now", |w| w)), 7u64);
         let mut pick = |n: usize| { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (rng >> 33) as usize % n };
@@ -53,7 +78,7 @@ fn main() {
         let (mut off, mut most, mut done) = (0.0f64, 0.0f32, 0);
         while done < n_check.parse::<usize>().unwrap() {
             let mut s = e.new_match(0);
-            s.tick = 100;
+            s.tick = 20;
             s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 900));
             let (a, b, wa, wb) = (pick(n), pick(n), pick(w), pick(w));
             if a == b {
@@ -73,8 +98,7 @@ fn main() {
             let w1 = best(&none);
             let on = [0, 1].map(|x| pack.on(&s, x).map_or(0.0, |on| pack.win(on).net));
             let ([g, l], _) = first(on, [w1.ours, w1.theirs], o.after);
-            let pay = shot_pay(&e, false);
-            let (g, l) = (g + pay * o.hits[(a * n + b) * w + wb], l + pay * o.hits[(b * n + a) * w + wa]);
+            let (g, l) = (g + o.rates[0][(a * n + b) * w + wb], l + o.rates[1][(b * n + a) * w + wa]);
             let (tg, tl) = o.settled(0, a, wa, b, wb);
             let d = (g - tg).abs().max((l - tl).abs());
             if d > 0.3 {
@@ -89,6 +113,9 @@ fn main() {
             println!("{} ticks: {} positions, the difference of the two off by {:.4} on average; most {:?}", k + 1, v.len(), v.iter().map(|x| x.0.abs()).sum::<f32>() / v.len() as f32, &v[..v.len().min(8)]);
         }
         println!("{done} positions: off by {:.3} hp on average, {most:.3} at most", off / done as f64);
+        return;
+    }
+    if !all("--place").is_empty() {
         return;
     }
     let mut took = Vec::new();
