@@ -90,7 +90,7 @@ struct FCount {
     uint leaves, growing;       // of the wave that goes down
     uint n_leaves, n_growing;   // of the one that is worked out
     uint rows;                  // boards the network has read since the start
-    uint had, bad, begun;       // boards it did not have to read; positions the rules say are wrong; waves
+    uint had, bad, begun;       // boards it did not have to read; turns that did not fit: too many shots | frosts << 16 | too far << 24; waves
     uint args[6][3];
 };
 
@@ -494,7 +494,7 @@ inline void f_leaf(thread const Forest& w, thread const World& c, uint k) {
     }
     codes_of(t, b, L.pair, code);
     uint how = step(c, t.pos[b.grown - 1], w.leaf_pos[k], code[0], code[1]), result = how & 255;
-    if ((how & 256) != 0) aadd(&w.N->bad, 1);
+    if (how > 255) aadd(&w.N->bad, (how >> 8 & F_SHOTS) != 0 ? 1u : ((how >> 8 & F_AREAS) != 0 ? 1u << 16 : 1u << 24));
     if (result != 0) {
         L.v = d.v = outcome_of(result);
         d.state = result;

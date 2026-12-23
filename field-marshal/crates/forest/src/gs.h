@@ -639,7 +639,8 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
         to.seen[p] = (uchar)(seen ? 0 : imin_((int)from.seen[p] + 1, AGES));
     }
     to.spare[0] = to.spare[1] = 0;
-    return (uint)result | (flags != 0 ? 256u : 0u);
+    // (what did not fit for the first time here, from bit 8 on; `to.flags` has all of it since the root)
+    return (uint)result | (flags & ~(uint)from.flags) << 8;
 }
 
 // A position's name: positions that go on alike, turn for turn, and look alike to the network have the same one. What no

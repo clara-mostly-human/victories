@@ -210,15 +210,17 @@ impl Forest {
     }
     /// What it did so far, in a line: of its streams together. `last` is what this said before, `secs` how long ago.
     pub fn say(&self, last: &mut [u64; 7], secs: f64) -> String {
+        // (`FCount::bad`)
+        let odd = |at: u32, of: u64| self.did.iter().map(|d| d.bad.load(Ordering::Relaxed) >> at & of).sum::<u64>();
         let sum = |f: &dyn Fn(&Did) -> &AtomicU64| self.did.iter().map(|d| f(d).load(Ordering::Relaxed)).sum::<u64>();
         let now = [sum(&|d| &d.lines), sum(&|d| &d.waves), sum(&|d| &d.trees), sum(&|d| &d.read), sum(&|d| &d.had), sum(&|d| &d.busy), sum(&|d| &d.idle)];
         let d: Vec<f64> = now.iter().zip(&*last).map(|(a, b)| (a - b) as f64).collect();
         *last = now;
         let f = |k: usize| self.fill[k].load(Ordering::Relaxed) as f64;
         let (fill, room) = (|k: usize| 100.0 * f(k) / f(k + 1).max(1.0), |k: usize| f(k + 1) / f(6).max(1.0));
-        let mut s = format!("{:.0} lines a second, {:.0} waves, {:.0} lines and {:.0} trees each, {:.2} boards read a line ({:.0}% known), chip busy {:.0}% (streams added up), streams without work {:.0}%; store {} MB, at most {}; full {}, bad {}, dropped {} of {} steps; of a tree's room used {:.0}% of {:.0} positions, {:.0}% of {:.0} with lists, {:.0}% of {:.0} for the lists",
+        let mut s = format!("{:.0} lines a second, {:.0} waves, {:.0} lines and {:.0} trees each, {:.2} boards read a line ({:.0}% known), chip busy {:.0}% (streams added up), streams without work {:.0}%; store {} MB, at most {}; full {}, did not fit {} shots, {} frosts, {} too far, dropped {} of {} steps; of a tree's room used {:.0}% of {:.0} positions, {:.0}% of {:.0} with lists, {:.0}% of {:.0} for the lists",
             d[0] / secs, d[1] / secs, d[0] / d[1].max(1.0), d[2] * self.how.waves as f64 / d[1].max(1.0), d[3] / d[0].max(1.0), 100.0 * d[4] / (d[3] + d[4]).max(1.0), d[5] / secs / 1e4, d[6] / secs / 1e4 / self.how.streams as f64,
-            self.used()[0] >> 20, self.used()[1] >> 20, self.full.load(Ordering::Relaxed), sum(&|d| &d.bad), self.dropped.load(Ordering::Relaxed), self.steps.load(Ordering::Relaxed), fill(0), room(0), fill(2), room(2), fill(4), room(4));
+            self.used()[0] >> 20, self.used()[1] >> 20, self.full.load(Ordering::Relaxed), odd(0, 0xffff), odd(16, 0xff), odd(24, 0xff), self.dropped.load(Ordering::Relaxed), self.steps.load(Ordering::Relaxed), fill(0), room(0), fill(2), room(2), fill(4), room(4));
         for d in &self.did {
             let t = d.steps.lock().unwrap();
             if t.0 > 0 {
