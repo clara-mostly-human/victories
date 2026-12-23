@@ -122,8 +122,8 @@ it was fired with the target moving by the network's shares (what the search cou
 opens, and only where a shot in sight would hit: half a microsecond there on a processor. The chip's own code gives the same shares as the ordinary search
 (`tests/kernels.rs`, 2,400 such positions in games of drawn turns on the three maps) and makes the same choices (`tests/flow.rs`).
 The same network with it against without it, 200 games each at 800 lines, both from their own view: columns 240 48.5% +-5.9, pillars 200 52.5% +-6.1: level. In
-those games hits taken on purpose fell from 39 to 7 (columns) and from 28 to 4 (pillars) in 24 games. Self-play has not had it so far. The scouts' own two networks with it:
-isolation/columns-21/matches.txt and pillars-21/matches.txt, lines "--dodge, the scouts' file". Nothing measured on the open map, so it is off there. It does not make the search step
+those games hits taken on purpose fell from 39 to 7 (columns) and from 28 to 4 (pillars) in 24 games. Self-play has it on both sides since 18:02Z on Dec 23 (columns, pillars). The scouts' own two networks with it:
+columns 220 49.0% +-4.7, pillars 200 52.5% +-4.6 (400 games each): no worse, not a proven gain. Nothing measured on the open map, so it is off there. It does not make the search step
 in as it shoots: at 306 turns of real games at 3 to 4 tiles on pillars the search does the same with it as without.
 **Way back:** the line taken out.
 
@@ -146,3 +146,19 @@ two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map
   or in a stall, and three at the start of the first columns game while the network was read; since 74027c25b it is read before the first match.
 **Look at on the Mac after the start:** `gpu search: ... ready` in the log, the note `pv-gpu-flow-guess` on ticks out of sight on columns with
 the lines they had, and spy-master's own lines a move while both play.
+
+## The open map's own network (`isolation-open.json`)
+
+`isolation.json` with the network that taught itself on the open map (arena-21, generation 50, from blank since Dec 23 13:36Z, each side taught from its own view only)
+in place of the big network of version 11, and the settings of its lessons on that map: `tree_pv_open`, `tree_pv_unseen_lead`, `tree_pv_fog_ticks` 1000, `tree_pv_unseen_frost`,
+`tree_pv_unseen_lanes`, `tree_pv_frost_reach`, `tree_pv_whole_list`, and `tree_pv_fog_maps` with arena-21 in it (without that line the hand rules decide out of sight there).
+`tree_pv_dodge` is not on there: neither measured nor taught on that map. Shots past corners stay off there (`tree_pv_corner_maps`), as in its lessons.
+Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-a50/`, with the columns and pillars files of `isolation-c220-p200` and
+
+- `arena-21.json`: `isolation/scout/arena-21-g050.json` of the shared folder, sha256 `fca073d9f7c42f3b7485c9b182d80bd4461b0c1399910ec57adcb93b3074cedc`.
+  Against the network the scouts play there (the big one of version 11, played as the scouts play it), 800 lines a move, each from its own view: 57.5% +-6.6 (200 games,
+  hp +1.2 a game). Generation 40 had 45.0% +-8.9, 30 45.5% (100 games each, an older version of the search). Generation 208 on pillars is level with 200 (49.0% +-6.5, 200 games), so 200 stays there
+
+It is the network for the processor there too (`tree_pv_dir` in the map's section). Checked in the cloud with this playbook as it is, the processor in the chip's place and without the chip:
+whole games on the open map, every tick decided by the search, no turn the engine did not take (`tests/pvflow.rs` has such a game now).
+**Way back:** `isolation.json`.
