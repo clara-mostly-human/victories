@@ -672,7 +672,7 @@ fn reads_at(nodes: usize, net: &PvNet, at: usize) -> std::rc::Rc<std::cell::RefC
             all[i..].rotate_left(1);
             return all.last().unwrap().1.clone();
         }
-        let r = std::rc::Rc::new(std::cell::RefCell::new(Reads::new(if grounded() { 1 << 10 } else { nodes.max(1 << 17) }, net.h2)));
+        let r = std::rc::Rc::new(std::cell::RefCell::new(Reads::new(if grounded() { 1 << 8 } else { nodes.max(1 << 17) }, net.h2)));
         all.push((at, r.clone()));
         r
     })
@@ -684,7 +684,7 @@ pub static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 impl Reads {
     /// A table for a search of up to `nodes` positions, of a network whose second hidden layer has `h2` units.
     fn new(nodes: usize, h2: usize) -> Reads {
-        let n = nodes.next_power_of_two().clamp(1 << 10, std::env::var("PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 16));
+        let n = nodes.next_power_of_two().clamp(1 << 8, std::env::var("PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 16));
         Reads { seats: vec![Default::default(); 2 * n], rest: vec![0.0; n * 2 * h2], made: vec![false; n], room: n as u32, next: 1, n: [0; 2] }
     }
 

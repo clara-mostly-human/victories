@@ -43,14 +43,18 @@ fn as_one_by_one(map: &str) {
     let (cfg, lines, most) = (config(map), number("LINES", 900) as u32, number("MOST", 1));
     let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
     let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) };
-    let mind = f.mind(&net).unwrap();
+    // HALF: the forest gets the network as the Mac's GPU holds it, to see here what that alone does
+    let halved = |n: &PvNet| { let mut n = n.widened(); n.w.iter_mut().for_each(|w| *w = f32::from_bits((w.to_bits() + 0x1000) & !0x1fff)); n.widened() };
+    let mind = f.mind(&if std::env::var("HALF").is_ok() { halved(&net) } else { (*net).clone() }).unwrap();
     let (mut same, mut all, mut worst, mut sum, mut kept, mut yard) = (0, 0, 0f32, 0f32, 0, 0f32);
     // first choices that are the same as `pvsearch`'s own: in the forest, and by the yardstick; and what part of the lines the first choice has in each
     let (mut first, mut tops) = ([0; 2], [0f32; 3]);
     let mut had = true;
     let mut rng = Rng::new(3);
     let mut near = net.widened();
-    near.w.iter_mut().for_each(|w| *w *= 1.0 + (rng.unit() as f32 - 0.5) / 1024.0);
+    // YARD: another draw of the yardstick
+    let mut off = Rng::new(number("YARD", 0) as u64);
+    near.w.iter_mut().for_each(|w| *w *= 1.0 + ({ let a = rng.unit(); if std::env::var("YARD").is_ok() { off.unit() } else { a } } as f32 - 0.5) / 1024.0);
     let near = near.widened();
     for g in 0..6 {
         let mut s: State = e.new_match(g);
@@ -78,6 +82,15 @@ fn as_one_by_one(map: &str) {
                 (all, same) = (all + 1, same + (d == 0.0) as u32);
                 (worst, sum, yard) = (worst.max(d), sum + d, yard + y);
                 if std::env::var("SAY").is_ok() { println!("{map} game {g} tick {t}: lines {} {}, value {:.4} {:.4}, apart {d:.4}, yardstick {y:.4}", a.3, b.3, a.2, b.2); }
+                if std::env::var("SAY").is_ok_and(|v| v == "all") && d > 0.05 {
+                    for x in 0..2 {
+                        let n = |r: &Root, t: &RawTurn| r[x].iter().filter(|a| a.0 == *t).map(|a| a.1).sum::<u32>();
+                        let mut l: Vec<(RawTurn, u32, u32, u32, f32)> = a.1[x].iter().chain(&b.1[x]).map(|t| (t.0, n(&a.1, &t.0), n(&b.1, &t.0), n(&c.1, &t.0), t.2)).collect();
+                        l.sort_by_key(|t| std::cmp::Reverse(t.1.abs_diff(t.2)));
+                        l.dedup_by(|a, b| a.0 == b.0);
+                        l.iter().take(8).for_each(|t| println!("   fighter {x} {:?}: {} in pvsearch, {} in the forest, {} by the yardstick, {:.3}", t.0, t.1, t.2, t.3, t.4));
+                    }
+                }
                 assert!(most > 1 || (a.2 - b.2).abs() < 0.05, "{map} game {g} tick {t}: value {} v {}", a.2, b.2);
                 let top = |r: &Root, x: usize| *r[x].iter().max_by_key(|a| a.1).unwrap();
                 for x in 0..2 {

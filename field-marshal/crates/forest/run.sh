@@ -4,17 +4,18 @@
 #   ./run.sh status   what it does now, games made and waiting to be sent
 #   ./run.sh pause    leaves the GPU and the cores to others, within a second; nothing is lost, its memory stays taken
 #   ./run.sh go       goes on after a pause
-#   ./run.sh stop     ends and gives the memory back: the games under way are given up, all that are over are packed
+#   ./run.sh stop     ends and gives the memory back: all games that are over are packed, those under way go on at the next start
 #   ./run.sh build    builds (once, and after a new package)
 # in/   put here: a newer network as pillars-21-n0211.json (or .json.gz); a setting as pillars-21-NAME (pillars-21-habit.txt). It is taken within seconds.
 # out/  fetch from here and delete: gpu-pillars-21-TIME.txz, the games as `take.sh` on the training's side wants them. A name with .part is not finished.
+# run/logs/ has the program's log of every start (the newest 50). When the program ends by itself (memory, a crash) the games under way are not lost either.
 # Without a newer network it plays on with the one it has. Sizes: STORE, LIMIT (GB: it ends itself there, and when macOS is short of memory), GAMES.
 cd "$(dirname "$0")" || exit 1
 H=$PWD; map=${MAP:-pillars-21}; R=$H/root/$map; bin=$H/field-marshal/target/release
 gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 34359738368) / 1073741824 ))
 store=${STORE:-$(( gb >= 60 ? 12 : 5 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : 9 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 256 ))}
 every=${EVERY:-420}   # seconds between two packages, at least
-mkdir -p in out held run "$R/nets" "$R/lessons"
+mkdir -p in out held run/logs "$R/nets" "$R/lessons"
 now() { date -u +%H:%M:%SZ; }
 say() { echo "$(now) $*" >> run/log; }
 alive() { [ -s "run/$1" ] && kill -0 "$(cat "run/$1")" 2>/dev/null; }
@@ -34,8 +35,8 @@ take_in() {
         case $n in n[0-9]*.json) mv run/new "$R/nets/$n" ;; *) mv run/new "$R/$n" ;; esac
         rm -f "$f"; say "took $n"
     done
-    # (the newest three networks stay)
-    ls "$R/nets" | grep '^n[0-9]*\.json$' | sort -r | tail -n +4 | while read -r n; do rm -f "$R/nets/$n"; done
+    # (the newest eight networks stay: games that a stop met go on with theirs)
+    ls "$R/nets" | grep '^n[0-9]*\.json$' | sort -r | tail -n +9 | while read -r n; do rm -f "$R/nets/$n"; done
 }
 # all games that are written go into one file. The leak check runs first: a sign of a leak keeps them here
 pack() {
@@ -59,21 +60,23 @@ pack() {
     else say "NOT packed: $have games stay for the next time"; rm -f "out/$name.part"; fi
 }
 main() {
-    echo $$ > run/main; local last=0 p= code wait_=0
+    echo $$ > run/main; local last=0 p= code wait_=0 log
     trap 'rm -f run/main' EXIT
     say "begins: $map, $games games at once, store $store GB, limit $limit GB"
     while [ ! -e run/stop ]; do
         take_in
         if ! alive game && [ "$(date +%s)" -ge $wait_ ]; then
             if [ -n "$p" ]; then
-                wait "$p"; code=$?; p=; say "the program ended ($code): $(grep -v '^forest' run/game.log | tail -1 | cut -c1-200)"; cp run/game.log run/game.last.log
+                wait "$p"; code=$?; p=; say "the program ended ($code): $(grep -v '^forest' run/game.log | tail -1 | cut -c1-200)"
                 # (short of memory: others need it now)
-                wait_=$(( $(date +%s) + (code == 3 ? 600 : 30) ))
+                wait_=$(( $(date +%s) + (code == 3 ? 600 : code == 0 ? 0 : 30) ))
                 rm -f run/game; continue
             fi
             # (a program that was killed leaves its copies of the store and the networks)
             rm -rf "$H/run/tmp" run/stopgame; mkdir -p "$H/run/tmp"
-            OWNPLAY_STOP=$H/run/stopgame TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "${WORKER:-90}" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> run/game.log & p=$!
+            log=$(date -u +%Y%m%dT%H%M%SZ).log; : > "run/logs/$log"; rm -f run/game.log; ln -s "logs/$log" run/game.log
+            OWNPLAY_STOP=$H/run/stopgame TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "${WORKER:-90}" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> "run/logs/$log" & p=$!
+            ls -t run/logs | tail -n +51 | while read -r n; do rm -f "run/logs/$n"; done
             echo $p > run/game; say "the program runs, process $p"
         fi
         if [ $(( $(date +%s) - last )) -ge "$every" ]; then pack; last=$(date +%s); fi

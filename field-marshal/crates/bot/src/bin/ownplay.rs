@@ -400,7 +400,7 @@ fn calm(id: u64, i: usize, tick: i32) -> bool {
 /// `on`: where each side's searches are (`--forest`), None: on this thread. With the second side's elsewhere it thinks on a thread of its own,
 /// at the same time as the first; what it goes by is what it is given (`Ask`), as here.
 #[allow(clippy::too_many_arguments)]
-fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Option<&[Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>, on: &[Option<Arc<Mind>>; 2]) -> Played {
+fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Option<&[Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>, on: &[Option<Arc<Mind>>; 2], under: &Mutex<Under>) -> Played {
     let ground = |x: usize| on[x].as_ref().map(|f| f.ground((id * 2 + x as u64) as usize));
     std::thread::scope(|sc| {
         let other = on[1].is_some().then(|| {
@@ -414,11 +414,63 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
             }).unwrap();
             (ask, told)
         });
-        let p = play_out(engine, id, seed, books, calmer, solved, scramble, control, start, stop, &|| on_ground(ground(0)), other);
+        let p = play_out(engine, id, seed, books, calmer, solved, scramble, control, start, stop, &|| on_ground(ground(0)), other, under);
         on_ground(None);
         p
     })
 }
+/// A game under way: its network, every turn played and every lesson so far. What a stop would lose is kept in a file (`save`) and goes on
+/// at the next start: a game's boards and what each side knows follow from its turns. Without that the long games would be missing among
+/// the lessons, because those are what a stop meets.
+#[derive(Clone, Default)]
+struct Under {
+    id: u64,
+    net: u32,
+    turns: Vec<[RawTurn; 2]>,
+    recs: Vec<Rec>,
+    /// so many ticks were played before this start
+    lived: usize,
+    /// and from this one of them on both sides think again, and play what they played: a tree and a side's picture of a hidden opponent
+    /// are kept nowhere, and come from the searches since it was last in sight
+    think: i32,
+}
+impl Under {
+    /// (a turn that does not pack: the game is left out; there is none of them)
+    fn write(&self, map: &str, o: &mut impl std::io::Write) -> std::io::Result<bool> {
+        let Some(turns) = self.turns.iter().map(|t| Some([t[0].pack()?, t[1].pack()?])).collect::<Option<Vec<_>>>() else { return Ok(false) };
+        let mut b = Vec::new();
+        Game { map: map.into(), id: self.id, seed: self.id as i64, z: 0, recs: self.recs.clone() }.write(&mut b);
+        o.write_all(&self.net.to_le_bytes())?;
+        o.write_all(&(turns.len() as u32).to_le_bytes())?;
+        for t in turns.as_flattened() { o.write_all(&t.to_le_bytes())?; }
+        o.write_all(&(b.len() as u32).to_le_bytes())?;
+        o.write_all(&b)?;
+        Ok(true)
+    }
+    fn read_all(map: &str, b: &[u8]) -> Vec<Under> {
+        fn number(b: &mut &[u8]) -> Option<u32> {
+            let (n, rest) = b.split_first_chunk::<4>()?;
+            *b = rest;
+            Some(u32::from_le_bytes(*n))
+        }
+        fn one(map: &str, b: &mut &[u8]) -> Option<Under> {
+            let (net, n) = (number(b)?, number(b)?);
+            let turns = (0..n).map(|_| Some([RawTurn::unpack(number(b)?), RawTurn::unpack(number(b)?)])).collect::<Option<Vec<_>>>()?;
+            let long = number(b)? as usize;
+            let (game, rest) = b.split_at_checked(long)?;
+            *b = rest;
+            let g = Game::read_all(game).pop().filter(|g| g.map == map)?;
+            // a side that sees the other thinks from two ticks before, one that does not from two before it last did
+            let sight = |x: u8| g.recs.iter().rev().find(|r| r.me == x).and_then(|r| r.last_seen).map_or(0, |l| l.0);
+            Some(Under { id: g.id, net, lived: turns.len(), think: if std::env::var("FROM_THE_FIRST").is_ok() { 0 } else { sight(0).min(sight(1)) - 2 }, turns, recs: g.recs })
+        }
+        let mut b = b;
+        std::iter::from_fn(|| one(map, &mut b)).collect()
+    }
+}
+/// 1 and up: the program ends with this code as soon as its games are kept, or, where nobody keeps them (`KEEPS`), at once.
+static ENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// games played since the program began
 static OVER: AtomicU64 = AtomicU64::new(0);
 /// and turns thought about
@@ -453,6 +505,9 @@ fn watch_memory(most: u64) {
         let (has, short) = memory();
         if has > most || short {
             eprintln!("ENDED: {} MB in use, the limit is {} MB{}", has >> 20, most >> 20, if short { "; this machine is short of memory" } else { "" });
+            ENDING.store(3, Relaxed);
+            // (a second is enough)
+            if KEEPS.load(Relaxed) { std::thread::sleep(std::time::Duration::from_secs(15)); }
             std::process::exit(3);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -484,7 +539,7 @@ fn think(a: Ask) -> Thought {
 type Other<'a> = (mpsc::Sender<Ask<'a>>, mpsc::Receiver<Thought>);
 
 #[allow(clippy::too_many_arguments)]
-fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], calmer: Option<&'a [Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>, here: &dyn Fn(), other: Option<Other<'a>>) -> Played {
+fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], calmer: Option<&'a [Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>, here: &dyn Fn(), other: Option<Other<'a>>, under: &Mutex<Under>) -> Played {
     here();
     let begun = Instant::now();
     PV_ORACLE.with(|o| *o.borrow_mut() = None);
@@ -504,7 +559,7 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
     let mut trackers = trackers.map(Some);
     let mut prev: [Option<RawTurn>; 2] = [None; 2];
     let mut events: Vec<Event> = Vec::new();
-    let mut recs = Vec::new();
+    let (lived, think_from) = { let u = under.lock().unwrap(); (u.lived as i32, u.think) };
     let (mut kinds, mut off, mut lost) = ([0u32; 8], [[0u32; 3]; 4], 0u32);
     // shots, of them unseen; frosts; bursts; dashes; pads (health, power); damage dealt
     let mut did = [[0u32; 8]; 2];
@@ -527,6 +582,9 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
             dealt = [s.fighters[0].damage_dealt, s.fighters[1].damage_dealt];
         }
         let mut turns = [RawTurn::IDLE; 2];
+        // this tick's lessons, and, of a game that goes on after a stop, what was played
+        let mut recs: Vec<Rec> = Vec::with_capacity(2);
+        let was = (s.tick < lived).then(|| under.lock().unwrap().turns[s.tick as usize]);
         // both sides look, then both think, then what each does is written down
         let mut asks: Vec<Ask> = Vec::with_capacity(2);
         for i in 0..2 {
@@ -561,6 +619,10 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
                 }
                 continue;
             }
+            if let Some(was) = was.filter(|_| s.tick < think_from) {
+                (turns[i], prev[i]) = (was[i], Some(was[i]));
+                continue;
+            }
             // (`control`, the leak check checked: a search that IS told the hidden position must give the leak away)
             asks.push(Ask { t: trackers[i].take().unwrap(), view, book: calmer.filter(|_| calm(id, i, s.tick)).map_or(books[i], |c| &c[i]), oracle: control.then_some(shown), sent: sent[i].take() });
         }
@@ -576,6 +638,10 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
         };
         for (i, Thought { t: back, d, root }) in thoughts.into_iter().enumerate() {
             let (t, view) = (trackers[i].insert(back), &views[i]);
+            if let Some(was) = was {
+                (turns[i], prev[i], sent[i]) = (was[i], Some(was[i]), Some(was[i]));
+                continue;
+            }
             LAST_ROOT.with(|l| *l.borrow_mut() = root);
             // The other in sight, and the position as this side believes it is a solved one: the solved turn is
             // played. Where the answer names turns that are as good, or says that nothing is at stake, the
@@ -661,16 +727,26 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
                         (0..CLASSES).for_each(|c| (rec.pol[c], rec.offer[c]) = ((by[c] * 255.0).round() as u8, by[c] > 0.0));
                     }
                 }
-                if rec.kind == UNSEEN {
+            }
+            recs.push(rec);
+        }
+        {
+            let mut u = under.lock().unwrap();
+            if was.is_none() {
+                u.recs.append(&mut recs);
+                u.turns.push(turns);
+            }
+            let from = u.recs.partition_point(|r| r.tick < s.tick);
+            for r in u.recs[from..].iter().take_while(|r| r.tick == s.tick && r.kind != BEFORE) {
+                kinds[r.kind as usize] += 1;
+                if r.kind == UNSEEN {
                     // (for the game's line only: how far the likeliest guess was off, by ticks since the last sight)
-                    let (a, b) = (rec.s.fighters[1 - i].pos, s.fighters[1 - i].pos);
+                    let (a, b) = (r.s.fighters[1 - r.me as usize].pos, s.fighters[1 - r.me as usize].pos);
                     let far = (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) as u32;
-                    let o = &mut off[match t.enemy_last_seen { None => 0, Some((k, _)) if s.tick - k <= 3 => 1, Some((k, _)) if s.tick - k <= 10 => 2, _ => 3 }];
+                    let o = &mut off[match r.last_seen { None => 0, Some((k, _)) if s.tick - k <= 3 => 1, Some((k, _)) if s.tick - k <= 10 => 2, _ => 3 }];
                     *o = [o[0] + 1, o[1] + far, o[2] + (far == 0) as u32];
                 }
             }
-            kinds[rec.kind as usize] += 1;
-            recs.push(rec);
         }
         let seen = can_see(&engine.rules, &engine.map, s.fighters[0].pos, s.fighters[1].pos);
         let at = [s.fighters[0].pos, s.fighters[1].pos];
@@ -742,7 +818,7 @@ fn play_out<'a>(engine: &Engine, id: u64, seed: i64, books: [&'a Playbook; 2], c
         s.tick, kinds[1] + kinds[3], kinds[2], kinds[0], held[0], held[1], held[2], off.map(|o| format!("{},{},{}", o[0], o[1], o[2])).join("/"), held[3], held[4], by[0][0], by[0][1], by[0][2], by[1][0], by[1][1], by[1][2], sum(0), sum(1), sum(2), sum(3), sum(4), sum(5), sum(6), zone[0][0], zone[0][1], zone[1][0], zone[1][1], stay[0][0], stay[1][0], did[0][5], did[0][6], did[1][5], did[1][6], did[0][7], did[1][7], dark[0].map(|n| n.to_string()).join(","), dark[1].map(|n| n.to_string()).join(","),
         begun.elapsed().as_secs_f64(), s.result.map_or("stopped", |r| r.reason.name())
     );
-    let game = Game { map: engine.map.name.clone(), id, seed, z, recs };
+    let game = Game { map: engine.map.name.clone(), id, seed, z, recs: under.lock().unwrap().recs.clone() };
     OVER.fetch_add(1, Relaxed);
     if CHECK.load(Relaxed) {
         // what the search was told of how long ago each thing was seen, and what the trainer works out from the lessons
@@ -764,6 +840,15 @@ struct Nets {
 }
 
 impl Nets {
+    /// The network of that number, if it is still there.
+    fn at(&self, g: u32) -> Option<(u32, PathBuf)> {
+        let dir = self.here.join(format!("n{g:04}"));
+        let to = dir.join(format!("{}.json", self.map));
+        // (one at a time, so that nobody reads half a file)
+        let _one = self.at.lock().unwrap();
+        (to.exists() || std::fs::create_dir_all(&dir).is_ok() && std::fs::copy(self.root.join(format!("nets/n{g:04}.json")), &to).is_ok()
+            && victris_engine::pvnet::PvNet::load(&to).is_some_and(|n| n.map == self.map)).then_some((g, dir))
+    }
     fn newest(&self) -> Option<(u32, PathBuf)> {
         let mut at = self.at.lock().unwrap();
         if at.0.is_none_or(|t| t.elapsed().as_secs() >= 10) {
@@ -972,7 +1057,7 @@ fn main() {
                     let mut new = if who == 0 { match_book(&ours, n, seat) } else { match_book(&dir, theirs, seat) };
                     if let (Some(f), 0) = (follow, who) { new = knowing(new, &dir, f, sharp, read); }
                     let old = match_book(&dir, theirs, 1 - seat);
-                    let p = play(&engine, k as u64, b.seed, if seat == 0 { [&new, &old] } else { [&old, &new] }, None, None, false, false, Some(b), Some(b.tick + ticks), &[None, None]);
+                    let p = play(&engine, k as u64, b.seed, if seat == 0 { [&new, &old] } else { [&old, &new] }, None, None, false, false, Some(b), Some(b.tick + ticks), &[None, None], &Default::default());
                     let hp: Vec<f64> = p.line.split(" dealt ").nth(1).unwrap().split(' ').take(2).map(|v| v.parse().unwrap()).collect();
                     got.lock().unwrap()[k / 2][who] = [hp[seat], hp[1 - seat]];
                     marshal::policy::pv_forget();
@@ -1018,7 +1103,7 @@ fn main() {
                     let mut on = [ground_of(&ours), if a_new { None } else { ground_of(&dir) }];
                     if seat == 1 { on.swap(0, 1); }
                     let was = (std::time::Instant::now(), victris_engine::pvsearch::LINES.load(Relaxed));
-                    let p = play(&engine, seed, seed as i64, if seat == 0 { [&a, &b] } else { [&b, &a] }, None, None, false, false, None, None, &on);
+                    let p = play(&engine, seed, seed as i64, if seat == 0 { [&a, &b] } else { [&b, &a] }, None, None, false, false, None, None, &on, &Default::default());
                     if std::env::var("SPEED").is_ok() {
                         let l = victris_engine::pvsearch::LINES.load(Relaxed) - was.1;
                         eprintln!("SPEED {l} lines, {:.2} us a line", was.0.elapsed().as_secs_f64() * 1e6 / l as f64);
@@ -1106,7 +1191,43 @@ fn main() {
     let done = std::sync::atomic::AtomicBool::new(false);
     // games not yet written, by network
     let waiting: Mutex<BTreeMap<u32, (Instant, Vec<Played>)>> = Mutex::new(BTreeMap::new());
+    // Those under way (`Under`), and those of the last run, which go on first. ROOT/under/wW.games has them, wW.over the numbers of those that
+    // are written: after a crash a game of the file may be over long ago.
+    let under: Mutex<BTreeMap<u64, Arc<Mutex<Under>>>> = Default::default();
+    let (kept, over) = (root.join(format!("under/w{worker}.games")), root.join(format!("under/w{worker}.over")));
+    let keeps = games.is_none() && forest.is_some();
+    let again: Mutex<Vec<Under>> = Mutex::new(if keeps {
+        let over = std::fs::read_to_string(&over).unwrap_or_default();
+        let over: std::collections::HashSet<u64> = over.lines().filter_map(|l| l.parse().ok()).collect();
+        let was = std::fs::read(&kept).unwrap_or_default();
+        let mut l = Under::read_all(&map, &was);
+        if l.is_empty() && !was.is_empty() { eprintln!("{kept:?} does not read"); }
+        l.retain(|u| !over.contains(&u.id));
+        if !l.is_empty() {
+            eprintln!("{} games of the last run go on, {} ticks were played", l.len(), l.iter().map(|u| u.lived).sum::<usize>());
+        }
+        l
+    } else { Vec::new() });
+    // (held while games go to their files: the program does not end in the middle)
+    let writing: Mutex<()> = Mutex::new(());
+    let save = || -> std::io::Result<()> {
+        // (games that wait for a thread are under way too)
+        let all: Vec<Arc<Mutex<Under>>> = {
+            let wait = again.lock().unwrap();
+            under.lock().unwrap().values().cloned().chain(wait.iter().map(|u| Arc::new(Mutex::new(u.clone())))).collect()
+        };
+        std::fs::create_dir_all(kept.parent().unwrap())?;
+        let part = kept.with_extension("part");
+        let mut o = std::io::BufWriter::new(std::fs::File::create(&part)?);
+        for u in all {
+            let u = u.lock().unwrap();
+            if !u.turns.is_empty() { u.write(&map, &mut o)?; }
+        }
+        o.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&part, &kept)
+    };
     let flush = |all: bool| {
+        let _one = writing.lock().unwrap();
         let mut out = Vec::new();
         {
             let mut w = waiting.lock().unwrap();
@@ -1133,6 +1254,11 @@ fn main() {
                 match put(&to.with_extension("txt"), text.as_bytes()).and_then(|_| put(&to, &b)) {
                     Ok(()) => {
                         saved = true;
+                        if keeps {
+                            let numbers: String = v.iter().map(|p| format!("{}\n", p.game.id)).collect();
+                            let _ = std::fs::create_dir_all(over.parent().unwrap());
+                            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&over).and_then(|mut f| std::io::Write::write_all(&mut f, numbers.as_bytes()));
+                        }
                         break;
                     }
                     Err(e) => eprintln!("NOT saved, {} games of network {g} wait: {e}", v.len()),
@@ -1147,16 +1273,30 @@ fn main() {
         }
     };
     std::thread::scope(|sc| {
-        // `now` in the file that ends the run: at once, without the games under way; those that are over are written
-        if let Some(stop) = &stop {
-            let (flush, done, here) = (&flush, &done, &here);
-            sc.spawn(move || while !done.load(Relaxed) {
-                if std::fs::read_to_string(stop).is_ok_and(|t| t.trim() == "now") {
-                    flush(true);
-                    let _ = std::fs::remove_dir_all(here);
-                    std::process::exit(0);
+        // `now` in the file that ends the run: at once. Those that are over are written, those under way are kept for the next start; the same when
+        // memory runs out (`ENDING`), and every ten minutes in case of a crash.
+        if keeps {
+            KEEPS.store(true, Relaxed);
+            let (flush, save, done, here, stop) = (&flush, &save, &done, &here, &stop);
+            sc.spawn(move || {
+                let mut last = Instant::now();
+                while !done.load(Relaxed) {
+                    if stop.as_ref().is_some_and(|s| std::fs::read_to_string(s).is_ok_and(|t| t.trim() == "now")) { ENDING.store(100, Relaxed); }
+                    let code = ENDING.load(Relaxed);
+                    if code > 0 || last.elapsed().as_secs() >= 600 {
+                        // (first the games under way: one that ends in between is in both, and `over` says so)
+                        let t = Instant::now();
+                        if let Err(e) = save() { eprintln!("NOT kept, the games under way: {e}"); }
+                        last = Instant::now();
+                        if code > 0 {
+                            eprintln!("the games under way are kept, in {:.1} s", t.elapsed().as_secs_f64());
+                            flush(true);
+                            let _ = std::fs::remove_dir_all(here);
+                            std::process::exit(if code == 100 { 0 } else { code });
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
             });
         }
         // a newer store, and the list of misses, every five minutes
@@ -1187,15 +1327,28 @@ fn main() {
                 if games.is_none() && (root.join("STOP").exists() || stop.as_ref().is_some_and(|s| s.exists())) {
                     break;
                 }
-                let Some((g, dir)) = nets.newest() else {
+                let mut newest = nets.newest();
+                // a game of the last run goes on with its network, or, if that is gone, with the newest
+                let on_with = {
+                    let mut wait = again.lock().unwrap();
+                    let u = if newest.is_some() { wait.pop() } else { None };
+                    u.map(|u| { let (id, u) = (u.id, Arc::new(Mutex::new(u))); under.lock().unwrap().insert(id, u.clone()); u })
+                };
+                if let Some(u) = &on_with { newest = nets.at(u.lock().unwrap().net).or(newest); }
+                let Some((g, dir)) = newest else {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     continue;
                 };
-                let k = next.fetch_add(1, Relaxed);
-                if games.is_some_and(|n| k >= n) || (games.is_none() && k >= FRESH_AFTER) {
-                    break;
-                }
-                let id = first + k;
+                let id = if let Some(u) = &on_with { u.lock().unwrap().id } else {
+                    let k = next.fetch_add(1, Relaxed);
+                    if games.is_some_and(|n| k >= n) { break }
+                    if games.is_none() && k >= FRESH_AFTER {
+                        // (the next start goes on with the games under way)
+                        if keeps { ENDING.store(100, Relaxed); }
+                        break;
+                    }
+                    first + k
+                };
                 let n = lines();
                 set_odds();
                 let mut books = [book(&dir, n, 0, carry), book(&dir, n, 1, carry)];
@@ -1265,13 +1418,17 @@ fn main() {
                 let steady = id * 37 % 100 < share(); // (spread evenly over the numbers)
                 // (an attacker's search and ours against it are not for the chip yet)
                 let on = [0, 1].map(|_| if against.is_some() || !against_line.is_empty() { None } else { ground_of(&dir) });
-                let mut p = play(&engine, id, begin.map_or(id as i64, |b| b.seed), [&books[0], &books[1]], steady.then_some(&calmer), solved.as_ref(), scramble, control, begin, None, &on);
+                let game = on_with.unwrap_or_else(|| Arc::new(Mutex::new(Under { id, ..Default::default() })));
+                let lived = { let mut u = game.lock().unwrap(); u.net = g; u.lived };
+                if on[0].is_some() { under.lock().unwrap().insert(id, game.clone()); }
+                let mut p = play(&engine, id, begin.map_or(id as i64, |b| b.seed), [&books[0], &books[1]], steady.then_some(&calmer), solved.as_ref(), scramble, control, begin, None, &on, &game);
                 let h = HABIT.load(Relaxed);
                 p.line = format!("{} net {g} lines {n} steady {} set odds{}{}{}{} habit{}.{}", p.line, if steady { "both" } else { "-" }, ODDS.load(Relaxed), if REACH.load(Relaxed) { "+reach" } else { "" }, if WHOLE.load(Relaxed) { "+whole" } else { "" }, if DODGE.load(Relaxed) { "+dodge" } else { "" }, h >> 4, h & 15);
                 p.line += &against_line;
                 if let Some((seat, lines)) = against {
                     p.line += &format!(" rival live {seat} {lines}");
                 }
+                if lived > 0 { p.line += &format!(" went on at {lived}"); }
                 // the game's last trees go, then the readings of all networks but the newest (0.5 GB a network over four threads)
                 pv_forget();
                 victris_engine::pvsearch::forget_reads();
@@ -1279,6 +1436,7 @@ fn main() {
                     println!("{}", p.line);
                 }
                 waiting.lock().unwrap().entry(g).or_insert_with(|| (Instant::now(), Vec::new())).1.push(p);
+                under.lock().unwrap().remove(&id);
                 if opt("--out").is_none() {
                     flush(false);
                 }
