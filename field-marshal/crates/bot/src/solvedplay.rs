@@ -21,6 +21,7 @@ use crate::netsolve::{solve, Asked, Solve};
 use crate::policy::Playbook;
 use crate::solved::{Book, Choice, Found};
 use crate::storeplay::{draw, note_miss, solver};
+use crate::worked::Saver;
 use crate::tracker::Tracker;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -240,7 +241,7 @@ pub struct Checked {
 /// weighs every reply over its few ticks. So the live solve's turn is played (by its odds, `u`),
 /// unless the exact solver shows it gives up more than `store_check_hp`: then the next best that
 /// does not, and if there is none the exact solver's own.
-pub fn checked(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, me: usize, pb: &Playbook, started: Instant, cap: u64, u: f64) -> Checked {
+pub fn checked(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, me: usize, pb: &Playbook, started: Instant, cap: u64, u: f64, game: i64) -> Checked {
     let end = started + Duration::from_millis(cap);
     let half = started + Duration::from_millis((cap as f64 * (1.0 - KEPT)) as u64);
     let threads = (pb.tree_pv_threads.max(1) as usize).saturating_sub(1).max(1);
@@ -248,9 +249,10 @@ pub fn checked(e: &Engine, net: &victris_engine::pvnet::PvNet, s: &State, me: us
     let (tell, told) = channel::<Exact>();
     // (a thread that is not waited for past the end: a single step of the solver can take a while)
     let (e_, s_, ticks, hp) = (solver::lasting(e), *s, pb.store_check_ticks, pb.store_check_hp);
+    let saver = Saver::by(e, pb, game, me);
     std::thread::spawn(move || {
         let left = |to: Instant| to.saturating_duration_since(Instant::now()).as_secs_f64();
-        let mut x = solver::Live::new(e_, &s_, me, left(half), None, false);
+        let mut x = solver::Live::new(e_, &s_, me, left(half), None, false).save_to(&saver);
         let got = x.solve(ticks);
         let list = take.recv().unwrap_or_default();
         let Some(got) = got else { return };
@@ -381,7 +383,7 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
             if unsure {
                 // (the time for these questions is counted from the first of them)
                 let left = (started + Duration::from_millis(cap)).saturating_duration_since(Instant::now());
-                let mut exact = solver::Live::new(e, s, me, left.as_secs_f64(), None, false);
+                let mut exact = solver::Live::new(e, s, me, left.as_secs_f64(), None, false).save_to(&Saver::by(e, pb, t.seed, me));
                 let d = CHECK.min(f.depth);
                 let good = l.iter().find(|t| {
                     let holds = exact.holds_turn(**t, d, f.worth as f64 - 0.01) != Some(false);
@@ -403,7 +405,7 @@ pub fn play(t: &Tracker, s: &State, pb: &Playbook, started: Instant, truth: Opti
     let from = Instant::now();
     let mut line = json!({ "by": "solve" });
     let (got, turn) = if pb.store_check_ticks > 0 && net.is_some() {
-        let k = checked(e, net?, s, me, pb, started, cap, u);
+        let k = checked(e, net?, s, me, pb, started, cap, u, t.seed);
         count(|c| {
             *c.exact.entry(k.depth).or_default() += 1;
             c.changed += (k.gives.len() > 1 || k.gives.last().is_some_and(|g| g.1 > pb.store_check_hp)) as u64;

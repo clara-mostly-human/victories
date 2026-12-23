@@ -614,6 +614,11 @@ pub struct Playbook {
     /// where the search's own results for those positions are kept, for later searches to start
     /// from ("": nowhere; `searched`)
     pub store_searched: String,
+    /// A folder: all that the solver settles on its way in every solve of a game, in sight and at the guesses, goes there, one
+    /// file a game (`worked`). Empty: not kept.
+    pub store_worked: String,
+    /// from how many ticks to go on (0: as the solver has it, 3)
+    pub store_worked_least: u32,
     /// "store": the answer is played as it is; "net": the learned search's own turn instead where
     /// it is for certain exactly as good over the answer's ticks
     pub store_ties: String,
@@ -897,6 +902,8 @@ impl Default for Playbook {
             store_found: String::new(),
             store_busy: String::new(),
             store_searched: String::new(),
+            store_worked: String::new(),
+            store_worked_least: 0,
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
@@ -1101,7 +1108,7 @@ impl Playbook {
         if let Some(x) = v.get("store_play").and_then(Value::as_bool) {
             p.store_play = x;
         }
-        for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_found", &mut p.store_found), ("store_busy", &mut p.store_busy), ("store_searched", &mut p.store_searched), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
+        for (name, to) in [("store_path", &mut p.store_path), ("store_own", &mut p.store_own), ("store_misses", &mut p.store_misses), ("store_found", &mut p.store_found), ("store_busy", &mut p.store_busy), ("store_searched", &mut p.store_searched), ("store_worked", &mut p.store_worked), ("store_miss", &mut p.store_miss), ("store_ties", &mut p.store_ties)] {
             if let Some(x) = v.get(name).and_then(Value::as_str) {
                 *to = x.to_string();
             }
@@ -1118,7 +1125,7 @@ impl Playbook {
         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
             p.store_check_ticks = x.min(7) as u32;
         }
-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines)] {
+        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least)] {
             if let Some(x) = v.get(name).and_then(Value::as_u64) {
                 *to = x as u32;
             }
@@ -2404,6 +2411,8 @@ thread_local! {
 }
 
 thread_local! {
+    /// The guesses the last search out of sight was made at, whole and with their weights (offline tools take it).
+    pub static LAST_PLACES: std::cell::RefCell<Vec<(State, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
     /// last decision over guesses at a hidden opponent stood against where it really was.
@@ -2704,7 +2713,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                 // `store_guide`: the exact solver beside it, on that many cores of its own
                 let beside = (pb.store_guide > 0 && pb.store_guide_seen).then(|| {
                     let end = started + std::time::Duration::from_millis(deadline);
-                    let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, config(pb.tree_pv_flow_nodes), guide_how(pb, None, started, end));
+                    let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, config(pb.tree_pv_flow_nodes), guide_how(pb, None, crate::worked::Saver::by(e, pb, t.seed, me), started, end));
                     seat.guide = Some(b.guide.clone());
                     b
                 });
@@ -2762,7 +2771,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             // `store_guide`: the exact solver beside it, on some of its threads
             let beside = (pb.store_guide > 0 && !big && pb.tree_pv_threads > pb.store_guide + 1).then(|| {
                 let end = started + std::time::Duration::from_millis(plain_until);
-                let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, guide_how(pb, shelf, started, end));
+                let b = crate::guide::start(e, &s, me, crate::solvedplay::book(pb), net, search.cfg, guide_how(pb, shelf, crate::worked::Saver::by(e, pb, t.seed, me), started, end));
                 search.guide(b.guide.clone());
                 b
             });
@@ -3980,8 +3989,8 @@ fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool
 }
 
 /// How the playbook wants the solver beside a search (`store_guide`).
-fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, started: Instant, end: Instant) -> crate::guide::How {
-    crate::guide::How { among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
+fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, saver: Option<crate::worked::Saver>, started: Instant, end: Instant) -> crate::guide::How {
+    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
 }
 
 /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
@@ -4167,13 +4176,14 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             blind_tiles[me][i] = Some(p.0.pos);
         }
     }
+    LAST_PLACES.with(|l| *l.borrow_mut() = places.iter().map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w / sum)).collect());
     // `store_guide_hidden`: the exact solver goes round the same positions meanwhile
     let beside: Vec<crate::guide::Beside> = if pb.store_guide_hidden && pb.store_guide > 0 && flow.is_some() {
         let at: Vec<(State, f32)> = places
             .iter()
             .map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w))
             .collect();
-        crate::guide::start_round(e, &at, me, guide_how(pb, None, started, started + std::time::Duration::from_millis(deadline)))
+        crate::guide::start_round(e, &at, me, guide_how(pb, None, crate::worked::Saver::by(e, pb, t.seed, me), started, started + std::time::Duration::from_millis(deadline)))
     } else {
         Vec::new()
     };

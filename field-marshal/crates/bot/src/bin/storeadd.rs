@@ -3,7 +3,7 @@
 //!   storeadd STORE [--least 5] [--games DIR]... [--threads T] [--positions OUT.jsonl] [--gists FILE]... FILE...
 //!
 //! FILE can be
-//!   - a store of a fill (`X.store`, `X.store.r3`, `X.store.log`, or a first part of one);
+//!   - a store of a fill (`X.store`, `X.store.r3`, `X.store.log`, or a first part of one), with `X.store.gists` where there is one;
 //!   - a list of answers (`.jsonl`, `.jsonl.gz`), as grow3 writes them, or joined with the whole
 //!     situation as in solver-race/answers-for-nets. A line without its situation is looked for
 //!     in the games of the --games folders.
@@ -307,7 +307,9 @@ fn main() {
                     let bytes = all_of(f);
                     let r = if bytes.starts_with(b"VSTORE01") {
                         let found = records(f, &bytes);
-                        Read1 { lines: found.len(), found: found.into_iter().filter(|a| a.1.depth as u32 >= least).collect(), ..Default::default() }
+                        // (a store of a machine's own may have the gists of its positions beside it)
+                        let of = gists(&gists_path(f)).unwrap_or_default().unwrap_or_default();
+                        Read1 { lines: found.len(), found: found.into_iter().filter(|a| a.1.depth as u32 >= least).collect(), gists: of, ..Default::default() }
                     } else {
                         lines_of(&maps, &bytes, &f.file_name().unwrap_or_default().to_string_lossy(), &games, least, positions.is_some())
                     };

@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
+use crate::worked::Saver;
 use victris_engine::pvsearch::{same_position, shares, Guide, Keep, Look, PvConfig, Recall, Told};
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
@@ -128,6 +129,8 @@ pub struct How {
     pub among: Option<Vec<RawTurn>>,
     /// what earlier searches found, to start from (`searched`)
     pub shelf: Option<&'static crate::searched::Searched>,
+    /// where all that is settled goes
+    pub saver: Option<Saver>,
     pub started: Instant,
     pub end: Instant,
 }
@@ -197,7 +200,7 @@ const STEPS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 
 fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>]) {
     let all: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
-    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
+    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false).save_to(&how.saver), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
     let mut places: Vec<Place> = at.iter().map(new).collect();
     // our turns in all the searches, in the order they came up
     let mut ours: Vec<RawTurn> = Vec::new();
@@ -327,7 +330,7 @@ fn left(how: &How) -> f64 {
 }
 
 fn work(e: &'static Engine, s: State, me: usize, by: (&'static PvNet, PvConfig), how: How, sh: &Shared, root: bool) {
-    let new = |s: &State| Live::new(e, s, me, left(&how), None, false);
+    let new = |s: &State| Live::new(e, s, me, left(&how), None, false).save_to(&how.saver);
     let mut top = root.then(|| Top::new(new(&s)));
     let mut live = new(&s);
     while left(&how) > 0.001 {

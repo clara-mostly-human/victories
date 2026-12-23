@@ -26,3 +26,4 @@ pub mod store;
 pub mod storeplay;
 pub mod tracker;
 pub mod window;
+pub mod worked;
