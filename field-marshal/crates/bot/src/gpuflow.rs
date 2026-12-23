@@ -119,7 +119,9 @@ pub struct Ways {
     /// today's search alone, without waves: so many whole trees side by side (`victris_gpusearch::many`), from the first search on like `nodes`, and all of the settings
     /// above but `most` count for each. With `engine` the last one has the Neural Engine and the others the GPU.
     pub trees: u32,
-    /// how far apart they pull (`many::pulls`)
+    /// `Flow::fewest`
+    pub fewest: u32,
+    /// how far apart the trees pull (`many::pulls`)
     pub trees_apart: f32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
@@ -171,6 +173,7 @@ impl Tree {
         };
         for (f, pull) in flows.iter_mut().zip(pulls) {
             f.least = if ways.core { 0.0 } else { ways.least };
+            f.fewest = ways.fewest;
             f.ahead_of(if ways.core { 0 } else { ways.ahead });
             f.under_way(ways.waiting);
             f.together(ways.together, ways.heavy);

@@ -6,6 +6,7 @@
 //!           [--prefer-address ip,ip] [--requeue-delay-ms N]
 //!   --stdio --provisional: before each decision, also write a quick fallback turn marked
 //!           "provisional": true (the gateway holds it in case the real one is late)
+//!   --local: play from this process although the playbook has a `link` to another Mac
 //!   marshal --bot <name> --stdio      read server frames on stdin, write replies on stdout (tests)
 //!
 //! The token comes from ARENA_TOKEN, else from --token-file, else from <repo>/bots/<name>.
@@ -45,6 +46,8 @@ struct Args {
     prefer: Vec<std::net::IpAddr>,
     requeue_delay_ms: u64,
     provisional: bool,
+    /// the local brain of a linked bot: the playbook's `link` is passed over
+    local: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
         prefer: std::env::var("ARENA_PREFER_ADDRESS").map(|t| fleet::net::parse_addresses(&t)).unwrap_or_default(),
         requeue_delay_ms: 0,
         provisional: false,
+        local: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -83,6 +87,7 @@ fn parse_args() -> Result<Args, String> {
             "--release" => a.release = Some(val()?),
             "--experiments" => a.experiments = true,
             "--provisional" => a.provisional = true,
+            "--local" => a.local = true,
             "--prefer-address" => a.prefer = fleet::net::parse_addresses(&val()?),
             "--requeue-delay-ms" => a.requeue_delay_ms = val()?.parse().map_err(|_| "--requeue-delay-ms needs a number")?,
             "--ours" => a.ours = val()?.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -207,6 +212,8 @@ fn run_stdio(mut session: Session, provisional: bool) {
             }
         }
         session.frame_wait_ms = 0;
+        // Told that another turn was played than ours: the time until the next frame is still ours.
+        sent_turn |= session.in_match() && line.contains(r#""type":"played""#);
         if sent_turn && queued.is_empty() {
             if let Some(x) = ponder_until_next_frame(&mut session, &rx) {
                 queued.push_back(x);
@@ -401,7 +408,15 @@ fn main() {
     let playbooks = match &args.playbooks {
         None => Playbooks::default(),
         Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
-            Ok(v) => Playbooks::from_json(&v),
+            Ok(v) => {
+                // Two brains: this process only passes the frames on (see `marshal::link`).
+                if let Some(link) = marshal::link::Link::from_json(&v).filter(|_| args.stdio && !args.local) {
+                    let mut near = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "marshal".into()));
+                    near.args(std::env::args_os().skip(1)).arg("--local");
+                    std::process::exit(marshal::link::run(&link, &args.bot, near, args.log_dir.clone()));
+                }
+                Playbooks::from_json(&v)
+            }
             Err(e) => {
                 eprintln!("marshal: cannot read playbooks {}: {e}", p.display());
                 std::process::exit(2);

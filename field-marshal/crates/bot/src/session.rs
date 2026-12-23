@@ -240,6 +240,24 @@ pub fn turn_json(tick: i32, t: &RawTurn, e: &victris_engine::Engine) -> Value {
     o
 }
 
+/// The turn a line made by `turn_json` stands for; a part it cannot read is left out.
+pub fn turn_from_json(v: &Value, e: &victris_engine::Engine) -> RawTurn {
+    let dir = |k: &str| v.get(k).and_then(Value::as_str).and_then(|d| DIR_NAMES.iter().position(|n| *n == d)).map_or(DirIn::None, |d| DirIn::Dir(d as u8));
+    let mut t = RawTurn { mv: dir("move"), dash: dir("dash"), ..RawTurn::IDLE };
+    if let Some(a) = v.get("attack") {
+        let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+        if let Some(i) = e.rules.attacks.iter().position(|x| x.name == name) {
+            let at = |k: usize| a.get("target").and_then(|p| p.get(k)).and_then(Value::as_i64).map(|x| x as i32);
+            let target = match (at(0), at(1)) {
+                (Some(x), Some(y)) => TargetIn::Tile([x, y]),
+                _ => TargetIn::Missing,
+            };
+            t.attack = AttackIn::Named { attack: i as u8, target };
+        }
+    }
+    t
+}
+
 /// Paths where two JSON values differ, for the truth check's report.
 fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     if out.len() >= 8 || a == b {
@@ -402,6 +420,19 @@ impl Session {
                 if msg.get("match").map(Value::is_null).unwrap_or(true) {
                     self.cur = None;
                     crate::chip::over();
+                }
+                vec![]
+            }
+            Some("played") => {
+                // From the link (see `link`): another brain's turn was played for this tick.
+                // The next observation is read with it, not with ours.
+                let tick = msg.get("tick").and_then(Value::as_i64).unwrap_or(-1) as i32;
+                if let (Some(m), Some(turn)) = (self.cur.as_mut(), msg.get("turn")) {
+                    if let (Some(t), Some((last, _))) = (m.tracker.as_ref(), m.last_turn) {
+                        if last == tick {
+                            m.last_turn = Some((tick, turn_from_json(turn, &t.engine)));
+                        }
+                    }
                 }
                 vec![]
             }

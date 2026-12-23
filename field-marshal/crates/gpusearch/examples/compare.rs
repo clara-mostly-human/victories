@@ -4,7 +4,8 @@
 //!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them
 //! WAY: `s330000` the processor, one line after the other, so many new lines a tick; `j2000000` the same with a new tree at the last tick, the judge; `g600000` the GPU as the live bots have it (2 batches out, 2,048 lines waiting);
 //!      `e330000` the Neural Engine with five threads that make its batches (4 batches out, 2,048 waiting, up to 8 lines as one; models in the folder COMPARE_MODELS); `@450` in place of
-//!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept.
+//!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept,
+//!      `f512` positions that a batch waits for.
 //!      `k4` whole trees side by side (`many`), the lines shared out between them, each with batches out, lines waiting and a store as said; `a10` how far apart they pull, in
 //!      hundredths (10); `h1` the last of them with the Neural Engine.
 //!      `p`: what the chip does is done on the processor by the chip's own code (any machine). An answer comes when no more lines can go meanwhile, as good as always
@@ -85,6 +86,7 @@ fn tree<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize, engine: bool, p
     };
     let mut f = Flow::new(chip, &how);
     f.ahead_of(1);
+    f.fewest = set(w, 'f', 0);
     f.under_way(how.most);
     f.together(set(w, 't', if engine { 8 } else { 1 }), 128);
     f.chip.look_up(how.known > 0);
@@ -130,6 +132,7 @@ fn think(side: &mut Side, e: &Engine, before: Option<&State>, s: &State, lines: 
 }
 
 fn main() {
+    victris_gpusearch::rank::fast();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n = |i: usize| a[i].parse::<usize>().expect("a number");
     let e = Engine::shipped(&a[2]);

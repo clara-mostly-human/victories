@@ -486,6 +486,9 @@ pub struct Flow<C: Chip> {
     /// What comes after a new position is worked out ahead only where it can expect so many more
     /// lines before the search ends; 0: always.
     pub least: f32,
+    /// A batch waits until so many positions want to go, or no line can go down any more; 0: it goes as soon as there is one and a place for it is free (or as many as
+    /// the chip thinks worth a run, `Chip::good`). A GPU gets a few hundred positions done in hardly more time than a few, and every batch costs power.
+    pub fewest: u32,
     /// Holds back while others have the GPU's time before it.
     pub sharing: Option<Sharing>,
     /// batches handed over while it did (part of `batches`)
@@ -549,7 +552,7 @@ impl<C: Chip> Flow<C> {
         let t = chip.tree();
         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= (how.max_acts + how.own) as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, due: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, valued: 0, came: 0, lost: false, led: 0, onward: Default::default(), tops: None, due: None, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: clock::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, fewest: 0, sharing: None, held: 0, holding: false, most: how.most, cut: 0 }
     }
 
     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
@@ -964,7 +967,8 @@ impl<C: Chip> Flow<C> {
             }
             // (the rest of a small batch comes while others are out, or it goes when no line can go down any more)
             let wants = unsafe { gs_flow_wants(self.f) } as usize;
-            if wants > 0 && self.may(ahead) && (self.out.is_empty() || wants >= self.chip.good()) {
+            let enough = if self.fewest > 0 { wants >= self.fewest as usize } else { self.out.is_empty() || wants >= self.chip.good() };
+            if wants > 0 && enough && self.may(ahead) {
                 if self.least > 0.0 {
                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(clock::now()).as_secs_f64() + more));
                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
