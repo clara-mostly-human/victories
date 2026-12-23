@@ -54,6 +54,10 @@
 //!     then two, one, and all, for as long as --values-share 0.25 of the solve's time allows, and each
 //!     move has the most ticks that were finished. --values-all 0: only turns with no attack or one
 //!     of the best mixes' (faster), --values-check 1: against every turn played out
+//!     (0 is told against the one best mix found: another best mix can punish the move. Above 0 the move is in no best mix.)
+//!     --values-worst 1: the moves that give up 0 there are asked again, against a best mix that punishes them (`punished`): then 0
+//!     means that a best mix uses the move, and above 0 is the least it gives up. The line gets "worst": true. On 27 positions at 5
+//!     ticks it ruled out 189 moves instead of 161 and took five times as long for the values: not worth it for a fill.
 //!   --within 1,2: with it, for each of these margins in hp, the turns that by themselves make
 //!   sure of the worth less that much (`within_us`, `within_them`: a list for every margin), and
 //!   those that get no less than that against the other's best mix (`gives_us`, `gives_them`). So
@@ -8551,7 +8555,8 @@ enum Gives {
 /// the other's best mix, up to `most`. The other keeps to that mix: a turn that gives up nothing by itself may not be
 /// what to play every time. `v`: the worth of `s`. `every`: of all turns with a move, else of those with no attack, with an
 /// attack that a best mix for some number of ticks up to `r` uses (at most 3), and the turns of those mixes.
-fn by_move(c: &mut Ctx, s: &State, r: u32, v: f64, most: f64, every: bool) -> [[Gives; MOVES]; 2] {
+/// `worst`: a move that gives up nothing against that mix is asked for again by `punished`.
+fn by_move(c: &mut Ctx, s: &State, r: u32, v: f64, most: f64, every: bool, worst: bool) -> [[Gives; MOVES]; 2] {
     let side = [listed(c.e, s, c.x, r), listed(c.e, s, 1 - c.x, r)];
     let lists = [&side[0].turns[..], &side[1].turns[..]];
     let mut kids = Kids::new(c, s, side.clone(), r);
@@ -8630,8 +8635,187 @@ fn by_move(c: &mut Ctx, s: &State, r: u32, v: f64, most: f64, every: bool) -> [[
                 }
             }
         }
+        if worst {
+            // (those the best mix has are in one of its best mixes, those above 0 in none)
+            let ask: Vec<usize> = (0..MOVES).filter(|m| matches!(out[*m], Gives::Turn(g, _) if g <= SAME) && !deep[z].iter().any(|k| slot(&k.0) == *m)).collect();
+            let place = |l: &[RawTurn], t: &RawTurn| l.iter().position(|q| q == t);
+            let sets = [z, 1 - z].map(|k| deep[k].iter().filter_map(|t| place(lists[k], &t.0)).collect::<Vec<_>>());
+            let with: Vec<(Vec<usize>, usize)> = ask
+                .iter()
+                .map(|m| {
+                    let all: Vec<usize> = (0..lists[z].len()).filter(|q| slot(&lists[z][*q]) == *m).collect();
+                    let first = if let Gives::Turn(_, t) = out[*m] { place(lists[z], &t) } else { None };
+                    (all.clone(), first.unwrap_or(all[0]))
+                })
+                .collect();
+            let had = punished(c, s, r, worth, lists, &mut kids, z, sets, &with);
+            for (m, had) in ask.iter().zip(had) {
+                out[*m] = match had {
+                    Some((u, _)) if u >= most => Gives::More(most),
+                    Some((u, q)) => Gives::Turn(u, lists[z][q]),
+                    None => Gives::Late,
+                };
+            }
+        }
         out
     })
+}
+
+/// How often `punished` makes the moves be played: at first, and when that is too often for the other to keep to a best mix.
+const PARTS: [f64; 3] = [1.0 / 64.0, 1.0 / 1024.0, 1.0 / 16384.0];
+/// How closely it looks, in hp, and from how much on a move is said to give up something.
+const CLOSE: f64 = 0.02;
+const LOSES: f64 = 0.05;
+
+/// For each move of side `z` in `with` (its turns, and one of them that gives up nothing against the other's best mix found): what
+/// it gives up at least against a best mix of the other's that punishes the moves, and the turn with it that gives up the least
+/// there. 0: a best mix of its own uses the move. None: no time.
+///
+/// The game again where the side plays the moves asked about `often` in all, each as often as the others and with the attack it
+/// likes, and as it likes else: that costs it `often` times what they give up on average, as long as the other does not leave its
+/// best mixes for it (looked at in the end). Those shown to give up something are left out and the rest is asked again, until they
+/// give up nothing together: then all of them are in best mixes. Turns are added on both sides until none does better, and ruled
+/// out by bounds. (Unlike `gives_up`, which prices each turn alone.)
+#[allow(clippy::too_many_arguments)]
+fn punished(c: &mut Ctx, s: &State, r: u32, worth: f64, lists: [&[RawTurn]; 2], kids: &mut Kids, z: usize, sets: [Vec<usize>; 2], with: &[(Vec<usize>, usize)]) -> Vec<Option<(f64, usize)>> {
+    let (me, other) = if z == 0 { (c.x, 1 - c.x) } else { (1 - c.x, c.x) };
+    let sign = if z == 0 { 1.0 } else { -1.0 };
+    let pair = |q: usize, o: usize| if z == 0 { (q, o) } else { (o, q) };
+    let [mut own, mut theirs] = sets;
+    let mut tried: Vec<Vec<usize>> = with.iter().map(|w| vec![w.1]).collect();
+    let mut cell: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut rests = [Why::of(r), Why::of(r)];
+    let late = |c: &mut Ctx| {
+        c.stop |= c.t0.elapsed().as_secs_f64() > c.budget;
+        c.stop
+    };
+    let unit = endworth::unit() as f64;
+    let mut said: Vec<Option<(f64, usize)>> = vec![None; with.len()];
+    let mut left: Vec<usize> = (0..with.len()).collect();
+    let mut at = 0;
+    // one turn for each move left
+    let mut picks: Vec<Vec<usize>> = Vec::new();
+    while !left.is_empty() {
+        let (often, close) = (PARTS[at], CLOSE * unit / left.len() as f64);
+        let each = often / left.len() as f64;
+        if picks.is_empty() {
+            picks.push(left.iter().map(|m| tried[*m][0]).collect());
+        }
+        for &o in &theirs {
+            for &q in own.iter().chain(left.iter().flat_map(|m| &tried[*m])) {
+                if let std::collections::hash_map::Entry::Vacant(e) = cell.entry((q, o)) {
+                    let (i, j) = pair(q, o);
+                    let n = kids.at(c, s, lists[0], lists[1], i, j);
+                    let v = kids.worth(c, n);
+                    if late(c) {
+                        return said;
+                    }
+                    e.insert(sign * (kids.list[n].g as f64 + v));
+                }
+            }
+        }
+        // the game over the turns so far: for the moves, more ways to pick a turn for each until none does better
+        let (gv, gx, gy) = loop {
+            let mut m = Vec::with_capacity(own.len() * picks.len() * theirs.len());
+            for q in &own {
+                for p in &picks {
+                    m.extend(theirs.iter().map(|o| (1.0 - often) * cell[&(*q, *o)] + each * p.iter().map(|t| cell[&(*t, *o)]).sum::<f64>()));
+                }
+            }
+            let (gv, gx, gy) = lp_game(&m, own.len() * picks.len(), theirs.len());
+            let gets = |q: usize| -> f64 { theirs.iter().zip(&gy).map(|(o, w)| w * cell[&(q, *o)]).sum() };
+            let of = |p: &[usize]| p.iter().map(|q| gets(*q)).sum::<f64>();
+            let best: Vec<usize> = left.iter().map(|m| *tried[*m].iter().max_by(|a, b| gets(**a).total_cmp(&gets(**b))).unwrap()).collect();
+            if of(&best) <= picks.iter().map(|p| of(p)).fold(f64::MIN, f64::max) + close / 4.0 || picks.contains(&best) {
+                break (gv, gx, gy);
+            }
+            picks.push(best);
+        };
+        // what theirs find against its mix
+        let mut mine: Vec<(f64, usize)> = Vec::new();
+        for (a, w) in gx.iter().enumerate().filter(|k| *k.1 > 1e-12) {
+            for (q, w) in std::iter::once((own[a / picks.len()], w * (1.0 - often))).chain(picks[a % picks.len()].iter().map(|q| (*q, w * each))) {
+                match mine.iter_mut().find(|k| k.1 == q) {
+                    Some(k) => k.0 += w,
+                    None => mine.push((w, q)),
+                }
+            }
+        }
+        let (mut found, mut need) = (None, -gv + often * close);
+        for o in (0..lists[1 - z].len()).filter(|o| !theirs.contains(o)) {
+            let on: Vec<(f64, usize, usize)> = mine.iter().map(|(w, q)| (*w, pair(*q, o).0, pair(*q, o).1)).collect();
+            let u = beats_kids(c, s, lists, kids, other, &on, need, Try::Worths, &mut rests);
+            if late(c) {
+                return said;
+            }
+            if let Some(u) = u {
+                (found, need) = (Some(o), u);
+            }
+        }
+        if let Some(o) = found {
+            theirs.push(o);
+            continue;
+        }
+        // (they lose no more than that in the end: more turns of its own can only help it)
+        if (worth - gv) / each <= LOSES * unit {
+            for m in left {
+                said[m] = Some((0.0, tried[m][0]));
+            }
+            return said;
+        }
+        // what its own find against theirs
+        let gets = |q: usize| -> f64 { theirs.iter().zip(&gy).map(|(o, w)| w * cell[&(q, *o)]).sum() };
+        let of = |l: &[usize]| l.iter().map(|q| (gets(*q), *q)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        let against: Vec<(f64, usize)> = theirs.iter().zip(&gy).filter(|k| *k.1 > 1e-12).map(|(o, w)| (*w, *o)).collect();
+        let whole = of(&own).0;
+        let part: Vec<(f64, usize)> = left.iter().map(|m| of(&tried[*m])).collect();
+        let all: Vec<usize> = (0..lists[z].len()).collect();
+        let mut more = false;
+        let mut look = |c: &mut Ctx, kids: &mut Kids, l: &[usize], set: &mut Vec<usize>, mut need: f64| {
+            let mut found = None;
+            for &q in l.iter().filter(|q| !set.contains(q)) {
+                let on: Vec<(f64, usize, usize)> = against.iter().map(|(w, o)| (*w, pair(q, *o).0, pair(q, *o).1)).collect();
+                let u = beats_kids(c, s, lists, kids, me, &on, need, Try::Worths, &mut rests);
+                if late(c) {
+                    return false;
+                }
+                if let Some(u) = u {
+                    (found, need) = (Some(q), u);
+                }
+            }
+            set.extend(found);
+            found.is_some()
+        };
+        for (m, part) in left.iter().zip(&part) {
+            more |= look(c, kids, &with[*m].0, &mut tried[*m], part.0 + close);
+        }
+        more |= look(c, kids, &all, &mut own, whole + often * close);
+        if c.stop {
+            return said;
+        }
+        if more {
+            continue;
+        }
+        if whole > worth + close / 2.0 && at + 1 < PARTS.len() {
+            at += 1;
+            continue;
+        }
+        // those that lose against this best mix are done, the others are asked about without them
+        let loses = |k: usize| worth - part[k].0;
+        let done: Vec<usize> = (0..left.len()).filter(|k| whole <= worth + close / 2.0 && loses(*k) > LOSES * unit).collect();
+        for k in &done {
+            said[left[*k]] = Some((loses(*k), part[*k].1));
+        }
+        if done.is_empty() {
+            for m in left {
+                said[m] = Some((0.0, tried[m][0]));
+            }
+            return said;
+        }
+        left = (0..left.len()).filter(|k| !done.contains(k)).map(|k| left[k]).collect();
+        picks.clear();
+    }
+    said
 }
 
 /// `by_move` against every turn of the lists played out against the other's best mix.
@@ -9395,7 +9579,7 @@ fn main() {
     let with_ties = num("--ties", 0.0) > 0.0;
     let by_moves = num("--values", 0.0);
     let (by_moves_less, by_moves_share) = (num("--values-less", 3.0) as u32, num("--values-share", 0.25));
-    let (by_moves_all, by_moves_check) = (num("--values-all", 1.0) > 0.0, num("--values-check", 0.0) > 0.0);
+    let (by_moves_all, by_moves_check, by_moves_worst) = (num("--values-all", 1.0) > 0.0, num("--values-check", 0.0) > 0.0, num("--values-worst", 0.0) > 0.0);
     let tie_check = num("--ties", 0.0) > 1.0;
     let within: Vec<f64> = opt("--within").map(|l| l.split(',').map(|v| v.parse().expect("--within")).collect()).unwrap_or_default();
     // (in what the worths of a solve are in: `endworth::unit`)
@@ -9851,7 +10035,7 @@ fn main() {
                         let mut by = Vec::new();
                         for d in 2.max(solved.saturating_sub(by_moves_less))..=solved {
                             let Some(v) = c.memo.get(&key(&start, d)).map(|n| n.v) else { continue };
-                            let now = by_move(&mut c, &start, d, v, by_moves * unit, by_moves_all);
+                            let now = by_move(&mut c, &start, d, v, by_moves * unit, by_moves_all, by_moves_worst);
                             by.push(c.t0.elapsed().as_secs_f64());
                             for (old, new) in said.iter_mut().flatten().zip(now.iter().flatten()) {
                                 if !matches!(new, Gives::Late) {
@@ -9880,7 +10064,11 @@ fn main() {
                                 Gives::Late => json!(null),
                             }))
                         });
-                        rows.push(json!({ "values": solved, "ours": us, "theirs": them, "secs": secs, "by": by }));
+                        let mut row = json!({ "values": solved, "ours": us, "theirs": them, "secs": secs, "by": by });
+                        if by_moves_worst {
+                            row["worst"] = json!(true);
+                        }
+                        rows.push(row);
                     }
                     // what was solved goes into the store (a solve cut short adds only what it finished)
                     if let (Some(shelf), Some(list)) = (&shelf, c.keep.take()) {

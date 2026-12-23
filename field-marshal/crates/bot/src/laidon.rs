@@ -35,7 +35,7 @@
 
 use crate::family::FamilyBook;
 use crate::shotmask::{bounds, costs, costs_with_frost, slot, TICKS};
-use crate::solved::{Book, Choice, Found};
+use crate::solved::{window, Book, Choice, Found};
 use crate::store::{pack, unpack, Answer, Store, Sure, Sym, Table, MOVES, PARTS};
 use crate::window::Window;
 use crate::worked::{given, gives};
@@ -383,7 +383,17 @@ pub fn known(e: &Engine, s: &State, x: usize, book: &Book, gives: &GivesBook, ki
         let made: [OnceCell<Option<([i32; 17], [i32; 17], i32)>>; TICKS + 1] = Default::default();
         let harms = |d: u32| *made[d as usize].get_or_init(|| {
             let ((least, most), other) = (harm(x, d.max(1))?, harm(1 - x, d.max(1))?.1);
-            Some((least, most, *other.iter().max().unwrap()))
+            let (ours, theirs) = (*most.iter().max().unwrap(), *other.iter().max().unwrap());
+            // (a shot and another hit together can kill where neither does alone, and a kill counts more than the hp it takes)
+            if ours > 0 || theirs > 0 {
+                let mut hit = bare;
+                hit.fighters[x].hp -= ours;
+                hit.fighters[1 - x].hp -= theirs;
+                if window(e).can_die(&hit, d.max(1)) {
+                    return None;
+                }
+            }
+            Some((least, most, theirs))
         });
         let near: Vec<[Vec<(f32, State)>; 2]> = (0..=TICKS as u32).map(|d| if d == 0 { Default::default() } else { kin.map_or_else(Default::default, |k| k.states(e, &bare, x, d)) }).collect();
         // what is made sure of over `d` ticks, and with which turns; the most there is
