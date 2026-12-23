@@ -125,6 +125,13 @@ static inline float2 taken(uint at, uint who, uint there, device const float2* t
     return v;
 }
 
+// (how much likelier the closing zone makes a move of the other's, by its place, its wait and the move)
+#ifdef LEANS
+#define LEAN(g) * leans[(r.b * WAITS + r.w % WAITS) * GOS + (g)]
+#else
+#define LEAN(g)
+#endif
+
 template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
 [[kernel]] void pass(device const float2* then [[buffer(0)]], device float2* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
@@ -135,6 +142,9 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
                  constant uchar* our_pads [[buffer(8), function_constant(PADS)]], constant uchar* their_pads [[buffer(10), function_constant(PADS)]],
                  device const uchar* hit_pads [[buffer(11), function_constant(PADS)]], device const float2* took [[buffer(12), function_constant(PADS)]],
                  device const float2* left [[buffer(13), function_constant(PADS)]], constant Which& which [[buffer(30)]],
+#ifdef LEANS
+                 device const float* leans [[buffer(25)]],
+#endif
                  uint2 id [[thread_position_in_grid]]) {
     const Row r = row_at(lists[which.waits + id.y / which.n_homes], lists[which.homes + id.y % which.n_homes], lists[which.places + id.x], next, pairs);
     if (r.pair == NONE) {
@@ -198,7 +208,7 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD, bool ANSWERS>
                 if (who != 0) after = taken(end, who, there, took, left);
             }
             const bool on = after.x < 0;
-            const float q = CB == 0 ? 1.0f : on ? p[gb] * clear : p[gb];
+            const float q = CB == 0 ? 1.0f : (on ? p[gb] * clear : p[gb]) LEAN(gb);
             const float x = on ? -1 - after.x : after.x;
             if (ANSWERS) {
                 a[m * NB_MOST + j] = after.y;

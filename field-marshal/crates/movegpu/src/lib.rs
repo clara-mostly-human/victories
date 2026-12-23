@@ -13,7 +13,7 @@ mod turn;
 use turn::Turns;
 
 const NONE: u32 = u32::MAX;
-const NARGS: usize = 25;
+const NARGS: usize = 26;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -117,6 +117,8 @@ pub struct Form {
     /// the tiles of the power-ups that may lie there in `pass`: two that are each other's mirror image where the map uses that
     /// mirror, else one (the second `u16::MAX`); none: `[u16::MAX; 2]`
     pub pads: [u16; 2],
+    /// the other's odds also hang on where it stands with which wait (`MoveGpu::lean`): the closing zone
+    pub leans: bool,
 }
 
 /// What comes of a setup that is started, counted in real games (`bin/rates3`), in hp: what it brings in its 3 ticks by the net it
@@ -242,7 +244,7 @@ impl Paid {
 }
 impl Default for Form {
     fn default() -> Form {
-        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: [[victris_engine::crossing::CLEAR; 7]; 2], paid: Paid::COLUMNS, pads: [u16::MAX; 2] }
+        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: [[victris_engine::crossing::CLEAR; 7]; 2], paid: Paid::COLUMNS, pads: [u16::MAX; 2], leans: false }
     }
 }
 
@@ -327,7 +329,7 @@ impl<'a> MoveGpu<'a> {
         let clears = |k: usize| form.clear[k].iter().chain([&1.0]).map(|x| format!("{x:?}f")).collect::<Vec<_>>().join(", ");
         // (a bit for every wait with the dash far off)
         let far_off = m.waits.iter().enumerate().map(|(i, w)| ((w.dash as i32 >= victris_engine::habits::FAR_OFF) as u32) << i).sum::<u32>();
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\nconstant float CLEARS[2][8] = {{{{{}}}, {{{}}}}};\n#define FAR_OFF {}u\n#define SHOT {:?}f\n{}{}", form.fade, clears(0), clears(1), far_off, form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\nconstant float CLEARS[2][8] = {{{{{}}}, {{{}}}}};\n#define FAR_OFF {}u\n#define SHOT {:?}f\n{}{}", form.fade, clears(0), clears(1), far_off, form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" }) + if form.leans { "#define LEANS\n" } else { "" };
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let parts = m.parts();
         // the pairs of waits by what they allow

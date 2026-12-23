@@ -8,7 +8,7 @@
 
 #define NBUF 53
 #define NKERNELS 256
-#define NARGS 25
+#define NARGS 26
 
 typedef struct {
     uint32_t kernel;

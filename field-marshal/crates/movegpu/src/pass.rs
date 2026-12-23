@@ -6,6 +6,7 @@ use super::*;
 const PASS: [u32; 2] = [40, 41];
 const SHOTS: u32 = 42;
 const ANSWERED: u32 = 43;
+const LEAN: u32 = 47;
 /// what `taken` in `pass.metal` reads: which pads a move enters (ours, theirs, where the two get in each other's way), the tables once
 /// one is taken, and what the one that is left adds
 const PAD: [u32; 5] = [48, 49, 50, 51, 52];
@@ -155,6 +156,7 @@ impl MoveGpu<'_> {
             let mut bufs: [u32; NARGS] = std::array::from_fn(|b| b as u32);
             (bufs[0], bufs[1], bufs[8]) = (PASS[self.at], PASS[1 - self.at], NONE);
             (bufs[20], bufs[21], bufs[22], bufs[23], bufs[24]) = (ODDS, SEEN, WENT, SHOTS, ANSWERED);
+            bufs[25] = if self.form.leans { LEAN } else { NONE };
             if self.form.pads[0] != u16::MAX {
                 (bufs[8], bufs[10], bufs[11], bufs[12], bufs[13]) = (PAD[0], PAD[1], PAD[2], PAD[3], PAD[4]);
             }
@@ -234,6 +236,62 @@ impl MoveGpu<'_> {
         }
         for (to, x) in self.buf::<[f32; 2]>(PAD[4], 2 * n).chunks_mut(n).zip(left) {
             if x.is_empty() { to.fill([0.0; 2]) } else { to.copy_from_slice(x) }
+        }
+    }
+
+    /// How much likelier than by its odds the other makes each move (`Form::leans`): [its place * waits + its wait][move].
+    pub fn lean(&mut self, of: &[[f32; GOS]]) {
+        assert!(self.form.leans && of.len() == self.places * self.waits);
+        self.buf::<[f32; GOS]>(LEAN, of.len()).copy_from_slice(of);
+    }
+
+    /// `shots` for one pair of places and one wait: `who` shoots, 0 we.
+    pub fn shot_at(&mut self, who: usize, a: usize, b: usize, wait: usize, x: f32) {
+        let (n, w) = (self.places, self.waits);
+        self.buf::<[u16; 2]>(SHOTS, 2 * n * n * w)[((who * n + a) * n + b) * w + wait][0] = to_half(x);
+    }
+
+    /// Adds to the table what the zone takes from whoever stands on each place: from the other to what we get, from us to what they get.
+    pub fn toll(&mut self, of: &[f32]) {
+        let (n, homes) = (self.places, self.homes);
+        let ours: Vec<f32> = self.m.homes.iter().map(|a| of[self.m.place(*a)] * self.form.hp).collect();
+        let theirs: Vec<f32> = of.iter().map(|x| x * self.form.hp).collect();
+        let table = self.buf::<[f32; 2]>(PASS[self.at], self.rows() * n);
+        let part = table.len() / homes / n / 8 + 1;
+        std::thread::scope(|s| for some in table.chunks_mut(part * homes * n) {
+            let (ours, theirs) = (&ours, &theirs);
+            s.spawn(move || for (i, row) in some.chunks_mut(n).enumerate() {
+                for (x, t) in row.iter_mut().zip(theirs) {
+                    x[0] += if x[0] < 0.0 { -t } else { *t };
+                    x[1] += ours[i % homes];
+                }
+            });
+        });
+    }
+
+    /// Adds what a push of someone right beside costs on top because of the zone: for each (who pushes, who is pushed, where it ends;
+    /// all places) `more(to, at, wait)` hp in a tick on average.
+    pub fn pushed(&mut self, of: &[(usize, usize, usize)], more: &dyn Fn(usize, usize, usize) -> f32) {
+        let (n, w, homes, hp) = (self.places, self.waits, self.homes, self.form.hp);
+        let m = self.m;
+        let table = self.buf::<[f32; 2]>(PASS[self.at], self.rows() * n);
+        for (a, b, to) in of {
+            for x in 0..w {
+                let more = more(*to, *b, x) * hp;
+                if more <= 0.0 { continue }
+                // (we push: what we get, from our place a to theirs b with their wait x; they push: what they get, with a theirs)
+                let mut add = |us: u16, them: u16, k: usize, mine: bool| {
+                    let (h, by) = m.home_of(us);
+                    if h != us { return }
+                    let i = (k * homes + m.homes.binary_search(&h).unwrap()) * n + m.place(m.image(them, by));
+                    let at = &mut table[i];
+                    if mine { at[0] += if at[0] < 0.0 { -more } else { more } } else { at[1] += more }
+                };
+                for y in 0..w {
+                    add(m.tiles[*a], m.tiles[*b], y * w + x, true);
+                    add(m.tiles[*b], m.tiles[*a], x * w + y, false);
+                }
+            }
         }
     }
 
