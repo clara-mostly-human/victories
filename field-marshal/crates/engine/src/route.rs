@@ -70,6 +70,8 @@ struct Ways<'a, 'b> {
     known: Vec<f32>,
     /// the same with them, and what the way brings that is taken off it
     ways: Vec<[f32; 2]>,
+    /// what standing so opens, whatever pads we have had
+    opens: Vec<f32>,
 }
 
 /// Step's waits (a slowed one is the longest) and dash's waits there are, and the pads kept apart.
@@ -91,19 +93,32 @@ impl Unseen<'_> {
         let far = m.tiles.iter().map(|a| chebyshev(m.tile(*a), t.e.map.center)).collect();
         let goals = self.to_reach(deep, goals)?;
         let size = deep * t.n * STEPS * DASHES << goals.near.len();
-        let (known, ways) = (vec![f32::NAN; size], vec![[f32::NAN; 2]; size]);
-        let mut w = Ways { u: self, packs, takes, there, blind, air, slow, radius, far, deep, goals, known, ways };
+        let (known, ways, opens) = (vec![f32::NAN; size], vec![[f32::NAN; 2]; size], vec![f32::NAN; size >> goals.near.len()]);
+        let mut w = Ways { u: self, packs, takes, there, blind, air, slow, radius, far, deep, goals, known, ways, opens };
         let from = m.place(m.tile_at(s.fighters[me].pos));
-        Some(turns.iter().map(|x| {
-            let (pos, stand) = (*x)?;
-            let to = m.place(m.tile_at(pos));
-            let [held, step, dash, ..] = stand.0.map(|w| w as i32);
-            let (gain, had) = w.gain(0, None, (to, step, dash, held, 0));
-            let feet = (to, step, dash, held, had);
-            let sure = w.hit(0, to, to != from && held > 0) - gain;
-            let [on, brings] = w.from(0, feet, &stand);
-            Some(Way { all: sure + on, brings: gain + brings, first: w.open(0, feet, &stand) })
-        }).collect())
+        // (what is known of the ways holds for turns after which our weapons wait alike: a shot now leaves more open later)
+        let loads = |x: &Option<(P, (Waits, i32))>| x.map(|(_, (w, power))| ([w[3], w[4], w[5]], power));
+        let mut kinds: Vec<_> = turns.iter().filter_map(loads).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let mut all = vec![None; turns.len()];
+        for (n, kind) in kinds.into_iter().enumerate() {
+            if n > 0 {
+                w.ways.fill([f32::NAN; 2]);
+                w.opens.fill(f32::NAN);
+            }
+            for (way, x) in all.iter_mut().zip(turns).filter(|x| loads(x.1) == Some(kind)) {
+                let (pos, stand) = (*x)?;
+                let to = m.place(m.tile_at(pos));
+                let [held, step, dash, ..] = stand.0.map(|w| w as i32);
+                let (gain, had) = w.gain(0, None, (to, step, dash, held, 0));
+                let feet = (to, step, dash, held, had);
+                let sure = w.hit(0, to, to != from && held > 0) - gain;
+                let [on, brings] = w.from(0, feet, &stand);
+                *way = Some(Way { all: sure + on, brings: gain + brings, first: w.open(0, feet, &stand) });
+            }
+        }
+        Some(all)
     }
 
     fn to_reach(&self, deep: usize, all: bool) -> Option<Goals> {
@@ -228,7 +243,11 @@ impl Ways<'_, '_> {
             return self.ways[place];
         }
         let (bare, mut brings) = self.bare(k, feet);
-        let mut price = bare + self.open(k, feet, stand);
+        let stands = place >> self.goals.near.len();
+        if self.opens[stands].is_nan() {
+            self.opens[stands] = self.open(k, feet, stand);
+        }
+        let mut price = bare + self.opens[stands];
         if k + 1 < self.deep {
             let mut on: Vec<(f32, f32, f32, Feet)> = self.goes(k + 1, feet).into_iter().map(|(sure, gain, feet)| (sure + self.least(k + 1, feet), sure, gain, feet)).collect();
             on.sort_by(|a, b| a.0.total_cmp(&b.0));

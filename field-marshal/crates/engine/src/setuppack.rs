@@ -25,7 +25,7 @@ const OVER: u64 = 0x1010_1010_1010_1010;
 
 /// Is no field of `of` larger than the same one of `most`?
 #[inline]
-fn fits(of: u64, most: u64) -> bool {
+pub(crate) fn fits(of: u64, most: u64) -> bool {
     let part = |k: u32| ((most >> k & HALF) | OVER).wrapping_sub(of >> k & HALF) & OVER;
     part(0) & part(4) == OVER
 }
@@ -40,6 +40,9 @@ fn fields(me: &Waits, them: &Waits, power: i32, theirs: u64) -> u64 {
     }
     out | (15 - power.clamp(0, 15) as u64) << 48 | theirs << 52
 }
+
+/// The fields of what the one that has the setup waits for: a setup that asks for no less in these than another one, and wins no less, makes that one needless.
+pub(crate) const OWN: u64 = 0xff_ffff | 15 << 48;
 
 /// What a position asks with: fighter 0's or 1's side of `setupbook::waits` first.
 #[inline]
@@ -212,6 +215,14 @@ impl Pack {
         let (from, to) = (self.starts[pair] as usize, self.starts[pair + 1] as usize);
         let place = from + self.asks[from..to].iter().position(|ask| fits(query, *ask))?;
         Some(On { place, turned: k >> 30 ^ self.wins[place].turned })
+    }
+
+    /// The setups for a fighter on tile `a` against one on `b` that can be on where neither side stands with less against it than in `query`: what each asks for,
+    /// its `net` and its `gain`, the most `net` first.
+    pub fn may_be(&self, a: usize, b: usize, query: u64) -> impl Iterator<Item = (u64, f32, f32)> + '_ {
+        let k = self.pairs[a * (self.w * self.h) as usize + b];
+        let (from, to) = if k == NONE { (0, 0) } else { let pair = (k & 0x3fff_ffff) as usize; (self.starts[pair] as usize, self.starts[pair + 1] as usize) };
+        (from..to).filter(move |x| fits(query, self.asks[*x])).map(|x| (self.asks[x], self.wins[x].net, self.wins[x].gain))
     }
 
     /// Is there any setup for a fighter on tile `a` (counted row by row) against one on `b`?
@@ -401,6 +412,11 @@ mod tests {
             for x in 0..2 {
                 let (old, new) = (book.on(&s, x), pack.on(&s, x));
                 assert_eq!(old.map(|o| o.entry.net), new.map(|o| pack.win(o).net));
+                // the same among those that can be on whatever its feet and gun wait for
+                let (me, them) = (waits(&s, x, &pack.weapons), waits(&s, 1 - x, &pack.weapons));
+                let at = |i: usize| (s.fighters[i].pos[1] * e.map.w + s.fighters[i].pos[0]) as usize;
+                let among = pack.may_be(at(x), at(1 - x), query(&([0, 0, 0, 0, me.0[4], me.0[5]], me.1), &them)).find(|y| fits(query(&me, &them), y.0));
+                assert_eq!(among.map(|y| y.1), new.map(|o| pack.win(o).net));
                 *if new.is_some() { &mut on } else { &mut off } += 1;
                 // the same line: the turns are the book's too (on a mirror line it may have them the other way round)
                 let (Some(o), Some(n)) = (old, new) else { continue };

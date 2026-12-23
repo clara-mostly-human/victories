@@ -5,7 +5,7 @@
 use crate::geom::{chebyshev, P};
 use crate::movemap::MoveMap;
 use crate::setupbook::{waits, weapons, Waits};
-use crate::setuppack::{query, Pack};
+use crate::setuppack::{fits, query, Pack, OWN};
 use crate::state::{FState, State};
 use crate::stayout::go_of;
 use crate::unseen::Unseen;
@@ -46,9 +46,26 @@ impl Unseen<'_> {
     /// we don't.
     pub(crate) fn opens_to(&self, packs: &[Pack], there: &There, a: u16, mine: &(Waits, i32)) -> [f32; 2] {
         let from = self.t.m.place(a);
-        let mut out = [0.0; 2];
+        let (mut out, mut lists) = ([0.0; 2], Vec::new());
         for (tile, b, stands) in there.at.iter().filter(|x| packs.iter().any(|k| k.any(x.0 as usize, a as usize))) {
-            let sum: f32 = stands.iter().map(|(them, p)| p * wins(packs, *tile, a, query(them, mine))).sum();
+            // (few of the setups for these two tiles can be on against one that waits as we do: those are looked up once, the rest never)
+            let Some(((first, power), _)) = stands.first() else { continue };
+            lists.clear();
+            for (k, pack) in packs.iter().enumerate() {
+                lists.extend(pack.may_be(*tile as usize, a as usize, query(&([0, 0, 0, 0, first[4], first[5]], *power), mine)).map(|(ask, net, gain)| (ask, net, gain, k)));
+            }
+            lists.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.3.cmp(&a.3)));
+            let mut n = 0;
+            for k in 0..lists.len() {
+                if !lists[..n].iter().any(|x| fits(lists[k].0 & OWN, x.0)) {
+                    lists[n] = lists[k];
+                    n += 1;
+                }
+            }
+            let sum: f32 = stands.iter().map(|(them, p)| {
+                let asked = query(them, mine);
+                p * lists[..n].iter().find(|x| fits(asked, x.0)).map_or(0.0, |x| x.2)
+            }).sum();
             out[!self.t.sees[from][*b] as usize] += sum;
         }
         out
