@@ -2,7 +2,8 @@
 //! game and side, its name and the other's, tick, turns they had not seen each other, 1 if they see each other now, tiles between them, its last move (0
 //! stood, 1 a step, 2 a dash), waits of its dash and step, whether it has the power-up and whether the other has it; the best setup the other has against
 //! it in the packs (`net`, `gain`) and the best it has itself; then the hp it loses in 1, 3, 5 and 10 ticks, the same for the other, and what of its own
-//! 3 ticks was a push or a wall.
+//! 3 ticks was a push or a wall; at last what a dash or step beside it and a push into a wall would cost it now (`caught`), and what of its next tick was a
+//! push or a wall.
 //!
 //! hidopen --moves WEIGHTS.f32 WHO LIST DIR PACK..: what `Unseen::openings` says of the move played in every hidden turn of the sides whose opponent's name
 //! begins with WHO: game and side, tick, turns not seen, the move, whether the plan is to track; its danger and its four openings, each less the mean over
@@ -10,13 +11,18 @@
 //! hidopen --real WEIGHTS.f32 WHO LIST DIR PACK..: a line for every move there was in every such turn, made in place of the one played with the other's own
 //! turn beside it (it can't know ours): game and side, tick, turns not seen, the move, 1 for the played one, its danger and four openings as said, then what
 //! it really opened: 1 if they see each other, and the gain of the best setup the other had, and we.
+//! hidopen --why WEIGHTS.f32 WHO LIST DIR PACK..: a line for each such turn after which the other really had a setup on us of 5 hp or more: game and side, tick,
+//! turns not seen, the move, 1 if they see each other, its gain, the hp said for it (seen and hidden); how likely the picture had their tile after the turn, and
+//! their tile with their waits; how likely their gun ready; what their step, dash, gun, push and frost really waited for; the power-up of theirs, really
+//! and as far as known.
+//! (MAP=pillars-21 in the environment for another map.)
 //! hidopen --tried WEIGHTS.f32 OUT DIR PACK..: the lines of `hidroll` once more with the four openings of the move behind them.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use victris_engine::events::Event;
 use victris_engine::geom::chebyshev;
 use victris_engine::movemap::facts::Facts;
-use victris_engine::movemap::turn_of;
+use victris_engine::movemap::{turn_of, MoveMap, GOS};
 use victris_engine::observe::{can_see, View};
 use victris_engine::openings::Open;
 use victris_engine::seek::Plan;
@@ -39,21 +45,36 @@ fn main() {
     std::thread::scope(|sc| {
         for _ in 0..3 {
             sc.spawn(|| {
-                let mut packs: Vec<Pack> = Vec::new();
+                let (mut packs, mut maps): (Vec<Pack>, Option<MoveMap>) = Default::default();
                 while let Some(id) = list.get(next.fetch_add(1, Relaxed)) {
                     let Some(r) = std::fs::read_to_string(format!("{}/{id}.jsonl", args[1])).ok().and_then(|t| parse_replay(&t).ok()) else { continue };
                     let e = &r.engine;
                     if packs.is_empty() {
                         packs = bytes.iter().map(|b| Pack::from_bytes(e, b).unwrap()).collect();
                     }
-                    print!("{}", lines(e, &packs, id, &r));
+                    print!("{}", lines(e, maps.get_or_insert_with(|| MoveMap::new(e, |_| true)), &packs, id, &r));
                 }
             });
         }
     });
 }
 
-fn lines(e: &Engine, packs: &[Pack], id: &str, r: &victris_engine::replay::Replay) -> String {
+/// What `s` lets the other do to fighter `i` in the next turn if that one stays: come beside it in one move and push it into a wall, in hp.
+fn caught(e: &Engine, m: &MoveMap, s: &State, i: usize) -> i32 {
+    let (me, it) = (&s.fighters[i], &s.fighters[1 - i]);
+    if it.cd_attack[2] > 0 || it.state != victris_engine::FState::Idle {
+        return 0;
+    }
+    let a = me.pos;
+    let hits = (0..GOS).filter(|g| if *g == 0 { true } else if *g < 9 { it.cd_move == 0 } else { it.cd_dash == 0 }).any(|g| {
+        let b = m.tile(m.after(m.tile_at(a), m.tile_at(it.pos), 0, g).1);
+        let d = [a[0] - b[0], a[1] - b[1]];
+        chebyshev(a, b) == 1 && (1..=3).any(|k| !m.is_floor([a[0] + d[0] * k, a[1] + d[1] * k]))
+    });
+    if !hits { 0 } else if it.power_until > s.tick { 22 } else { 15 }
+}
+
+fn lines(e: &Engine, m: &MoveMap, packs: &[Pack], id: &str, r: &victris_engine::replay::Replay) -> String {
     let mut boards = vec![e.new_match(r.seed)];
     // by turn, what of each side's hp went to a push or a wall
     let (mut walls, mut events): (Vec<[i32; 2]>, Vec<Event>) = Default::default();
@@ -98,7 +119,8 @@ fn lines(e: &Engine, packs: &[Pack], id: &str, r: &victris_engine::replay::Repla
             for j in [i, o] {
                 out += &[1, 3, 5, 10].map(|n| format!("\t{}", lost(j, n))).join("");
             }
-            out += &format!("\t{}\n", walls[k..(k + 3).min(walls.len())].iter().map(|w| w[i]).sum::<i32>());
+            out += &format!("\t{}", walls[k..(k + 3).min(walls.len())].iter().map(|w| w[i]).sum::<i32>());
+            out += &format!("\t{}\t{}\n", caught(e, m, s, i), walls.get(k).map_or(0, |w| w[i]));
         }
     }
     out
@@ -127,8 +149,8 @@ fn opens(u: &Unseen, packs: &[Pack], s: &State, i: usize) -> Option<[Option<Open
 }
 
 fn moves(args: &[String]) {
-    let (tried, real) = (args[0] == "--tried", args[0] == "--real");
-    let e = &Engine::shipped("columns-21");
+    let (tried, real, why) = (args[0] == "--tried", args[0] == "--real", args[0] == "--why");
+    let e = &Engine::shipped(&std::env::var("MAP").unwrap_or("columns-21".into()));
     let facts = &Facts::of_feet(e);
     let w: Vec<f32> = std::fs::read(&args[1]).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     let t = &Tables::new(e, facts, w);
@@ -175,6 +197,21 @@ fn moves(args: &[String]) {
                             last = k;
                             let go = go_of(&r.ticks[k].turns[i]);
                             let (Some(all), Some(risk)) = (opens(u, packs, s, i), u.risk_hp()) else { return };
+                            if why {
+                                let (Some(o), mut s) = (all[go].as_ref(), *s) else { return };
+                                let known = u.their_power() > s.tick;
+                                e.step(&mut s, &r.ticks[k].turns);
+                                let gain = packs.iter().filter_map(|p| p.on(&s, 1 - i).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain);
+                                if gain >= 5.0 {
+                                    let f = &s.fighters[1 - i];
+                                    let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
+                                    let b = t.m.place(t.m.tile_at(f.pos));
+                                    let there = &u.next()[0][0].0[b * t.w..][..t.w];
+                                    let near = t.near(f.cd_move, f.cd_dash, f.state != victris_engine::FState::Idle);
+                                    rows.push((usize::MAX, format!("{id}-{i}\t{k}\t{since}\t{go}\t{}\t{gain:.1}\t{:.3}\t{:.3}\t{:.4}\t{:.4}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", sees as u8, o.seen, o.hidden, there.iter().sum::<f32>(), there[near], u.gun_ready(), f.cd_move, f.cd_dash, f.cd_attack[1], f.cd_attack[2], f.cd_attack[0], (f.power_until > s.tick) as u8, known as u8)));
+                                }
+                                return;
+                            }
                             if real {
                                 for g in 0..all.len() {
                                     let (Some(o), Some(risk)) = (all[g].as_ref(), risk[g]) else { continue };
@@ -196,7 +233,7 @@ fn moves(args: &[String]) {
                             rows.push((k, format!("{id}-{i}\t{k}\t{since}\t{go}\t{}\t{}\t{}", track as u8, list(&std::array::from_fn::<f32, 5, _>(|j| had[j] - mean[j])), list(&four(o)))));
                         });
                         for (k, row) in rows {
-                            if real {
+                            if real || why {
                                 out += &format!("{row}\n");
                                 continue;
                             }

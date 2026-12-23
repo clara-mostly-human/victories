@@ -4,7 +4,7 @@
 //!
 //!   hidroll LIST DIR --book A.json [--who NAME] [--iters 300] [--first-iters 800] [--every 40] [--turns 20] [--moves 3] [--from K] [--threads 3] > OUT
 //!
-//! LIST has a line for each game: id, our seat (--who NAME: both sides whose opponent's name begins so). For every K-th turn in which that side does
+//! --map: the map of the games (columns-21). LIST has a line for each game: id, our seat (--who NAME: both sides whose opponent's name begins so). For every K-th turn in which that side does
 //! not see the other: the search's first move, the one `victris_engine::unseen` and `seek` like best, and as many others by chance, all from the same
 //! position. A line for each: game and side, tick, turns since last seen, why it was tried (first, plan, any), the move; the search's hp of it (by 100 of its
 //! value) and its share of the lines; the hp of danger, of what is in the air, of its goal, of the next time in sight; whether the plan is to track; and our hp less
@@ -175,7 +175,7 @@ fn main() {
         let name = std::path::Path::new(&a[1]).file_stem().unwrap().to_string_lossy().to_string();
         (name, book(&a[1], opt("--iters", 300)))
     }).collect();
-    marshal::policy::ready(&books[0], &["columns-21".to_string()]);
+    marshal::policy::ready(&books[0], &[text("--map").unwrap_or("columns-21".into())]);
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
         let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
         sides.into_iter().map(move |i| (f[0].to_string(), i))

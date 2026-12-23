@@ -701,12 +701,12 @@ impl<'a> Unseen<'a> {
     }
 
     /// How likely their gun is ready after it.
-    pub(crate) fn loaded_next(&self) -> f32 {
+    pub fn gun_ready(&self) -> f32 {
         self.loads[0] + self.loads.get(1).copied().unwrap_or(0.0)
     }
 
     /// The tick to which their power-up lasts, as far as we know.
-    pub(crate) fn power_until(&self) -> i32 {
+    pub fn their_power(&self) -> i32 {
         self.power
     }
 

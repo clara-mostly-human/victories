@@ -10,8 +10,8 @@
 //!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
 //! - `unseen_near`: the moves with at least this share of the lines of the most searched one can be played in its place: the one that
 //!   saves the most hp, if by the search's own results it doesn't lose more than that (`unseen_worth` of the value for a hp, 0.01).
-//!   Of a hp the search says a move out of sight is better than another 0.33 comes in the next 20 ticks (0.19 to 0.46, 1,200 moves picked by
-//!   chance and played on, `bin/hidroll`). 0.033 for `unseen_worth` counts it so.
+//!   Of a hp the search says a move out of sight is better than another 0.21 comes in the next 20 ticks (0.14 to 0.28, 6,600 moves picked by
+//!   chance and played on, `bin/hidroll`). 0.05 for `unseen_worth` counts it so.
 //! - `unseen_seek`: with either, what a move gives up of going after the other or exploring, and of meeting it again with the dash ready
 //!   (`victris_engine::seek`), counts beside its risk, hp for hp times this.
 //! - `unseen_still`: with either, a file (`bin/hidworth --pack`) with what every position is worth from there on. Each move is then counted in full,
@@ -40,7 +40,10 @@ use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
 
 /// How fighters move out of sight, by map: the weights of `habits::Part::Dark`, from songbird's games (`bin/habits --hidden`).
-const ODDS: [(&str, &[u8]); 1] = [("columns-21", include_bytes!("../../engine/data/unseen-columns-21.f32"))];
+const ODDS: [(&str, &[u8]); 2] = [
+    ("columns-21", include_bytes!("../../engine/data/unseen-columns-21.f32")),
+    ("pillars-21", include_bytes!("../../engine/data/unseen-pillars-21.f32")),
+];
 
 fn slot(map: &str) -> Option<(&'static OnceLock<Tables<'static>>, &'static [u8])> {
     static ALL: [OnceLock<Tables<'static>>; ODDS.len()] = [const { OnceLock::new() }; ODDS.len()];
@@ -57,7 +60,7 @@ pub fn work_out(e: &Engine) -> Option<&'static Tables<'static>> {
     }))
 }
 
-/// What every position is worth from there on, by the file the playbook names. (One map so far.)
+/// What every position is worth from there on, by the file the playbook names. (Columns only.)
 static STILL: OnceLock<Worth> = OnceLock::new();
 
 /// The setups lists, by map as in `ODDS`.
@@ -76,7 +79,7 @@ pub fn settle(pb: &Playbook, e: &Engine) {
             std::fs::read(&file).map_err(|x| x.to_string()).and_then(|b| Pack::from_bytes(e, &b)).unwrap_or_else(|x| panic!("{file}: {x}"))
         }).into());
     }
-    let Some(t) = slot(&e.map.name).filter(|_| on(pb) && !pb.unseen_still.is_empty()).and_then(|s| s.0.get()) else { return };
+    let Some(t) = slot(&e.map.name).filter(|_| on(pb) && !pb.unseen_still.is_empty() && e.map.name == ODDS[0].0).and_then(|s| s.0.get()) else { return };
     STILL.get_or_init(|| std::fs::read(&pb.unseen_still).map_err(|x| x.to_string()).and_then(|b| Worth::unpacked(t.m, &b)).unwrap_or_else(|x| panic!("{}: {x}", pb.unseen_still)));
 }
 
@@ -124,7 +127,7 @@ impl Shots {
 /// the plan, less what our own best shot after it brings; and less the one that loses least.
 pub fn risks(t: &Tracker, pb: &Playbook, shots: Option<&Shots>) -> Option<[f32; GOS]> {
     let d = t.dark.as_ref().filter(|_| pb.unseen_price > 0.0 || pb.unseen_near > 0.0)?;
-    if let Some(worth) = STILL.get().filter(|_| !pb.unseen_still.is_empty()).and_then(|w| d.counted(w)) {
+    if let Some(worth) = STILL.get().filter(|_| !pb.unseen_still.is_empty() && t.engine.map.name == ODDS[0].0).and_then(|w| d.counted(w)) {
         let best = worth.iter().flatten().copied().fold(f32::MIN, f32::max);
         return Some(worth.map(|x| x.map_or(1000.0, |x| best - x)));
     }
@@ -174,7 +177,7 @@ const TAKES_HIDDEN: f32 = 0.45;
 /// So many hp less open are a reason for another move.
 const OPEN: f32 = 1.0;
 /// What a hp of the search is worth out of sight, and its value of a hp.
-const SEARCH: f32 = 0.33 * 100.0;
+const SEARCH: f32 = 0.21 * 100.0;
 
 /// What each of our moves leaves open to the other on average, in hp. None: we can't move, or no lists.
 pub fn opened(t: &Tracker, pb: &Playbook, s: &State) -> Option<[Option<f32>; GOS]> {
@@ -194,11 +197,17 @@ pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
 }
 
 /// The turn to play in place of `had`, out of the other's sight, if one leaves it `OPEN` hp less and is the better one with what the search says of
-/// both, their shots in the air and those it may fire from where we can't see it.
+/// both, their shots in the air and those it may fire from where we can't see it, the pads and the closing zone. A push of ours stays: what it is to
+/// bring only the search knows, and it goes where it leaves us open. (The first form took these for bad steps and held us back from the closing zone:
+/// 78-103-19 against the bot without it, with 4 pushes from out of sight landed against 27, and 3.4 hp more a game lost to the zone.)
 pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32)], had: &RawTurn) -> Option<usize> {
+    if matches!(had.attack, AttackIn::Named { attack, .. } if matches!(t.engine.rules.attacks[attack as usize].kind, AttackKind::Burst { .. })) {
+        return None;
+    }
     let open = opened(t, pb, s)?;
-    let (risk, air) = (t.dark.as_ref()?.risk_hp()?, in_the_air(t, s));
-    let sure: [Option<f32>; GOS] = std::array::from_fn(|g| Some(open[g]? + risk[g]? + air[g] as f32));
+    let dark = t.dark.as_ref()?;
+    let (risk, map, air) = (dark.risk_hp()?, dark.pads_and_zone()?, in_the_air(t, s));
+    let sure: [Option<f32>; GOS] = std::array::from_fn(|g| map[g].and_then(|[pads, zone]| Some(open[g]? + risk[g]? + air[g] as f32 + zone - pads)));
     less_open(turns, had, &open, &sure)
 }
 

@@ -2,7 +2,7 @@
 //!
 //!   hidbot LIST DIR --book A.json --book B.json [--iters 800] [--turns 5] [--every 10] [--games N] [--threads 3] > OUT
 //!
-//! LIST has a line for each game: id, our seat. From hidden turns of real games (every tenth of those in which our fighter does
+//! --map: the map of the games (columns-21). LIST has a line for each game: id, our seat. From hidden turns of real games (every tenth of those in which our fighter does
 //! not see songbird) the bot plays our side with each book, search and all, from the same board and what our side was told up to
 //! it. Songbird's turns are the recorded ones: it does not see us, so nothing we do changes them. That holds until either pair,
 //! the real one or the one played on, sees each other: from then on only shots fired before it count, for five more ticks.
@@ -20,7 +20,8 @@
 //!
 //! With --opens nothing is played on either: for such turns the move of the first book without its `unseen_open` and with it, both beside songbird's own turn.
 //! A line for each: game, tick, turns since last seen; for the one and then the other: the move, what it leaves open as said and as it was, the hp of danger
-//! and what it takes on the tick; and the search's hp of the other less that of the one.
+//! and what it takes on the tick; and the search's hp of the other less that of the one. Then for every move the search of the first looked at: the move, its
+//! share of the lines, the search's hp, what it leaves open as said and as it was, the hp of danger and what surely hits it in the air.
 
 use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
@@ -169,6 +170,7 @@ fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<S
     let bare = Playbook { unseen_open: String::new(), ..pb.clone() };
     let mut out = Vec::new();
     let mut results = Vec::new();
+    let mut all = String::new();
     for pb in [&bare, pb] {
         pv_forget();
         LAST_ROOT.with(|l| l.borrow_mut().take());
@@ -177,15 +179,30 @@ fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<S
         let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
         let g = go_of(&turn);
         let dark = n.t.dark.as_ref()?;
-        let said = marshal::dark::opened(&n.t, &Playbook { unseen_open: "on".into(), ..bare.clone() }, &root.root)?[g]?;
-        let (mut s, mut both) = (n.s, r.ticks[k].turns);
-        both[i] = turn;
-        r.engine.step(&mut s, &both);
+        let every = marshal::dark::opened(&n.t, &Playbook { unseen_open: "on".into(), ..bare.clone() }, &root.root)?;
+        let said = every[g]?;
+        let after = |turn: RawTurn| {
+            let (mut s, mut both) = (n.s, r.ticks[k].turns);
+            both[i] = turn;
+            r.engine.step(&mut s, &both);
+            s
+        };
+        let s = after(turn);
         let real = marshal::dark::open_on(&r.engine, &s, i)?;
+        if all.is_empty() {
+            let (risk, air) = (dark.risk_hp()?, marshal::dark::in_the_air(&n.t, &root.root));
+            let lines: f64 = root.acts[i].iter().map(|a| a.1 as f64).sum();
+            for g in 0..GOS {
+                let of = root.acts[i].iter().filter(|a| go_of(&a.0) == g);
+                let (Some(most), Some(said), Some(risk)) = (of.clone().max_by_key(|a| a.1), every[g], risk[g]) else { continue };
+                let real = marshal::dark::open_on(&r.engine, &after(most.0), i)?;
+                all += &format!("\t{g},{:.4},{:.3},{said:.3},{real:.3},{risk:.3},{}", of.map(|a| a.1 as f64).sum::<f64>() / lines, most.2 * 100.0, air[g]);
+            }
+        }
         results.push(root.acts[i].iter().filter(|a| go_of(&a.0) == g).max_by_key(|a| a.1).map_or(f64::NAN, |a| a.2 * 100.0));
         out.push(format!("{g}\t{said:.3}\t{real:.3}\t{:.3}\t{}", dark.risk_hp()?[g]?, n.s.fighters[i].hp - s.fighters[i].hp));
     }
-    Some(format!("{}\t{:.3}\n", out.join("\t"), results[1] - results[0]))
+    Some(format!("{}\t{:.3}{all}\n", out.join("\t"), results[1] - results[0]))
 }
 
 fn main() {
@@ -193,7 +210,8 @@ fn main() {
     let opt = |name: &str, or: usize| args.iter().position(|a| a == name).map_or(or, |i| args[i + 1].parse().unwrap());
     let (turns, every, games) = (opt("--turns", 5), opt("--every", 10), opt("--games", 10000));
     let books: Vec<(String, Playbook)> = args.windows(2).filter(|a| a[0] == "--book").map(|a| book(&a[1], opt("--iters", 800) as u64)).collect();
-    books.iter().for_each(|b| marshal::policy::ready(&b.1, &["columns-21".to_string()]));
+    let map = args.windows(2).find(|a| a[0] == "--map").map_or("columns-21".to_string(), |a| a[1].clone());
+    books.iter().for_each(|b| marshal::policy::ready(&b.1, &[map.clone()]));
     let who = args.iter().position(|a| a == "--who").map(|i| args[i + 1].clone());
     let opening = args.iter().any(|a| a == "--opens");
     let prices = args.iter().any(|a| a == "--price");

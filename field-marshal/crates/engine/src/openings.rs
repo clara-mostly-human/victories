@@ -27,9 +27,9 @@ impl Unseen<'_> {
         let then = |x: i32| (x - 1).max(0) as u8;
         let feet: Vec<[u8; 3]> = m.waits.iter().map(|w| [w.held as u8, w.step as u8, w.dash as u8]).collect();
         let arms = |f: [u8; 3], [gun, push, frost]: [u8; 3]| -> Waits { [f[0], f[1], f[2], gun, push, frost] };
-        let [our_power, their_power] = [self.mine.1, self.power_until()].map(|p| (p - self.tick - 1).max(0));
+        let [our_power, their_power] = [self.mine.1, self.their_power()].map(|p| (p - self.tick - 1).max(0));
         // (their gun: ready, or just fired)
-        let ready = self.loaded_next();
+        let ready = self.gun_ready();
         let there: Vec<(usize, usize, f32)> = self.after_next().chunks(t.w).enumerate().flat_map(|(b, r)| r.iter().enumerate().filter(|x| *x.1 > LEAST).map(move |(x, p)| (b, x, *p))).collect();
         let their: Vec<[(Waits, i32); 2]> = feet.iter().map(|f| [0, 4].map(|gun| (arms(*f, [gun, then(theirs[0]), then(theirs[1])]), their_power))).collect();
         Some(std::array::from_fn(|g| {

@@ -3,6 +3,7 @@
 //!
 //! --of: only the moves of bots whose name starts so (default: everybody's). Every K-th tick of a game with a choice.
 //! --hidden: only the moves made while neither saw the other; the weights are the ones of `Part::Dark`.
+//! --map: the map of the games (columns-21).
 //! --net: a network's own odds beside them. --from OUT: starts from the weights of another run, held to them by --hold.
 
 use std::path::Path;
@@ -22,7 +23,7 @@ fn main() {
     let number = |n: &str, or: usize| all(n).first().map_or(or, |v| v.parse().unwrap());
     let (every, most, of) = (number("--every", 7), number("--games", 1500), all("--of").first().cloned().unwrap_or_default());
     let hidden = args.iter().any(|a| a == "--hidden");
-    let e = Engine::shipped("columns-21");
+    let e = Engine::shipped(all("--map").first().map_or("columns-21", |m| m));
     let facts = Facts::of(&e);
     let nets: Vec<PvNet> = all("--net").iter().map(|p| PvNet::load(Path::new(p)).expect("a network")).collect();
     let mut files: Vec<_> = std::fs::read_dir(&args[0]).unwrap().map(|f| f.unwrap().path()).collect();
