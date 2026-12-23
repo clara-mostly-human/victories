@@ -220,15 +220,15 @@ pub fn list(e: &Engine, book: &Book, s: &State, x: usize) -> Vec<Line> {
             }
             let more = |at: &mut Option<(f32, u32)>, gain: f32| *at = Some(at.map_or((gain, 1), |v| (v.0.max(gain), v.1 + 1)));
             if let Some(t) = book.on(&n, x) {
-                table[i * theirs.len() + j] += t.gain;
-                more(&mut line.ours, t.gain);
+                table[i * theirs.len() + j] += t.entry.net;
+                more(&mut line.ours, t.entry.net);
             }
             if let Some(t) = book.on(&n, 1 - x) {
-                table[i * theirs.len() + j] -= t.gain;
-                more(&mut line.theirs, t.gain);
+                table[i * theirs.len() + j] -= t.entry.net;
+                more(&mut line.theirs, t.entry.net);
             }
         }
-        line.starts = now.filter(|t| t.turns.iter().any(|t| go_of(&t.1) == *a)).map(|t| t.gain);
+        line.starts = now.filter(|t| book.turns(t).iter().any(|t| go_of(&t.1) == *a)).map(|t| t.entry.net);
         out.push(line);
     }
     if table.iter().any(|v| *v != 0.0) {

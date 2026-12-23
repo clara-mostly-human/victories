@@ -8,12 +8,15 @@
 //! Columns: `COLUMNS`. `value` is the network's, -1 to 1, `gain` and `ogain` what the best setup that is on wins
 //! us and them, `caught` what the move played costs in wall pushes to come (`StayOut::price`) and `cleared`
 //! what the cheapest move would have; `gave` is what the move played gives up in setups (`searcher::setup_costs`)
-//! and `spread` the most a move does; all 0 without the two files. A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
+//! and `spread` the most a move does, `push_cost`, `shot_cost` and `air_cost` what the move played costs in the
+//! map's dangers (`costs`) more than the move that costs least there, `raw` and `oraw` the two setups' hp before
+//! what they spend is taken off, `plays` 1 where the move played is the setup's; all 0 without the two files. A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
+use victris_engine::costs::{Costs, Prices};
 use victris_engine::geom::chebyshev;
 use victris_engine::movemap::{wait_of, MoveMap, GOS};
 use victris_engine::observe::can_see;
@@ -27,8 +30,8 @@ use victris_engine::turn::AttackIn;
 use victris_engine::Engine;
 
 const COLUMNS: &str = "game seat tick me them hp ohp step dash gun push frost ostep odash ogun opush ofrost power opower dist out oout \
-shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread";
-const WIDTH: usize = 49;
+shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread push_cost shot_cost air_cost raw oraw plays";
+const WIDTH: usize = 55;
 
 fn main() {
     assert_eq!(COLUMNS.split_whitespace().count(), WIDTH);
@@ -45,6 +48,7 @@ fn main() {
         eprintln!("{} setups, {} lines not used {:?}", b.lines, refused.len(), refused.first());
         b
     });
+    let dangers = net.as_ref().and_then(|_| Prices::of(&e));
     let stay = net.as_ref().and_then(|_| StayOut::of(&e));
     let games: Vec<&str> = list.lines().collect();
     let mut names: HashMap<&str, usize> = HashMap::new();
@@ -112,11 +116,22 @@ fn main() {
                             continue;
                         }
                         let v0 = net.as_ref().map_or(0.0, |n| *value.get_or_insert_with(|| n.eval(e, s).v0)) * if x == 0 { 1.0 } else { -1.0 };
-                        let gain = |i: usize| book.as_ref().and_then(|b| b.on(s, i)).map_or(0.0, |t| t.gain);
+                        let on_now = [0, 1].map(|i| book.as_ref().and_then(|b| b.on(s, i)));
+                        let gain = |i: usize| on_now[i].map_or(0.0, |t| t.entry.net);
+                        let raw = |i: usize| on_now[i].map_or(0.0, |t| t.entry.gain);
+                        let played = &r.ticks[k].turns[x];
+                        let plays = book.as_ref().zip(on_now[x]).is_some_and(|(b, t)| {
+                            b.turns(&t).iter().any(|(_, t)| (t.mv, t.dash, t.attack) == (played.mv, played.dash, played.attack))
+                        });
                         let costs = book.as_ref().map_or([0.0; GOS], |b| setup_costs(e, b, s, x));
+                        let danger = dangers.map_or(Costs::default(), |p| p.costs(e, s, x));
                         let price = stay.map_or([0.0; GOS], |o| o.price(s, x));
                         let may = stay.and_then(|o| o.may(s, x)).unwrap_or(0);
                         let cheapest = (0..GOS).filter(|g| may >> g & 1 != 0).map(|g| price[g]).fold(f32::MAX, f32::min);
+                        let more = |c: &[f32; GOS]| {
+                            let least = (0..GOS).filter(|g| may >> g & 1 != 0).map(|g| c[g]).fold(f32::MAX, f32::min);
+                            if may == 0 { 0.0 } else { c[go_of(&r.ticks[k].turns[x])] - least }
+                        };
                         let lead = |k: usize| (states[k.min(n)].fighters[x].hp - states[k.min(n)].fighters[o].hp) as f32;
                         let out = |f: &victris_engine::state::Fighter| if f.state == FState::Idle { 0 } else { f.state_end - s.tick + 1 };
                         let power = |f: &victris_engine::state::Fighter| if f.power_until == NO_BUFF { 0 } else { (f.power_until - s.tick).max(0) };
@@ -137,6 +152,7 @@ fn main() {
                             1.0, by_step as u8 as f32, by_dash as u8 as f32, slams[k][o] as u8 as f32, turn(o).0, turn(o).1,
                             v0, gain(x), gain(o), price[turn(x).0 as usize], if may == 0 { 0.0 } else { cheapest },
                             costs[turn(x).0 as usize], costs.iter().copied().fold(0.0, f32::max),
+                            more(&danger.push), more(&danger.shot), more(&danger.air), raw(x), raw(o), plays as u8 as f32,
                         ];
                         if on {
                             a.extend(row);
