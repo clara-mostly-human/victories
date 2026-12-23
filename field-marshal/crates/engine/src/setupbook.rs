@@ -116,7 +116,7 @@ impl Book {
     }
 
     /// The setup that wins fighter `x` most here, if one is on.
-    pub fn on(&self, s: &State, x: usize) -> Option<On> {
+    pub fn on(&self, s: &State, x: usize) -> Option<On<'_>> {
         let (at, to) = (s.fighters[x].pos, s.fighters[1 - x].pos);
         let mut waiting = None;
         let mut best: Option<On> = None;
