@@ -104,7 +104,7 @@ fn main() {
             for (s, v) in sum.iter_mut().zip([lines as f64, q.did.core as f64, waves, if kept { had as f64 } else { 0.0 }, 0.0, (is.waves - if kept { was.waves } else { 0 }) as f64, (is.capped - if kept { was.capped } else { 0 }) as f64, q.did.times as f64, q.did.took * 1e3, over]) { *s += v / ticks as f64; }
             if check {
                 assert!(q.waves.quiet());
-                if let Err(why) = q.waves.adds_up() {
+                if let Err(why) = q.agree() {
                     println!("{map}, move {t}: {why}");
                     wrong += 1;
                 }
