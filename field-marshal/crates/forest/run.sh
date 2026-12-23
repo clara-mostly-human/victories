@@ -2,7 +2,9 @@
 # Lesson games on this Mac's GPU, for hours, beside other work.
 #   ./run.sh          starts, or says that it runs already; returns at once
 #   ./run.sh status   what it does now, games made and waiting to be sent
-#   ./run.sh stop     ends: the games under way are given up, all others are packed
+#   ./run.sh pause    leaves the GPU and the cores to others, within a second; nothing is lost, its memory stays taken
+#   ./run.sh go       goes on after a pause
+#   ./run.sh stop     ends and gives the memory back: the games under way are given up, all that are over are packed
 #   ./run.sh build    builds (once, and after a new package)
 # in/   put here: a newer network as pillars-21-n0211.json (or .json.gz); a setting as pillars-21-NAME (pillars-21-habit.txt). It is taken within seconds.
 # out/  fetch from here and delete: gpu-pillars-21-TIME.txz, the games as `take.sh` on the training's side wants them. A name with .part is not finished.
@@ -70,14 +72,18 @@ main() {
                 rm -f run/game; continue
             fi
             # (a program that was killed leaves its copies of the store and the networks)
-            rm -rf "$H/run/tmp"; mkdir -p "$H/run/tmp"
-            TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "${WORKER:-90}" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> run/game.log & p=$!
+            rm -rf "$H/run/tmp" run/stopgame; mkdir -p "$H/run/tmp"
+            OWNPLAY_STOP=$H/run/stopgame TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "${WORKER:-90}" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> run/game.log & p=$!
             echo $p > run/game; say "the program runs, process $p"
         fi
         if [ $(( $(date +%s) - last )) -ge "$every" ]; then pack; last=$(date +%s); fi
         sleep 5
     done
-    [ -n "$p" ] && kill "$p" 2>/dev/null; sleep 1; pack all; rm -f run/game run/stop; say stopped
+    if [ -n "$p" ]; then
+        kill -CONT "$p" 2>/dev/null; echo now > run/stopgame
+        for i in $(seq 40); do kill -0 "$p" 2>/dev/null || break; sleep 1; done; kill "$p" 2>/dev/null
+    fi
+    pack all; rm -f run/game run/stop run/stopgame; say stopped
 }
 case ${1:-start} in
 main) main ;;
@@ -91,11 +97,13 @@ start)
     [ -s root/store/solved.store ] || { echo "root/store/solved.store is missing: the games would lack the solved positions"; exit 1; }
     rm -f run/stop; awake=$(command -v caffeinate); nohup ${awake:+$awake -i} /bin/bash "$H/run.sh" main > run/err 2>&1 < /dev/null &
     sleep 2; alive main && echo "started" || { echo "did not start:"; cat run/err; } ;;
-stop) touch run/stop; for i in $(seq 60); do alive main || break; sleep 1; done; tail -3 run/log ;;
+pause) alive game && kill -STOP "$(cat run/game)" && say "paused" && echo paused ;;
+go) alive game && kill -CONT "$(cat run/game)" && say "goes on" && echo "goes on" ;;
+stop) touch run/stop; for i in $(seq 90); do alive main || break; sleep 1; done; tail -3 run/log ;;
 status)
     alive main && echo "runs" || echo "does NOT run"
     tail -5 run/log; grep "^forest" run/game.log 2>/dev/null | tail -1
     awk -v t="$(date +%s)" '{n += $2; if ($1 > t - 3600) h += $2} END {print n + 0, "games packed so far,", h + 0, "of them in the last hour"}' run/packed 2>/dev/null
     echo "in out/: $(ls out | grep -c 'txz$') files, $(du -sh out | cut -f1)"; ls "$R/nets" | tail -1 ;;
-*) sed -n 2,9p "$0" ;;
+*) sed -n 2,11p "$0" ;;
 esac

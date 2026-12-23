@@ -1147,6 +1147,18 @@ fn main() {
         }
     };
     std::thread::scope(|sc| {
+        // `now` in the file that ends the run: at once, without the games under way; those that are over are written
+        if let Some(stop) = &stop {
+            let (flush, done, here) = (&flush, &done, &here);
+            sc.spawn(move || while !done.load(Relaxed) {
+                if std::fs::read_to_string(stop).is_ok_and(|t| t.trim() == "now") {
+                    flush(true);
+                    let _ = std::fs::remove_dir_all(here);
+                    std::process::exit(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            });
+        }
         // a newer store, and the list of misses, every five minutes
         let keep = solved.as_ref().filter(|_| games.is_none()).map(|b| {
             let (engine, root, mark, fetch, done) = (&engine, &root, &mark, &fetch, &done);

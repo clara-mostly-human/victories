@@ -18,6 +18,8 @@ fn net_of(map: &str) -> PvNet {
     n.one_ages();
     n
 }
+/// For looking, not for the check: `LINES` a search and `MOST` of a tree at a time, as in the training games (6400 and 8).
+fn number(name: &str, or: usize) -> usize { std::env::var(name).map_or(or, |v| v.parse().unwrap()) }
 /// The settings of the training games.
 fn config(map: &str) -> PvConfig {
     let wide = map != "arena-21";
@@ -38,11 +40,14 @@ fn apart(a: &Root, b: &Root) -> f32 {
 
 fn as_one_by_one(map: &str) {
     let (e, net) = (Engine::shipped(map), Arc::new(net_of(map)));
-    let cfg = config(map);
-    let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most: 1, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
+    let (cfg, lines, most) = (config(map), number("LINES", 900) as u32, number("MOST", 1));
+    let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
     let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) };
     let mind = f.mind(&net).unwrap();
     let (mut same, mut all, mut worst, mut sum, mut kept, mut yard) = (0, 0, 0f32, 0f32, 0, 0f32);
+    // first choices that are the same as `pvsearch`'s own: in the forest, and by the yardstick; and what part of the lines the first choice has in each
+    let (mut first, mut tops) = ([0; 2], [0f32; 3]);
+    let mut had = true;
     let mut rng = Rng::new(3);
     let mut near = net.widened();
     near.w.iter_mut().for_each(|w| *w *= 1.0 + (rng.unit() as f32 - 0.5) / 1024.0);
@@ -58,22 +63,30 @@ fn as_one_by_one(map: &str) {
                 let now = |kept: Option<Tree>, how: usize| {
                     on_ground(if how == 1 { Some(mind.ground(g as usize)) } else { None });
                     let mut a = Search::new(&e, if how == 2 { &near } else { &net }, cfg);
-                    a.ahead = 900;
+                    a.ahead = lines;
                     let moved = kept.is_some_and(|t| { a.start_from(t); a.advance_to(&last, &s) });
-                    a.iterate(&s, 900);
+                    a.iterate(&s, lines);
                     on_ground(None);
                     (moved, a.root(), a.value(), a.visits(), a.into_tree())
                 };
                 let [a, b, c] = [0, 1, 2].map(|how| now(trees[how].take(), how));
-                assert!(a.0 == b.0 && a.0 == (t % 10 == 1), "{map} game {g} tick {t}: only one tree went on");
+                // (the turn played may be a lead shot that only one of them has)
+                if most > 1 && a.0 != b.0 { println!("{map} game {g} tick {t}: only one tree went on, {} had the turns played", if had { "both" } else { "not both" }); }
+                assert!(most > 1 || a.0 == b.0 && a.0 == (t % 10 == 1), "{map} game {g} tick {t}: only one tree went on");
                 kept += a.0 as u32;
                 let (d, y) = (apart(&a.1, &b.1), apart(&a.1, &c.1));
                 (all, same) = (all + 1, same + (d == 0.0) as u32);
                 (worst, sum, yard) = (worst.max(d), sum + d, yard + y);
                 if std::env::var("SAY").is_ok() { println!("{map} game {g} tick {t}: lines {} {}, value {:.4} {:.4}, apart {d:.4}, yardstick {y:.4}", a.3, b.3, a.2, b.2); }
-                assert!((a.2 - b.2).abs() < 0.05, "{map} game {g} tick {t}: value {} v {}", a.2, b.2);
+                assert!(most > 1 || (a.2 - b.2).abs() < 0.05, "{map} game {g} tick {t}: value {} v {}", a.2, b.2);
+                let top = |r: &Root, x: usize| *r[x].iter().max_by_key(|a| a.1).unwrap();
+                for x in 0..2 {
+                    for (i, r) in [&b.1, &c.1].into_iter().enumerate() { first[i] += (top(r, x).0 == top(&a.1, x).0) as u32; }
+                    for (i, r) in [&a.1, &b.1, &c.1].into_iter().enumerate() { tops[i] += top(r, x).1 as f32 / r[x].iter().map(|a| a.1).sum::<u32>() as f32; }
+                }
                 last = s;
                 let pair = [0, 1].map(|x| a.1[x].iter().max_by_key(|a| a.1).unwrap().0);
+                had = (0..2).all(|x| b.1[x].iter().any(|a| a.0 == pair[x] && a.1 > 0));
                 if t % 10 == 0 { trees = [Some(a.4), Some(b.4), Some(c.4)]; }
                 e.step(&mut s, &pair);
                 continue;
@@ -84,6 +97,8 @@ fn as_one_by_one(map: &str) {
     }
     f.close();
     println!("{map}: {all} searches, {same} the very same, apart by {:.4} of their lines in the middle, {worst:.4} at worst; the yardstick {:.4}; {kept} went on from a kept tree; {:?} bytes", sum / all as f32, yard / all as f32, f.used());
+    println!("{map}: same first choice in {:?} of {} (the yardstick last); its part of the lines {:.3}, in the forest {:.3}, by the yardstick {:.3}", first, 2 * all, tops[0] / 2.0 / all as f32, tops[1] / 2.0 / all as f32, tops[2] / 2.0 / all as f32);
+    if most > 1 { return; }
     assert!(kept > 5 && sum < 1.5 * yard + 0.01 * all as f32);
     assert_eq!(f.used()[0], 0, "some of the store was never given back");
 }
