@@ -81,11 +81,19 @@ kernel void ends_give(device WvHead& h [[buffer(26)]], device const WvState* sta
     bounds[n] = v;
     ests[n] = float2(0.5f * (v.x + v.y));
     for (int z = 0; z < 2; z++) {
-        device Chance* on = fl_side(fields, h, n, z);
+        device uchar* on = fl_last(fields, h, n, z);
         device const uchar* from = (device const uchar*)(rest + (ulong)tid * (2 * FT / 4)) + z * FT;
         // (nothing it does matters: it stays)
-        const bool idle = (on[FLAGS] & 1) != 0;
-        for (int t = 0; t < FW * FW; t++) on[t] = idle ? (t == FW * FW / 2 ? ONCE : 0) : (Chance)(from[t] * 257);
+        const bool idle = (on[LFLAGS] & 1) != 0;
+        int far = 0;
+        for (int t = 0; t < FW * FW; t++) {
+            const int2 v = int2(t % FW - FW / 2, t / FW - FW / 2), off = abs(v);
+            const int is = idle ? (all(v == 0) ? 170 : 0) : from[t];
+            if (max(off.x, off.y) <= LW / 2) on[(v.y + LW / 2) * LW + v.x + LW / 2] = is;
+            else if (is != 0) atomic_fetch_or_explicit(&h.full, 16384, memory_order_relaxed);    // (it is said that this cannot be)
+            if (is != 0) far = max(far, max(off.x, off.y));
+        }
+        on[LFAR] = far;
     }
 }
 #endif

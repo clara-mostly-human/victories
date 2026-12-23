@@ -655,6 +655,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let beside: usize = std::env::var("WAVE_BESIDE").map_or(200, |v| v.parse().unwrap());
     let engines: Vec<&'static Engine> = all.iter().map(|g| g.e).collect();
     // (lists that were made while the last waves ran, and who waits for them)
+    let mut sound = vec![[-1000.0f32, 1000.0]; all.len()];
     let mut held: (Vec<ToMake>, Vec<Option<(Vec<u32>, usize)>>, Vec<victris_gpu::wave::Lack>) = Default::default();
     loop {
         // Lists that are missing.
@@ -707,9 +708,16 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         went.told = gpu.wave_told();
         went.last = gpu.ends;
         if went.told.full != 0 {
+            // (what was known when all still had room holds)
             (went.lists, went.turns) = (gpu.wave_held().0, gpu.wave_held().1 as u32);
-            return Err(format!("no room: {went:?}"));
+            eprintln!("no room after {} waves, what was known before stays: {:?}", went.told.waves, went.told);
+            hints.known.clear();
+            hints.of = 0;
+            went.waves = went.told.waves;
+            went.secs = t0.elapsed().as_secs_f64();
+            return Ok((sound, went));
         }
+        sound = (0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect();
         if !first {
             let (idle, done) = gpu.wave_idle();
             if done || went.told.waves >= most || idle >= 5 && lacks.is_empty() && new_lacks.is_empty() && back.is_empty() && !more {

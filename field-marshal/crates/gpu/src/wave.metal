@@ -161,7 +161,7 @@ struct WvHead {
     uint now_groups[3];
     atomic_uint cused;      // cells given out
     uint tmax;              // cells that can be played in a wave
-    uint fs;                // numbers of a side's chances (`fl_side`) at a position with two ticks to go or more
+    uint lasts_at;          // where the chances of last ticks begin in `fields` (`fl_last`)
     uint tries;             // turns put into a guess at once beside those the mixes ask for
     atomic_uint xgiven;     // room for shots looked at by themselves (`extras`): given out, and in all
     uint xmax;
@@ -181,6 +181,8 @@ struct WvHead {
     uint played, waves, sum[17][3];
     uint lifts[3];          // groups of `wave_lift`
     uint opens[3];          // and of `wave_open`
+    atomic_uint heap;       // room for chances of plans (`fl_room`): given out, and in all
+    uint heap_max;
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;
