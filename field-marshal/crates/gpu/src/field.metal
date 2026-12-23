@@ -4,7 +4,7 @@
 // WvHead.tell: shots that get cells of their own in a wave, at most, where they lead to positions with more than one tick to go
 #define RATE (1u << 31)   // (in `WvJob.first`: these shots are rated for the side that has them)
 struct WvJob {
-    uint place, first;        // the place in `act` times 2, and the side; which 32 shots (in `wave_plan`: the tick, and which 32 tiles; `bites`: how far off tiles are looked at, `near`: how far off it can be)
+    uint place, first;        // the place in `act` times 2, and the side; which 32 shots (in `wave_plan`: how far off tiles are looked at by tick, 4 bits each; `bites`, `near`: how far off it can be, 8 bits each; `bodies`: one tick, 0: all; `none`: one more than the 32 tiles, 0: all)
     float least, likely;
     uint bites, near, bodies, none;
 };
@@ -129,8 +129,28 @@ inline void fl_first(thread const Ctx& c, thread const WLook& l, device Chance* 
         }
     }
 }
-// A side's floor has got better (`wave_worth`): the chances of the plan behind it, from the mix over its guessed turns. A group for each
-// tick and 32 tiles, a thread a tile.
+// The turns a mix is made of: how likely, where their cells begin, and which of the guessed turns they are.
+struct WvSup {
+    float p[WG], all;
+    uint strip[WG];
+    uchar who[WG];
+    int n;
+};
+inline void wv_sup(thread WvSup& u, device const float* mix, device const uint* of, device const WvStrip* strips, uint lane) {
+    const float mine = mix[lane];
+    const uint at = mine != 0 ? strips[of[lane]].at : 0;
+    u.all = simd_sum(mine);
+    u.n = 0;
+    for (uint m = simd_or(mine != 0 ? 1u << lane : 0u); m != 0; m &= m - 1) {
+        const ushort i = ctz(m);
+        u.p[u.n] = simd_shuffle(mine, i);
+        u.strip[u.n] = simd_shuffle(at, i);
+        u.who[u.n++] = i;
+    }
+}
+// A side's floor has got better (`wave_worth`): the chances of the plan behind it, from the mix over its guessed turns. A group for a
+// plan, a lane every 32nd tile. In its job: how far from where it stands the tiles go that count, by tick (4 bits each), and how far off
+// it can be (8 bits each).
 kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device const WvNode* nodes [[buffer(6)]], device const WvJob* jobs [[buffer(8)]],
                       device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]], device const uint* act [[buffer(17)]],
                       device const float* mixes [[buffer(19)]], device const WvStrip* strips [[buffer(11)]], device const WvAims* aims [[buffer(27)]], device Chance* fields [[buffer(28)]],
@@ -138,76 +158,83 @@ kernel void wave_plan(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
     threadgroup ushort rest[WX];           // the shots whose plans the floor rests on
     threadgroup short next[WX], head[32];  // and those by body
     if (tid >= h.plans[0] || tid >= h.jmax) return;
-    const uint at = jobs[tid].place, place = at / 2, z = at & 1, id = act[place], k = jobs[tid].first >> 8, part = jobs[tid].first & 255;
+    const WvJob job = jobs[tid];
+    const uint at = job.place, place = at / 2, z = at & 1, id = act[place];
     device const WvNode& q = nodes[id];
     const int pic = states[id].pic;
-    float p[WG], whole = 0;
-    uint strip[WG];
-    for (int i = 0; i < WG; i++) {
-        p[i] = mixes[place * 2 * WG + z * WG + i];
-        whole += p[i];
-        strip[i] = p[i] == 0 ? 0 : strips[q.strip[z][i]].at;
-    }
+    WvSup u;
+    wv_sup(u, mixes + place * 2 * WG + z * WG, &q.strip[z][0], strips, lane);
     const uint few = q.few[1 - z], n = aims[at].n;
     device const uint* list = turns + q.list[1 - z];
     device const uint* ex = extras + q.xat[1 - z];
-    uint many = 0;
-    if (k > 1) {
-        for (uint j = 0; j < n; j += 32) {
-            const uint c = j + lane;
-            const uint is = c < n && (ex[c] & XREST) != 0 ? 1 : 0;
-            const uint to = many + simd_prefix_exclusive_sum(is);
-            if (is) rest[to] = c;
-            many += simd_sum(is);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0) {
-            for (int j = 0; j < 32; j++) head[j] = -1;
-            for (int j = (int)many - 1; j >= 0; j--) {
-                const uint body = list[ex[rest[j]] & XSHOT] & 31;
-                next[j] = head[body];
-                head[body] = j;
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+    int many = 0;
+    head[lane] = -1;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < n; j += 32) {
+        const uint c = j + lane;
+        const uint is = c < n && (ex[c] & XREST) != 0 ? 1 : 0;
+        const uint to = many + simd_prefix_exclusive_sum(is);
+        if (is) rest[to] = c;
+        many += simd_sum(is);
     }
-    device Chance* to = fl_side(fields, h, id, z) + (k - 1) * FT;
-    // (only tiles where it can be, or could before)
-    const int box = jobs[tid].bites, wide = 2 * box + 1;
-    if (lane == 0 && part == 0) to[FFAR] = jobs[tid].near;
-    const uint t = part * 32 + lane;
-    // (there is always a lane left for the one that counts the dashes: no odd square is a multiple of 32)
-    if (t > (uint)(wide * wide)) return;
-    const bool dash = t == (uint)(wide * wide);
-    int2 v = dash ? int2(0) : int2((int)t % wide - box, (int)t / wide - box);
-    device Chance& out = to[dash ? FDASH : fl_tile(v)];
-    v = turned_back(pic, v.x, v.y);
-    float most = 0;
-    for (uint j = 0; j < few; j++) {
-        // (after a shot of a body: any plan there is for the shots of that body, for each guessed turn another maybe)
-        const int first = k > 1 && ((list[j] >> 5) & 7) == 4 ? head[list[j] & 31] : -1;
-        float w = 0;
-        for (int i = 0; i < WG; i++) {
-            if (p[i] == 0) continue;
-            const WvCell o = cells[strip[i] + j];
-            const int2 come = wv_come(o.where, z);
-            if (k == 1) {
-                const bool off = (o.where >> (20 + z)) & 1;
-                if (dash) w += off ? p[i] * ONCE : 0;
-                else w += all(come == v) && !off ? p[i] * ((o.where >> (23 - z)) & 1 ? TWICE : ONCE) : 0;
-                continue;
-            }
-            int c = dash ? wv_dashes(o, z, k - 1, r - 1, fields, h) : wv_chance(o, z, k - 1, r - 1, v - come, fields, h);
-            for (int x = first; x >= 0 && c < TWICE; x = next[x]) {
-                const WvCell a = cells[strip[i] + few + rest[x]];
-                if (a.child != NONE && a.child >= LATER) continue;
-                c = max(c, dash ? wv_dashes(a, z, k - 1, r - 1, fields, h) : wv_chance(a, z, k - 1, r - 1, v - wv_come(a.where, z), fields, h));
-            }
-            w += p[i] * c;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        for (int j = many - 1; j >= 0; j--) {
+            const uint body = list[ex[rest[j]] & XSHOT] & 31;
+            next[j] = head[body];
+            head[body] = j;
         }
-        most = max(most, w);
     }
-    out = (Chance)min(ceil(most / whole + 0.3f), (float)TWICE);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float by = 1.0f / u.all;
+    device Chance* to = fl_side(fields, h, id, z);
+    for (int k = 1; k <= (int)r; k++, to += FT) {
+        // (a job for one tick, and for one piece of it)
+        if (job.bodies != 0 && k != (int)job.bodies) continue;
+        // (only tiles where it can be, or could before; the last of them stands for the dashes: no odd square is a multiple of 32)
+        const int box = (job.first >> (4 * k - 4)) & 15, wide = 2 * box + 1, tiles = wide * wide;
+        if (lane == 0) to[FFAR] = ((k <= 4 ? job.bites : job.near) >> (8 * ((k - 1) & 3))) & 255;
+        const int begin = job.none == 0 ? (int)lane : 32 * (int)(job.none - 1) + (int)lane;
+        const int mine = job.none == 0 ? (tiles - (int)lane + 32) / 32 : begin <= tiles ? 1 : 0;    // (this lane's: `lane`, `lane` + 32 and so on up to `tiles`)
+        int2 v[8];
+        float most[8];
+        for (int y = 0; y < mine; y++) {
+            const int t = begin + 32 * y;
+            v[y] = turned_back(pic, t % wide - box, t / wide - box);
+            most[y] = 0;
+        }
+        const int last = begin + 32 * (mine - 1) == tiles ? mine - 1 : -1;    // (the one for the dashes)
+        for (uint j = 0; j < few; j++) {
+            // (after a shot of a body: any plan there is for the shots of that body, for each guessed turn another maybe)
+            const int first = k > 1 && ((list[j] >> 5) & 7) == 4 ? head[list[j] & 31] : -1;
+            float w[8];
+            for (int y = 0; y < mine; y++) w[y] = 0;
+            for (int i = 0; i < u.n; i++) {
+                const WvCell o = cells[u.strip[i] + j];
+                const int2 come = wv_come(o.where, z);
+                if (k == 1) {
+                    const bool off = (o.where >> (20 + z)) & 1;
+                    const float is = u.p[i] * ((o.where >> (23 - z)) & 1 ? TWICE : ONCE);
+                    for (int y = 0; y < mine; y++) w[y] += y == last ? (off ? u.p[i] * ONCE : 0) : all(come == v[y]) && !off ? is : 0;
+                    continue;
+                }
+                int c[8];
+                for (int y = 0; y < mine; y++) c[y] = y == last ? wv_dashes(o, z, k - 1, r - 1, fields, h) : wv_chance(o, z, k - 1, r - 1, v[y] - come, fields, h);
+                for (int x = first; x >= 0; x = next[x]) {
+                    const WvCell a = cells[u.strip[i] + few + rest[x]];
+                    if (a.child != NONE && a.child >= LATER) continue;
+                    const int2 there = wv_come(a.where, z);
+                    for (int y = 0; y < mine; y++) c[y] = max(c[y], y == last ? wv_dashes(a, z, k - 1, r - 1, fields, h) : wv_chance(a, z, k - 1, r - 1, v[y] - there, fields, h));
+                }
+                for (int y = 0; y < mine; y++) w[y] += u.p[i] * c[y];
+            }
+            for (int y = 0; y < mine; y++) most[y] = max(most[y], w[y]);
+        }
+        for (int y = 0; y < mine; y++) {
+            const int t = begin + 32 * y;
+            to[y == last ? FDASH : fl_tile(int2(t % wide - box, t / wide - box))] = (Chance)min(ceil(most[y] * by + 0.3f), (float)TWICE);
+        }
+    }
 }
 
 // What a cell is worth to side `z`: for sure, what it can hope for, and likely (`wv_likely`). `goal`: what the sides hope for where nobody
@@ -233,7 +260,7 @@ inline float3 fl_worth(WvCell o, int z, device const float2* bounds, device cons
 // list); `wave_tell` has the position's result from what the groups found.
 kernel void wave_zero(device WvHead& h [[buffer(26)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
-    h.jobs[0] = h.plans[0] = 0;
+    h.jobs[0] = h.plans[0] = h.lifts[0] = 0;
     h.jobs[1] = h.jobs[2] = h.plans[1] = h.plans[2] = 1;
 }
 kernel void wave_row(constant GWin* wins [[buffer(21)]], constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device const WvState* states [[buffer(4)]],
@@ -298,6 +325,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     threadgroup ushort mates[WK];   // the shots with cells of their own, of the bodies here
     threadgroup Way ways[WK];
     threadgroup short own[32];
+    threadgroup uchar body_of[WK], col_of[32];   // whose they are; where the gun used without a shot is among the other's turns, by body (0: nowhere, else one more)
     if (tid >= h.jobs[0] || tid >= h.jmax || jobs[tid].place == 0xFFFFFFFF) return;
     const uint at = jobs[tid].place, place = at / 2, z = at & 1;
     device const WvNode& q = nodes[act[place]];
@@ -316,34 +344,40 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     // the shots with cells of their own: this one maybe (then against some of the guessed turns), and those of the same bodies
     const uint bodies_here = simd_or(is_one ? 1u << body : 0u);
     own[lane] = -1;
+    col_of[lane] = 0;
     simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = lane; k < few; k += 32) {
+        if (((list[k] >> 5) & 7) == 4) col_of[list[k] & 31] = k + 1;
+    }
     int nm = 0;
     for (int k = lane; k - (int)lane < nx; k += 32) {
-        uint take = 0;
+        uint take = 0, its = 0;
         if (k < nx) {
             const uint o = atomic_load_explicit(ex + k, memory_order_relaxed) & XSHOT;
             if (o - few >= part * 32 && o - few < part * 32 + 32) own[(o - few) & 31] = k;
-            take = (bodies_here >> (list[o] & 31)) & 1;
+            its = list[o] & 31;
+            take = (bodies_here >> its) & 1;
         }
         const int to = nm + simd_prefix_exclusive_sum(take);
-        if (take && to < WK) mates[to] = k;
+        if (take && to < WK) {
+            mates[to] = k;
+            body_of[to] = its;
+        }
         nm = min(nm + (int)simd_sum(take), WK);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const int self = is_one ? own[lane] : -1;
-    float p[WG], sum = 0;
-    uint strip[WG], left = 0;
-    for (int i = 0; i < WG; i++) {
-        p[i] = mixes[rate ? (h.lmax + place) * 2 * WG + (1 - z) * WG + i : place * 2 * WG + z * WG + i];
-        sum += p[i];
-        strip[i] = p[i] == 0 ? 0 : strips[q.strip[z][i]].at;
-        left |= p[i] == 0 ? 0 : 1u << i;
-    }
+    WvSup u_;
+    wv_sup(u_, mixes + (rate ? (h.lmax + place) * 2 * WG + (1 - z) * WG : place * 2 * WG + z * WG), &q.strip[z][0], strips, lane);
+    thread const float* p = u_.p;
+    thread const uint* strip = u_.strip;
+    const int n = u_.n;
+    const float sum = u_.all;
+    uint left = n >= 32 ? 0xFFFFFFFF : (1u << n) - 1;
     device const WvF& you = s.f[z == 0 ? 1 - x : x];
     const int plain = hit_damage(c.R->atk_damage[gun], c.R->armor), bounces = c.R->atk_bounces[gun];
     const int2 here = int2(s.f[z == 0 ? x : 1 - x].px, s.f[z == 0 ? x : 1 - x].py), there_at = int2(you.px, you.py);
-    uint col = is_one ? few : 0;
-    while (col > 0 && list[col - 1] != (body | 4 << 5)) col--;
+    uint col = is_one ? col_of[body] : 0;
     const bool fine_col = col > 0;
     col = fine_col ? col - 1 : 0;
     // (of the shots of others here: the column of their body)
@@ -351,22 +385,17 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     for (int k = 0; k < WK / 32; k++) {
         mate_col[k] = 0;
         if (k * 32 + (int)lane >= nm) continue;
-        const uint b = list[atomic_load_explicit(ex + mates[k * 32 + lane], memory_order_relaxed) & XSHOT] & 31;
-        uint m = few;
-        while (m > 0 && list[m - 1] != (b | 4 << 5)) m--;
-        mate_col[k] = m > 0 ? m - 1 : 0;
+        mate_col[k] = max((int)col_of[body_of[k * 32 + lane]] - 1, 0);
     }
     // What there is to spare: a plan that takes no more is good enough, and the first such one is taken, so that few serve all.
     float spare = 0;
-    for (int i = 0; i < WG && fine_col; i++) {
-        if (p[i] != 0) spare += p[i] * fl_worth(cells[strip[i] + col], z, bounds, ests, float2(q.a, q.b), rate).y;
-    }
+    for (int i = 0; i < n && fine_col; i++) spare += p[i] * fl_worth(cells[strip[i] + col], z, bounds, ests, float2(q.a, q.b), rate).y;
     spare = max(spare / sum - goal, 0.0f);
     // `v`: what it comes to for sure, and likely: when all is proven that seems to be so
     float3 v = 0;
     short by[WG];
     bool there = true, plain_one = false;
-    for (int i = 0; i < WG; i++) by[i] = -1;
+    for (int i = 0; i < n; i++) by[i] = -1;
     while (left != 0) {
         // Those guessed turns after which the shots are fired from the same tiles: their ways are the same.
         const int one = ctz(left);
@@ -411,7 +440,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
                 WvCell a = o;
                 const int e = k < 0 ? -1 : mates[k];
                 if (e >= 0) {
-                    if (e == self || (list[atomic_load_explicit(ex + e, memory_order_relaxed) & XSHOT] & 31) != body) continue;
+                    if (body_of[k] != body || e == self) continue;
                     a = cells[strip[i] + few + e];
                     if (a.gain != o.gain || (a.child != NONE && a.child >= LATER)) continue;
                 }
@@ -469,7 +498,7 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     }
     // (what is after this tick is known to within its own part of what may be open)
     const bool sure = v.x >= goal - wv_eps(h, r - 1), fine = v.y >= goal;
-    for (int i = 0; i < WG && fine_col; i++) {
+    for (int i = 0; i < n && fine_col; i++) {
         if (by[i] >= 0) atomic_fetch_or_explicit(ex + by[i], XREST | (fine ? XUSED : 0) | (fine && !sure ? XFULL : 0), memory_order_relaxed);
     }
     if (!fine && self >= 0) atomic_fetch_or_explicit(ex + self, XUSED | (there ? 0 : XNEED), memory_order_relaxed);
@@ -489,6 +518,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                       device const WvStrip* strips [[buffer(11)]], device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
                       device const uint* act [[buffer(17)]], device const float* mixes [[buffer(19)]], device WvAims* aims [[buffer(27)]],
                       device Chance* fields [[buffer(28)]], device atomic_uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uchar col_of[32];
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid;
     device WvNode& q = nodes[act[place]];
@@ -502,6 +532,13 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
         if (from_job + n_jobs > h.jmax) return;
         float least = INFINITY, bad = INFINITY, likely = INFINITY;
         uint worst = 0, bites = 0, near = 0, bodies = 0;
+        // (where the gun used without a shot is among the other's turns, by body)
+        col_of[lane] = 0;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < few; k += 32) {
+            const uint t = turns[q.list[1 - z] + k];
+            if (((t >> 5) & 7) == 4) col_of[t & 31] = k + 1;
+        }
         const int nx = q.nx[1 - z];
         device atomic_uint* ex = extras + q.xat[1 - z];
         uint bite[WB];        // (this lane's shots that need cells of their own, by the round they come up in)
@@ -523,7 +560,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                 worst = few + 32 * k + lane;
             }
         }
-        simdgroup_barrier(mem_flags::mem_device);
+        simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         for (int k = lane; k < nx; k += 32) {
             const uint v = atomic_load_explicit(ex + k, memory_order_relaxed);
             if (v & XUSED) atomic_store_explicit(ex + k, (v & ~(255u << XWAVE)) | (q.now & 255) << XWAVE, memory_order_relaxed);
@@ -551,8 +588,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
             if (bad >= goal) continue;
             device const uint* list = turns + q.list[1 - z];
             if (((list[t] ^ list[worst]) & 31) != 0) continue;
-            uint col = few;
-            while (col > 0 && list[col - 1] != ((list[t] & 31) | 4 << 5)) col--;
+            const uint col = col_of[list[t] & 31];
             const WvCell o = cells[strips[q.strip[z][first]].at + col - 1];
             device const WvF& you = s.f[z == 0 ? 1 - x : x];
             const int2 there = int2(you.px, you.py), from = there + wv_come(o.where, 1 - z), before = there + wv_come(o.moved, 1 - z);

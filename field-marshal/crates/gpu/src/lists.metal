@@ -187,6 +187,9 @@ inline void wv_hint(thread Ctx& c, thread const Win& W, uint id, int d, device c
     est = clamp(est, bounds[id].x, bounds[id].y);
     asks[id].aim = est;
     ests[id] = float2(est);
+    device WvNode* nodes = &q - id;
+    if (q.base != NONE) nodes[q.base].news = h.turn;
+    if (q.kin != NONE) nodes[q.kin].kin_news = h.turn;
     if (v == NONE) return;
     device const WvHint& o = hints[v];
     if (o.n[0] == 0 || o.n[1] == 0) return;

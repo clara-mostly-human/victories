@@ -92,10 +92,23 @@ struct WvNode {
     // (of one without what is in the air: in how many passes some with it had to be worked on, and how many there are)
     uint calls, many;
     float first;           // (and its floor then)
+    // When (`WvHead.turn`) something new was last known of this one or of one that has it as its base, and when this one last took what is
+    // known without the shots; the same for kin: of any on the list this one is the head of, and when this one last looked through its list.
+    uint news, took, kin_news, kin_took;
+    uint told;             // when what is known without the shots last told much of this one
+    uint spare[3];
     // The mix behind each side's floor (their ceiling): which turns, and how likely of 65535 (0: none; the likeliest eight if there are more).
     ushort best[2][WKEPT], odds[2][WKEPT];
 };
-static_assert(sizeof(WvNode) == 160 + 22 * WG + 8 * WKEPT, "WvNode");
+static_assert(sizeof(WvNode) == 192 + 22 * WG + 8 * WKEPT, "WvNode");
+// Something new is known of position `id`: for those with shots in the air that rest on the same one, and for its kin.
+inline void wv_news(device const WvNode* nodes, uint id, uint turn) {
+    device WvNode* to = (device WvNode*)nodes;
+    const uint base = nodes[id].base, kin = nodes[id].kin;
+    to[id].news = turn;
+    if (base != 0xFFFFFFFF) to[base].news = turn;
+    if (kin != 0xFFFFFFFF) to[kin].kin_news = turn;
+}
 struct WvAsk {
     atomic_int a, b;       // times 65536
     atomic_uint wave;
@@ -166,6 +179,8 @@ struct WvHead {
     atomic_uint hints_n, hinted;
     // the last wave in which a cell was played, waves in which something was asked, and by ticks to go: positions worked on, cells, new ones
     uint played, waves, sum[17][3];
+    uint lifts[3];          // groups of `wave_lift`
+    uint opens[3];          // and of `wave_open`
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;
@@ -416,6 +431,10 @@ kernel void wave_clear(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
     if (gid != 0) return;
     h.turn += 1;
     h.stamp[r - 1] = h.turn;
+    h.lifts[0] = 0;
+    h.lifts[1] = h.lifts[2] = 1;
+    h.opens[0] = 0;
+    h.opens[1] = h.opens[2] = 1;
     device WvLayer& l = h.l[r];
     l.part = l.all_miss = l.all_born = 0;
     device WvCount* c[5] = {&h.l[r - 1].asked, &l.act, &l.cells, &l.miss, &l.born};
@@ -458,9 +477,8 @@ kernel void wave_part(constant uint& r [[buffer(25)]], device WvHead& h [[buffer
 
 // ---- layer r: which of those asked for need work, and the cells that are missing there
 kernel void wave_begin(constant uint& r [[buffer(25)]], device const WvState* states [[buffer(4)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]],
-                       device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device WvStrip* strips [[buffer(11)]],
-                       device WvCell* cells [[buffer(12)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
-                       device const float2* ests [[buffer(18)]], device WvTodo* todo [[buffer(20)]], device const uint* turns [[buffer(13)]], device uint* extras [[buffer(29)]], uint tid [[thread_position_in_grid]]) {
+                       device const float2* bounds [[buffer(7)]], device WvAsk* asks [[buffer(8)]], device const uint* asked [[buffer(16)]], device uint* act [[buffer(17)]],
+                       device const float2* ests [[buffer(18)]], uint tid [[thread_position_in_grid]]) {
     device WvLayer& l = h.l[r];
     if (tid >= wv_n(l.asked, h.lmax)) return;
     uint id = asked[r * h.lmax + tid];
@@ -524,77 +542,124 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device const WvState* st
     // (what is proven but for the last bit needs no more work)
     const bool up = v.y <= a + 2 * eps ? true : v.x >= b - 2 * eps ? false : !untried(e.x) && e.x >= b - eps ? true : !untried(e.y) && e.y <= a + eps ? false : 2 * aim >= a + b;
     q.made = 1 | (ours == theirs ? (ours ? (up ? 2 : 4) : 6) : ours ? 2 : 4);
+    const uint i = wv_add(l.act, 1), at = l.act_from + i;
+    if (at >= h.lmax) return;
+    act[at] = id;
+    atomic_fetch_add_explicit((device atomic_uint*)&h.opens[0], 1, memory_order_relaxed);
+}
+// Its strips and the cells to be played, a group for a position: a fresh turn against all that aims no shot; and those of the mix against
+// the shots that need it.
+kernel void wave_open(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device WvNode* nodes [[buffer(6)]], device WvStrip* strips [[buffer(11)]],
+                      device WvCell* cells [[buffer(12)]], device const uint* act [[buffer(17)]], device WvTodo* todo [[buffer(20)]], device const uint* turns [[buffer(13)]],
+                      device uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uchar cols[32];
+    device WvLayer& l = h.l[r];
+    if (tid >= h.opens[0]) return;
+    const uint id = act[l.act_from + tid];
+    device WvNode& q = nodes[id];
+    const uint made = q.made;
     for (int z = 0; z < 2; z++) {
-        if (!((q.made >> (1 + z)) & 1)) continue;
-        // A fresh turn against all that aims no shot; and those of the mix against the shots that need it.
-        const int y = 1 - z;
-        const uint few = q.few[y], nx = q.nx[y], done = q.xdone[y], cap = q.xcap[y], f = q.fresh[z];
-        const bool grows = cap != q.ccap[z];
+        if (!((made >> (1 + z)) & 1)) continue;
+        const int y = 1 - z, guess = q.n[z];
+        const uint few = q.few[y], nx = q.nx[y], done = q.xdone[y], cap = q.xcap[y], f = simd_broadcast_first(q.fresh[z]);
+        const bool grows = simd_any(cap != q.ccap[z]);
         device const uint* list = turns + q.list[y];
         device uint* ex = extras + q.xat[y];
-        uint n = popcount(f) * few, news = 0;
-        for (int i = 0; i < q.n[z]; i++) {
-            const uint own = q.strip[z][i];
-            news += own == NONE;
-            if (q.mix[z][i] == 0) continue;
+        uint own[WG], news = 0, needs[WX / 32 + 1], used = 0;
+        for (int i = 0; i < guess; i++) {
+            own[i] = simd_broadcast_first(q.strip[z][i]);
+            news += own[i] == NONE;
+            used |= q.mix[z][i] != 0 ? 1u << i : 0;
+        }
+        bool any_need = false;
+        for (uint k = lane; k < nx; k += 32) {
+            needs[k / 32] = ex[k] & XNEED;
+            any_need = any_need || needs[k / 32] != 0;
+        }
+        any_need = simd_any(any_need);
+        // (which of those it needs are not there)
+        uint n = 0;
+        for (uint m = any_need ? used : 0; m != 0; m &= m - 1) {
+            const int i = ctz(m);
             const bool fresh = (f >> i) & 1;
-            for (uint k = 0; k < nx; k++) {
-                if (ex[k] & XNEED) n += fresh || k >= done || cells[strips[own].at + few + k].child == LATER;
+            const uint from = fresh ? 0 : strips[own[i]].at + few;
+            for (uint k = lane; k < nx; k += 32) {
+                if (needs[k / 32] != 0) n += fresh || k >= done || cells[from + k].child == LATER ? 1 : 0;
             }
         }
-        const uint blocks = grows ? (uint)q.n[z] : news, size = few + cap;
-        uint s = news == 0 ? 0 : atomic_fetch_add_explicit(&h.strips, news, memory_order_relaxed), to = l.from + (n == 0 ? 0 : wv_add(l.cells, n));
-        uint at = blocks == 0 ? 0 : atomic_fetch_add_explicit(&h.cused, blocks * size, memory_order_relaxed);
-        if (s + news > h.smax || at + blocks * size > h.cmax || to + n > h.tmax) {
-            atomic_fetch_or_explicit(&h.full, s + news > h.smax ? 1 : 2, memory_order_relaxed);
-            return;
+        n = popcount(f) * few + simd_sum(n);
+        const uint blocks = grows ? (uint)guess : news, size = few + cap;
+        uint3 got = 0;
+        bool full = false;
+        if (lane == 0) {
+            got.x = news == 0 ? 0 : atomic_fetch_add_explicit(&h.strips, news, memory_order_relaxed);
+            got.y = l.from + (n == 0 ? 0 : wv_add(l.cells, n));
+            got.z = blocks == 0 ? 0 : atomic_fetch_add_explicit(&h.cused, blocks * size, memory_order_relaxed);
+            full = got.x + news > h.smax || got.z + blocks * size > h.cmax || got.y + n > h.tmax;
+            if (full) atomic_fetch_or_explicit(&h.full, got.x + news > h.smax ? 1 : 2, memory_order_relaxed);
         }
+        if (simd_any(full)) return;
+        got = simd_broadcast_first(got);
+        uint s = got.x, to = got.y, at = got.z;
         // (what stands for a shot: its body with the gun used)
-        uchar cols[32];
-        for (int k = 0; k < 32; k++) cols[k] = 0;
-        for (uint k = 0; k < few; k++) {
+        cols[lane] = 0;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < few; k += 32) {
             if (((list[k] >> 5) & 7) == 4) cols[list[k] & 31] = k;
         }
-        for (int i = 0; i < q.n[z]; i++) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < guess; i++) {
             const bool fresh = (f >> i) & 1;
-            uint own = q.strip[z][i];
-            if (own == NONE || grows) {
-                if (own == NONE) {
-                    own = q.strip[z][i] = s++;
+            uint first;
+            if (own[i] == NONE || grows) {
+                if (own[i] == NONE) {
+                    own[i] = s++;
+                    if (lane == 0) q.strip[z][i] = own[i];
                 } else if (!fresh) {
-                    const uint was = strips[own].at;
-                    for (uint k = 0; k < few + done; k++) cells[at + k] = cells[was + k];
+                    const uint was = simd_broadcast_first(strips[own[i]].at);
+                    for (uint k = lane; k < few + done; k += 32) cells[at + k] = cells[was + k];
                 }
-                strips[own].at = at;
+                if (lane == 0) strips[own[i]].at = at;
+                first = at;
                 at += size;
+            } else {
+                first = simd_broadcast_first(strips[own[i]].at);
             }
-            const uint first = strips[own].at;
+            simdgroup_barrier(mem_flags::mem_device);
             if (fresh) {
-                strips[own] = WvStrip{id, (uint)q.on[z][i] | (uint)z << 31, first, 0};
-                for (uint k = 0; k < few; k++) {
+                if (lane == 0) strips[own[i]] = WvStrip{id, (uint)q.on[z][i] | (uint)z << 31, first, 0};
+                for (uint k = lane; k < few; k += 32) {
                     cells[first + k] = WvCell{BAD, 0, (ushort)k, 0, 0};
-                    todo[to++] = WvTodo{first + k, own};
+                    todo[to + k] = WvTodo{first + k, own[i]};
                 }
+                to += few;
             }
-            for (uint k = fresh ? 0 : done; k < nx; k++) {
+            const uint begin = fresh ? 0 : done;
+            for (uint k = begin + lane; k < nx; k += 32) {
                 const uint shot = ex[k] & XSHOT;
                 cells[first + few + k] = WvCell{LATER, 0, (ushort)shot, few + k - cols[list[shot] & 31], 0};
             }
-            if (q.mix[z][i] == 0) continue;
-            for (uint k = 0; k < nx; k++) {
-                const uint c = first + few + k;
-                if ((ex[k] & XNEED) == 0 || cells[c].child != LATER) continue;
-                cells[c] = WvCell{BAD, 0, (ushort)(ex[k] & XSHOT), 0, 0};
-                todo[to++] = WvTodo{c, own};
+            if (!any_need || !((used >> i) & 1)) continue;
+            simdgroup_barrier(mem_flags::mem_device);
+            for (uint m = 0; m < nx; m += 32) {
+                const uint k = m + lane, c = first + few + k;
+                const uint is = k < nx && needs[k / 32] != 0 && cells[c].child == LATER ? 1 : 0;
+                const uint put = to + simd_prefix_exclusive_sum(is);
+                if (is) {
+                    cells[c] = WvCell{BAD, 0, (ushort)(ex[k] & XSHOT), 0, 0};
+                    todo[put] = WvTodo{c, own[i]};
+                }
+                to += simd_sum(is);
             }
         }
-        for (uint k = 0; k < nx; k++) ex[k] &= ~XNEED;
-        q.fresh[z] = 0;
-        q.xdone[y] = nx;
-        q.ccap[z] = cap;
+        for (uint k = lane; k < nx && any_need; k += 32) ex[k] &= ~XNEED;
+        if (lane == 0) {
+            q.fresh[z] = 0;
+            q.xdone[y] = nx;
+            q.ccap[z] = cap;
+        }
+        simdgroup_barrier(mem_flags::mem_device);
     }
-    uint at = l.act_from + wv_add(l.act, 1);
-    if (at < h.lmax) act[at] = id;
 }
 
 // Can fighter `i` hit with power on the tick `t` from here (1: the next one)? `dash`: the ticks until it can dash, `push`: until the

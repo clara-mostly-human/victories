@@ -593,6 +593,34 @@ fn list_of(turns: &(dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn> + Sync), e
     Some((plain.into_iter().chain(shots).collect(), few))
 }
 
+/// A list to be made: whose, a position, the seat, ticks to go and the key.
+type ToMake = (usize, State, usize, u32, u64);
+fn make_lists(turns: &(dyn Fn(usize, &State, usize, u32) -> Vec<RawTurn> + Sync), engines: &[&'static Engine], l: &[ToMake], threads: usize) -> Vec<Option<(Vec<u32>, usize)>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(8, Ordering::Relaxed);
+            if at >= l.len() {
+                return done;
+            }
+            for (n, (i, s, seat, r, _)) in l.iter().enumerate().skip(at).take(8) {
+                done.push((n, list_of(turns, engines[*i], *i, s, *seat, *r)));
+            }
+        }
+    };
+    let mut made: Vec<(usize, Option<(Vec<u32>, usize)>)> = if l.len() < 24 || threads < 2 {
+        work()
+    } else {
+        std::thread::scope(|on| {
+            let l: Vec<_> = (0..threads).map(|_| on.spawn(work)).collect();
+            l.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        })
+    };
+    made.sort_unstable_by_key(|m| m.0);
+    made.into_iter().map(|m| m.1).collect()
+}
+
 /// The same with whole waves on the GPU (`lists.metal`): the CPU makes the lists of turns that are not there yet, and works out the few last
 /// ticks the GPU can not.
 #[allow(clippy::too_many_arguments)]
@@ -623,14 +651,18 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let l = gpu.wave_first();
     went.run(gpu, &l)?;
     let (mut first, mut n) = (true, 1);
+    // (WAVE_BESIDE: so many lists or more are made while the GPU goes on)
+    let beside: usize = std::env::var("WAVE_BESIDE").map_or(200, |v| v.parse().unwrap());
+    let engines: Vec<&'static Engine> = all.iter().map(|g| g.e).collect();
+    // (lists that were made while the last waves ran, and who waits for them)
+    let mut held: (Vec<ToMake>, Vec<Option<(Vec<u32>, usize)>>, Vec<victris_gpu::wave::Lack>) = Default::default();
     loop {
         // Lists that are missing.
         let t = Instant::now();
-        let lacks = gpu.wave_lacks();
-        // (each once: whose, the position, the seat, ticks to go and the key)
-        let mut to_make: Vec<(usize, State, usize, u32, u64)> = Vec::new();
-        let mut met = std::collections::HashSet::new();
-        for k in &lacks {
+        let mut new_lacks = gpu.wave_lacks();
+        let mut to_make: Vec<ToMake> = Vec::new();
+        let mut met: std::collections::HashSet<u64> = held.0.iter().map(|m| m.4).collect();
+        for k in &new_lacks {
             let s = gpu.wave_state(k.node);
             let i = of_world[&(s.world, s.x)];
             for z in (0..2).filter(|z| k.side >> z & 1 == 1) {
@@ -639,33 +671,19 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
                 }
             }
         }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let turns = by.turns;
-        let engines: Vec<&'static Engine> = all.iter().map(|g| g.e).collect();
-        let work = || {
-            let mut done = Vec::new();
-            loop {
-                let at = next.fetch_add(8, Ordering::Relaxed);
-                if at >= to_make.len() {
-                    return done;
-                }
-                for (n, (i, s, seat, r, _)) in to_make.iter().enumerate().skip(at).take(8) {
-                    done.push((n, list_of(turns, engines[*i], *i, s, *seat, *r)));
-                }
-            }
+        // Many are made while the next waves run, and those that wait for them go on after: the GPU has other positions meanwhile.
+        let later = !first && to_make.len() >= beside;
+        let lists = if later { Vec::new() } else { make_lists(by.turns, &engines, &to_make, threads) };
+        let (made, lists, lacks) = if later { (std::mem::take(&mut held.0), std::mem::take(&mut held.1), std::mem::take(&mut held.2)) } else {
+            let mut h = std::mem::take(&mut held);
+            h.0.extend(to_make.drain(..));
+            h.1.extend(lists);
+            h.2.extend(new_lacks.drain(..));
+            h
         };
-        let mut made: Vec<(usize, Option<(Vec<u32>, usize)>)> = if to_make.len() < 24 || threads < 2 {
-            work()
-        } else {
-            std::thread::scope(|on| {
-                let l: Vec<_> = (0..threads).map(|_| on.spawn(work)).collect();
-                l.into_iter().flat_map(|t| t.join().unwrap()).collect()
-            })
-        };
-        made.sort_unstable_by_key(|m| m.0);
-        for (n, l) in made {
+        for (m, l) in made.iter().zip(lists) {
             let (l, few) = l.ok_or("a turn without a number")?;
-            if !gpu.wave_new_list(to_make[n].4, &l, few, room.turns) {
+            if !gpu.wave_new_list(m.4, &l, few, room.turns) {
                 return Err(format!("no room for the lists: {:?}", gpu.wave_held()));
             }
             went.made += 1;
@@ -694,26 +712,41 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         }
         if !first {
             let (idle, done) = gpu.wave_idle();
-            if done || went.told.waves >= most || idle >= 5 && lacks.is_empty() && back.is_empty() && !more {
+            if done || went.told.waves >= most || idle >= 5 && lacks.is_empty() && new_lacks.is_empty() && back.is_empty() && !more {
                 break;
             }
         }
         first = false;
-        n = if lacks.len() > 32 { 1 } else { (2 * n).min(at_once) };
+        n = if lacks.len() + new_lacks.len() > 32 { 1 } else { (2 * n).min(at_once) };
         gpu.wave_ends_ready(false);
         let l = gpu.wave_whole(arrived, n.min(most - went.told.waves), rounds);
         let ms = went.gpu_ms;
-        went.run(gpu, &l)?;
+        if later {
+            gpu.wave_start(&l)?;
+            let t = Instant::now();
+            let lists = make_lists(by.turns, &engines, &to_make, threads);
+            went.ms[4] += t.elapsed().as_secs_f64() * 1e3;
+            held = (to_make, lists, new_lacks);
+            let t = Instant::now();
+            went.gpu_ms += gpu.wave_wait()?;
+            went.ms[1] += t.elapsed().as_secs_f64() * 1e3;
+            went.ms[2] += 1.0;
+        } else {
+            went.run(gpu, &l)?;
+        }
         // (a commit is to stay far below what Metal lets run)
         if went.gpu_ms - ms > 400.0 {
             n = 1;
         }
         if std::env::var("WAVE_SHOW").is_ok() {
-            eprintln!("waves {}: {:?} {:.1} ms, {} waited for lists, {} last ticks for the CPU, {:?}", gpu.wave_told().waves, gpu.wave_bounds(0), went.gpu_ms - ms, lacks.len(), back.len(), gpu.wave_sums().0.iter().rev().filter(|s| s[0] > 0).collect::<Vec<_>>());
+            eprintln!("waves {}: {:?} {:.1} ms, {} waited for lists, {} last ticks for the CPU, {:?}", gpu.wave_told().waves, gpu.wave_bounds(0), went.gpu_ms - ms, lacks.len() + held.2.len(), back.len(), gpu.wave_sums().0.iter().rev().filter(|s| s[0] > 0).collect::<Vec<_>>());
         }
     }
     let (sums, waves, hinted) = gpu.wave_sums();
     went.waves = waves;
+    if std::env::var("WAVE_COUNT").is_ok() {
+        eprintln!("{}", gpu.wave_count());
+    }
     went.hinted = hinted as u64;
     for (r, s) in sums.iter().enumerate() {
         (went.worked[r], went.cells[r], went.nodes[r]) = (s[0] as u64, s[1] as u64, s[2] as u64);

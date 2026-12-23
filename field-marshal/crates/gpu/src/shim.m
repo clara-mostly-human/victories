@@ -552,7 +552,7 @@ static int by_clock(void* p, int slot, const uint32_t* what, int runs) {
         }
     }
     static int batches = 0;
-    if (++batches % 200 == 0) {
+    if (++batches % 20 == 0) {
         fprintf(stderr, "PROF %d", batches);
         for (int k = 0; k < NKERNELS; k++) if (prof_runs[k]) fprintf(stderr, " %d:%.1f:%llu", k, prof_ms[k], prof_runs[k]);
         fprintf(stderr, "\n");

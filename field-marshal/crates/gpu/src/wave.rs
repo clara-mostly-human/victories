@@ -334,6 +334,8 @@ struct Head {
     played: u32,
     waves: u32,
     sum: [[u32; 3]; 17],
+    lifts: [u32; 3],
+    opens: [u32; 3],
 }
 /// A list of turns the GPU can look up: by `Lack::key`.
 #[repr(C)]
@@ -394,10 +396,11 @@ struct Node {
     calls: u32,
     many: u32,
     first: f32,
+    news: [u32; 8],
     best: [[u16; BEST]; 2],
     odds: [[u16; BEST]; 2],
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 160 + 22 * GUESS + 8 * BEST);
+const _: () = assert!(std::mem::size_of::<Node>() == 192 + 22 * GUESS + 8 * BEST);
 impl Default for Node {
     fn default() -> Node {
         // (all of it numbers)
@@ -637,7 +640,7 @@ impl LastGpu {
     pub fn wave_begin(&self, r: u32) -> Vec<u32> {
         let mut l = self.wave_places(r);
         // (a `Layer`'s counts: asked, act, cells, miss, born; the groups are the second word of each)
-        l.extend([kernel("wave_clear%"), 1, kernel("wave_veil%"), as_told(112 * r + 4), kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_part%"), 1]);
+        l.extend([kernel("wave_clear%"), 1, kernel("wave_look%"), as_told(112 * r + 4), kernel("wave_lift%"), as_told(std::mem::offset_of!(Head, lifts) as u32), kernel("wave_veil%"), as_told(112 * r + 4), kernel("wave_begin%"), as_told(112 * r + 4), kernel("wave_open%"), as_told(std::mem::offset_of!(Head, opens) as u32), kernel("wave_part%"), 1]);
         l
     }
     /// A part of the layer's cells (`wave_left`), and what the next one is.
@@ -677,12 +680,19 @@ impl LastGpu {
         let each = as_told(112 * r + 96);
         let told = |at: usize| as_told(at as u32);
         l.extend([kernel("wave_zero%"), 1, kernel("wave_row%"), each, kernel("wave_shots%"), told(std::mem::offset_of!(Head, jobs)), kernel("wave_tell%"), each, kernel("wave_worth%"), each]);
-        l.extend([kernel("wave_plan%"), told(std::mem::offset_of!(Head, plans)), kernel("wave_lift%"), as_told(112 * r + 4)]);
+        l.extend([kernel("wave_plan%"), told(std::mem::offset_of!(Head, plans)), kernel("wave_look%"), as_told(112 * r + 4), kernel("wave_lift%"), told(std::mem::offset_of!(Head, lifts))]);
         l
     }
     /// Has the GPU run these, and waits: its time in ms.
     pub fn wave_run(&mut self, l: &[u32]) -> Result<f64, String> {
         self.commit(0, l)?;
+        self.wait(0)
+    }
+    /// The same in two parts.
+    pub fn wave_start(&mut self, l: &[u32]) -> Result<(), String> {
+        self.commit(0, l)
+    }
+    pub fn wave_wait(&mut self) -> Result<f64, String> {
         self.wait(0)
     }
     pub fn wave_told(&self) -> Told {
@@ -1025,6 +1035,35 @@ impl LastGpu {
         let h = &self.buf_of::<Head>(0, HEAD, 1)[0];
         let at = (2 * i as usize + z) * h.fs as usize;
         at..at + r as usize * TILES
+    }
+    /// What is in use, by ticks to go: positions, worked on, resting on one without shots, with kin; sides whose chances are but for one tile
+    /// all nought; tiles that are not, in all; and in all cells and shots with cells of their own.
+    pub fn wave_count(&self) -> String {
+        let h = &self.buf_of::<Head>(0, HEAD, 1)[0];
+        let nodes = self.buf_of::<Node>(0, V_NODES, h.nodes as usize);
+        let states = self.buf_of::<WvState>(0, V_STATES, h.nodes as usize);
+        let fields = self.buf_of::<u16>(0, V_FIELDS, 2 * h.nodes as usize * h.fs as usize);
+        let _ = states;
+        let mut l = [[0u64; 8]; 17];
+        for (i, n) in nodes.iter().enumerate() {
+            let one = |z: usize| &fields[(2 * i + z) * h.fs as usize..(2 * i + z + 1) * h.fs as usize];
+            let r = if n.nt[0] == 0 { 0 } else { (1..=h.fs as usize / TILES).rev().find(|k| [0, 1].iter().any(|z| one(*z)[(k - 1) * TILES..k * TILES - 3].iter().any(|v| *v != 0))).unwrap_or(0) };
+            let c = &mut l[r];
+            c[0] += 1;
+            c[1] += (n.made != 0) as u64;
+            c[2] += (n.base != u32::MAX) as u64;
+            c[3] += (n.kin != u32::MAX) as u64;
+            for z in 0..2 {
+                let f = one(z);
+                let tiles = |k: usize| f[k * TILES..(k + 1) * TILES - 3].iter().filter(|v| **v != 0).count();
+                let all: usize = (0..r).map(tiles).sum();
+                c[4] += (all <= r) as u64;
+                c[5] += all as u64;
+                c[6] += (n.made == 0) as u64 * all as u64;
+                c[7] += (0..r).filter(|k| f[k * TILES + 225] > 3).count() as u64;
+            }
+        }
+        format!("cells {} strips {} extras {} fs {} by ticks [positions, worked on, on one without shots, kin, sides standing still, tiles, of those never worked on, ticks farther than 3]: {:?}", h.cused, h.strips, h.xgiven, h.fs, l.iter().enumerate().filter(|c| c.1[0] > 0).collect::<Vec<_>>())
     }
     /// Where what is known of a position can come from, to look at.
     pub fn wave_about(&self, i: u32) -> String {
