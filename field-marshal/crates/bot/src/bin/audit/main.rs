@@ -35,6 +35,10 @@
 //!   audit ready --list FILES.txt --r 3
 //!       waits made longer or shorter at random: is more ready never worse, and do the turns found
 //!       where a fighter is less ready hold as much where it is more ready
+//!   audit held --list FILES.txt --ats FILE --r 7 --store solved.store [--proof 5]
+//!       what the store a bot plays from has for these positions, a line each
+//!   audit insides --list FILES.txt --at GAME:TICK --r 5 [--least 2]
+//!       every position the solve comes by with its worth, as `grow3 --situations` reads them
 //!   audit bounds --list FILES.txt --r 2 --threads 1
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
@@ -542,6 +546,9 @@ fn main() {
     let win = num("--win", 0.0) as i32;
     plain::WIN.store(win, Relaxed);
     solver::audit_win(win);
+    // held: the store looked into, and up to how many ticks its turns are played out
+    let held = opt("--store").map(|p| solver::audit_open(&p));
+    let proof = num("--proof", 0.0) as u32;
     let pick = opt("--pick");
     let far = num("--far", 50.0) as i32;
     let each = num("--each", 1.0) as usize;
@@ -684,7 +691,14 @@ fn main() {
                     q.at += " (made up: no shots)";
                 }
                 if let Some(f) = opt("--state") {
-                    read_state(&std::fs::read_to_string(f).unwrap(), &mut q.s);
+                    let text = std::fs::read_to_string(f).unwrap();
+                    if text.starts_with('{') {
+                        // (a line for `grow3 --situations`)
+                        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+                        q.s = marshal::situation::from_json(e, &v["state"]).expect("not a position of this map");
+                    } else {
+                        read_state(&text, &mut q.s);
+                    }
                     q.at = "from a file (made up)".into();
                 }
                 let first = firsts.entry(e as *const Engine as usize).or_default();
@@ -1045,6 +1059,51 @@ fn main() {
                             } else {
                                 count(&format!("{r} ticks: its turns there hold as much here"), 1);
                             }
+                        }
+                    }
+                    "held" => {
+                        // what the store a bot plays from says of this position, a line for each depth and
+                        // fighter; up to --proof ticks its turns are played against every reply
+                        let st = held.as_ref().expect("--store FILE");
+                        for d in 1..=r {
+                            for seat in 0..2 {
+                                let Some((v, mix)) = solver::audit_look(&desk, st, &q.s, seat, d) else { continue };
+                                count(&format!("{d} ticks: in the store"), 1);
+                                println!("{}", serde_json::json!({ "at": q.at, "map": e.map.name, "d": d, "x": seat, "worth": v, "turns": mix.len(), "shots": q.s.n_projectiles }));
+                                if d > proof {
+                                    continue;
+                                }
+                                let sum: f64 = mix.iter().map(|m| m.1 as f64).sum();
+                                let (t, sign, mut worst) = (std::time::Instant::now(), if seat == 0 { 1.0 } else { -1.0 }, (f64::INFINITY, RawTurn::IDLE));
+                                for o in p.turns(&q.s, 1 - seat, d) {
+                                    if t.elapsed().as_secs_f64() > budget {
+                                        worst.0 = f64::NAN;
+                                        break;
+                                    }
+                                    let got: f64 = mix.iter().map(|(m, k)| {
+                                        let st = if seat == 0 { p.step(&q.s, *m, o) } else { p.step(&q.s, o, *m) };
+                                        *k as f64 / sum * (sign * (lead(&st) - lead(&q.s)) as f64 + if st.result.is_some() || d == 1 { 0.0 } else { solver::audit_value(&desk, &shelves, &st, seat, d - 1).0 })
+                                    }).sum();
+                                    if got < worst.0 {
+                                        worst = (got, o);
+                                    }
+                                }
+                                if worst.0.is_nan() || mix.is_empty() {
+                                    count(&format!("{d} ticks: too many replies"), 1);
+                                } else if worst.0 < v - 0.05 {
+                                    count(&format!("{d} ticks: ITS TURNS GIVE LESS"), 1);
+                                    println!("DIFF held turns r{d} {} {}: worth {v:.4} to fighter {}, its turns hold {:.4} against {}\n  {}", q.at, e.map.name, seat + 1, worst.0, show(e, &worst.1), describe(e, &q.s));
+                                } else {
+                                    count(&format!("{d} ticks: its turns hold the worth against every reply"), 1);
+                                }
+                            }
+                        }
+                    }
+                    "insides" => {
+                        // every position a solve comes by with its worth, as `grow3 --situations` reads them:
+                        // for two builds that differ on one position, to find the smallest they differ on
+                        for (i, a) in solver::audit_inside(&desk, &solver::audit_shelves(18), &q.s, r, least, budget).unwrap().iter().enumerate() {
+                            println!("{}", serde_json::json!({ "map": e.map.name, "g": format!("i{i}"), "t": a.s.tick, "x": a.seat, "d": a.r, "worth": a.worth, "dist": cheb(a.s.fighters[0].pos, a.s.fighters[1].pos), "shots": a.s.n_projectiles, "state": marshal::situation::to_json(e, &a.s) }));
                         }
                     }
                     "shelf" => {

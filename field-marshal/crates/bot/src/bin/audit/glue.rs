@@ -100,6 +100,15 @@ pub fn audit_shelved(k: &Desk, sh: &Shelves, s: &State, x: usize, r: u32, least:
     Some(((v, xs, ys), c.store_hits as u64))
 }
 
+/// What a store of answers has for fighter `seat` at `s` over `r` ticks: worth and turns.
+pub fn audit_look(k: &Desk, st: &Store, s: &State, seat: usize, r: u32) -> Option<(f64, Vec<(RawTurn, f32)>)> {
+    let (key, sym) = k.win.key(s, seat, r);
+    st.get(key).filter(|a| a.depth as u32 == r).map(|a| (a.worth as f64, a.mix(s.fighters[seat].pos, sym)))
+}
+pub fn audit_open(path: &str) -> Store {
+    Store::open(std::path::Path::new(path)).unwrap()
+}
+
 pub fn audit_turns(e: &Engine, s: &State, seat: usize, r: u32) -> Vec<RawTurn> {
     let mut v = Vec::new();
     turns(e, s, seat, r, &mut v);
