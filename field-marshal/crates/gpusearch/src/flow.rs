@@ -109,6 +109,7 @@ extern "C" {
     fn gs_flow_goal(f: *mut c_void, lines: u32);
     fn gs_flow_most(f: *mut c_void, lines: u32);
     fn gs_flow_join(f: *mut c_void, join: u32);
+    fn gs_flow_pull(f: *mut c_void, c: f32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
@@ -367,6 +368,10 @@ impl<C: Chip> Flow<C> {
     /// opened without.)
     pub fn joining(&mut self, join: u32) {
         unsafe { gs_flow_join(self.f, if self.chip.names() { join } else { 0 }) };
+    }
+    /// How hard the shares of the network pull the search from now on (`FlowHow::c`).
+    pub fn pulling(&mut self, c: f32) {
+        unsafe { gs_flow_pull(self.f, c) };
     }
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {

@@ -53,6 +53,7 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
     let (e, net) = (Engine::shipped(map), if since { net_told(map) } else { net(map) });
     let mut rng = Rng::new(seed);
     let mut by: Vec<Flow<Slow>> = ways.iter().map(|how| Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 256, 3), how)).collect();
+    by.iter_mut().for_each(|f| f.pulling(cfg.c));
     let mut told = vec![(0, 0.0, 0, 0); ways.len()];
     let mut s = e.new_match(rng.below(100_000) as i64);
     let from = rng.below(120) as i32;
@@ -112,6 +113,10 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
 }
 
 fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
+    as_the_search_with(map, seeds, since, PvConfig::default().c)
+}
+
+fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
@@ -119,7 +124,7 @@ fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
-        let cfg = PvConfig { lead_at: [256, 100][g], corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], ..PvConfig::default() };
+        let cfg = PvConfig { lead_at: [256, 100][g], corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
         for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
         }
@@ -149,6 +154,10 @@ fn whole_games_as_the_live_search_on_pillars() {
 fn whole_games_with_how_long_ago_things_were_seen() {
     as_the_live_search("columns-21", [102, 103], true);
     as_the_live_search("pillars-21", [102, 103], true);
+}
+#[test]
+fn whole_games_with_a_weaker_pull_of_the_networks_shares() {
+    as_the_search_with("pillars-21", [5, 6], false, 1.0);
 }
 #[test]
 fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
