@@ -700,9 +700,14 @@ impl<'a> Unseen<'a> {
         &self.then().0[0][0].0
     }
 
-    /// How likely their gun is ready after it.
-    pub fn gun_ready(&self) -> f32 {
-        self.loads[0] + self.loads.get(1).copied().unwrap_or(0.0)
+    /// How likely their gun is ready after it, in one tick more, in two ...
+    pub fn their_gun(&self) -> Vec<f32> {
+        loaded(&self.loads, self.fires)
+    }
+
+    /// Where we are, with the wait on the list that is most like ours: slowed or stunned there is none.
+    pub(crate) fn nearly(&self) -> Option<(P, usize)> {
+        self.me.or_else(|| self.feet.map(|(pos, w)| (pos, self.t.near(w.step.min(1), w.dash, w.held > 0))))
     }
 
     /// The tick to which their power-up lasts, as far as we know.

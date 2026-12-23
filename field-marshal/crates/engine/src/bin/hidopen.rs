@@ -24,7 +24,7 @@ use victris_engine::geom::chebyshev;
 use victris_engine::movemap::facts::Facts;
 use victris_engine::movemap::{turn_of, MoveMap, GOS};
 use victris_engine::observe::{can_see, View};
-use victris_engine::openings::Open;
+use victris_engine::openings::{stands, Open};
 use victris_engine::seek::Plan;
 use victris_engine::stayout::go_of;
 use victris_engine::unseen::{Tables, Unseen};
@@ -32,7 +32,7 @@ use victris_engine::replay::parse_replay;
 use victris_engine::setuppack::Pack;
 use victris_engine::state::State;
 use victris_engine::step::step_events;
-use victris_engine::Engine;
+use victris_engine::{Engine, RawTurn};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -143,9 +143,11 @@ fn through(e: &Engine, t: &Tables, r: &victris_engine::replay::Replay, i: usize,
     ahead
 }
 
-fn opens(u: &Unseen, packs: &[Pack], s: &State, i: usize) -> Option<[Option<Open>; victris_engine::movemap::GOS]> {
+/// Every move with no attack, and the one made with the attack it was made with.
+fn opens(e: &Engine, u: &Unseen, packs: &[Pack], s: &State, i: usize, made: Option<&RawTurn>) -> Vec<Option<Open>> {
     let of = |j: usize| s.fighters[j].cd_attack;
-    u.openings(packs, [of(i)[1], of(i)[2], of(i)[0]], [of(1 - i)[2], of(1 - i)[0]])
+    let turns: Vec<RawTurn> = (0..GOS).map(|g| made.filter(|t| go_of(t) == g).copied().unwrap_or(turn_of(g))).collect();
+    u.openings(packs, &stands(e, u.t.m, s, i, &turns), [of(1 - i)[2], of(1 - i)[0]])
 }
 
 fn moves(args: &[String]) {
@@ -183,8 +185,8 @@ fn moves(args: &[String]) {
                             for l in lines {
                                 let f: Vec<&str> = l.split('\t').collect();
                                 if f[0].ends_with(&format!("-{i}")) && f[1] == k.to_string() {
-                                    let all = all.get_or_insert_with(|| opens(u, packs, s, i));
-                                    if let Some(o) = all.as_ref().and_then(|a| a[f[4].parse::<usize>().unwrap()].as_ref()) {
+                                    let all = all.get_or_insert_with(|| opens(e, u, packs, s, i, None));
+                                    if let Some(o) = all[f[4].parse::<usize>().unwrap()].as_ref() {
                                         out += &format!("{l}\t{}\n", list(&four(o)));
                                     }
                                 }
@@ -196,7 +198,7 @@ fn moves(args: &[String]) {
                             since = if k == last + 1 { since + 1 } else { 1 };
                             last = k;
                             let go = go_of(&r.ticks[k].turns[i]);
-                            let (Some(all), Some(risk)) = (opens(u, packs, s, i), u.risk_hp()) else { return };
+                            let (all, Some(risk)) = (opens(e, u, packs, s, i, Some(&r.ticks[k].turns[i])), u.risk_hp()) else { return };
                             if why {
                                 let (Some(o), mut s) = (all[go].as_ref(), *s) else { return };
                                 let known = u.their_power() > s.tick;
@@ -208,7 +210,7 @@ fn moves(args: &[String]) {
                                     let b = t.m.place(t.m.tile_at(f.pos));
                                     let there = &u.next()[0][0].0[b * t.w..][..t.w];
                                     let near = t.near(f.cd_move, f.cd_dash, f.state != victris_engine::FState::Idle);
-                                    rows.push((usize::MAX, format!("{id}-{i}\t{k}\t{since}\t{go}\t{}\t{gain:.1}\t{:.3}\t{:.3}\t{:.4}\t{:.4}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", sees as u8, o.seen, o.hidden, there.iter().sum::<f32>(), there[near], u.gun_ready(), f.cd_move, f.cd_dash, f.cd_attack[1], f.cd_attack[2], f.cd_attack[0], (f.power_until > s.tick) as u8, known as u8)));
+                                    rows.push((usize::MAX, format!("{id}-{i}\t{k}\t{since}\t{go}\t{}\t{gain:.1}\t{:.3}\t{:.3}\t{:.4}\t{:.4}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", sees as u8, o.seen, o.hidden, there.iter().sum::<f32>(), there[near], u.their_gun()[0], f.cd_move, f.cd_dash, f.cd_attack[1], f.cd_attack[2], f.cd_attack[0], (f.power_until > s.tick) as u8, known as u8)));
                                 }
                                 return;
                             }
@@ -216,7 +218,9 @@ fn moves(args: &[String]) {
                                 for g in 0..all.len() {
                                     let (Some(o), Some(risk)) = (all[g].as_ref(), risk[g]) else { continue };
                                     let (mut s, mut both) = (*s, r.ticks[k].turns);
-                                    both[i] = turn_of(g);
+                                    if g != go {
+                                        both[i] = turn_of(g);
+                                    }
                                     e.step(&mut s, &both);
                                     let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
                                     let best = |x: usize| packs.iter().filter_map(|p| p.on(&s, x).map(|on| p.win(on))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain);

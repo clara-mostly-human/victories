@@ -179,8 +179,8 @@ fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<S
         let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
         let g = go_of(&turn);
         let dark = n.t.dark.as_ref()?;
-        let every = marshal::dark::opened(&n.t, &Playbook { unseen_open: "on".into(), ..bare.clone() }, &root.root)?;
-        let said = every[g]?;
+        let on = Playbook { unseen_open: "on".into(), ..bare.clone() };
+        let said = marshal::dark::opened(&n.t, &on, &root.root, &[turn])?[0]?;
         let after = |turn: RawTurn| {
             let (mut s, mut both) = (n.s, r.ticks[k].turns);
             both[i] = turn;
@@ -194,7 +194,8 @@ fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<S
             let lines: f64 = root.acts[i].iter().map(|a| a.1 as f64).sum();
             for g in 0..GOS {
                 let of = root.acts[i].iter().filter(|a| go_of(&a.0) == g);
-                let (Some(most), Some(said), Some(risk)) = (of.clone().max_by_key(|a| a.1), every[g], risk[g]) else { continue };
+                let (Some(most), Some(risk)) = (of.clone().max_by_key(|a| a.1), risk[g]) else { continue };
+                let Some(said) = marshal::dark::opened(&n.t, &on, &root.root, &[most.0])?[0] else { continue };
                 let real = marshal::dark::open_on(&r.engine, &after(most.0), i)?;
                 all += &format!("\t{g},{:.4},{:.3},{said:.3},{real:.3},{risk:.3},{}", of.map(|a| a.1 as f64).sum::<f64>() / lines, most.2 * 100.0, air[g]);
             }

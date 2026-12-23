@@ -214,6 +214,12 @@ impl Pack {
         Some(On { place, turned: k >> 30 ^ self.wins[place].turned })
     }
 
+    /// Is there any setup for a fighter on tile `a` (counted row by row) against one on `b`?
+    #[inline]
+    pub fn any(&self, a: usize, b: usize) -> bool {
+        self.pairs[a * (self.w * self.h) as usize + b] != NONE
+    }
+
     /// The setup that wins fighter `x` most in `s`, if one is on. (Whether the two see each other is not looked at.)
     pub fn on(&self, s: &State, x: usize) -> Option<On> {
         let at = |i: usize| (s.fighters[i].pos[1] * self.w + s.fighters[i].pos[0]) as usize;

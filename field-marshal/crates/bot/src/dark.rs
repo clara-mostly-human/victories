@@ -33,7 +33,7 @@ use victris_engine::state::State;
 use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::stillworth::Worth;
 use victris_engine::observe::can_see;
-use victris_engine::openings::Open;
+use victris_engine::openings::stands;
 use victris_engine::setupbook::weapons;
 use victris_engine::setuppack::Pack;
 use victris_engine::unseen::{Tables, Unseen};
@@ -179,14 +179,21 @@ const OPEN: f32 = 1.0;
 /// What a hp of the search is worth out of sight, and its value of a hp.
 const SEARCH: f32 = 0.21 * 100.0;
 
-/// What each of our moves leaves open to the other on average, in hp. None: we can't move, or no lists.
-pub fn opened(t: &Tracker, pb: &Playbook, s: &State) -> Option<[Option<f32>; GOS]> {
+/// The attack of a turn, by its place in the rules' table.
+fn attack_of(turn: &RawTurn) -> Option<u8> {
+    match turn.attack {
+        AttackIn::Named { attack, .. } => Some(attack),
+        _ => None,
+    }
+}
+
+/// What each of these turns leaves open to the other on average, in hp (None: we can't move so). None: no lists.
+pub fn opened(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Option<Vec<Option<f32>>> {
     let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
     let packs = setups(&t.engine.map.name)?.get()?;
-    let [gun, push, frost] = weapons(&t.engine);
-    let of = |i: usize| s.fighters[i].cd_attack;
-    let open = d.openings(packs, [gun, push, frost].map(|w| of(t.me)[w]), [push, frost].map(|w| of(1 - t.me)[w]))?;
-    Some(open.map(|o| o.map(|o: Open| TAKES * o.seen + TAKES_HIDDEN * o.hidden)))
+    let [_, push, frost] = weapons(&t.engine);
+    let open = d.openings(packs, &stands(&t.engine, d.t.m, s, t.me, turns), [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]));
+    Some(open.iter().map(|o| o.map(|o| TAKES * o.seen + TAKES_HIDDEN * o.hidden)).collect())
 }
 
 /// The same for a board as it is: what the best setup that is on for the other brings it on average. (For checks: `bin/hidbot --opens`.)
@@ -201,26 +208,36 @@ pub fn open_on(e: &Engine, s: &State, me: usize) -> Option<f32> {
 /// bring only the search knows, and it goes where it leaves us open. (The first form took these for bad steps and held us back from the closing zone:
 /// 78-103-19 against the bot without it, with 4 pushes from out of sight landed against 27, and 3.4 hp more a game lost to the zone.)
 pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32)], had: &RawTurn) -> Option<usize> {
-    if matches!(had.attack, AttackIn::Named { attack, .. } if matches!(t.engine.rules.attacks[attack as usize].kind, AttackKind::Burst { .. })) {
+    let push = |a: u8| matches!(t.engine.rules.attacks[a as usize].kind, AttackKind::Burst { .. });
+    if attack_of(had).is_some_and(push) {
         return None;
     }
-    let open = opened(t, pb, s)?;
+    // (of the turns with the same move and weapon the most searched, and the one we had)
+    let mut most: Vec<usize> = vec![turns.iter().position(|x| x.0 == *had)?];
+    let like = |a: &RawTurn, b: &RawTurn| go_of(a) == go_of(b) && attack_of(a) == attack_of(b);
+    for (i, a) in turns.iter().enumerate() {
+        match most.iter().position(|k| like(&turns[*k].0, &a.0)) {
+            None => most.push(i),
+            Some(k) if k > 0 && a.1 > turns[most[k]].1 => most[k] = i,
+            _ => {}
+        }
+    }
+    let open = opened(t, pb, s, &most.iter().map(|i| turns[*i].0).collect::<Vec<_>>())?;
     let dark = t.dark.as_ref()?;
     let (risk, map, air) = (dark.risk_hp()?, dark.pads_and_zone()?, in_the_air(t, s));
-    let sure: [Option<f32>; GOS] = std::array::from_fn(|g| map[g].and_then(|[pads, zone]| Some(open[g]? + risk[g]? + air[g] as f32 + zone - pads)));
-    less_open(turns, had, &open, &sure)
+    let worth: Vec<Option<(f32, f32)>> = most.iter().zip(&open).map(|(i, open)| {
+        let g = go_of(&turns[*i].0);
+        let ([pads, zone], open) = (map[g]?, (*open)?);
+        Some((open, SEARCH * turns[*i].2 + pads - open - risk[g]? - air[g] as f32 - zone))
+    }).collect();
+    less_open(&worth).map(|k| most[k])
 }
 
-fn less_open(turns: &[(RawTurn, f32, f32)], had: &RawTurn, open: &[Option<f32>; GOS], cost: &[Option<f32>; GOS]) -> Option<usize> {
-    let first = go_of(had);
-    let left = open[first]?;
-    // (a move by its most searched turn, that of the move we had by the one we had)
-    let result = |g: usize| if g == first { turns.iter().find(|a| a.0 == *had) } else { turns.iter().filter(|a| go_of(&a.0) == g).max_by(|a, b| a.1.total_cmp(&b.1)) };
-    let worth = |g: usize| Some(SEARCH * result(g)?.2 - cost[g]?);
-    let least = worth(first)?;
-    let (go, _) = (0..GOS).filter(|g| open[*g].is_some_and(|o| o + OPEN <= left)).filter_map(|g| Some((g, worth(g)?))).filter(|x| x.1 > least).max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let turn = result(go)?.0;
-    turns.iter().position(|a| a.0 == turn)
+/// Of turns with what each leaves open and what it is worth with that: the best one that leaves `OPEN` less than the first, if it is better.
+fn less_open(turns: &[Option<(f32, f32)>]) -> Option<usize> {
+    let (left, worth) = (*turns.first()?)?;
+    let good = turns.iter().enumerate().filter_map(|(k, x)| x.map(|x| (k, x))).filter(|(_, x)| x.0 + OPEN <= left && x.1 > worth);
+    good.max_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|x| x.0)
 }
 
 /// Less hp than this is no reason to play another move.
@@ -256,21 +273,14 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_leaves_less_open() {
-        let turn = |d: u8| RawTurn::step(d);
-        let turns = [(turn(0), 0.7, 0.10), (turn(1), 0.2, 0.08), (turn(2), 0.1, -0.4)];
-        let (mut open, mut cost) = ([None; GOS], [None; GOS]);
-        (open[1], open[2], open[3]) = (Some(6.0), Some(1.0), Some(0.0));
-        (cost[1], cost[2], cost[3]) = (Some(6.0), Some(1.5), Some(0.0));
-        // (the third is safer still, but by the search far worse)
-        assert_eq!(less_open(&turns, &turn(0), &open, &cost), Some(1));
-        // a hp less or nothing
-        open[1] = Some(1.9);
-        open[3] = Some(1.5);
-        assert_eq!(less_open(&turns, &turn(0), &open, &cost), None);
-        // a shot in the air where it would go
-        (open[1], cost[2]) = (Some(6.0), Some(13.0));
-        assert_eq!(less_open(&turns, &turn(0), &open, &cost), None);
+    fn a_turn_that_leaves_less_open() {
+        // (the third is safer still, but far worse by all the rest)
+        assert_eq!(less_open(&[Some((6.0, -6.0)), Some((1.0, -1.5)), Some((0.0, -9.0))]), Some(1));
+        // less than a hp
+        assert_eq!(less_open(&[Some((1.9, -1.9)), Some((1.0, 0.0))]), None);
+        // nothing better, or no move
+        assert_eq!(less_open(&[Some((6.0, -6.0)), Some((1.0, -13.0)), None]), None);
+        assert_eq!(less_open(&[None, Some((1.0, 0.0))]), None);
     }
 
     #[test]

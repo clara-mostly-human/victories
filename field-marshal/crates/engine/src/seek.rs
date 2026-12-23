@@ -49,6 +49,8 @@ pub enum Plan {
 pub struct Reasons {
     pub not_down: bool,
     pub powered: bool,
+    /// they have the power-up
+    pub pressed: bool,
     pub got_away_close: bool,
     pub far: bool,
     pub down: bool,
@@ -61,7 +63,11 @@ impl Reasons {
     pub fn plan(&self) -> Plan {
         let count = |x: [bool; 3]| x.iter().filter(|x| **x).count();
         let (track, explore) = (count([self.not_down, self.powered, self.got_away_close]), count([self.far, self.down, self.dash_unknown]));
-        if self.end || track > explore || track == explore && !self.pad_soon { Plan::Track } else { Plan::Explore }
+        // (songbird keeps out of sight while only we have the power-up, and comes after us while only it has: 115 ladder games)
+        if self.end || self.powered && !self.pressed {
+            return Plan::Track;
+        }
+        if self.pressed && !self.powered { Plan::Explore } else if track > explore || track == explore && !self.pad_soon { Plan::Track } else { Plan::Explore }
     }
 }
 
@@ -76,6 +82,7 @@ impl Unseen<'_> {
         Some(Reasons {
             not_down: ahead >= -LEVEL,
             powered: self.mine.1 > self.tick,
+            pressed: self.their_power() > self.tick,
             got_away_close: self.dash > self.tick && turns.is_some_and(|x| x <= CLOSE),
             far: turns.map_or(true, |x| x >= FAR),
             down: ahead < -LEVEL,
@@ -232,9 +239,9 @@ impl Unseen<'_> {
     }
 
     /// By our move, what the best round of the pads is worth to us from there, and what the closing zone costs us if we go inwards from there on, in hp.
-    /// None: we can't make it, or are slowed or stunned.
+    /// None: we can't make it.
     pub fn pads_and_zone(&self) -> Option<[Option<[f32; 2]>; GOS]> {
-        let (t, me) = (self.t, self.me?);
+        let (t, me) = (self.t, self.nearly()?);
         let (m, e) = (t.m, t.e);
         let pads: Vec<(usize, usize, f32)> = self.pad_goals().into_iter().filter(|p| p.2 > 0.0).collect();
         let fades: Vec<f32> = (0..64).map(|k| FADE.powi(k)).collect();
@@ -269,13 +276,16 @@ mod tests {
 
     #[test]
     fn mikes_cases() {
-        let none = Reasons { not_down: false, powered: false, got_away_close: false, far: false, down: false, dash_unknown: false, pad_soon: false, end: false };
+        let none = Reasons { not_down: false, powered: false, pressed: false, got_away_close: false, far: false, down: false, dash_unknown: false, pad_soon: false, end: false };
         // up, and it just dashed away from close by
         assert_eq!(Reasons { not_down: true, got_away_close: true, ..none }.plan(), Plan::Track);
         // the beginning: level, nothing known of it
         assert_eq!(Reasons { not_down: true, far: true, dash_unknown: true, pad_soon: true, ..none }.plan(), Plan::Explore);
         // down, but it is the end of the game
         assert_eq!(Reasons { down: true, dash_unknown: true, end: true, ..none }.plan(), Plan::Track);
+        // only we have the power-up, only they have it
+        assert_eq!(Reasons { powered: true, far: true, down: true, dash_unknown: true, ..none }.plan(), Plan::Track);
+        assert_eq!(Reasons { pressed: true, not_down: true, got_away_close: true, ..none }.plan(), Plan::Explore);
         // half and half: a pad about to fill decides for exploring, without one we track
         let half = Reasons { not_down: true, dash_unknown: true, ..none };
         assert_eq!(Reasons { pad_soon: true, ..half }.plan(), Plan::Explore);
