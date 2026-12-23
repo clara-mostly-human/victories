@@ -11,7 +11,7 @@
 //! itself and moved into place.
 
 use marshal::store::{gists_path, write_gists, Answer, Store, Sure, MOVES, PARTS};
-use marshal::worked::{read, Name, Record, Said};
+use marshal::worked::{gives, read, Name, Record, Said};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,12 @@ fn main() {
                         faults += 1;
                         println!("TWO WORTHS over {} ticks: {} and {} at {:032x}", r.ticks, was.v, r.v, r.key);
                     } else if r.mix.iter().zip(&was.mix).any(|(a, b)| b.is_empty() && !a.is_empty()) {
+                        *was = r;
+                    }
+                } else if r.said == Said::Gives {
+                    // (the one worked out over more ticks)
+                    let fewer = |r: &Record| (r.mix.iter().flatten().map(|m| gives(m.1).1).sum::<u32>(), usize::MAX - r.mix[0].len() - r.mix[1].len());
+                    if fewer(&r) < fewer(was) {
                         *was = r;
                     }
                 } else if r.v < was.v {

@@ -44,9 +44,23 @@ pub enum Said {
     /// the first cannot guarantee more than this when the other answers knowing its turns: for the solver, no limit on its worth
     FloorFirst = 3,
     FloorSecond = 4,
+    /// what each way to move gives up, for the shot mask (`grow3 --values`): `v` the worth, `mix` up to 17 turns a fighter, the best
+    /// with each move, and `given` in place of the odds; no tiles. A move that can't be made has no turn there.
+    Gives = 5,
 }
 
-const ALL: [Said; 5] = [Said::Worth, Said::First, Said::Second, Said::FloorFirst, Said::FloorSecond];
+const ALL: [Said; 6] = [Said::Worth, Said::First, Said::Second, Said::FloorFirst, Said::FloorSecond, Said::Gives];
+
+/// `Said::Gives`: the hp a turn gives up, in hundredths (12.00 on a bare move: that much or more), and over how many ticks fewer than
+/// the record's that was worked out (0 to 3), in the 16 bits where other records have the odds.
+pub fn given(hp: f64, fewer: u32) -> f32 {
+    ((hp.max(0.0) * 100.0).round().min(16383.0) as u32 | fewer.min(3) << 14) as f32
+}
+
+/// What `given` was made of.
+pub fn gives(v: f32) -> (f64, u32) {
+    (((v as u32) & 16383) as f64 / 100.0, v as u32 >> 14)
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Record {
@@ -75,7 +89,8 @@ pub fn unspot(v: u16) -> (usize, P) {
 
 impl Record {
     /// Key 16 (as in the store), ticks 1, said 1, number of turns 1 + 1, v 4 (f32), number of tiles 2 + 2; then the turns (4, and
-    /// odds 2, of 65535), the tiles (2 each), and of a worth the other's key 16 and the gist 8. Numbers but the key have the low byte first.
+    /// odds 2, of 65535), the tiles (2 each), and of a worth the other's key 16 and the gist 8. `Said::Gives` has `given` for the odds.
+    /// Numbers but the key have the low byte first.
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend(self.key.to_be_bytes());
         out.extend([self.ticks, self.said as u8, self.mix[0].len() as u8, self.mix[1].len() as u8]);
@@ -83,7 +98,8 @@ impl Record {
         self.tiles.iter().for_each(|t| out.extend((t.len() as u16).to_le_bytes()));
         for (t, p) in self.mix.iter().flatten() {
             out.extend(t.to_le_bytes());
-            out.extend(((p.clamp(0.0, 1.0) * 65535.0).round() as u16).max(1).to_le_bytes());
+            let p = if self.said == Said::Gives { *p as u16 } else { ((p.clamp(0.0, 1.0) * 65535.0).round() as u16).max(1) };
+            out.extend(p.to_le_bytes());
         }
         self.tiles.iter().flatten().for_each(|t| out.extend(t.to_le_bytes()));
         if self.said == Said::Worth {
@@ -102,18 +118,19 @@ impl Record {
         let two = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
         let key = u128::from_be_bytes(take(16)?.try_into().ok()?);
         let h: [u8; 4] = take(4)?.try_into().ok()?;
+        let said = *ALL.get(h[1] as usize)?;
+        let all = if said == Said::Gives { 1.0 } else { 65535.0 };
         let v = f32::from_le_bytes(take(4)?.try_into().ok()?);
         let l = [two(take(2)?) as usize, two(take(2)?) as usize];
         let mut mix: [Vec<(u32, f32)>; 2] = Default::default();
         for z in 0..2 {
-            let all = take(6 * h[2 + z] as usize)?;
-            mix[z] = all.chunks_exact(6).map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), two(&c[4..]) as f32 / 65535.0)).collect();
+            let l = take(6 * h[2 + z] as usize)?;
+            mix[z] = l.chunks_exact(6).map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), two(&c[4..]) as f32 / all)).collect();
         }
         let mut tiles: [Vec<u16>; 2] = Default::default();
         for z in 0..2 {
             tiles[z] = take(2 * l[z])?.chunks_exact(2).map(two).collect();
         }
-        let said = *ALL.get(h[1] as usize)?;
         let other = if said == Said::Worth { (u128::from_be_bytes(take(16)?.try_into().ok()?), u64::from_le_bytes(take(8)?.try_into().ok()?)) } else { (0, 0) };
         Some((Record { key, ticks: h[0], said, v, mix, tiles, other }, at))
     }
@@ -321,6 +338,12 @@ mod tests {
             other: (0, 0),
         };
         let w = Record { said: Said::Worth, other: (77, 88), ..r.clone() };
+        // (what a move gives up, to the hundredth, and the ticks)
+        let g = Record { said: Said::Gives, tiles: Default::default(), mix: [vec![(9, given(0.0, 0)), (10, given(3.27, 2))], vec![(11, given(12.0, 3))]], ..r.clone() };
+        let mut b = Vec::new();
+        g.put(&mut b);
+        assert_eq!(Record::get(&b), Some((g.clone(), b.len())));
+        assert_eq!([g.mix[0][1].1, g.mix[1][0].1].map(gives), [(3.27, 2), (12.0, 3)]);
         let mut b = head(&Engine::shipped("columns-21"), -5, 1);
         w.put(&mut b);
         r.put(&mut b);

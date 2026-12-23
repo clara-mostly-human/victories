@@ -237,7 +237,7 @@ pub mod solver {
             });
             // more in the air against the one held down can end the game sooner, and with it what the other would still have got from a pad
             let held: &[usize] = match w.said {
-                Said::Worth => &[0, 1],
+                Said::Worth | Said::Gives => &[0, 1],
                 Said::First | Said::FloorFirst => &[0],
                 Said::Second | Said::FloorSecond => &[1],
             };

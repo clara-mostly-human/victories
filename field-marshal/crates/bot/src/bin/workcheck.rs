@@ -68,7 +68,7 @@ fn main() {
                         return;
                     };
                     let ok = match w.said {
-                        Said::Worth => (v - w.v as f64).abs() < 2e-3,
+                        Said::Worth | Said::Gives => (v - w.v as f64).abs() < 2e-3,
                         Said::First => v <= w.v as f64 + 2e-3,
                         Said::Second => -v <= w.v as f64 + 2e-3,
                         // (1: it can guarantee more)

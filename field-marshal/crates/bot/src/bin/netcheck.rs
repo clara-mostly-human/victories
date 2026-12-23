@@ -5,12 +5,14 @@
 //!
 //! LIST: positions (`state`, `us` or `x`). Each is solved over 1 to --ticks ticks. --plain T: up to T ticks also by trying every pair
 //! of turns on every tick, where that is at most --pairs positions a tick, as the worth has to come out the same.
+//! --each 1 with it: a line a tick: file, tick, what it says for seat 1, whether they see each other, whether each could act.
 //! --games: what the network says of the positions of these games, for the one who won, by seat and by how long before the end.
 
 use marshal::netall::All;
 use marshal::netsolve::Asked;
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
+use victris_engine::observe::can_see;
 use victris_engine::Engine;
 
 fn main() {
@@ -23,6 +25,7 @@ fn main() {
     let num = |v: Option<String>, d: u64| v.map_or(d, |v| v.parse().expect("a number"));
     let (count, skip, ticks) = (num(take("--count"), 40) as usize, num(take("--skip"), 0) as usize, num(take("--ticks"), 3) as u32);
     let (plain, pairs, secs, say) = (num(take("--plain"), 0) as u32, num(take("--pairs"), 5000) as usize, num(take("--secs"), 60), take("--say").is_some());
+    let each = take("--each").is_some();
     let net = PvNet::load(std::path::Path::new(&args[0])).expect("the network");
     if args[1] == "--games" {
         // by seat of the winner and by ticks before the end: positions, sum of the network's word, how often it was for the winner
@@ -33,6 +36,11 @@ fn main() {
             let mut said = Vec::new();
             for t in &r.ticks {
                 said.push(net.eval(&r.engine, &s).v0 as f64);
+                if each {
+                    let [a, b] = &s.fighters;
+                    let idle = |f: &victris_engine::state::Fighter| (f.state == victris_engine::state::FState::Idle) as u8;
+                    println!("each {f} {} {:.4} {} {} {}", s.tick, said[said.len() - 1], can_see(&r.engine.rules, &r.engine.map, a.pos, b.pos) as u8, idle(a), idle(b));
+                }
                 r.engine.step(&mut s, &t.turns);
             }
             let Some(w) = s.result.and_then(|r| r.winner) else { continue };

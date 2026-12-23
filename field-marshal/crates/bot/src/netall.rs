@@ -10,7 +10,7 @@
 //!   - a position is first solved a tick shallower: what was played there is where the search for the answer starts.
 //! A position met again, on whatever way, is not solved again. A kill within the ticks is a game won.
 
-use crate::netsolve::{play, Asked, Desk, Kit, NEAR};
+use crate::netsolve::{play, AsItIs, Asked, Desk, Kit, NEAR};
 use crate::storeplay::solver::lp_game;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -33,7 +33,7 @@ struct Known {
 pub struct All<'a> {
     k: Kit<'a>,
     d: Desk,
-    known: HashMap<(u64, u32), Known>,
+    known: HashMap<(u64, u32), Known, std::hash::BuildHasherDefault<AsItIs>>,
     /// games of one tick, and of more, solved for their worth; limits asked for and not known yet
     pub solved: [u64; 2],
     pub asked: u64,
@@ -53,7 +53,7 @@ const SURE: f64 = 1e-9;
 
 impl<'a> All<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, x: usize, ask: &Asked) -> All<'a> {
-        All { k: Kit::new(e, net, x, ask.until), d: Desk::new(), known: HashMap::new(), solved: [0; 2], asked: 0 }
+        All { k: Kit::new(e, net, x, ask.until), d: Desk::new(), known: HashMap::default(), solved: [0; 2], asked: 0 }
     }
 
     /// `s` over `ticks` ticks. None: time is up.

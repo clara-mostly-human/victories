@@ -32,6 +32,28 @@ pub(crate) const NEAR: f64 = 0.002;
 const TOGETHER: usize = 16;
 const PARTS: usize = 64;
 
+/// A map by `same_position`, which is a good hash already.
+type ByPlace<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<AsItIs>>;
+#[derive(Default)]
+pub(crate) struct AsItIs(u64);
+impl std::hash::Hasher for AsItIs {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|b| self.write_u64(*b as u64));
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
 /// How wide each solve is: ticks, turns of each fighter now, turns of each fighter inside.
 pub const STAGES: [(u32, usize, usize); 15] = [
     (1, 16, 0), (1, 0, 0), (2, 8, 6), (2, 16, 8), (2, 24, 12), (3, 6, 5), (3, 8, 6), (3, 12, 8), (3, 16, 10), (3, 24, 12),
@@ -76,8 +98,8 @@ pub(crate) struct Kit<'a> {
     until: Instant,
     stop: AtomicBool,
     reads: AtomicU64,
-    ends: Vec<Mutex<HashMap<u64, f32>>>,
-    games: Vec<Mutex<HashMap<(u64, u32, usize), f32>>>,
+    ends: Vec<Mutex<ByPlace<u64, f32>>>,
+    games: Vec<Mutex<ByPlace<(u64, u32, usize), f32>>>,
 }
 
 /// What one thread writes into.
@@ -206,8 +228,13 @@ impl<'a> Kit<'a> {
             if wait.is_empty() {
                 continue;
             }
-            let views: Vec<&[Inputs; 2]> = d.x[..wait.len()].iter().collect();
-            self.net.hidden_many(&views, &mut d.p[..wait.len()]);
+            if self.net.h1 % 128 == 0 && self.net.h2 % 128 == 0 {
+                let views: Vec<&[Inputs; 2]> = d.x[..wait.len()].iter().collect();
+                self.net.hidden_many(&views, &mut d.p[..wait.len()]);
+            } else {
+                // (what reads many at once with AVX-512 is for those sizes only)
+                d.x.iter().zip(&mut d.p).take(wait.len()).for_each(|(x, p)| self.net.hidden_two(x, p));
+            }
             self.reads.fetch_add(wait.len() as u64, Relaxed);
             for ((i, k), p) in wait.drain(..).zip(&d.p) {
                 let v0 = ((p[0].g - p[1].g) * 0.5).tanh();
