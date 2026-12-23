@@ -8,6 +8,15 @@
 //!   (`bin/hidopen`). Changing a move where it is 1 hp less makes that 19 hp, with 5 other moves a game.
 //! - `unseen_goals`: with `unseen_open`, what a way brings comes off its price: the pads, finding the other or looking out by the plan, and meeting it with the
 //!   better dash (`victris_engine::seek` has them move by move, `victris_engine::route` over whole ways).
+//! - `unseen_price`: every hp a move loses on average to the other's shots from out of sight, over the next ticks, costs it this
+//!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
+//! - `unseen_near`: the moves with at least this share of the lines of the most searched one can be played in its place: the one that
+//!   saves the most hp, if by the search's own results it doesn't lose more than that (`unseen_worth` of the value for a hp, 0.01).
+//!   Of a hp the search says a move out of sight is better than another 0.21 comes in the next 20 ticks (0.14 to 0.28, 6,600 moves picked by
+//!   chance and played on, `bin/hidroll`). 0.05 for `unseen_worth` counts it so.
+//! - `unseen_seek`: with either, what a move gives up of going after the other or exploring, and of meeting it again with the dash ready
+//!   (`victris_engine::seek`), counts beside its risk, hp for hp times this.
+//!   These three together won 192-142-26 on columns against the bot without them (800 lines, Dec 23).
 
 use crate::policy::Playbook;
 use crate::tracker::Tracker;
@@ -62,7 +71,7 @@ fn setups(map: &str) -> Option<&'static OnceLock<Vec<Pack>>> {
 
 /// Reads the files the playbook names that aren't read yet. A setups list that can't be read: what is wrong with it, and the bot plays without (`ways` finds none).
 pub fn settle(pb: &Playbook, e: &Engine) -> Result<(), String> {
-    if let Some(slot) = setups(&e.map.name).filter(|_| on(pb)) {
+    if let Some(slot) = setups(&e.map.name).filter(|_| !pb.unseen_open.is_empty()) {
         let (folder, mark) = pb.unseen_open.split_once('@').map_or((pb.unseen_open.as_str(), String::new()), |(f, m)| (f, format!("-{m}")));
         let name = format!("{folder}/{}", e.map.name.split('-').next().unwrap_or(""));
         if slot.get().is_none() {
@@ -79,9 +88,9 @@ pub fn settle(pb: &Playbook, e: &Engine) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the playbook asks for the rule.
+/// Whether the playbook asks for any of this.
 pub fn on(pb: &Playbook) -> bool {
-    !pb.unseen_open.is_empty()
+    pb.unseen_price > 0.0 || pb.unseen_near > 0.0 || !pb.unseen_open.is_empty()
 }
 
 /// What a match begins with: the picture of both fighters, if the playbook asks for it and the tables are there.
@@ -90,10 +99,44 @@ pub fn begin(pb: &Playbook, e: &Engine) -> Option<Unseen<'static>> {
     slot.get().map(Unseen::new)
 }
 
-/// The hp each of our moves surely loses to what they have in the air already. (For checks: `bin/hidbot`, `bin/hidroll`.)
+/// What each of our moves loses to their shots from out of sight on average, in hp, and with `unseen_seek` what it gives up of
+/// the plan; and less the one that loses least.
+pub fn risks(t: &Tracker, pb: &Playbook) -> Option<[f32; GOS]> {
+    let d = t.dark.as_ref().filter(|_| pb.unseen_price > 0.0 || pb.unseen_near > 0.0)?;
+    let mut hp = d.risk_hp()?;
+    if pb.unseen_seek > 0.0 {
+        // (slowed or stunned: the danger alone)
+        let gives = d.nudge().map_or([None; GOS], |n| n.1);
+        hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += g * pb.unseen_seek as f32 });
+    }
+    let least = hp.iter().flatten().copied().fold(f32::MAX, f32::min);
+    Some(hp.map(|x| x.map_or(1000.0, |x| x - least)))
+}
+
+/// The hp each of our moves surely loses to what they have in the air already: `risks` only knows what is not fired yet.
 pub fn in_the_air(t: &Tracker, s: &State) -> [i32; GOS] {
     let air = t.dark.as_ref().map_or(Vec::new(), |d| d.t.facts.air(&t.engine, s, t.me));
     std::array::from_fn(|g| air.iter().filter(|a| a.out[g] == Some(false)).map(|a| a.hp).sum())
+}
+
+/// The turn to play of these (each with its share of the lines and its result): among the moves with `near` of the lines of the most
+/// searched one that by the search's own results lose less than they save, the one that saves the most, if that is enough to count;
+/// with what is searched most of its attacks. What `air` surely hits it with counts beside the risk. None: the search's own.
+pub fn safer(turns: &[(RawTurn, f32, f32)], risks: &[f32; GOS], air: &[i32; GOS], near: f32, worth: f32) -> Option<usize> {
+    let mut lines = [0.0f32; GOS];
+    let mut most: [Option<usize>; GOS] = [None; GOS];
+    for (i, a) in turns.iter().enumerate() {
+        let go = go_of(&a.0);
+        lines[go] += a.1;
+        if most[go].map_or(true, |k| a.1 > turns[k].1) {
+            most[go] = Some(i);
+        }
+    }
+    let first = (0..GOS).max_by(|a, b| lines[*a].total_cmp(&lines[*b]))?;
+    let had = turns[most[first]?].2;
+    let saves = |g: usize| risks[first] + air[first] as f32 - risks[g] - air[g] as f32;
+    let good = |g: &usize| lines[*g] >= near * lines[first] && saves(*g) >= COUNTS && most[*g].is_some_and(|i| turns[i].2 + worth * saves(*g) >= had);
+    (0..GOS).filter(good).max_by(|a, b| saves(*a).total_cmp(&saves(*b))).and_then(|g| most[g])
 }
 
 /// What the other takes of a setup it has on us right after a turn out of its sight.
@@ -350,6 +393,30 @@ mod tests {
         assert!(what.contains("columns-12hp-x.pack: "), "{what}");
         assert_eq!(settle(&pb, &Engine::shipped("arena-21")), Ok(()));
         assert_eq!(settle(&Playbook::default(), &Engine::shipped("columns-21")), Ok(()));
+    }
+
+    #[test]
+    fn the_least_risk_of_the_moves_about_as_good() {
+        let (mut risks, mut air) = ([0.0; GOS], [0; GOS]);
+        (risks[1], risks[2], risks[3]) = (1.0, 0.4, 0.0);
+        let turn = |d: u8| RawTurn::step(d);
+        let turns = [(turn(0), 0.5, 0.0), (turn(1), 0.3, 0.0), (turn(2), 0.05, 0.0), (turn(3), 0.15, 0.0)];
+        // (two steps have no risk: one with a third of the lines of the first, one with a tenth)
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(3));
+        assert_eq!(safer(&turns, &risks, &air, 0.5, 0.01), Some(1));
+        assert_eq!(safer(&turns, &risks, &air, 0.9, 0.01), None);
+        // (what it saves is less than the search says it loses)
+        let mut worse = turns;
+        worse[3].2 = -0.011;
+        assert_eq!(safer(&worse, &risks, &air, 0.25, 0.01), Some(1));
+        // (a shot in the air hits it there)
+        air[4] = 12;
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(1));
+        risks[1] = 0.04;
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), None);
+        // (it hits the first of the search too: out of there)
+        air[1] = 12;
+        assert_eq!(safer(&turns, &risks, &air, 0.25, 0.01), Some(1));
     }
 
     #[test]

@@ -474,6 +474,16 @@ pub struct Playbook {
     pub plan_within: f64,
     /// And what every hp a move is behind the best costs it, of the network's value. 0: off.
     pub plan_price: f64,
+    /// (`crate::dark`) On turns out of the other's sight: what every hp a move loses on average to its shots from there costs
+    /// it, of the network's value. 0: off.
+    pub unseen_price: f64,
+    /// (`crate::dark`) On those turns the move of least risk is played among those with at least this share of the lines of the
+    /// most searched one. 0: off.
+    pub unseen_near: f64,
+    /// what a hp saved from their shots out of sight may cost by the search's results (see `dark`)
+    pub unseen_worth: f64,
+    /// (`crate::dark`) With one of those two: how much going after the other or exploring counts beside the risk. 0: off.
+    pub unseen_seek: f64,
     /// (`crate::dark`) A folder with the setups lists (MAP-12hp.pack, MAP-5hp.pack): on turns out of the other's sight a move is changed where another one
     /// leaves the other at least a hp less of these setups. "": off.
     pub unseen_open: String,
@@ -929,6 +939,10 @@ impl Default for Playbook {
             setups: String::new(),
             plan_within: 0.0,
             plan_price: 0.0,
+            unseen_price: 0.0,
+            unseen_near: 0.0,
+            unseen_worth: 0.01,
+            unseen_seek: 0.0,
             unseen_open: String::new(),
             unseen_goals: false,
             plan_ticks: 3,
@@ -1397,6 +1411,18 @@ impl Playbook {
         }
         if let Some(a) = v.get("plan_terms").and_then(Value::as_array) {
             p.plan_terms = a.iter().filter_map(Value::as_f64).collect();
+        }
+        if let Some(x) = v.get("unseen_price").and_then(Value::as_f64) {
+            p.unseen_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("unseen_worth").and_then(Value::as_f64) {
+            p.unseen_worth = x.max(0.0);
+        }
+        if let Some(x) = v.get("unseen_near").and_then(Value::as_f64) {
+            p.unseen_near = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
+            p.unseen_seek = x.clamp(0.0, 4.0);
         }
         if let Some(x) = v.get("unseen_open").and_then(Value::as_str) {
             p.unseen_open = x.to_string();
@@ -4375,6 +4401,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let inside = t.possible.get((real[1] * e.map.w + real[0]) as usize).copied().unwrap_or(false);
         PV_GUESS_LAST.with(|l| l.set(Some(GuessSeen { on_truth: on, off_by: chebyshev(places[0].0.pos, real), guesses: places.len() as u32, possible: open, truth_possible: inside })));
     }
+    // (what their shots from out of sight cost each of our moves)
+    let dark = crate::dark::risks(t, pb);
     // (beside the search, for the choice after it)
     let ahead = crate::dark::ahead(t, pb, s);
     let begun = started.elapsed().as_millis() as u64;
@@ -4420,7 +4448,10 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             o.power_until = o.power_until.max(known.power_until);
         }
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { tactics: tactics(pb, e), lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..root_of(t, pb, &root) };
+        let mut config = PvConfig { tactics: tactics(pb, e), lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..root_of(t, pb, &root) };
+        if let Some(dark) = &dark {
+            config.root_price[me].iter_mut().zip(dark).for_each(|(p, hp)| *p += hp * pb.unseen_price as f32);
+        }
         (root, config)
     };
     // several trees take the guesses side by side, each some of them: all are searched here
@@ -4591,6 +4622,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         (turn, q) = (pick.0, pick.2);
     }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
+        (turn, q) = (pooled[i].0, pooled[i].2);
+    }
+    if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, &crate::dark::in_the_air(t, s), pb.unseen_near as f32, pb.unseen_worth as f32)) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     // (the search ends about when the move's time does: what isn't there a few ms later is left out)
