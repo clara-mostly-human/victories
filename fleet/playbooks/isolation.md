@@ -1,4 +1,4 @@
-# The scout with the isolation network on columns
+# The scout with the isolation networks on columns and pillars
 
 spy-master's version 11 (`eb086ebae`, live since Dec 22) with these additions, each off unless the playbook turns it on. The crate of the GPU
 search is version 11's, byte for byte, so nothing new runs on the chip but shots ahead of a moving target in the searches over guesses, which
@@ -8,12 +8,47 @@ the search at an opponent in sight has had since version 10.
 |---|---|
 | `maps` | settings of one map, laid over the others when a match is played there |
 | `track_unseen` | hp, timers and pads of an opponent out of sight are worked out from what is shown (da53bdfc0), and how long it has stood in the zone |
+| `track_healing` | a hidden opponent gets what the pads it walks onto give (hp, power-up), in every guess for itself, and a pad seen empty that we did not take tells what it got. Without it an opponent that healed out of sight kept its old hp |
+| `tree_pv_fog_timers` | every guess at a hidden opponent keeps what is known of its guns' reload times and its power-up, from shots and blasts in view; without it its guns count as ready |
+| `track_shot_origin` | a shot that comes into view tells the tile its hidden shooter stood on |
 | `tree_pv_carry` | the guesses at a hidden opponent go on while we can't act (our own dashes); without it each dash makes the bot forget them |
 | `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
 
-`isolation.json`: columns with the network that taught itself in isolation (each side sees only its own view, 512x256 from blank). There the
-search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden (`tree_pv_fog_ticks` 1000), as in
-its lessons. The other two maps as spy-master, with its networks, plus `track_unseen` and `tree_pv_carry`.
+`isolation.json` is shock-trooper's version 17 (Dec 23) with `track_healing`, `tree_pv_fog_timers` and `track_shot_origin` added and generation
+140 on columns in place of 100. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
+512x256 from blank). There the search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden
+(`tree_pv_fog_ticks` 1000), as in their lessons. The open map as spy-master, with its network, plus `track_unseen`, `track_healing`,
+`tree_pv_fog_timers`, `track_shot_origin` and `tree_pv_carry`.
 
-**Beside spy-master on one GPU:** a search gets GPU time by the lines it has waiting. This one has `tree_pv_flow_out` 1 and
-`tree_pv_flow_waiting` 512 to spy-master's 2 and 2,048. Its store is 800,000 positions, about 0.9 GB.
+**On the GPU:** `tree_pv_flow_out` 2 and `tree_pv_flow_waiting` 2,048, as spy-master and as in version 17. Its store is 800,000 positions, about
+0.9 GB.
+
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c140-p90/`:
+
+- `columns-21.json`: `isolation/scout/columns-21-g140.json` of the shared folder, generation 140 of the self-play, sha256
+  `ff9fef3f372fdadc5b0b4efdc5da520b04734538f233e40378b2165450a895b5`. Against generation 100 (version 17's), both from their own view and both
+  with the three new settings: 62.8% +-7.3 at 800 lines (160 games), 60.5% +-10.2 at 10,000 lines (76 games), more games under way. Against
+  the live columns network at 10,000 lines: 81.0% +-11.1 (generation 100: 72.8% +-6.4)
+- `pillars-21.json`: generation 90 of the self-play, version 17's own file, sha256
+  `22cb9b26d814f2b96f497e1a629bf0b9224684c7a31b2b588a301e2a01052a4c`
+- `arena-21.json`: version 17's own file, a copy out of `scout-nets/big-gpu-v11d`
+
+**The three new settings**, with against without, 200 games each at 800 lines: `track_healing` columns 59.5% +-6.5, pillars 49.8% +-5.4; the other
+two together columns 53.0% +-7.1, pillars 58.2% +-6.7; all three on the open map 50.0% +-6.9 (160 games).
+
+`scout-nets/wide` stays the folder for the processor on the open map.
+
+**Build** (on the Mac): commit 40cca7a3a or later, for the three new settings; an older program passes over them. Networks with 663 inputs need
+249e0e4 or later.
+**Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
+**Way back**: version 17's playbook, its folder `isolation-c100-p90` and its release; nothing else is touched.
+
+**Checked in the cloud, on the processor (no Mac at hand):**
+
+- With the new keys off, 8 whole games at 600 lines (columns and pillars) are turn for turn those of version 11.
+- The search on the GPU, with the processor in its place, decides every tick of a columns game under these settings (`tests/pvflow.rs`).
+- By the ladder's clock, one second a turn, frames held up to 700 ms, 2.5 s stalls and repeated hellos: every game ended by the rules, no
+  output that is not JSON, middle think time 458 to 470 ms on a busy machine. Turns were lost where the frame was held for about 500 ms or more
+  or in a stall, and three at the start of the first columns game while the network was read; since 74027c25b it is read before the first match.
+**Look at on the Mac after the start:** `gpu search: ... ready` in the log, the note `pv-gpu-flow-guess` on ticks out of sight on columns with
+the lines they had, and spy-master's own lines a move while both play.
