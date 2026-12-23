@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
+use victris_gpusearch::cores::{self, Cores, Nets};
 use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
 use victris_gpusearch::joint::{Joint, JointHow};
@@ -103,6 +104,10 @@ pub struct Ways {
     pub engine: bool,
     /// how far the search and the Neural Engine's two threads leave the fast cores to the machine's other bots
     pub spare: rank::Leaves,
+    /// for the Neural Engine's batches: so many threads that do the GPU's part of them, and how far they leave the fast cores to others (`cores::open`); 0: the GPU
+    /// does it. Like `nodes` from the first search on
+    pub cores: u32,
+    pub cores_spare: rank::Leaves,
     /// so many lines at most from one turn to the next, those in the wait for the next tick too; 0: as many as the time allows
     pub most: u32,
     /// `Flow::weighing`
@@ -311,14 +316,28 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
         } else {
             None
         };
-        let chip: Box<dyn Chip + Send> = if STAND_IN.load(Relaxed) {
+        let alone = ways.cores > 0 && (nine || ways.engine && ways.waves == 0);
+        let chip: Box<dyn Chip + Send> = if STAND_IN.load(Relaxed) && alone {
+            let nets = Nets::new(parts.iter().map(|p| p.0), 128);
+            Box::new(Cores::new(parts, &how, 128, Box::new(nets), ways.cores as usize, ways.cores_spare)?.silent_while(&SILENT))
+        } else if STAND_IN.load(Relaxed) {
             let mut slow = Slow::new(parts, &how, 128, 2);
             slow.silent = Some(&SILENT);
             slow.early = ways.engine;
             Box::new(slow)
         } else if nine || ways.engine && ways.waves == 0 {
-            rank::spare_helpers(ways.spare);
-            open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
+            let by_cores = if alone { cores::open(parts.clone(), &how, dir.as_ref(), ways.cores as usize, ways.cores_spare, &SILENT) } else { Err(String::new()) };
+            match by_cores {
+                Ok(c) => {
+                    eprintln!("gpu search: {} threads on the slow cores make the batches, and the Neural Engine runs the network", ways.cores);
+                    Box::new(c)
+                }
+                Err(why) => {
+                    if alone { eprintln!("gpu search: {why}: the GPU makes the batches, not the slow cores"); }
+                    rank::spare_helpers(ways.spare);
+                    open_beside(parts, &how, BATCH, dir.as_ref(), &SILENT)?
+                }
+            }
         } else {
             open(parts, &how, BATCH, ways.side, &SILENT)?
         };

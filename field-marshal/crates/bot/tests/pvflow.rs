@@ -115,19 +115,21 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     println!("every tick: {} ticks, {searches} searches", g.ticks);
     assert!(g.mismatches == 0 && counts()[4] == before[4] && searches as i32 > 2 * g.ticks, "not every tick was decided by this search");
 
-    // with the Neural Engine's order of things: a batch's values come before its lists of turns
-    let beside = std::env::temp_dir().join(format!("pvflow-beside-{}", std::process::id()));
-    std::fs::create_dir_all(&beside).unwrap();
-    std::fs::copy(format!("{nets}/pillars-21.json"), beside.join("pillars-21.json")).unwrap();
-    let engine = Playbook { tree_pv_flow_engine: true, tree_pv_flow_spare: 2, tree_pv_gpu_dir: beside.to_str().unwrap().into(), tree_pv_flow_known: 1 << 14, ..with.clone() };
-    assert!(!Playbook::default().tree_pv_flow_engine && Playbook::default().tree_pv_flow_spare == 0);
-    assert_eq!(wait(beside.to_str().unwrap(), engine.flow_ways()), 1);
-    std::fs::remove_dir_all(&beside).unwrap();
-    let before = counts();
-    let g = play(&Engine::shipped("pillars-21"), 16, [&engine, &engine]);
-    let after = counts();
-    println!("values first: {} ticks, {} searches, {} lines", g.ticks, after[0] - before[0], after[2] - before[2]);
-    assert!(g.mismatches == 0 && after[4] == before[4] && (after[0] - before[0]) as i32 > g.ticks / 2 && after[1] > before[1] + 10);
+    // with the Neural Engine's order of things: a batch's values come before its lists of turns; and with threads of their own that make the batches
+    for cores in [0, 3] {
+        let beside = std::env::temp_dir().join(format!("pvflow-beside-{}-{cores}", std::process::id()));
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::copy(format!("{nets}/pillars-21.json"), beside.join("pillars-21.json")).unwrap();
+        let engine = Playbook { tree_pv_flow_engine: true, tree_pv_flow_spare: 2, tree_pv_flow_cores: cores, tree_pv_flow_out: 3, tree_pv_gpu_dir: beside.to_str().unwrap().into(), tree_pv_flow_known: 1 << 14, ..with.clone() };
+        assert!(!Playbook::default().tree_pv_flow_engine && Playbook::default().tree_pv_flow_spare == 0 && Playbook::default().tree_pv_flow_cores == 0);
+        assert_eq!(wait(beside.to_str().unwrap(), engine.flow_ways()), 1);
+        std::fs::remove_dir_all(&beside).unwrap();
+        let before = counts();
+        let g = play(&Engine::shipped("pillars-21"), 16, [&engine, &engine]);
+        let after = counts();
+        println!("values first, {cores} threads: {} ticks, {} searches, {} lines", g.ticks, after[0] - before[0], after[2] - before[2]);
+        assert!(g.mismatches == 0 && after[4] == before[4] && (after[0] - before[0]) as i32 > g.ticks / 2 && after[1] > before[1] + 10);
+    }
 
     // no more than so many lines from turn to turn, those of the wait for the next tick among them
     let few = Playbook { tree_pv_flow_lines: 300, tree_pv_fog_ticks: 0, ..with.clone() };

@@ -14,6 +14,7 @@ use victris_engine::Engine;
 
 pub mod clock;
 pub mod corenet;
+pub mod cores;
 pub mod flow;
 pub mod game;
 pub mod joint;

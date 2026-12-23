@@ -18,6 +18,8 @@
 //! GPUSEARCH_MODELS=FOLDER: the Neural Engine runs the network (`flow::open_beside`), by its models of the same networks. With GPUSEARCH_BUSY
 //! it says too how much of the move the Neural Engine was at work, with how many boards a run. (Two runs at once count twice.)
 //! GPUSEARCH_SPARE=1 or 2: the search and those two threads leave the fast cores to others, as `rank` has it; h1 or h2: only the two threads.
+//! GPUSEARCH_CORES=5, with those models: so many threads on the slow cores make the batches, and the GPU has nothing to do with them (`cores`); 5h1: they get a
+//! fast core while nobody else wants it, 5h0: always. "Its own threads" is how long these worked then, all together. Without models the network is on them too.
 //! GPUSEARCH_NOTES=FILE: when each batch was handed over, on the GPU and in the Neural Engine, in a move in the middle of each map and way (`notes`).
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::Engine;
+use victris_gpusearch::cores::{self, Cores, Nets};
 use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Slow};
 use victris_gpusearch::game::{game, padded};
 use victris_gpusearch::turns::{Sharing, Turns};
@@ -67,7 +70,19 @@ fn main() {
     let spare = std::env::var("GPUSEARCH_SPARE").unwrap_or_default();
     let leaves: rank::Leaves = spare.trim_start_matches('h').parse().unwrap_or(0);
     rank::spare_helpers(leaves);
-    let opened = match std::env::var_os("GPUSEARCH_MODELS") {
+    let cores = std::env::var("GPUSEARCH_CORES").ok().map(|v| {
+        let (threads, leaves) = v.split_once('h').unwrap_or((&v, "2"));
+        (threads.parse::<usize>().expect("a number of threads"), leaves.parse::<rank::Leaves>().expect("0, 1 or 2"))
+    });
+    let opened: Result<Box<dyn Chip + Send>, String> = match std::env::var_os("GPUSEARCH_MODELS") {
+        Some(models) if cores.is_some() => {
+            let (threads, leaves) = cores.unwrap();
+            cores::open(parts.clone(), &how, models.as_ref(), threads, leaves, &NEVER).map(|c| Box::new(c) as Box<dyn Chip + Send>)
+        }
+        None if cores.is_some() => {
+            let nets = Nets::new(parts.iter().map(|p| p.0), 256);
+            Cores::new(parts.clone(), &how, 256, Box::new(nets), cores.unwrap().0, 0).map(|c| Box::new(c) as Box<dyn Chip + Send>)
+        }
         Some(models) => open_beside(parts.clone(), &how, size, models.as_ref(), &NEVER),
         None => open(parts.clone(), &how, size, std::env::var_os("GPUSEARCH_SIDE").is_some(), &NEVER),
     };
