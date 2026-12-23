@@ -28,6 +28,9 @@ had, by the first move they ask for: what it did instead and what was left 3 to 
 `cooldown_race.py`: what the loser of a 12+ setup had used, and how long before; how often a turn is one by what the other one has cooling.
 `new_lines.py LEAST FILE OUT SPREAD-RESULTS..`: the lines of a finished file that come from the last spreading only, for the checker.
 `cash_in.py`: what playing our own setups right would have been worth in real hp 5 to 30 ticks later.
+`whole_games.py`: for any set of games: how often each side gets into a setup, how often it plays it, the hp it leaves.
+`real_turns.py`: the same question on 1,500 turns out of songbird's real games, one tick of a bot from each, next to what the real player did.
+`solved.py`: which of a solved position's 17 moves a real turn is.
 
 Frost (a frost hits 6 ticks after the throw, so the 3-tick setups can't hold one). `fr/` is the work folder of these:
 `frost_windows.py`: how often a side can throw at someone whose dash is gone for 7+ ticks, throws and hits; `frost_after.py`: the hp 7 and 15 ticks later.

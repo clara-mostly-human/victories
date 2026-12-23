@@ -11,18 +11,7 @@ for p in glob.glob('r4/a--00set*')+glob.glob('res/a--00set5h*'):
         ws=[(x['d'],x['worth']) for x in v['rows'] if 'worth' in x]
         if r and ws: V[K[v['g']]]=(r[-1]['ours'],r[-1]['theirs'],max(ws))
 print(len(V),'positions with prices')
-IX=[(0,-1),(1,-1),(1,0),(1,1),(0,1),(-1,1),(-1,0),(-1,-1)]
-def mir(a,b):
-    best=None
-    for mx in(0,1):
-        for my in(0,1):
-            f=lambda p:(20-p[0] if mx else p[0],20-p[1] if my else p[1])
-            A,B=f(a),f(b); c=(A[1],A[0],B[1],B[0])
-            if best is None or c<best[0]: best=(c,mx,my)
-    return best[1:]
-def turn(u,m):
-    if u==0: return 0
-    k=0 if u<9 else 8; d=IX[u-1-k]; d=(-d[0] if m[0] else d[0],-d[1] if m[1] else d[1]); return 1+k+IX.index(d)
+from solved import WAYS as IX, mirrors as mir, turn
 def price(g,t,seat):
     """-> (what the real move gave up, worth, list of all moves' prices)"""
     v=T[(g,t)]; a,b=v['f']; ka,kb=key(a,b,N),key(b,a,N); k=min(ka,kb); e=V.get(k)
