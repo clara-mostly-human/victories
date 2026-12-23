@@ -18,7 +18,7 @@ use victris_engine::turn::{DirIn, RawTurn};
 use victris_engine::unseen::{Tables, Unseen};
 use victris_engine::Engine;
 
-const ARMS: [&str; 8] = ["record", "record, dodging", "least risk", "stand", "record unless 0.02 hp safer", "record unless 0.05 hp safer", "record unless 0.2 hp safer", "record unless 0.1 hp safer"];
+const ARMS: [&str; 11] = ["record", "record, dodging", "least risk", "stand", "record unless 0.02 hp safer", "record unless 0.05 hp safer", "record unless 0.2 hp safer", "record unless 0.1 hp safer", "record unless 0.05 hp safer, then any move", "record unless 0.05 hp safer, then the worst", "any move in one turn of ten"];
 const TAIL: usize = 5;
 
 fn go(k: usize) -> RawTurn {
@@ -187,6 +187,17 @@ fn run(e: &Engine, r: &victris_engine::replay::Replay, from: &State, u: &Unseen,
                 4 => unless(0.02),
                 5 => unless(0.05),
                 6 => unless(0.2),
+                // (controls: its shots are aimed at the recorded way, so any other way loses less to them)
+                8 | 9 | 10 => {
+                    let all: Vec<usize> = (0..GOS).filter(|g| may(*g) && *g != real).collect();
+                    let dice = (s.tick as u64 * 0x9E37_79B9_7F4A_7C15 ^ r.seed as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 33;
+                    let go_other = if arm == 10 { dice % 10 == 3 } else { hp(real) - hp(least) > 0.05 };
+                    match all.len() {
+                        n if n == 0 || !go_other => real,
+                        _ if arm == 9 => *all.iter().max_by(|a, b| hp(**a).total_cmp(&hp(**b))).unwrap(),
+                        n => all[(dice / 10) as usize % n],
+                    }
+                }
                 _ => unless(0.1),
             };
             let play = dodge(e, &s, i, &v).filter(|d| d[want] > 0).map_or(want, |d| (0..GOS).min_by(|a, b| (d[*a], hp(*a)).partial_cmp(&(d[*b], hp(*b))).unwrap()).unwrap());
