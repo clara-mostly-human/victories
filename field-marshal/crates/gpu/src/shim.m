@@ -167,7 +167,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // same buffers. The kernels are compiled once for all the queues that use them.
 
 // (31 of them can be bound at a time)
-#define NBUF2 128
+#define NBUF2 176
 #define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables
@@ -188,6 +188,15 @@ static inline int shared_buf2(int w) { return w < 4 || w == 5 || w == 8 || w == 
     id<MTLCommandBuffer> pending[NSLOTS];
 }
 @end
+
+// How many groups of 32 a run has: a number, or where a kernel before it has written it down (0xFF: at that byte of buffer 26;
+// 0xFE: of the buffer in the byte after it)
+static inline int is_told(uint32_t n) { return n >> 25 == 0x7F; }
+static id<MTLBuffer> told_of(VLast* g, int slot, uint32_t n) {
+    int w = n >> 24 == 0xFF ? 26 : n >> 16 & 0xFF;
+    return g->bufs[shared_buf2(w) ? 0 : slot][w];
+}
+static uint32_t told(VLast* g, int slot, uint32_t n) { return is_told(n) ? *(const uint32_t*)((const char*)told_of(g, slot, n).contents + (n & 0xFFFF)) : n; }
 
 // `entries`: the kernels' names, in the order they run, with commas between
 void* vlast_open(const char* src, const char* entries, char* err, size_t errlen) {
@@ -323,7 +332,7 @@ void vlast_prof(double* ms, uint64_t* runs) {
 }
 // VLAST_DUMP=NUMBER:LEAST:SKIP:FOLDER,..., with VLAST_PROF: every buffer as it is before the first
 // run of that kernel with so many groups of 32 (or threads), after SKIP of them, one file each.
-static void dump(id<MTLBuffer> __strong* at, uint32_t which, uint32_t n, id<MTLBuffer> told) {
+static void dump(VLast* g, int slot, id<MTLBuffer> __strong* at, uint32_t which, uint32_t n) {
     static int asked = -1, done[8];
     static unsigned number[8], least[8], skip[8];
     static char all[8][512];
@@ -339,7 +348,7 @@ static void dump(id<MTLBuffer> __strong* at, uint32_t which, uint32_t n, id<MTLB
     int i = 0;
     while (i < asked && (done[i] || which != number[i])) i++;
     if (i == asked) return;
-    uint32_t has = n >> 24 == 0xFF ? *(const uint32_t*)((const char*)told.contents + (n & 0xFFFF)) : n;
+    uint32_t has = told(g, slot, n);
     if (has < least[i] || skip[i]-- > 0) return;
     done[i] = 1;
     const char* to = all[i];
@@ -432,15 +441,15 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
             at[which & 0xFF] = g->bufs[s][n];
             continue;
         }
-        dump(at, which, n, g->bufs[slot][26]);
+        dump(g, slot, at, which, n);
         take(g, slot, at, what + 2 * k, runs - k, 9, 27);
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
         id<MTLComputePipelineState> pso = g->psos[which];
         [enc setComputePipelineState:pso];
-        if (n >> 24 == 0xFF) {
-            [enc dispatchThreadgroupsWithIndirectBuffer:g->bufs[slot][26] indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (is_told(n)) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:told_of(g, slot, n) indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
             NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
             [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -450,11 +459,11 @@ static int one_by_one(void* p, int slot, const uint32_t* what, int runs) {
         [cb waitUntilCompleted];
         prof_ms[which % NKERNELS] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         prof_runs[which % NKERNELS]++;
-        prof_items[which % NKERNELS] += n >> 24 == 0xFF ? *(const uint32_t*)((const char*)g->bufs[slot][26].contents + (n & 0xFFFF)) : n;
+        prof_items[which % NKERNELS] += told(g, slot, n);
         // (VLAST_EACH=NUMBER: every run of that one)
         static int each = -2;
         if (each == -2) each = getenv("VLAST_EACH") ? atoi(getenv("VLAST_EACH")) : -1;
-        if ((int)which == each) fprintf(stderr, "EACH %u %.3f\n", n >> 24 == 0xFF ? *(const uint32_t*)((const char*)g->bufs[slot][26].contents + (n & 0xFFFF)) : n, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
+        if ((int)which == each) fprintf(stderr, "EACH %u %.3f\n", told(g, slot, n), (cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
         g->pending[slot] = cb;
     }
     // (so far, now and then: of a run that is stopped there is no end)
@@ -515,8 +524,8 @@ static int by_clock(void* p, int slot, const uint32_t* what, int runs) {
             for (int w = 0; w < 31; w++) [enc setBuffer:at[w] offset:0 atIndex:w];
             id<MTLComputePipelineState> pso = g->psos[which];
             [enc setComputePipelineState:pso];
-            if (n >> 24 == 0xFF) {
-                [enc dispatchThreadgroupsWithIndirectBuffer:g->bufs[slot][26] indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (is_told(n)) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:told_of(g, slot, n) indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             } else {
                 NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;
                 [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -585,8 +594,8 @@ int vlast_commit(void* p, int slot, const uint32_t* what, int runs) {
             id<MTLComputePipelineState> pso = g->psos[which];
             [enc setComputePipelineState:pso];
             // (as many groups of 32 as a kernel before it has written down)
-            if (n >> 24 == 0xFF) {
-                [enc dispatchThreadgroupsWithIndirectBuffer:g->bufs[slot][26] indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (is_told(n)) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:told_of(g, slot, n) indirectBufferOffset:n & 0xFFFF threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 continue;
             }
             NSUInteger tg = pso.maxTotalThreadsPerThreadgroup < 64 ? pso.maxTotalThreadsPerThreadgroup : 64;

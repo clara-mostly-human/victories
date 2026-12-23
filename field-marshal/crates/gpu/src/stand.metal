@@ -45,5 +45,4 @@ inline int worth_of(int hp, int win) { return hp > 0 ? hp : -win; }
 inline uint stand_pair(device const GStandGame& q, uint side, uint own, uint other) {
     return q.ends + (side == 0 ? own * q.nb[1] + other : other * q.nb[1] + own);
 }
-constant uint CAP_STANDS = 1024;                // made in a round, at the most (half of `CAP_NEED`)
 constant uint STAND_MASK = (1u << 18) - 1;      // (`STAND_BITS`)

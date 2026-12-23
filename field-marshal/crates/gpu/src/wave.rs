@@ -535,7 +535,8 @@ impl LastGpu {
         };
     }
 
-    fn wave_places(&self, r: u32) -> Vec<u32> {
+    /// What is where for the kernels of layer `r`.
+    pub fn wave_places(&self, r: u32) -> Vec<u32> {
         places(&[(4, V_STATES), (6, V_NODES), (7, V_BOUNDS), (8, V_ASKS), (9, V_KEYS), (10, V_TABLE), (11, V_STRIPS), (12, V_CELLS), (13, V_TURNS), (14, V_MISSES), (15, V_BORN), (16, V_ASKED), (17, V_ACT), (18, V_ESTS), (19, V_MIXES), (20, V_TODO), (27, V_AIMS), (28, V_FIELDS), (29, V_EXTRAS), (25, V_LAYER + r as i32)])
     }
     /// The kernels of a wave, by part: a new wave begins; down through layer `r` up to its new
@@ -640,16 +641,35 @@ impl LastGpu {
     pub fn wave_frost(&self) -> bool {
         std::env::var("WAVE_VEILS").map_or(239, |v| v.parse::<u32>().unwrap()) & 32 != 0
     }
+    /// Every last tick met: its world, its key and what it is worth.
+    pub fn wave_lasts(&self) -> impl Iterator<Item = (u8, u128, f32)> + '_ {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        let n = h.nmax as usize;
+        let (states, keys, bounds) = (self.buf_of::<WvState>(0, V_STATES, n), self.buf_of::<[u64; 2]>(0, V_KEYS, n), self.buf_of::<[f32; 2]>(0, V_BOUNDS, n));
+        (n - h.lasts as usize..n).map(|i| (states[i].world, (keys[i][0] as u128) << 64 | keys[i][1] as u128, (bounds[i][0] + bounds[i][1]) * 0.5))
+    }
+    /// The chances of a last tick, as they lie there.
+    pub fn wave_chances(&self, i: u32) -> [Vec<u16>; 2] {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        let at = 2 * h.nmid as usize * h.fs as usize + 2 * (h.nmax - 1 - i) as usize * TILES;
+        [0, TILES].map(|k| self.buf_of::<u16>(0, V_FIELDS, at + 2 * TILES)[at + k..at + k + TILES].to_vec())
+    }
     pub fn wave_state(&self, i: u32) -> WvState {
         self.buf_of::<WvState>(0, V_STATES, i as usize + 1)[i as usize]
     }
     /// The new positions of the part of layer `r` that was last played.
     pub fn wave_born(&self, r: u32) -> Vec<Born> {
-        let n = self.buf_of::<Head>(0, HEAD, 1)[0].l[r as usize].born.n as usize;
-        let born = self.buf_of::<u32>(0, V_BORN, n);
-        born.iter()
+        self.wave_these(0..self.wave_births(r))
+    }
+    pub fn wave_births(&self, r: u32) -> u32 {
+        self.buf_of::<Head>(0, HEAD, 1)[0].l[r as usize].born.n
+    }
+    /// Some of them.
+    pub fn wave_these(&self, which: impl Iterator<Item = u32>) -> Vec<Born> {
+        which
+            .map(|k| self.buf_of::<u32>(0, V_BORN, k as usize + 1)[k as usize])
             .map(|m| {
-                let m = self.buf_of::<[u64; 4]>(0, V_MISSES, *m as usize + 1)[*m as usize];
+                let m = self.buf_of::<[u64; 4]>(0, V_MISSES, m as usize + 1)[m as usize];
                 let (cell, node) = (m[2] as usize & 0x7FFF_FFFF, m[3] as u32);
                 let c = self.buf_of::<Cell>(0, V_CELLS, cell + 1)[cell];
                 let of = self.buf_of::<[u32; 4]>(0, V_STRIPS, c.child as usize + 1)[c.child as usize];

@@ -43,6 +43,12 @@ pub struct Went {
     /// lists of turns that are not the same, and turns in them
     pub lists: usize,
     pub turns: u32,
+    /// last ticks looked at here too, and those that are not the same on the GPU; the chances behind them, added up, there and here;
+    /// and why some were left to the CPU
+    pub ends: [u64; 2],
+    pub chances: [f64; 2],
+    pub whys: std::collections::BTreeMap<u32, u64>,
+    pub last: victris_gpu::ends::Ends,
 }
 
 /// What the CPU still does.
@@ -222,6 +228,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
 #[allow(clippy::too_many_arguments)]
 fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, mut shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
     gpu.depth = depth;
+    gpu.ends = Default::default();
     let mut wins = Windows::default();
     let mut there = Vec::new();
     for g in all {
@@ -244,7 +251,9 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
     // (whose map and rules, and the position)
     let mut seen: HashMap<u32, (usize, State)> = all.iter().enumerate().map(|(i, g)| (i as u32, (i, g.s))).collect();
     let mut first = true;
-    let mut lasts: Vec<(usize, u128, f32)> = Vec::new();
+    // (WAVE_ENDS: 0 the last ticks are worked out here, 1 on the GPU, 2 on both, to compare)
+    let ends_on: u32 = std::env::var("WAVE_ENDS").map_or(1, |v| v.parse().unwrap());
+    let mut left_over: std::collections::HashSet<u32> = Default::default();
     let tree = std::env::var("WAVE_TREE").ok();
     let frost = gpu.wave_frost();
     // (WAVE_SHELF_ALL=1: those with something in the air too)
@@ -276,9 +285,38 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
             let mut whose: Vec<u32> = Vec::new();
             let mut worth: Vec<f32> = Vec::new();
             while gpu.wave_left() > 0 {
-                let l = gpu.wave_part(r);
+                let mut l = gpu.wave_part(r);
+                let there_too = r == 2 && ends_on > 0 && dump.is_none() && tree.is_none();
+                if there_too {
+                    gpu.ends_part(0, &mut l);
+                }
                 went.run(gpu, &l)?;
-                for b in gpu.wave_born(r) {
+                let mut born = Vec::new();
+                if there_too {
+                    // (some may wait for ways to stand, and there is only so much room at once; what the GPU can not work out is for here)
+                    let births = gpu.wave_births(r);
+                    let mut back = Vec::new();
+                    loop {
+                        let (next, b) = gpu.ends_done(births);
+                        back.extend(b);
+                        let Some(from) = next else { break };
+                        let mut l = gpu.wave_places(r);
+                        gpu.ends_part(from, &mut l);
+                        went.run(gpu, &l)?;
+                    }
+                    if ends_on == 2 || by.check {
+                        born = gpu.wave_born(r);
+                        for b in &back {
+                            *went.whys.entry(b.1).or_insert(0) += 1;
+                        }
+                        left_over = back.iter().map(|b| b.0).collect();
+                    } else {
+                        born = gpu.wave_these(back.iter().map(|b| b.0));
+                    }
+                } else {
+                    born.extend(gpu.wave_born(r));
+                }
+                for (nth, b) in born.into_iter().enumerate() {
                     let (i, from) = &seen[&b.from];
                     let (g, i) = (&all[*i], *i);
                     let mut st = *from;
@@ -318,8 +356,27 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
                         }
                         let t = Instant::now();
                         let (v, on) = (by.last)(i, &st);
+                        let on_here = &on;
                         went.ms[3] += t.elapsed().as_secs_f64() * 1e3;
                         let v = v as f32;
+                        if there_too && (ends_on == 2 || by.check) && !left_over.contains(&(nth as u32)) {
+                            // (what the GPU has made of it stays, and is only looked at)
+                            let u = gpu.wave_bounds(b.node);
+                            let on = gpu.wave_chances(b.node);
+                            went.ends[0] += 1;
+                            if u[0] > v + 1.1e-3 || u[1] < v - 1.1e-3 || u[1] - u[0] > 1.1e-3 {
+                                went.ends[1] += 1;
+                                if went.ends[1] < 5 {
+                                    eprintln!("LAST TICK {v} here, {u:?} on the GPU: {st:?} {:?}", gpu.wave_state(b.node));
+                                }
+                            }
+                            for z in 0..2 {
+                                let sum = |l: &[u16]| l.iter().map(|p| *p as f64 / 43690.0).sum::<f64>();
+                                went.chances[0] += sum(&on[z][..225]);
+                                went.chances[1] += on_here[z].iter().map(|p| *p as f64 / 65535.0).sum::<f64>();
+                            }
+                            continue;
+                        }
                         // (a pad it can come to, by its own step or pushed there)
                         let power = [1 - g.x, g.x].map(|o| {
                             let f = &st.fighters[o];
@@ -330,7 +387,6 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
                             worth.push(v + lead(&st, g.x) as f32);
                         }
                         gpu.wave_set(b.node, [v, v]);
-                        lasts.push((i, b.key, v));
                     } else {
                         let t = Instant::now();
                         lists.put(gpu, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, room.turns)?;
@@ -407,6 +463,7 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
         }
         idle = if went.cells.iter().sum::<u64>() == before { idle + 1 } else { 0 };
         went.told = gpu.wave_told();
+        went.last = gpu.ends;
         (went.lists, went.turns) = (lists.at.len(), lists.used);
         if went.told.full != 0 {
             return Err(format!("no room: {went:?}"));
@@ -426,7 +483,11 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
         }
     }
     hints.clear();
-    hints.extend(lasts.into_iter().map(|(i, k, v)| ((i, k), (v, [Vec::new(), Vec::new()]))));
+    for (w, k, v) in gpu.wave_lasts() {
+        for i in (0..all.len()).filter(|i| there[*i].0.world == w) {
+            hints.insert((i, k), (v, [Vec::new(), Vec::new()]));
+        }
+    }
     for (n, (i, s)) in &seen {
         if let Some(p) = gpu.wave_plan(*n) {
             let r = depth - (s.tick - all[*i].s.tick) as u32;
