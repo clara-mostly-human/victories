@@ -28,6 +28,9 @@ that fails without it.
   pass before it is merged. Merge with a merge commit: other work is built on the commits.
 - A release is built from `main` only. What needs a real chip is one command on the Mac it is for:
   `field-marshal/tools/check-mac.sh NETS [MODELS]`.
+- A change to how the bot searches or chooses a turn is judged by whole games against the release that is live, and its
+  speed is measured: `fleet duel` and `fleet speed` ([fleet/README.md](fleet/README.md#the-speed-test-and-the-play-test)).
+  The numbers go into [fleet/results.md](fleet/results.md).
 - No new settings. An idea under test may have one temporary switch, off by default; when its games are in, it is
   built in or deleted, in a change of its own.
 - The repository is public: no tokens, no networks but the small ones that the tests read, no games.

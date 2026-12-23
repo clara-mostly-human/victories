@@ -11,7 +11,6 @@
     "tree_reuse": true,
     "tree_slam_prior": 0.228,
     "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
-    "tree_pv_weigh": 0.0,
     "tree_pv_nodes": 150000,
     "tree_pv_fog_ticks": 10,
     "tree_pv_lead": 256,

@@ -1,0 +1,42 @@
+# The part of `Tests` that needs a Mac. The Objective-C and Metal parts exist only here. The runner has no Neural Engine to speak of and may have no GPU:
+# the tests say so and pass.
+name: Mac
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  mac:
+    name: builds on a Mac
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: field-marshal
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version | tee rustc.txt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            field-marshal/target
+          key: ${{ runner.os }}-mac-${{ hashFiles('field-marshal/rustc.txt', 'field-marshal/Cargo.lock') }}
+      - name: Build the bot
+        run: cargo build --locked -p marshal --bin marshal 2>&1 | tee build.txt && ! grep "did not compile" build.txt
+      - name: A scout's whole games, with the GPU if there is one
+        run: cargo test --locked -p marshal --test whole
+      - name: The kernels against the engine
+        run: cargo test --locked -p victris-gpusearch --test kernels --test metal -- --nocapture
+      # (it has its own code for Apple's processors, which the Linux job never runs)
+      - name: The search's new loop against the one it replaces
+        run: cargo test --locked -p victris-gpusearch --test lines -- --nocapture

@@ -22,7 +22,7 @@ pub mod autopilot;
 pub mod chip;
 pub mod collect;
 pub mod config;
-
+pub mod duel;
 pub mod fights;
 pub mod gateway;
 pub mod ingest;

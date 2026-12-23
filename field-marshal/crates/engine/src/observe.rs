@@ -7,13 +7,13 @@
 //! two is how the port of the observation rules is checked against the official engine.
 //! The event list is not part of a `View`; events are read separately.
 
-use crate::geom::{add, chebyshev, dir_from_name, ShotBuf, DIR_VEC, P};
+use crate::geom::{add, chebyshev, dir_from_name, ShotBuf, DIR_NAMES, DIR_VEC, P};
 use crate::map::{MapData, PadKind};
 use crate::rules::{CdSlot, Rules, MAX_ATTACKS};
 use crate::state::*;
 use crate::step::{advance_for_danger, zone_radius_at};
 use crate::Engine;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfView {
@@ -355,6 +355,55 @@ impl View {
             next_shrink: next,
             danger,
         }
+    }
+
+    /// The `observation` message of this view, as the ladder sends it, without the events and the time left:
+    /// what `from_json` reads back.
+    pub fn to_json(&self, e: &Engine) -> Value {
+        let attack = |a: u8| e.rules.attacks[a as usize].name.as_str();
+        let buffs = |power: Option<i32>| power.map_or(json!({}), |n| json!({ "power": n }));
+        let me = &self.me;
+        let cooldowns: serde_json::Map<String, Value> = e.rules.cooldown_keys.iter().map(|(name, slot)| {
+            let n = match slot {
+                CdSlot::Move => me.cd_move,
+                CdSlot::Dash => me.cd_dash,
+                CdSlot::Shout => me.cd_shout,
+                CdSlot::Attack(a) => me.cd_attack[*a as usize],
+            };
+            (name.clone(), json!(n))
+        }).collect();
+        let mut zone = json!({ "radius": self.zone_radius });
+        if let Some((radius, ticks)) = self.next_shrink {
+            zone["next_radius"] = json!(radius);
+            zone["shrinks_in"] = json!(ticks);
+        }
+        json!({
+            "type": "observation",
+            "tick": self.tick,
+            "self": {
+                "id": me.id, "pos": me.pos, "hp": me.hp, "max_hp": me.max_hp, "state": me.state.name(), "state_ticks_left": me.state_ticks_left,
+                "slow_ticks_left": me.slow_ticks_left, "buffs": buffs(me.power_ticks_left), "cooldowns": cooldowns,
+            },
+            "enemies": self.enemy.iter().map(|o| json!({
+                "id": o.id, "pos": o.pos, "hp": o.hp, "dash_cooldown": o.dash_cooldown, "state": o.state.name(), "state_ticks_left": o.state_ticks_left,
+                "slow_ticks_left": o.slow_ticks_left, "buffs": buffs(o.power_ticks_left),
+            })).collect::<Vec<_>>(),
+            "projectiles": self.projectiles.iter().map(|p| json!({
+                "id": p.id, "pos": p.pos, "exact_pos": p.exact_pos, "origin": p.origin, "target": p.target, "speed": p.speed, "owner": p.owner,
+                "damage": p.damage, "attack": attack(p.attack), "bounces_left": p.bounces_left,
+            })).collect::<Vec<_>>(),
+            "areas": self.areas.iter().map(|a| json!({
+                "id": a.id, "owner": a.owner, "attack": attack(a.attack), "pos": a.pos, "damage": a.damage, "radius": a.radius, "slow": a.slow,
+                "ticks_left": a.ticks_left, "tiles": a.tiles,
+            })).collect::<Vec<_>>(),
+            "pickups": self.pickups.iter().map(|p| json!({ "id": p.id, "pos": p.pos, "kind": p.kind.name(), "ready_in": p.ready_in })).collect::<Vec<_>>(),
+            "moves": self.moves.iter().map(|(dir, tile)| json!({ "dir": DIR_NAMES[*dir as usize], "tile": tile })).collect::<Vec<_>>(),
+            "dashes": self.dashes.iter().map(|d| json!({ "dir": DIR_NAMES[d.dir as usize], "tile": d.tile, "distance": d.distance })).collect::<Vec<_>>(),
+            "zone": zone,
+            "danger": self.danger.iter().map(|d| json!({
+                "tile": d.tile, "tick": d.tick, "attack": attack(d.attack), "owner": d.owner, "damage": d.damage, "source": if d.from_area { "area" } else { "projectile" },
+            })).collect::<Vec<_>>(),
+        })
     }
 
     /// Reads an `observation` message. Unknown fields are ignored, as the protocol asks.
