@@ -20,7 +20,8 @@ Checks: `hold.py` (turns covered in games the setups weren't made from), `hold45
 cashed in, by what it spent), `steps.py`, `steps2.py` (what each real move gave up), `lines.py` (where both stand after it).
 
 A second map, or new games: `placeg.py` drops the winning positions a known setup catches already, `mkred.py` makes jobs of the rest,
-`mapstat.py` counts a map's games, `ownkeys.py` takes positions out of the self-play lessons. `draw.py FILE N MAP` draws lines of a finished
+`new_round.py MAP SET N` gets the next N ladder games ready for that (then `SET=SET- KNOWN=.. placeg.py`: the share it prints is also the
+test on games the setups weren't made from). `mapstat.py` counts a map's games, `ownkeys.py` takes positions out of the self-play lessons. `draw.py FILE N MAP` draws lines of a finished
 file and a random position each that it matches, and solves them: none may fail.
 `slope.py`: does exact worth, and what a move gives up, show in real hp 3 to 30 ticks later. `missed.py`, `dashpush.py`: the 12+ setups a side
 had, by the first move they ask for: what it did instead and what was left 3 to 30 ticks later.

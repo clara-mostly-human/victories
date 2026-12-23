@@ -3,7 +3,7 @@ import sys
 from mk import *; import patterns as pt, os, glob
 M,TH,OUT=sys.argv[1],float(sys.argv[2]),sys.argv[3]; N=5; W={}
 K={}
-for l in open(f'keys-{M}.jsonl'):
+for l in open(f'keys-{os.environ.get("SET","")}{M}.jsonl'):
     v=json.loads(l); K[v['id']]=tuple(v['k'])
 wide=0
 for p in sys.argv[4:]:
@@ -23,7 +23,7 @@ for p in os.environ.get('KNOWN','').split():
         if 'stat' in b: continue
         for q in ([b] if 'me' in b else [{'pl':b['pl'],'me':o[0],'th':o[1],'w':o[2]} for o in b['ok']]):
             if q['w']>=TH-.15: P[tuple(q['pl'])].append(q)
-T,H,E=load(f'ticks-{M}.jsonl'); cnt=collections.Counter()
+T,H,E=load(f'ticks-{os.environ.get("SET","")}{M}.jsonl'); cnt=collections.Counter()
 for v in T.values():
     a,b=v['f']; cnt[key(a,b,N)]+=1; cnt[key(b,a,N)]+=1
 PL=collections.defaultdict(dict); win=cov=wt=ct=0
