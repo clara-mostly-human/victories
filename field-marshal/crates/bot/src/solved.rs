@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime};
-use victris_engine::geom::{DIR_VEC, P};
+use victris_engine::geom::P;
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
 
@@ -106,15 +106,12 @@ impl Found {
     }
 }
 
-/// The turn as it is sent from `o`: to the solver an attack at the very tile the fighter steps to is
-/// none at all (the engine refuses it and the weapon stays ready), so it is left out.
+/// The turn as it is sent from `o`: an attack at the own tile by a fighter that stands still is refused for certain, so it is left
+/// out. One at the tile the fighter steps to stays: the engine refuses it when the step succeeds, which costs nothing (the weapon stays
+/// ready), and lets it off when somebody who stands there stops the step. After a dash the tile it left is one like any other.
 fn sent(t: RawTurn, o: P) -> RawTurn {
-    let end = match (t.dash, t.mv) {
-        (DirIn::None, DirIn::Dir(d)) => [o[0] + DIR_VEC[d as usize][0], o[1] + DIR_VEC[d as usize][1]],
-        _ => o,
-    };
-    match t.attack {
-        AttackIn::Named { target: TargetIn::Tile(p), .. } if p == end => RawTurn { attack: AttackIn::None, ..t },
+    match (t.mv, t.dash, t.attack) {
+        (DirIn::None, DirIn::None, AttackIn::Named { target: TargetIn::Tile(p), .. }) if p == o => RawTurn { attack: AttackIn::None, ..t },
         _ => t,
     }
 }
@@ -316,6 +313,22 @@ mod tests {
     use super::*;
     use crate::store::write_gists;
     use std::time::Duration;
+
+    /// Only an attack that is refused for certain is left out of a solved turn.
+    #[test]
+    fn an_attack_that_can_go_off_is_kept() {
+        let o: P = [7, 5];
+        let at = |t: RawTurn, p: P| sent(t.with_attack(0, p), o) == t.with_attack(0, p);
+        assert!(!at(RawTurn::IDLE, o) && sent(RawTurn::IDLE.with_attack(0, o), o) == RawTurn::IDLE);
+        for d in 0..8 {
+            let to = [o[0] + victris_engine::geom::DIR_VEC[d as usize][0], o[1] + victris_engine::geom::DIR_VEC[d as usize][1]];
+            // (somebody can stand there, and then the step fails)
+            assert!(at(RawTurn::step(d), to) && at(RawTurn::dash(d), to));
+            // (the tile a dash left)
+            assert!(at(RawTurn::dash(d), o));
+        }
+        assert!(at(RawTurn::IDLE, [7, 6]));
+    }
 
     /// A store and its gists that are replaced while they are open are taken up; a view taken
     /// before goes on with the old ones.
