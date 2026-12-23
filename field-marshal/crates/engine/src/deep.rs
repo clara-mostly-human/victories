@@ -13,7 +13,7 @@
 
 use super::{flip, kind, Layer, MoveMap, Wait, GOS};
 
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = u32::MAX;
 const WAITS: usize = 22;
 
 /// The first field, the last, the first ten and all eleven.
@@ -115,24 +115,24 @@ fn moves(s: u128, x: u128, y: u32) -> (u128, u128, u64) {
 }
 
 /// A move of ours in which the two may get in each other's way: where each of their replies leads.
-struct Bump {
-    go: u8,
-    to: [u32; GOS],
+pub(super) struct Bump {
+    pub(super) go: u8,
+    pub(super) to: [u32; GOS],
 }
 
 pub struct Deep<'a> {
     pub m: &'a MoveMap,
     /// tiles
-    n: usize,
+    pub(super) n: usize,
     /// by home and go: the row and the mirror of where it leads
-    ours: Vec<[Option<(u32, u8)>; GOS]>,
+    pub(super) ours: Vec<[Option<(u32, u8)>; GOS]>,
     /// by tile and go: where it leads
-    theirs: Vec<[u32; GOS]>,
+    pub(super) theirs: Vec<[u32; GOS]>,
     /// by mirror and tile, its image
-    images: Vec<Vec<u32>>,
+    pub(super) images: Vec<Vec<u32>>,
     /// by pair: from where on its bumps are in the list, and which of our moves those are
-    from: Vec<(u32, u32)>,
-    bumps: Vec<Bump>,
+    pub(super) from: Vec<(u32, u32)>,
+    pub(super) bumps: Vec<Bump>,
 }
 
 impl<'a> Deep<'a> {

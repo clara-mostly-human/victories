@@ -42,4 +42,26 @@ fn main() {
         }
         println!("50 ticks: {:.2?}, {:.2?} a tick", t.elapsed(), t.elapsed() / 50);
     }
+    use victris_engine::movemap::chances::{Mover, Odds, ONE};
+    let mut odds = Odds { of: vec![[[0; 17]; 3]; d.pairs()] };
+    for (k, o) in odds.of.iter_mut().enumerate() {
+        let b = m.tiles[k % m.tiles.len()];
+        let may: Vec<bool> = (0..17).map(|g| m.may(b, 0, g).is_some()).collect();
+        for (c, o) in o.iter_mut().enumerate() {
+            let can: Vec<usize> = (0..17).filter(|g| may[*g] && (*g == 0 || *g < 9 && c != 1 || *g > 8 && c > 0)).collect();
+            can.iter().for_each(|g| o[*g] = (32767 / can.len()) as i16);
+        }
+    }
+    for by in [Mover::Real(&odds), Mover::Stopper] {
+        let (mut then, mut room, mut out) = (d.nothing(), d.work(std::thread::available_parallelism().unwrap().get()), d.nothing());
+        for k in 0..d.pairs() {
+            if m.tile(m.homes[k / m.tiles.len()]) == pad { then.cell_mut(k).fill(ONE); }
+        }
+        let t = Instant::now();
+        for _ in 0..10 {
+            d.worth_back(&by, &then, &mut room, &mut out);
+            std::mem::swap(&mut then, &mut out);
+        }
+        println!("worths, {}: {:.2?} a tick; mean {:.4}", if matches!(by, Mover::Real(_)) { "real mover" } else { "stopper" }, t.elapsed() / 10, then.cells().flatten().map(|x| *x as f64).sum::<f64>() / ONE as f64 / d.pairs() as f64 / 484.0);
+    }
 }
