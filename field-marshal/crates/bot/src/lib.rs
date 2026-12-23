@@ -19,6 +19,7 @@ pub mod guide;
 pub mod policy;
 pub mod searched;
 pub mod session;
+pub mod shotmask;
 pub mod situation;
 pub mod solved;
 pub mod solvedplay;
