@@ -12,7 +12,7 @@ store=${STORE:-$(( gb >= 60 ? 12 : gb >= 30 ? 3 : 2 ))}; limit=${LIMIT:-$(( gb >
 map=${MAP:-$(cat map 2>/dev/null || echo pillars-21)}
 root() { # MAP: a folder as the training's, with its settings of Dec 23
     r=$here/measure/$1; mkdir -p "$r"; echo "$2" > "$r/lines.txt"; echo 50 > "$r/steady.txt"; touch "$r/reach" "$r/whole"
-    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; touch "$r/dodge" "$r/dodge_into"; fi
+    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; echo 2 > "$r/sum_aims.txt"; echo 12000 > "$r/mix.txt"; touch "$r/dodge" "$r/dodge_into"; fi
 }
 root pillars-21 6400; root columns-21 6400; root arena-21 1600
 play() { # NAME SECONDS MAP GAMES STORE_GB SLICE more...
@@ -28,7 +28,7 @@ build)
     grep -E "^error|warning: .*GPU|Finished" out/build.log; ls -l "$bin" ;;
 check) # the trees on the GPU against the processor's own search, and the leak check
     (cd "$src" && FOREST_NETS=$here/nets cargo test --release -p victris-forest -- --nocapture --test-threads 1) > out/check.log 2>&1
-    grep -E "searches|test result|panicked|forest:" out/check.log
+    grep -E "searches|tables|test result|panicked|forest:" out/check.log
     for x in a b; do "$bin" "$map" "$here/measure/$map" 90 24 --games 24 --first 1 --lines 800 --net "$here/nets/$map.json" --no-store --forest 1,8 --memory "$limit" $([ $x = b ] && echo --scramble) --out "$here/out/leak-$x.own" > /dev/null 2> "out/leak-$x.log"; done
     cmp out/leak-a.own out/leak-b.own && echo "24 games with all that is hidden made up anew: byte for byte the same" ;;
 speed) play speed 240 "$map" "$games" "$store" 8 ;;

@@ -450,7 +450,9 @@ impl Planted for Tree {
         // it had no room left
         self.f.full.fetch_add(1, Ordering::Relaxed);
         let (stop, pairs) = (self.stop, std::mem::take(&mut self.pairs));
-        *self = unsafe { self.moved(0, (stop - n) as usize * 3 / 2 + 512) };
+        // (the pairs' lines may be more than the move had, and the tree goes again with the next tick: only what they need)
+        let left = (stop - n) as usize;
+        *self = unsafe { self.moved(0, if pairs.is_empty() { left * 3 / 2 } else { left } + 512) };
         if pairs.is_empty() { self.send(stop) } else { self.send_pairs(&pairs, stop) }
         false
     }

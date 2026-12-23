@@ -2438,7 +2438,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             };
             pv_model(&mut search, pb, &e.map.name, me);
             // (on the `Ground`: most first looks of the mix below, a second one makes the tree move to where there is more room)
-            search.extra = if pb.tree_pv_mix > 0.0 && pb.tree_pv_mix_here { 2000 } else { 0 };
+            search.extra = if pb.tree_pv_mix > 0.0 && pb.tree_pv_mix_here { 1000 } else { 0 };
             let mut reused = 0u32;
             if let Some(k) = kept {
                 if k.tick + 1 == s.tick && k.big == big {
