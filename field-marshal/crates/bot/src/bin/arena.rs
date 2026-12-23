@@ -29,7 +29,8 @@ fn main() {
     // (the ladder bot plays its first moves without the big networks; games here start with them)
     // (ARENA_STAND_IN=1: this processor in the GPU's place, so that a playbook of a bot with `tree_pv_flow` plays here by the same way as there)
     marshal::gpuflow::STAND_IN.store(std::env::var("ARENA_STAND_IN").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
-    let trees = [&a, &b].iter().filter(|p| p.tree_pv_flow).count() * threads.max(1);
+    // (a folder of networks has the stores of the playbooks that name it)
+    let trees = [&a, &b].iter().map(|p| [&a, &b].iter().filter(|q| q.tree_pv_flow && q.tree_pv_gpu_dir == p.tree_pv_gpu_dir).count()).max().unwrap_or(0) * threads.max(1);
     marshal::gpuflow::STORES.store(trees.max(1), std::sync::atomic::Ordering::Relaxed);
     for p in [&a, &b] {
         if !p.tree_pv_gpu_dir.is_empty() {

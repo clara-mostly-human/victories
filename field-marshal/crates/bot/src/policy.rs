@@ -671,6 +671,14 @@ pub struct Playbook {
     /// that one gives them, and not what their own lines brought (`Flow::weighing`). Lines that want to go where there is no room stop, so a turn whose good
     /// answers have none looks better than it is. 0, the default: off. 250: on.
     pub tree_pv_flow_weigh: u32,
+    /// With `tree_pv_flow` and no waves: so many whole trees side by side (`victris_gpusearch::many`), for a bot that has a Mac to itself: one tree keeps one fast core
+    /// busy and most of the GPU idle. The lines of the root's turns are added up at the end; guesses at an opponent out of sight are dealt out to the trees. Every tree
+    /// has a store of `tree_pv_flow_nodes`, `tree_pv_flow_out` batches out and `tree_pv_flow_waiting` lines waiting; `tree_pv_flow_lines` counts for all together. With
+    /// `tree_pv_flow_engine` the last tree has the Neural Engine and the others the GPU. 1, the default: one tree. At most 4.
+    pub tree_pv_flow_trees: u32,
+    /// With `tree_pv_flow_trees`: how much harder or softer than the first each tree is pulled by the network's shares (`many::pulls`: 0.1 gives 1, 0.9, 1.1 and 0.8 times
+    /// as hard), so that they don't all go the same way. 0: the same for all. 0.1, the default.
+    pub tree_pv_flow_trees_apart: f32,
     /// With `tree_pv_flow` and no waves: the Neural Engine runs the network, and the GPU only works out the positions and their lists of turns. Its models
     /// `MAP.whole.v512.mlmodelc` lie beside the networks in `tree_pv_gpu_dir` (tools/nine_models.py); where one is missing the GPU does it all, as without this.
     /// Batches take longer there: `tree_pv_flow_out` 3. false, the default: off.
@@ -996,6 +1004,8 @@ impl Default for Playbook {
             tree_pv_flow_least: 0.0,
             tree_pv_flow_ahead: 1,
             tree_pv_flow_weigh: 0,
+            tree_pv_flow_trees: 1,
+            tree_pv_flow_trees_apart: 0.1,
             tree_pv_flow_engine: false,
             tree_pv_flow_spare: 0,
             tree_pv_flow_cores: 0,
@@ -1045,7 +1055,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, cores: self.tree_pv_flow_cores, cores_spare: self.tree_pv_flow_cores_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, cores: self.tree_pv_flow_cores, cores_spare: self.tree_pv_flow_cores_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, trees: self.tree_pv_flow_trees, trees_apart: self.tree_pv_flow_trees_apart, sharing }
     }
     /// How `tree_pv_mix` weighs the pairs of turns.
     pub fn mix_how(&self) -> victris_engine::mixturn::How {
@@ -1566,6 +1576,12 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_weigh").and_then(Value::as_u64) {
             p.tree_pv_flow_weigh = x.min(1 << 20) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_trees").and_then(Value::as_u64) {
+            p.tree_pv_flow_trees = x.clamp(1, 4) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_trees_apart").and_then(Value::as_f64) {
+            p.tree_pv_flow_trees_apart = (x as f32).clamp(0.0, 0.3);
         }
         if let Some(x) = v.get("tree_pv_flow_engine").and_then(Value::as_bool) {
             p.tree_pv_flow_engine = x;
@@ -4444,14 +4460,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
     }
     // for each search on the GPU: ms since the turn came at its start, its end, and when it ended
     let mut times: Vec<[u64; 3]> = Vec::new();
-    for (o, w, pads) in places.iter() {
-        // A search on the GPU may end some ms after its time, waiting for the last answers. When that has used up
-        // the move's time, the guesses left, which have the smallest weights, are not searched: each would take its
-        // first batch, 3 ms and such a wait on top.
-        if flow.is_some() && done > 0 && pb.tree_iters == 0 && started.elapsed().as_millis() as u64 + 5 > deadline {
-            break;
-        }
-        let weight = w / sum;
+    // the position with one of the guesses in it, and how it is searched
+    let start = |(o, _, pads): &(victris_engine::state::Fighter, f32, _)| {
         let mut root = *s;
         root.pads = *pads;
         // what is known of the opponent wherever it stands (its hp, from the hits we saw land) stays
@@ -4462,16 +4472,46 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             o.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
             o.power_until = o.power_until.max(known.power_until);
         }
-        spent += weight;
-        let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
-        let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
         let mut config = PvConfig { tactics: tactics(pb, e), lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, reach: pb.tree_pv_frost_reach, whole: pb.tree_pv_whole_list, dodge: pb.tree_pv_dodge, dodge_into: pb.tree_pv_dodge_into, even_root: pb.wide_root(), c: pb.pull(), ..root_of(t, pb, &root) };
         if let Some(dark) = &dark {
             config.root_price[me].iter_mut().zip(dark).for_each(|(p, hp)| *p += hp * pb.unseen_price as f32);
         }
+        (root, config)
+    };
+    // several trees take the guesses side by side, each some of them: all are searched here
+    let mut at_once = None;
+    if let Some(f) = flow.as_mut().filter(|f| f.trees() > 1) {
+        let of: Vec<_> = places.iter().map(|p| { let (root, cfg) = start(p); victris_gpusearch::many::Guess { root, cfg, weight: p.1 / sum } }).collect();
+        let lines = [pb.tree_iters, pb.tree_pv_flow_lines].into_iter().find(|n| *n > 0).unwrap_or(u32::MAX);
+        let end = (pb.tree_iters == 0).then(|| started + std::time::Duration::from_millis(deadline));
+        match f.guesses(e, Some(net), &of, lines, end) {
+            Ok(all) => at_once = Some(all.into_iter()),
+            // (as below)
+            Err(why) => {
+                flow = None;
+                note = if why == crate::gpuflow::Nothing::NotCovered { "pv-guess" } else { "pv-guess-lost" };
+            }
+        }
+    }
+    for place in places.iter() {
+        // A search on the GPU may end some ms after its time, waiting for the last answers. When that has used up
+        // the move's time, the guesses left, which have the smallest weights, are not searched: each would take its
+        // first batch, 3 ms and such a wait on top.
+        if flow.is_some() && at_once.is_none() && done > 0 && pb.tree_iters == 0 && started.elapsed().as_millis() as u64 + 5 > deadline {
+            break;
+        }
+        let weight = place.1 / sum;
+        let (root, config) = start(place);
+        spent += weight;
+        let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
+        let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let mut found = None;
-        if let Some(f) = flow.as_mut() {
+        if let Some(all) = &mut at_once {
+            let Some((f, at)) = all.next().flatten() else { continue };
+            times.push(at.map(|t| t.saturating_duration_since(started).as_millis() as u64));
+            found = Some(f);
+        } else if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
             let from = started.elapsed().as_millis() as u64;
             let left = until.saturating_sub(from).max(3);
@@ -4495,7 +4535,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             }
         }
         let (r, gained, value, lines) = if let Some(f) = found {
-            if let Some(t) = times.last_mut() {
+            if let Some(t) = times.last_mut().filter(|t| t[2] == 0) {
                 t[2] = started.elapsed().as_millis() as u64;
             }
             (f.root, f.earned, f.value, f.lines)

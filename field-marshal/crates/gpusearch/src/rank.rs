@@ -19,6 +19,12 @@ fn take(leaves: Leaves) {
     unsafe { libc::pthread_set_qos_class_self_np(class, 0); }
 }
 
+/// A thread of its own that does a part of the search has the fast cores as the bot's own thread has (`main`): a new one has a class below that.
+pub fn fast() {
+    #[cfg(target_os = "macos")]
+    take(0);
+}
+
 /// While it lives this thread leaves that much to the others.
 pub struct Spare(Option<u64>);
 /// None, and nothing changes, with 0.
