@@ -12,6 +12,7 @@ use crate::reach::{ways, Way};
 use crate::searcher::go_name;
 use crate::setupbook::Book;
 use crate::state::{FState, State};
+use crate::step::zone_radius_at;
 use crate::stayout::go_of;
 use crate::turn::AttackIn;
 use crate::{Engine, RawTurn};
@@ -32,6 +33,8 @@ pub struct End {
     pub theirs: f32,
     /// by pad of the map, for those that are there or come within `PAD_TURNS` turns
     pub pads: [Option<Stake>; MAX_PADS],
+    /// hp we lose to the zone on the shortest way back into it, and into the next one, and what they lose
+    pub zone: [f32; 2],
     /// they see us
     pub seen: bool,
     /// tiles between the two
@@ -53,6 +56,8 @@ pub struct Stake {
     pub gets: [f32; 2],
     /// turns each side takes to it, nobody in its way
     pub turns: [f32; 2],
+    /// tiles that it is out of the zone by the time each side can have it
+    pub out: [i32; 2],
 }
 
 /// One move and its reasons.
@@ -134,10 +139,11 @@ impl Searcher {
         for (pad, d) in e.map.pads.iter().enumerate() {
             let turns = at.map(|(at, held)| facts.turns_to(at, d.pos) as f32 + held);
             let left = Facts::pad_clock(n, pad);
+            let out_by = turns.map(|t| (chebyshev(d.pos, e.map.center) - zone_radius_at(&e.rules, &e.map, n.tick + (t as i32).max(left as i32))).max(0));
             // (a dash can end past the pad it took)
             out.pads[pad] = if let Some(i) = took(pad) {
                 let gets = sides.map(|k| (k == i) as u8 as f32);
-                Some(Stake { kind: d.kind, left: 0, sure: Some((i != x) as usize), gets, turns: std::array::from_fn(|k| turns[k] * (1.0 - gets[k])) })
+                Some(Stake { kind: d.kind, left: 0, sure: Some((i != x) as usize), gets, turns: std::array::from_fn(|k| turns[k] * (1.0 - gets[k])), out: [0; 2] })
             } else {
                 facts.pad(n, x, pad).map(|stand| {
                     let [first, other] = TAKES[(left > 6) as usize];
@@ -146,17 +152,32 @@ impl Searcher {
                         Stand::Open => (None, [EITHER; 2]),
                         Stand::Lost => (Some(1), [other, first]),
                     };
-                    Stake { kind: d.kind, left, sure, gets, turns }
+                    Stake { kind: d.kind, left, sure, gets, turns, out: out_by }
                 })
             };
         }
         let (a, b) = (n.fighters[x].pos, n.fighters[1 - x].pos);
+        out.zone = sides.map(|i| zone_cost(e, n, i));
         out.seen = can_see(&e.rules, &e.map, a, b);
         out.apart = chebyshev(a, b);
         [out.away, out.flees] = sides.map(|i| likely(facts.away(n, i, AWAY_TURNS - 1)));
         out
     }
 }
+
+/// The hp fighter `i` loses to the zone if it goes straight back in, a step in two turns, where it is out of it now or
+/// will be when it next closes.
+fn zone_cost(e: &Engine, s: &State, i: usize) -> f32 {
+    let (z, f) = (&e.rules.zone, &s.fighters[i]);
+    let far = chebyshev(f.pos, e.map.center);
+    let a_turn = (z.damage_base + z.damage_step * f.ticks_outside.div_euclid(z.damage_step_ticks)) as f32;
+    // (the turns out of it: two for every tile, less those there are until it closes)
+    let turns = (0..=ZONE_AHEAD).map(|t| 2 * (far - zone_radius_at(&e.rules, &e.map, s.tick + t)) - t).max().unwrap_or(0);
+    turns.max(0) as f32 * a_turn
+}
+
+/// How many turns ahead the zone is looked at.
+const ZONE_AHEAD: i32 = 24;
 
 fn likely(stand: Stand) -> f32 {
     match stand {
@@ -211,6 +232,10 @@ impl std::fmt::Display for Proposal {
                     why.push(format!("the {name} pad {when} is {whose} {}, {turns:.0} turns away", if sure == n { "whatever the other does".to_string() } else { format!("after {sure} of their {n} moves") }));
                 }
             }
+        }
+        let zone = self.ends.iter().map(|e| e.zone[0]).fold(f32::MAX, f32::min);
+        if zone > 0.0 && n > 0 {
+            why.push(format!("costs {zone:.0} hp to the zone"));
         }
         for (k, what) in ["gets us out of their sight", "lets them out of our sight"].into_iter().enumerate() {
             let sure = self.ends.iter().filter(|e| [e.away, e.flees][k] == 1.0).count();

@@ -84,14 +84,17 @@ fn main() {
                             continue;
                         }
                         if let Some(out) = &races {
-                            // stand, turns until the fill, turns each side takes, who had it first within 60 turns of the fill
+                            // stand, turns until the fill, turns each side takes, who had it first within 60 turns of the fill,
+                            // game, turn, hp lead now and 30 and 60 turns after the fill, the result
                             let mut line = String::new();
                             for (pad, d) in e.map.pads.iter().enumerate() {
                                 let (f, Some(stand)) = (searcher.facts, searcher.facts.pad(s, x, pad)) else { continue };
                                 let left = Facts::pad_clock(s, pad);
                                 let turns = [x, 1 - x].map(|i| f.at(s, i).map_or(99, |at| f.turns_to(at, d.pos)));
                                 let first = (k..last.min(k + left + 60)).find_map(|j| taken[j].iter().find(|t| t.0 == pad).map(|t| if t.1 == x { 1 } else { -1 })).unwrap_or(0);
-                                line += &format!("{} {left} {} {} {first} {:?}\n", stand as u8, turns[0], turns[1], d.kind);
+                                let lead = |k: usize| states[k.min(last)].fighters[x].hp - states[k.min(last)].fighters[1 - x].hp;
+                                let won = winner.map_or(0, |w| if w as usize == x + 1 { 1 } else { -1 });
+                                line += &format!("{} {left} {} {} {first} {:?} {} {} {} {} {} {won}\n", stand as u8, turns[0], turns[1], d.kind, g[0], k, lead(k), lead(k + left + 30), lead(k + left + 60));
                             }
                             out.lock().unwrap().write_all(line.as_bytes()).unwrap();
                             continue;

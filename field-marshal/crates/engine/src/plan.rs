@@ -13,7 +13,7 @@
 //! counts in full in every phase.
 
 use crate::map::PadKind;
-use crate::proposals::{End, Proposal};
+use crate::proposals::{End, Proposal, Stake};
 use crate::reach::play;
 use crate::state::{State, NO_BUFF};
 use crate::Engine;
@@ -46,8 +46,8 @@ pub const END: i32 = 400;
 pub const LEAD: f32 = 15.0;
 
 /// What a move is good for and what it risks, each as a number of its own; a plan is a weight for each (`Plan::weights`).
-pub const TERMS: usize = 11;
-pub const NAMES: [&str; TERMS] = ["setups of ours", "setups on us", "power-up ours", "power-up theirs", "healing", "their healing", "in sight", "apart", "we get away", "they get away", "hit in the air"];
+pub const TERMS: usize = 13;
+pub const NAMES: [&str; TERMS] = ["setups of ours", "setups on us", "power-up ours", "power-up theirs", "healing", "their healing", "in sight", "apart", "we get away", "they get away", "hit in the air", "the zone", "the zone for them"];
 pub type Terms = [f32; TERMS];
 
 impl Plan {
@@ -84,19 +84,22 @@ impl Plan {
 
     /// What each of `NAMES` is worth in hp.
     pub fn weights(self) -> Terms {
-        // our setups, theirs, a power-up taken and one kept from them, an hp healed and one kept from them, and
-        // staying near and in sight (less than nothing: away and out of it)
-        let (mut ours, mut theirs, mut take, mut deny, mut heal, mut starve, mut press) = (1.0, 1.0, 19.0, 19.0, 0.5, 0.5, 0.0);
+        // Our setups, theirs, a power-up taken and one kept from them, an hp healed and one kept from them, staying in
+        // sight and keeping them from getting away (less than nothing: getting away ourselves, and far). On columns the
+        // side that takes a power-up is 10 hp further ahead 60 turns later than if the other takes it, the one that takes
+        // a health pad 25 (28,000 games): 5 for each half, and more where the plan of the phase is to get one.
+        let (mut ours, mut theirs, mut take, mut deny, mut heal, mut starve, mut press) = (1.0, 1.0, 5.0, 5.0, 0.8, 0.8, 0.0);
         match self {
-            Plan::First => (take, deny) = (25.0, 25.0),
-            Plan::Second => (ours, press) = (1.25, 1.0),
-            Plan::Other => (theirs, take) = (1.25, 30.0),
+            Plan::First => (take, deny) = (10.0, 10.0),
+            Plan::Second => (ours, take, deny, press) = (1.25, 7.0, 10.0, 1.0),
+            Plan::Other => (theirs, take, deny) = (1.25, 12.0, 7.0),
             Plan::Press | Plan::Finish => (ours, starve, press) = (1.25, 1.0, 2.0),
             Plan::Engage | Plan::EndEven => press = 1.0,
             Plan::Disengage => (ours, theirs, heal, press) = (0.75, 1.5, 1.0, -2.0),
-            Plan::Kite => (ours, theirs, take, heal, press) = (0.75, 1.5, 25.0, 1.0, -2.0),
+            Plan::Kite => (ours, theirs, take, heal, press) = (0.75, 1.5, 8.0, 1.0, -2.0),
         }
-        [ours, -theirs, take, -deny, heal, -starve, press, -0.2 * press, (-press).max(0.0), -press.max(0.0), -1.0]
+        let away = f32::max(-press, 0.0);
+        [ours, -theirs, take, -deny, heal, -starve, press, 0.5 * away, away, -f32::max(press, 0.0), -1.0, -1.0, 1.0]
     }
 }
 
@@ -147,23 +150,25 @@ const TURN: f32 = 0.975;
 pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal, end: &End) -> Terms {
     let heals = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
     // Every turn still to go takes something off, or a pad that is ours would never be walked to. A second health pad
-    // heals what the first leaves.
-    let pads = |kind: PadKind, k: usize| end.pads.iter().flatten().filter(move |q| q.kind == kind).map(move |q| q.gets[k] * TURN.powf(q.turns[k].max(q.left as f32)));
+    // heals what the first leaves. Out of the zone a way there and back costs four turns a tile.
+    let near = |kind: PadKind| end.pads.iter().flatten().filter(move |q| q.kind == kind);
+    let turns = |q: &Stake, k: usize| TURN.powf(q.turns[k].max(q.left as f32));
+    let power = |k: usize| near(PadKind::Power).filter(|q| q.out[k] == 0).map(|q| q.gets[k] * turns(q, k)).sum::<f32>();
     let heal = |k: usize, i: usize| {
-        let mut all: Vec<f32> = pads(PadKind::Health, k).collect();
-        all.sort_by(|a, b| b.total_cmp(a));
+        let mut all: Vec<(f32, i32)> = near(PadKind::Health).map(|q| (q.gets[k] * turns(q, k), heals - 4 * q.out[k] * e.rules.zone.damage_base)).collect();
+        all.sort_by(|a, b| (b.0 * b.1 as f32).total_cmp(&(a.0 * a.1 as f32)));
         let mut missing = e.rules.max_hp - s.fighters[i].hp;
-        all.iter().map(|c| {
-            let now = missing.clamp(0, heals);
+        all.iter().map(|(gets, most)| {
+            let now = missing.clamp(0, (*most).max(0));
             missing -= now;
-            c * now as f32
+            gets * now as f32
         }).sum::<f32>()
     };
     [
         end.ours,
         end.theirs,
-        pads(PadKind::Power, 0).sum(),
-        pads(PadKind::Power, 1).sum(),
+        power(0),
+        power(1),
         heal(0, x),
         heal(1, 1 - x),
         end.seen as u8 as f32,
@@ -171,6 +176,8 @@ pub fn terms(e: &Engine, s: &State, x: usize, p: &Proposal, end: &End) -> Terms 
         end.away,
         end.flees,
         p.air,
+        end.zone[0],
+        end.zone[1],
     ]
 }
 

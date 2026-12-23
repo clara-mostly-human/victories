@@ -429,6 +429,9 @@ pub struct Playbook {
     pub plan_price: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
+    /// A setup that is on and best for the plan is started with its own turn when it wins at least this many hp more than
+    /// moving on does; 0: it is left to the search.
+    pub plan_starts: f64,
     /// Every weight of the plans times this one, in the order of `plan::NAMES`; empty: as they are.
     pub plan_terms: Vec<f64>,
     /// The same setups inside the learned search, in every position of its tree where the two see each
@@ -780,6 +783,7 @@ impl Default for Playbook {
             plan_within: 0.0,
             plan_price: 0.0,
             plan_ticks: 3,
+            plan_starts: 0.0,
             plan_terms: Vec::new(),
             setup_value: 0.0,
             setup_share: 0.0,
@@ -1137,6 +1141,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("plan_ticks").and_then(Value::as_u64) {
             p.plan_ticks = x.clamp(1, 5) as usize;
+        }
+        if let Some(x) = v.get("plan_starts").and_then(Value::as_f64) {
+            p.plan_starts = x.max(0.0);
         }
         if let Some(a) = v.get("plan_terms").and_then(Value::as_array) {
             p.plan_terms = a.iter().filter_map(Value::as_f64).collect();

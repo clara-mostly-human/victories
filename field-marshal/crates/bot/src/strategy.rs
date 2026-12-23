@@ -114,10 +114,7 @@ pub fn root(t: &Tracker, pb: &Playbook, s: &State) -> Option<Root> {
 /// The turn of the setup that is on, where starting it is the best move for the plan: one of its turns by the shares
 /// they were worked out with (`dice`: evenly from 0 to 1). The search has hardly any lines on such a turn, or none.
 pub fn starts(t: &Tracker, pb: &Playbook, s: &State, dice: f64) -> Option<RawTurn> {
-    if pb.plan_within <= 0.0 && pb.plan_price <= 0.0 {
-        return None;
-    }
-    if ranking(t, pb, s)?.list.first()?.start <= 0.0 {
+    if pb.plan_starts <= 0.0 || ranking(t, pb, s)?.list.first()?.start < pb.plan_starts as f32 {
         return None;
     }
     let book = setup_book(pb, &t.engine)?;
