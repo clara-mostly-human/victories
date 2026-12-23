@@ -413,6 +413,12 @@ pub struct Playbook {
     /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
     /// forget them: the next guess starts again from where the opponent was last seen.
     pub tree_pv_carry: bool,
+    /// Out of wall pushes: where some move surely keeps us from being pushed into a wall for the
+    /// next 40 ticks whatever the opponent does with its feet (`stayout`, with its push's real
+    /// wait), the learned search looks only at such moves for this turn. Out of sight every guess
+    /// at the opponent is searched with the moves that are sure against that guess, so a move is
+    /// held back by as much as the places it is not sure against weigh.
+    pub stay_out: bool,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -750,6 +756,7 @@ impl Default for Playbook {
             tree_pv_wall_shots: false,
             tree_pv_unseen_lead: false,
             tree_pv_carry: false,
+            stay_out: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -1085,6 +1092,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_carry").and_then(Value::as_bool) {
             p.tree_pv_carry = x;
+        }
+        if let Some(x) = v.get("stay_out").and_then(Value::as_bool) {
+            p.stay_out = x;
         }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -2236,6 +2246,9 @@ fn read_networks(pb: &Playbook) {
 /// The aims past corners and off walls that the playbook's searches on `map` ask for, all of them.
 fn work_out_shots(pb: &Playbook, map: &str) {
     let on = pb.on_map(map);
+    if on.stay_out {
+        victris_engine::stayout::StayOut::of(&Engine::shipped(map));
+    }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
         Engine::shipped(map).map.work_out_shots(level > 1);
@@ -2457,7 +2470,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
+            let root_gos = held_gos(pb, e, &s, me);
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { root_gos, lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -3659,11 +3673,27 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
     Some(Decision { turn, sims: tried, score: score as f64, note: "pv-plan" })
 }
 
+/// `stay_out`: the moves each fighter's root is held to (`PvConfig::root_gos`): ours, where some
+/// surely keep us out of a wall push. 0: all.
+fn held_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [victris_engine::stayout::Gos; 2] {
+    let mut gos = [0; 2];
+    if pb.stay_out {
+        gos[me] = victris_engine::stayout::StayOut::ready(e).and_then(|o| o.sure(s, me)).unwrap_or(0);
+    }
+    gos
+}
+
+fn allowed(gos: victris_engine::stayout::Gos, t: &RawTurn) -> bool {
+    gos == 0 || gos >> victris_engine::stayout::go_of(t) & 1 != 0
+}
+
 /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
 /// took, or the one a lesson game's settings put in its place.
 fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32)>; 2]) -> Option<(RawTurn, f32)> {
     let me = t.me;
-    let (mut turn, _, mut q) = root[me].iter().max_by_key(|a| a.1).copied()?;
+    let gos = held_gos(pb, &t.engine, s, me)[me];
+    // (a kept tree has lines on moves this turn is held back from)
+    let (mut turn, _, mut q) = root[me].iter().max_by_key(|a| (allowed(gos, &a.0), a.1)).copied()?;
     if let Some(i) = pv_wander(t, pb, s.tick, &root[me].iter().map(|a| a.1 as f32).collect::<Vec<_>>()) {
         (turn, q) = (root[me][i].0, root[me][i].2);
     }
@@ -3835,7 +3865,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let config = PvConfig { root_gos: held_gos(pb, e, &root, me), lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)

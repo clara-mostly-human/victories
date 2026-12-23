@@ -14,6 +14,7 @@ use crate::geom::P;
 use crate::pvnet::{class_of, encode, encode_known, turns_full, Inputs, Known, Pass, PvNet};
 use crate::rules::AttackKind;
 use crate::state::{FState, State};
+use crate::stayout::{go_of, Gos};
 use crate::turn::{AttackIn, RawTurn, TargetIn};
 use crate::Engine;
 use std::collections::HashMap;
@@ -60,6 +61,9 @@ pub struct PvConfig {
     /// the ticks since, never from where the other is in the line. For a network taught that
     /// way (`GameLog::samples_known`). What is known at the root is `Search::root_known`.
     pub known: bool,
+    /// Moves a fighter may make at the root (`stayout::Gos`): its other turns there get no lines.
+    /// 0: every move. Only the root is held to it; further on both play as ever.
+    pub root_gos: [Gos; 2],
 }
 
 /// What `lists_at` needs of the config: each fighter's blind aims and whether it has the shots
@@ -75,7 +79,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2] }
     }
 }
 
@@ -786,6 +790,29 @@ pub fn widen(acts: &mut [Vec<Act>; 2], even: f32, wide: f32) {
     }
 }
 
+/// The share of a turn that is ruled out at the root: no line takes it.
+const OUT: f32 = -1e9;
+
+/// Holds the root's lists to `gos` (`PvConfig::root_gos`): the shares of the turns ruled out go to the
+/// others in proportion. Nothing changes where no turn is left, or where it was done before.
+pub fn hold_root(acts: &mut [Vec<Act>; 2], gos: &[Gos; 2]) {
+    for x in 0..2 {
+        let keeps = |a: &Act| gos[x] >> go_of(&a.turn()) & 1 != 0;
+        if gos[x] == 0 || !acts[x].iter().any(keeps) {
+            continue;
+        }
+        let (mut kept, mut gone) = (0.0, 0.0);
+        for a in acts[x].iter() {
+            *if keeps(a) { &mut kept } else { &mut gone } += a.prior.max(0.0);
+        }
+        // (`lead_turns` gives a copy of a ruled out shot a part of its share)
+        let more = if gone > 0.0 && kept > 0.0 { (kept + gone) / kept } else { 1.0 };
+        for a in acts[x].iter_mut() {
+            a.prior = if keeps(a) { a.prior * more } else { OUT };
+        }
+    }
+}
+
 /// The turn of fighter `x` the next line through `nd` takes.
 fn select_in(nd: &Node, x: usize, cfg: &PvConfig) -> usize {
     let list = &nd.acts[x];
@@ -1047,6 +1074,7 @@ impl<'a> Search<'a> {
             self.lists(0, root, self.cfg.even);
             widen(&mut self.nodes[0].acts, self.cfg.even, self.cfg.even_root);
         }
+        hold_root(&mut self.nodes[0].acts, &self.cfg.root_gos);
     }
 
     fn select(&self, node: usize, x: usize) -> usize {
@@ -1087,6 +1115,7 @@ impl<'a> Search<'a> {
         }
         self.led = self.nodes[0].n.max(1);
         lead_turns(self.e, &self.cfg, root, &mut self.nodes[0].acts);
+        hold_root(&mut self.nodes[0].acts, &self.cfg.root_gos);
     }
 
     /// Runs `count` lines from `root`.

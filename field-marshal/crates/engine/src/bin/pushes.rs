@@ -11,65 +11,18 @@
 //!
 //! with the wait the other's push really has at that turn, and feet only. One line a game: the
 //! turns by label, and every wall push that landed with the labels of the turns up to it.
+//!
+//! --moves 1: also, for every turn, the moves that surely stay out (`stayout`, bits, -1 where it is
+//! not to be said) and the ones there are; and the answer of `stayout` is held against the labels.
 
 use serde_json::json;
 use victris_engine::events::Event;
-use victris_engine::geom::{add, chebyshev, octant, DIR_VEC};
-use victris_engine::movemap::{wait_of, Layer, MoveMap};
+use victris_engine::geom::chebyshev;
+use victris_engine::movemap::wait_of;
 use victris_engine::observe::can_see;
 use victris_engine::replay::parse_replay;
-use victris_engine::rules::AttackKind;
-use victris_engine::turn::DirIn;
-use victris_engine::{Engine, RawTurn};
-
-struct Labels {
-    m: MoveMap,
-    slam: Layer,
-    /// by the wait of the push: the positions the pusher can force one from (pusher first), and
-    /// those the other surely stays out from (the pushed one first), before the turn
-    lost: Vec<Layer>,
-    safe: Vec<Layer>,
-    /// the safe ones a turn that starts with the push ready has to end in
-    safe_after: Layer,
-}
-
-impl Labels {
-    fn new(e: &Engine, ahead: usize) -> Labels {
-        let m = MoveMap::new(e, |_| true);
-        let (tiles, cooldown) = e.rules.attacks.iter().find_map(|a| match a.kind {
-            AttackKind::Burst { push } => Some((push, a.cooldown)),
-            _ => None,
-        }).unwrap();
-        let slam = m.layer(|a, b, _, wb| {
-            let (d, mut p) = (octant(a, b).unwrap(), b);
-            chebyshev(a, b) == 1 && wb.held == 0 && (0..tiles).any(|_| {
-                let hit = e.map.step_blocked(p, d);
-                p = add(p, DIR_VEC[d as usize]);
-                hit
-            })
-        });
-        let clear = m.outside(&m.swapped(&slam));
-        let (mut force, mut out) = (slam.clone(), clear.clone());
-        for _ in 0..ahead {
-            force = m.back(Some(&slam), None, &force);
-            out = m.back(None, Some(&clear), &out);
-        }
-        let (mut lost, mut safe) = (vec![m.back(None, None, &force)], vec![m.back(None, None, &out)]);
-        for p in 0..cooldown as usize {
-            lost.push(m.back(None, None, &lost[p]));
-            safe.push(m.back(None, None, &safe[p]));
-        }
-        Labels { m, slam, lost, safe, safe_after: out }
-    }
-}
-
-fn go_of(t: &RawTurn) -> usize {
-    match (t.mv, t.dash) {
-        (DirIn::Dir(d), DirIn::None) => 1 + d as usize,
-        (DirIn::None, DirIn::Dir(d)) => 9 + d as usize,
-        _ => 0,
-    }
-}
+use victris_engine::stayout::{go_of, Labels, StayOut};
+use victris_engine::Engine;
 
 /// One fighter's game as the one who could be pushed, a letter a turn.
 #[derive(Default)]
@@ -85,9 +38,11 @@ struct Side {
     slams: Vec<(usize, i32)>,
     /// ticks in which it was knocked back
     knocked: Vec<usize>,
+    /// (--moves) the sure moves and all it had, as bits
+    sure: Vec<[i64; 2]>,
 }
 
-fn game(l: &Labels, text: &str) -> Result<([Side; 2], usize), String> {
+fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], usize), String> {
     let r = parse_replay(text)?;
     let (e, m) = (&r.engine, &l.m);
     if !e.map.floor_tiles().map(|p| m.tile_at(p)).eq(m.tiles.iter().copied()) {
@@ -120,6 +75,15 @@ fn game(l: &Labels, text: &str) -> Result<([Side; 2], usize), String> {
                     let sure = m.choices(after, at[v], at[o], wv, wo).any(|c| c.go == go[v] && c.escapes == 0);
                     played = if sure { b's' } else { b'u' };
                 }
+            }
+            if let Some(stay) = stay {
+                let sure = stay.sure(&s, v);
+                if label != b'O' && s.fighters[v].state == victris_engine::FState::Idle {
+                    let bits = sure.expect("on the map");
+                    assert_eq!(bits != 0, label == b'S', "tick {}", s.tick);
+                    assert!(label != b'S' || (bits >> go[v] & 1 != 0) == (played == b's'), "tick {}", s.tick);
+                }
+                x.sure.push([sure.map_or(-1, i64::from), stay.may(&s, v).map_or(-1, i64::from)]);
             }
             x.label.push(label);
             x.played.push(played);
@@ -166,6 +130,7 @@ fn main() {
     let (list, dir) = (std::fs::read_to_string(&args[0]).unwrap(), &args[1]);
     let ahead = args.iter().position(|a| a == "--ahead").map_or(40, |i| args[i + 1].parse().unwrap());
     let l = Labels::new(&Engine::shipped("columns-21"), ahead);
+    let stay = args.iter().any(|a| a == "--moves").then(|| StayOut::new(&Engine::shipped("columns-21")).unwrap());
     let games: Vec<&str> = list.lines().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
@@ -174,12 +139,12 @@ fn main() {
                 let Some(line) = games.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return };
                 let f: Vec<&str> = line.split('\t').collect();
                 let us: usize = f[1].parse().unwrap();
-                let out = match std::fs::read_to_string(format!("{dir}/{}.jsonl", f[0])).map_err(|e| e.to_string()).and_then(|t| game(&l, &t)) {
+                let out = match std::fs::read_to_string(format!("{dir}/{}.jsonl", f[0])).map_err(|e| e.to_string()).and_then(|t| game(&l, stay.as_ref(), &t)) {
                     Err(why) => json!({ "id": f[0], "other": f[2], "failed": why }),
                     Ok((sides, odd)) => {
                         let side = |x: &Side| {
                             let s = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
-                            json!({ "label": s(&x.label), "played": s(&x.played), "seen": s(&x.seen), "gap": x.gap, "push": x.push, "slams": x.slams, "knocked": x.knocked })
+                            json!({ "label": s(&x.label), "played": s(&x.played), "seen": s(&x.seen), "gap": x.gap, "push": x.push, "slams": x.slams, "knocked": x.knocked, "sure": x.sure })
                         };
                         json!({ "id": f[0], "other": f[2], "us": side(&sides[us]), "them": side(&sides[1 - us]), "odd": odd })
                     }

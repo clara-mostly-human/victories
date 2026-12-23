@@ -27,6 +27,7 @@ pub mod rawnet;
 pub mod replay;
 pub mod rules;
 pub mod setups;
+pub mod stayout;
 pub mod state;
 pub mod step;
 pub mod strategy;

@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
+use victris_engine::pvsearch::{aims_of, earned, hold_root, lead_turns, widen, Act, PvConfig};
 use victris_engine::RawTurn;
 
 /// How a search picks its lines, and how much it may hold.
@@ -479,7 +479,10 @@ impl<C: Chip> Flow<C> {
             return Err(Not::Late);
         }
         self.settle();
-        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.edit_root(|a| {
+            widen(a, cfg.even, cfg.even_root);
+            hold_root(a, &cfg.root_gos);
+        });
         Ok(())
     }
     /// Where attacks at a fighter out of sight are aimed from now on: before a search from a root
@@ -510,8 +513,8 @@ impl<C: Chip> Flow<C> {
             for (a, b) in t.2[d.acts[x] as usize..][..n].iter_mut().zip(&l[x]) {
                 *a = GAct { code: b.code(), prior: b.prior, n: b.n, w: b.w };
             }
-            if n > had {
-                // (added turns do not stand by their share: all of them are looked at)
+            if n > had || l[x].iter().any(|a| a.prior < 0.0) {
+                // (added turns do not stand by their share, nor do a root's with some ruled out: all of them are looked at)
                 d.len = d.len & !(0xffff << (16 * x)) | (n as u32) << (16 * x);
                 d.hi[x] = n as u32;
             }
@@ -627,7 +630,10 @@ impl<C: Chip> Flow<C> {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
                     self.led = n;
-                    self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+                    self.edit_root(|a| {
+                        lead_turns(l.e, l.cfg, l.root, a);
+                        hold_root(a, &l.cfg.root_gos);
+                    });
                 }
             }
             if unsafe { gs_flow_full(self.f) } {
@@ -741,7 +747,10 @@ impl<C: Chip> Flow<C> {
         }
         unsafe { gs_flow_root(self.f, id) };
         (self.led, self.tidied) = (0, 0);
-        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        self.edit_root(|a| {
+            widen(a, cfg.even, cfg.even_root);
+            hold_root(a, &cfg.root_gos);
+        });
         true
     }
 
