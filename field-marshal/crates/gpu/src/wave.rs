@@ -396,6 +396,8 @@ pub struct Room {
     pub turns: usize,
     /// cells played in a wave
     pub todo: usize,
+    /// ticks to go in the deepest solve (its room is made at once)
+    pub deep: u32,
 }
 impl Room {
     pub fn bytes(&self, depth: u32) -> usize {
@@ -477,7 +479,7 @@ impl LastGpu {
         self.buf_of::<[u32; 8]>(0, V_AIMS, room.asked * 2);
         self.buf_of::<[u32; 8]>(0, V_JOBS, room.asked * JOBS);
         self.buf_of::<[f32; 32]>(0, V_FOUND, room.asked * JOBS);
-        self.buf_of::<u16>(0, V_FIELDS, 2 * TILES * (room.nodes * (depth as usize - 1) + room.lasts));
+        self.buf_of::<u16>(0, V_FIELDS, 2 * TILES * (room.nodes * (depth.max(room.deep) as usize - 1) + room.lasts));
         self.buf_of::<u32>(0, V_TURNS, room.turns);
         self.buf_of::<[u64; 4]>(0, V_MISSES, room.misses);
         self.buf_of::<u32>(0, V_BORN, room.misses);

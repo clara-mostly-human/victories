@@ -13,7 +13,7 @@ use victris_engine::geom::P;
 use victris_engine::Engine;
 use victris_gpu::wave::{code, turn, Known, Plan};
 
-const MAGIC: &[u8; 8] = b"VSHELF02";
+const MAGIC: &[u8; 8] = b"VSHELF03";
 
 #[derive(Default)]
 pub struct Shelf {
@@ -37,8 +37,9 @@ impl Rd<'_> {
 }
 
 /// `at`: where our fighter and theirs stand, `pic`: the picture the key was made in. The turns are kept as it shows them.
-fn write(e: &Engine, k: &Known, at: [P; 2], pic: usize) -> Vec<u8> {
+fn write(e: &Engine, k: &Known, at: [P; 2], pic: usize, d: u8) -> Vec<u8> {
     let mut o = Vec::with_capacity(128);
+    o.push(d);
     o.push(k.plans.iter().enumerate().map(|(z, p)| (p.is_some() as u8) << z).sum::<u8>());
     for v in [k.v[0], k.v[1], k.ests[0], k.ests[1]] {
         o.extend(v.to_le_bytes());
@@ -63,8 +64,9 @@ fn write(e: &Engine, k: &Known, at: [P; 2], pic: usize) -> Vec<u8> {
     }
     o
 }
-fn read(e: &Engine, b: &[u8], at: [P; 2], pic: usize) -> Option<Known> {
+fn read(e: &Engine, b: &[u8], at: [P; 2], pic: usize) -> Option<(u8, Known)> {
     let mut r = Rd(b, 0);
+    let d = r.b()?;
     let has = r.b()?;
     let mut f = [0.0; 4];
     for v in &mut f {
@@ -94,7 +96,19 @@ fn read(e: &Engine, b: &[u8], at: [P; 2], pic: usize) -> Option<Known> {
             k.plans[z] = Some(Plan { turns, on });
         }
     }
-    Some(k)
+    Some((d, k))
+}
+/// The plans' tiles from one picture to another.
+pub fn repicture(k: &mut Known, from: usize, to: usize) {
+    if from == to {
+        return;
+    }
+    for (_, on) in k.plans.iter_mut().flatten().flat_map(|p| &mut p.on) {
+        for c in on {
+            let v = SYMS[to].v(SYMS[from].back().v([c.0 as i32 % 15 - 7, c.0 as i32 / 15 - 7]));
+            c.0 = ((v[1] + 7) * 15 + v[0] + 7) as u8;
+        }
+    }
 }
 
 impl Shelf {
@@ -133,13 +147,18 @@ impl Shelf {
     pub fn is_empty(&self) -> bool {
         self.at.is_empty()
     }
-    pub fn get(&self, e: &Engine, key: u128, at: [P; 2], pic: usize) -> Option<Known> {
+    pub fn get(&self, e: &Engine, key: u128, at: [P; 2], pic: usize) -> Option<(u8, Known)> {
         read(e, self.at.get(&key)?, at, pic)
     }
-    /// Adds what is known now to what was. True: it is more.
-    pub fn put(&mut self, e: &Engine, key: u128, k: &Known, at: [P; 2], pic: usize) -> bool {
+    /// Adds what is known now, `d` ticks deep, to what was (a deeper answer is never written over by a shallower one, nor an answer
+    /// by no more than a bound). `done`: how far apart floor and ceiling of an answer are at most. True: it is more.
+    pub fn put(&mut self, e: &Engine, key: u128, k: &Known, at: [P; 2], pic: usize, d: u8, done: f32) -> bool {
         let mut k = k.clone();
-        if let Some(old) = self.get(e, key, at, pic) {
+        let old = self.get(e, key, at, pic);
+        if old.as_ref().is_some_and(|(was, o)| *was > d || (*was < d && o.v[1] - o.v[0] <= done && k.v[1] - k.v[0] > done)) {
+            return false;
+        }
+        if let Some((_, old)) = old.filter(|o| o.0 == d) {
             let more = [k.v[0] > old.v[0] + 1e-4 && k.plans[0].is_some(), k.v[1] < old.v[1] - 1e-4 && k.plans[1].is_some()];
             if more == [false; 2] {
                 return false;
@@ -151,7 +170,7 @@ impl Shelf {
                 }
             }
         }
-        let b = write(e, &k, at, pic);
+        let b = write(e, &k, at, pic, d);
         if b.len() > 65535 {
             return false;
         }

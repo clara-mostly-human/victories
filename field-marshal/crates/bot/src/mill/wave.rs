@@ -24,6 +24,8 @@ pub struct Went {
     pub waves: u32,
     pub gpu_ms: f64,
     pub secs: f64,
+    /// (of those: until the GPU was open, waiting for it and in how many trips, last ticks on the CPU, lists of turns)
+    pub ms: [f64; 5],
     /// positions met, by ticks to go, and cells played there
     pub nodes: [u64; 17],
     pub cells: [u64; 17],
@@ -35,7 +37,8 @@ pub struct Went {
     /// positions that were known with a tick less
     pub hinted: u64,
     /// new positions the shelf had something of, those of them it had the answer of, and what went into it: positions, and those solved
-    pub had: [u64; 2],
+    /// (and those it had deeper, and only shallower)
+    pub had: [u64; 4],
     pub kept: [u64; 2],
     /// lists of turns that are not the same, and turns in them
     pub lists: usize,
@@ -116,6 +119,39 @@ fn stands(e: &victris_engine::Engine, s: &State, x: usize) -> Option<u128> {
     Some((h[0] as u128) << 64 | h[1] as u128)
 }
 
+/// By what a position is known on the shelf, and in which picture: WAVE_SHELF_NAME=1 by all that can matter to it in the next 8 ticks,
+/// whatever the ticks to go; else by what can in those (`own`).
+fn called(g: &Given, s: &State, own: (u128, usize)) -> (u128, usize) {
+    if !std::env::var("WAVE_SHELF_NAME").is_ok_and(|v| v == "1") {
+        return own;
+    }
+    let (k, sym) = g.win.key(s, g.x, 8);
+    (k, SYMS.iter().position(|y| *y == sym).unwrap())
+}
+/// What the shelf has of a position with `r` ticks to go. 0: for as many; 1: for more, which is taken as it is (WAVE_SHELF_DEEP=0: only
+/// the turns); 2: for less, of which only the turns are of use.
+fn from_shelf(shelf: &Shelf, g: &Given, s: &State, r: u32, own: (u128, usize), v: [f32; 2]) -> Option<(victris_gpu::wave::Known, usize)> {
+    let (name, pic) = called(g, s, own);
+    let (d, mut k) = shelf.get(g.e, name, [s.fighters[g.x].pos, s.fighters[1 - g.x].pos], pic)?;
+    super::shelf::repicture(&mut k, pic, own.1);
+    let way = match d as u32 {
+        d if d == r => 0,
+        d if d > r => 1,
+        _ => 2,
+    };
+    if way == 2 || way == 1 && std::env::var("WAVE_SHELF_DEEP").is_ok_and(|v| v == "0") {
+        k.plans = [None, None];
+        k.v = v;
+        k.ests = [-20000.0, 20000.0];
+    } else if way == 1 {
+        k.v = k.v.map(|w| w.clamp(v[0], v[1]));
+        for p in k.plans.iter_mut().flatten() {
+            p.on.truncate(r as usize);
+        }
+    }
+    Some((k, way))
+}
+
 /// Is there anything in the air that a position is known without?
 fn aired(s: &State, frost: bool) -> bool {
     s.n_projectiles > 0 || (frost && s.n_areas > 0)
@@ -154,30 +190,57 @@ fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: 
     true
 }
 
+impl Went {
+    fn run(&mut self, gpu: &mut LastGpu, l: &[u32]) -> Result<(), String> {
+        let t = Instant::now();
+        self.gpu_ms += gpu.wave_run(l)?;
+        self.ms[1] += t.elapsed().as_secs_f64() * 1e3;
+        self.ms[2] += 1.0;
+        Ok(())
+    }
+}
+
+/// GPUs that were opened and are not in use: opening one and making its room takes 0.3 s.
+static OPEN: std::sync::Mutex<Vec<LastGpu>> = std::sync::Mutex::new(Vec::new());
+
 /// For each position a floor and a ceiling.
-pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, mut shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
+pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
     let t0 = Instant::now();
-    let mut gpu = LastGpu::open()?;
-    gpu.kill = KILL.load(Ordering::Relaxed);
+    let kill = KILL.load(Ordering::Relaxed);
+    let kept = OPEN.lock().unwrap().pop().filter(|g| g.kill == kill);
+    let mut gpu = match kept {
+        Some(g) => g,
+        None => LastGpu::open()?,
+    };
+    gpu.kill = kill;
+    let r = solve_on(&mut gpu, t0, all, depth, eps, most, tries, room, by, hints, shelf);
+    if r.is_ok() {
+        OPEN.lock().unwrap().push(gpu);
+    }
+    r
+}
+#[allow(clippy::too_many_arguments)]
+fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, mut shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
     gpu.depth = depth;
     let mut wins = Windows::default();
     let mut there = Vec::new();
     for g in all {
-        let w = world(&mut gpu, &mut wins, g.e, g.win).ok_or("a world the GPU does not hold")?;
+        let w = world(gpu, &mut wins, g.e, g.win).ok_or("a world the GPU does not hold")?;
         let s = WvState::of(g.e, &g.s, w, g.x).ok_or("a position the GPU does not hold")?;
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
     gpu.wave_open(room, &there, depth, eps, tries);
     let mut lists = Lists::default();
     for (i, g) in all.iter().enumerate() {
-        lists.put(&mut gpu, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, room.turns)?;
-        hint(&mut gpu, &lists, by, hints, g, i, i as u32, there[i].0.world as u32, &g.s, depth);
+        lists.put(gpu, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, room.turns)?;
+        hint(gpu, &lists, by, hints, g, i, i as u32, there[i].0.world as u32, &g.s, depth);
         let pic = SYMS.iter().position(|y| *y == g.win.key(&g.s, g.x, depth).1).unwrap();
-        if let Some(k) = shelf.as_ref().filter(|_| !std::env::var("WAVE_SHELF_ROOT").is_ok_and(|v| v == "0")).and_then(|l| l.get(g.e, there[i].1, [g.s.fighters[g.x].pos, g.s.fighters[1 - g.x].pos], pic)) {
-            know(&mut gpu, &lists, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, &k);
+        if let Some(k) = shelf.as_ref().filter(|_| !std::env::var("WAVE_SHELF_ROOT").is_ok_and(|v| v == "0")).and_then(|l| from_shelf(l, g, &g.s, depth, (there[i].1, pic), [-1000.0, 1000.0])).filter(|k| k.1 != 2).map(|k| k.0) {
+            know(gpu, &lists, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, &k);
         }
     }
     let mut went = Went::default();
+    went.ms[0] = t0.elapsed().as_secs_f64() * 1e3;
     // (whose map and rules, and the position)
     let mut seen: HashMap<u32, (usize, State)> = all.iter().enumerate().map(|(i, g)| (i as u32, (i, g.s))).collect();
     let mut first = true;
@@ -191,12 +254,12 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
     let mut ends: Vec<(u32, victris_gpu::GState, u32)> = Vec::new();
     let (dump, mut most_kept) = (std::env::var("WAVE_DUMP").ok(), 0);
     // (how often what is asked for is gone through before the tick above goes on: with two ticks to go, and with more)
-    let rounds: Vec<u32> = std::env::var("WAVE_ROUNDS").unwrap_or("6,3".into()).split(',').map(|v| v.parse().unwrap()).collect();
+    let rounds: Vec<u32> = std::env::var("WAVE_ROUNDS").unwrap_or("2,1".into()).split(',').map(|v| v.parse().unwrap()).collect();
     // (waves in a row in which nothing was played: all is known that can be)
     let mut idle = 0;
     while went.waves < most && idle < 5 {
         let l = gpu.wave_reset();
-        went.gpu_ms += gpu.wave_run(&l)?;
+        went.run(gpu, &l)?;
         if gpu.wave_layer(depth)[0] == 0 {
             break;
         }
@@ -208,13 +271,13 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
         let mut r = depth;
         loop {
             let l = gpu.wave_begin(r);
-            went.gpu_ms += gpu.wave_run(&l)?;
+            went.run(gpu, &l)?;
             let mut kept: Vec<victris_gpu::GState> = Vec::new();
             let mut whose: Vec<u32> = Vec::new();
             let mut worth: Vec<f32> = Vec::new();
             while gpu.wave_left() > 0 {
                 let l = gpu.wave_part(r);
-                went.gpu_ms += gpu.wave_run(&l)?;
+                went.run(gpu, &l)?;
                 for b in gpu.wave_born(r) {
                     let (i, from) = &seen[&b.from];
                     let (g, i) = (&all[*i], *i);
@@ -253,7 +316,9 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                         if tree.is_some() {
                             ends.push((b.node, victris_gpu::to_g(&st).unwrap(), there[i].0.world as u32 | (g.x as u32) << 8 | 1 << 9));
                         }
+                        let t = Instant::now();
                         let (v, on) = (by.last)(i, &st);
+                        went.ms[3] += t.elapsed().as_secs_f64() * 1e3;
                         let v = v as f32;
                         // (a pad it can come to, by its own step or pushed there)
                         let power = [1 - g.x, g.x].map(|o| {
@@ -267,9 +332,14 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                         gpu.wave_set(b.node, [v, v]);
                         lasts.push((i, b.key, v));
                     } else {
-                        lists.put(&mut gpu, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, room.turns)?;
+                        let t = Instant::now();
+                        lists.put(gpu, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, room.turns)?;
+                        went.ms[4] += t.elapsed().as_secs_f64() * 1e3;
                         let known = match (&shelf, depth >= since && (b.bare || !aired(&st, frost) || all_kept)) {
-                            (Some(shelf), true) => shelf.get(g.e, b.key, [st.fighters[g.x].pos, st.fighters[1 - g.x].pos], gpu.wave_state(b.node).pic as usize),
+                            (Some(shelf), true) => from_shelf(shelf, g, &st, r - 1, (b.key, gpu.wave_state(b.node).pic as usize), gpu.wave_bounds(b.node)).map(|(k, way)| {
+                                went.had[way + 1] += (way > 0) as u64;
+                                k
+                            }),
                             _ => None,
                         };
                         // (WAVE_SHELF_USE: for trials. 1 only those solved, 2 not what each side could hope for, 4 not their turns)
@@ -283,19 +353,19 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                             k
                         });
                         if let Some(k) = known {
-                            know(&mut gpu, &lists, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, &k);
+                            know(gpu, &lists, by, g, i, b.node, there[i].0.world as u32, &st, r - 1, &k);
                             went.had[0] += 1;
                             went.had[1] += (k.v[1] - k.v[0] <= 2.0 * eps * (1.0 + 0.8 * (r as f32 - 3.0))) as u64;
                             seen.insert(b.node, (i, st));
                             continue;
                         }
-                        went.hinted += hint(&mut gpu, &lists, by, hints, g, i, b.node, there[i].0.world as u32, &st, r - 1) as u64;
+                        went.hinted += hint(gpu, &lists, by, hints, g, i, b.node, there[i].0.world as u32, &st, r - 1) as u64;
                         seen.insert(b.node, (i, st));
                     }
                 }
                 let mut l = gpu.wave_link(r);
                 l.extend(gpu.wave_next(r));
-                went.gpu_ms += gpu.wave_run(&l)?;
+                went.run(gpu, &l)?;
             }
             let n = gpu.wave_layer(r);
             went.worked[r as usize] += n[1] as u64;
@@ -312,7 +382,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
                 eprintln!("dumped {} last ticks", kept.len());
             }
             let l = gpu.wave_ask(r);
-            went.gpu_ms += gpu.wave_run(&l)?;
+            went.run(gpu, &l)?;
             left[r as usize] -= 1;
             if r > 2 && n[1] > 0 {
                 r -= 1;
@@ -323,7 +393,7 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             while r <= depth {
                 if !none {
                     let l = gpu.wave_up(r);
-                    went.gpu_ms += gpu.wave_run(&l)?;
+                    went.run(gpu, &l)?;
                 }
                 if left[r as usize] > 0 && !none {
                     break;
@@ -376,7 +446,10 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
             let Some(k) = gpu.wave_known(*n, r) else { continue };
             let done = k.v[1] - k.v[0] <= 2.0 * eps * (1.0 + 0.8 * (r as f32 - 2.0));
             let pic = if *n < all.len() as u32 { SYMS.iter().position(|y| *y == g.win.key(s, g.x, r).1).unwrap() } else { gpu.wave_state(*n).pic as usize };
-            if shelf.put(g.e, gpu.wave_key(*n), &k, [s.fighters[g.x].pos, s.fighters[1 - g.x].pos], pic) {
+            let (name, to) = called(g, s, (gpu.wave_key(*n), pic));
+            let mut k = k;
+            super::shelf::repicture(&mut k, pic, to);
+            if shelf.put(g.e, name, &k, [s.fighters[g.x].pos, s.fighters[1 - g.x].pos], to, r as u8, 2.0 * eps * (1.0 + 0.8 * (r as f32 - 2.0))) {
                 went.kept[0] += 1;
                 went.kept[1] += done as u64;
             }

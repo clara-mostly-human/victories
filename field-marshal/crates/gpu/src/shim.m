@@ -260,6 +260,10 @@ void vlast_close(void* p) {
     for (int s = 0; s < NSLOTS; s++) {
         if (g->pending[s]) [g->pending[s] waitUntilCompleted];
     }
+    // (what was made without a pool around it hangs on to this thread's until it ends)
+    @autoreleasepool {
+        for (int s = 0; s < NSLOTS; s++) for (int w = 0; w < NBUF2; w++) g->bufs[s][w] = nil;
+    }
     g = nil;
 }
 
@@ -273,7 +277,8 @@ void* vlast_buf(void* p, int slot, int which, size_t bytes) {
     if (!b || b.length < bytes) {
         size_t cap = b ? b.length : 0;
         size_t want = cap * 2 > bytes ? cap * 2 : bytes;
-        id<MTLBuffer> nb = [g.dev newBufferWithLength:want options:MTLResourceStorageModeShared];
+        id<MTLBuffer> nb;
+        @autoreleasepool { nb = [g.dev newBufferWithLength:want options:MTLResourceStorageModeShared]; }
         if (!nb) return NULL;
         // (what a trip on its way still writes there would be lost)
         if (b && shared_buf2(which)) {
