@@ -441,6 +441,8 @@ pub struct Playbook {
     /// (`crate::dark`) On those turns the move of least risk is played among those with at least this share of the lines of the
     /// most searched one. 0: off.
     pub unseen_near: f64,
+    /// (`crate::dark`) With one of those two: how much going after the other or exploring counts beside the risk. 0: off.
+    pub unseen_seek: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
     /// A setup that is on and best for the plan is started with its own turn when it wins at least this many hp more than
@@ -808,6 +810,7 @@ impl Default for Playbook {
             plan_price: 0.0,
             unseen_price: 0.0,
             unseen_near: 0.0,
+            unseen_seek: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
             plan_terms: Vec::new(),
@@ -1204,6 +1207,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_near").and_then(Value::as_f64) {
             p.unseen_near = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("unseen_seek").and_then(Value::as_f64) {
+            p.unseen_seek = x.clamp(0.0, 4.0);
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);

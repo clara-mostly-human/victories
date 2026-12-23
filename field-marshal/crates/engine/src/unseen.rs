@@ -671,6 +671,30 @@ impl<'a> Unseen<'a> {
         })
     }
 
+    /// Everywhere they can be with which wait and how likely, the likeliest first.
+    pub fn places(&self) -> Vec<(P, Wait, f32)> {
+        let (m, w) = (self.t.m, self.t.w);
+        let mut all: Vec<_> = self.them.0.iter().enumerate().filter(|x| *x.1 > 1e-6).map(|(k, p)| (m.tile(m.tiles[k / w]), m.waits[k % w], *p)).collect();
+        all.sort_by(|a, b| b.2.total_cmp(&a.2));
+        all
+    }
+
+    /// The `n` tiles they are likeliest on, each with its likeliest wait there; how likely each is among these.
+    pub fn likely(&self, n: usize) -> Vec<(P, Wait, f32)> {
+        let mut out: Vec<(P, Wait, f32)> = Vec::new();
+        for (at, wait, p) in self.places() {
+            match out.iter_mut().find(|x| x.0 == at) {
+                Some(x) => x.2 += p,
+                None => out.push((at, wait, p)),
+            }
+        }
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out.truncate(n);
+        let all: f32 = out.iter().map(|x| x.2).sum();
+        out.iter_mut().for_each(|x| x.2 /= all);
+        out
+    }
+
     /// The tile they are most likely on, by place.
     pub fn likeliest(&self) -> usize {
         self.them.tiles(self.t.w).iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
@@ -738,5 +762,51 @@ impl<'a> Unseen<'a> {
             self.past[k].them = g;
         }
         self.them = self.past.back().unwrap().them.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The odds and the dangers of a board and of its mirror image are the same, on the map's middle lines too.
+    #[test]
+    fn a_mirrored_board_is_the_same() {
+        let e = Engine::shipped("columns-21");
+        let facts = Facts::of_feet(&e);
+        let odds = include_bytes!("../data/unseen-columns-21.f32").chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let t = Tables::new(&e, &facts, odds);
+        let (m, n) = (t.m, t.n);
+        let known = |x: Mirror| {
+            let mut pads = vec![0; e.map.pads.len()];
+            for (k, d) in e.map.pads.iter().enumerate() {
+                let to = m.tile(m.image(m.tile_at(d.pos), x));
+                pads[e.map.pads.iter().position(|p| p.pos == to).unwrap()] = 7 * k as i32;
+            }
+            Known { tick: 230, pads, missing: 0.4 }
+        };
+        let plain = Mirror { x: false, y: false };
+        let middle = |a: &usize| m.mirrors.iter().filter(|x| m.image(m.tiles[*a], **x) == m.tiles[*a]).count() > 1;
+        let on: Vec<usize> = (0..n).filter(middle).collect();
+        assert!(on.len() > 20, "{} tiles on the middle lines", on.len());
+        for from in on.iter().copied().chain((0..n).step_by(23)) {
+            let is = t.odds(from, &known(plain));
+            for x in &m.mirrors {
+                let place = |a: usize| m.place(m.image(m.tiles[a], *x));
+                let want = t.odds(place(from), &known(*x));
+                for (k, p) in is.iter().enumerate() {
+                    let (can, go, tile) = (k / n / GOS, k / n % GOS, k % n);
+                    let q = want[(can * GOS + m.flip_go(go, *x)) * n + place(tile)];
+                    assert!((p - q).abs() < 1e-3, "from {:?} mirrored {x:?}: move {go} of a fighter on {:?} that may {can} is {p}, mirrored {q}", m.tile(m.tiles[from]), m.tile(m.tiles[tile]));
+                }
+            }
+        }
+        // the aims as well: as many from every tile and its image, that hit as much
+        for a in 0..n {
+            for x in &m.mirrors {
+                let sum = |a: usize| (t.aims.of(a).len(), t.aims.of(a).map(|k| t.aims.hits(k).len()).sum::<usize>());
+                assert_eq!(sum(a), sum(m.place(m.image(m.tiles[a], *x))));
+            }
+        }
     }
 }

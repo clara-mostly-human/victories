@@ -5,6 +5,8 @@
 //!   much of the network's value. A hp is worth about 0.01; at 800 lines the search hardly notices that much.
 //! - `unseen_near`: the moves with at least this share of the lines of the most searched one count as about as good, and the
 //!   one of least risk among them is played.
+//! - `unseen_seek`: with either, what a move gives up of going after the other or exploring (`victris_engine::seek`) counts beside
+//!   its risk, hp for hp times this.
 
 use crate::policy::Playbook;
 use crate::tracker::Tracker;
@@ -45,9 +47,15 @@ pub fn begin(pb: &Playbook, e: &Engine) -> Option<Unseen<'static>> {
     slot.get().map(Unseen::new)
 }
 
-/// What each of our moves loses to their shots from out of sight on average, in hp, less the one that loses least.
+/// What each of our moves loses to their shots from out of sight on average, in hp, and with `unseen_seek` what it gives up of
+/// the plan, less the one that loses least.
 pub fn risks(t: &Tracker, pb: &Playbook) -> Option<[f32; GOS]> {
-    let hp = t.dark.as_ref().filter(|_| on(pb))?.risk_hp()?;
+    let d = t.dark.as_ref().filter(|_| on(pb))?;
+    let mut hp = d.risk_hp()?;
+    if pb.unseen_seek > 0.0 {
+        let (_, gives) = d.nudge()?;
+        hp.iter_mut().zip(gives).for_each(|(x, g)| if let (Some(x), Some(g)) = (x.as_mut(), g) { *x += g * pb.unseen_seek as f32 });
+    }
     let least = hp.iter().flatten().copied().fold(f32::MAX, f32::min);
     Some(hp.map(|x| x.map_or(0.0, |x| x - least)))
 }
