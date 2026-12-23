@@ -361,6 +361,7 @@ pub fn from_g(g: &GState) -> State {
         result: None,
         seed: g.seed,
         rng: g.rng,
+        since: Since::NOBODY,
     };
     if g.res_set != 0 {
         s.result = Some(MatchResult {
