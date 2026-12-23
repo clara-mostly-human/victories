@@ -24,7 +24,7 @@ use crate::storeplay::solver::{lasting, Live};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use victris_engine::geom::P;
@@ -150,8 +150,13 @@ pub fn read(b: &[u8]) -> Option<(serde_json::Value, Vec<Record>)> {
 
 /// How much was handed over, written, and was known already in that game; bytes written; microseconds the writing took.
 pub static DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// Handed over and not yet written.
+/// Handed over and not yet written: lists, and what is settled in them.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+static BEHIND: AtomicU64 = AtomicU64::new(0);
+/// More than that may not wait (some ten games' work): on a machine whose cores are all taken for minutes the rest is let go, and
+/// counted here.
+const MOST_BEHIND: u64 = 1_000_000;
+pub static LET_GO: AtomicU64 = AtomicU64::new(0);
 
 /// Where a game's work goes. Every solver of the game has one.
 #[derive(Clone)]
@@ -161,6 +166,16 @@ struct Game {
     e: &'static Engine,
     file: PathBuf,
     head: Vec<u8>,
+    /// how many bytes of such files its folder may have
+    most: u64,
+    /// it has them: nothing more is kept of this game
+    full: AtomicBool,
+}
+
+/// The bytes of all `.work` files in a folder.
+pub fn held(folder: &Path) -> u64 {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files.filter(|f| f.path().extension().is_some_and(|x| x == "work")).filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
 }
 
 type Work = Box<dyn FnOnce(&mut dyn FnMut(Record, &State)) + Send>;
@@ -171,11 +186,16 @@ impl Saver {
         if pb.store_worked_least > 0 {
             Live::keep_from(pb.store_worked_least);
         }
-        (!pb.store_worked.is_empty()).then(|| Saver::of(lasting(e), &pb.store_worked, game, me)).flatten()
+        (!pb.store_worked.is_empty()).then(|| Saver::up_to(lasting(e), &pb.store_worked, game, me, (pb.store_worked_gb * 1e9) as u64)).flatten()
     }
 
     /// For the game `game` of fighter `me`, in the folder `to`; none when that is empty.
     pub fn of(e: &'static Engine, to: &str, game: i64, me: usize) -> Option<Saver> {
+        Saver::up_to(e, to, game, me, u64::MAX)
+    }
+
+    /// The same, until the folder's files have `most` bytes. A game that begins after some were taken away is kept again.
+    pub fn up_to(e: &'static Engine, to: &str, game: i64, me: usize, most: u64) -> Option<Saver> {
         static OPEN: Mutex<Vec<(String, i64, usize, Saver)>> = Mutex::new(Vec::new());
         if to.is_empty() {
             return None;
@@ -189,7 +209,7 @@ impl Saver {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let name = format!("{}-{game}-{me}-{at}-{}.work", e.map.name, NEXT.fetch_add(1, Relaxed));
         let _ = std::fs::create_dir_all(to);
-        let s = Saver(Arc::new(Game { e, file: Path::new(to).join(name), head: head(e, game, me) }));
+        let s = Saver(Arc::new(Game { e, file: Path::new(to).join(name), head: head(e, game, me), most, full: AtomicBool::new(false) }));
         if open.len() >= 32 {
             open.remove(0);
         }
@@ -199,22 +219,34 @@ impl Saver {
 
     /// Takes over `n` things settled, to be written when nothing else is to be done.
     pub fn take(&self, n: usize, work: Work) {
-        static TO: OnceLock<Mutex<Sender<(Saver, Work)>>> = OnceLock::new();
+        static TO: OnceLock<Mutex<Sender<(Saver, Work, u64)>>> = OnceLock::new();
         DONE[0].fetch_add(n as u64, Relaxed);
+        if self.0.full.load(Relaxed) {
+            return;
+        }
+        let n = n as u64;
+        if BEHIND.load(Relaxed) + n > MOST_BEHIND {
+            if LET_GO.fetch_add(n, Relaxed) == 0 {
+                eprintln!("solved positions: the cores are too busy to write them all, some are let go");
+            }
+            return;
+        }
+        BEHIND.fetch_add(n, Relaxed);
         WAITING.fetch_add(1, Relaxed);
         let to = TO.get_or_init(|| {
-            let (to, from) = channel::<(Saver, Work)>();
+            let (to, from) = channel::<(Saver, Work, u64)>();
             std::thread::spawn(move || {
                 last_in_line();
-                let mut games: Vec<(PathBuf, Option<std::fs::File>, HashMap<Name, f32>)> = Vec::new();
-                for (s, work) in from {
+                let mut games: Vec<Open> = Vec::new();
+                for (s, work, n) in from {
                     write(&s.0, work, &mut games);
+                    BEHIND.fetch_sub(n, Relaxed);
                     WAITING.fetch_sub(1, Relaxed);
                 }
             });
             Mutex::new(to)
         });
-        let _ = to.lock().unwrap_or_else(|p| p.into_inner()).send((self.clone(), work));
+        let _ = to.lock().unwrap_or_else(|p| p.into_inner()).send((self.clone(), work, n));
     }
 }
 
@@ -228,20 +260,32 @@ pub fn finish() {
 /// Games written to at a time: what each has written is remembered, so that nothing goes in twice.
 const GAMES: usize = 4;
 
-fn write(g: &Game, work: Work, games: &mut Vec<(PathBuf, Option<std::fs::File>, HashMap<Name, f32>)>) {
+struct Open {
+    of: PathBuf,
+    file: Option<std::fs::File>,
+    known: HashMap<Name, f32>,
+    /// the bytes its folder still has room for
+    room: u64,
+}
+
+fn write(g: &Game, work: Work, games: &mut Vec<Open>) {
+    if g.full.load(Relaxed) {
+        return;
+    }
     let from = std::time::Instant::now();
-    let i = games.iter().position(|o| o.0 == g.file).unwrap_or_else(|| {
+    let i = games.iter().position(|o| o.of == g.file).unwrap_or_else(|| {
         if games.len() >= GAMES {
             games.remove(0);
         }
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&g.file).ok();
+        let room = g.most.saturating_sub(g.file.parent().map_or(0, held));
+        let mut f = (room > 0).then(|| std::fs::OpenOptions::new().create(true).append(true).open(&g.file).ok()).flatten();
         if let Some(f) = f.as_mut().filter(|f| f.metadata().is_ok_and(|m| m.len() == 0)) {
             let _ = f.write_all(&g.head);
         }
-        games.push((g.file.clone(), f, HashMap::new()));
+        games.push(Open { of: g.file.clone(), file: f, known: HashMap::new(), room });
         games.len() - 1
     });
-    let (_, file, known) = &mut games[i];
+    let Open { file, known, room, .. } = &mut games[i];
     let mut out = Vec::new();
     let (mut new, mut old) = (0, 0);
     static WHOLE: OnceLock<u64> = OnceLock::new();
@@ -266,6 +310,13 @@ fn write(g: &Game, work: Work, games: &mut Vec<(PathBuf, Option<std::fs::File>, 
             lines.push('\n');
         }
     });
+    if out.len() as u64 > *room {
+        eprintln!("solved positions: {} has its {:.1} GB, nothing more is kept of this game", g.file.parent().unwrap_or(Path::new("")).display(), g.most as f64 / 1e9);
+        g.full.store(true, Relaxed);
+        *known = HashMap::new();
+        return;
+    }
+    *room -= out.len() as u64;
     if let Some(f) = file {
         let _: io::Result<()> = f.write_all(&out);
     }
@@ -300,6 +351,41 @@ fn last_in_line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_gets_no_more_than_it_may_have() {
+        let to = std::env::temp_dir().join(format!("worked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&to);
+        let e = lasting(&Engine::shipped("columns-21"));
+        let s = e.new_match(1);
+        let give = |g: &Saver, from: u128, n: u128| {
+            g.take(n as usize, Box::new(move |put| (from..from + n).for_each(|key| put(Record { key, ticks: 3, said: Said::Worth, v: 0.0, mix: Default::default(), tiles: Default::default() }, &s))));
+            finish();
+        };
+        let to_s = to.to_str().unwrap();
+        // (28 bytes each)
+        let g = Saver::up_to(e, to_s, 1, 0, 3000).unwrap();
+        give(&g, 0, 50);
+        assert!(!g.0.full.load(Relaxed) && held(&to) == g.0.head.len() as u64 + 50 * 28);
+        let one = held(&to);
+        give(&g, 1000, 100);
+        assert!(g.0.full.load(Relaxed) && held(&to) == one, "went past its size");
+        assert_eq!(read(&std::fs::read(&g.0.file).unwrap()).unwrap().1.len(), 50);
+        // the next game has what is left
+        let g = Saver::up_to(e, to_s, 2, 0, 3000).unwrap();
+        give(&g, 0, 40);
+        assert!(!g.0.full.load(Relaxed) && held(&to) <= 3000 + g.0.head.len() as u64);
+        // ... and after some was taken away there is room again; a folder that is full gets no file
+        let g = Saver::up_to(e, to_s, 3, 0, one).unwrap();
+        give(&g, 0, 1);
+        assert!(g.0.full.load(Relaxed) && !g.0.file.exists());
+        std::fs::remove_dir_all(&to).unwrap();
+        let _ = std::fs::create_dir_all(&to);
+        let g = Saver::up_to(e, to_s, 4, 0, one).unwrap();
+        give(&g, 0, 1);
+        assert!(!g.0.full.load(Relaxed) && g.0.file.exists());
+        std::fs::remove_dir_all(&to).unwrap();
+    }
 
     #[test]
     fn a_record_comes_back_as_it_was() {

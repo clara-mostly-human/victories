@@ -619,6 +619,8 @@ pub struct Playbook {
     pub store_worked: String,
     /// from how many ticks to go on (0: as the solver has it, 3)
     pub store_worked_least: u32,
+    /// how many GB of such files the folder may have; then nothing more is written until some are taken away
+    pub store_worked_gb: f64,
     /// The size of the solver's tables, 64 bytes times two to the power of it: 21 (0 too) or 22. One size for the whole process.
     pub store_bits: u32,
     /// "store": the answer is played as it is; "net": the learned search's own turn instead where
@@ -906,6 +908,7 @@ impl Default for Playbook {
             store_searched: String::new(),
             store_worked: String::new(),
             store_worked_least: 0,
+            store_worked_gb: 5.0,
             store_bits: 0,
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
@@ -1118,6 +1121,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_depth").and_then(Value::as_u64) {
             p.store_depth = (x as u32).clamp(1, 16);
+        }
+        if let Some(x) = v.get("store_worked_gb").and_then(Value::as_f64) {
+            p.store_worked_gb = x.max(0.0);
         }
         if let Some(x) = v.get("store_least").and_then(Value::as_u64) {
             p.store_least = (x as u32).clamp(1, 16);
