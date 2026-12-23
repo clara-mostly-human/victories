@@ -793,7 +793,21 @@ fn leaves_of(e: &Engine, s: &State, seat: usize, mv: RawTurn, from: P) -> Leaves
         e.step(&mut n, &if seat == 0 { [mv, t] } else { [t, mv] });
         n.fighters[seat].pos
     };
-    for t in std::iter::once(RawTurn::IDLE).chain((0..8).map(RawTurn::step)).chain((0..8).map(RawTurn::dash)) {
+    // the two meet on a tile both are on in the tick or not at all, and a repulsor moves the one next
+    // to it: a move of the other that keeps away from this one's way changes nothing
+    let (start, you) = (s.fighters[seat].pos, s.fighters[1 - seat].pos);
+    let go = [(from[0] - start[0]).signum(), (from[1] - start[1]).signum()];
+    let way: Vec<P> = (0..=cheb(start, from)).map(|n| [start[0] + n * go[0], start[1] + n * go[1]]).collect();
+    let clear = |far: i32, d: usize| {
+        (0..=far).map(|n| [you[0] + n * DIR_VEC[d][0], you[1] + n * DIR_VEC[d][1]]).all(|q| cheb(q, from) > 1 && !way.contains(&q))
+    };
+    let moves = std::iter::once((0, 0)).chain((0..8).map(|d| (1, d))).chain((0..8).map(|d| (e.rules.dash_distance, d)));
+    for (far, d) in moves.filter(|(far, d)| !clear(*far, *d)) {
+        let t = match far {
+            0 => RawTurn::IDLE,
+            1 => RawTurn::step(d as u8),
+            _ => RawTurn::dash(d as u8),
+        };
         let p = end(t);
         if !ends.contains(&p) {
             ends.push(p);
@@ -5808,15 +5822,22 @@ impl Brink<'_> {
         let nb = s.bodies[1];
         let mut all: Vec<u128> = Vec::new();
         let mut more_on = 0u128;
-        // for the body of side 0 at hand, against each of the other's: what it loses, and with
-        // one more shot; what the other loses to shots, and with one more
-        let mut now = usize::MAX;
+        // for the body of side 0 at hand, against each of the other's that was looked at (`known`):
+        // what it loses, and with one more shot; what the other loses to shots, and with one more
+        let (mut now, mut known) = (usize::MAX, 0u64);
         let (mut mine, mut hurt, mut theirs, mut more) = ([0i32; 64], [0i32; 64], [0i32; 64], [0i32; 64]);
+        // the body of the other's that put the last row out comes first
+        let mut out = 0;
         'rows: for (a, g) in s.rows.iter().zip(s.lost.chunks_exact(nb)) {
             let from = *a as usize * nb;
             if now != from {
-                now = from;
-                for b in 0..nb {
+                (now, known) = (from, 0);
+            }
+            let first = out;
+            let (mut need, mut twice, mut low) = (0u128, 0u128, INF);
+            for b in std::iter::once(first).chain((0..nb).filter(|b| *b != first)) {
+                if known >> b & 1 == 0 {
+                    known |= 1 << b;
                     let k = from + b;
                     let mut v = s.loses[k] as i32 + d.air[0].get(k).map_or(0, |v| *v as i32);
                     let took = self.hit[s.powered[1][k] as usize];
@@ -5833,23 +5854,16 @@ impl Brink<'_> {
                     theirs[b] = v;
                     more[b] = v + takes;
                 }
-            }
-            if open == SURE {
-                let mut low = INF;
-                for b in 0..nb {
-                    low = low.min(loses(g[b] as i32 + theirs[b], hp[1]) - mine[b]);
+                let v = loses(g[b] as i32 + theirs[b], hp[1]) - mine[b];
+                if open == SURE {
+                    low = low.min(v);
                     if low <= most {
+                        out = b;
                         continue 'rows;
                     }
-                }
-                most = low;
-                continue;
-            }
-            let (mut need, mut twice) = (0u128, 0u128);
-            for b in 0..nb {
-                let v = loses(g[b] as i32 + theirs[b], hp[1]) - mine[b];
-                if open == 0 {
+                } else if open == 0 {
                     if v <= t {
+                        out = b;
                         let you = s.at[1][from + b];
                         if you == NO || loses(hp[1], hp[1]) - mine[b] <= t {
                             continue 'rows;
@@ -5862,6 +5876,7 @@ impl Brink<'_> {
                     }
                 } else {
                     if v <= t {
+                        out = b;
                         continue 'rows;
                     }
                     let me = s.at[0][from + b];
@@ -5873,6 +5888,10 @@ impl Brink<'_> {
                         }
                     }
                 }
+            }
+            if open == SURE {
+                most = low;
+                continue;
             }
             if need == 0 {
                 return Needs { rows: Vec::new(), more: twice, stays: true, most };
@@ -5906,7 +5925,7 @@ impl Brink<'_> {
         let nb = s.bodies[1];
         let mut all: Vec<u128> = Vec::new();
         let mut more_on = 0u128;
-        let mut now = usize::MAX;
+        let (mut now, mut known, mut out) = (usize::MAX, 0u64, 0);
         /// for the body of side 0 at hand against one of the other's: what side 0 has at the end
         /// after losing what it does, when the other lives, and when it dies
         #[derive(Clone, Copy, Default)]
@@ -5917,8 +5936,8 @@ impl Brink<'_> {
             over: bool,
         }
         const DEAD: i32 = i32::MAX / 4;
-        // as things are, with one more shot on it, and dead
-        let mut mine = [[Mine::default(); 3]; 64];
+        // as things are, and what it loses to shots with one more
+        let (mut mine, mut air) = ([Mine::default(); 64], [0i32; 64]);
         // the hp the other loses to shots without this turn's, and with one more
         let mut theirs = [[0i32; 2]; 64];
         let mut shares = [endworth::Share::default(); 64];
@@ -5931,61 +5950,62 @@ impl Brink<'_> {
                 unit * lost + m.lives + q.power - endworth::healed(q.heals[1], endworth::room(hp[1] - lost)) - cost
             }
         };
+        let dead = -unit * loses(hp[0], hp[0]);
+        let dead = Mine { lives: dead, dies: dead, over: true };
+        // side 0 in the pair `k` of bodies after losing `v` to shots
+        let at = |k: usize, v: i32| -> Mine {
+            let (bare, fires, heals) = s.ends.as_ref().map_or((s.loses[k], 0, 0), |q| (q.bare[k], q.fires[k] as i32, q.pads[k].heals[0]));
+            // (the other fires if that is better for it: a hit is worth more than the shot, as a rule)
+            let left = |v: i32, cost: i32| if v >= hp[0] { DEAD } else { endworth::healed(heals, endworth::room(hp[0] - v)) - unit * v + cost };
+            let (with, without) = (v + s.loses[k] as i32, v + bare as i32);
+            let dies = -unit * loses(with, hp[0]);
+            let (x, y) = (left(with, fires), left(without, 0));
+            if x == DEAD || y == DEAD { Mine { dies, ..dead } } else { Mine { lives: x.min(y), dies, over: false } }
+        };
+        // (looked at in the order of `needs`)
         'rows: for (r, (a, g)) in s.rows.iter().zip(s.lost.chunks_exact(nb)).enumerate() {
             let from = *a as usize * nb;
             if now != from {
-                now = from;
-                for b in 0..nb {
+                (now, known) = (from, 0);
+            }
+            let costs = s.ends.as_ref().map(|q| &q.rows[r * nb..(r + 1) * nb]);
+            let first = out;
+            let (mut need, mut twice, mut low) = (0u128, 0u128, INF);
+            for b in std::iter::once(first).chain((0..nb).filter(|b| *b != first)) {
+                if known >> b & 1 == 0 {
+                    known |= 1 << b;
                     let k = from + b;
-                    let (bare, fires, share) = s.ends.as_ref().map_or((s.loses[k], 0, endworth::Share::default()), |q| (q.bare[k], q.fires[k] as i32, q.pads[k]));
                     let mut v = d.air[0].get(k).map_or(0, |v| *v as i32);
                     let took = self.hit[s.powered[1][k] as usize];
                     if add[1] >> s.at[0][k] & 1 != 0 {
                         v += took;
                     }
-                    let at = |v: i32| -> Mine {
-                        // (the other fires if that is better for it: a hit is worth more than the shot, as a rule)
-                        let left = |v: i32, cost: i32| if v >= hp[0] { DEAD } else { endworth::healed(share.heals[0], endworth::room(hp[0] - v)) - unit * v + cost };
-                        let (with, without) = (v + s.loses[k] as i32, v + bare as i32);
-                        let dies = -unit * loses(with, hp[0]);
-                        let (x, y) = (left(with, fires), left(without, 0));
-                        if x == DEAD || y == DEAD { Mine { lives: -unit * loses(hp[0], hp[0]), dies, over: true } } else { Mine { lives: x.min(y), dies, over: false } }
-                    };
-                    let dead = -unit * loses(hp[0], hp[0]);
-                    mine[b] = [at(v), at(v + took), Mine { lives: dead, dies: dead, over: true }];
+                    (mine[b], air[b]) = (at(k, v), v + took);
                     let mut v = d.air[1].get(k).map_or(0, |v| *v as i32);
                     let takes = self.hit[s.powered[0][k] as usize];
                     if add[0] >> s.at[1][k] & 1 != 0 {
                         v += takes;
                     }
                     theirs[b] = [v, v + takes];
-                    shares[b] = share;
+                    shares[b] = s.ends.as_ref().map_or_else(Default::default, |q| q.pads[k]);
                 }
-            }
-            let costs = s.ends.as_ref().map(|q| &q.rows[r * nb..(r + 1) * nb]);
-            if open == SURE {
-                let mut low = INF;
-                for b in 0..nb {
-                    low = low.min(worth(&mine[b][0], &shares[b], costs.map_or(0, |c| c[b] as i32), g[b] as i32 + theirs[b][0]));
-                    if low <= most {
-                        continue 'rows;
-                    }
-                }
-                most = low;
-                continue;
-            }
-            let (mut need, mut twice) = (0u128, 0u128);
-            for b in 0..nb {
                 let (m, q, g) = (&mine[b], &shares[b], g[b] as i32);
                 let cost = costs.map_or(0, |c| c[b] as i32);
-                let v = worth(&m[0], q, cost, g + theirs[b][0]);
-                if open == 0 {
+                let v = worth(m, q, cost, g + theirs[b][0]);
+                if open == SURE {
+                    low = low.min(v);
+                    if low <= most {
+                        out = b;
+                        continue 'rows;
+                    }
+                } else if open == 0 {
                     if v <= t {
+                        out = b;
                         let you = s.at[1][from + b];
-                        if you == NO || worth(&m[0], q, cost, hp[1]) <= t {
+                        if you == NO || worth(m, q, cost, hp[1]) <= t {
                             continue 'rows;
                         }
-                        if worth(&m[0], q, cost, g + theirs[b][1]) <= t {
+                        if worth(m, q, cost, g + theirs[b][1]) <= t {
                             more_on |= 1 << you;
                             continue 'rows;
                         }
@@ -5993,17 +6013,22 @@ impl Brink<'_> {
                     }
                 } else {
                     if v <= t {
+                        out = b;
                         continue 'rows;
                     }
                     let me = s.at[0][from + b];
-                    if me != NO && worth(&m[2], q, cost, g + theirs[b][0]) <= t {
-                        if worth(&m[1], q, cost, g + theirs[b][0]) <= t {
+                    if me != NO && worth(&dead, q, cost, g + theirs[b][0]) <= t {
+                        if worth(&at(from + b, air[b]), q, cost, g + theirs[b][0]) <= t {
                             need |= 1 << me;
                         } else {
                             twice |= 1 << me;
                         }
                     }
                 }
+            }
+            if open == SURE {
+                most = low;
+                continue;
             }
             if need == 0 {
                 return Needs { rows: Vec::new(), more: twice, stays: true, most };
