@@ -74,6 +74,7 @@ struct FlowStep {
 struct FlowLine {
     uint len, node, acts[2];
     uint many;            // lines that go this way together so far (`flow_split`)
+    uint start;           // where it began, with `Flow::direct`
     FlowStep step[80];
 };
 // The search may be one half of a larger one (`joint.rs`): some positions near the root are shared with the other half, and count its
@@ -112,8 +113,19 @@ struct FlowThere {
     const WKid* kids;
     uint round, mask;
 };
+// One of the positions where this half's lines begin while it is given its own pieces of the tree (`joint.rs`): how many are to begin there until the halves tell
+// each other something again, how many did, and those that stopped since the last answers came. `START_STOPS` of them, and none begins there before the next ones.
+// `len` pairs of turns lead there from the root, from `Flow::before` `way` on: the lines count at the positions before it as if they had picked them.
+struct FlowStart { uint at, want, way, len, got, stops; };
+struct FlowPick { uint at, pair; };
+#define START_STOPS 6
 struct Flow {
     FlowHow H;
+    bool direct;                                // lines begin at `starts` and not at the root
+    std::vector<FlowStart> starts;
+    std::vector<FlowPick> before;
+    size_t start;                               // whose turn it is, and how many of its lines in a row began
+    uint in_row;
     GNode* nodes;
     GPos* pos;
     GAct* acts;
@@ -470,7 +482,20 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) 
 }
 // a line from the top, when one may start
 PART static bool flow_begin(Flow& f) {
-    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[f.root].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking;
+    uint top = f.root, from = 0;
+    if (f.direct) {
+        size_t k = 0;
+        for (; k < f.starts.size(); k++) {
+            FlowStart& s = f.starts[f.start];
+            if (s.got < s.want && (s.stops < START_STOPS || s.len == 0) && f.in_row <= s.want / 8) break;
+            f.in_row = 0;
+            f.start = f.start + 1 < f.starts.size() ? f.start + 1 : 0;
+        }
+        if (k == f.starts.size()) return false;
+        from = (uint)f.start;
+        top = f.starts[from].at;
+    }
+    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[top].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking;
     size_t kept = f.walking - f.walk.size();  // (places for the lines that go down as part of another one)
     if (on + many > f.H.most || f.told.lines + on + many > f.goal || f.room.size() < kept + many) many = 1;
     if (on >= f.H.most || f.tired >= 256 || f.room.size() <= kept || f.told.lines + on >= f.goal) return false;
@@ -479,7 +504,29 @@ PART static bool flow_begin(Flow& f) {
     FlowLine& l = f.lines[slot];
     l.len = 0;
     l.many = many;
-    flow_enter(f, l, f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1]);
+    l.start = from;
+    if (f.direct) {
+        f.starts[from].got += many;
+        f.in_row += many;
+        const FlowStart& s = f.starts[from];
+        for (uint k = 0; k < s.len; k++) {
+            const FlowPick& p = f.before[s.way + k];
+            GNode& d = f.nodes[p.at];
+            uint i = p.pair >> 16, j = p.pair & 0xffff;
+            GAct &x = f.acts[d.acts[0] + i], &y = f.acts[d.acts[1] + j];
+            FlowStep& t = l.step[k];
+            t = {p.at, d.acts[0] + i, d.acts[1] + j, 0.0f, 0.0f};
+            float a = x.n > 0 ? x.w / (float)x.n : d.v, b = y.n > 0 ? y.w / (float)y.n : -d.v;
+            d.n += many;
+            x.n += many;
+            y.n += many;
+            flow_as(f, t, a, b, (float)many);
+            d.hi[0] = std::max(d.hi[0], i + 1);
+            d.hi[1] = std::max(d.hi[1], j + 1);
+        }
+        l.len = s.len;
+    }
+    flow_enter(f, l, top, f.nodes[top].acts[0], f.nodes[top].acts[1]);
     f.walk.push_back(slot);
     f.walking += many;
     f.told.walks += many;
@@ -513,6 +560,7 @@ static void flow_split(Flow& f, FlowLine& l) {
     t.acts[0] = l.acts[0];
     t.acts[1] = l.acts[1];
     t.many = l.many / 2;
+    t.start = l.start;
     l.many -= t.many;
     std::copy(l.step, l.step + l.len, t.step);
     f.walk.push_back(slot);
@@ -671,6 +719,10 @@ PART static void flow_end(Flow& f, uint slot, int how, float v) {
         // (it keeps its visits until the next answers)
         f.told.stopped++;
         f.tired++;
+        if (f.direct && l.start < f.starts.size()) {
+            f.starts[l.start].got -= std::min(l.many, f.starts[l.start].got);
+            f.starts[l.start].stops++;
+        }
         f.ghosts.push_back(slot);
     } else {
         for (uint k = 0; k < l.len; k++) f.nodes[l.step[k].at].weave++;
@@ -722,6 +774,7 @@ PART static void flow_unstop(Flow& f) {
     }
     f.ghosts.clear();
     f.tired = 0;
+    for (FlowStart& s : f.starts) s.stops = 0;
 }
 // the lines that were for the other half take their visits back. Until the next time they count for about `most` at most
 static void flow_recall(Flow& f, uint most) {

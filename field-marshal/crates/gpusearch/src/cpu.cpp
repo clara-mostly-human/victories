@@ -79,6 +79,9 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->part = PART_LEN(how->max_acts);
     f->left = f->least = 0.0f;
     f->weigh = 0;
+    f->direct = false;
+    f->start = 0;
+    f->in_row = 0;
     return f;
 }
 void gs_flow_close(Flow* f) { delete f; }
@@ -228,6 +231,20 @@ void gs_flow_together(Flow* f, unsigned many, unsigned heavy) { f->H.together = 
 void gs_flow_left(Flow* f, float left, float least) { f->left = left; f->least = least; }
 // no line that was stopped is counted any more
 void gs_flow_unstop(Flow* f) { flow_unstop(*f); }
+// this half's lines begin at these positions from now on, so many at each: (position, lines, the first of the pairs of turns that lead there, how many), and the pairs:
+// (position, pair). NULL: at the root again
+void gs_flow_starts(Flow* f, const unsigned* at, unsigned n, const unsigned* ways, unsigned many) {
+    f->direct = at != NULL;
+    // (those under way keep their number: it only says whose room they took)
+    f->starts.clear();
+    for (uint i = 0; i < n; i++) f->starts.push_back({at[4 * i], at[4 * i + 1], at[4 * i + 2], at[4 * i + 3], 0, 0});
+    f->before.clear();
+    for (uint i = 0; i < many; i++) f->before.push_back({ways[2 * i], ways[2 * i + 1]});
+    f->start = 0;
+    f->in_row = 0;
+}
+// how many lines are still to begin (at the root there is no end)
+unsigned gs_flow_to_come(const Flow* f) { uint n = f->direct ? 0 : ~0u >> 1; for (const FlowStart& s : f->starts) n += s.want - std::min(s.want, s.got); return n; }
 // the root
 unsigned gs_flow_at(const Flow* f) { return f->root; }
 // the position a pair of the root's turns leads to, when its answer is there and the game goes on from it; NONE otherwise

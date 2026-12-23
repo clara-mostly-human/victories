@@ -142,6 +142,8 @@ extern "C" {
     fn gs_flow_pull(f: *mut c_void, c: f32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_together(f: *mut c_void, many: u32, heavy: u32);
+    fn gs_flow_starts(f: *mut c_void, at: *const [u32; 4], n: u32, ways: *const [u32; 2], many: u32);
+    fn gs_flow_to_come(f: *const c_void) -> u32;
     fn gs_flow_weigh(f: *mut c_void, from: u32);
     fn gs_flow_weigh_now(f: *mut c_void, node: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
@@ -976,6 +978,19 @@ impl<C: Chip> Flow<C> {
     pub(crate) fn far(&self) -> u32 { unsafe { gs_flow_far(self.f) } }
     /// The lines it counts for the other half since then.
     pub(crate) fn lent(&self) -> u32 { unsafe { gs_flow_lent(self.f) } }
+    /// The lines that stopped take their visits back now, not when the next answers come.
+    pub(crate) fn unstop(&mut self) { unsafe { gs_flow_unstop(self.f) } }
+    /// Lines begin at these positions from now on: (position, how many, the first of the pairs that lead there from the root, how many pairs), and the pairs: (position, pair).
+    /// None: at the root.
+    pub(crate) fn starts(&mut self, at: Option<(&[[u32; 4]], &[[u32; 2]])>) {
+        match at {
+            // (an empty slice has a place too)
+            Some((at, ways)) => unsafe { gs_flow_starts(self.f, at.as_ptr(), at.len() as u32, ways.as_ptr(), ways.len() as u32) },
+            None => unsafe { gs_flow_starts(self.f, std::ptr::null(), 0, std::ptr::null(), 0) },
+        }
+    }
+    /// How many of them are still to begin.
+    pub(crate) fn to_come(&self) -> u32 { unsafe { gs_flow_to_come(self.f) } }
     /// They are not counted here any more. Until the next time they count for `most` lines at most, or as many as there are.
     pub(crate) fn recall(&mut self, most: u32) {
         unsafe { gs_flow_recall(self.f, most) };

@@ -109,8 +109,12 @@ impl Chip for Batches<'_> {
     fn spent(&mut self) -> f64 { std::mem::take(&mut self.1.told).1 }
 }
 
+// (Where the core's lines begin at its own pieces it has next to nothing to do in trees as small as these: none is large enough to be given. The waves have it all then.)
 #[test]
-fn both_halves_together_have_the_part_they_are_given() {
+fn both_halves_together_have_the_part_they_are_given() { parts_of_the_gpu(false) }
+#[test]
+fn they_have_it_too_where_the_core_begins_at_its_own_pieces() { parts_of_the_gpu(true) }
+fn parts_of_the_gpu(direct: bool) {
     clock::by_count(LOOK);
     let (map, think) = ("columns-21", Duration::from_millis(400));
     let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
@@ -123,7 +127,7 @@ fn both_halves_together_have_the_part_they_are_given() {
     let share: &'static Share = Box::leak(Box::new(Share::whole()));
     let mut waves = Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |lines| 0.001 + 0.004 * lines / 64.0), &wide);
     waves.share = share;
-    let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow::default());
+    let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None, Way::new(&gpu), 0), &how), waves, JointHow { direct, ..JointHow::default() });
     let mut had = Vec::new();
     for (gpu, pays, out) in [(1.0, 0.0, 2), (0.5, 0.0, 1), (0.2, 0.0, 1), (1.0, 1e12, 2)] {
         q.how.pays = pays;
@@ -144,9 +148,9 @@ fn both_halves_together_have_the_part_they_are_given() {
         had.push([used[0] / on, used[1] / on]);
     }
     assert!(had[0][0] + had[0][1] > 0.8, "alone it leaves the GPU waiting: {had:?}");
-    assert!(had[3][0] < 0.55 && had[3][1] > 1.2 * had[0][1], "waves that don't pay don't make room for the core: {had:?}");
+    assert!((had[3][0] < 0.55 || direct) && had[3][1] > 1.2 * had[0][1], "waves that don't pay don't make room for the core: {had:?}");
     for (had, given) in had[1..].iter().zip([0.5, 0.2]) {
-        assert!(had[0] > 0.02 && had[1] > 0.02 && (had[0] + had[1] - given).abs() < 0.05, "given {given}: {had:?}");
+        assert!(had[0] > 0.02 && (had[1] > 0.02 || direct) && (had[0] + had[1] - given).abs() < 0.05, "given {given}: {had:?}");
     }
 }
 
@@ -230,7 +234,10 @@ fn the_core_goes_on_with_its_tree() {
 // waves can go on from a pair that takes nearly all the lines: it stayed the core's for good as long as they had no lists there, and up to 97% of
 // their lines ended there for nothing.
 #[test]
-fn nothing_is_found_twice() {
+fn nothing_is_found_twice() { found_twice(false) }
+#[test]
+fn nor_where_the_core_begins_at_its_own_pieces() { found_twice(true) }
+fn found_twice(direct: bool) {
     clock::by_count(LOOK);
     let map = "columns-21";
     let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
@@ -250,7 +257,7 @@ fn nothing_is_found_twice() {
         let mut waves = Waves::new(wave::Slow::new(tables(), &wide), &wide);
         // (an M1 Max's waves for 60 ms beside 1,100 picks of the core a millisecond)
         waves.toll = Some([0.446, 0.000115, 60.0, 0.0]);
-        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 1024, 2), &how), waves, JointHow::default());
+        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 1024, 2), &how), waves, JointHow { direct, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         q.join(0, &s, &cfg, None).unwrap();
         q.as_if(12, [1100.0, 2000.0], 2, Some(&flow::Lead { e: &e, cfg: &cfg, root: &s })).unwrap();

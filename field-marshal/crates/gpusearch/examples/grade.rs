@@ -160,7 +160,7 @@ fn main() {
         let most = limit.strip_suffix('l').map_or(u32::MAX, |v| v.parse().expect("lines"));
         let think = if most < u32::MAX { Duration::from_secs(still) } else if limit.is_empty() { Duration::from_millis(ms) } else { Duration::from_millis(limit.parse().expect("ms")) };
         let (kind, d) = (w.chars().next().unwrap(), JointHow::default());
-        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, pays: match set(w, 'u', (d.pays * 100.0) as u32) { 9999 => f64::INFINITY, v => v as f64 / 100.0 }, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
+        let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, direct: set(w, 'D', 1) != 0, weighs: set(w, 'M', 1) != 0, pays: match set(w, 'u', (d.pays * 100.0) as u32) { 9999 => f64::INFINITY, v => v as f64 / 100.0 }, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
         let (alone, both) = (kind == 'w', kind == 'w' || kind == 'j');
         let room = WaveHow::with_room(rooms[0]);
         let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };

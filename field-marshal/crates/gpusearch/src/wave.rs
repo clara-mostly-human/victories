@@ -413,6 +413,18 @@ impl Audit {
     }
 }
 
+/// `Waves::kid`, for one who has the store at hand.
+pub(crate) fn kid_of(k: &Store, node: u32, i: usize, j: usize) -> Option<usize> {
+    let own = node | k.cfg.round << NODE_BITS;
+    let mut h = crate::cpu::key_of(node, (i as u32) << 16 | j as u32) & k.cfg.kid_mask;
+    loop {
+        for (at, e) in k.kids[h as usize * KIDS..][..KIDS].iter().enumerate() {
+            if e.from == own && (e.at[0] >> 24) as usize == i && (e.at[1] >> 24) as usize == j { return Some(h as usize * KIDS + at); }
+            if e.from >> NODE_BITS != k.cfg.round { return None; }
+        }
+        h = (h + 1) & k.cfg.kid_mask;
+    }
+}
 impl<C: Sea> Waves<C> {
     pub fn new(mut sea: C, how: &WaveHow) -> Waves<C> {
         let k = sea.store();
@@ -758,19 +770,7 @@ impl<C: Sea> Waves<C> {
         crate::flow::soon(&k.kids[h as usize * KIDS]);
     }
     /// Where in the table of children stands what a pair of turns leads to from position `node`.
-    pub(crate) fn kid(&mut self, node: u32, i: usize, j: usize) -> Option<usize> {
-        let root = node;
-        let k = self.sea.store();
-        let own = root | k.cfg.round << NODE_BITS;
-        let mut h = crate::cpu::key_of(root, (i as u32) << 16 | j as u32) & k.cfg.kid_mask;
-        loop {
-            for (at, e) in k.kids[h as usize * KIDS..][..KIDS].iter().enumerate() {
-                if e.from == own && (e.at[0] >> 24) as usize == i && (e.at[1] >> 24) as usize == j { return Some(h as usize * KIDS + at); }
-                if e.from >> NODE_BITS != k.cfg.round { return None; }
-            }
-            h = (h + 1) & k.cfg.kid_mask;
-        }
-    }
+    pub(crate) fn kid(&mut self, node: u32, i: usize, j: usize) -> Option<usize> { kid_of(&self.sea.store(), node, i, j) }
     /// The same, and it is made if it is not there yet: a position worth `v`, where the game is over if `result` is not 0. None: there is no room.
     pub(crate) fn kid_too(&mut self, node: u32, i: usize, j: usize, v: f32, result: u32) -> Option<usize> {
         if let Some(at) = self.kid(node, i, j) { return Some(at); }

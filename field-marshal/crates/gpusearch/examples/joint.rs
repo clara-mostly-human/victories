@@ -30,6 +30,8 @@ fn main() {
     for (k, v) in std::env::var("JOINT_SET").unwrap_or_default().split(',').filter_map(|w| w.split_once('=')) {
         match k {
             "core" => how.core = v.parse().unwrap(),
+            "direct" => how.direct = v != "0",
+            "weighs" => how.weighs = v != "0",
             "slices" => how.slices = v.parse().unwrap(),
             "grain" => how.grain = v.parse().unwrap(),
             "shared" => how.shared = v.parse().unwrap(),
@@ -130,7 +132,7 @@ fn main() {
             let waves = (is.lines - is.lent) as f64 - if kept { (was.lines - was.lent) as f64 } else { 0.0 };
             (late, fewest) = (late.max(over), fewest.min(lines));
             for (s, v) in sum.iter_mut().zip([lines as f64, q.did.core as f64, waves, if kept { had as f64 } else { 0.0 }, 0.0, (is.waves - if kept { was.waves } else { 0 }) as f64, (is.capped - if kept { was.capped } else { 0 }) as f64, q.did.times as f64, q.did.took * 1e3, over]) { *s += v / ticks as f64; }
-            if each { println!("BOTH {map}, move {t}: {lines} lines, core {} waves {waves:.0} in {} waves, stops {}, stood {:.0} ms, {} exchanges, waves called {} times, {} kept", q.did.core, is.waves - if kept { was.waves } else { 0 }, q.did.stops, q.did.idle * 1e3, q.did.times, q.did.called, if kept { had } else { 0 }); }
+            if each { println!("BOTH {map}, move {t}: {lines} lines, core {} waves {waves:.0} in {} waves, stops {}, stood {:.0} ms, {} exchanges ({:.1} ms), waves called {} times, {} kept", q.did.core, is.waves - if kept { was.waves } else { 0 }, q.did.stops, q.did.idle * 1e3, q.did.times, q.did.talked * 1e3, q.did.called, if kept { had } else { 0 }); }
             for (s, n) in stood.iter_mut().zip([q.did.stops as f64, q.did.idle * 1e3]) { *s += n / ticks as f64; }
             (moved[0], moving[0], rested) = (moved[0] + q.did.moved, moving[0].max(q.did.moving * 1e3 / q.did.moved.max(1) as f64), rested + q.did.rested as u32);
             for (s, n) in why.iter_mut().zip(q.did.why) { *s += n as f64 / ticks as f64; }

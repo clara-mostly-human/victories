@@ -8,6 +8,8 @@
 //!   f k i     `WaveHow::fill`, `seq`, `first`
 //!   h c g v K E q its `share` in hundredths, `cap`, `grow` and `bold` in tenths, `soon`, `sink` in thousandths, `calm` in hundredths
 //!   z l s r t u `JointHow`: exchanges, `core` in hundredths, `step` in hundredths, `grain` in thousandths, `trust` in tenths, y `pays` in hundredths; `b0`: not `hands`; `w0`: not `follows`; `x4096`: so many lines of the core's under way at once; `n64`: `patient`; `G1`: `guess`; `p0`: the core takes nothing over
+//!   D M W     `D0`: not `JointHow::direct`, `M0`: not `weighs`; `c2048W250`: `Flow::weighing` from 250 lines on
+//!   o         so many batches of the core's half out. TAKES=0.4,0.0007: what one takes in ms and for each of its positions, here on the Neural Engine
 //! TOLL=0.19,0.00027: what a wave and each of its new lines cost in ms, here on the live mini; without it an M1 Max.
 //! KEPT=4: each way has searched the four positions before it in the game as well, and goes on from there with its tree, as in a match (the deep ones begin anew).
 //! DEEP=c3,w16384h2c2g2: the deep searches. SHOW=k: only position k, and what each way has there and down the turns that most lines of the first deep one took.
@@ -149,6 +151,7 @@ fn main() {
         if way.starts_with('c') {
             let how = FlowHow { most, kids: 0, walkers: if most == 1 { 1 } else { 6 }, together: if most == 1 { 1 } else { 8 }, ..FlowHow::with_room(if kept { 1_200_000 } else { (lines + lines / 4 + 10_000).min(2_090_000) }) };
             let mut f = Flow::new(flow::Slow::new(tables, &how, 1024.min(most as usize), if most == 1 { 0 } else { 2 }), &how);
+            f.weighing(set('W', 0));
             for (k, s) in all.iter().enumerate() {
                 if k > 0 && f.advance_to(&e, all[k - 1], s, &cfg) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).unwrap() }
                 let had = f.visits();
@@ -170,13 +173,14 @@ fn main() {
             let w = if way.starts_with('j') {
                 let one = FlowHow { most: set('x', 2048), kids: 0, together: 8, own: if set('p', 1) != 0 { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(if kept { 1_200_000 } else { lines + 100_000 }) };
                 let ms = set('m', 75);
-                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, one.most as usize / 2, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, follows: set('w', 1) != 0, core: set('l', 97) as f64 / 100.0, pays: set('y', (JointHow::default().pays * 100.0) as u32) as f64 / 100.0, ends: set('e', 15) as f64 * 1e5, patient: set('n', JointHow::default().patient), guess: set('G', 0), step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, one.most as usize / 2, 2), &one), w, JointHow { direct: set('D', 1) != 0, weighs: set('M', 1) != 0, grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, follows: set('w', 1) != 0, core: set('l', 97) as f64 / 100.0, pays: set('y', (JointHow::default().pays * 100.0) as u32) as f64 / 100.0, ends: set('e', 15) as f64 * 1e5, patient: set('n', JointHow::default().patient), guess: set('G', 0), step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both.flow.chip.takes = std::env::var("TAKES").ok().map(|v| { let v: Vec<f64> = v.split(',').map(|x| x.parse().expect("ms")).collect(); [v[0], v[1]] });
                 for (k, s) in all.iter().enumerate() {
                     if k > 0 && both.advance_to(&e, all[k - 1], s, &cfg) { both.aim(s, &cfg) } else { both.plant_by(0, s, &cfg, None).unwrap() }
                     both.waves.toll = Some([toll[0], toll[1], ms as f64, 0.0]);
                     both.join(0, s, &cfg, None).unwrap();
                     let had = both.visits();
-                    both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+                    both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], set('o', 2) as usize, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
                     both.waves.toll = None;
                     on.push(format!("{} on {had}", both.visits().saturating_sub(had)));
                 }
