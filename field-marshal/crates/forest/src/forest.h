@@ -217,7 +217,8 @@ inline void f_walk(thread const Forest& w, uint g, uint m) {
                 // no lists: the game ends here, its answer is not there yet, or this is the second line that comes
                 uint s = from_one(h2.x);
                 v = own;
-                state = s == W_AWAY ? L_STOP : (s != W_READY ? L_VALUE : L_GROW);
+                // (a line as deep as lines go ends here: one step more would be written over the first of the line beside it)
+                state = s == W_AWAY ? L_STOP : (s != W_READY || len >= TAIL ? L_VALUE : L_GROW);
                 if (state != L_GROW) break;
                 // (the turns taken are the first of both lists: `f_leaf` says where those are, and `f_back` counts them)
                 ONE_LANE {
