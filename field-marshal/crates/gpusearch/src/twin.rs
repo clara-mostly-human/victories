@@ -77,7 +77,7 @@ impl<C: Chip, S: Sea + Send> Twin<C, S> {
     /// Both trees go on from this root and tell each other: they have the same numbers there.
     pub fn agree(&self) -> bool { self.has == [true; 2] && self.waves.tops.is_some() }
     fn goes(&mut self, turns: Option<[RawTurn; 2]>) {
-        if let (Some(a), Some(b)) = (&mut self.waves.tops, &mut self.flow.tops) { Tops::go([a, b], turns); }
+        if let (Some(a), Some(b)) = (&mut self.waves.tops, &mut self.flow.tops) { Tops::go(&mut [a, b], turns); }
     }
     /// The same when the turns are known that led there.
     pub fn advance(&mut self, turns: &[RawTurn; 2], cfg: &PvConfig) -> bool {

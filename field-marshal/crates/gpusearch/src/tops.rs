@@ -1,7 +1,7 @@
-//! What two trees of one position tell each other (`twin.rs`): the lines and results of the turns at the positions that most lines go through, from the root on.
+//! What several trees of one position tell each other (`twin.rs`, `many.rs`): the lines and results of the turns at the positions that most lines go through, from the root on.
 //!
-//! There is one sum for each such turn, on a board. A tree that comes by adds what it has more than when it last came, and takes over what the sum is then. So both choose
-//! by the lines of both, no line counts twice, and none that a turn once had is ever taken from it. Neither waits for the other, but where lines are counted (`in_step`).
+//! There is one sum for each such turn, on a board. A tree that comes by adds what it has more than when it last came, and takes over what the sum is then. So all choose
+//! by the lines of all, no line counts twice, and none that a turn once had is ever taken from it. Neither waits for the other, but where lines are counted (`in_step`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -39,8 +39,8 @@ struct Board {
     places: Vec<Place>,
     known: HashMap<(usize, Pair), usize>,
     /// how far each tree is where they go in step, and who takes no part any more
-    at: [u32; 2],
-    gone: [bool; 2],
+    at: Vec<u32>,
+    gone: Vec<bool>,
 }
 /// Where a tree has a place of the board, and what it had there when it last came by.
 #[derive(Default)]
@@ -82,8 +82,13 @@ pub struct Tops {
 
 impl Tops {
     pub fn both(how: TopsHow) -> [Tops; 2] {
-        let board = Arc::new((Mutex::new(Board::default()), Condvar::new()));
-        [0, 1].map(|side| Tops { how, side, board: board.clone(), had: Vec::new(), next: None, every: 0.0, next_line: u32::MAX, lines: 0, in_step: false, times: 0, places: 0, took: 0.0 })
+        let mut two = Tops::among(how, 2).into_iter();
+        [(); 2].map(|_| two.next().expect("two of them"))
+    }
+    /// The parts of so many trees.
+    pub fn among(how: TopsHow, trees: usize) -> Vec<Tops> {
+        let board = Arc::new((Mutex::new(Board { at: vec![0; trees], gone: vec![false; trees], ..Board::default() }), Condvar::new()));
+        (0..trees).map(|side| Tops { how, side, board: board.clone(), had: Vec::new(), next: None, every: 0.0, next_line: u32::MAX, lines: 0, in_step: false, times: 0, places: 0, took: 0.0 }).collect()
     }
     fn board(&self) -> MutexGuard<'_, Board> { self.board.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -100,10 +105,11 @@ impl Tops {
             self.next_line = from.saturating_add(self.lines);
         }
     }
-    /// Before both begin: neither is ahead of the other, and both take part.
+    /// Before they begin: none is ahead of the others, and all take part.
     pub fn line_up(&mut self) {
         let mut b = self.board();
-        (b.at, b.gone) = ([0; 2], [false; 2]);
+        b.at.fill(0);
+        b.gone.fill(false);
     }
     /// Whether it is time to come by.
     pub(crate) fn due(&self, lines: u32) -> bool { lines >= self.next_line || self.next.is_some_and(|t| clock::now() >= t) }
@@ -120,14 +126,14 @@ impl Tops {
         while self.next_line <= lines { self.next_line = self.next_line.saturating_add(self.lines); }
         self.took += clock::since(t0);
     }
-    /// Waits until the other one is as far.
+    /// Waits until the others are as far.
     fn step(&mut self) {
         let side = self.side;
         let mut b = self.board();
         b.at[side] += 1;
         let at = b.at[side];
         self.board.1.notify_all();
-        while !b.gone[1 - side] && b.at[1 - side] < at { b = self.board.1.wait(b).unwrap_or_else(|e| e.into_inner()); }
+        while (0..b.at.len()).any(|o| o != side && !b.gone[o] && b.at[o] < at) { b = self.board.1.wait(b).unwrap_or_else(|e| e.into_inner()); }
     }
     /// The search is over for this tree: nobody waits for it, and the last lines of it are told.
     pub(crate) fn end(&mut self, t: &mut impl Tree) {
@@ -143,16 +149,18 @@ impl Tops {
         self.board.1.notify_all();
     }
 
-    /// Both trees go on from where this pair of turns leads, or (None) nothing is on the board any more.
-    pub fn go(two: [&mut Tops; 2], turns: Option<[RawTurn; 2]>) -> bool {
+    /// All trees go on from where this pair of turns leads, or (None) nothing is on the board any more.
+    pub fn go(all: &mut [&mut Tops], turns: Option<[RawTurn; 2]>) -> bool {
         let codes = turns.and_then(|t| Some([t[0].pack()?, t[1].pack()?]));
-        let [a, b] = two;
-        let root = codes.and_then(|c| a.board().known.get(&(0, c)).copied());
-        let old = std::mem::take(&mut a.board().places);
+        let Some(board) = all.first().map(|t| t.board.clone()) else { return false };
+        let mut board = board.0.lock().unwrap_or_else(|e| e.into_inner());
+        let root = codes.and_then(|c| board.known.get(&(0, c)).copied());
+        let old = std::mem::take(&mut board.places);
         let mut to = vec![usize::MAX; old.len()];
         let mut places: Vec<Place> = Vec::new();
-        let (mut known, mut had) = (HashMap::new(), [Vec::new(), Vec::new()]);
-        let mut was = [std::mem::take(&mut a.had), std::mem::take(&mut b.had)];
+        let mut known = HashMap::new();
+        let mut had: Vec<Vec<Had>> = all.iter().map(|_| Vec::new()).collect();
+        let mut was: Vec<Vec<Had>> = all.iter_mut().map(|t| std::mem::take(&mut t.had)).collect();
         // (one comes after the one that it was found from)
         for (k, mut p) in old.into_iter().enumerate() {
             p.up = match p.up {
@@ -163,12 +171,20 @@ impl Tops {
             to[k] = places.len();
             if let Some(up) = p.up { known.insert(up, places.len()); }
             places.push(p);
-            for x in 0..2 { had[x].push(was[x].get_mut(k).map_or_else(Had::default, std::mem::take)); }
+            for (had, was) in had.iter_mut().zip(&mut was) { had.push(was.get_mut(k).map_or_else(Had::default, std::mem::take)); }
         }
-        let [x, y] = had;
-        (a.had, b.had) = (x, y);
-        *a.board() = Board { places, known, ..Board::default() };
+        for (t, had) in all.iter_mut().zip(had) { t.had = had; }
+        let trees = board.at.len();
+        *board = Board { places, known, at: vec![0; trees], gone: vec![false; trees] };
         root.is_some()
+    }
+    /// Where the position after this pair of the root's turns is on the board: the lines and results it has there, and what of them this tree had when it last came by.
+    pub(crate) fn after(&self, pair: [u32; 2]) -> Option<(i64, f64, u32, f32)> {
+        let b = self.board();
+        let k = *b.known.get(&(0, pair))?;
+        let (n, w) = b.places[k].all;
+        let had = self.had.get(k).map_or((0, 0.0), |h| h.all);
+        Some((n, w, had.0, had.1))
     }
     /// This tree was planted anew: nothing in it is on the board yet.
     pub fn anew(&mut self) { self.had.clear(); }
@@ -206,8 +222,8 @@ impl Tops {
             let Some(id) = id else { k += 1; continue };
             self.places += 1;
             let (p, had) = (&mut b.places[k], &mut self.had[k]);
-            // (it went, for want of room, and came again)
-            if *t.numbers(id).0 < had.all.0 { *had = Had::default(); }
+            // (it went, for want of room, and came again. A few less are lines that were under way and found no room)
+            if *t.numbers(id).0 < had.all.0 / 2 { *had = Had::default(); }
             for x in 0..2 {
                 let (_, _, l) = t.numbers(id);
                 let mut more = Vec::new();

@@ -1204,6 +1204,18 @@ impl<C: Chip> Flow<C> {
         }
     }
 
+    /// The codes of these two of the root's turns.
+    pub(crate) fn codes(&mut self, i: usize, j: usize) -> [u32; 2] {
+        let l = self.lists();
+        [l[0][i].code(), l[1][j].code()]
+    }
+    /// The position after this pair of turns: the lines that went on from it, the sum of their results, and what the network says of it. None: no line has been there.
+    pub(crate) fn after(&mut self, i: usize, j: usize) -> Option<(u32, f32, f32)> {
+        let at = self.child(i, j)? as usize;
+        let d = &self.chip.tree().0[at];
+        (d.q != 1).then_some((d.n, d.w, d.v))
+    }
+
     /// The position this pair of turns leads to becomes the root, with all that was searched under
     /// it. false, and nothing changed: it is not in the tree, or the game ends there. (`plant` is
     /// next then.)
