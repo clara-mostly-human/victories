@@ -53,6 +53,8 @@ pub struct Saved {
     pub mix: Vec<(RawTurn, f32)>,
     pub cut: bool,
     pub s: State,
+    pub key: u128,
+    pub record: Answer,
 }
 /// What `grow3 --store P --store-min LEAST` writes when it solves `s` over `r` ticks.
 pub fn audit_inside(k: &Desk, sh: &Shelves, s: &State, r: u32, least: u32, budget: f64) -> Option<Vec<Saved>> {
@@ -65,13 +67,39 @@ pub fn audit_inside(k: &Desk, sh: &Shelves, s: &State, r: u32, least: u32, budge
     }
     // (a solve cut short saves what it had finished)
     let mut all = Vec::new();
-    for (_, a, _, dg, st) in c.keep.take().unwrap() {
+    for (key, a, _, dg, st) in c.keep.take().unwrap() {
         let (seat, s) = (dg[57] as usize, *st.unwrap());
         let sym = k.win.key(&s, seat, a.depth as u32).1;
-        all.push(Saved { r: a.depth as u32, seat, worth: a.worth as f64, mix: a.mix(s.fighters[seat].pos, sym), cut: a.cut, s });
+        all.push(Saved { r: a.depth as u32, seat, worth: a.worth as f64, mix: a.mix(s.fighters[seat].pos, sym), cut: a.cut, s, key, record: a });
     }
     Some(all)
 }
+/// `s` solved over 1 to `r` ticks with a store that holds `had` already (`grow3 --store P --store-min
+/// LEAST`): the worth and both mixes, and how many answers came out of the store.
+pub fn audit_shelved(k: &Desk, sh: &Shelves, s: &State, x: usize, r: u32, least: u32, budget: f64, had: &[&Saved]) -> Option<((f64, Vec<(RawTurn, f32)>, Vec<(RawTurn, f32)>), u64)> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("audit-shelf-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let mut st = Store::open(&path).unwrap();
+    for a in had {
+        st.put(a.key, &a.record).unwrap();
+    }
+    let st = std::sync::RwLock::new(st);
+    let last = Some(Last { rules: &k.rules, games: &sh.games });
+    let near = Some(Near { worths: &sh.worths, bounds: &sh.bounds });
+    let mut c = Ctx { e: k.e, win: &k.win, x, full: false, merge: true, waste: true, bound: true, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 50_000_000, stop: false, keep: None, keep_min: least, keep_states: false, shelf: Some(&st), store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, last, kill: Default::default(), near, depth: r };
+    let mut v = 0.0;
+    for d in 1..=r {
+        c.depth = d;
+        v = value(&mut c, s, d);
+    }
+    let _ = std::fs::remove_file(format!("{}.log", path.display()));
+    if c.stop {
+        return None;
+    }
+    let (xs, ys) = c.memo.remove(&key(s, r)).map(|n| (n.xs, n.ys)).unwrap_or_default();
+    Some(((v, xs, ys), c.store_hits as u64))
+}
+
 pub fn audit_turns(e: &Engine, s: &State, seat: usize, r: u32) -> Vec<RawTurn> {
     let mut v = Vec::new();
     turns(e, s, seat, r, &mut v);

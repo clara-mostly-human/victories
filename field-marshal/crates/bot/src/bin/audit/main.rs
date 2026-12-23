@@ -29,6 +29,9 @@
 //!   audit inside --list FILES.txt --r 5 [--least 3] [--draws 4] [--noshots 1]
 //!       what a solve saves on its way (`grow3 --store`): of each depth --draws of them solved again
 //!       from nothing, and up to 4 ticks their turns against every turn of the other's
+//!   audit shelf --list FILES.txt --r 4 [--least 3]
+//!       solved with a store that holds a part of what the solve itself comes by: the same worth, and
+//!       turns that hold it
 //!   audit bounds --list FILES.txt --r 2 --threads 1
 //!       the solver's yes/no bounds against the engine
 //!   audit kids --list FILES.txt --r 3
@@ -986,6 +989,68 @@ fn main() {
                         } else {
                             count(&format!("{set}: A TURN DOES BETTER"), 1);
                             println!("DIFF raw r{r} {} {}: {}\n  {}", q.at, e.map.name, bad.join("; "), describe(e, &q.s));
+                        }
+                    }
+                    "shelf" => {
+                        // a store with some of the answers the solve itself comes by (never the
+                        // position's own): the same worth, by turns that hold it?
+                        let new = || solver::audit_shelves(18);
+                        let all = solver::audit_inside(&desk, &new(), &q.s, r, least, budget).unwrap();
+                        let (Some((v, ..)), top) = (solver::audit_value_in(&desk, &new(), &q.s, 0, r, budget), solver::audit_key(&desk, &q.s, 0, r)) else {
+                            count("too big", 1);
+                            continue;
+                        };
+                        let own = [top, solver::audit_key(&desk, &q.s, 1, r)];
+                        for share in [0.03, 0.3, 0.7, 1.0] {
+                            let had: Vec<&solver::Saved> = all.iter().filter(|a| !own.contains(&a.key) && (g.below(1000) as f64) < 1000.0 * share).collect();
+                            let x = g.below(2);
+                            let Some(((w, xs, ys), hits)) = solver::audit_shelved(&desk, &new(), &q.s, x, r, least, 3.0 * budget, &had) else {
+                                count("too big with a store", 1);
+                                continue;
+                            };
+                            let w = if x == 0 { w } else { -w };
+                            count(&format!("{r} ticks: answers taken from the store"), hits);
+                            if (v - w).abs() > 0.0011 {
+                                count(&format!("{r} ticks: ANOTHER WORTH"), 1);
+                                println!("DIFF shelf r{r} {} {}: {v:.4} by itself, {w:.4} with {} answers of a store, {hits} taken, for fighter {}\n  {}", q.at, e.map.name, had.len(), x + 1, describe(e, &q.s));
+                                continue;
+                            }
+                            count(&format!("{r} ticks: same worth"), 1);
+                            if r > 4 || share != 0.7 {
+                                continue;
+                            }
+                            // (both mixes against every turn of the other's, by worths found without a store)
+                            let (t, after) = (std::time::Instant::now(), new());
+                            for (seat, mix) in [(x, &xs), (1 - x, &ys)] {
+                                let sum: f64 = mix.iter().map(|m| m.1 as f64).sum();
+                                if mix.is_empty() || (sum - 1.0).abs() > 0.02 {
+                                    count(&format!("{r} ticks: NO TURNS"), 1);
+                                    println!("DIFF shelf no turns r{r} {} {}: {} turns, together {sum}", q.at, e.map.name, mix.len());
+                                    continue;
+                                }
+                                let (sign, mut worst) = (if seat == 0 { 1.0 } else { -1.0 }, (f64::INFINITY, RawTurn::IDLE));
+                                for o in p.turns(&q.s, 1 - seat, r) {
+                                    if t.elapsed().as_secs_f64() > budget {
+                                        worst.0 = f64::NAN;
+                                        break;
+                                    }
+                                    let got: f64 = mix.iter().map(|(m, k)| {
+                                        let st = if seat == 0 { p.step(&q.s, *m, o) } else { p.step(&q.s, o, *m) };
+                                        *k as f64 / sum * (sign * (lead(&st) - lead(&q.s)) as f64 + if st.result.is_some() { 0.0 } else { solver::audit_value(&desk, &after, &st, seat, r - 1).0 })
+                                    }).sum();
+                                    if got < worst.0 {
+                                        worst = (got, o);
+                                    }
+                                }
+                                if worst.0.is_nan() {
+                                    count(&format!("{r} ticks: too many replies"), 1);
+                                } else if worst.0 < sign * v - 0.02 {
+                                    count(&format!("{r} ticks: ITS TURNS GIVE LESS"), 1);
+                                    println!("DIFF shelf turns r{r} {} {}: worth {:.4} to fighter {}, its turns hold {:.4} against {}\n  {}", q.at, e.map.name, sign * v, seat + 1, worst.0, show(e, &worst.1), describe(e, &q.s));
+                                } else {
+                                    count(&format!("{r} ticks: its turns hold the worth against every reply"), 1);
+                                }
+                            }
                         }
                     }
                     "inside" => {
