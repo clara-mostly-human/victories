@@ -115,6 +115,8 @@ pub struct Tracker {
     /// can lie on a tile we don't see, behind a pillar. Without this only what lies in view is taken over, and the hit
     /// comes as a surprise. Playbook `track_heard_shot` (off by default).
     pub heard_shot: bool,
+    /// Where each fighter can be as far as the other knows, tick by tick (`crate::dark`). None: off.
+    pub dark: Option<victris_engine::unseen::Unseen<'static>>,
     /// Works out what the opponent did out of our sight from what is shown afterwards
     /// (`work_out`): its weapons' and its step's timers, and the pads it took. For a bot that
     /// looks positions up, which has to have them right. Playbook `track_unseen` (off by default).
@@ -257,6 +259,7 @@ impl Tracker {
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
             heard_shot: false,
+            dark: None,
             unseen_deeds: false,
             healing: false,
             told_hurt: 0,
@@ -290,6 +293,7 @@ impl Tracker {
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
             heard_shot: false,
+            dark: None,
             unseen_deeds: false,
             healing: false,
             told_hurt: 0,
@@ -381,6 +385,9 @@ impl Tracker {
     /// tick, `events` the observation's event list. Returns how well it was predicted.
     pub fn observe(&mut self, view: &View, events: &[Value], my_prev: Option<RawTurn>) -> Sync {
         let before = (self.belief, self.enemy_visible, self.enemy_last_seen);
+        if let Some(d) = self.dark.as_mut() {
+            d.told(view);
+        }
         let sync = self.observe_inner(view, events, my_prev);
         if self.unseen_deeds {
             self.work_out(view, events, before);
@@ -575,6 +582,27 @@ impl Tracker {
             if let Some(s) = try_all(&relaxed) {
                 self.belief = Some(s);
                 return Sync::Relaxed;
+            }
+            // Or it came to a pad that we can't see, and got nothing: that one had been emptied before.
+            if let Some(pr) = self.engine.rules.pickups.as_ref() {
+                for (i, pad) in self.engine.map.pads.iter().enumerate() {
+                    if !relaxed.pads[i].available || view.pickups.iter().any(|p| p.id as usize == i + 1) {
+                        continue;
+                    }
+                    let left = view.enemy.as_ref().and_then(|x| x.power_ticks_left);
+                    let since = match (pad.kind, &pr.power, &pr.health) {
+                        // (it has the power-up from there, or from one like it)
+                        (victris_engine::map::PadKind::Power, Some(p), _) => p.respawn - left.map_or(p.respawn / 2, |l| p.duration - l),
+                        (victris_engine::map::PadKind::Health, _, Some(h)) => h.respawn / 2,
+                        _ => continue,
+                    };
+                    let mut s = relaxed;
+                    s.pads[i] = Pad { available: false, respawn_tick: view.tick + since };
+                    if let Some(s) = try_all(&s) {
+                        self.belief = Some(s);
+                        return Sync::Relaxed;
+                    }
+                }
             }
             // Nothing fits. Record which parts of the closest prediction were wrong, then
             // take what the observation shows.

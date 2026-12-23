@@ -1,11 +1,12 @@
 //! The kernels' functions as C++ against the engine: every position after a turn, every input of the
 //! network and every list of turns, over whole games of drawn turns on each map.
 
-use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN};
-use victris_engine::pvsearch::{feet, ways_out, Rng};
+use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN, INTO};
+use victris_engine::pvsearch::{feet, ways_past, Rng};
 use victris_engine::state::Projectile;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::{cpu, GAims, Tables, CAPIN, LISTS, OUT, REACH};
+use victris_gpusearch::corenet::{half, whole};
+use victris_gpusearch::{cpu, GAims, Tables, BOARD, CAPIN, LISTS, OUT, REACH};
 
 fn as_the_engine(map: &str) {
     let e = Engine::shipped(map);
@@ -16,7 +17,7 @@ fn as_the_engine(map: &str) {
     let (rows, first) = (t.rows(&net), &net.w[net.layout().t1..]);
     let mut rng = Rng::new(77);
     let (mut buf, mut p, mut x) = (Vec::new(), Pass::default(), Inputs::default());
-    let (mut ticks, mut shots, mut blasts, mut thrown, mut added, mut fewer, mut dodged) = (0, 0, 0, 0, 0, Vec::new(), 0);
+    let (mut ticks, mut shots, mut blasts, mut thrown, mut added, mut fewer, mut dodged, mut other) = (0, 0, 0, 0, 0, Vec::new(), 0, 0);
     for g in 0..60 {
         let mut s = e.new_match(g as i64);
         // whose knowledge the game is (two games in three): what it has not seen for how long goes with every position
@@ -40,9 +41,9 @@ fn as_the_engine(map: &str) {
                 s.zone_radius = victris_engine::step::zone_radius_at(&e.rules, &e.map, s.tick - 1);
             }
         }
-        // what may be aimed at out of sight, how much of the shots past corners, and the bits of `pvnet::REACH`, `pvnet::WHOLE` and `pvnet::DODGE`
+        // what may be aimed at out of sight, how much of the shots past corners, and the bits of `pvnet::REACH`, `pvnet::WHOLE`, `pvnet::DODGE` and `pvnet::INTO`
         let blind = [[Some([rng.below(21) as i32, rng.below(21) as i32]), if g % 2 == 0 { Some(s.fighters[0].pos) } else { None }, None], [None; 3]];
-        let corner = [(g % 4) as u8 + 4 * (g / 4 % 4) as u8 + DODGE * (g % 5 > 0) as u8, 3 - (g % 2) as u8 + 4 * (g / 2 % 4) as u8 + DODGE];
+        let corner = [(g % 4) as u8 + 4 * (g / 4 % 4) as u8 + DODGE * (g % 5 > 0) as u8 + INTO * (g % 3 > 0) as u8, 3 - (g % 2) as u8 + 4 * (g / 2 % 4) as u8 + DODGE + INTO * (g / 2 % 2) as u8];
         let aims = GAims::new(&blind, corner);
         let bold = rng.unit();
         while s.result.is_none() {
@@ -53,6 +54,8 @@ fn as_the_engine(map: &str) {
             t.sums = true;
             let (sidx, sval, scnt) = cpu::encode(&t, &[from]);
             t.sums = false;
+            // (the way of the threads on the processor's cores: all of a board's inputs in a row)
+            let boards = cpu::boards(&t, &[from]);
             let mut out = vec![0f32; 2 * OUT];
             let (mut pair, mut lists) = ([RawTurn::IDLE; 2], Vec::new());
             for f in 0..2 {
@@ -66,6 +69,10 @@ fn as_the_engine(map: &str) {
                 };
                 let (have, want) = (sorted(&idx[all.clone()], &val[all.clone()]), sorted(&x.idx[..x.n], &x.val[..x.n]));
                 assert!(have == want, "{map} game {g} tick {} view {f}: other inputs\n  only here {:?}\n  only there {:?}", s.tick, have.iter().filter(|i| !want.contains(i)).collect::<Vec<_>>(), want.iter().filter(|i| !have.contains(i)).collect::<Vec<_>>());
+                let mut row = vec![0u16; BOARD];
+                (0..x.n).for_each(|i| row[x.idx[i] as usize] = half(x.val[i]));
+                let have = &boards[f * BOARD..][..BOARD];
+                assert!(have == row, "{map} game {g} tick {} view {f}: other inputs in a row, {:?}", s.tick, (0..BOARD).filter(|&i| have[i] != row[i]).map(|i| (i, have[i], row[i])).collect::<Vec<_>>());
                 let layer = |idx: &[u16], val: &[f32]| {
                     let mut z = vec![0f32; net.h1];
                     for (&i, x) in idx.iter().zip(val) {
@@ -93,13 +100,25 @@ fn as_the_engine(map: &str) {
                 lists.push(buf.clone());
             }
             let (codes, priors, n) = cpu::lists(&t, &[from], &aims, &out, 0.05);
+            // the same by the kinds of turn, and what the lists say of the same numbers as half floats
+            let said: Vec<u16> = out.iter().map(|v| half(*v)).collect();
+            let near: Vec<f32> = said.iter().map(|h| whole(*h)).collect();
+            let ((acts, m), (hcodes, hpriors, _)) = (cpu::lists_by_kind(&t, &[from], &aims, &said, 0.05), cpu::lists(&t, &[from], &aims, &near, 0.05));
             for f in 0..2 {
+                assert_eq!(m[f], n[f], "{map} game {g} tick {} fighter {f}", s.tick);
+                for i in 0..n[f] as usize {
+                    let (a, code, prior) = (acts[f * LISTS + i], hcodes[f * LISTS + i], hpriors[f * LISTS + i]);
+                    // (turns whose shares differ by less than the sums are right may stand in either order)
+                    let same = a.code == code || (0..n[f] as usize).any(|k| hcodes[f * LISTS + k] == a.code && (hpriors[f * LISTS + k] - prior).abs() < 1e-6);
+                    assert!((a.prior - prior).abs() < 1e-6 && same && a.n == 0 && a.w == 0.0, "{map} game {g} tick {} fighter {f} turn {i}: {:?} v {:?} {prior}", s.tick, a, RawTurn::unpack(code));
+                    other += (a.code != code) as usize;
+                }
                 // the shares as `pvsearch` works them out, the largest first
                 let kinds: Vec<usize> = lists[f].iter().map(class_of).collect();
                 let raw: Vec<f32> = kinds.iter().map(|k| out[f * OUT + 1 + k] - (kinds.iter().filter(|o| *o == k).count() as f32).ln()).collect();
                 let top = raw.iter().copied().fold(f32::MIN, f32::max);
                 let mut raw: Vec<f32> = raw.iter().map(|v| (v - top).exp()).collect();
-                if let Some(out) = if corner[f] & DODGE != 0 { ways_out(&e, &s, f) } else { None } {
+                if let Some(out) = if corner[f] & DODGE != 0 { ways_past(&e, &s, f, corner[f] & INTO != 0) } else { None } {
                     let saved: f32 = lists[f].iter().zip(&raw).filter(|(t, _)| out[feet(t)]).map(|(_, v)| v).sum();
                     if saved > 1e-6 * raw.iter().sum::<f32>() {
                         raw.iter_mut().zip(&lists[f]).filter(|(_, t)| !out[feet(t)]).for_each(|(v, _)| *v = 0.0);
@@ -126,7 +145,7 @@ fn as_the_engine(map: &str) {
             blasts = blasts.max(s.n_areas);
         }
     }
-    println!("{map}: {ticks} ticks, up to {shots} shots and {blasts} blasts in the air; {thrown} times a throw at a fighter out of sight on offer; {added} turns by the wider lists; {dodged} times out of the way of a shot");
+    println!("{map}: {ticks} ticks, up to {shots} shots and {blasts} blasts in the air; {thrown} times a throw at a fighter out of sight on offer; {added} turns by the wider lists; {dodged} times out of the way of a shot; {other} turns in another order by their kinds");
     assert!(dodged > 60, "{map}: only {dodged} times a shot to get out of the way of");
     assert!(added > 150, "{map}: only {added} turns by the wider lists; {dodged} times out of the way of a shot");
     assert!(thrown > 200 || map == "arena-21", "{map}: a throw at a fighter out of sight was on offer only {thrown} times");

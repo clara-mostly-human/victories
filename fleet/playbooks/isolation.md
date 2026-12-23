@@ -20,6 +20,7 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_frost_reach` | the frost's range is judged from the tile the turn ends on, as the game judges it. Without it it is judged from the tile the turn begins on: a step that brings an opponent 8 tiles off into range never has the throw on offer, and a dash out of range has one that the game does not take |
 | `tree_pv_whole_list` | two kinds of turn the search never had on its list. A dash that brings a hidden opponent into view with the shot (or frost) at it, and the step onto the opponent's own tile, plain or with the repulsor: if it leaves we follow and push it, if it stays we stay beside it and push it all the same |
 | `tree_pv_dodge` | in the search whoever sees a shot that would hit it where it stands gets out of its way, for either fighter: its shares go to the turns that still get it past every shot it sees, with that turn alone or with one step or dash more, if there are any (5% stay spread over all its turns). Without it the network's shares leave many such hits standing |
+| `tree_pv_dodge_into` | with `tree_pv_dodge`: nor does it step or dash into the line of a shot it sees, where it could not get out again in time. Without it nearly half of the hits that are left in the search begin that way. Not in `isolation.json` |
 
 `isolation.json` is spy-master's version 16 (c6cd49c22) with generation 200 on pillars in place of 140, in a folder of its own (e4d019dbc), and
 with `tree_pv_frost_reach`, `tree_pv_whole_list` and `tree_pv_dodge` on columns and pillars.
@@ -169,3 +170,85 @@ Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/isolation-c220-p2
 It is the network for the processor there too (`tree_pv_dir` in the map's section). Checked in the cloud with this playbook as it is, the processor in the chip's place and without the chip:
 whole games on the open map, every tick decided by the search, no turn the engine did not take (`tests/pvflow.rs` has such a game now).
 **Way back:** `isolation.json`.
+
+## The mixed final move (`isolation-mix.json`)
+
+`isolation.json` with `tree_pv_mix` 0.07 on every map, and `tree_pv_mix_read` 0.7 on pillars and the open map, for any build from 48068d8 on. Both sides move at once, so a turn that is always sent can be
+read. With the opponent in sight the last 7% of the move (31 ms) go to the pairs of our six most searched turns and the opponent's six, and the best answers to our first three.
+The small table is solved as a game. Where an opponent that knew our most searched turn could take 0.05 or more (results run from -1 to 1, so 2.5 points of the chance to win), the
+turn is drawn from the solution; elsewhere the most searched one is sent as before. A turn is never drawn where a pair has fewer than 250 lines.
+
+- An opponent with our own network that works out our next turn (columns 220, 800 lines of reading, same starts with and without the mix): it wins 81.3% of 75 games against us without it
+  and 39.3% with it at 3,200 lines a move, 83.0% and 65.5% of 100 at 800
+- Pillars and the open map (generation 50), the same reader at 800 lines: 84.0% to 60.0% (100 games on the same starts), 87.9% (99 games) to 67% (58)
+- Against the same bot without it, 3,200 lines a move: columns 52.4% +-8.0 (143 games), pillars 44.3% +-7.4 (159), the open map with the scouts' older network 44.5% +-10.3
+  (82). Pillars with `tree_pv_mix_read` 0.7: 53.8% +-10.9 (79), so that is what it plays there. On the open map 0.7 had not been played when this was handed over (Dec 23, 3:36 PM New York).
+  With only 25 lines a pair the mix lost (29% of 40 games on pillars): hence the 250
+- On the mini beside five bots (mix-and-lists-43e5fcf3b.txt in the shared folder): 5% fills 77 to 90% of the pairs to 1,000 lines, 10% all of them; latest move 4 and 10 ms over time
+
+| playbook key | what it does |
+|---|---|
+| `tree_pv_mix` | the share of the move's time or lines held back for the pairs; 0: off |
+| `tree_pv_mix_gain` | drawn from what gain on (0.05) |
+| `tree_pv_mix_lines` | lines for each pair (1,000); under a quarter of them for any, nothing is drawn |
+| `tree_pv_mix_read` | how far to count on being read (1: always). Below 1 a drawn turn has to do well against the opponent's usual turns too |
+
+**Look at after the start:** the tick log's `"mixed": [gain, share of the most searched turn, turns to choose from]`, there only where a turn was drawn: about 5 to 15% of the ticks in
+sight; and dashes and repulsors a game, which should stay where they were.
+**Way back:** `isolation.json`.
+
+## The hidden-step rule on columns (`isolation-open-steps.json`)
+
+`isolation-open.json` with one line more in the section of columns-21: `unseen_open`, the folder with the lists of winning setups and, after the `@`, the mark of the list
+of 5 hp and more. Out of sight of the other the search chooses as before; then its turn is changed where another way over the next five turns is at least 1 hp less open to
+a setup of the lists, a shot from where we can't see or a frost, and the better one with what the search says of both. Our own pushes stay, and a pad is only ever a
+reason to stay with the search's turn (`crates/bot/src/dark.rs`, `closed`; `crates/engine/src/route.rs`). Pillars and the open map have no such line: nothing changes there.
+Program: the commit that adds this playbook or later. An older one passes over the line.
+
+Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/setups/`, with two files from `setups/` of the shared folder (140 MB together):
+
+- `columns-12hp.pack`: sha256 `f7ed5a030c0abb5956a73bd14e82556c71dd4f8826d893c99f442ab333f3637f`
+- `columns-5hp-dec23b.pack`: sha256 `d4b6e9312fadd304f7a2de5115487081fe693b5f6634dff628dc4c0d39326079`
+
+They are read as the bot starts. If one can't be read the bot writes `columns-21 is played without its setups lists: ...` to its error log and plays on without the rule.
+
+What is known of it, columns, the scouts' network of generation 160 at 800 lines:
+
+- against the same bot without it 90-94-16 (49.0% +-6.6): level, pads and healing too. On pillars 46.2% +-6.6, so it is off there.
+- the first 45 ticks of the same 799 starts: 1.8 hp further ahead (0.7 to 2.9). From tick 75 on, only the turns it changes played on both ways, 1,138 stretches out of
+  sight: 3.1 hp ahead after 20 ticks (1.6 to 4.7), 1.3 after 30 (0 to 2.6).
+- is the danger it warns of there? In real games, for the turns really made: each hp said above the best way was followed by 1.25 hp lost in the next 8 turns
+  against songbird (473 games, +-0.10), 0.91 against the other bots of the ladder (464 games, +-0.12). That is not yet what the rule saves: the ladder says that.
+- on 32 real games against songbird it changes about 14 turns a game and takes 4 ms a turn out of sight, 33 at the most.
+
+**Way back:** `isolation-open.json`.
+
+## One bot on a whole Mac (`air-trees.json`)
+
+One search tree keeps one fast core busy and leaves most of a Mac idle. With `tree_pv_flow_trees` (1 to 4) that many whole trees of the same position search side by
+side, each on a fast core of its own with its own store and its own batches. They share the GPU; with `tree_pv_flow_engine` the last one has the Neural Engine. The
+lines of the root's turns are added up at the end, and the mixed final move draws from the sum. (`gpusearch/src/many.rs`)
+
+New lines a move of 450 ms on the warm MacBook Air (Dec 23, columns / pillars, each with its best batch size):
+
+| trees | lines one by one | in groups of 8 |
+|---|---|---|
+| 1 | 561,000 / 702,000 | 904,000 / 1,078,000 |
+| 2 | 688,000 / 739,000 | 1,168,000 / 1,301,000 |
+| 3 | 851,000 / 971,000 | 1,210,000 / 1,275,000 |
+| 4 | 918,000 / 1,073,000 | 1,098,000 / 1,187,000 |
+
+- **Lines in groups** (`tree_pv_flow_together` 8, `tree_pv_flow_heavy` 128): up to 8 lines go down as one where many have been before. With them two trees are enough.
+- **Fuller batches** (`tree_pv_flow_few`): a batch waits until so many positions want to go, or no line can go down any more. With one tree and no groups 512 gave 22 to
+  29% more new lines a move, because the Air is held at about 8 W once warm and every batch costs power.
+- **They pull a little apart** (`tree_pv_flow_trees_apart`, 0.1): the network's shares count 1, 0.9, 1.1 and 0.8 times as much. With the same numbers they would differ
+  only by when their batches come back.
+- **They can tell each other** (`tree_pv_flow_trees_tell`, 0: never): so many times a move each tree takes over what the others found near the root. Not graded yet.
+- **Out of sight** the guesses at the opponent are dealt out, the likeliest first, each to the tree with the least so far. A tree has the whole time for its own.
+- **Memory:** a tree takes about 1 KB for each position there is room for (`tree_pv_flow_nodes`), and 80 MB for the boards it keeps (`tree_pv_flow_known` 524288).
+
+With `tree_pv_flow_trees` 1 and `tree_pv_flow_few` 0, or without them, everything is as before: 12 of 12 whole games on three maps were the same to the line.
+
+**Look at after the start:** `gpu search: 2 trees side by side` in the log; new lines a move in the tick log (`sims`), and `ended .. ms after its time`.
+
+**Way back:** `tree_pv_flow_trees` 1, `tree_pv_flow_nodes` 2,000,000 and `tree_pv_flow_waiting` 2,048.

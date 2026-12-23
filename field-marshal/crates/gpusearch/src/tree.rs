@@ -1,6 +1,7 @@
 //! The search tree as it lies in memory (`tree.h`).
 
 use crate::GPos;
+use victris_engine::pvsearch::OUT;
 use victris_engine::RawTurn;
 
 /// No position.
@@ -48,6 +49,18 @@ pub struct GCfg {
 pub fn root(nodes: &[GNode], acts: &[GAct], at: usize) -> [Vec<(RawTurn, u32, f32)>; 2] {
     let d = &nodes[at];
     [0, 1].map(|x| list(d, acts, x).iter().map(|a| (RawTurn::unpack(a.code), a.n, if a.n > 0 { a.w / a.n as f32 } else { 0.0 })).collect())
+}
+
+/// Whether a position's numbers can be those of a search at all: `n` lines with results of -1 to 1 each that add up to `w`, its value `v`, its two lists, None where
+/// they would lie outside of the store or be longer than a root's can be. (While lines are under way they may be counted before their results are, or after.) What a chip writes too late, or a network that
+/// has gone wrong, says something else sooner or later, and no turn is to be chosen by it. (A turn that the plan rules out has the share `OUT`.)
+pub(crate) fn can_be(n: u32, w: f32, v: f32, lists: [Option<&[GAct]>; 2]) -> bool {
+    let sum = |n: u32, w: f32| w.abs() as f64 <= 2.0 * n as f64 + 1e5;
+    v.abs() <= 1.01 && sum(n, w) && lists.iter().all(|l| l.is_some_and(|l| l.len() <= crate::flow::ROOT_ROOM && l.iter().all(|a| (a.prior >= 0.0 && a.prior <= 1.01 || a.prior == OUT) && sum(a.n, a.w))))
+}
+/// What is said when it cannot be.
+pub(crate) fn spoilt() {
+    eprintln!("gpu search: the root's numbers cannot be true: the tree is given up");
 }
 
 /// The turns of fighter `x` at a position.
@@ -106,13 +119,15 @@ fn whole(nodes: &[GNode], acts: &[GAct], at: usize, joined: bool) -> Result<(), 
         if i != at && !joined {
             under[d.parent as usize] += 1 + d.n;
         }
-        if d.result != 0 {
+        // (nor does one go on from where the other half of a search was and this one has no lists yet: `flow_known`)
+        if d.result != 0 || (d.place == NONE && d.len == 0 && d.n == 0) {
             continue;
         }
         for x in 0..2 {
             let l = list(d, acts, x);
             let (n, w) = l.iter().fold((0u32, 0f64), |s, a| (s.0 + a.n, s.1 + a.w as f64));
-            let shares: f32 = l.iter().map(|a| a.prior).sum();
+            // (a root held to some moves gives the others no share: `pvsearch::hold_root`)
+            let shares: f32 = l.iter().map(|a| if i == at { a.prior.max(0.0) } else { a.prior }).sum();
             if n != d.n || (w * [1.0, -1.0][x] - d.w as f64).abs() > 0.01 + d.n as f64 * 1e-3 {
                 return Err(format!("position {i}: {} lines with {}, its turns have {n} with {w}", d.n, d.w));
             }
