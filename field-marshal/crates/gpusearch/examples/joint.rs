@@ -39,6 +39,7 @@ fn main() {
             "thin" => how.thin = v.parse().unwrap(),
             "pause" => how.pause = v.parse().unwrap(),
             "patient" => how.patient = v.parse().unwrap(),
+            "guess" => how.guess = v.parse().unwrap(),
             "calm" => how.calm = v.parse().unwrap(),
             "share" => wide.share = v.parse().unwrap(),
             "both" => wide.both = v != "0",

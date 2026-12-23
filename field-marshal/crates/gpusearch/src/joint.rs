@@ -68,9 +68,12 @@ pub struct JointHow {
     pub out: usize,
     /// at most so many waves go before the halves tell each other because they bring little, where telling each other didn't help the last time
     pub patient: u32,
+    /// So many pairs of turns are worked out ahead of the core's lines after each position that is new to it (`FlowHow::kids`). Its lines stop where an answer is out, and
+    /// down a row of forced turns there is only one place to go on from; but this takes the GPU's time, which the waves could use.
+    pub guess: u32,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.97, less: 0.14, slices: 0, step: 0.2, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 256, given: 2048, little: 0.01, thin: 1e6, pause: 2.0, ends: 1.5, keeps: true, hands: true, follows: true, out: 2, patient: 64 } }
+    fn default() -> JointHow { JointHow { core: 0.97, less: 0.14, slices: 0, step: 0.2, think: 0.45, grain: 0.02, trust: [0.0; 2], calm: 0.3, shared: 256, given: 2048, little: 0.01, thin: 1e6, pause: 2.0, ends: 1.5, keeps: true, hands: true, follows: true, out: 2, patient: 64, guess: 0 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -220,8 +223,7 @@ fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
 
 impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
-        // (nothing is worked out ahead of the core's lines: that would take the waves' time)
-        flow.ahead_of(0);
+        flow.ahead_of(how.guess);
         Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, told: 0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, why: None, patience: FEWEST, moved: 0, base: 0, pays: false }
     }
     /// The core's half starts at the waves' root, `s`: a position of map `map`. It goes on with its tree if that stands there, else it starts

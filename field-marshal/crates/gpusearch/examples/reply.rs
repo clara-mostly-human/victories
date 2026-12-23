@@ -7,7 +7,7 @@
 //!   m         (waves) those of an M1 Max for so many ms and not so many lines
 //!   f k i     `WaveHow::fill`, `seq`, `first`
 //!   h c g v q its `share` in hundredths, `cap`, `grow` and `bold` in tenths, `calm` in hundredths
-//!   z l s r t u `JointHow`: exchanges, `core` in hundredths, `step` in hundredths, `grain` in thousandths, `trust` in tenths, y `thin` in hundred thousands; `b0`: not `hands`; `w0`: not `follows`; `x4096`: so many lines of the core's under way at once; `n64`: `patient`; `p0`: the core takes nothing over
+//!   z l s r t u `JointHow`: exchanges, `core` in hundredths, `step` in hundredths, `grain` in thousandths, `trust` in tenths, y `thin` in hundred thousands; `b0`: not `hands`; `w0`: not `follows`; `x4096`: so many lines of the core's under way at once; `n64`: `patient`; `G1`: `guess`; `p0`: the core takes nothing over
 //! DEEP=c3,w16384h2c2g2: the deep searches. SHOW=k: only position k, and what each way has there and down the turns that most lines of the first deep one took.
 //! For each way, over the positions down to eight turns from the root that had at least a hundredth of its lines (and 500), each by its part of the lines:
 //!   flatters  how much more a turn is worth by its lines than by the answers that the other fighter gives at that position (as often as the other's list says): the
@@ -122,7 +122,7 @@ fn main() {
                 let one = FlowHow { most: set('x', 2048), kids: 0, together: 8, own: if set('p', 1) != 0 { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(lines + 100_000) };
                 let ms = set('m', 75);
                 w.toll = Some([0.446, 0.000115, ms as f64, 0.0]);
-                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, one.most as usize / 2, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, follows: set('w', 1) != 0, core: set('l', 97) as f64 / 100.0, thin: set('y', 10) as f64 * 1e5, ends: set('e', 15) as f64 / 10.0, patient: set('n', JointHow::default().patient), step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
+                both = Joint::new(Flow::new(flow::Slow::new(tables, &one, one.most as usize / 2, 2), &one), w, JointHow { grain: set('r', 20) as f64 / 1000.0, hands: set('b', 1) != 0, follows: set('w', 1) != 0, core: set('l', 97) as f64 / 100.0, thin: set('y', 10) as f64 * 1e5, ends: set('e', 15) as f64 / 10.0, patient: set('n', JointHow::default().patient), guess: set('G', 0), step: set('s', 20) as f64 / 100.0, trust: [set('t', 0) as f64 / 10.0, set('u', 0) as f64 / 10.0], ..JointHow::default() });
                 both.plant_by(0, s, &cfg, None).unwrap();
                 both.join(0, s, &cfg, None).unwrap();
                 both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], 2, Some(&lead)).unwrap();
