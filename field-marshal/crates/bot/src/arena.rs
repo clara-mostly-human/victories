@@ -469,8 +469,12 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
         let names: Vec<String> = engines.iter().map(|e| e.map.name.clone()).collect();
         [Some(a), b].into_iter().flatten().for_each(|p| crate::policy::ready(p, &names));
     }
+    // ARENA_TWINS=0: each start is played once, the seats by turns. Two bots that search by lines and draw
+    // nothing play the same game again, mirrored, with the seats swapped: it adds a game but tells nothing.
+    let twins = std::env::var("ARENA_TWINS").map(|v| v != "0").unwrap_or(true);
     let jobs: Vec<(usize, i64, bool)> = (0..pairs)
         .flat_map(|k| (0..engines.len()).flat_map(move |m| [(m, first_seed + k as i64, false), (m, first_seed + k as i64, true)]))
+        .filter(|j| twins || j.2 == ((j.1 - first_seed) % 2 == 1))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut total = Tally::default();

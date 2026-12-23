@@ -7,7 +7,7 @@
 //! Weapons, hp, pads and the zone are not looked at: this is laid over a search, which weighs those.
 
 use crate::geom::{add, chebyshev, octant, DIR_VEC};
-use crate::movemap::{wait_of, Layer, MoveMap};
+use crate::movemap::{wait_of, Layer, MoveMap, GOS};
 use crate::rules::AttackKind;
 use crate::state::State;
 use crate::Engine;
@@ -31,6 +31,13 @@ pub fn go_of(t: &crate::RawTurn) -> usize {
     }
 }
 
+/// How much more often than after a sure move a wall push landed within 5 ticks after one that was not
+/// sure, by the share of the other's replies that leave the mover lost: 2.3 million turns of 4,187
+/// ladder games on columns-21 (Nov 25 to Dec 22 2026), both sides.
+const CAUGHT: [(f32, f32); 7] = [(0.0, 0.07), (0.08, 0.14), (0.12, 0.23), (0.17, 0.30), (0.25, 0.34), (0.37, 0.36), (1.0, 0.36)];
+/// What a wall push took in those games, in hp: 5 and 10, half as much again with the power-up.
+const TAKES: f32 = 17.0;
+
 pub struct StayOut {
     m: MoveMap,
     /// which attack the push is
@@ -38,6 +45,8 @@ pub struct StayOut {
     /// by the push's wait at the start of a turn, the positions that turn has to end in (the
     /// pushed side first)
     after: Vec<Layer>,
+    /// the same for the positions in which the other can force the push (the pusher first)
+    caught: Vec<Layer>,
 }
 
 impl StayOut {
@@ -59,17 +68,21 @@ impl StayOut {
             })
         });
         let clear = m.outside(&hit);
-        let mut out = clear.clone();
+        let lands = m.swapped(&hit);
+        let (mut out, mut force) = (clear.clone(), lands.clone());
         for _ in 0..AHEAD {
             out = m.back(None, Some(&clear), &out);
+            force = m.back(Some(&lands), None, &force);
         }
         // a turn that starts with the push ready ends in `out`, one that starts with it p ticks away
         // in what leads there in p - 1 turns in which nothing can happen
         let mut after = vec![out.clone(), m.back(None, None, &out)];
+        let mut caught = vec![force.clone(), m.back(None, None, &force)];
         for p in 2..=cooldown as usize {
             after.push(m.back(None, None, &after[p - 1]));
+            caught.push(m.back(None, None, &caught[p - 1]));
         }
-        Some(StayOut { m, burst, after })
+        Some(StayOut { m, burst, after, caught })
     }
 
     /// The one for this engine's map and rules, worked out once (about a second) and kept.
@@ -88,12 +101,12 @@ impl StayOut {
         *all.entry((e.map.name.clone(), e.rules.hash.clone())).or_insert_with(|| Box::leak(Box::default()))
     }
 
-    /// The moves of fighter `i` in `s` that surely stay out. None: it is not to be said (fighter
-    /// `i` is slowed or cannot act). No bits: no move is sure, it can be caught or already is.
+    /// The position as the map has it: both tiles, both waits, and the wait of the other's push. None:
+    /// fighter `i` is slowed or cannot act.
     ///
     /// The other may be slowed or stunned: it is taken as if it were not, which only makes it
     /// quicker than it is, so what is sure stays sure.
-    pub fn sure(&self, s: &State, i: usize) -> Option<Gos> {
+    fn at(&self, s: &State, i: usize) -> Option<(u16, u16, usize, usize, usize)> {
         let (me, them) = (&s.fighters[i], &s.fighters[1 - i]);
         let (mine, theirs) = (wait_of(s, i), wait_of(s, 1 - i));
         if mine.held > 0 || me.pos == them.pos {
@@ -101,9 +114,34 @@ impl StayOut {
         }
         let wa = self.m.wait(mine.step, mine.dash)?;
         let wb = self.m.waits.iter().position(|w| *w == theirs).or_else(|| self.m.wait(theirs.step.clamp(0, 1), theirs.dash))?;
-        let then = &self.after[(them.cd_attack[self.burst].max(0) as usize).min(self.after.len() - 1)];
-        let (a, b) = (self.m.tile_at(me.pos), self.m.tile_at(them.pos));
-        Some(self.m.choices(then, a, b, wa, wb).filter(|c| c.escapes == 0).fold(0, |l, c| l | 1 << c.go))
+        Some((self.m.tile_at(me.pos), self.m.tile_at(them.pos), wa, wb, (them.cd_attack[self.burst].max(0) as usize).min(self.after.len() - 1)))
+    }
+
+    /// The moves of fighter `i` in `s` that surely stay out. None: it is not to be said (`at`). No
+    /// bits: no move is sure, it can be caught or already is.
+    pub fn sure(&self, s: &State, i: usize) -> Option<Gos> {
+        let (a, b, wa, wb, p) = self.at(s, i)?;
+        Some(self.m.choices(&self.after[p], a, b, wa, wb).filter(|c| c.escapes == 0).fold(0, |l, c| l | 1 << c.go))
+    }
+
+    /// What each move of fighter `i` in `s` costs in wall pushes to come, in hp, as they came on the
+    /// ladder (`CAUGHT`): nothing for a sure one, else the more the more of the other's replies leave
+    /// it where the push can be forced.
+    pub fn price(&self, s: &State, i: usize) -> [f32; GOS] {
+        let mut out = [0.0; GOS];
+        let Some((a, b, wa, wb, p)) = self.at(s, i) else { return out };
+        for c in self.m.choices(&self.after[p], a, b, wa, wb).filter(|c| c.escapes > 0) {
+            let wa2 = self.m.may(a, wa, c.go).unwrap();
+            let lost = (0..GOS).filter(|&r| self.m.may(b, wb, r).is_some_and(|wb2| {
+                let (a2, b2) = self.m.after(a, b, c.go, r);
+                self.m.has(&self.caught[p], b2, a2, wb2, wa2)
+            })).count();
+            let x = lost as f32 / c.replies as f32;
+            let k = CAUGHT.iter().position(|q| q.0 >= x).unwrap().max(1);
+            let ((x0, y0), (x1, y1)) = (CAUGHT[k - 1], CAUGHT[k]);
+            out[c.go] = TAKES * (y0 + (y1 - y0) * (x - x0) / (x1 - x0));
+        }
+        out
     }
 
     /// The moves fighter `i` has at all, blocked steps left out. None as in `sure`.
@@ -111,7 +149,7 @@ impl StayOut {
         let w = wait_of(s, i);
         let wa = self.m.wait(w.step, w.dash).filter(|_| w.held == 0)?;
         let a = self.m.tile_at(s.fighters[i].pos);
-        Some((0..crate::movemap::GOS).filter(|g| self.m.may(a, wa, *g).is_some()).fold(0, |l, g| l | 1 << g))
+        Some((0..GOS).filter(|g| self.m.may(a, wa, *g).is_some()).fold(0, |l, g| l | 1 << g))
     }
 }
 
@@ -126,8 +164,9 @@ pub struct Labels {
     /// those the other surely stays out from (the pushed one first), before the turn
     pub lost: Vec<Layer>,
     pub safe: Vec<Layer>,
-    /// the safe ones a turn that starts with the push ready has to end in
+    /// the safe ones a turn that starts with the push ready has to end in, and the lost ones it can
     pub safe_after: Layer,
+    pub lost_after: Layer,
 }
 
 impl Labels {
@@ -156,14 +195,33 @@ impl Labels {
             lost.push(m.back(None, None, &lost[p]));
             safe.push(m.back(None, None, &safe[p]));
         }
-        Labels { m, slam, lost, safe, safe_after: out }
+        Labels { m, slam, lost, safe, safe_after: out, lost_after: force }
+    }
+
+    /// Of the other's replies to the pushed side's go, how many there are, how many lead to where it is
+    /// lost and how many to where it is neither lost nor safe. `p`: the push's wait before the turn.
+    pub fn replies(&self, p: usize, (a, wa): (u16, usize), (b, wb): (u16, usize), go: usize) -> Option<[u32; 3]> {
+        let (lost, safe) = if p == 0 { (&self.lost_after, &self.safe_after) } else { (&self.lost[p - 1], &self.safe[p - 1]) };
+        let wa2 = self.m.may(a, wa, go)?;
+        let mut n = [0; 3];
+        for reply in 0..GOS {
+            let Some(wb2) = self.m.may(b, wb, reply) else { continue };
+            let (a2, b2) = self.m.after(a, b, go, reply);
+            n[0] += 1;
+            if self.m.has(lost, b2, a2, wb2, wa2) {
+                n[1] += 1;
+            } else if !self.m.has(safe, a2, b2, wa2, wb2) {
+                n[2] += 1;
+            }
+        }
+        Some(n)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::movemap::{position, turn_of, GOS};
+    use crate::movemap::{position, turn_of};
     use crate::pvsearch::{hold_root, Act};
 
     /// On columns: a move is sure exactly where every reply leads to a position of the set again,
@@ -186,6 +244,12 @@ mod tests {
                         // (after a dash of its own it can do nothing for a tick)
                         assert!(o.sure(&n, 0).is_none_or(|l| l != 0), "{:?} {:?} go {go} reply {reply}", s.fighters[0].pos, s.fighters[1].pos);
                     }
+                }
+                // the sure ones cost nothing, all the others something
+                let price = o.price(&s, 0);
+                for go in (0..GOS).filter(|g| o.may(&s, 0).unwrap() >> g & 1 != 0) {
+                    assert_eq!(price[go] > 0.0, sure >> go & 1 == 0, "{price:?} {sure:b}");
+                    assert!(price[go] < 6.2);
                 }
                 s.fighters[1].cd_move = 3;
                 assert_eq!(o.sure(&s, 0).unwrap() & sure, sure);

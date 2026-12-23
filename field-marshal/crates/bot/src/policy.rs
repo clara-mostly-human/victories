@@ -419,6 +419,11 @@ pub struct Playbook {
     /// at the opponent is searched with the moves that are sure against that guess, so a move is
     /// held back by as much as the places it is not sure against weigh.
     pub stay_out: bool,
+    /// In place of `stay_out`'s ruling out: every move that is not sure costs what such moves cost on the
+    /// ladder in wall pushes (`StayOut::price`, in hp), this much of the network's value for each hp
+    /// (the isolation network: 0.01), and the search weighs that against what the move gains.
+    /// 0: off.
+    pub stay_out_price: f64,
     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
     /// map. On a map left out both fighters in the tree attack only what they see, as with the
     /// two switches off.
@@ -757,6 +762,7 @@ impl Default for Playbook {
             tree_pv_unseen_lead: false,
             tree_pv_carry: false,
             stay_out: false,
+            stay_out_price: 0.0,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
             tree_pv_blind_spread: false,
@@ -1095,6 +1101,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("stay_out").and_then(Value::as_bool) {
             p.stay_out = x;
+        }
+        if let Some(x) = v.get("stay_out_price").and_then(Value::as_f64) {
+            p.stay_out_price = x.clamp(0.0, 1.0);
         }
         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -2246,7 +2255,7 @@ fn read_networks(pb: &Playbook) {
 /// The aims past corners and off walls that the playbook's searches on `map` ask for, all of them.
 fn work_out_shots(pb: &Playbook, map: &str) {
     let on = pb.on_map(map);
-    if on.stay_out {
+    if on.stay_out || on.stay_out_price > 0.0 {
         victris_engine::stayout::StayOut::of(&Engine::shipped(map));
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
@@ -2470,8 +2479,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let key = (t.seed, me);
             let kept = PV_KEPT.with(|k| k.borrow_mut().remove(&key));
             let flown = PV_FLOWN.with(|k| k.borrow_mut().remove(&key));
-            let root_gos = held_gos(pb, e, &s, me);
-            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { root_gos, lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
+            let (root_gos, root_price) = (held_gos(pb, e, &s, me), dear_gos(pb, e, &s, me));
+            let config = |nodes: u32| victris_engine::pvsearch::PvConfig { root_gos, root_price, lead_at: pb.tree_pv_lead, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), ..Default::default() };
             // everything but the tree on the GPU
             let mut silent = false;
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
@@ -3683,6 +3692,17 @@ fn held_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [victris_engine:
     gos
 }
 
+/// `stay_out_price`: what each of our moves costs at the root (`PvConfig::root_price`).
+fn dear_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [[f32; victris_engine::movemap::GOS]; 2] {
+    let mut out = [[0.0; victris_engine::movemap::GOS]; 2];
+    if pb.stay_out_price > 0.0 {
+        if let Some(o) = victris_engine::stayout::StayOut::ready(e) {
+            out[me] = o.price(s, me).map(|hp| hp * pb.stay_out_price as f32);
+        }
+    }
+    out
+}
+
 fn allowed(gos: victris_engine::stayout::Gos, t: &RawTurn) -> bool {
     gos == 0 || gos >> victris_engine::stayout::go_of(t) & 1 != 0
 }
@@ -3865,7 +3885,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { root_gos: held_gos(pb, e, &root, me), lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
+        let config = PvConfig { root_gos: held_gos(pb, e, &root, me), root_price: dear_gos(pb, e, &root, me), lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
