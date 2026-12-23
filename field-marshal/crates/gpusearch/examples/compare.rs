@@ -75,7 +75,7 @@ fn side<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize) -> Side<'a> {
     f.ahead_of(1);
     f.under_way(how.most);
     f.together(set(w, 't', if engine { 8 } else { 1 }), 128);
-    f.chip.look_up(true);
+    f.chip.look_up(how.known > 0);
     Side::Flow(Box::new(f), out)
 }
 
