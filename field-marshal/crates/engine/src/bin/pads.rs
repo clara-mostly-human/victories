@@ -15,72 +15,103 @@
 //! how many tiles away it stood, `saw`: it had the pad in sight as the turn began, `still`: for how many turns it had
 //! stood on its tile. `lost`: hp each side lost in all, `powered`: hp each lost in hits with the other's power on, and
 //! `extra`: what of it the power added.
+//!
+//! pads LIST DIR --fills [--power] > OUT      who will be first to a pad, from 20 turns before something comes on it
+//!
+//! `fills`: every time that happens, or would have: `pad`, `t`, `by`: the side that took it (null: nobody), and for the
+//! turns from 20 before it up to `t` the tiles of both and one letter a side, movement only:
+//! - W it can make sure of being first, L the other can,
+//! - H it can make sure that at the fill the other is not sure of being first,
+//! - G none of these, O one of the two is off the movement map: slowed or stunned.
+//!
+//! `given`: the turns in which a side had W and no longer has it in the next: `side`, `left` turns to the fill, `kept`:
+//! how many of its moves would have kept it, `safe`: how many of these no shot of that turn could have hit, `slowed`:
+//! it is slowed or stunned after it, `hp` of both as the turn began.
 
 use serde_json::{json, Value};
 use victris_engine::events::Event;
 use victris_engine::geom::{add, chebyshev, octant, P, DIR_VEC};
 use victris_engine::map::PadKind;
-use victris_engine::movemap::dangers::Dodge;
-use victris_engine::movemap::{wait_of, Layer, MoveMap};
+use victris_engine::movemap::dangers::{Dodge, Ways};
+use victris_engine::movemap::races::{walks, Race, Walks};
+use victris_engine::movemap::{wait_of, MoveMap};
 use victris_engine::observe::can_see;
 use victris_engine::replay::parse_replay;
 use victris_engine::rules::AttackKind;
 use victris_engine::state::NO_BUFF;
 use victris_engine::step::zone_radius_at;
-use victris_engine::Engine;
+use victris_engine::{Engine, State};
 
 const AHEAD: usize = 14;
+const BEFORE: usize = 20;
 
-/// By how many turns it takes at most, then by the wait of the other's gun: the positions from which the pad is ours.
-type Walks = Vec<Vec<Layer>>;
+/// A move seen with the map turned top to bottom.
+fn upside_down(go: usize) -> usize {
+    let n = DIR_VEC.len();
+    if go == 0 {
+        return 0;
+    }
+    let d = DIR_VEC[(go - 1) % n];
+    (go - 1) / n * n + 1 + DIR_VEC.iter().position(|x| *x == [d[0], -d[1]]).unwrap()
+}
 
-/// `clear`: where a turn with the gun of the other ready has to end, `always`: where every turn has to.
-fn walks(m: &MoveMap, pad: P, clear: Option<&Layer>, always: Option<&Layer>, waits: usize) -> Walks {
-    let within = |l: &Layer, p: usize| {
-        let mut l = l.clone();
-        always.into_iter().chain(clear.filter(|_| p == 0)).for_each(|c| l.meet(c));
-        l
-    };
-    let there = m.layer(|a, _, _, _| a == pad);
-    let not_theirs = m.layer(|_, b, _, _| b != pad);
-    // a dash takes a pad it crosses: from these tiles, to those where it ends
-    let mut across = Vec::new();
-    for t in &m.tiles {
-        let far = *m.tiles.iter().max_by_key(|x| chebyshev(m.tile(*t), m.tile(**x))).unwrap();
-        for (go, d) in (1 + DIR_VEC.len()..).zip(DIR_VEC) {
-            let end = m.tile(m.after(*t, far, go, 0).0);
-            let mut p = add(m.tile(*t), d);
-            while p != end && chebyshev(p, m.tile(*t)) < chebyshev(end, m.tile(*t)) {
-                if p == pad {
-                    across.push((m.tile(*t), end));
+/// Every fill of a pad of this kind in a recorded game.
+fn fills(d: &Dodge, shots: &Ways, m: &MoveMap, pads: &[(usize, P)], race: &Race, replay: &str, us: usize) -> Result<Value, String> {
+    let r = parse_replay(replay)?;
+    let e = &r.engine;
+    if !e.map.floor_tiles().map(|p| m.tile_at(p)).eq(m.tiles.iter().copied()) {
+        return Err("another map".into());
+    }
+    let mut s = e.new_match(r.seed);
+    let (mut turns, mut events, mut took) = (vec![s], Vec::new(), Vec::new());
+    for t in &r.ticks {
+        if s.result.is_some() {
+            break;
+        }
+        let tick = s.tick as usize;
+        e.step_events(&mut s, &t.turns, &mut events);
+        took.extend(events.iter().filter_map(|x| if let Event::Pickup { fighter, pad, .. } = x { Some((*pad as usize - 1, tick, *fighter as usize - 1)) } else { None }));
+        turns.push(s);
+    }
+    let mut out = Vec::new();
+    for (pad, at) in pads {
+        let seen = |p: P| m.tile_at(if *at == pads[0].1 { p } else { [p[0], e.map.h - 1 - p[1]] });
+        for t in (1..turns.len()).filter(|t| turns[*t].pads[*pad].available && !turns[t - 1].pads[*pad].available) {
+            let letter = |s: &State, i: usize, left: usize| {
+                let waits = [i, 1 - i].map(|x| m.waits.iter().position(|w| *w == wait_of(s, x)));
+                let [Some(wa), Some(wb)] = waits else { return 'O' };
+                let (a, b) = (seen(s.fighters[i].pos), seen(s.fighters[1 - i].pos));
+                match () {
+                    _ if m.has(&race.sure[left], a, b, wa, wb) => 'W',
+                    _ if m.has(&race.sure[left], b, a, wb, wa) => 'L',
+                    _ if m.has(&race.hold[left], a, b, wa, wb) => 'H',
+                    _ => 'G',
                 }
-                p = add(p, d);
+            };
+            let before = t.saturating_sub(BEFORE)..=t;
+            let side = |i: usize| -> String { before.clone().map(|u| letter(&turns[u], i, t - u)).collect() };
+            let tiles = |i: usize| -> Vec<P> { before.clone().map(|u| m.tile(seen(turns[u].fighters[i].pos))).collect() };
+            let mut given = Vec::new();
+            for (u, i) in before.clone().take(t - before.start()).flat_map(|u| [(u, 0), (u, 1)]) {
+                let (s, left) = (&turns[u], t - u);
+                if letter(s, i, left) != 'W' || letter(&turns[u + 1], i, left - 1) == 'W' {
+                    continue;
+                }
+                let [wa, wb] = [i, 1 - i].map(|x| m.waits.iter().position(|w| *w == wait_of(s, x)).unwrap());
+                let keep = race.moves(m, left, seen(s.fighters[i].pos), seen(s.fighters[1 - i].pos), wa, wb);
+                // (the moves of the mirror image are those of the first pad's side)
+                let go = |g: usize| if *at == pads[0].1 { g } else { upside_down(g) };
+                let (_, safe) = d.turn(shots, s, i);
+                let keep: Vec<bool> = keep.into_iter().map(|g| safe[go(g)]).collect();
+                let off = |i: usize| !m.waits.contains(&wait_of(&turns[u + 1], i));
+                given.push(json!({ "side": i ^ us, "left": left, "kept": keep.len(), "safe": keep.iter().filter(|x| **x).count(), "slowed": off(i),
+                    "hp": [s.fighters[i].hp, s.fighters[1 - i].hp] }));
             }
+            let by = took.iter().find(|x| x.0 == *pad && x.1 >= t).map(|x| x.2 ^ us);
+            out.push(json!({ "pad": pad, "t": t, "by": by, "us": side(us), "them": side(1 - us), "our_way": tiles(us), "their_way": tiles(1 - us), "given": given }));
         }
     }
-    let crossing: Vec<Layer> = (0..waits.min(2)).map(|p| {
-        let mut all = m.none();
-        for (from, end) in &across {
-            let mut l = m.back(None, None, &within(&m.layer(|a, _, _, _| a == *end), p));
-            l.meet(&m.layer(|a, _, wa, _| a == *from && wa.dash == 0));
-            all.join(&l);
-        }
-        all
-    }).collect();
-    let mut out: Walks = vec![vec![there.clone(); waits]];
-    for k in 1..=AHEAD {
-        let next = (0..waits).map(|p| {
-            // (a gun that is ready can stay so)
-            let mut then = out[k - 1][p.saturating_sub(1)].clone();
-            then.meet(&not_theirs);
-            then.join(&there);
-            let mut l = m.back(None, None, &within(&then, p));
-            l.join(&crossing[p.min(crossing.len() - 1)]);
-            l
-        }).collect();
-        out.push(next);
-    }
-    out
+    Ok(json!({ "fills": out }))
 }
 
 struct Pads<'a> {
@@ -90,6 +121,29 @@ struct Pads<'a> {
     pads: Vec<(usize, P)>,
     /// to the first of them, the others being its mirror images top to bottom: feet, gun, both
     walks: [Walks; 3],
+}
+
+impl<'a> Pads<'a> {
+    fn new(e: &Engine, m: &'a MoveMap, pads: Vec<(usize, P)>) -> Pads<'a> {
+        let same = MoveMap::new(e, |_| true);
+        let dodge = Dodge::new(e, &same);
+        let labels = dodge.labels(&dodge.shots(), e.rules.attacks[dodge.gun].cooldown, 1);
+        let push = e.rules.attacks.iter().find_map(|a| if let AttackKind::Burst { push } = a.kind { Some(push) } else { None }).unwrap();
+        // the other next to us with a wall within reach of its push behind us
+        let slam = m.layer(|a, b, _, wb| {
+            let (d, mut p) = (octant(b, a).unwrap(), a);
+            chebyshev(a, b) == 1 && wb.held == 0 && (0..push).any(|_| {
+                let hit = e.map.step_blocked(p, d);
+                p = add(p, DIR_VEC[d as usize]);
+                hit
+            })
+        });
+        let (no_shot, no_slam) = (labels.ends(1, 0).unwrap(), m.outside(&slam));
+        let waits = e.rules.attacks[dodge.gun].cooldown as usize + 1;
+        let to = |clear, always, waits| walks(m, pads[0].1, clear, always, waits, AHEAD);
+        let walks = [to(None, None, 1), to(Some(no_shot), None, waits), to(Some(no_shot), Some(&no_slam), waits)];
+        Pads { m, gun: dodge.gun, pads, walks }
+    }
 }
 
 /// A recorded game, `us` the seat we follow.
@@ -183,29 +237,24 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let e = Engine::shipped("columns-21");
     // (the way to one pad is not the same seen from another part of the map)
-    let (same, m) = (MoveMap::new(&e, |_| true), MoveMap::new(&e, |m| !m.x && !m.y));
-    let dodge = Dodge::new(&e, &same);
-    let labels = dodge.labels(&dodge.shots(), e.rules.attacks[dodge.gun].cooldown, 1);
-    let push = e.rules.attacks.iter().find_map(|a| if let AttackKind::Burst { push } = a.kind { Some(push) } else { None }).unwrap();
-    // the other next to us with a wall within reach of its push behind us
-    let slam = m.layer(|a, b, _, wb| {
-        let (d, mut p) = (octant(b, a).unwrap(), a);
-        chebyshev(a, b) == 1 && wb.held == 0 && (0..push).any(|_| {
-            let hit = e.map.step_blocked(p, d);
-            p = add(p, DIR_VEC[d as usize]);
-            hit
-        })
-    });
-    let (no_shot, no_slam) = (labels.ends(1, 0).unwrap(), m.outside(&slam));
-    let waits = e.rules.attacks[dodge.gun].cooldown as usize + 1;
+    let m = MoveMap::new(&e, |m| !m.x && !m.y);
     let kind = if args.iter().any(|a| a == "--power") { PadKind::Power } else { PadKind::Health };
     let pads: Vec<(usize, P)> = e.map.pads.iter().enumerate().filter(|(_, p)| p.kind == kind).map(|(n, p)| (n, p.pos)).collect();
     assert!(pads.iter().all(|(_, p)| *p == pads[0].1 || *p == [pads[0].1[0], e.map.h - 1 - pads[0].1[1]]));
-    let to = |clear, always, waits| walks(&m, pads[0].1, clear, always, waits);
-    let walks = [to(None, None, 1), to(Some(no_shot), None, waits), to(Some(no_shot), Some(&no_slam), waits)];
-    eprintln!("walks to a pad known");
-    let d = Pads { m: &m, gun: dodge.gun, pads, walks };
-    let (list, dir) = (std::fs::read_to_string(&args[0]).unwrap(), &args[1]);
+    if args.iter().any(|a| a == "--fills") {
+        let (race, same) = (Race::new(&m, pads[0].1, BEFORE, AHEAD), MoveMap::new(&e, |_| true));
+        let dodge = Dodge::new(&e, &same);
+        let shots = dodge.shots();
+        all(&args[0], &args[1], |replay, us| fills(&dodge, &shots, &m, &pads, &race, replay, us));
+    } else {
+        let d = Pads::new(&e, &m, pads);
+        all(&args[0], &args[1], |replay, us| game(&d, replay, us));
+    }
+}
+
+/// One line for every game of the list.
+fn all(list: &str, dir: &str, one: impl Fn(&str, usize) -> Result<Value, String> + Sync) {
+    let list = std::fs::read_to_string(list).unwrap();
     let games: Vec<&str> = list.lines().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
@@ -214,7 +263,7 @@ fn main() {
                 let Some(line) = games.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return };
                 let f: Vec<&str> = line.split('\t').collect();
                 let us: usize = f[1].parse().unwrap();
-                let mut out = match std::fs::read_to_string(format!("{dir}/{}.jsonl", f[0])).map_err(|e| e.to_string()).and_then(|t| game(&d, &t, us)) {
+                let mut out = match std::fs::read_to_string(format!("{dir}/{}.jsonl", f[0])).map_err(|e| e.to_string()).and_then(|t| one(&t, us)) {
                     Err(why) => json!({ "failed": why }),
                     Ok(out) => out,
                 };
