@@ -50,8 +50,9 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let hidden = PV_GUESS_STATS[0].load(Relaxed);
     for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
         let before = counts();
-        // (on one map with all ways to a position sharing it)
-        let joined = Playbook { tree_pv_flow_join: 1, ..with.clone() };
+        // (on one map with all ways to a position sharing it, and every attack there is at a fighter out of sight)
+        let joined = Playbook { tree_pv_flow_join: 1, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_frost: true, tree_pv_unseen_lead: true, tree_pv_unseen_lanes: true, ..with.clone() };
+        assert_eq!((joined.corner_for(0, map), with.corner_for(0, map)), ([3; 2], [0; 2]));
         let with = if map == "pillars-21" { &joined } else { &with };
         let g = play(&Engine::shipped(map), seed, [with, with]);
         let after = counts();

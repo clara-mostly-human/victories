@@ -948,6 +948,76 @@ fn the_search_can_shoot_along_any_line_and_throw_frost_beside_the_other_fighter(
     assert_eq!(on_it, beside);
 }
 
+/// `PvConfig::lanes`: at a fighter out of sight the root also has shots at where it can be after its own turn. Each of them hits, in the engine
+/// itself, a fighter that stands where one of its turns takes it; in sight, with the gun empty and without the switch there are none.
+#[test]
+fn the_search_can_shoot_into_the_lanes_of_a_fighter_out_of_sight() {
+    use victris_engine::observe::can_see;
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::AttackIn;
+    let net = random_net(37);
+    for map in ["columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let shot = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+        let shoots = |t: &RawTurn| matches!(t.attack, AttackIn::Named { attack, .. } if attack as usize == shot);
+        let open: Vec<[i32; 2]> = (0..e.map.h).flat_map(|y| (0..e.map.w).map(move |x| [x, y])).filter(|p| !e.map.is_wall(*p)).collect();
+        let (mut dark, mut light, mut added, mut no_line, mut far) = (0, 0, 0, 0, 0);
+        for k in 0..160usize {
+            let (a, b) = (open[k * 37 % open.len()], open[(k * 101 + 13) % open.len()]);
+            if a == b {
+                continue;
+            }
+            let mut s = e.new_match(k as i64);
+            (s.fighters[0].pos, s.fighters[1].pos) = (a, b);
+            if k % 4 == 3 {
+                s.fighters[1].cd_attack[shot] = 5;
+            }
+            let run = |lanes: bool| {
+                let mut search = Search::new(&e, &net, PvConfig { lead_at: 100, corner: [3; 2], lanes, ..Default::default() });
+                search.iterate(&s, 300);
+                search.root()
+            };
+            let (with, without) = (run(true), run(false));
+            let seen = can_see(&e.rules, &e.map, a, b);
+            if seen { light += 1 } else { dark += 1 }
+            for x in 0..2 {
+                assert_eq!(with[x].iter().map(|a| a.1).sum::<u32>(), 300);
+                let mut list = Vec::new();
+                victris_engine::pvnet::turns_full(&e, &s, x, &[None; 3], 3, &mut list);
+                if seen || s.fighters[x].cd_attack[shot] > 0 {
+                    assert_eq!(with[x].len(), without[x].len(), "{map}: more turns in sight or with an empty gun");
+                    continue;
+                }
+                let mut theirs = Vec::new();
+                victris_engine::pvnet::turns_full(&e, &s, 1 - x, &[None; 3], 0, &mut theirs);
+                theirs.retain(|t| t.attack == AttackIn::None);
+                for (i, (t, _, _)) in with[x].iter().enumerate() {
+                    assert!(with[x][..i].iter().all(|b| b.0 != *t), "{map}: a turn is in the list twice");
+                    if !shoots(t) || list.contains(t) {
+                        continue;
+                    }
+                    added += 1;
+                    no_line += list.iter().all(|u| !shoots(u) || u.mv != t.mv || u.dash != t.dash) as u32;
+                    far += (victris_engine::geom::chebyshev(a, b) > e.rules.sight_radius) as u32;
+                    let hits = theirs.iter().any(|u| {
+                        let (mut pair, mut n, mut to) = ([*t; 2], s, s);
+                        (pair[x], pair[1 - x]) = (RawTurn::IDLE, *u);
+                        e.step(&mut to, &pair);
+                        n.fighters[1 - x].pos = to.fighters[1 - x].pos;
+                        (pair[x], pair[1 - x]) = (*t, RawTurn::IDLE);
+                        e.step(&mut n, &pair);
+                        (0..20).for_each(|_| if n.result.is_none() && n.fighters[1 - x].hp == s.fighters[1 - x].hp { e.step(&mut n, &[RawTurn::IDLE; 2]); });
+                        n.fighters[1 - x].hp < s.fighters[1 - x].hp
+                    });
+                    assert!(hits, "{map}: {t:?} from {:?} at {:?} hits none of its turns", s.fighters[x].pos, s.fighters[1 - x].pos);
+                }
+            }
+        }
+        println!("{map}: {dark} pairs out of sight, {light} in sight; {added} shots into lanes, {no_line} after a step with no shot in the list, {far} further off than sight goes");
+        assert!(dark > 40 && light > 10 && added > 300 && no_line > 50 && far > 50);
+    }
+}
+
 #[test]
 fn a_full_tree_makes_room_and_goes_on_growing() {
     // the tree holds at most `max_nodes` positions; full, it drops the half the fewest lines

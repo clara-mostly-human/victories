@@ -458,6 +458,10 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
 ///
 /// `corner` 2 adds the shot off one wall (`MapData::shot_aim_off_wall`) where no straight ray
 /// reaches the other's tile: the same shot on offer, on more tiles.
+///
+/// `corner` 3 adds the frost burst at a fighter out of sight, one aim for each tile it is thrown
+/// from (`MapData::throw_aim`): at the other's tile when the step brings it into view, else beside
+/// it, where the blast takes it in all the same.
 pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
@@ -516,6 +520,13 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
         };
         e.map.shot_aim(from, o.pos).or_else(|| if corner > 1 { off_wall() } else { None }).filter(|a| !targets.contains(&Some(*a)))
     };
+    let frost_dark = if corner > 2 && !in_sight {
+        e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Area { .. })).map(|(i, _)| i as u8)
+    } else {
+        None
+    };
+    // (not a second copy of a blind aim beside the other)
+    let past_wall = |from: P| e.map.throw_aim(from, o.pos, area_range.min(e.rules.sight_radius)).filter(|a| *a == o.pos || !targets.contains(&Some(*a)));
     let burst_far = if burst.is_none() && f.cd_dash == 0 && d <= 3 + e.rules.dash_distance {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })).map(|(i, _)| i as u8)
     } else {
@@ -542,6 +553,9 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
                     out.push(mv.with_attack(a, *t));
                 }
             }
+        }
+        if let (Some(a), Some(t)) = (frost_dark, from.and_then(|p| past_wall(p))) {
+            out.push(mv.with_attack(a, t));
         }
     };
     with_attacks(RawTurn::IDLE, false, Some(f.pos), out);
