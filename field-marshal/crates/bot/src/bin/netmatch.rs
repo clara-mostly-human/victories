@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
 use victris_engine::events::{visible_events, Event};
+use victris_engine::map::PadKind;
 use victris_engine::observe::{can_see, View};
 use victris_engine::{turn::RawTurn, Engine};
 
@@ -58,6 +59,8 @@ fn play(e: &Engine, seed: i64, books: [&Playbook; 2]) -> (i32, [i32; 2], i32, St
     let (mut prev, mut events): ([Option<RawTurn>; 2], Vec<Event>) = ([None; 2], Vec::new());
     let mut kinds: [BTreeMap<&'static str, Kind>; 2] = Default::default();
     let (mut lost, mut ticks_seen, mut refused) = (0, 0, [0u32; 2]);
+    // by fighter: ticks on its tile now and the longest such stay, pads taken (power, health), hp lost to the zone
+    let (mut stay, mut still, mut took, mut zone) = ([0u32; 2], [0u32; 2], [[0u32; 2]; 2], [0i32; 2]);
     while s.result.is_none() {
         let mut turns = [RawTurn::IDLE; 2];
         for i in 0..2 {
@@ -80,12 +83,24 @@ fn play(e: &Engine, seed: i64, books: [&Playbook; 2]) -> (i32, [i32; 2], i32, St
             prev[i] = Some(d.turn);
         }
         ticks_seen += can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) as u32;
+        let at = [0, 1].map(|i| s.fighters[i].pos);
         e.step_events(&mut s, &turns, &mut events);
-        events.iter().for_each(|v| if let Event::Rejected { fighter, .. } = v { refused[*fighter as usize - 1] += 1 });
+        for v in &events {
+            match v {
+                Event::Rejected { fighter, .. } => refused[*fighter as usize - 1] += 1,
+                Event::Pickup { fighter, kind, .. } => took[(*kind != PadKind::Power) as usize][*fighter as usize - 1] += 1,
+                Event::ZoneDamage { fighter, damage } => zone[*fighter as usize - 1] += damage,
+                _ => {}
+            }
+        }
+        for i in 0..2 {
+            stay[i] = if s.fighters[i].pos == at[i] { stay[i] + 1 } else { 0 };
+            still[i] = still[i].max(stay[i]);
+        }
     }
     let z = victris_engine::pvsearch::outcome(&s).unwrap() as i32;
     let said = [0, 1].map(|i| kinds[i].iter().map(|(n, k)| format!("{}:{}x{:.0}k,{:.0}ms,{:.0}", n.replace(' ', "-"), k.0, k.1 / k.0 as f64 / 1e3, k.2 / k.0 as f64, k.3)).collect::<Vec<_>>().join(" "));
-    let end = format!("ticks {} seen {ticks_seen} mismatch {lost} refused {},{} end {} | first {} | second {}", s.tick, refused[0], refused[1], s.result.unwrap().reason.name(), said[0], said[1]);
+    let end = format!("ticks {} seen {ticks_seen} mismatch {lost} refused {},{} end {} still {},{} power {},{} health {},{} zone {},{} | first {} | second {}", s.tick, refused[0], refused[1], s.result.unwrap().reason.name(), still[0], still[1], took[0][0], took[0][1], took[1][0], took[1][1], zone[0], zone[1], said[0], said[1]);
     (z, [0, 1].map(|i| s.fighters[i].damage_dealt as i32), s.tick, end)
 }
 
