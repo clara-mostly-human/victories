@@ -576,6 +576,10 @@ pub struct Playbook {
     /// for them (1, the default; 0 to 6). About half of them are never used, which costs lines where the GPU is the limit and
     /// saves the lines a wait where the core is.
     pub tree_pv_flow_ahead: u32,
+    /// With `tree_pv_flow`: from so many lines on a position's turns are worth what is known after each of the other fighter's answers, as often as
+    /// that one gives them, and not what their own lines brought (`Flow::weighing`). Lines that want to go where there is no room stop, so a turn whose good
+    /// answers have none looks better than it is. 0, the default: off. 250: on.
+    pub tree_pv_flow_weigh: u32,
     /// The GPU, the Neural Engine and the fast cores are shared with the machine's other bots: the router
     /// (`fleet chip`) says how much each search may use, by what the bots see (`crate::chip`).
     /// The bot begins every move with all it can use, and goes on so when no router answers. Read from
@@ -849,6 +853,7 @@ impl Default for Playbook {
             tree_pv_flow_side: false,
             tree_pv_flow_least: 0.0,
             tree_pv_flow_ahead: 1,
+            tree_pv_flow_weigh: 0,
             chip_router: false,
             tree_iters: 0,
             engine_023: false,
@@ -893,7 +898,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, weigh: self.tree_pv_flow_weigh, sharing }
     }
     /// `tree_pv_wide`: the even share at the root of every learned search this playbook runs
     /// (the search's own default when the switch is off).
@@ -1297,6 +1302,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_ahead").and_then(Value::as_u64) {
             p.tree_pv_flow_ahead = x.min(6) as u32;
+        }
+        if let Some(x) = v.get("tree_pv_flow_weigh").and_then(Value::as_u64) {
+            p.tree_pv_flow_weigh = x.min(1 << 20) as u32;
         }
         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
             p.tree_pv_gpu_guess = x;

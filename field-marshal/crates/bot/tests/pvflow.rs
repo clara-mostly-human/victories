@@ -42,7 +42,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     STORES.store(2, Relaxed);
 
     // off, as it is unless the playbook says otherwise
-    assert!(!Playbook::default().tree_pv_flow);
+    assert!(!Playbook::default().tree_pv_flow && Playbook::default().tree_pv_flow_weigh == 0);
     let g = play(&Engine::shipped("columns-21"), 11, [&without, &without]);
     assert_eq!((g.mismatches, counts()), (0, [0; 5]), "the setting is off");
     pv_forget();
@@ -53,7 +53,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
         let before = counts();
         // (on one map with all ways to a position sharing it, and every attack there is at a fighter out of sight)
-        let joined = Playbook { tree_pv_flow_join: 1, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_frost: true, tree_pv_unseen_lead: true, ..with.clone() };
+        let joined = Playbook { tree_pv_flow_weigh: 50, tree_pv_flow_join: 1, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_frost: true, tree_pv_unseen_lead: true, ..with.clone() };
         assert_eq!((joined.corner_for(0, map), with.corner_for(0, map)), ([3; 2], [0; 2]));
         let with = if map == "pillars-21" { &joined } else { &with };
         let g = play(&Engine::shipped(map), seed, [with, with]);

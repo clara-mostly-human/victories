@@ -147,6 +147,8 @@ struct Flow {
     std::vector<GAsk> asks;                     // wanted, not handed over yet
     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
     FlowTold told;
+    uint weigh;                                 // from so many lines on a position is weighed (`flow_weigh`), 0: none is
+    std::vector<uint> weighed;                  // and how many it has when that is done the next time
     bool apart;                                 // one half of a search (`FlowAbroad`)
     // This half takes a pair that a line of its picks and nobody has, while less than `core` of its picks since the last recall are its own, and
     // while the other half can't have had more than `little` lines there.
@@ -321,6 +323,7 @@ PART static uint flow_new(Flow& f, uint from, uint pair) {
     d.parent = from;
     d.pair = pair;
     if (!f.links.empty()) f.links[id] = 0;
+    if (!f.weighed.empty()) f.weighed[id] = 0;
     if (f.H.join != 0) f.levels[id] = from != NONE ? f.levels[from] + 1 : 0;
     if (from != NONE) {
         FlowKid* k = flow_kid(f, from, pair, true);
@@ -393,6 +396,68 @@ PART static inline void flow_count(Flow& f, FlowLine& l, float v, uint waited) {
         d.weave -= waited;
         if (hears && d.same != 0) v = (d.w + d.v) / (float)(d.n + 1);
     }
+}
+// What the turns of position `node` are worth is worked out anew from what is known after each of the other fighter's answers, as often as that one gives them now.
+// A turn's own lines say something else. They are those that found room: where an answer leads to a position that waits for the network, or down a row of forced
+// turns, the lines that wanted to go there stopped, and the turn's result comes from its other answers. One whose good answers are missing looks far better than it is.
+// And its first lines count as much as its last ones, though they were worth what was known then.
+// (An answer that nothing is known about: the turn is worth less by what that answer is better than the other fighter's others.)
+#define WEIGH_MOST 256
+PART static void flow_weigh(Flow& f, uint node) {
+    GNode& d = f.nodes[node];
+    uint len[2] = {std::min(d.len & 0xffff, d.hi[0]), std::min(d.len >> 16, d.hi[1])};
+    if (len[0] > WEIGH_MOST || len[1] > WEIGH_MOST || d.n == 0) return;
+    GAct* l[2] = {f.acts + d.acts[0], f.acts + d.acts[1]};
+    float had[2][WEIGH_MOST], sum[2][WEIGH_MOST], all[2][WEIGH_MOST], n = (float)d.n, mean = d.w / n;
+    // (answers that are given one time in a hundred count)
+    uint often[2][WEIGH_MOST], many[2] = {0, 0};
+    for (uint x = 0; x < 2; x++)
+        for (uint i = 0; i < len[x]; i++) {
+            const GAct& a = l[x][i];
+            had[x][i] = a.n > 0 ? a.w / (float)a.n : 0.0f;
+            sum[x][i] = all[x][i] = 0.0f;
+            if ((float)a.n >= 0.01f * n) often[x][many[x]++] = i;
+        }
+    auto pair = [&](uint i, uint j, bool first, bool second) {
+        const FlowKid* k = flow_next(f, node, i << 16 | j);
+        float v = 0.0f;
+        bool known = false;
+        if (k != NULL) {
+            const GNode& t = f.nodes[k->id - 1];
+            known = t.q != N_AWAY || t.n > 0;
+            v = (t.w + t.v) / (float)(t.n + 1);
+        }
+        if (first) {
+            float m = (float)l[1][j].n;
+            sum[0][i] += m * (known ? v : had[0][i] - (had[1][j] + mean));
+            all[0][i] += m;
+        }
+        if (second) {
+            float m = (float)l[0][i].n;
+            sum[1][j] += m * (known ? -v : had[1][j] - (had[0][i] - mean));
+            all[1][j] += m;
+        }
+    };
+    for (uint q = 0; q < many[1]; q++)
+        for (uint i = 0; i < len[0]; i++)
+            if (l[0][i].n > 0) pair(i, often[1][q], true, (float)l[0][i].n >= 0.01f * n);
+    for (uint p = 0; p < many[0]; p++)
+        for (uint j = 0; j < len[1]; j++)
+            if (l[1][j].n > 0 && (float)l[1][j].n < 0.01f * n) pair(often[0][p], j, false, true);
+    // (a line under way counts as its turns' averages until it ends, which are not the same for both fighters: what that comes to stays, the line takes it back)
+    double open = d.w;
+    for (uint i = 0; i < len[1]; i++) open += l[1][i].w;
+    // (both fighters' turns come to the same worth of the position, but for what is not known: the middle of the two)
+    double w[2] = {0.0, 0.0};
+    for (uint x = 0; x < 2; x++)
+        for (uint i = 0; i < len[x]; i++) {
+            if (l[x][i].n > 0 && all[x][i] > 0.0f) l[x][i].w = std::max(-1.0f, std::min(1.0f, sum[x][i] / all[x][i])) * (float)l[x][i].n;
+            w[x] += l[x][i].w;
+        }
+    double off = 0.5 * (w[0] + w[1]) / n;
+    for (uint x = 0; x < 2; x++)
+        for (uint i = 0; i < len[x]; i++) l[x][i].w -= (float)((x == 0 ? off : off - open / n) * l[x][i].n);
+    d.w = (float)(0.5 * (w[0] - w[1]));
 }
 static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) {
     l.node = node;
@@ -478,6 +543,11 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     }
     uint n = d.n;
     if (node != f.root && d.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(n - d.weave))) return L_FULL;
+    // (a position that is shared with the other half of the search has more lines than this one knows of)
+    if (f.weigh != 0 && n >= f.weigh && n >= f.weighed[node] && !(f.apart && (d.same & 3) == D_SHARED)) {
+        flow_weigh(f, node);
+        f.weighed[node] = n + n / 4;
+    }
     GAct *a = f.acts + l.acts[0], *b = f.acts + l.acts[1];
     float c_root = f.H.c * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;
     uint i, j;

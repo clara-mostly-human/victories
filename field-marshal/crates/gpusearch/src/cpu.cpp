@@ -78,9 +78,16 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->goal = ~0u;
     f->part = PART_LEN(how->max_acts);
     f->left = f->least = 0.0f;
+    f->weigh = 0;
     return f;
 }
 void gs_flow_close(Flow* f) { delete f; }
+// positions with `from` lines and more are weighed from now on (`flow_weigh`); 0: none
+void gs_flow_weigh(Flow* f, unsigned from) {
+    if (from != 0 && f->weigh == 0) f->weighed.assign(f->H.max_nodes, 0);
+    f->weigh = from;
+}
+void gs_flow_weigh_now(Flow* f, unsigned node) { flow_weigh(*f, node); }
 // a new tree: the first position is in `pos[0]`, its answer is the first thing asked for
 void gs_flow_plant(Flow* f) {
     f->H.join = f->joins;
@@ -233,6 +240,8 @@ void gs_flow_root(Flow* f, unsigned id) { flow_root(*f, id); }
 int gs_flow_keep(Flow* f, int x, unsigned turn, unsigned most, double seconds, unsigned* ends) {
     int r = flow_keep(*f, x, turn, most, seconds);
     if (r != KEEP_DONE) return r;
+    // (every position has another number now)
+    std::fill(f->weighed.begin(), f->weighed.end(), 0);
     for (uint p = 0; p < PARTS; p++) ends[p] = f->tops[p];
     return KEEP_DONE;
 }

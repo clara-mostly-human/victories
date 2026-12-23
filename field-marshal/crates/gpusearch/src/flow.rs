@@ -141,6 +141,8 @@ extern "C" {
     fn gs_flow_join(f: *mut c_void, join: u32);
     fn gs_flow_kids(f: *mut c_void, kids: u32);
     fn gs_flow_together(f: *mut c_void, many: u32, heavy: u32);
+    fn gs_flow_weigh(f: *mut c_void, from: u32);
+    fn gs_flow_weigh_now(f: *mut c_void, node: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
     fn gs_flow_at(f: *const c_void) -> u32;
@@ -489,6 +491,15 @@ impl<C: Chip> Flow<C> {
     /// opened without.)
     pub fn joining(&mut self, join: u32) {
         unsafe { gs_flow_join(self.f, if self.chip.names() && !self.chip.early() { join } else { 0 }) };
+    }
+    /// From so many lines on a position's turns are worth what is known after each of the other fighter's answers, as often as those are given, and not what their
+    /// own lines brought: the lines that found no room are missing there (`flow_weigh`). 0, as it begins: none are.
+    pub fn weighing(&mut self, from: u32) {
+        unsafe { gs_flow_weigh(self.f, from) };
+    }
+    /// Position `node` is weighed now, however many lines it has.
+    pub fn weigh_now(&mut self, node: u32) {
+        unsafe { gs_flow_weigh_now(self.f, node) };
     }
     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
     pub fn ahead_of(&mut self, kids: u32) {

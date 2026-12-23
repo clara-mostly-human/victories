@@ -63,6 +63,7 @@ fn main() {
             let chip = if nine > 0 { open_beside(parts, &how, size, std::env::var("PLAY_MODELS").expect("PLAY_MODELS").as_ref(), &NEVER) } else { open(parts, &how, size, false, &NEVER) };
             let mut f = Flow::new(chip.expect("the GPU"), &how);
             f.chip.look_up(how.known > 0);
+            f.weighing(set(w, 'W', 0));
             let d = JointHow::default();
             let d = JointHow { out: if nine > 0 { nine } else { d.out }, ..d };
             let how = JointHow { slices: set(w, 'z', d.slices), grain: set(w, 'r', (d.grain * 100.0) as u32) as f64 / 100.0, core: set(w, 'q', (d.core * 100.0) as u32) as f64 / 100.0, step: set(w, 'x', (d.step * 100.0).round() as u32) as f64 / 100.0, pays: match set(w, 'u', (d.pays * 100.0) as u32) { 9999 => f64::INFINITY, v => v as f64 / 100.0 }, ends: set(w, 'l', (d.ends / 1e5) as u32) as f64 * 1e5, keeps: set(w, 'y', 1) != 0, patient: set(w, 'N', d.patient), guess: set(w, 'G', d.guess), ..d };
@@ -75,6 +76,7 @@ fn main() {
             f.ahead_of(set(w, 'k', 1));
             f.under_way(how.most);
             f.together(set(w, 't', 1), set(w, 'h', 128));
+            f.weighing(set(w, 'W', 0));
             f.chip.look_up(how.known > 0);
             let out = w.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("batches out");
             Side::Flow(Box::new(f), out)

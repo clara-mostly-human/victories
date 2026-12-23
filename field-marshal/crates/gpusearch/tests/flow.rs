@@ -248,6 +248,59 @@ fn the_ways_to_a_position_share_it() {
         }
     });
 }
+// `Flow::weighing`: a turn is worth what is known after each of the other fighter's answers, as often as those are given. Where that is worked out once for each
+// line and all of them come one after another, a turn's own lines say nearly the same; with many lines under way it is another search, whose counts still add up.
+#[test]
+fn a_turn_is_worth_what_is_known_after_its_answers() {
+    let (mut most, mut checked) = (0.0f32, 0);
+    for (map, seed) in [("columns-21", 3), ("pillars-21", 4), ("arena-21", 5)] {
+        let (e, net, cfg) = (Engine::shipped(map), net(map), PvConfig { lead_at: 256, ..PvConfig::default() });
+        let how = FlowHow { most: 256, ..FlowHow::with_room(8_000) };
+        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 128, 3), &how);
+        f.weighing(100);
+        let (mut s, mut rng) = (e.new_match(seed), Rng::new(seed as u64));
+        for t in 0..12 {
+            // (the store is moved together on the way, which gives every position another number)
+            if t == 0 { f.plant(0, &s, &cfg).unwrap(); }
+            f.run(1500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+            let at = f.root_at();
+            f.weigh_now(at as u32);
+            let (counted, n, waiting) = f.told();
+            assert!(counted.bad == 0 && waiting == 0);
+            let (nodes, _, acts, _) = f.chip.tree();
+            adds_up(&nodes[..n], acts, at).unwrap_or_else(|why| panic!("{map} tick {}: {why}", s.tick));
+            let d = &nodes[at];
+            let l = [0, 1].map(|x| &acts[d.acts[x] as usize..][..(d.len >> (16 * x) & 0xffff) as usize]);
+            let known: std::collections::HashMap<u32, f32> = nodes[..n].iter().filter(|c| c.parent == at as u32 && (c.q != 0 || c.n > 0)).map(|c| (c.pair, (c.w + c.v) / (c.n + 1) as f32)).collect();
+            for x in 0..2 {
+                // (all turns of a fighter may be off by the same, so that both fighters' come to one worth of the position)
+                let mut by = [f32::MAX, f32::MIN];
+                for (i, a) in l[x].iter().enumerate().filter(|a| a.1.n > 0) {
+                    let (mut sum, mut all) = (0.0, 0.0);
+                    for (j, b) in l[1 - x].iter().enumerate().filter(|b| b.1.n as f32 >= 0.01 * d.n as f32) {
+                        let Some(v) = known.get(&(if x == 0 { i << 16 | j } else { j << 16 | i } as u32)) else { all = -1.0; break };
+                        (sum, all) = (sum + b.n as f32 * v * [1.0, -1.0][x], all + b.n as f32);
+                    }
+                    if all > 0.0 { let off = a.w / a.n as f32 - sum / all; by = [by[0].min(off), by[1].max(off)]; }
+                }
+                if by[0] > by[1] { continue; }
+                checked += 1;
+                assert!(by[0].abs() < 0.01, "{map} tick {}: off by {by:?}", s.tick);
+                most = most.max(by[1] - by[0]);
+            }
+            let pair = f.root().map(|r| pick(&r.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 0.5, &mut rng));
+            f.ponder(0, &pair[0], 300, None, 2).unwrap();
+            let old = s;
+            e.step(&mut s, &pair);
+            if s.result.is_some() { break; }
+            if f.advance_to(&e, &old, &s, &cfg) { f.aim(&s, &cfg) } else { f.plant(0, &s, &cfg).unwrap() }
+        }
+        assert!(f.moved.0 > 0, "{map}: the store was never moved together");
+    }
+    println!("{checked} mixes checked, off by {most} at most");
+    assert!(checked > 30 && most < 1e-4, "{checked} mixes checked, a turn is off by {most}");
+}
+
 /// Whether this machine does nothing else: GPUSEARCH_ALONE is set (with `--test-threads=1`). One that also builds and plays
 /// matches takes the core away for a tenth of a second and more, so there no single search is held to its time.
 fn alone() -> bool {

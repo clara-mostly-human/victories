@@ -97,6 +97,8 @@ pub struct Ways {
     /// waves' tree has room for `wave_nodes` then.
     pub core: bool,
     pub wave_nodes: u32,
+    /// `Flow::weighing`
+    pub weigh: u32,
     /// how it holds back for the machine's other bots; None: not at all
     pub sharing: Option<Sharing>,
 }
@@ -139,6 +141,7 @@ impl Tree {
             f.under_way(ways.waiting);
             f.together(ways.together, ways.heavy);
             f.joining(ways.join);
+            f.weighing(ways.weigh);
         }
         !self.lost() || any!(self, t => t.recover())
     }
