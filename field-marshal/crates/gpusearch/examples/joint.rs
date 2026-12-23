@@ -6,11 +6,14 @@
 //! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_AS_IF=1100: as if the time passed as on a Mac where the core does so many lines a ms (`Joint::as_if`; `1100,1900`: and so many while no wave goes), JOINT_COSTS=0.19,0.00027: and a wave costs that many ms, and that many for each new line, JOINT_TAKES=0.15,0.0004: a batch of the core's comes back after so many ms, and so many for each position; JOINT_OFF=0.01: with the network's numbers off by up to that much for the core's half. JOINT_LINES=400000: so many lines a move, and a fifth of that between two, whatever time they take. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
 //! runs on the processor, far slower. JOINT_EACH=1: a line for every move. JOINT_SPARE=1 or 2: the search leaves the fast cores to others, as `rank` has it.
+//! JOINT_CORES=5 with JOINT_BESIDE=2: so many threads on the slow cores make the batches for the Neural Engine, and the GPU does the waves alone (`cores`); 5h1:
+//! they get a fast core while nobody else wants it, 5h0: always. Without a GPU the network is on them too.
 
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{PvConfig, Rng};
 use victris_engine::Engine;
+use victris_gpusearch::cores::{self, Cores, Nets};
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, Lead};
 use victris_gpusearch::game::game;
 use victris_gpusearch::joint::{Joint, JointHow};
@@ -70,7 +73,14 @@ fn main() {
     let one = FlowHow { most: waiting, together, known: 512 << 10, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(number(6, 1_200_000)) };
     let leaves: rank::Leaves = std::env::var("JOINT_SPARE").map_or(0, |v| v.parse().unwrap());
     rank::spare_helpers(leaves);
-    let chip = if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
+    let cores = std::env::var("JOINT_CORES").ok().map(|v| {
+        let (threads, leaves) = v.split_once('h').unwrap_or((&v, "2"));
+        (threads.parse::<usize>().expect("a number of threads"), leaves.parse::<rank::Leaves>().expect("0, 1 or 2"))
+    });
+    let chip = if let Some((threads, leaves)) = cores {
+        cores::open(parts.clone(), &one, models.as_ref(), threads, leaves, &NEVER).map(|c| Box::new(c) as Box<dyn Chip + Send>)
+            .or_else(|why| if cfg!(target_os = "macos") { Err(why) } else { Cores::new(parts.clone(), &one, 128, Box::new(Nets::new(parts.iter().map(|p| p.0), 128)), threads, 0).map(|c| Box::new(c) as Box<dyn Chip + Send>) })
+    } else if beside > 1 { flow::open_beside(parts.clone(), &one, 1024, models.as_ref(), &NEVER) } else { flow::open(parts.clone(), &one, 1024, false, &NEVER) };
     let chip: Box<dyn Chip + Send> = chip.unwrap_or_else(|why| {
         println!("on this processor: {why}");
         let mut chip = flow::Slow::new(parts.clone(), &one, 128, 2);

@@ -5,7 +5,8 @@
 //!          `jWIDTH` the core and the waves together (`joint`), with `s`, `c`, `g`, `v`, `f` for its waves, and `z30`: `JointHow::slices` 30, `x5`: `step` 0.05, `r2`: `grain`
 //!          0.02, `q90`: `core` 0.9, `o3`: three waves out, `n512`: boards kept for the core's half, in thousands, `t8`: up to
 //!          eight of its lines go down as one (`FlowHow::together`), `w4096`: so many of them under way at once, `u110`: `JointHow::pays` 1.1 (`u0`: the waves always go, `u9999`: they are never called), `l15`: `ends` 1.5 million, `e4`: the
-//!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS);
+//!          Neural Engine runs the network for the core's half, four batches out (its models are in the folder PLAY_MODELS), and `T5` beside it: five threads on
+//!          other cores make those batches, so that the GPU has the waves alone (`cores`; `H2`: slow cores only, `H1`: a fast one that nobody else wants);
 //!          `D0`: not `JointHow::direct`, `M0`: not `weighs`, `W250`: `Flow::weighing` from 250 lines on in the core's half;
 //!          else a way of `speed`, such as 2t8h128w2048n512, and `W250` there too. `@450` behind either: so many ms a move for that one; `@250000l`: so many
 //!          new lines a move, however long they take.
@@ -32,7 +33,7 @@ fn main() {
     use victris_gpusearch::joint::{Joint, JointHow};
     use victris_gpusearch::ocean::Ocean;
     use victris_gpusearch::wave::{Sea, WaveHow, Waves};
-    use victris_gpusearch::Tables;
+    use victris_gpusearch::{cores, rank, Tables};
 
     enum Side<'a> {
         Waves(Box<Waves<Ocean>>),
@@ -62,7 +63,10 @@ fn main() {
             let how = FlowHow { most: set(w, 'w', 2048), together: set(w, 't', 1), known: set(w, 'n', 512) * 1024, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(rooms[1]) };
             let (parts, nine) = (vec![(&net, Tables::new(&e, true).unwrap())], set(w, 'e', 0) as usize);
             let size = how.most.clamp(2048, 4096) as usize / 2;
-            let chip = if nine > 0 { open_beside(parts, &how, size, std::env::var("PLAY_MODELS").expect("PLAY_MODELS").as_ref(), &NEVER) } else { open(parts, &how, size, false, &NEVER) };
+            let models = std::env::var("PLAY_MODELS").unwrap_or_default();
+            let chip = if nine > 0 && set(w, 'T', 0) > 0 {
+                cores::open(parts, &how, models.as_ref(), set(w, 'T', 0) as usize, set(w, 'H', 0) as rank::Leaves, &NEVER).map(|c| Box::new(c) as Box<dyn Chip + Send>)
+            } else if nine > 0 { open_beside(parts, &how, size, models.as_ref(), &NEVER) } else { open(parts, &how, size, false, &NEVER) };
             let mut f = Flow::new(chip.expect("the GPU"), &how);
             f.chip.look_up(how.known > 0);
             f.weighing(set(w, 'W', 0));
