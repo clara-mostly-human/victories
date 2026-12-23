@@ -765,6 +765,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "victris-exact"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "victris-engine",
+]
+
+[[package]]
 name = "victris-fleet"
 version = "0.1.0"
 dependencies = [

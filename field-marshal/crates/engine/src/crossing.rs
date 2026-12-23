@@ -36,6 +36,32 @@ const NONE: u16 = u16::MAX;
 
 type Cell = [[(u16, u16); GOS]; GOS];
 
+/// What a turn is worth to the rows when both play for it, and the row's likeliest move.
+fn game(rows: usize, cols: usize, worth: &dyn Fn(usize, usize) -> f32) -> (f32, usize) {
+    let (p, q) = crate::reach::play(rows, cols, worth, 100);
+    let of = |r: usize| (0..cols).map(|c| q[c] * worth(r, c)).sum::<f32>();
+    ((0..rows).filter(|r| p[*r] > 0.0).map(|r| p[r] * of(r)).sum(), (0..rows).max_by(|x, y| p[*x].total_cmp(&p[*y])).unwrap_or(0))
+}
+
+/// How much of a move's odds is left by what it leaves to the seeker, looked up.
+pub struct Steer(Vec<f32>);
+
+impl Steer {
+    const A_HP: f32 = 64.0;
+
+    pub fn new(by: f32) -> Steer {
+        Steer((0..64 * Steer::A_HP as usize).map(|k| (-by * k as f32 / Steer::A_HP).exp()).collect())
+    }
+    pub fn of(&self, hp: f32) -> f32 {
+        self.0[((hp * Steer::A_HP + 0.5) as usize).min(self.0.len() - 1)]
+    }
+    /// The mean of what the moves leave, from the odds of each by habit and what it leaves.
+    pub fn mean(&self, moves: impl Iterator<Item = (f32, f32)>) -> f32 {
+        let (sum, all) = moves.fold((0.0, 0.0), |s, (p, hp)| (s.0 + p * self.of(hp) * hp, s.1 + p * self.of(hp)));
+        if all > 0.0 { sum / all } else { 0.0 }
+    }
+}
+
 /// What stays the same for a map.
 pub struct Crossing<'a> {
     pub facts: &'a Facts,
@@ -44,8 +70,15 @@ pub struct Crossing<'a> {
     /// the weights of `habits::Part::Map`, and what they make of every move with no pad near its time (`habits::sums`)
     habits: Vec<f32>,
     plain: Vec<f32>,
+    /// how strongly the other steers clear: a move is by its odds times exp(- this * hp it leaves to the seeker), with 0 it is
+    /// habit alone (`bin/evade` measures it on real games)
+    pub steer: f32,
+    /// the ticks gone through with the real waits at most (`REAL`)
+    pub real: usize,
     /// with every weapon ready: nobody has the power-up, the seeker has, the other, both
     pub still: Vec<Still>,
+    /// the same with the other playing its best to get away in place of moving by habit, both mixing their moves
+    pub sure: Vec<Still>,
     /// by pair of tiles in the pack: where it is on the map, the seeker's tile first, mirror images too
     images: Vec<Vec<(u16, u16)>>,
     /// by both tiles, the pair in the pack (`u32::MAX`: none)
@@ -119,7 +152,7 @@ impl<'a> Crossing<'a> {
         let nr = |x: Mirror| m.mirrors.iter().position(|y| *y == x).unwrap();
         let home = m.tiles.iter().map(|t| m.home_of(*t)).map(|(h, x)| (m.homes.binary_search(&h).unwrap(), nr(x))).collect();
         let plain = habits::sums(facts, e, &calm(e), 0, &habits);
-        Crossing { facts, m, pack, habits, plain, still: Vec::new(), images, pairs, near, to, can, next, mirrored, home }
+        Crossing { facts, m, pack, habits, plain, steer: 0.0, real: REAL, still: Vec::new(), sure: Vec::new(), images, pairs, near, to, can, next, mirrored, home }
     }
 
     fn goes(&self, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -205,19 +238,27 @@ impl<'a> Crossing<'a> {
         let (n, w) = (self.m.tiles.len(), self.m.n_waits());
         let row = n * w * w;
         // first the other's move, by where the seeker stands and waits after its own
+        let steer = Steer::new(self.steer);
         let after: Vec<Vec<f32>> = parallel(n, |a| {
             let (from, mut out) = (&then[a * row..][..row], vec![0.0f32; row]);
+            let clear: Vec<f32> = from.iter().map(|x| steer.of(*x)).collect();
+            let mut all = vec![0.0f32; n];
             for wa in 0..w {
                 for wb in 0..w {
                     let out = &mut out[(wa * w + wb) * n..][..n];
                     let can = self.can[wb];
+                    all.fill(0.0);
                     for go in (0..GOS).filter(|g| *g == 0 || can >> (kind(*g) - 1) & 1 != 0) {
-                        let src = &from[(wa * w + self.next[wb][kind(go)]) * n..][..n];
+                        let at = (wa * w + self.next[wb][kind(go)]) * n;
+                        let (src, clear) = (&from[at..][..n], &clear[at..][..n]);
                         let (p, to) = (odds.of(a, can, go), &self.to[go]);
                         for b in 0..n {
-                            out[b] += p[b] * src[to[b] as usize];
+                            let p = p[b] * clear[to[b] as usize];
+                            out[b] += p * src[to[b] as usize];
+                            all[b] += p;
                         }
                     }
+                    out.iter_mut().zip(&all).filter(|x| *x.1 > 0.0).for_each(|(out, all)| *out /= all);
                 }
             }
             out
@@ -242,10 +283,10 @@ impl<'a> Crossing<'a> {
                         (hp[b], best[b]) = (0.0, 0);
                         for (go, wa2) in &goes {
                             let seen = self.seen(a, b, *go);
-                            let x: f32 = self.goes(b, wb).map(|(gb, wb2)| {
+                            let x = steer.mean(self.goes(b, wb).map(|(gb, wb2)| {
                                 let (a2, b2) = cell[*go][gb];
-                                odds.of(seen, self.can[wb], gb)[b] * then[((a2 as usize * w + wa2) * w + wb2) * n + b2 as usize]
-                            }).sum();
+                                (odds.of(seen, self.can[wb], gb)[b], then[((a2 as usize * w + wa2) * w + wb2) * n + b2 as usize])
+                            }));
                             if x > hp[b] {
                                 (hp[b], best[b]) = (x, *go as u8);
                             }
@@ -284,12 +325,22 @@ impl<'a> Crossing<'a> {
 
     /// Reads what `still_bytes` wrote for the same map.
     pub fn read_still(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.still = self.read(bytes)?;
+        Ok(())
+    }
+
+    /// The same for `sure` (worked out by the GPU program).
+    pub fn read_sure(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.sure = self.read(bytes)?;
+        Ok(())
+    }
+
+    fn read(&self, bytes: &[u8]) -> Result<Vec<Still>, String> {
         let n = self.m.homes.len() * self.m.tiles.len() * self.m.n_waits() * self.m.n_waits();
         if bytes.len() != 4 * 3 * n {
             return Err(format!("{} bytes for {n} positions", bytes.len()));
         }
-        self.still = bytes.chunks(3 * n).map(|b| Still { hp: b[..2 * n].chunks(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect(), go: b[2 * n..].to_vec() }).collect();
-        Ok(())
+        Ok(bytes.chunks(3 * n).map(|b| Still { hp: b[..2 * n].chunks(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect(), go: b[2 * n..].to_vec() }).collect())
     }
 }
 
@@ -322,6 +373,8 @@ pub struct Look {
     go: Vec<Vec<u8>>,
     still: usize,
     pads: Vec<Target>,
+    /// the other plays its best to get away (`Crossing::sure`)
+    sure: bool,
 }
 
 /// A pad as a target.
@@ -443,25 +496,26 @@ impl Crossing<'_> {
     }
 
     /// Goes through the ticks to come with fighter `x` of `s` looking for setups and for the pads it can have in time. None: one of the two waits for something the map does not know (it is stunned or slowed).
-    pub fn look(&self, e: &Engine, s: &State, x: usize) -> Option<Look> {
+    /// `sure`: with the other playing its best to get away, else moving by its habits.
+    pub fn look(&self, e: &Engine, s: &State, x: usize, sure: bool) -> Option<Look> {
         let kinds = weapons(e);
         let with: [(Waits, i32); 2] = [x, 1 - x].map(|i| waits(s, i, &kinds));
-        let deep = with.iter().flat_map(|w| &w.0[3..6]).fold(1, |a, b| a.max(*b as usize)).min(REAL);
+        let deep = with.iter().flat_map(|w| &w.0[3..6]).fold(1, |a, b| a.max(*b as usize)).min(self.real);
         // (a power-up that ends on the way is laid on as such, one that lasts longer counts as there for good)
         let lasts = with.map(|w| w.1 > deep as i32);
-        let deep = with.iter().zip(lasts).filter(|w| !w.1).fold(deep, |a, w| a.max(w.0 .1 as usize)).min(REAL);
+        let deep = with.iter().zip(lasts).filter(|w| !w.1).fold(deep, |a, w| a.max(w.0 .1 as usize)).min(self.real);
         let pads = self.pads(e, s, x);
         let deep = pads.iter().fold(deep, |a, p| a.max(p.first));
         let still = lasts[0] as usize + 2 * lasts[1] as usize;
         let at = |i: usize| Some((self.m.place(self.m.tile_at(s.fighters[i].pos)), self.m.waits.iter().position(|w| *w == wait_of(s, i))?));
         let ((a, wa), (b, wb)) = (at(x)?, at(1 - x)?);
         let places = [self.ahead(a, wa, deep), self.ahead(b, wb, deep)];
-        let odds = self.chances(e, s, 1 - x, &places[0], &places[1]);
+        let odds = if sure { Vec::new() } else { self.chances(e, s, 1 - x, &places[0], &places[1]) };
         let hot = self.pack.hot(&with[0], &with[1], deep);
         let mut from = vec![0u32; self.images.len() + 1];
         hot.iter().for_each(|h| from[h.pair as usize + 1] += 1);
         (0..self.images.len()).for_each(|k| from[k + 1] += from[k]);
-        let mut l = Look { seeker: x, places, with, odds, hp: Vec::new(), go: Vec::new(), still, pads };
+        let mut l = Look { seeker: x, places, with, odds, hp: Vec::new(), go: Vec::new(), still, pads, sure };
         let (mut hp, mut go) = self.end(&l, deep);
         self.lay_places(&l, deep, &hot, &from, &mut hp, &mut go);
         l.hp.push(hp);
@@ -515,7 +569,7 @@ impl Crossing<'_> {
             let worth = if d.kind == PadKind::Power { POWER } else { HEAL * heals.min(e.rules.max_hp - s.fighters[x].hp) as f32 };
             Target { tile: self.m.place(self.m.tile_at(d.pos)) as u16, clock, first: clock.max(self.facts.turns_to(at, d.pos)), worth }
         });
-        all.filter(|p| p.first <= REAL && p.worth > 0.0).collect()
+        all.filter(|p| p.first <= self.real && p.worth > 0.0).collect()
     }
 
     /// What the pairs of places at the last tick gone through are worth from there on.
@@ -525,7 +579,7 @@ impl Crossing<'_> {
         let mut go = Vec::with_capacity(hp.capacity());
         for (a, wa) in &ours.list {
             for (b, wb) in &theirs.list {
-                let (x, g) = self.later(l.still, *a as usize, *wa as usize, *b as usize, *wb as usize);
+                let (x, g) = self.later(l, *a as usize, *wa as usize, *b as usize, *wb as usize);
                 hp.push(x);
                 go.push(g);
             }
@@ -534,11 +588,11 @@ impl Crossing<'_> {
     }
 
     /// `Still` for any of the seeker's tiles.
-    fn later(&self, still: usize, a: usize, wa: usize, b: usize, wb: usize) -> (f32, u8) {
+    fn later(&self, l: &Look, a: usize, wa: usize, b: usize, wb: usize) -> (f32, u8) {
         let (n, w) = (self.m.tiles.len(), self.m.n_waits());
         let (home, mirror) = self.home[a];
         let k = ((home * w + wa) * w + wb) * n + self.mirrored[mirror][b] as usize;
-        let s = &self.still[still];
+        let s = &(if l.sure { &self.sure } else { &self.still })[l.still];
         let go = s.go[k];
         (s.hp[k] as f32 / PER_HP, if go >= PAD { go } else { self.m.flip_go(go as usize, self.m.mirrors[mirror]) as u8 })
     }
@@ -577,8 +631,72 @@ impl Crossing<'_> {
         }
     }
 
+    /// As `step` with the other playing its best to get away: what a turn is worth when each moves without knowing the
+    /// other's move.
+    fn step_sure(&self, l: &Look, t: usize, then: &[f32]) -> (Vec<f32>, Vec<u8>) {
+        let w = self.m.n_waits();
+        let [ours, theirs, ours2, theirs2] = [&l.places[0][t], &l.places[1][t], &l.places[0][t + 1], &l.places[1][t + 1]];
+        let (wide, wide2) = (theirs.list.len(), theirs2.list.len());
+        let theirs_to: Vec<Vec<(usize, usize)>> = theirs.list.iter().map(|(b, wb)| self.goes(*b as usize, *wb as usize).map(|(g, wb2)| (g, theirs2.at[self.to[g][*b as usize] as usize * w + wb2] as usize)).collect()).collect();
+        // the most and the least a move of the other's leaves, by where the seeker is then
+        let ends: Vec<Vec<(f32, f32)>> = parallel(ours2.list.len(), |i| {
+            let from = &then[i * wide2..][..wide2];
+            theirs_to.iter().map(|to| to.iter().filter(|x| x.1 < wide2).fold((0.0f32, f32::MAX), |s, x| (s.0.max(from[x.1]), s.1.min(from[x.1])))).collect()
+        });
+        let rows: Vec<(Vec<f32>, Vec<u8>)> = parallel(ours.list.len(), |i| {
+            let (a, wa) = (ours.list[i].0 as usize, ours.list[i].1 as usize);
+            let (mut hp, mut best) = (vec![0.0f32; wide], vec![0u8; wide]);
+            let goes: Vec<(usize, usize, usize)> = self.goes(a, wa).map(|(g, wa2)| (g, wa2, ours2.at[self.to[g][a] as usize * w + wa2] as usize)).collect();
+            for (j, (b, wb)) in theirs.list.iter().enumerate().filter(|x| x.1 .0 as usize != a) {
+                let (b, wb) = (*b as usize, *wb as usize);
+                let cell = self.bumps(a, wa, wb).find(|x| x.0 == b).map(|x| x.1);
+                let (hi, lo) = goes.iter().map(|g| ends[g.2][j]).fold((0.0f32, 0.0f32), |s, x| (s.0.max(x.0), s.1.max(x.1)));
+                if cell.is_none() && (hi <= 0.0 || hi <= lo) {
+                    (hp[j], best[j]) = (FADE * hi, goes.iter().find(|g| ends[g.2][j].1 >= hi).map_or(0, |g| g.0 as u8));
+                    continue;
+                }
+                let worth = |r: usize, c: usize| {
+                    let ((ga, wa2, i2), (gb, j2)) = (goes[r], theirs_to[j][c]);
+                    match cell {
+                        Some(cell) => {
+                            let (a2, b2) = cell[ga][gb];
+                            then[ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + self.next[wb][kind(gb)]] as usize]
+                        }
+                        None => then[i2 * wide2 + j2],
+                    }
+                };
+                let (x, go) = game(goes.len(), theirs_to[j].len(), &worth);
+                (hp[j], best[j]) = (FADE * x, goes[go].0 as u8);
+            }
+            (hp, best)
+        });
+        let mut out = (Vec::with_capacity(ours.list.len() * wide), Vec::with_capacity(ours.list.len() * wide));
+        rows.into_iter().for_each(|(hp, go)| {
+            out.0.extend(hp);
+            out.1.extend(go);
+        });
+        out
+    }
+
+    /// The turn on the board as a game of the seeker's moves (rows) against the other's, each without knowing the other's:
+    /// for each move of the seeker's what it brings against the other's best mix, and for each of the other's what it leaves
+    /// against the seeker's. `Look::sure` only.
+    pub fn both(&self, l: &Look) -> [[f32; GOS]; 2] {
+        let ((a, wa), (b, wb)) = (l.places[0][0].list[0], l.places[1][0].list[0]);
+        let goes: [Vec<usize>; 2] = [(a, wa), (b, wb)].map(|(t, w)| self.goes(t as usize, w as usize).map(|x| x.0).collect());
+        let cell: Vec<Vec<f32>> = goes[0].iter().map(|x| goes[1].iter().map(|y| self.after(l, *x, *y)).collect()).collect();
+        let (p, q) = crate::reach::play(goes[0].len(), goes[1].len(), &|r, c| cell[r][c], 2000);
+        let mut out = [[0.0; GOS]; 2];
+        goes[0].iter().enumerate().for_each(|(r, g)| out[0][*g] = cell[r].iter().zip(&q).map(|(x, q)| x * q).sum());
+        goes[1].iter().enumerate().for_each(|(c, g)| out[1][*g] = cell.iter().zip(&p).map(|(x, p)| x[c] * p).sum());
+        out
+    }
+
     /// One tick back, from what the pairs of places at tick `t` + 1 are worth to those at `t`.
     fn step(&self, l: &Look, t: usize, then: &[f32]) -> (Vec<f32>, Vec<u8>) {
+        if l.sure {
+            return self.step_sure(l, t, then);
+        }
         let (n, w) = (self.m.tiles.len(), self.m.n_waits());
         let [ours, theirs, ours2, theirs2] = [&l.places[0][t], &l.places[1][t], &l.places[0][t + 1], &l.places[1][t + 1]];
         let (wide, wide2) = (theirs.list.len(), theirs2.list.len());
@@ -590,19 +708,28 @@ impl Crossing<'_> {
             let to = goes.map(|g| (g, run.iter().map(|x| theirs2.at[self.to[g][x.0 as usize] as usize * w + self.next[wb][kind(g)]]).collect())).collect();
             runs.push((first, first + run.len(), to));
         }
-        let mut after = vec![0.0f32; ours2.list.len() * wide];
+        let steer = Steer::new(self.steer);
+        let clear: Vec<f32> = then.iter().map(|x| steer.of(*x)).collect();
+        let (mut after, mut all) = (vec![0.0f32; ours2.list.len() * wide], vec![0.0f32; wide]);
         for (i, (a, _)) in ours2.list.iter().enumerate() {
             let (from, out, odds) = (&then[i * wide2..][..wide2], &mut after[i * wide..][..wide], &l.odds[*a as usize]);
+            let clear = &clear[i * wide2..][..wide2];
+            all.fill(0.0);
             for (first, end, goes) in &runs {
-                let (run, out) = (&theirs.list[*first..*end], &mut out[*first..*end]);
+                let (run, out, all) = (&theirs.list[*first..*end], &mut out[*first..*end], &mut all[*first..*end]);
                 let can = self.can[run[0].1 as usize];
                 for (g, to) in goes {
                     let p = &odds[(can * GOS + g) * n..][..n];
-                    for ((out, x), to) in out.iter_mut().zip(run).zip(to) {
-                        *out += p[x.0 as usize] * from.get(*to as usize).copied().unwrap_or(0.0);
+                    for (((out, all), x), to) in out.iter_mut().zip(all.iter_mut()).zip(run).zip(to) {
+                        if let Some(from) = from.get(*to as usize) {
+                            let p = p[x.0 as usize] * clear[*to as usize];
+                            *out += p * from;
+                            *all += p;
+                        }
                     }
                 }
             }
+            out.iter_mut().zip(&all).filter(|x| *x.1 > 0.0).for_each(|(out, all)| *out /= all);
         }
         let (mut hp, mut best) = (vec![0.0f32; ours.list.len() * wide], vec![0u8; ours.list.len() * wide]);
         for (i, (a, wa)) in ours.list.iter().enumerate() {
@@ -627,10 +754,10 @@ impl Crossing<'_> {
                     (*hp, *best) = (0.0, 0);
                     for (go, wa2) in &goes {
                         let odds = &l.odds[self.seen(a, b, *go)];
-                        let x: f32 = self.goes(b, wb).map(|(gb, wb2)| {
+                        let x = steer.mean(self.goes(b, wb).map(|(gb, wb2)| {
                             let (a2, b2) = cell[*go][gb];
-                            odds[(self.can[wb] * GOS + gb) * n + b] * then[ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + wb2] as usize]
-                        }).sum();
+                            (odds[(self.can[wb] * GOS + gb) * n + b], then[ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + wb2] as usize])
+                        }));
                         if x > *hp {
                             (*hp, *best) = (x, *go as u8);
                         }
@@ -652,6 +779,17 @@ impl Crossing<'_> {
         let (a2, b2) = self.meet(a, b, ours, theirs);
         let k = l.places[0][1].at[a2 * w + wa2] as usize * l.places[1][1].list.len() + l.places[1][1].at[b2 * w + wb2] as usize;
         FADE * l.hp[0][k]
+    }
+
+    /// The seeker's best first move by what it expects to get into, over the other's moves by their odds, and what that is.
+    pub fn first(&self, l: &Look) -> (usize, f32) {
+        let ((a, wa), (b, wb)) = (l.places[0][0].list[0], l.places[1][0].list[0]);
+        let (a, b, n, can) = (a as usize, b as usize, self.m.tiles.len(), self.can[wb as usize]);
+        let worth = |go: usize| {
+            let seen = self.seen(a, b, go);
+            self.goes(b, wb as usize).into_iter().map(|(g, _)| if can == 0 { 1.0 } else { l.odds[seen][(can * GOS + g) * n + b] } * self.after(l, go, g)).sum::<f32>()
+        };
+        self.goes(a, wa as usize).into_iter().map(|(go, _)| (go, worth(go))).fold((0, f32::MIN), |x, y| if y.1 > x.1 { y } else { x })
     }
 
     fn meet(&self, a: usize, b: usize, ga: usize, gb: usize) -> (usize, usize) {
@@ -700,7 +838,7 @@ impl Crossing<'_> {
                 let go = if t <= l.deep() {
                     l.go[t - 1][l.places[0][t].at[a * w + wa] as usize * l.places[1][t].list.len() + l.places[1][t].at[b * w + wb] as usize]
                 } else {
-                    self.later(l.still, a, wa, b, wb).1
+                    self.later(l, a, wa, b, wb).1
                 };
                 if go < PAD {
                     spread(t, &mut next, (a, wa, b, wb), go as usize, p);
