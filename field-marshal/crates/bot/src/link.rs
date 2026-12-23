@@ -23,6 +23,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -234,6 +236,34 @@ fn far_side(address: String, tx: Sender<Event>) {
     }
 }
 
+/// Small frames there and back all the time while a match is on, over a connection of their own.
+/// Between our frames (one there and one back in half a second) a Mac's Wi-Fi dozes off, and
+/// the next one waits for it: measured 2026-12-23 between two Macs, 150 turns each, every tenth
+/// round trip over 96 ms and the worst 197 without this, 30 and 49 with it.
+fn keep_awake(address: String, on: Arc<AtomicBool>) {
+    loop {
+        let Some(s) = address.to_socket_addrs().ok().and_then(|mut a| a.next()).and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()) else {
+            std::thread::sleep(Duration::from_secs(15));
+            continue;
+        };
+        let _ = s.set_nodelay(true);
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        if let Ok(mut back) = s.try_clone() {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut back, &mut std::io::sink());
+            });
+        }
+        let mut w = &s;
+        let mut ok = w.write_all(b"{\"link\":\"echo\"}\n").is_ok();
+        while ok {
+            std::thread::sleep(if on.load(Ordering::Relaxed) { Duration::from_millis(15) } else { Duration::from_millis(500) });
+            ok = w.write_all(b"{\"tick\":0}\n").is_ok();
+        }
+        let _ = s.shutdown(Shutdown::Both);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn kind(v: &Value) -> &str {
     v.get("type").and_then(Value::as_str).unwrap_or("")
 }
@@ -268,6 +298,9 @@ pub fn run(link: &Link, bot: &str, mut near: Command, log_dir: Option<PathBuf>) 
     });
     let address = link.address.clone();
     std::thread::spawn(move || far_side(address, tx));
+    let playing = Arc::new(AtomicBool::new(false));
+    let (address, on) = (link.address.clone(), playing.clone());
+    std::thread::spawn(move || keep_awake(address, on));
 
     let mut log = log_dir.and_then(|d| {
         let _ = std::fs::create_dir_all(&d);
@@ -408,6 +441,7 @@ pub fn run(link: &Link, bot: &str, mut near: Command, log_dir: Option<PathBuf>) 
             }
             Some(Event::Far(..)) => {}
         }
+        playing.store(hello.is_some(), Ordering::Relaxed);
         if let Some(line) = d.gateway {
             if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
                 break 0;
