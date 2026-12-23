@@ -7,7 +7,8 @@
 //! turn in which a wall push would land whatever the other does with its feet), and the names to OUT.names.
 //! Columns: `COLUMNS`. `value` is the network's, -1 to 1, `gain` and `ogain` what the best setup that is on wins
 //! us and them, `caught` what the move played costs in wall pushes to come (`StayOut::price`) and `cleared`
-//! what the cheapest move would have; all 0 without the two files. A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
+//! what the cheapest move would have; `gave` is what the move played gives up in setups (`searcher::setup_costs`)
+//! and `spread` the most a move does; all 0 without the two files. A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -18,7 +19,7 @@ use victris_engine::movemap::{wait_of, MoveMap, GOS};
 use victris_engine::observe::can_see;
 use victris_engine::pvnet::PvNet;
 use victris_engine::replay::parse_replay;
-use victris_engine::searcher::{Pushes, Spot};
+use victris_engine::searcher::{setup_costs, Pushes, Spot};
 use victris_engine::setupbook::Book;
 use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::stayout::{go_of, StayOut};
@@ -26,8 +27,8 @@ use victris_engine::turn::AttackIn;
 use victris_engine::Engine;
 
 const COLUMNS: &str = "game seat tick me them hp ohp step dash gun push frost ostep odash ogun opush ofrost power opower dist out oout \
-shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared";
-const WIDTH: usize = 47;
+shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared gave spread";
+const WIDTH: usize = 49;
 
 fn main() {
     assert_eq!(COLUMNS.split_whitespace().count(), WIDTH);
@@ -112,6 +113,7 @@ fn main() {
                         }
                         let v0 = net.as_ref().map_or(0.0, |n| *value.get_or_insert_with(|| n.eval(e, s).v0)) * if x == 0 { 1.0 } else { -1.0 };
                         let gain = |i: usize| book.as_ref().and_then(|b| b.on(s, i)).map_or(0.0, |t| t.gain);
+                        let costs = book.as_ref().map_or([0.0; GOS], |b| setup_costs(e, b, s, x));
                         let price = stay.map_or([0.0; GOS], |o| o.price(s, x));
                         let may = stay.and_then(|o| o.may(s, x)).unwrap_or(0);
                         let cheapest = (0..GOS).filter(|g| may >> g & 1 != 0).map(|g| price[g]).fold(f32::MAX, f32::min);
@@ -134,6 +136,7 @@ fn main() {
                             result.map_or(0.0, |w| if w as usize == x + 1 { 1.0 } else { -1.0 }), (n - k) as f32,
                             1.0, by_step as u8 as f32, by_dash as u8 as f32, slams[k][o] as u8 as f32, turn(o).0, turn(o).1,
                             v0, gain(x), gain(o), price[turn(x).0 as usize], if may == 0 { 0.0 } else { cheapest },
+                            costs[turn(x).0 as usize], costs.iter().copied().fold(0.0, f32::max),
                         ];
                         if on {
                             a.extend(row);
