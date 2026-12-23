@@ -17,22 +17,15 @@ pub mod corenet;
 pub mod cores;
 pub mod flow;
 pub mod game;
-pub mod joint;
 pub mod many;
 pub mod notes;
 pub mod rank;
 #[cfg(gpusearch)]
 pub mod gpu;
-#[cfg(gpusearch)]
-pub mod ocean;
-#[cfg(gpusearch)]
-pub mod gather;
 pub mod tree;
 pub mod share;
 pub mod turns;
 pub mod tops;
-pub mod twin;
-pub mod wave;
 
 pub const SHOTS: usize = 8;
 pub const AREAS: usize = 2;
@@ -388,17 +381,6 @@ pub mod cpu {
     pub fn sizes_agree() -> bool {
         let z = [std::mem::size_of::<GPos>(), std::mem::size_of::<GF>(), std::mem::size_of::<GShot>(), std::mem::size_of::<GArea>(), std::mem::size_of::<GRules>(), std::mem::size_of::<GAims>()];
         sizes(0..6).eq(z)
-    }
-    /// Where the search for a child begins in the table (`key_of` in `tree.h`).
-    pub(crate) fn key_of(node: u32, pair: u32) -> u32 {
-        let mix = |mut h: u32| {
-            h ^= h >> 16;
-            h = h.wrapping_mul(0x7feb_352d);
-            h ^= h >> 15;
-            h = h.wrapping_mul(0x846c_a68b);
-            h ^ h >> 16
-        };
-        mix(node.wrapping_mul(0x9e37_79b9) ^ mix(pair))
     }
     /// The sizes of the structs as C++ has them.
     pub(crate) fn sizes(which: std::ops::Range<i32>) -> impl Iterator<Item = usize> {

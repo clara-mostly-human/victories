@@ -1,6 +1,6 @@
 //! The search's batches without the graphics chip: threads on the processor's slow cores play the turns, write the network's inputs
 //! down and make the lists of turns, and the Neural Engine runs the network between (`Judge`). The graphics chip and the fast cores
-//! have nothing to do with it, so they are there for others: for the other bots, or for the waves of the same search (`joint`).
+//! have nothing to do with it, so they are there for others: for the other bots.
 //!
 //! A batch goes through three steps, the first and the last in pieces of `PIECE` positions that any thread takes: the boards, the network,
 //! the lists. Its values are there after the second (`Chip::early`). The thread that has done a batch's last board sees to the network
@@ -9,8 +9,6 @@
 use crate::corenet::{half, whole};
 use crate::flow::{buckets, part_len, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, PATIENT, SLOTS};
 use crate::tree::{GAct, GNode};
-#[cfg(gpusearch)]
-use crate::wave::PLACE_VIEWS;
 use crate::{rank, GAims, GPos, RawTables, Tables, OUT};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
@@ -18,6 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use victris_engine::pvnet::{Inputs, Pass, PvNet, IN};
+
+/// Boards that a model of the Neural Engine takes at a time.
+pub const PLACE_VIEWS: usize = 512;
 
 /// Runs the network for the boards of a place, half floats in and out.
 pub trait Judge: Send + Sync {

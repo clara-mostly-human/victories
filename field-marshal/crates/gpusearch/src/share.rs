@@ -7,8 +7,8 @@
 //! shares itself out evenly.
 //!
 //! Before each hand-over a search takes `SHARE.now()`, asks its `Purse` whether a wave may go, keeps `Part::out` waves out at
-//! most and fills them with `Part::lines` lines (`Waves::go`). (How exactly the parts come out in a queue is tested with the router:
-//! `chip.rs` and `tests/chipwaves.rs` of the bot.)
+//! most and fills them with `Part::lines` lines. How exactly the parts come out in a queue is tested with the router:
+//! `chip.rs` of the bot.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

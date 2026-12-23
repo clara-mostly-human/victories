@@ -77,7 +77,7 @@ struct FlowLine {
     uint start;           // where it began, with `Flow::direct`
     FlowStep step[80];
 };
-// The search may be one half of a larger one (`joint.rs`): some positions near the root are shared with the other half, and count its
+// The search may be one half of a larger one: some positions near the root are shared with the other half, and count its
 // lines too. From those on this half only takes the pairs of turns that are its own. A line that picks another one is for the other half
 // to do: it ends there, and keeps its visits until the two halves put their counts together (`flow_recall`), so that the next ones pick
 // as if it was under way.
@@ -104,8 +104,7 @@ struct FlowName {
 struct FlowWay {
     uint from, at, lines;
 };
-// The other half's tree (`wave.h`), where the core goes on after a pair that it was given: only what comes after a pair of its own is looked at, and the
-// waves write nothing there.
+// The other half's tree, where the core goes on after a pair that it was given: only what comes after a pair of its own is looked at.
 struct FlowThere {
     const WNode* nodes;
     const GPos* pos;
@@ -113,7 +112,7 @@ struct FlowThere {
     const WKid* kids;
     uint round, mask;
 };
-// One of the positions where this half's lines begin while it is given its own pieces of the tree (`joint.rs`): how many are to begin there until the halves tell
+// One of the positions where this half's lines begin while it is given its own pieces of the tree: how many are to begin there until the halves tell
 // each other something again, how many did, and those that stopped since the last answers came. `START_STOPS` of them, and none begins there before the next ones.
 // `len` pairs of turns lead there from the root, from `Flow::before` `way` on: the lines count at the positions before it as if they had picked them.
 struct FlowStart { uint at, want, way, len, got, stops; };
@@ -376,7 +375,7 @@ PART static uint flow_wake(Flow& f, uint from, uint pair, uint id) {
     f.told.asked++;
     return now;
 }
-// The place in the other half's tree that `pair` leads to from its position `node`, + 1; 0: nothing yet. (The waves may be adding others next to it.)
+// The place in the other half's tree that `pair` leads to from its position `node`, + 1; 0: nothing yet.
 static inline uint there_kid(const FlowThere& t, uint node, uint pair) {
     uint own = node | t.round << NODE_BITS_;
     for (uint h = key_of(node, pair) & t.mask;; h = (h + 1) & t.mask)
@@ -849,59 +848,6 @@ PART static void flow_unstop(Flow& f) {
     f.tired = 0;
     for (FlowStart& s : f.starts) s.stops = 0;
 }
-// the lines that were for the other half take their visits back. Until the next time they count for about `most` at most
-static void flow_recall(Flow& f, uint most) {
-    for (FlowAbroad& l : f.abroad) {
-        flow_as(f, l.step, 0.0f, 0.0f, (float)l.many);
-        f.nodes[l.step.at].n -= l.many;
-        f.acts[l.step.x].n -= l.many;
-        f.acts[l.step.y].n -= l.many;
-    }
-    f.abroad.clear();
-    f.owned = f.lent = 0;
-    f.most_lent = most;
-    for (uint k = 0; k < f.shared.size(); k++) {
-        // (not all of them have been begun, and one may be given back)
-        if (f.shared[k] == NONE || f.nodes[f.shared[k]].same != (D_SHARED | k << 2)) continue;
-        GNode& d = f.nodes[f.shared[k]];
-        const double* e = f.exact.data() + (size_t)k * EXACT;
-        d.w = (float)e[0];
-        for (uint x = 0; x < 2; x++)
-            for (uint i = 0; i < d.hi[x]; i++) f.acts[d.acts[x] + i].w = (float)e[1 + x * ROOT_ROOM + i];
-    }
-}
-// The positions that are D_LEAVES and still have lines under way after them, one for each such line; no more than `most` are written. Returns how many
-// there are.
-static uint flow_busy(const Flow& f, uint* out, uint most) {
-    std::vector<bool> idle(f.lines.size(), false);
-    for (uint slot : f.room) idle[slot] = true;
-    uint n = 0;
-    for (size_t slot = 0; slot < f.lines.size(); slot++) {
-        if (idle[slot]) continue;
-        // (the first position on its way that is not shared; one that is still going down may stand there)
-        const FlowLine& l = f.lines[slot];
-        uint k = 0;
-        while (k < l.len && (f.nodes[l.step[k].at].same & 3) == D_SHARED) k++;
-        uint at = k < l.len ? l.step[k].at : l.node;
-        if (f.nodes[at].same != D_LEAVES) continue;
-        if (n < most) out[n] = at;
-        n++;
-    }
-    return n;
-}
-// Whether a line that is under way came by position `node`, or stands there.
-static bool flow_passes(const Flow& f, uint node) {
-    std::vector<bool> idle(f.lines.size(), false);
-    for (uint slot : f.room) idle[slot] = true;
-    for (size_t slot = 0; slot < f.lines.size(); slot++) {
-        if (idle[slot]) continue;
-        const FlowLine& l = f.lines[slot];
-        if (l.node == node) return true;
-        for (uint k = 0; k < l.len; k++)
-            if (l.step[k].at == node) return true;
-    }
-    return false;
-}
 // What the other half found at the position that `pair` leads to from `from` counts here too, on top of what is there: `n` lines with results `w`, its lists
 // `a` and `b` of `len` turns with theirs. `link`: its place there + 1, if what comes after it is to follow when it is wanted, else 0. Returns its place, NONE:
 // there is no room, or its answer is out, or it has its turns in another order here; then nothing has changed.
@@ -988,20 +934,6 @@ static bool flow_known(Flow& f, uint from, uint pair, float v, uint result) {
     *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24, (pair & 0xffff) << 24}};
     d.spare = (uint)(k - f.table);
     return true;
-}
-// position `id` is shared as the `k`th from now on, with the results that stand there
-static void flow_share(Flow& f, uint k, uint id) {
-    GNode& d = f.nodes[id];
-    d.same = D_SHARED | k << 2;
-    if (f.shared.size() <= k) {
-        f.shared.resize(k + 1, NONE);
-        f.exact.resize((size_t)(k + 1) * EXACT);
-    }
-    f.shared[k] = id;
-    double* e = f.exact.data() + (size_t)k * EXACT;
-    e[0] = d.w;
-    for (uint x = 0; x < 2; x++)
-        for (uint i = 0; i < (d.len >> (16 * x) & 0xffff); i++) e[1 + x * ROOT_ROOM + i] = f.acts[d.acts[x] + i].w;
 }
 // position `id` is the root from now on: its lists go where they have room to grow
 static void flow_root(Flow& f, uint id) {

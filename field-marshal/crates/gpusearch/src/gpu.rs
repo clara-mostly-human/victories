@@ -2,7 +2,6 @@
 
 use crate::corenet::{half, last_layer, whole};
 use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, HOLLOW, SLOTS};
-use crate::ocean::{gm_nine, gm_nine_at, gm_nine_did, gm_nine_drop, gm_nine_ptr, gm_nine_row, gm_nine_state};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
@@ -23,8 +22,6 @@ extern "C" {
     fn gm_split(g: *mut c_void, c: *const Cmd, n: i32, half: i32, place: i32, q: *mut c_void, map: i32, from: i32, boards: *const u32);
     fn gm_early(g: *mut c_void, last: *const Cmd, each: i32, of: *const i32, many: i32, c: *const Cmd, n: i32, place: i32, q: *mut c_void, map: i32, from: i32, boards: *const u32);
     fn gm_there() -> i32;
-    pub(crate) fn gm_wave(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, place: i32);
-    pub(crate) fn gm_wave_time(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, t: *mut f64) -> i32;
     fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
     pub(crate) fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
@@ -35,6 +32,14 @@ extern "C" {
     pub(crate) fn gm_worked(g: *mut c_void) -> f64;
     pub(crate) fn gm_spent(g: *mut c_void, n: *mut i32) -> f64;
     fn gm_close(g: *mut c_void);
+    // (`nine.m`)
+    fn gm_nine(gs: *const *mut c_void, paths: *const *const c_char, maps: i32, n_in: i32, out: i32, views: i32, places: i32, threads: i32) -> *mut c_void;
+    fn gm_nine_at(q: *mut c_void, place: i32, side: i32) -> u64;
+    fn gm_nine_did(q: *mut c_void, t: *mut f64);
+    fn gm_nine_drop(q: *mut c_void) -> i32;
+    fn gm_nine_ptr(q: *mut c_void, place: i32, side: i32) -> *mut u16;
+    fn gm_nine_row(q: *mut c_void, side: i32) -> i32;
+    fn gm_nine_state(q: *mut c_void, place: i32) -> i32;
 }
 
 /// A kernel over `groups` groups of `threads` threads; it sees `value` in slot 30.
@@ -56,7 +61,7 @@ const STEPS: usize = 6;
 const SPLIT: usize = 4;
 const HALF: usize = 2;
 /// Boards that a model of the Neural Engine takes at a time, and how many of its places a batch may fill.
-const VIEWS: usize = crate::wave::PLACE_VIEWS as usize;
+const VIEWS: usize = crate::cores::PLACE_VIEWS;
 /// How full a run is meant to be: how many boards of a batch the network has to read is only known once the GPU has looked them up.
 const FULL: f64 = 0.92;
 const EACH: usize = 4;
@@ -350,7 +355,7 @@ impl Metal {
         if 2 * self.size > EACH * VIEWS { return Err(format!("batches of {} positions are too large for the Neural Engine's places", self.size)); }
         let paths: Vec<CString> = models.iter().map(|p| CString::new(p.as_str()).unwrap()).collect();
         let (paths, gs): (Vec<_>, Vec<_>) = (paths.iter().map(|p| p.as_ptr()).collect(), self.maps.iter().map(|m| m.g.0).collect());
-        let q = unsafe { gm_nine(gs.as_ptr(), paths.as_ptr(), gs.len() as i32, victris_engine::pvnet::IN as i32, OUT as i32, VIEWS as i32, (EACH * SLOTS) as i32, 2, std::ptr::null()) };
+        let q = unsafe { gm_nine(gs.as_ptr(), paths.as_ptr(), gs.len() as i32, victris_engine::pvnet::IN as i32, OUT as i32, VIEWS as i32, (EACH * SLOTS) as i32, 2) };
         if q.is_null() { return Err("the Neural Engine does not take the networks".into()); }
         for m in &mut self.maps {
             for (slot, n) in m.nine.iter_mut().enumerate() {
