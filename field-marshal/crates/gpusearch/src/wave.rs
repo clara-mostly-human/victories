@@ -449,6 +449,8 @@ impl<C: Sea> Waves<C> {
         // (some never tell: `worked` asked for them)
         while self.paid.len() > self.out + 8 { self.paid.pop_front(); }
     }
+    /// What a wave cost the GPU lately, in seconds; 0: it doesn't tell.
+    pub(crate) fn costs(&self) -> f64 { self.cost }
     /// It pays for work of the GPU's that was not a wave (the other half's, `joint`).
     pub(crate) fn pays(&mut self, seconds: f64) { self.purse.pays(seconds) }
     /// Its part of the chip now, and whether a wave may go.
@@ -648,7 +650,7 @@ impl<C: Sea> Waves<C> {
             return Ok(self.out);
         }
         let (part, may) = self.may();
-        if !may || self.out >= if part.out >= 2 { ahead } else { 1 } { return Ok(self.out); }
+        if !may || self.out >= if part.out >= 2 { ahead } else { ahead.min(1) } { return Ok(self.out); }
         // (the GPU may write there)
         if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 { return Ok(self.out); }
         self.sea.engine(part.ane);

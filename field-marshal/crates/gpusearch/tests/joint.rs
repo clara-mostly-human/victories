@@ -1,6 +1,6 @@
 //! The search in two halves (`joint`) by the clock: this processor works the positions out, and a made-up GPU says when it would have been
 //! done with them. Beside others, what the waves and the core's batches take of the GPU's time together is the part that the router gave
-//! the search (`share`). And where the core's answers come late its counts stay right.
+//! the search (`share`). Waves that bring little leave the GPU to the core's batches. And where the core's answers come late its counts stay right.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -104,7 +104,8 @@ fn both_halves_together_have_the_part_they_are_given() {
     waves.share = share;
     let mut q = Joint::new(Flow::new(Batches(flow::Slow::new(tables(), &how, 32, 0), Way::new(&gpu), None), &how), waves, JointHow::default());
     let mut had = Vec::new();
-    for gpu in [1.0, 0.5, 0.2] {
+    for (gpu, thin) in [(1.0, 0.0), (0.5, 0.0), (0.2, 0.0), (1.0, 1e12)] {
+        (q.how.thin, q.how.pause) = (thin, 1.0);
         // (the largest part has full waves and never waits)
         share.set(if gpu == 1.0 { Part::WHOLE } else { Part { gpu, wave: 0.6, out: 1, ..Part::WHOLE } });
         let (mut on, mut used) = (0.0, [0.0; 2]);
@@ -117,10 +118,11 @@ fn both_halves_together_have_the_part_they_are_given() {
             used = [used[0] + q.waves.sea.1.used - was[0], used[1] + q.flow.chip.1.used - was[1]];
             q.waves.adds_up().unwrap();
         }
-        println!("given {gpu}: the waves had {:.3} of the GPU's time, the core's batches {:.3}", used[0] / on, used[1] / on);
+        println!("given {gpu}, waves thin under {thin} lines a second: the waves had {:.3} of the GPU's time, the core's batches {:.3}", used[0] / on, used[1] / on);
         had.push([used[0] / on, used[1] / on]);
     }
     assert!(had[0][0] + had[0][1] > 0.8, "alone it leaves the GPU waiting: {had:?}");
+    assert!(had[3][0] < 0.55 && had[3][1] > 1.2 * had[0][1], "thin waves don't make room: {had:?}");
     for (had, given) in had[1..].iter().zip([0.5, 0.2]) {
         assert!(had[0] > 0.02 && had[1] > 0.02 && (had[0] + had[1] - given).abs() < 0.05, "given {given}: {had:?}");
     }

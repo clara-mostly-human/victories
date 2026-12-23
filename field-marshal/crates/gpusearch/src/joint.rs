@@ -14,7 +14,7 @@ use crate::flow::{Chip, Flow, Lead, Lost, Not};
 use crate::share::Part;
 use crate::tree::{GAct, NONE};
 use crate::wave::{Sea, WNode, Waves, ACT_STEP};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::state::State;
 use victris_engine::{Engine, RawTurn};
@@ -39,11 +39,15 @@ pub struct JointHow {
     pub given: usize,
     /// it takes a pair by itself where the waves have had no more than this part of all lines
     pub little: f64,
+    /// Where the waves bring fewer than `thin` new lines a second of the GPU's time, that time is worth more to the core's batches: then one goes
+    /// at a time, and the GPU is free of them for `pause` times as long as it took. 0: never
+    pub thin: f64,
+    pub pause: f64,
     /// the core's batches out at once: more of them where the Neural Engine runs their network (`flow::open_beside`), which takes them longer
     pub out: usize,
 }
 impl Default for JointHow {
-    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 0, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01, out: 2 } }
+    fn default() -> JointHow { JointHow { core: 0.9, less: 0.14, slices: 0, think: 0.45, grain: 0.02, calm: 0.8, shared: 24, given: 512, little: 0.01, thin: 0.0, pause: 0.0, out: 2 } }
 }
 
 /// A turn's lines and results at a shared position, by both halves, when they last told each other.
@@ -96,6 +100,8 @@ pub struct Joint<C: Chip, S: Sea> {
     /// waves so far, and their lines that ended at pairs of the core's
     sent: [u32; 2],
     part: f64,
+    /// the new lines of a wave between the last two times that the halves told each other something
+    brings: f64,
     map: usize,
     /// the waves still had some out at the end of the last search: their tree is not whole, and the core's root is what counts
     late: bool,
@@ -125,7 +131,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
         // (nothing is worked out ahead of the core's lines: that would take the waves' time)
         flow.ahead_of(0);
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, map: 0, late: false, batches: 0, pays: false }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), was: 0, seen: 0, can: [0.0; 2], sent: [0; 2], part: how.core, brings: f64::INFINITY, map: 0, late: false, batches: 0, pays: false }
     }
     /// The core's half starts anew at the waves' root, `s`: a position of map `map`. Nothing of the waves may be out.
     pub fn join(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
@@ -347,8 +353,10 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         let now = told.lines - told.lent;
         // (as many of the waves' lines as ended at pairs of the core's would have brought as much elsewhere)
         let (begun, lent) = (((told.waves - self.sent[0]) * self.waves.wide()) as f64, (told.lent - self.sent[1]) as f64);
+        let (new, waves) = (now.wrapping_sub(self.seen) as f64, (told.waves - self.sent[0]) as f64);
         self.sent = [told.waves, told.lent];
-        let b = now.wrapping_sub(self.seen) as f64 / (1.0 - lent / begun.max(1.0)).max(0.1);
+        if waves > 0.0 { self.brings = new / waves; }
+        let b = new / (1.0 - lent / begun.max(1.0)).max(0.1);
         let a = own + self.how.less * self.flow.far() as f64;
         self.seen = now;
         self.can = [self.can[0] * self.how.calm + a, self.can[1] * self.how.calm + b];
@@ -509,12 +517,19 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             Err(_) => return Err(Lost),
         }
         let (mut k, mut next, mut went, mut paid) = (1u32, 0.0, Instant::now(), self.flow.batches);
+        self.brings = f64::INFINITY;
+        // (when the last wave went, and how many had by then)
+        let (mut last, mut gone) = (t0, self.waves.waves);
         loop {
             let now = Instant::now();
             if until.is_some_and(|u| now >= u) || self.waves.visits() - from >= lines { break; }
             let t = now.duration_since(t0).as_secs_f64();
             let hold = t >= next || self.waves.full();
-            let out = self.waves.turn(until, ahead, hold)?;
+            let cost = self.waves.costs();
+            let thin = self.brings < self.how.thin * cost;
+            let rests = thin && now < last + Duration::from_secs_f64(cost * (1.0 + self.how.pause));
+            let out = self.waves.turn(until, if rests { 0 } else if thin { 1 } else { ahead }, hold)?;
+            if self.waves.waves != gone { (last, gone) = (now, self.waves.waves); }
             if hold && out == 0 {
                 if self.waves.full() {
                     self.did.moved += 1;
