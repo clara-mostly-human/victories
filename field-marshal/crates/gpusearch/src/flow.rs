@@ -146,6 +146,7 @@ extern "C" {
     fn gs_flow_to_come(f: *const c_void) -> u32;
     fn gs_flow_coarse(f: *mut c_void, from: f32);
     fn gs_flow_weigh(f: *mut c_void, from: u32);
+    fn gs_flow_weigh_every(f: *mut c_void, lines: u32);
     fn gs_flow_weigh_now(f: *mut c_void, node: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
     fn gs_flow_unstop(f: *mut c_void);
@@ -519,6 +520,10 @@ impl<C: Chip> Flow<C> {
     /// They are rounded by chance from this size on (1,024).
     pub fn rounded_by_chance_from(&mut self, size: f32) {
         unsafe { gs_flow_coarse(self.f, size) };
+    }
+    /// ... again after so many lines more, 256 as it begins, or after a quarter more where that is less.
+    pub fn weighing_every(&mut self, lines: u32) {
+        unsafe { gs_flow_weigh_every(self.f, lines) };
     }
     /// Position `node` is weighed now, however many lines it has.
     pub fn weigh_now(&mut self, node: u32) {

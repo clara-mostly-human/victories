@@ -162,6 +162,7 @@ struct Flow {
     float coarse;                               // sums of results from here on are rounded up or down by chance (`flow_add`)
     uint chance;
     uint weigh;                                 // from so many lines on a position is weighed (`flow_weigh`), 0: none is
+    uint weigh_every;                           // and again after so many more, or a quarter more where that is less
     std::vector<uint> weighed;                  // and how many it has when that is done the next time
     bool apart;                                 // one half of a search (`FlowAbroad`)
     // This half takes a pair that a line of its picks and nobody has, while less than `core` of its picks since the last recall are its own, and
@@ -613,7 +614,7 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     // (a position that is shared with the other half of the search has more lines than this one knows of)
     if (f.weigh != 0 && n >= f.weigh && n >= f.weighed[node] && !(f.apart && (d.same & 3) == D_SHARED)) {
         flow_weigh(f, node);
-        f.weighed[node] = n + n / 4;
+        f.weighed[node] = n + std::min(n / 4, f.weigh_every);
     }
     GAct *a = f.acts + l.acts[0], *b = f.acts + l.acts[1];
     float c_root = f.H.c * sqrtf((float)(n > 0 ? n : 1)), un0 = d.v - f.H.fpu, un1 = -d.v - f.H.fpu;

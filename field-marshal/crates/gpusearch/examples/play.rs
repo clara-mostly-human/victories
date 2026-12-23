@@ -12,6 +12,7 @@
 //! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
 //! PLAY_MOVES=1: a line for every move of a search in waves: STORE game tick, new lines on top of the kept ones, positions in the store
 //! (and with lists) and its room, how often it was moved together in this move and how many ms that took, waves, dropped lines, ms late.
+//! PLAY_TURNS=1: a line TURN for every move, with the first turns of both sides, their lines and what each is worth (below).
 //! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
 //! LOST: the GPU gave no answer in time; the move was thought over again.
 //! A line a game as it ends (GAME, twice its start's number and one more with the seats swapped, A's points, how much more hp A had
@@ -279,6 +280,18 @@ fn main() {
     let say = std::env::var("PLAY_SAY").ok().map(|v| v.parse::<f64>().unwrap());
     let anew = std::env::var_os("PLAY_NEW").is_some();
     let each_move = std::env::var_os("PLAY_MOVES").is_some();
+    // (PLAY_TURNS=1: a line TURN in JSON for every tick at which someone can act: both turns, what each side had for its own and thinks the position is worth for A,
+    // and its first turns by lines for itself and for the other. With the START line before a game it can be played again: `new_match(seed)`, these turns, and idle at every other tick)
+    let turns_told = std::env::var_os("PLAY_TURNS").is_some();
+    let named = |t: &RawTurn| -> String {
+        use victris_engine::turn::{AttackIn, DirIn, ShoutIn, TargetIn};
+        let mut o = Vec::new();
+        match t.mv { DirIn::None => {} DirIn::Dir(d) => o.push(format!("step {d}")), ref x => o.push(format!("step {x:?}")) }
+        match t.dash { DirIn::None => {} DirIn::Dir(d) => o.push(format!("dash {d}")), ref x => o.push(format!("dash {x:?}")) }
+        match t.attack { AttackIn::None => {} AttackIn::Named { attack, target: TargetIn::Tile(p) } => o.push(format!("attack {attack} at {p:?}")), ref x => o.push(format!("{x:?}")) }
+        match t.shout { ShoutIn::None => {} ref x => o.push(format!("shout {x:?}")) }
+        if o.is_empty() { "idle".into() } else { o.join(", ") }
+    };
     let mut got = Vec::new();
     for k in first..first + pairs {
         let mut both = 0.0;
@@ -287,6 +300,7 @@ fn main() {
             let (mut before, mut moves, mut lines, mut late): (Option<State>, u32, [f64; 2], [f64; 2]) = (None, 0, [0.0; 2], [0.0; 2]);
             let mut sums = vec![[0f64; 6]; by.len()];
             let mut store = [(0u64, 0f64, 0u64, 0u64); 2];
+            if turns_told { println!("START {{\"game\":{},\"seed\":{},\"seat_of_A\":{swap}}}", 2 * k + swap, 9000 + k); }
             while s.result.is_none() {
                 let mut pair = [RawTurn::IDLE; 2];
                 if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
@@ -315,6 +329,18 @@ fn main() {
                         }
                         (lines[p], late[p]) = (lines[p] + l as f64, late[p].max(ms));
                         pair[seat] = pick(&root[seat], if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);
+                    }
+                    if turns_told {
+                        let mut line = format!("TURN {{\"game\":{},\"tick\":{},\"hp\":[{},{}]", 2 * k + swap, s.tick, s.fighters[swap].hp, s.fighters[1 - swap].hp);
+                        for p in 0..2 {
+                            let (root, v) = worth(&mut by[p]);
+                            let seat = p ^ swap;
+                            let all = |x: usize| root[x].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
+                            let first = |x: usize, many: usize| { let mut l: Vec<_> = root[x].iter().collect(); l.sort_by_key(|t| std::cmp::Reverse(t.1)); l.iter().take(many).map(|t| format!("[\"{}\",{:.3},{:.4}]", named(&t.0), t.1 as f64 / all(x), t.2)).collect::<Vec<_>>().join(",") };
+                            let mine = root[seat].iter().find(|t| t.0 == pair[seat]).map_or((0.0, 9.0), |t| (t.1 as f64 / all(seat), t.2));
+                            line += &format!(",\"{}\":{{\"turn\":\"{}\",\"part\":{:.3},\"worth\":{:.4},\"for_A\":{:.4},\"new_lines\":{},\"lines\":{},\"own\":[{}],\"other\":[{}]}}", ["A", "B"][p], named(&pair[seat]), mine.0, mine.1, v * [1.0, -1.0][swap], lines_of[p], all(seat), first(seat, 4), first(1 - seat, 3));
+                        }
+                        println!("{line}}}");
                     }
                     // (memory that nothing asked for a second is not at hand any more)
                     for q in by.iter_mut().skip(2) { match q { Side::Waves(w) => w.sea.stay_ready(), Side::Flow(f, _) => f.chip.stay_ready(), Side::Joint(j, _) => { j.waves.sea.stay_ready(); j.flow.chip.stay_ready() } } }
