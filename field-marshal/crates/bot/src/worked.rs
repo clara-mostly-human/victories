@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use victris_engine::geom::P;
 use victris_engine::{Engine, State};
 
-const MAGIC: &[u8; 8] = b"VWORKED2";
+const MAGIC: &[u8; 8] = b"VWORKED3";
 
 /// What a record says.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -59,6 +59,8 @@ pub struct Record {
     /// where a shot of the first fighter, and of the second, would matter (`spot`, in order), each counted from the tile of the
     /// OTHER fighter, whose way they are on. A limit has only those of the one it is for.
     pub tiles: [Vec<u16>; 2],
+    /// (a worth) the second fighter's key, and `Window::gist` of the position (0: it has none): what the store needs of it
+    pub other: (u128, u64),
 }
 
 /// A tile at a tick in 16 bits: `k` ticks on (0: in the next one), at `p` from a fighter's tile in the picture.
@@ -73,7 +75,7 @@ pub fn unspot(v: u16) -> (usize, P) {
 
 impl Record {
     /// Key 16 (as in the store), ticks 1, said 1, number of turns 1 + 1, v 4 (f32), number of tiles 2 + 2; then the turns (4, and
-    /// odds 2, of 65535) and the tiles (2 each). Numbers but the key have the low byte first.
+    /// odds 2, of 65535), the tiles (2 each), and of a worth the other's key 16 and the gist 8. Numbers but the key have the low byte first.
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend(self.key.to_be_bytes());
         out.extend([self.ticks, self.said as u8, self.mix[0].len() as u8, self.mix[1].len() as u8]);
@@ -84,6 +86,10 @@ impl Record {
             out.extend(((p.clamp(0.0, 1.0) * 65535.0).round() as u16).max(1).to_le_bytes());
         }
         self.tiles.iter().flatten().for_each(|t| out.extend(t.to_le_bytes()));
+        if self.said == Said::Worth {
+            out.extend(self.other.0.to_be_bytes());
+            out.extend(self.other.1.to_le_bytes());
+        }
     }
 
     /// The record at the start of `b`, and its length. None: cut off, or not one.
@@ -107,7 +113,9 @@ impl Record {
         for z in 0..2 {
             tiles[z] = take(2 * l[z])?.chunks_exact(2).map(two).collect();
         }
-        Some((Record { key, ticks: h[0], said: *ALL.get(h[1] as usize)?, v, mix, tiles }, at))
+        let said = *ALL.get(h[1] as usize)?;
+        let other = if said == Said::Worth { (u128::from_be_bytes(take(16)?.try_into().ok()?), u64::from_le_bytes(take(8)?.try_into().ok()?)) } else { (0, 0) };
+        Some((Record { key, ticks: h[0], said, v, mix, tiles, other }, at))
     }
 
     /// Records of one name say the same of the same: one of them is enough.
@@ -310,14 +318,16 @@ mod tests {
             v: -12.5,
             mix: [vec![], vec![(0x0ABC_DEF1, 1.0)]],
             tiles: [vec![spot(0, [-20, 20]), spot(6, [3, -1])], vec![]],
+            other: (0, 0),
         };
+        let w = Record { said: Said::Worth, other: (77, 88), ..r.clone() };
         let mut b = head(&Engine::shipped("columns-21"), -5, 1);
-        r.put(&mut b);
+        w.put(&mut b);
         r.put(&mut b);
         let whole = b.len();
-        assert_eq!(read(&b).unwrap().1, vec![r.clone(), r.clone()]);
+        assert_eq!(read(&b).unwrap().1, vec![w.clone(), r]);
         // a file cut off in the middle of a record keeps the ones before
-        assert_eq!(read(&b[..whole - 1]).unwrap().1, vec![r]);
+        assert_eq!(read(&b[..whole - 1]).unwrap().1, vec![w]);
         for k in 0..8 {
             for p in [[-20, 20], [0, 0], [31, -32]] {
                 assert_eq!(unspot(spot(k, p)), (k, p));

@@ -1,14 +1,16 @@
 //! workadd: puts what bots worked out in their games (`marshal::worked`) together in one file.
 //!
-//!   workadd ALL.work [--least TICKS] FILE.work[.gz]...
+//!   workadd ALL.work [--least TICKS] [--store OUT.store] FILE.work[.gz]...
 //!
 //! ALL.work holds each thing said of a position once, by key (`Record::name`), as a file of the same kind. The ticks are part of
 //! the key, so that a deeper answer and a shallower one stand side by side and neither takes the other's place. Of two limits
 //! the lower stays; a limit goes where the worth is known. Two worths that differ are a fault in one of the
 //! solves: both are printed, the first stays, and it ends in exit status 1.
+//! --store OUT.store: the worths with the turns of both, as a store of today's kind with its gists, for `storeadd`.
 //! A file taken once is not read again (ALL.work.took keeps names and sizes); one that has grown is. ALL.work is written beside
 //! itself and moved into place.
 
+use marshal::store::{gists_path, write_gists, Answer, Store, Sure, MOVES, PARTS};
 use marshal::worked::{read, Name, Record, Said};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -34,6 +36,10 @@ fn main() {
         }
         None => 3,
     };
+    let store = args.iter().position(|a| a == "--store").map(|i| {
+        args.remove(i);
+        PathBuf::from(args.remove(i))
+    });
     let to = PathBuf::from(args.remove(0));
     let took_file = PathBuf::from(format!("{}.took", to.display()));
     let mut took: HashSet<String> = std::fs::read_to_string(&took_file).unwrap_or_default().lines().map(str::to_string).collect();
@@ -116,6 +122,21 @@ fn main() {
     let part = PathBuf::from(format!("{}.part", to.display()));
     std::fs::File::create(&part).and_then(|mut f| f.write_all(&out).and_then(|()| f.sync_all())).expect("written");
     std::fs::rename(&part, &to).expect("moved into place");
+    if let Some(p) = store {
+        // the one with a mix it had to be cut down for is left out, as an answer to play it would be wrong
+        let mut both: BTreeMap<u128, Answer> = BTreeMap::new();
+        let mut near: Vec<u64> = Vec::new();
+        for (_, r) in l.iter().filter(|(n, r)| n.1 == Said::Worth && r.mix.iter().all(|m| !m.is_empty() && m.len() <= MOVES * PARTS)) {
+            for (z, k) in [r.key, r.other.0].into_iter().enumerate() {
+                let (worth, moves) = (if z == 0 { r.v } else { -r.v }, r.mix[z].clone());
+                both.insert(k, Answer { depth: r.ticks, worth, moves, cut: false, sure: Sure::Unknown, kill: true });
+            }
+            near.extend((r.other.1 != 0).then_some(r.other.1));
+        }
+        Store::write_all(&p, both.iter().map(|(k, a)| (*k, a))).expect("the store");
+        write_gists(&gists_path(&p), near).expect("its gists");
+        println!("{}: {} answers", p.display(), both.len());
+    }
     let mut names: Vec<&String> = took.iter().collect();
     names.sort();
     std::fs::write(&took_file, names.iter().map(|n| format!("{n}\n")).collect::<String>()).expect("the names of the files taken");

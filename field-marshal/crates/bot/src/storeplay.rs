@@ -14,7 +14,9 @@
 //! neither fighter can hit the other in that time (`Look::act`) every turn is as good as any
 //! other and the stored one is just the first of them: those ticks are the learned search's
 //! ("quiet"). `store_ties` "net" goes one step further: whenever the learned search's own turn
-//! is exactly as good over those ticks as the stored answer, it is played.
+//! is exactly as good over those ticks as the stored answer, it is played. `store_ties` "any" is
+//! the solver by itself: the network has no say with the opponent in sight, quiet or not, and of
+//! turns that are equally good any is played, each as likely as the next.
 //!
 //! With the opponent out of sight there is no position to look up (its tile and timers are part
 //! of the fingerprint): those ticks stay with whatever the playbook does when it sees nobody.
@@ -258,7 +260,7 @@ pub mod solver {
     }
 
     /// `m` as it is kept (`worked`). None: a turn that has no place in a record.
-    fn record(k: &Kit, m: &Met) -> Option<Record> {
+    fn record(k: &Kit, m: &Settled) -> Option<Record> {
         let (w, s) = (k.e.map.w, &m.s);
         let look = k.win.look(s, m.r as u32);
         let keys = [0, 1].map(|f| k.win.key_of(s, f, &look));
@@ -289,7 +291,8 @@ pub mod solver {
         };
         // (a limit never gets lower by the rounding)
         let v = if said != Said::Worth && ((v as f32) as f64) < v { (v as f32).next_up() } else { v as f32 };
-        Some(Record { key, ticks: m.r, said, v, mix, tiles })
+        let other = if said == Said::Worth { (keys[1 - first].0, k.win.gist(s, m.r as u32).unwrap_or(0)) } else { (0, 0) };
+        Some(Record { key, ticks: m.r, said, v, mix, tiles, other })
     }
 
     /// `Live::judge` for one fighter.
@@ -434,6 +437,25 @@ pub mod solver {
                 }
             }
             Some(true)
+        }
+
+        /// One of all the turns for certain worth `need` over `d` ticks, each as likely as the next, and how many were asked
+        /// about to find it; `u`: a number in 0..1 for each place in the list. None: there is none, or not settled in time.
+        pub fn any_of(&mut self, d: u32, need: f64, u: impl Fn(usize) -> f64) -> Option<(RawTurn, usize)> {
+            let mut ours = Vec::with_capacity(256);
+            turns(self.c.e, &self.s, self.c.x, d, &mut ours);
+            if !ours.contains(&RawTurn::IDLE) {
+                ours.push(RawTurn::IDLE);
+            }
+            // (the first in a shuffled list that holds is any of those that hold)
+            let mut by: Vec<(f64, RawTurn)> = ours.into_iter().enumerate().map(|(n, t)| (u(n), t)).collect();
+            by.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (n, (_, t)) in by.iter().enumerate() {
+                if self.holds_turn(*t, d, need)? {
+                    return Some((*t, n + 1));
+                }
+            }
+            None
         }
 
         /// Does fighter `seat`'s turn `t` make sure of the worth over `d` ticks by itself, whatever
@@ -842,10 +864,11 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
     let mut said = None;
     let mut line = serde_json::json!({ "map": e.map.name, "seed": seed, "tick": s.tick, "seat": me + 1, "dist": dist, "key": format!("{top:032x}") });
     if pb.store_miss == "solve" {
-        let mut live = solver::Live::new(e, s, me, pb.store_solve_ms as f64 / 1e3, big, own.is_some());
+        let mut live = solver::Live::new(e, s, me, pb.store_solve_ms as f64 / 1e3, big, own.is_some()).save_to(&crate::worked::Saver::by(e, pb, seed, me));
         let got = live.solve(pb.store_depth).filter(|g| g.depth >= pb.store_least);
         let us = (live.secs() * 1e6) as u64;
-        let quiet = still && got.as_ref().is_some_and(|g| g.worth.abs() < 1e-3);
+        let any = pb.store_ties == "any";
+        let quiet = !any && still && got.as_ref().is_some_and(|g| g.worth.abs() < 1e-3);
         st.solve_us.fetch_add(us, Relaxed);
         st.solve_worst_us.fetch_max(us, Relaxed);
         add(if quiet { &st.quiet } else { &st.solved[got.as_ref().map(|g| g.depth as usize).unwrap_or(0).min(7)] });
@@ -863,6 +886,15 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
             return None;
         }
         if let Some(g) = got {
+            // (a mix is played as it is: no turn of it is as good by itself)
+            if any && g.mix.len() == 1 {
+                live.go_on(pb.store_solve_ms as f64 / 1e3);
+                if let Some((turn, _)) = live.any_of(g.depth, g.worth - 1e-3, |n| draw(seed ^ (n as i64 + 1) << 32, s.tick, me)) {
+                    add(if turn == g.mix[0].0 { &st.same } else { &st.other });
+                    return Some(Said { turn, worth: g.worth, note: "solve-any", depth: g.depth, live: None });
+                }
+                add(&st.unsure);
+            }
             if let Some(turn) = drawn(&g.mix, draw(seed, s.tick, me)) {
                 if g.mix.len() > 1 {
                     add(&st.mixed);
