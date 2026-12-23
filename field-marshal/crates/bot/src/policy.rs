@@ -431,6 +431,9 @@ pub struct Playbook {
     /// With `tree_pv_unseen_lead`: shots at every tile an opponent out of sight can be on after its own turn, past corners and off a wall, however
     /// far off, also where no line reaches the tile it stands on now (`PvConfig::lanes`).
     pub tree_pv_unseen_lanes: bool,
+    /// With `tree_pv_unseen_lanes`: a step's shots at an opponent out of sight are first shared out by their odds to hit over their flight
+    /// (`PvConfig::odds`: 1, or 2 with the opponent getting out of the way of a shot it sees). 0: by where it goes this tick, as before.
+    pub tree_pv_unseen_odds: u32,
     /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an
     /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
     /// forget them: the next guess starts again from where the opponent was last seen.
@@ -779,6 +782,7 @@ impl Default for Playbook {
             tree_pv_unseen_frost: false,
             tree_pv_unseen_lead: false,
             tree_pv_unseen_lanes: false,
+            tree_pv_unseen_odds: 0,
             tree_pv_carry: false,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
@@ -1137,6 +1141,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_unseen_lanes").and_then(Value::as_bool) {
             p.tree_pv_unseen_lanes = x;
+        }
+        if let Some(x) = v.get("tree_pv_unseen_odds").and_then(Value::as_u64) {
+            p.tree_pv_unseen_odds = x as u32;
         }
         if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
             p.tree_pv_unseen_lead = x;
@@ -2521,7 +2528,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
                 let lines = if pb.tree_iters > 0 { pb.tree_iters } else { u32::MAX };
                 let from = flown.filter(|k| k.tick + 1 == s.tick).map(|k| k.root);
-                let found = seat.search(e, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
+                let found = seat.search(e, None, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
                 silent = matches!(found, Err(crate::gpuflow::Nothing::Silent));
                 if let Ok(f) = found {
                     // the tree of the last tick's other search is of no use any more, and the time is up:
@@ -3938,7 +3945,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
-        let config = PvConfig { lead_at, lanes: pb.tree_pv_unseen_lanes, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() };
+        let config = PvConfig { lead_at, lanes: pb.tree_pv_unseen_lanes, odds: pb.tree_pv_unseen_odds as u8, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..PvConfig::default() };
         let mut found = None;
         if let Some(f) = flow.as_mut() {
             // (a guess with next to none of the time left gets 3 ms, as below)
@@ -3946,7 +3953,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
             let left = until.saturating_sub(from).max(3);
             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
             times.push([from, from + left, 0]);
-            match f.search(e, &root, &config, None, if share > 0 { share } else { u32::MAX }, end) {
+            match f.search(e, Some(net), &root, &config, None, if share > 0 { share } else { u32::MAX }, end) {
                 Ok(f) if f.stamp.is_some() => found = Some(f),
                 Err(crate::gpuflow::Nothing::Late) if done > 0 => break,
                 other => {
