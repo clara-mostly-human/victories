@@ -6,6 +6,7 @@ use victris_engine::geom::{add, DIR_VEC};
 use victris_engine::movemap::{Mirror, MoveMap, GOS};
 use victris_engine::setuppack::{query, Pack};
 
+mod seek;
 mod turn;
 use turn::Turns;
 
@@ -86,6 +87,8 @@ pub const HP: f32 = 250.0;
 /// The pairs of waits that allow the same: `back` for them, `mix` if both sides have a choice.
 struct Kind {
     back: u32,
+    /// one seeker, the other by odds (only with `Form::fine`)
+    seek: u32,
     mix: Option<u32>,
     waits: Vec<u32>,
     /// where their part of the list of open positions begins
@@ -187,7 +190,7 @@ impl<'a> MoveGpu<'a> {
         // the pairs of waits by what they allow
         let can = |w: usize| { let n = parts.next[w]; n[1].is_some() as u32 | (n[2].is_some() as u32) << 1 };
         let head = head + &turn::head(&(0..waits).map(can).collect::<Vec<_>>());
-        let src = CString::new(head + file.as_deref().unwrap_or(concat!(include_str!("move.metal"), include_str!("turn.metal")))).unwrap();
+        let src = CString::new(head + file.as_deref().unwrap_or(concat!(include_str!("move.metal"), include_str!("turn.metal"), include_str!("seek.metal")))).unwrap();
         let mut err = [0 as c_char; 4096];
         let p = unsafe { mg_open(src.as_ptr(), err.as_mut_ptr(), err.len()) };
         if p.is_null() {
@@ -211,7 +214,7 @@ impl<'a> MoveGpu<'a> {
             let mix = if ca > 0 && cb > 0 { Some(kernel(&format!("mix_{}_{}", many(ca), many(cb)), [ca, cb])?) } else { None };
             let n = v.len();
             is.push(([ca, cb], n * homes * places));
-            kinds.push(Kind { back: kernel("back", [ca, cb])?, mix, waits: v, from });
+            kinds.push(Kind { back: kernel("back", [ca, cb])?, seek: if form.fine { kernel("seek", [ca, cb])? } else { NONE }, mix, waits: v, from });
             from += if mix.is_some() { (n * homes * places) as u32 } else { 0 };
         }
         let paths = (0..m.tiles.len()).map(|i| std::array::from_fn(|go| {

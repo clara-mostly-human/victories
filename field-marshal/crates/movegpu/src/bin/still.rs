@@ -6,6 +6,10 @@
 //! once more on the cores (all pairs of moves, exact mixes), which also gives the seeker's move.
 //! --by: a table of the same form to lay beside it.
 //!
+//! still MAP PACK OUT --make HABITS [--least 0.001] [--most 200]
+//!
+//! The same table, but against how the other side really moves: the seeker's best move over the other's by its odds.
+//!
 //! still MAP PACK TABLE --odds HABITS
 //!
 //! Checks a table made against how the other side really moves (`crossing --work-out`): every entry worked out again from
@@ -22,14 +26,40 @@ const PER_HP: f32 = 512.0;
 const FADE: f32 = 0.98;
 const START: u8 = 255;
 
-fn by_odds(e: &Engine, m: &MoveMap, pack: &Pack, table: &[u8], habits: &str) {
+fn odds_of(e: &Engine, habits: &str) -> Odds {
     let habits: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(habits).unwrap()).unwrap();
     let weights: Vec<f32> = serde_json::from_value(habits["weights"]["map, after"].clone()).unwrap();
     let facts = victris_engine::movemap::facts::Facts::of(e);
     let mut s = e.new_match(0);
     s.tick = 100;
     s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
-    let odds = Odds::new(facts, e, &s, 0, &weights);
+    Odds::new(facts, e, &s, 0, &weights)
+}
+
+/// The same table worked out on the GPU.
+fn make(e: &Engine, m: &MoveMap, pack: &Pack, out: &str, habits: &str, least: f32, most: usize) {
+    let odds = odds_of(e, habits);
+    let mut g = MoveGpu::open_as(m, false, Form { alone: true, fade: FADE, hp: PER_HP, fine: true }).unwrap();
+    g.setups(pack);
+    g.habits(|seen, can, go, b| odds.of(seen, can, go)[b]);
+    let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
+    let mut bytes: Vec<u8> = Vec::with_capacity(12 * homes * w * w * n);
+    for power in 0..4 {
+        let t = Instant::now();
+        let (ticks, ms) = g.seek(power, least, most).unwrap();
+        let (v, go) = (g.fine(), g.best_goes());
+        let order = || (0..homes).flat_map(|h| (0..w * w).flat_map(move |x| (0..n).map(move |b| (x * homes + h) * n + b)));
+        let from = bytes.len();
+        bytes.extend(order().flat_map(|i| (v[i].round() as u16).to_le_bytes()));
+        bytes.extend(order().map(|i| go[i]));
+        let sum: f64 = v.iter().map(|x| *x as f64).sum();
+        println!("power-ups {power}: {ticks} ticks, {ms:.1} ms on the GPU, {:.1?} in all; {:.3} hp on average, a setup on in {}", t.elapsed(), sum / v.len() as f64 / PER_HP as f64, bytes[from + 2 * v.len()..].iter().filter(|g| **g == START).count());
+    }
+    std::fs::write(out, &bytes).unwrap();
+}
+
+fn by_odds(e: &Engine, m: &MoveMap, pack: &Pack, table: &[u8], habits: &str) {
+    let odds = odds_of(e, habits);
     let (homes, w, n) = (m.homes.len(), m.n_waits(), m.tiles.len());
     // (any tile with every move open tells what a wait allows)
     let open = *m.tiles.iter().find(|t| (0..GOS).all(|g| m.may(**t, 0, g).is_some())).unwrap();
@@ -111,6 +141,9 @@ fn main() {
     }
     let least: f32 = word("--least").map_or(0.001, |x| x.parse().unwrap());
     let most: usize = word("--most").map_or(200, |x| x.parse().unwrap());
+    if let Some(habits) = word("--make") {
+        return make(&e, &m, &pack, &args[2], habits, least, most);
+    }
     let by = word("--by").map(|f| std::fs::read(f).unwrap());
     let mut g = MoveGpu::open_as(&m, false, Form { alone: true, fade: FADE, hp: PER_HP, fine: true }).unwrap();
     g.setups(&pack);
