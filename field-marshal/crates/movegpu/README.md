@@ -67,5 +67,23 @@ It settles within 16 ticks (0.25 s on the GPU for each of the four cases) and go
 the cores. `--by` lays another table of the same form beside it. `still MAP PACK TABLE --odds HABITS` checks a table made by
 how the other side really moves: every entry worked out again on the cores from the table itself.
 
+## The one-pass table: what we get and what they get
+
+Both sides going on by their real habits (`habits` in crates/engine, fitted on recorded games), every weapon and setup taken as
+often and worth as much as it really was in those games. In four steps, for a map MAP with its recorded games in DIR:
+
+```
+habits --map MAP ..                                              # how songbird and how our bots move there
+rates3 MAP PACK AIMS SONGBIRD.json OURS.json DIR RATES --waiting  # what each weapon and each setup really brings, by place
+onepass MAP PACK SONGBIRD.json --own OURS.json --three RATES-mean.f32 --waiting RATES-waiting.f32 --paid RATES.json \
+        --forms habit --here 0.25 --running PREFIX --fine 16 --judge --out PREFIX-nobody.still   # eleven tables: nobody powered, ours, theirs
+onepass .. --share habit --pads PREFIX PREFIX-pads               # power-ups on the board or up to 20 ticks away
+onepass .. --share habit --health --missing 0.5,0.5 --pads PREFIX OUT                     # the health pads, for what each is missing
+```
+
+`--out` and `--pads` work out every entry once more on the cores from the tick after (`once_more_by`) and say how many are off.
+`--judge` holds real moves against each other: is the move the table likes better really followed by more hp? `--dashes TABLE`
+holds its hp against what was really taken, by distance and by how long the other's dash still takes.
+
 Memory: 0.4 GB beside the far part's file for a live search; the search of all positions (`whole`, `settle`) needs its seven
 tables of 44 MB besides.

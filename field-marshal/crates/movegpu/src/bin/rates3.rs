@@ -6,6 +6,10 @@
 //! other half is the check. Also what comes after a setup is started.
 //!
 //! OUT.f32: ours (whoever isn't NAME) then theirs; of each gun, push, frost; [shooter's tile][other's tile][other's wait].
+//! With --frost FILE (the frost setups, a line of JSON a kind) a frost thrown at another whose dash is 7 or more ticks away is
+//! counted by what the solver says it adds there, where the file has the place. With --follow what gun and push take off one
+//! slowed by a frost goes to where that frost was thrown.
+//! With --nets what such a setup brings there more or less than on average is part of OUT-mean.f32.
 //! With --waiting OUT-waiting.f32, in the same order: how often in a tick a setup is on that would not be with every weapon ready.
 //! OUT-used.f32: the same, the share of these ready ticks in which it was used.
 //! OUT-mean.f32: ours then theirs, all three together as they are ready on average. OUT.json: the counts behind them.
@@ -36,6 +40,9 @@ const MAY: usize = 10;
 fn may_class(step: bool, dash: i32) -> usize {
     step as usize + 2 * match dash { 0 => 0, 1..=3 => 1, 4..=6 => 2, 7..=9 => 3, _ => 4 }
 }
+
+/// what the solver says a frost adds
+const ADDS: [f32; 5] = [1.5, 4.0, 7.0, 10.0, 999.0];
 
 fn far(d: i32) -> usize {
     FAR.iter().position(|x| d <= *x).unwrap()
@@ -127,6 +134,33 @@ fn main() {
         v
     }).collect();
 
+    // the frost setups: by both places, whether the other just dashed (else 7 ticks and more), whether it can step: what a frost adds
+    let mut kinds_of: HashMap<(usize, usize, bool, bool), [f32; 2]> = HashMap::new();
+    if let Some(f) = word("--frost") {
+        for x in std::fs::read_to_string(f).unwrap().lines().filter(|x| !x.trim().is_empty()) {
+            let x: serde_json::Value = serde_json::from_str(x).unwrap();
+            let just = match x["their_dash"].as_str().unwrap() { "just used" => true, "7 or more" => false, _ => continue };
+            let tile = |k: &str| m.tile_at([0, 1].map(|z| x[k][z].as_i64().unwrap() as i32));
+            let (a, t, adds, times) = (tile("me"), tile("them"), x["adds"].as_f64().unwrap() as f32, x["real_turns"].as_f64().unwrap() as f32);
+            for by in [(false, false), (true, false), (false, true), (true, true)].map(|(x, y)| victris_engine::movemap::Mirror { x, y }) {
+                let c = kinds_of.entry((m.place(m.image(a, by)), m.place(m.image(t, by)), just, x["them_step"].as_i64().unwrap() == 0 && !just)).or_default();
+                *c = [c[0] + adds * times, c[1] + times];
+            }
+        }
+        println!("{} places with a frost setup", kinds_of.len());
+    }
+    let follow = args.iter().any(|a| a == "--follow");
+    // the class a place is in for a weapon
+    let class_at = |q: usize, k: usize, a: usize, t: usize, x: usize, d: i32| {
+        if k == 2 && m.waits[x].dash >= 7 {
+            let just = m.waits[x].held > 0;
+            if let Some(c) = kinds_of.get(&(a, t, just, can[x] & 1 != 0 && !just)) {
+                return 12 + ADDS.iter().position(|y| c[0] / c[1] < *y).unwrap();
+            }
+        }
+        class(k, aims[(a * n + t) * w + x], best_push[q][(a * n + t) * 4 + can[x]], d)
+    };
+
     let mut files: Vec<_> = std::fs::read_dir(&args[5]).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     files.sort();
     // [half][who: 0 ours, 1 theirs][weapon][what the other may do][class]
@@ -208,7 +242,13 @@ fn main() {
                 }
                 let Some(x) = feet[1 - i] else { return Some(Where::Stunned(who[i], k, far(d))) };
                 let (a, t) = (m.place(at[i]), m.place(at[1 - i]));
-                Some(Where::At(who[i], k, may[x], class(k, aims[(a * n + t) * w + x], best_push[who[i]][(a * n + t) * 4 + can[x]], d), (arms[i].1 > 0) as usize + 2 * (arms[1 - i].1 > 0) as usize))
+                Some(Where::At(who[i], k, may[x], class_at(who[i], k, a, t, x, d), (arms[i].1 > 0) as usize + 2 * (arms[1 - i].1 > 0) as usize))
+            }));
+            // (one slowed by a frost, its feet as the map has no wait for: what gun and push take goes to that frost)
+            let goes = [0, 1].map(|i| [0, 1].map(|k| {
+                let o = &s.fighters[1 - i];
+                let slowed = follow && feet[i].is_some() && feet[1 - i].is_none() && o.state == victris_engine::state::FState::Idle && s.tick > until[i];
+                if slowed { thrown[i].flatten() } else { places[i][k] }
             }));
             let mut on = |x: Option<Where>, f: &dyn Fn(&mut Cell)| match x {
                 Some(Where::At(q, k, c, z, lit)) => {
@@ -230,7 +270,7 @@ fn main() {
                     Event::ProjectileSpawn { owner, projectile, .. } => {
                         let i = *owner as usize - 1;
                         on(places[i][0], &|c| c.used += 1.0);
-                        shots.insert(*projectile, places[i][0]);
+                        shots.insert(*projectile, goes[i][0]);
                     }
                     Event::ProjectileEnd { projectile, reason: "hit", .. } => {
                         if let Some(x) = shots.remove(projectile) {
@@ -244,8 +284,8 @@ fn main() {
                         thrown[i] = Some(places[i][2]);
                     }
                     Event::Hit { attacker, attack, .. } if *attack as usize == kinds[2] => if let Some(x) = thrown[*attacker as usize - 1] { on(x, &|c| c.hp += 14.0) },
-                    Event::Hit { attacker, attack, .. } if *attack as usize == kinds[1] => on(places[*attacker as usize - 1][1], &|c| c.hp += 5.0),
-                    Event::WallSlam { attacker, .. } => on(places[*attacker as usize - 1][1], &|c| c.hp += 15.0),
+                    Event::Hit { attacker, attack, .. } if *attack as usize == kinds[1] => on(goes[*attacker as usize - 1][1], &|c| c.hp += 5.0),
+                    Event::WallSlam { attacker, .. } => on(goes[*attacker as usize - 1][1], &|c| c.hp += 15.0),
                     _ => {}
                 }
                 if let Event::Hit { attacker, attack, damage, .. } = x {
@@ -397,6 +437,13 @@ fn main() {
     }).collect();
     println!("  a setup there is really on in {ready:.3?}");
     let nets = [0, 1].map(|q| { let all = else_on[q].iter().flatten().fold([0.0; 3], |s, c| [0, 1, 2].map(|k| s[k] + c[k])); all[2] / all[1] });
+    // what such a setup brings more or less there than the mean one (`other`) the table is told of: goes to the hp a tick of that place
+    let bring = |q: usize, net: f64| if q == 0 { (ours.0[0] + ours.0[1] * net).min(11.3 + 0.6 * net) } else { theirs.0[0] + theirs.0[1] * net };
+    let more: Vec<Vec<Vec<f64>>> = (0..2).map(|q| (0..6).map(|z| (0..MAY).map(|c| {
+        let x = else_on[q][z][c];
+        let p = extra[q][z][c];
+        if elsewhere && args.iter().any(|a| a == "--nets") { p * (bring(q, (x[2] + HOLD * nets[q]) / (x[1] + HOLD)) - bring(q, nets[q])) / (1.0 - p) } else { 0.0 }
+    }).collect()).collect()).collect();
     let mut paid = paid;
     paid["other"] = json!(if elsewhere { nets } else { [0.0; 2] });
     for q in 0..2 {
@@ -432,7 +479,7 @@ fn main() {
             for t in 0..n {
                 let d = chebyshev(m.tile(m.tiles[a]), m.tile(m.tiles[t]));
                 for x in 0..w {
-                    v.push(if a == t { 0.0 } else { rates[q][k][may[x]][class(k, aims[(a * n + t) * w + x], best_push[q][(a * n + t) * 4 + can[x]], d)][z] as f32 });
+                    v.push(if a == t { 0.0 } else { rates[q][k][may[x]][class_at(q, k, a, t, x, d)][z] as f32 });
                 }
             }
         }
@@ -445,7 +492,8 @@ fn main() {
         (0..3).for_each(|k| used.extend(bytes(&fill(q, k, 2))));
         let three = [0, 1, 2].map(|k| fill(q, k, 1));
         let extra = |i: usize| if i / w / n == i / w % n { 0.0 } else { extra[q][far(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n])))][may[i % w]] as f32 };
-        mean.extend(bytes(&(0..n * n * w).map(|i| three[0][i] + three[1][i] + three[2][i]).collect::<Vec<f32>>()));
+        let more = |i: usize| if i / w / n == i / w % n { 0.0 } else { more[q][far(chebyshev(m.tile(m.tiles[i / w / n]), m.tile(m.tiles[i / w % n])))][may[i % w]] as f32 };
+        mean.extend(bytes(&(0..n * n * w).map(|i| (three[0][i] + three[1][i] + three[2][i] + more(i)).max(0.0)).collect::<Vec<f32>>()));
         chance.extend(bytes(&(0..n * n * w).map(extra).collect::<Vec<f32>>()));
     }
     std::fs::write(format!("{}.f32", args[6]), one).unwrap();
@@ -491,6 +539,7 @@ fn name(k: usize, z: usize) -> String {
         1 if z < 7 => format!("best push under {}", PUSH[z]),
         1 => format!("no push, {}", far(z - 7)),
         _ if z < 6 => format!("aim, {}", far(z)),
-        _ => format!("no aim, {}", far(z - 6)),
+        _ if z < 12 => format!("no aim, {}", far(z - 6)),
+        _ => format!("adds under {}", ADDS.get(z - 12).unwrap_or(&0.0)),
     }
 }
