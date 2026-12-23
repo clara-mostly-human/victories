@@ -848,5 +848,9 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2], 
     }
     s.result = check_end(rules, s, tick);
     s.tick += 1;
+    if let Some(from) = s.fighters.get(s.since.who as usize).map(|f| f.pos) {
+        let other = s.fighters[1 - s.since.who as usize];
+        s.since.look(rules, map, s.tick, from, other.alive.then_some(other.pos));
+    }
     rec.sum
 }

@@ -5,9 +5,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use victris_engine::pvnet::PvNet;
+use victris_engine::pvnet::{PvNet, IN, IN_SOON};
 use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
-use victris_engine::state::State;
+use victris_engine::state::{Since, State};
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::game::game as recorded;
@@ -16,6 +16,14 @@ use victris_gpusearch::{GAims, GPos, Tables};
 
 fn net(map: &str) -> PvNet {
     PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened()
+}
+/// One that has learned from how long ago things were seen, as far as the search can tell: those inputs weigh something.
+fn net_told(map: &str) -> PvNet {
+    let (mut net, mut rng) = (net(map), Rng::new(3));
+    let h1 = net.h1;
+    net.w[IN_SOON * h1..IN * h1].iter_mut().for_each(|w| *w = rng.unit() as f32 * 0.6 - 0.3);
+    assert!(net.reads_since());
+    net
 }
 /// The turns of a root by their code, with their lines.
 fn counts(l: &[(RawTurn, u32, f32)]) -> Vec<(u32, u32)> {
@@ -40,9 +48,9 @@ fn apart(a: &[Vec<(RawTurn, u32, f32)>; 2], b: &[Vec<(RawTurn, u32, f32)>; 2]) -
 /// One game of 10 ticks from tick `from` on, `lines` a tick and a quarter of that while waiting. Returns
 /// for each way of running the flow: the ticks with every count at the root the live search's, the
 /// part of the lines that went elsewhere, on average, the ticks its tree was kept, and how often
-/// its store was moved together.
-fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow]) -> Vec<(u32, f64, u32, u32)> {
-    let (e, net) = (Engine::shipped(map), net(map));
+/// its store was moved together. `since`: the positions are one fighter's knowledge, with how long ago it saw each thing.
+fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since: bool) -> Vec<(u32, f64, u32, u32)> {
+    let (e, net) = (Engine::shipped(map), if since { net_told(map) } else { net(map) });
     let mut rng = Rng::new(seed);
     let mut by: Vec<Flow<Slow>> = ways.iter().map(|how| Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 256, 3), how)).collect();
     let mut told = vec![(0, 0.0, 0, 0); ways.len()];
@@ -56,6 +64,9 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow]) -> Ve
         if s.result.is_some() {
             s = e.new_match(rng.below(100_000) as i64);
         }
+    }
+    if since {
+        s.since = Since { other: s.tick as i16 - 7, ..Since::new((seed % 2) as usize) };
     }
     let mut live = Search::new(&e, &net, cfg);
     let mut last: Option<(State, [RawTurn; 2])> = None;
@@ -100,7 +111,7 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow]) -> Ve
     told
 }
 
-fn as_the_live_search(map: &str, seeds: [u64; 2]) {
+fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
@@ -109,11 +120,11 @@ fn as_the_live_search(map: &str, seeds: [u64; 2]) {
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
         let cfg = PvConfig { lead_at: [256, 100][g], corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], ..PvConfig::default() };
-        for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways)) {
+        for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
         }
     }
-    println!("{map}, 20 ticks: {all:?}");
+    println!("{map}, 20 ticks, told how long ago things were seen {since}: {all:?}");
     // One line at a time is the live search, but where two turns score the same: which of them it takes
     // hangs on the order they stand in. From there on the kept trees differ a little.
     assert!(all[..2].iter().all(|a| a.0 >= 8 && a.1 < 0.03), "{map}: one line at a time is not the live search: {all:?}");
@@ -123,17 +134,22 @@ fn as_the_live_search(map: &str, seeds: [u64; 2]) {
 
 #[test]
 fn whole_games_as_the_live_search_on_arena() {
-    as_the_live_search("arena-21", [100, 101]);
+    as_the_live_search("arena-21", [100, 101], false);
 }
 #[test]
 fn whole_games_as_the_live_search_on_columns() {
-    as_the_live_search("columns-21", [100, 101]);
+    as_the_live_search("columns-21", [100, 101], false);
 }
 #[test]
 fn whole_games_as_the_live_search_on_pillars() {
-    as_the_live_search("pillars-21", [100, 101]);
+    as_the_live_search("pillars-21", [100, 101], false);
 }
 
+#[test]
+fn whole_games_with_how_long_ago_things_were_seen() {
+    as_the_live_search("columns-21", [102, 103], true);
+    as_the_live_search("pillars-21", [102, 103], true);
+}
 #[test]
 fn one_store_serves_several_maps_and_comes_back_after_a_silence() { several_maps(false) }
 #[test]
