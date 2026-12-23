@@ -18,6 +18,9 @@ use std::sync::{Mutex, OnceLock};
 /// shipped maps well before.
 pub const AHEAD: usize = 40;
 
+/// How many ticks ahead the zone is looked at: about as long as a step out of its first ring to the next takes.
+const ZONE_AHEAD: i32 = 24;
+
 /// Moves as bits: 0 standing still, 1 to 8 the steps, 9 to 16 the dashes (`movemap::GOS`).
 pub type Gos = u32;
 
@@ -124,6 +127,22 @@ impl StayOut {
         Some(self.m.choices(&self.after[p], a, b, wa, wb).filter(|c| c.escapes == 0).fold(0, |l, c| l | 1 << c.go))
     }
 
+    /// The sure moves that also leave time to walk along with the zone: at every tick from this one to
+    /// `ZONE_AHEAD` on, no farther out than the zone then reaches and the steps there is time for until
+    /// then. No bits: none does both, or it is not to be said.
+    ///
+    /// Late in a match the zone is so small that nobody in it surely stays out of a push. A fighter held
+    /// to the sure moves alone walks out of it.
+    pub fn keeps(&self, e: &Engine, s: &State, i: usize) -> Gos {
+        let Some((a, b, ..)) = self.at(s, i) else { return 0 };
+        let sure = self.sure(s, i).unwrap_or(0);
+        let reach = (0..ZONE_AHEAD)
+            .map(|k| if k == 0 { s.zone_radius } else { crate::step::zone_radius_at(&e.rules, &e.map, s.tick + k - 1) } + k / e.rules.move_cooldown.max(1))
+            .min()
+            .unwrap();
+        (0..GOS).filter(|g| sure >> g & 1 != 0 && chebyshev(self.m.tile(self.m.after(a, b, *g, 0).0), e.map.center) <= reach).fold(0, |l, g| l | 1 << g)
+    }
+
     /// What each move of fighter `i` in `s` costs in wall pushes to come, in hp, as they came on the
     /// ladder (`CAUGHT`): nothing for a sure one, else the more the more of the other's replies leave
     /// it where the push can be forced.
@@ -221,6 +240,7 @@ impl Labels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RawTurn;
     use crate::movemap::{position, turn_of};
     use crate::pvsearch::{hold_root, Act};
 
@@ -256,6 +276,36 @@ mod tests {
             }
         }
         assert!(some > 100 && none > 0, "{some} {none}");
+    }
+
+    /// A small zone: whoever stands in it is not held to moves that lead out of it.
+    #[test]
+    fn nobody_is_sent_out_of_the_zone() {
+        let e = Engine::shipped("columns-21");
+        let o = StayOut::new(&e).unwrap();
+        let ready = o.m.waits[0];
+        let c = e.map.center;
+        let mut held = 0;
+        for tick in [0, e.rules.zone.start_tick - 6, e.rules.zone.start_tick + 3 * e.rules.zone.interval, 5000] {
+            for (dx, dy) in [(0, 0), (3, 1), (-4, 2), (6, -6), (9, 0)] {
+                let (p, q) = ([c[0] + dx, c[1] + dy], [c[0] - 1, c[1] - 1]);
+                if [p, q].iter().any(|t| e.map.is_wall(*t)) || p == q {
+                    continue;
+                }
+                let mut s = position(&e, [p, q], [ready, ready]);
+                s.tick = tick;
+                s.zone_radius = crate::step::zone_radius_at(&e.rules, &e.map, tick);
+                let keeps = o.keeps(&e, &s, 0);
+                assert_eq!(keeps & !o.sure(&s, 0).unwrap(), 0);
+                held += (keeps != 0) as i32;
+                for go in (0..GOS).filter(|g| keeps >> g & 1 != 0) {
+                    let mut n = s;
+                    e.step(&mut n, &[turn_of(go), RawTurn::IDLE]);
+                    assert!(chebyshev(n.fighters[0].pos, c) <= s.zone_radius, "tick {tick} {p:?} go {go}");
+                }
+            }
+        }
+        assert!(held > 3);
     }
 
     #[test]

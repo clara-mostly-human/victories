@@ -3691,11 +3691,11 @@ fn pv_plan_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvne
 }
 
 /// `stay_out`: the moves each fighter's root is held to (`PvConfig::root_gos`): ours, where some
-/// surely keep us out of a wall push. 0: all.
+/// surely keep us out of a wall push and in the zone (`StayOut::keeps`). 0: all.
 fn held_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [victris_engine::stayout::Gos; 2] {
     let mut gos = [0; 2];
     if pb.stay_out {
-        gos[me] = victris_engine::stayout::StayOut::ready(e).and_then(|o| o.sure(s, me)).unwrap_or(0);
+        gos[me] = victris_engine::stayout::StayOut::ready(e).map_or(0, |o| o.keeps(e, s, me));
     }
     gos
 }
@@ -3704,7 +3704,8 @@ fn held_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [victris_engine:
 fn dear_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [[f32; victris_engine::movemap::GOS]; 2] {
     let mut out = [[0.0; victris_engine::movemap::GOS]; 2];
     if pb.stay_out_price > 0.0 {
-        if let Some(o) = victris_engine::stayout::StayOut::ready(e) {
+        // (where no sure move keeps up with the zone there is nothing to weigh the others against)
+        if let Some(o) = victris_engine::stayout::StayOut::ready(e).filter(|o| o.keeps(e, s, me) != 0) {
             out[me] = o.price(s, me).map(|hp| hp * pb.stay_out_price as f32);
         }
     }
