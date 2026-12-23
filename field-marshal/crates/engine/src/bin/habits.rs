@@ -1,6 +1,7 @@
 //! habits DIR OUT [--of NAME] [--every K] [--games N] [--net FILE]..: fits the odds of `victris_engine::habits` on the
 //! recorded games in DIR and tells on games left out how well they foresee the moves made.
 //!
+//! --map NAME: the map (default columns-21).
 //! --of: only the moves of bots whose name starts so (default: everybody's); with --against those of whoever plays against them.
 //! --list FILE: only these games of DIR (the replay's name first on each line). Every K-th tick of a game with a choice.
 //! --net: a network's own odds beside them. --from OUT: starts from the weights of another run, held to them by --hold.
@@ -20,7 +21,7 @@ fn main() {
     let all = |n: &str| args.windows(2).filter(|a| a[0] == n).map(|a| a[1].clone()).collect::<Vec<_>>();
     let number = |n: &str, or: usize| all(n).first().map_or(or, |v| v.parse().unwrap());
     let (every, most, of) = (number("--every", 7), number("--games", 1500), all("--of").first().cloned().unwrap_or_default());
-    let e = Engine::shipped("columns-21");
+    let e = Engine::shipped(all("--map").first().map_or("columns-21", |x| x.as_str()));
     let facts = Facts::of(&e);
     let nets: Vec<PvNet> = all("--net").iter().map(|p| PvNet::load(Path::new(p)).expect("a network")).collect();
     let mut files: Vec<_> = match all("--list").first() {

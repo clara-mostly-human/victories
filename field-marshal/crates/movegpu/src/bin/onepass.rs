@@ -13,9 +13,11 @@ use victris_engine::setuppack::Pack;
 use victris_engine::stayout::go_of;
 use victris_engine::turn::AttackIn;
 use victris_engine::Engine;
-use victris_movegpu::{asks, Answer, Arms, Form, MoveGpu};
+use victris_movegpu::{asks, Answer, Arms, Form, MoveGpu, Paid};
 
 const PER_HP: f32 = 512.0;
+/// what comes of a setup (--paid FILE: as `rates3` counts it, default as on columns)
+static PAID: std::sync::OnceLock<Paid> = std::sync::OnceLock::new();
 
 fn spread(mut v: Vec<f32>) -> String {
     v.sort_unstable_by(f32::total_cmp);
@@ -83,7 +85,12 @@ fn main() {
     let most: usize = word("--ticks").map_or(200, |x| x.parse().unwrap());
     let least: f32 = word("--least").map_or(0.02, |x| x.parse().unwrap());
     let shot: f32 = word("--shots").map_or(1.0, |x| x.parse().unwrap());
-    let mut g = MoveGpu::open_as(&m, false, Form { fade: 0.98, hp: PER_HP, fine: true, clear: word("--clear").map_or(victris_engine::crossing::CLEAR, |x| x.parse().unwrap()), ..Form::default() }).unwrap();
+    let paid = PAID.get_or_init(|| word("--paid").map_or(Paid::COLUMNS, |f| {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let get = |k: &str| v["paid"][k].clone();
+        Paid { ours: serde_json::from_value(get("ours")).unwrap(), theirs: serde_json::from_value(get("theirs")).unwrap(), cost: serde_json::from_value(get("cost")).unwrap(), after: serde_json::from_value(get("after")).unwrap() }
+    }));
+    let mut g = MoveGpu::open_as(&m, false, Form { fade: 0.98, hp: PER_HP, fine: true, clear: word("--clear").map_or(victris_engine::crossing::CLEAR, |x| x.parse().unwrap()), paid: *paid, ..Form::default() }).unwrap();
     g.setups(&pack);
     g.all_habits(|set, seen, can, go, b| odds.sets[set].of(seen, can, go)[b]);
     // until the table of the best aims is there: by distance, where one sees the other
@@ -445,7 +452,7 @@ fn once_more(m: &MoveMap, pack: &Pack, odds: &Habits, hits: &(impl Fn(usize, usi
                     let [mine, his] = [pack.best(a as usize, b as usize, ask[0]), pack.best(b as usize, a as usize, ask[1])].map(|on| on.map_or(0.0, |on| (pack.win(on).net * PER_HP).round() as f64));
                     let v = [gc + (hits(0, from, i, wb) * damage[0] * PER_HP) as f64, lc + (hits(1, i, from, wa) * damage[1] * PER_HP) as f64];
                     let one = PER_HP as f64;
-                    let paid = victris_movegpu::Paid::COLUMNS.played([mine / one, his / one], on.map(|x| x / one)).map(|x| x * one);
+                    let paid = PAID.get().unwrap().played([mine / one, his / one], on.map(|x| x / one)).map(|x| x * one);
                     let better = paid[0] - paid[1] >= v[0] - v[1];
                     let (v, start) = match (mine > 0.0, his > 0.0) {
                         (true, true) => (paid, true),

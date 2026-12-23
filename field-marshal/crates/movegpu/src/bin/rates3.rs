@@ -153,7 +153,8 @@ fn main() {
             let arms = [0, 1].map(|i| waits(&s, i, &kinds));
             let mut starts = Vec::new();
             for i in 0..2 {
-                if let Some(on) = pack.on(&s, i).filter(|_| feet[i].is_some()) {
+                // (one that costs as much as it brings counts for nothing in the table)
+                if let Some(on) = pack.on(&s, i).filter(|on| feet[i].is_some() && pack.win(*on).net > 0.0) {
                     let win = *pack.win(on);
                     if s.tick > until[i] {
                         let did = |t: &RawTurn| (go_of(t), if let AttackIn::Named { attack, .. } = t.attack { attack as usize + 1 } else { 0 });
@@ -311,6 +312,19 @@ fn main() {
         }
     }
 
+    // what comes of a setup by its net, for `Paid`: a line through what it brought, the rest on average
+    let line = |q: usize| {
+        let v: Vec<&Start> = started.iter().filter(|x| x.who == q && (q == 1 || x.made) && x.net < 18.0).collect();
+        let k = v.len() as f64;
+        let [x, y] = [v.iter().map(|x| x.net).sum::<f64>() / k, v.iter().map(|x| x.early[q]).sum::<f64>() / k];
+        let slope = v.iter().map(|z| (z.net - x) * (z.early[q] - y)).sum::<f64>() / v.iter().map(|z| (z.net - x).powi(2)).sum::<f64>();
+        let after = [0, 1].map(|i| v.iter().map(|z| z.took[i] - z.early[i]).sum::<f64>() / v.iter().map(|z| z.usual[i]).sum::<f64>());
+        ([y - slope * x, slope], v.iter().map(|z| z.early[1 - q]).sum::<f64>() / k, after)
+    };
+    let (ours, theirs) = (line(0), line(1));
+    let paid = json!({"ours": [ours.0[0], ours.0[1], 11.3, 0.6], "theirs": theirs.0, "cost": [ours.1, theirs.1], "after": [ours.2, theirs.2]});
+    println!("  paid: {paid}");
+
     // and gun, push and frost by who has one, the rates held against it
     for q in 0..2 {
         for k in 0..3 {
@@ -352,7 +366,7 @@ fn main() {
     std::fs::write(format!("{}.f32", args[6]), one).unwrap();
     std::fs::write(format!("{}-mean.f32", args[6]), mean).unwrap();
     std::fs::write(format!("{}-used.f32", args[6]), used).unwrap();
-    std::fs::write(format!("{}.json", args[6]), serde_json::to_string_pretty(&json!({"map": args[0], "games": games, "them": them, "counts": said})).unwrap()).unwrap();
+    std::fs::write(format!("{}.json", args[6]), serde_json::to_string_pretty(&json!({"map": args[0], "games": games, "them": them, "paid": paid, "counts": said})).unwrap()).unwrap();
 }
 
 #[derive(Clone, Copy)]

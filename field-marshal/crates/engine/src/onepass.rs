@@ -255,7 +255,7 @@ pub fn more(e: &Engine, power: bool) -> f32 {
 }
 
 /// How likely the best shot hits, by both tiles and the other's wait (0 where the two don't see each other).
-fn gun_hits(e: &Engine, c: &Crossing, odds: &Odds) -> Vec<f32> {
+pub fn gun_hits(e: &Engine, c: &Crossing, odds: &Odds) -> Vec<f32> {
     let (n, w) = (c.m.tiles.len(), c.m.n_waits());
     let gun = crate::shots::far(e)[0];
     debug_assert!(matches!(e.rules.attacks[gun].kind, AttackKind::Projectile { .. }));
