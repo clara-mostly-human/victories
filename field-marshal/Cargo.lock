@@ -340,6 +340,7 @@ dependencies = [
  "serde_json",
  "tungstenite",
  "victris-engine",
+ "victris-exact",
  "victris-fleet",
  "victris-gpunet",
  "victris-gpusearch",

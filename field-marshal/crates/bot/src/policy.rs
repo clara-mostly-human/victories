@@ -434,6 +434,13 @@ pub struct Playbook {
     pub plan_starts: f64,
     /// Every weight of the plans times this one, in the order of `plan::NAMES`; empty: as they are.
     pub plan_terms: Vec<f64>,
+    /// The three layers in place of the search on every tick with the opponent in sight (`crate::layers`): the folder with
+    /// their tables. Empty: off.
+    pub layers: String,
+    /// The milliseconds its exact solver gets, on so many cores, and the ticks gone through with the weapons' real waits.
+    pub layers_ms: u32,
+    pub layers_threads: usize,
+    pub layers_deep: usize,
     /// The same setups inside the learned search, in every position of its tree where the two see each
     /// other (`pvsearch::Tactics`): what an hp of one that is on adds to the network's value, before the
     /// `tanh` (0.008 is what real games say), and the share of the turn weights its own turns get. Only
@@ -785,6 +792,10 @@ impl Default for Playbook {
             plan_ticks: 3,
             plan_starts: 0.0,
             plan_terms: Vec::new(),
+            layers: String::new(),
+            layers_ms: 350,
+            layers_threads: 1,
+            layers_deep: 6,
             setup_value: 0.0,
             setup_share: 0.0,
             tree_pv_corner_maps: Vec::new(),
@@ -1135,6 +1146,18 @@ impl Playbook {
         }
         if let Some(x) = v.get("setup_share").and_then(Value::as_f64) {
             p.setup_share = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("layers").and_then(Value::as_str) {
+            p.layers = x.to_string();
+        }
+        if let Some(x) = v.get("layers_ms").and_then(Value::as_u64) {
+            p.layers_ms = x.clamp(10, 10_000) as u32;
+        }
+        if let Some(x) = v.get("layers_threads").and_then(Value::as_u64) {
+            p.layers_threads = x.clamp(1, 16) as usize;
+        }
+        if let Some(x) = v.get("layers_deep").and_then(Value::as_u64) {
+            p.layers_deep = x.clamp(1, 14) as usize;
         }
         if let Some(x) = v.get("plan_within").and_then(Value::as_f64) {
             p.plan_within = x.clamp(0.0, 1000.0);
@@ -2307,6 +2330,9 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     if on.setup_value > 0.0 || on.setup_share > 0.0 {
         setup_book(&on, &Engine::shipped(map));
     }
+    if !on.layers.is_empty() {
+        crate::layers::work_out(&on, &Engine::shipped(map));
+    }
     if on.plan_within > 0.0 || on.plan_price > 0.0 {
         crate::strategy::work_out(&on, &Engine::shipped(map));
     }
@@ -2378,6 +2404,11 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     // start from its spawn.
     let pv_open = !visible && pb.tree_pv_open && t.from_spawn && t.enemy_last_seen.is_none() && !pb.tree_pv_dir.is_empty() && pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)).is_some();
     let pv_guess = pv_guess || pv_open;
+    if visible && pb.search && !pb.layers.is_empty() {
+        if let Some((turn, hp)) = crate::layers::turn(pb, e, &s, me, t.seed, t.think_cap_ms(pb.tree_ms) as u32) {
+            return Decision { turn, sims: 0, score: hp as f64, note: "layers" };
+        }
+    }
     if pb.tree_ms > 0 && pb.search && (visible || guessed || pv_hidden || pv_guess) && t.think_cap_ms(pb.tree_ms) >= 20 {
         let mut cfg = victris_engine::mcts::Config { depth: pb.tree_depth, value_weight: pb.tree_value, value_gen: pb.tree_gen as usize, lead: pb.tree_lead, quiet_slam: pb.tree_slam, own_priors: pb.tree_own_priors, dash_burst: pb.tree_dash_burst, lead_mask: if pb.tree_lead_them { 1u8 << (1 - me) } else { 0 }, expand_at: pb.tree_expand_at, max_nodes: pb.tree_max_nodes, quiet: pb.tree_quiet, c: pb.tree_c, even: pb.tree_even as f32, ..Default::default() };
         if pb.tree_value != 0.0 || pb.tree_net != 0.0 || pb.tree_net_hp != 0.0 || pb.tree_net_value != 0.0 {

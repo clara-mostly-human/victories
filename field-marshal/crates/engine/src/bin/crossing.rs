@@ -24,12 +24,18 @@ fn main() {
     let mut c = Crossing::new(&e, facts, &pack, w);
     println!("{} setups, ready in {:.1} s", pack.len(), t.elapsed().as_secs_f64());
     if args[3] == "--work-out" {
+        // (a table there already is what it begins with)
+        if let Ok(b) = std::fs::read(&args[2]) {
+            c.read_still(&b).unwrap();
+        }
+        let (before, mut all) = (std::mem::take(&mut c.still), Vec::new());
         for power in [[false, false], [true, false], [false, true], [true, true]] {
             let t = Instant::now();
-            let (s, k) = c.work_out(power, 0.02, 120);
+            let (s, k) = c.work_out(power, before.get(power[0] as usize + 2 * power[1] as usize), 0.02, 120);
             println!("power {power:?}: {k} ticks back, {:.0} s", t.elapsed().as_secs_f64());
-            c.still.push(s);
+            all.push(s);
         }
+        c.still = all;
         std::fs::write(&args[2], c.still_bytes()).unwrap();
         return;
     }
@@ -70,7 +76,7 @@ fn main() {
         }
         for (i, who) in [(x, "WE into setups"), (1 - x, "THEY into setups on us")] {
             let t = Instant::now();
-            let Some(l) = c.look(&e, &s, i) else {
+            let Some(l) = c.look(&e, &s, i, false) else {
                 println!("  {who}: stunned or slowed");
                 continue;
             };
