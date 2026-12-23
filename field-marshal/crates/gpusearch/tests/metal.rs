@@ -29,7 +29,7 @@ fn check(side: bool) {
     let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{dir}/{m}.json"))).unwrap().widened());
     let engines = maps.map(Engine::shipped);
     // (few boards kept, so that they take each other's places all the time)
-    let how = FlowHow { join: 1, known: 16_384, ..FlowHow::with_room(40_000) };
+    let how = FlowHow { join: 1, known: 16_384, armed: 12, ..FlowHow::with_room(40_000) };
     let parts = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
     let mut f = match open(parts, &how, 512, side, &SILENT) {
         Ok(chip) => Flow::new(chip, &how),

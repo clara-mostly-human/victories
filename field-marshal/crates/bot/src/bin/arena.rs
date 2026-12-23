@@ -77,6 +77,18 @@ fn main() {
             v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9)
         );
     }
+    if let Some(line) = marshal::solvedplay::line() {
+        println!("{line}");
+    }
+    if let Some(line) = marshal::storeplay::STATS.line() {
+        println!("{line}");
+    }
+    // `store_worked`: all that was solved on the way is written before the program ends
+    marshal::worked::finish();
+    let [met, new, old, bytes, us] = marshal::worked::DONE.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / g);
+    if met > 0.0 {
+        println!("worked out a game: {met:.0} positions settled, {new:.0} records written ({:.1} MB), {old:.0} known already, {:.1} s to write them", bytes / 1e6, us / 1e6);
+    }
     // with `tree_pv_fog_ticks`: how good the guesses at the hidden opponent were
     let gs: Vec<f64> = marshal::policy::PV_GUESS_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64).collect();
     if gs[0] > 0.0 {

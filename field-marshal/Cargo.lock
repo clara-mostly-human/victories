@@ -341,6 +341,7 @@ dependencies = [
  "tungstenite",
  "victris-engine",
  "victris-fleet",
+ "victris-gpu",
  "victris-gpunet",
  "victris-gpusearch",
 ]
@@ -777,6 +778,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "victris-gpu"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "victris-engine",
+]
+
+[[package]]
 name = "victris-gpunet"
 version = "0.1.0"
 dependencies = [
@@ -787,6 +796,7 @@ dependencies = [
 name = "victris-gpusearch"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "victris-engine",
 ]
 

@@ -64,6 +64,10 @@ fn main() {
     let table: u32 = opt("--table").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut net: Option<victris_engine::pvnet::PvNet> = None;
 
+    // (the search on the GPU is there from the first tick asked for)
+    if pb.tree_pv_flow && !pb.tree_pv_gpu_dir.is_empty() {
+        marshal::gpuflow::wait(&pb.tree_pv_gpu_dir, pb.flow_ways());
+    }
     let mut tracker: Option<Tracker> = None;
     let mut sent: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
     let lines: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
