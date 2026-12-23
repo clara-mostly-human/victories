@@ -40,8 +40,8 @@ jobs:
         working-directory: field-marshal
     steps:
       - uses: actions/checkout@v4
-      - name: Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version | tee rustc.txt
+      - name: Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version | tee rustc.txt
       - uses: actions/cache@v4
         with:
           path: |
@@ -64,8 +64,8 @@ jobs:
         working-directory: field-marshal
     steps:
       - uses: actions/checkout@v4
-      - name: Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version | tee rustc.txt
+      - name: Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version | tee rustc.txt
       - uses: actions/cache@v4
         with:
           path: |

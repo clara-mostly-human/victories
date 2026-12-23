@@ -1,0 +1,4 @@
+# The compiler that the releases are built with on the Mac mini, so that GitHub and every thread meet its faults first.
+[toolchain]
+channel = "1.93.1"
+profile = "minimal"
