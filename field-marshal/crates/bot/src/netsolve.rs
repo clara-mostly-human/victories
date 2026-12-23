@@ -27,7 +27,7 @@ use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
 
 /// A better answer that wins less than this (of -1 lost to 1 won) is not looked for.
-const NEAR: f64 = 0.002;
+pub(crate) const NEAR: f64 = 0.002;
 /// Positions read together.
 const TOGETHER: usize = 16;
 const PARTS: usize = 64;
@@ -67,7 +67,7 @@ pub struct Solve {
     pub at: f64,
 }
 
-struct Kit<'a> {
+pub(crate) struct Kit<'a> {
     e: &'a Engine,
     net: &'a PvNet,
     /// the fighter asked about
@@ -81,21 +81,21 @@ struct Kit<'a> {
 }
 
 /// What one thread writes into.
-struct Desk {
+pub(crate) struct Desk {
     x: Vec<[Inputs; 2]>,
     p: Vec<[Pass; 2]>,
     turns: Vec<RawTurn>,
 }
 
 impl Desk {
-    fn new() -> Desk {
+    pub(crate) fn new() -> Desk {
         Desk { x: (0..TOGETHER).map(|_| Default::default()).collect(), p: (0..TOGETHER).map(|_| Default::default()).collect(), turns: Vec::with_capacity(256) }
     }
 }
 
 /// The game `m` of `nr` by `nc` turns, of which `fill` works out the pairs asked for (false: time
 /// is up). Gives its worth and both mixes over the turns that take part.
-fn play(nr: usize, nc: usize, start: (Vec<usize>, Vec<usize>), near: f64, m: &mut [f64], mut fill: impl FnMut(&[(usize, usize)], &mut [f64]) -> bool) -> Option<(f64, Vec<(usize, f64)>, Vec<(usize, f64)>)> {
+pub(crate) fn play(nr: usize, nc: usize, start: (Vec<usize>, Vec<usize>), near: f64, m: &mut [f64], mut fill: impl FnMut(&[(usize, usize)], &mut [f64]) -> bool) -> Option<(f64, Vec<(usize, f64)>, Vec<(usize, f64)>)> {
     let (mut rr, mut cc) = start;
     let mut want: Vec<(usize, usize)> = Vec::new();
     let mut done = (Vec::new(), Vec::new());
@@ -138,7 +138,7 @@ fn play(nr: usize, nc: usize, start: (Vec<usize>, Vec<usize>), near: f64, m: &mu
 }
 
 impl<'a> Kit<'a> {
-    fn new(e: &'a Engine, net: &'a PvNet, x: usize, until: Instant) -> Kit<'a> {
+    pub(crate) fn new(e: &'a Engine, net: &'a PvNet, x: usize, until: Instant) -> Kit<'a> {
         let walls = (0..e.map.w * e.map.h).any(|i| e.map.is_wall([i % e.map.w, i / e.map.w]));
         Kit {
             e,
@@ -153,19 +153,24 @@ impl<'a> Kit<'a> {
         }
     }
 
-    fn late(&self) -> bool {
+    pub(crate) fn late(&self) -> bool {
         if !self.stop.load(Relaxed) && Instant::now() >= self.until {
             self.stop.store(true, Relaxed);
         }
         self.stop.load(Relaxed)
     }
 
+    /// Positions the network read.
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads.load(Relaxed)
+    }
+
     /// For the fighter asked about.
-    fn over(&self, s: &State) -> Option<f64> {
+    pub(crate) fn over(&self, s: &State) -> Option<f64> {
         s.result.map(|r| r.winner.map_or(0.0, |w| if w as usize == self.x + 1 { 1.0 } else { -1.0 }))
     }
 
-    fn after(&self, s: &State, a: RawTurn, b: RawTurn) -> State {
+    pub(crate) fn after(&self, s: &State, a: RawTurn, b: RawTurn) -> State {
         let mut st = *s;
         let mut pair = [RawTurn::IDLE; 2];
         (pair[self.x], pair[1 - self.x]) = (a, b);
@@ -174,7 +179,7 @@ impl<'a> Kit<'a> {
     }
 
     /// The network's judgement of these positions, for the fighter asked about.
-    fn judge(&self, d: &mut Desk, all: &[State], out: &mut Vec<f64>) {
+    pub(crate) fn judge(&self, d: &mut Desk, all: &[State], out: &mut Vec<f64>) {
         out.clear();
         out.resize(all.len(), f64::NAN);
         let sign = if self.x == 0 { 1.0 } else { -1.0 };
@@ -214,7 +219,7 @@ impl<'a> Kit<'a> {
 
     /// Both fighters' turns at `s` with the network's number for each, the ones it likes best
     /// first: ours, theirs. `led`: with shots ahead of the other.
-    fn lists(&self, d: &mut Desk, s: &State, led: bool) -> [Vec<(RawTurn, f32)>; 2] {
+    pub(crate) fn lists(&self, d: &mut Desk, s: &State, led: bool) -> [Vec<(RawTurn, f32)>; 2] {
         [self.x, 1 - self.x].map(|f| {
             let mut all = std::mem::take(&mut d.turns);
             turns_full(self.e, s, f, &[None; 3], self.corner, &mut all);

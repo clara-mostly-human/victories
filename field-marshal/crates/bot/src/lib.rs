@@ -10,6 +10,7 @@ pub mod arena;
 pub mod endworth;
 pub mod fleet_hook;
 pub mod flight;
+pub mod netall;
 pub mod netsolve;
 pub mod onetick;
 pub mod gather;

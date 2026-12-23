@@ -913,6 +913,21 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
             add(&st.mixed);
         }
         said = drawn(&mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth, note: "net-end", depth: 1, live: None });
+    } else if let Some(net) = (pb.store_miss == "net-all").then(|| crate::policy::pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name))).flatten() {
+        // every turn of both for `store_depth` ticks, the network judging the ends
+        let t0 = std::time::Instant::now();
+        let asked = crate::netsolve::Asked { among: None, until: t0 + std::time::Duration::from_millis(pb.store_solve_ms), threads: 1, most: pb.store_depth };
+        let got = crate::netall::All::new(e, net, me, &asked).solve(s, pb.store_depth);
+        let us = t0.elapsed().as_micros() as u64;
+        st.solve_us.fetch_add(us, Relaxed);
+        st.solve_worst_us.fetch_max(us, Relaxed);
+        add(&st.solved[if got.is_some() { (pb.store_depth as usize).min(7) } else { 0 }]);
+        if let Some(a) = got {
+            if a.mix.len() > 1 {
+                add(&st.mixed);
+            }
+            said = drawn(&a.mix, draw(seed, s.tick, me)).map(|turn| Said { turn, worth: a.worth, note: "net-all", depth: pb.store_depth, live: None });
+        }
     } else {
         add(&st.to_net);
     }
