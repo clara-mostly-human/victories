@@ -190,7 +190,7 @@ inline void wv_hint(thread Ctx& c, thread const Win& W, uint id, int d, device c
     if (first) {
         atomic_fetch_add_explicit(&h.hinted, 1, memory_order_relaxed);
         est = clamp(est, bounds[id].x, bounds[id].y);
-        asks[id].aim = est;
+        if (h.only == 0 || id >= h.roots) asks[id].aim = est;   // (else it is what is asked about it)
         ests[id] = float2(est);
         device WvNode* nodes = &q - id;
         if (q.base != NONE) nodes[q.base].news = h.turn;

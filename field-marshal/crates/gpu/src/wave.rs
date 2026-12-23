@@ -200,7 +200,8 @@ impl WvState {
         }
         for k in 0..MAX_PADS {
             w.pads |= (s.pads[k].available as u8) << k;
-            w.respawn[k] = short(s.pads[k].respawn_tick)?;
+            // (one that comes back long after any game's end, never, for all that can be told here)
+            w.respawn[k] = short(s.pads[k].respawn_tick.min(32000))?;
         }
         Some(w)
     }
@@ -794,10 +795,12 @@ impl LastGpu {
     pub fn wave_ticks(&self, i: u32) -> u32 {
         self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize].news[5]
     }
-    /// Of the first positions no more is asked than whether they are worth that. After `wave_open`.
-    pub fn wave_goal(&mut self, goal: f32) {
-        let h = &mut self.buf_of::<Head>(0, HEAD, 1)[0];
-        (h.only, h.goal) = (1, goal);
+    /// Of the first positions no more is asked than whether each is worth that. After `wave_open`.
+    pub fn wave_goals(&mut self, goals: &[f32]) {
+        self.buf_of::<Head>(0, HEAD, 1)[0].only = 1;
+        for (a, g) in self.buf_of::<[u32; 4]>(0, V_ASKS, goals.len()).iter_mut().zip(goals) {
+            a[3] = g.to_bits();
+        }
     }
     /// No more than `window` of the first positions at a time, and each for `patience` waves. After `wave_open`.
     pub fn wave_window(&mut self, window: u32, patience: u32) {

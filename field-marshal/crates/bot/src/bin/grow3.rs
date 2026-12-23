@@ -9043,13 +9043,26 @@ fn main() {
             // (--mill-lists 0: the lists as the CPU solver makes them, which takes far longer)
             let (quick, checked, lists_made) = (num("--mill-lists", 1.0) > 0.0, std::env::var("WAVE_LISTS").is_ok(), std::sync::atomic::AtomicUsize::new(0));
             let size = num("--wave", 0.0) as usize;
-            // (what was still open when there was no more room goes again, by itself: `true`)
-            let mut parts: std::collections::VecDeque<(Vec<_>, bool)> = all.chunks(size).map(|c| (c.to_vec(), false)).collect();
-            while let Some((part, once_more)) = parts.pop_front() {
+            // (what each has to be worth, if no more than that is asked: "goal" beside a position of --positions, or WAVE_GOAL for all)
+            let goal: Option<f32> = std::env::var("WAVE_GOAL").ok().map(|v| v.parse().unwrap());
+            let mut goals = HashMap::new();
+            for (_, j) in &given {
+                if let Some(g) = j["goal"].as_f64() {
+                    let k = (j["game"].as_str().unwrap_or("").to_string(), j["state"]["tick"].as_i64().unwrap(), j["us"].as_u64().unwrap() as usize);
+                    assert!(goals.insert(k.clone(), g as f32).is_none_or(|v| v == g as f32), "two goals for one name: {k:?}");
+                }
+            }
+            // (what was still open when there was no more room goes again, with the next, up to --wave-again times: then it is given up as it
+            // stands, for the hard ones would gather and leave no room for the others. Where that settled none, fewer at a time)
+            let goes = num("--wave-again", 1.0) as u32;
+            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, 0)).collect();
+            let mut size = size;
+            while !left.is_empty() {
+                let (part, seen): (Vec<_>, Vec<u32>) = left.drain(..size.min(left.len())).unzip();
                 let part = &part[..];
                 let wins: Vec<Window> = part.iter().map(|g| Window::new(g.3)).collect();
                 let rules: Vec<OneTick> = part.iter().map(|g| OneTick::new(g.3)).collect();
-                let given: Vec<marshal::mill::wave::Given> = part.iter().zip(&wins).map(|(g, win)| marshal::mill::wave::Given { e: g.3, win, s: g.1.clone(), x: g.2 }).collect();
+                let given: Vec<marshal::mill::wave::Given> = part.iter().zip(&wins).map(|(g, win)| marshal::mill::wave::Given { e: g.3, win, s: g.1.clone(), x: g.2, goal: goals.get(&(g.0.clone(), g.1.tick as i64, g.2)).copied().or(goal) }).collect();
                 let ones = std::cell::RefCell::new(part.iter().zip(&wins).zip(&rules).map(|((g, win), rules)| Ctx { e: g.3, win, x: g.2, full: false, merge, waste, bound, plain: false, pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget: 1e9, max_entries: usize::MAX, stop: false, keep: None, keep_min: 0, keep_states: false, shelf: None, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None, aside: None, last: Some(Last { rules, games: &games }), kill: Default::default(), near: None, depth: 1 }).collect::<Vec<_>>());
                 let last = |i: usize, s: &State| one_tick_chances(&mut ones.borrow_mut()[i], s).unwrap();
                 let lists = |i: usize, s: &State, seat: usize, r: u32| {
@@ -9091,23 +9104,28 @@ fn main() {
                             }
                             let mut f = out.lock().unwrap();
                             let near = num("--wave-eps", 0.004) as f32 * (1.0 + 0.8 * (d as f32 - 2.0)) + 1e-4;
-            let open = |v: &[f32; 2]| v[1] - v[0] > 2.0 * near && !marshal::mill::wave::goal().is_some_and(|g| v[0] >= g - near || v[1] <= g + near);
                             // (only if that settled some: otherwise it would come to the same again)
-                            let again = d == max && went.told.full != 0 && v.iter().any(|v| !open(v));
+                            let again = d == max && went.told.full != 0 && {
+                                let some = v.iter().zip(&given).any(|(v, g)| g.settled(v, near));
+                                if !some && part.len() > 1 {
+                                    size = part.len().div_ceil(2);
+                                }
+                                part.len() > 1
+                            };
                             let mut rest = Vec::new();
-                            for (g, v) in part.iter().zip(v) {
-                                if again && open(&v) {
-                                    rest.push(g.clone());
+                            for (((g, v), asked), &tried) in part.iter().zip(v).zip(&given).zip(&seen) {
+                                if again && !asked.settled(&v, near) && tried < goes {
+                                    rest.push((g.clone(), tried + 1));
                                     continue;
                                 }
-                                if once_more && d < max {
+                                if tried > 0 && d < max {
                                     continue;
                                 }
                                 let _ = writeln!(f, "{}", json!({"g": g.0, "t": g.1.tick, "x": g.2, "d": d, "lo": v[0], "hi": v[1]}));
                             }
                             if !rest.is_empty() {
                                 eprintln!("{} of {} go again", rest.len(), part.len());
-                                parts.push_front((rest, true));
+                                rest.into_iter().rev().for_each(|g| left.push_front(g));
                             }
                         }
                         Err(why) => {

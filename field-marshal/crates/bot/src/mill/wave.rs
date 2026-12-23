@@ -17,6 +17,14 @@ pub struct Given<'a> {
     pub win: &'a Window<'static>,
     pub s: State,
     pub x: usize,
+    /// Only whether it is worth that. All of those solved together have one, or none.
+    pub goal: Option<f32>,
+}
+impl Given<'_> {
+    /// Do these bounds, `near` from the truth at most, say all that is asked?
+    pub fn settled(&self, v: &[f32; 2], near: f32) -> bool {
+        v[1] - v[0] <= 2.0 * near || self.goal.is_some_and(|g| v[0] >= g - near || v[1] <= g + near)
+    }
 }
 
 #[derive(Default, Clone, Debug)]
@@ -219,11 +227,6 @@ impl Went {
 
 /// GPUs that were opened and are not in use: opening one and making its room takes 0.3 s.
 static OPEN: std::sync::Mutex<Vec<LastGpu>> = std::sync::Mutex::new(Vec::new());
-
-/// WAVE_GOAL=N: only whether each is worth N.
-pub fn goal() -> Option<f32> {
-    std::env::var("WAVE_GOAL").ok().map(|v| v.parse().unwrap())
-}
 
 /// For each position a floor and a ceiling.
 pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
@@ -685,9 +688,12 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
         there.push((s, g.win.key(&g.s, g.x, depth).0));
     }
     gpu.wave_open(room, &there, depth, eps, tries);
-    let goal = goal();
-    if let Some(g) = goal {
-        gpu.wave_goal(g);
+    let goals: Vec<f32> = all.iter().filter_map(|g| g.goal).collect();
+    if !goals.is_empty() {
+        if goals.len() < all.len() {
+            return Err("some positions have a goal and some have none".into());
+        }
+        gpu.wave_goals(&goals);
     }
     // (WAVE_WINDOW=N: so many positions at a time, the next when one is done, each for `most` waves)
     let window: u32 = std::env::var("WAVE_WINDOW").map_or(0, |v| v.parse().unwrap());
@@ -777,7 +783,7 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             return Ok((sound, no_room(gpu, went, hints, t0)));
         }
         sound = (0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect();
-        let solved = sound.iter().filter(|v| v[1] - v[0] <= 2.0 * near + 1e-4 || goal.is_some_and(|g| v[0] >= g - near - 1e-4 || v[1] <= g + near + 1e-4)).count() as u32;
+        let solved = all.iter().zip(&sound).filter(|(g, v)| g.settled(v, near + 1e-4)).count() as u32;
         if went.when.last().map_or(0, |w| w[0]) < solved {
             went.when.push([solved, went.told.waves, went.gpu_ms as u32, (t0.elapsed().as_secs_f64() * 1e3) as u32]);
         }
