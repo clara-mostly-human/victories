@@ -46,6 +46,7 @@
 //!   audit kept --list FILES.txt --r 8
 //!       the solver's lists as it keeps them by key, against the same made anew, with timers and tiles changed
 //!   audit what ...: the positions a run would take
+//!   audit dump ...: the same, whole, a line each, as `grow3 --situations` reads them
 //!   audit die ...: whether someone can be killed within --r ticks if both play for it
 //!   audit ice --list FILES.txt --r 4
 //!       the solver's answer against every frost target (4 to 6 ticks), with its own worths after
@@ -1385,6 +1386,11 @@ fn main() {
                         }
                         count("lists the same or not", n);
                         count("lists of the last tick the same or not", last);
+                    }
+                    // the position whole, as `grow3 --situations` reads it
+                    "dump" => {
+                        let (g, t) = q.at.split_once(':').unwrap_or((&q.at, "0"));
+                        println!("{}", serde_json::json!({ "map": e.map.name, "g": g, "t": q.s.tick, "at": t, "x": 0, "dist": cheb(q.s.fighters[0].pos, q.s.fighters[1].pos), "shots": q.s.n_projectiles, "state": marshal::situation::to_json(e, &q.s) }));
                     }
                     "what" => println!("job {j} {} {}: {}", q.at, e.map.name, describe(e, &q.s)),
                     "kids" => {
