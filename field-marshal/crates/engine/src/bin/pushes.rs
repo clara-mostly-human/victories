@@ -4,7 +4,7 @@
 //!
 //! LIST has one game a line: id, the seat (0 or 1) of the fighter we follow, the other's name.
 //! For every turn and both fighters as the one who could be pushed, the position is
-//! - S safe: it has a move that surely keeps it out of a wall push for N ticks (default 40),
+//! - S safe: it has a move that surely keeps it out of a wall push for N ticks (default: for good),
 //! - L lost: the other can force a wall push whatever it does,
 //! - G a guess: neither,
 //! - O not on the map: one of the two is slowed by frost or stunned,
@@ -146,7 +146,7 @@ fn game(l: &Labels, stay: Option<&StayOut>, text: &str) -> Result<([Side; 2], us
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (list, dir) = (std::fs::read_to_string(&args[0]).unwrap(), &args[1]);
-    let ahead = args.iter().position(|a| a == "--ahead").map_or(40, |i| args[i + 1].parse().unwrap());
+    let ahead = args.iter().position(|a| a == "--ahead").map_or(usize::MAX, |i| args[i + 1].parse().unwrap());
     let l = Labels::new(&Engine::shipped("columns-21"), ahead);
     let stay = args.iter().any(|a| a == "--moves").then(|| StayOut::new(&Engine::shipped("columns-21")).unwrap());
     let games: Vec<&str> = list.lines().collect();

@@ -29,6 +29,7 @@ pub mod rules;
 pub mod searcher;
 pub mod setupbook;
 pub mod setups;
+pub mod costs;
 pub mod stayout;
 pub mod state;
 pub mod step;
