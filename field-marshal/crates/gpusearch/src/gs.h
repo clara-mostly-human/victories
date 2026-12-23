@@ -55,7 +55,7 @@ typedef char schar;
 #define REACHN 30      /* directions up to 30 tiles off a side have a number of their own */
 #define DIRW 64        /* (a power of two: both sides are read out of the number without a division) */
 #define DIR_EXTRA (DIRW * DIRW)
-#define TURNS_MAX 160  /* room for the turns of one list: at most 10 for staying and each step, 8 for each dash, and a few */
+#define TURNS_MAX 176  /* room for the turns of one list: at most 10 for staying, each step and each dash, and a few */
 #define KINDS 68       /* kinds of turn the network has a number for */
 #define NET_IN 663
 #define CAPIN 192
@@ -952,9 +952,17 @@ inline uint turns_of(thread const World& c, thread const GF& f, thread const GF&
     int w = c.R->w, h = c.R->h, gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2];
     bool dash = m > 8, steps = m > 0 && !dash;
     int dir = steps ? m - 1 : 0;
-    // where it would shoot from (a step off the board is blocked: then this is not used)
-    int fx = iclamp_(f.px + (steps ? dxs(dir) : 0), 0, w - 1), fy = iclamp_(f.py + (steps ? dys(dir) : 0), 0, h - 1);
+    int more = aim.corner[x], corner = more & 3;
+    bool reach = (more & 4) != 0, whole = (more & 8) != 0;  // (pvnet.rs `REACH`, `WHOLE`)
     int gap = cheb(f.px, f.py, o.px, o.py);
+    // where it would shoot from (a step off the board is blocked: then this is not used). A dash: where it ends, at the first wall or
+    // beside the other, when the list asks for that
+    int to = steps ? m - 1 : (dash ? m - 9 : 0), run = steps ? 1 : 0;
+    if (dash && (reach || whole)) {
+        run = imin_((int)((c.free[f.py * w + f.px] >> (4 * to)) & 15), c.R->dash_dist);
+        if (gap > 0 && o.px - f.px == gap * dxs(to) && o.py - f.py == gap * dys(to)) run = imin_(run, gap - 1);
+    }
+    int fx = iclamp_(f.px + run * dxs(to), 0, w - 1), fy = iclamp_(f.py + run * dys(to), 0, h - 1);
     bool sight = sees(c, f.px, f.py, o.px, o.py, c.R->sight);
     bool blocked = step_blocked(c, f.px, f.py, dir);
     int way = 2 * ((fy * w + fx) * w * h + o.py * w + o.px);
@@ -965,8 +973,12 @@ inline uint turns_of(thread const World& c, thread const GF& f, thread const GF&
     out[0] = mv;
     if (!idle) return m == 0 ? 1 : 0;
     if (dash && f.cd_dash != 0) return 0;
-    if (steps && (f.cd_move != 0 || blocked || (fx == o.px && fy == o.py))) return 0;
+    bool onto = steps && fx == o.px && fy == o.py;  // the step onto the other's tile
+    if (steps && (f.cd_move != 0 || blocked || (onto && !whole))) return 0;
     uint cds = cooldowns(f), have = 1;
+    out[5] = mv | code_burst(ring);
+    if (ring >= 0 && cooldown(cds, ring) == 0 && (gap <= 3 || (dash && gap <= 3 + c.R->dash_dist))) have |= BY_RING;
+    if (onto) return have;
     bool shoots = gun >= 0 && cooldown(cds, gun) == 0, throws = ice >= 0 && cooldown(cds, ice) == 0;
     // what it aims at: the other, or where that one may be
     int tx[3], ty[3];
@@ -983,10 +995,14 @@ inline uint turns_of(thread const World& c, thread const GF& f, thread const GF&
         out[1 + k] = mv | code_attack(gun, tx[k], ty[k]);
         out[6 + k] = mv | code_attack(ice, tx[k], ty[k]);
         if (shoots) have |= 2u << k;
-        if (throws && cheb(f.px, f.py, tx[k], ty[k]) <= c.R->arange[ice]) have |= 64u << k;
+        // (`reach`: the engine's own rule, from the tile the turn ends on)
+        bool tile = in_bounds(c, tx[k], ty[k]) && c.walls[ty[k] * w + tx[k]] == 0;
+        bool falls = reach ? tile && !(tx[k] == fx && ty[k] == fy) && sees(c, fx, fy, tx[k], ty[k], imin_(c.R->arange[ice], c.R->sight)) : cheb(f.px, f.py, tx[k], ty[k]) <= c.R->arange[ice];
+        if (throws && falls) have |= 64u << k;
     }
-    int corner = aim.corner[x];
-    if (shoots && corner > 0 && !dash && !sight && cheb(fx, fy, o.px, o.py) <= c.R->sight && !(fx == o.px && fy == o.py)) {
+    // (a dash has these only where it brings the other into view)
+    bool from_here = !dash || (whole && sees(c, fx, fy, o.px, o.py, c.R->sight));
+    if (shoots && corner > 0 && from_here && !sight && cheb(fx, fy, o.px, o.py) <= c.R->sight && !(fx == o.px && fy == o.py)) {
         // the shot that reaches the other past a corner (at its own tile when it points there), or off a wall
         uint a = 0;
         if (ax != 0 || ay != 0) a = ax * (o.py - fy) == ay * (o.px - fx) ? code_attack(gun, o.px, o.py) : code_attack(gun, fx + ax, fy + ay);
@@ -996,7 +1012,7 @@ inline uint turns_of(thread const World& c, thread const GF& f, thread const GF&
         EACH for (int k = 0; k < 3; k++) had = had || (((aims >> k) & 1) != 0 && out[1 + k] == out[4]);
         if (!had) have |= 16;
     }
-    if (throws && corner > 2 && !dash && !sight) {
+    if (throws && corner > 2 && from_here && !sight) {
         // at the other's tile when that is in view from here, else beside it (`MapData::throw_aim`)
         int far = imin_(c.R->arange[ice], c.R->sight), ix = o.px, iy = o.py;
         uint round = c.free[w * h + o.py * w + o.px], most = 0;
@@ -1016,8 +1032,6 @@ inline uint turns_of(thread const World& c, thread const GF& f, thread const GF&
         EACH for (int k = 0; k < 3; k++) had = had || (!own && ((aims >> k) & 1) != 0 && out[6 + k] == out[9]);
         if (!had) have |= 512;
     }
-    out[5] = mv | code_burst(ring);
-    if (ring >= 0 && cooldown(cds, ring) == 0 && (gap <= 3 || (dash && gap <= 3 + c.R->dash_dist))) have |= BY_RING;
     return have;
 }
 // all of them, one way of moving after another
@@ -1033,9 +1047,110 @@ inline int turns(thread const World& c, device const GPos& s, int x, constant GA
     return n;
 }
 
+// A shot (`a`, `b`: its words in a position) flies one tick with nobody in its way: the open tiles it crosses, and how many. `on`: it is still in the air.
+inline int flies(thread const World& c, thread uint& a, thread uint& b, thread int* tx, thread int* ty, thread bool& on) {
+    int px = (int)((a >> 16) & 255), py = (int)(a >> 24), leg = (int)((a >> 8) & 255);
+    on = leg < c.R->kmax;
+    if (!on) return 0;
+    device const GSweep& w = c.sweeps[(int)(b >> 16) * c.R->kmax + leg];
+    // (as in `step`: along the edge of the board a shot may be on the tile past it)
+    int ix = imin_(px, c.R->w - 1), iy = imin_(py, c.R->h - 1), n = (int)((w.b >> 6) & 7);
+    uint past = (uint)(8 * (py - iy) + px - ix), last = 27u;
+    ulong walls = c.near7[iy * c.R->w + ix];
+    for (int i = 0; i < n; i++) {
+        uint tile = i < 5 ? (w.a >> (6 * i)) & 63 : w.b & 63, at = tile + past;
+        if (((uint)(walls >> (at - (at >> 3))) & 1) == 0) {
+            tx[i] = px + way_x(tile);
+            ty[i] = py + way_y(tile);
+            last = tile;
+            continue;
+        }
+        uint turn = (w.b >> (15 + 2 * i)) & 3;
+        on = (a & 6) != 0 && turn != 0;
+        if (!on) return i;
+        uint from = (uint)(px + way_x(last)) | (uint)(py + way_y(last)) << 8;
+        a = ((a & 255) - 2) | from << 16;
+        b = from | dir_flip(b >> 16, turn == 1, turn == 2) << 16;
+        return i;
+    }
+    uint end = (w.b >> 9) & 63;
+    a = (a & 255) | ((a & 0xff00) + 0x100) | (uint)(px + way_x(end)) << 16 | (uint)(py + way_y(end)) << 24;
+    return n;
+}
+// `PvConfig::dodge` (pvsearch.rs `ways_out`). First the tiles round fighter `x` that the other's shots in its sight cross in the next `DEEP` ticks,
+// the other standing: a bit a tick in `at`. False: none of them would hit it where it stands (then `at` is not filled in).
+#define DEEP 9
+#define ROUND 7  /* a dash after a dash, and one to spare */
+#define ROUNDS ((2 * ROUND + 1) * (2 * ROUND + 1))
+inline bool crossed(thread const World& c, device const GPos& s, thread const GF& f, int x, thread ushort* at) {
+    int tx[SWT], ty[SWT];
+    bool hit = false;
+    if (f.st != ST_IDLE) return false;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < ROUNDS && pass > 0; i++) at[i] = 0;
+        for (int j = 0; j < s.n_shot; j++) {
+            uint a = word(s, W_SHOTS + 2 * j), b = word(s, W_SHOTS + 2 * j + 1);
+            if ((int)(a & 1) == x || !sees(c, f.px, f.py, (int)((a >> 16) & 255), (int)(a >> 24), c.R->sight)) continue;
+            bool on = true;
+            for (int k = 0; k < DEEP && on; k++) {
+                int n = flies(c, a, b, tx, ty, on);
+                for (int i = 0; i < n; i++) {
+                    int dx = tx[i] - f.px, dy = ty[i] - f.py;
+                    if (pass == 0) hit = hit || (dx == 0 && dy == 0);
+                    else if (iabs_(dx) <= ROUND && iabs_(dy) <= ROUND) at[(dy + ROUND) * (2 * ROUND + 1) + dx + ROUND] |= (ushort)(1 << k);
+                }
+            }
+        }
+        if (!hit) return false;
+    }
+    return true;
+}
+// is a tile with these ticks missed from tick `a` to before tick `b`?
+inline bool unhurt(uint ticks, int a, int b) { return (ticks & ((1u << imin_(b, DEEP)) - 1) & ~((1u << imin_(a, DEEP)) - 1)) == 0; }
+inline uint ticks_at(thread const GF& f, thread const ushort* at, int px, int py) { return at[(py - f.py + ROUND) * (2 * ROUND + 1) + px - f.px + ROUND]; }
+// how far a way of moving goes from a tile: `most` tiles, to the first wall or to beside the other
+inline int run_of(thread const World& c, thread const GF& o, int px, int py, int dir, int most) {
+    int gap = cheb(px, py, o.px, o.py), run = imin_((int)((free_steps(c, px, py) >> (4 * dir)) & 15), most);
+    if (o.st != ST_DEAD && gap > 0 && o.px - px == gap * dxs(dir) && o.py - py == gap * dys(dir)) run = imin_(run, gap - 1);
+    return run;
+}
+// it stands on a tile from tick `k` on, its step ready at tick `m`, its dash at tick `n`: can it stay unhurt with one of them at most?
+inline bool safe_from(thread const World& c, thread const GF& f, thread const GF& o, thread const ushort* at, int px, int py, int k, int m, int n) {
+    uint here = ticks_at(f, at, px, py);
+    m = imax_(m, k);
+    n = imax_(n, k);
+    if (unhurt(here, k, DEEP)) return true;
+    bool walks = unhurt(here, k, m), dashes = unhurt(here, k, n), out = false;
+    for (int d = 0; d < 8 && (walks || dashes); d++) {
+        int far = run_of(c, o, px, py, d, c.R->dash_dist);
+        out = out || (walks && far > 0 && unhurt(ticks_at(f, at, px + dxs(d), py + dys(d)), m, DEEP));
+        out = out || (dashes && unhurt(ticks_at(f, at, px + far * dxs(d), py + far * dys(d)), n + 1, DEEP));
+    }
+    return out;
+}
+// does way of moving `m` (as in `turns_of`) still get it past them all?
+inline bool gets_out(thread const World& c, thread const GF& f, thread const GF& o, thread const ushort* at, int m) {
+    int walks = f.cd_move, dashes = f.cd_dash, dir = m == 0 ? 0 : (m - 1) & 7;
+    int far = m == 0 ? 0 : run_of(c, o, f.px, f.py, dir, m > 8 ? c.R->dash_dist : 1), px = f.px + far * dxs(dir), py = f.py + far * dys(dir);
+    // (no shot hits a fighter in the tick of its dash)
+    if (m > 8 && dashes == 0) return safe_from(c, f, o, at, px, py, 1, imax_(walks, 1 + c.R->dash_rec), c.R->dash_cd);
+    bool steps = m > 0 && m <= 8 && walks == 0 && far > 0;
+    if (!steps) return unhurt(ticks_at(f, at, f.px, f.py), 0, 1) && safe_from(c, f, o, at, f.px, f.py, 1, walks, dashes);
+    return unhurt(ticks_at(f, at, px, py), 0, 1) && safe_from(c, f, o, at, px, py, 1, c.R->move_cd, dashes);
+}
+
 // the network's shares of the turns `code[0..n]` (`even` of them spread evenly), and the turns put in order of their share,
-// the largest first (turns with the same share stay in the engine's order)
-inline void shares(device const float* logits, float even, int n, thread uint* code, thread float* prior) {
+// the largest first (turns with the same share stay in the engine's order). `out`: a bit for each way of moving that gets it past the shots it sees, if that is asked for
+// and one would hit it (`ways_out`), else 0
+inline uint ways_out(thread const World& c, device const GPos& s, int x, constant GAims& aim) {
+    ushort at[ROUNDS];
+    GF f = s.f[x], o = s.f[1 - x];
+    uint out = 0;
+    if ((aim.corner[x] & 16) == 0 || !crossed(c, s, f, x, at)) return 0;
+    for (int m = 0; m < MOVES; m++) out |= gets_out(c, f, o, at, m) ? 1u << m : 0u;
+    return out;
+}
+inline void shares(device const float* logits, float even, uint out, int n, thread uint* code, thread float* prior) {
     float top = -1e30f;
     uchar same[KINDS];
     for (int k = 0; k < KINDS; k++) same[k] = 0;
@@ -1045,10 +1160,17 @@ inline void shares(device const float* logits, float even, int n, thread uint* c
         prior[i] = logits[k] - (same[k] > 1 ? log((float)same[k]) : 0.0f);
         if (prior[i] > top) top = prior[i];
     }
-    float total = 0.0f;
+    float total = 0.0f, saved = 0.0f;
     for (int i = 0; i < n; i++) {
         prior[i] = exp(prior[i] - top);
         total += prior[i];
+        if ((out >> (kind_of_turn(code[i]) / 4)) & 1) saved += prior[i];
+    }
+    if (out != 0 && saved > 1e-6f * total) {
+        for (int i = 0; i < n; i++) {
+            if (((out >> (kind_of_turn(code[i]) / 4)) & 1) == 0) prior[i] = 0.0f;
+        }
+        total = saved;
     }
     float flat = 1.0f / (float)n, scale = total > 1e-9f ? total : 1e-9f;
     for (int i = 0; i < n; i++) {

@@ -37,12 +37,12 @@ fn waves<C: Sea>(q: &mut Waves<C>, e: &Engine, name: &str, p: usize, way: &Way, 
     for (was, pair) in way {
         if !on { q.plant(0, was, &cfg).unwrap(); }
         q.aim(was, &cfg);
-        q.run(lines, None, ahead, leads().then_some(&Lead { e, cfg: &cfg, root: was })).unwrap();
+        q.run(lines, None, ahead, leads().then_some(&Lead { e, cfg: &cfg, root: was, net: None })).unwrap();
         on = q.advance(pair, &cfg);
     }
     if !on { q.plant(0, s, &cfg).unwrap(); }
     q.aim(s, &cfg);
-    q.run(lines, None, ahead, leads().then_some(&Lead { e, cfg: &cfg, root: s })).unwrap();
+    q.run(lines, None, ahead, leads().then_some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
     q.quiet();
     let (t, root) = (q.told(), q.root());
     let steps: f64 = q.sea.store().nodes[..t.nodes as usize].iter().map(|d| d.n as f64).sum();
@@ -108,12 +108,12 @@ fn main() {
                     for (was, pair) in &way {
                         if !on { q.plant(0, was, &cfg).unwrap(); }
                         q.aim(was, &cfg);
-                        q.run(lines, None, n(6), leads().then_some(&Lead { e: &e, cfg: &cfg, root: was })).unwrap();
+                        q.run(lines, None, n(6), leads().then_some(&Lead { e: &e, cfg: &cfg, root: was, net: None })).unwrap();
                         on = q.advance(pair, &cfg);
                     }
                     if !on { q.plant(0, &s, &cfg).unwrap(); }
                     q.aim(&s, &cfg);
-                    q.run(lines, None, n(6), leads().then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                    q.run(lines, None, n(6), leads().then_some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
                     let (t, made, _) = q.told();
                     let root = q.root();
                     let depth = { let d = q.chip.tree().0; d[..made as usize].iter().map(|d| d.n as f64).sum::<f64>() / t.lines as f64 };

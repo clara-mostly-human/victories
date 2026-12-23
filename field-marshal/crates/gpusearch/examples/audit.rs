@@ -26,7 +26,7 @@ fn game<C: Sea>(mut w: Waves<C>, e: &Engine, net: &PvNet, a: &[String]) {
             made += 1;
             if !on { w.plant(0, &s, &cfg).unwrap(); }
             w.aim(&s, &cfg);
-            let (kept, lead) = (w.visits(), Lead { e, cfg: &cfg, root: &s });
+            let (kept, lead) = (w.visits(), Lead { e, cfg: &cfg, root: &s, net: None });
             let lines = match a[4].strip_suffix("ms") {
                 Some(ms) => w.run(u32::MAX, Some(Instant::now() + Duration::from_millis(ms.parse().unwrap())), 2, Some(&lead)),
                 None => w.run(a[4].parse().unwrap(), None, 2, Some(&lead)),

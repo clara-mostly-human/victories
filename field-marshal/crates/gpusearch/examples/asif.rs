@@ -54,7 +54,7 @@ fn main() {
             // how much less a side's most tried turn is worth, as it sees it itself, than the best with a hundredth of its lines; and how often .01 and more
             let mut less = [(0f64, 0u32); 2];
             while s.result.is_none() {
-                let lead = Lead { e: &e, cfg: &cfg, root: &s };
+                let lead = Lead { e: &e, cfg: &cfg, root: &s, net: None };
                 for side in &mut by {
                     match side {
                         Side::Joint(j) => if before.is_some_and(|o| j.advance_to(&e, &o, &s, &cfg)) { j.aim(&s, &cfg) } else { j.plant_by(0, &s, &cfg, None).unwrap() },

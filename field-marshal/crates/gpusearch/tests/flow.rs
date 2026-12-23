@@ -88,7 +88,7 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
                 f.plant(0, &s, &cfg).unwrap();
             }
             let before = f.visits();
-            let ran = f.run(lines, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+            let ran = f.run(lines, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: Some(&net) })).unwrap();
             let (counted, nodes, waiting) = f.told();
             assert!(ran == lines && counted.bad == 0 && waiting == 0 && f.visits() == before + ran, "{map} seed {seed} tick {}: {ran} lines, {before} at the root before and {} after, {} did not fit, {waiting} left waiting", s.tick, f.visits(), counted.bad);
             let at = f.root_at();
@@ -113,10 +113,10 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
 }
 
 fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
-    as_the_search_with(map, seeds, since, PvConfig::default().c, false)
+    as_the_search_with(map, seeds, since, PvConfig::default().c, false, 0, false)
 }
 
-fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bool) {
+fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bool, odds: u8, dodge: bool) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
@@ -124,7 +124,8 @@ fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, c: f32, lanes: bo
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
-        let cfg = PvConfig { lead_at: [256, 100][g], lanes, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
+        // (the wider lists, `reach` and `whole`, with the shots into the lanes: the scouts play them together)
+        let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, dodge, reach: lanes, whole: lanes, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
         for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
         }
@@ -159,12 +160,22 @@ fn whole_games_with_how_long_ago_things_were_seen() {
 }
 #[test]
 fn whole_games_with_a_weaker_pull_of_the_networks_shares() {
-    as_the_search_with("pillars-21", [5, 6], false, 1.0, false);
+    as_the_search_with("pillars-21", [5, 6], false, 1.0, false, 0, false);
 }
 #[test]
 fn whole_games_with_shots_into_the_lanes_of_a_fighter_out_of_sight() {
-    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true);
-    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true);
+    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 0, false);
+    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true, 0, false);
+}
+#[test]
+fn whole_games_where_a_shot_in_sight_is_got_out_of_the_way_of() {
+    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 0, true);
+    as_the_search_with("pillars-21", [100, 101], true, PvConfig::default().c, true, 0, true);
+}
+#[test]
+fn whole_games_with_those_shots_shared_out_by_their_odds_to_hit() {
+    as_the_search_with("columns-21", [100, 101], false, PvConfig::default().c, true, 1, false);
+    as_the_search_with("pillars-21", [100, 101], false, PvConfig::default().c, true, 2, false);
 }
 #[test]
 fn one_store_serves_several_maps_and_comes_back_after_a_silence() { several_maps(false) }
@@ -342,7 +353,7 @@ fn a_turn_is_worth_what_is_known_after_its_answers() {
         for t in 0..12 {
             // (the store is moved together on the way, which gives every position another number)
             if t == 0 { f.plant(0, &s, &cfg).unwrap(); }
-            f.run(1500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+            f.run(1500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
             let at = f.root_at();
             f.weigh_now(at as u32);
             let (counted, n, waiting) = f.told();
@@ -618,7 +629,7 @@ fn a_slow_clearing_costs_its_own_move_and_none_after_it() {
         }
         // (one is held up, later two in a row: with those the time that it takes as a rule is still the usual one)
         f.chip.times += [0, 1, 2][(t == 5) as usize + 2 * (t == 15) as usize];
-        let lines = f.run(u32::MAX, Some(begun + think), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        let lines = f.run(u32::MAX, Some(begun + think), 2, Some(&Lead { e: &e, cfg: &cfg, root: s, net: Some(&net) })).unwrap();
         let took = begun.elapsed();
         println!("{t}: {lines} lines in {:.0} ms, the store moved together {} times", took.as_secs_f64() * 1e3, f.moved.0);
         // (before its last quarter; the first move of all still goes by a guess of how long it takes)
@@ -651,7 +662,7 @@ fn a_clearing_that_is_given_up_changes_nothing() {
             let mut lines = 0;
             for _ in 0..12 {
                 f.cut = 2 * i as u32;
-                lines += f.run(500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+                lines += f.run(500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: s, net: Some(&net) })).unwrap();
             }
             assert_eq!(lines, 6_000);
             f.cut = 0;
@@ -671,7 +682,7 @@ fn a_clearing_that_is_given_up_changes_nothing() {
         f.cut = if t < 5 { u32::MAX } else { 0 };
         let begun = Instant::now();
         let time = Duration::from_millis(if t == 0 { 2_000 } else { 60 });
-        let lines = f.run(u32::MAX, Some(begun + time), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        let lines = f.run(u32::MAX, Some(begun + time), 2, Some(&Lead { e: &e, cfg: &cfg, root: s, net: Some(&net) })).unwrap();
         println!("{t}: {lines} lines in {:.0} ms", begun.elapsed().as_secs_f64() * 1e3);
         // (what was late at the end still comes in)
         f.run(0, None, 2, None).unwrap();

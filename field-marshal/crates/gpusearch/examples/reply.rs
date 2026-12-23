@@ -155,7 +155,7 @@ fn main() {
             for (k, s) in all.iter().enumerate() {
                 if k > 0 && f.advance_to(&e, all[k - 1], s, &cfg) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).unwrap() }
                 let had = f.visits();
-                f.run(lines, None, if most == 1 { 1 } else { 2 }, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+                f.run(lines, None, if most == 1 { 1 } else { 2 }, Some(&Lead { e: &e, cfg: &cfg, root: s, net: None })).unwrap();
                 if kept { on.push(format!("{} on {had}", f.visits() - had)); }
             }
             if kept { println!("MOVES {way} tick {}: {}", s.tick, on.join(", ")); }
@@ -180,7 +180,7 @@ fn main() {
                     both.waves.toll = Some([toll[0], toll[1], ms as f64, 0.0]);
                     both.join(0, s, &cfg, None).unwrap();
                     let had = both.visits();
-                    both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], set('o', 2) as usize, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+                    both.as_if(set('z', 15), [set('a', 1100) as f64, 2000.0], set('o', 2) as usize, Some(&Lead { e: &e, cfg: &cfg, root: s, net: None })).unwrap();
                     both.waves.toll = None;
                     on.push(format!("{} on {had}", both.visits().saturating_sub(had)));
                 }
@@ -200,7 +200,7 @@ fn main() {
                     if k > 0 && w.advance_to(&e, all[k - 1], s, &cfg) { w.aim(s, &cfg) } else { w.plant(0, s, &cfg).unwrap() }
                     if ms > 0 { w.toll = Some([toll[0], toll[1], ms as f64, 0.0]); }
                     // (where one answer is forced it may never have so many)
-                    w.run(if ms > 0 { 3 * lines } else { lines }, Some(std::time::Instant::now() + std::time::Duration::from_secs(30)), if ms > 0 { 1 } else { 2 }, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+                    w.run(if ms > 0 { 3 * lines } else { lines }, Some(std::time::Instant::now() + std::time::Duration::from_secs(30)), if ms > 0 { 1 } else { 2 }, Some(&Lead { e: &e, cfg: &cfg, root: s, net: None })).unwrap();
                 }
                 if ms > 0 { println!("WAVES {way}: {} lines in {} waves", w.visits(), w.told().waves); }
                 &mut w

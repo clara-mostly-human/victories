@@ -177,29 +177,33 @@ static uint list_of(const World& c, const GPos& s, int x, const GAims& aim, cons
     }
     const int w = c.R->w, h = c.R->h, gun = c.R->kind_of[0], ice = c.R->kind_of[1], ring = c.R->kind_of[2], gap = cheb(f.px, f.py, o.px, o.py);
     const bool sight = sees(c, f.px, f.py, o.px, o.py, c.R->sight), shoots = gun >= 0 && f.cd_atk[gun] == 0, throws = ice >= 0 && f.cd_atk[ice] == 0, bursts = ring >= 0 && f.cd_atk[ring] == 0;
+    const int asked = aim.corner[x], corner = sight ? 0 : asked & 3, sharp = imin_(ice >= 0 ? c.R->arange[ice] : 0, c.R->sight);
+    const bool reach = (asked & 4) != 0, whole = (asked & 8) != 0;  // (pvnet.rs `REACH`, `WHOLE`)
     // what it aims at, the same for every way of moving
-    uint guns[4], ices[4], at_gun[3];
-    uint n_gun = 0, n_ice = 0;
+    uint guns[3], ices[3], aimed[3];
+    int tile[3][2];
+    uint n_gun = 0, n_ice = 0, n_aim = 0;
     for (int k = 0; k < (sight ? 1 : imin_(aim.n[x], 3)); k++) {
         const int tx = sight ? o.px : aim.x[x][k], ty = sight ? o.py : aim.y[x][k];
         bool had = !sight && tx == f.px && ty == f.py;
         for (int j = 0; j < k; j++) had = had || (aim.x[x][j] == tx && aim.y[x][j] == ty);
         if (had) continue;
         if (shoots) guns[n_gun++] = code_attack(gun, tx, ty);
-        if (throws && cheb(f.px, f.py, tx, ty) <= c.R->arange[ice]) ices[n_ice++] = code_attack(ice, tx, ty);
+        if (!throws) continue;
+        aimed[n_aim] = code_attack(ice, tx, ty);
+        tile[n_aim][0] = tx, tile[n_aim++][1] = ty;
+        if (!reach && cheb(f.px, f.py, tx, ty) <= c.R->arange[ice]) ices[n_ice++] = code_attack(ice, tx, ty);
     }
-    for (uint k = 0; k < n_gun; k++) at_gun[k] = guns[k];
-    const int corner = sight ? 0 : aim.corner[x];
     const bool past = shoots && corner > 0, over = throws && corner > 2;
 
     // the turns by their kinds, which come in the engine's order: a way of moving, and what it does beside it
     struct Kind {
-        uint mv, first, n;
+        uint mv, first, n, way;
     };
     Kind kind[KINDS];
     float logit[KINDS + 4];
     // (the attacks of all of them, one after another; the ones that every way has are there once)
-    uint code[4 + 4 + 4 + 9 * 8], n_code = 0, n = 0, turns = 0;
+    uint code[8 + MOVES * 8], n_code = 0, n = 0, turns = 0;
     code[n_code++] = 0;
     code[n_code++] = code_burst(ring);
     const uint gun_at = n_code;
@@ -208,32 +212,35 @@ static uint list_of(const World& c, const GPos& s, int x, const GAims& aim, cons
     for (uint k = 0; k < n_ice; k++) code[n_code++] = ices[k];
     const int gun_kind = 1 + imin_(gun, 2), ice_kind = 1 + imin_(ice, 2), ring_kind = 1 + imin_(ring, 2);
     auto add = [&](int m, int what, uint mv, uint first, uint many) {
-        kind[n] = Kind{mv, first, many};
+        kind[n] = Kind{mv, first, many, (uint)m};
         logit[n++] = (float)said[1 + m * 4 + what];
         turns += many;
     };
-    for (int m = 0; m < 9; m++) {
-        int fx = f.px, fy = f.py;
-        if (m > 0) {
-            if (f.cd_move != 0) break;
-            fx += dxs(m - 1), fy += dys(m - 1);
-            if (step_blocked(c, f.px, f.py, m - 1) || (fx == o.px && fy == o.py)) continue;
-            fx = iclamp_(fx, 0, w - 1), fy = iclamp_(fy, 0, h - 1);
-        }
-        const uint mv = m == 0 ? 0u : (uint)(m + 1);
+    // what the way of moving `m` has, which ends at (fx, fy). `from_here`: also what only hits from there
+    auto way = [&](int m, uint mv, int fx, int fy, bool near, bool from_here) {
         add(m, 0, mv, 0, 1);
         uint g = gun_at, gs = n_gun, i = ice_at, is = n_ice;
-        if (past && cheb(fx, fy, o.px, o.py) <= c.R->sight && !(fx == o.px && fy == o.py)) {
+        if (reach && n_aim > 0) {
+            // (the engine's own rule, from the tile the turn ends on)
+            i = n_code;
+            for (uint k = 0; k < n_aim; k++) {
+                const int tx = tile[k][0], ty = tile[k][1];
+                if (in_bounds(c, tx, ty) && c.walls[ty * w + tx] == 0 && !(tx == fx && ty == fy) && sees(c, fx, fy, tx, ty, sharp)) code[n_code++] = aimed[k];
+            }
+            is = n_code - i;
+        }
+        const uint ices_from = i;
+        if (past && from_here && cheb(fx, fy, o.px, o.py) <= c.R->sight && !(fx == o.px && fy == o.py)) {
             // the shot that reaches the other past a corner (at its own tile when it points there), or off a wall
-            const int way = 2 * ((fy * w + fx) * w * h + o.py * w + o.px), ax = c.reach[way], ay = c.reach[way + 1];
+            const int at = 2 * ((fy * w + fx) * w * h + o.py * w + o.px), ax = c.reach[at], ay = c.reach[at + 1];
             uint a = 0;
             if (ax != 0 || ay != 0) a = ax * (o.py - fy) == ay * (o.px - fx) ? code_attack(gun, o.px, o.py) : code_attack(gun, fx + ax, fy + ay);
             else if (corner > 1 && c.R->abounce[gun] > 0 && c.R->aspeed[gun] == 2) {
-                const int bx = c.bounce[way], by = c.bounce[way + 1];
+                const int bx = c.bounce[at], by = c.bounce[at + 1];
                 if (bx != 0 || by != 0) a = code_attack(gun, fx + bx, fy + by);
             }
             bool had = a == 0;
-            for (uint k = 0; k < n_gun; k++) had = had || at_gun[k] == a;
+            for (uint k = 0; k < n_gun; k++) had = had || guns[k] == a;
             if (!had) {
                 g = n_code;
                 for (uint k = 0; k < n_gun; k++) code[n_code++] = guns[k];
@@ -241,39 +248,56 @@ static uint list_of(const World& c, const GPos& s, int x, const GAims& aim, cons
                 gs++;
             }
         }
-        if (over) {
+        if (over && from_here) {
             // at the other's tile when that is in view from here, else beside it (`MapData::throw_aim`)
-            const int far = imin_(c.R->arange[ice], c.R->sight);
             int ix = o.px, iy = o.py;
             uint round = c.free[w * h + o.py * w + o.px], most = 0;
-            const bool own = !(fx == o.px && fy == o.py) && sees(c, fx, fy, o.px, o.py, far);
+            const bool own = !(fx == o.px && fy == o.py) && sees(c, fx, fy, o.px, o.py, sharp);
             for (int k = 0; k < 8 && !own; k++) {
                 const int qx = o.px + ((0x9224 >> (2 * k)) & 3) - 1, qy = o.py + ((0xa940 >> (2 * k)) & 3) - 1;  // (row by row)
                 const uint many = (round >> (4 * k)) & 15;
-                if (many > most && !(qx == fx && qy == fy) && sees(c, fx, fy, qx, qy, far)) most = many, ix = qx, iy = qy;
+                if (many > most && !(qx == fx && qy == fy) && sees(c, fx, fy, qx, qy, sharp)) most = many, ix = qx, iy = qy;
             }
             const uint a = code_attack(ice, ix, iy);
             bool had = !own && most == 0;
-            for (uint k = 0; k < n_ice; k++) had = had || (!own && ices[k] == a);
+            for (uint k = 0; k < n_aim; k++) had = had || (!own && aimed[k] == a);
             if (!had) {
                 i = n_code;
-                for (uint k = 0; k < n_ice; k++) code[n_code++] = ices[k];
+                for (uint k = 0; k < is; k++) code[n_code++] = code[ices_from + k];
                 code[n_code++] = a;
                 is++;
             }
         }
         if (gs > 0) add(m, gun_kind, mv, g, gs);
-        if (bursts && gap <= 3) add(m, ring_kind, mv, 1, 1);
+        if (near) add(m, ring_kind, mv, 1, 1);
         if (is > 0) add(m, ice_kind, mv, i, is);
+    };
+    for (int m = 0; m < 9; m++) {
+        int fx = f.px, fy = f.py;
+        if (m > 0) {
+            if (f.cd_move != 0) break;
+            fx += dxs(m - 1), fy += dys(m - 1);
+            if (step_blocked(c, f.px, f.py, m - 1)) continue;
+            if (fx == o.px && fy == o.py) {
+                // (onto the other's tile, with nothing to aim from there)
+                if (whole) add(m, 0, (uint)(m + 1), 0, 1);
+                if (whole && bursts && gap <= 3) add(m, ring_kind, (uint)(m + 1), 1, 1);
+                continue;
+            }
+            fx = iclamp_(fx, 0, w - 1), fy = iclamp_(fy, 0, h - 1);
+        }
+        way(m, m == 0 ? 0u : (uint)(m + 1), fx, fy, bursts && gap <= 3, true);
     }
     if (f.cd_dash == 0) {
-        const bool near = bursts && gap <= 3 + c.R->dash_dist;
         for (int m = 9; m < MOVES; m++) {
-            const uint mv = (uint)(m - 7) << 4;
-            add(m, 0, mv, 0, 1);
-            if (n_gun > 0) add(m, gun_kind, mv, gun_at, n_gun);
-            if (near) add(m, ring_kind, mv, 1, 1);
-            if (n_ice > 0) add(m, ice_kind, mv, ice_at, n_ice);
+            int fx = f.px, fy = f.py;
+            if (reach || whole) {
+                // (it ends at the first wall, or beside the other)
+                int run = imin_((int)((c.free[f.py * w + f.px] >> (4 * (m - 9))) & 15), c.R->dash_dist);
+                if (gap > 0 && o.px - f.px == gap * dxs(m - 9) && o.py - f.py == gap * dys(m - 9)) run = imin_(run, gap - 1);
+                fx = iclamp_(fx + run * dxs(m - 9), 0, w - 1), fy = iclamp_(fy + run * dys(m - 9), 0, h - 1);
+            }
+            way(m, (uint)(m - 7) << 4, fx, fy, bursts && gap <= 3 + c.R->dash_dist, whole && (past || over) && sees(c, fx, fy, o.px, o.py, c.R->sight));
         }
     }
 
@@ -287,6 +311,15 @@ static uint list_of(const World& c, const GPos& s, int x, const GAims& aim, cons
         memcpy(share + k, &v, sizeof v);
     }
     for (uint k = 0; k < n; k++) total += share[k];
+    // (who sees a shot that would hit it has its shares on the ways of moving that get it out)
+    if (const uint out = ways_out(c, s, x, aim)) {
+        float saved = 0;
+        for (uint k = 0; k < n; k++) saved += (out >> kind[k].way & 1) != 0 ? share[k] : 0;
+        if (saved > 1e-6f * total) {
+            for (uint k = 0; k < n; k++) share[k] = (out >> kind[k].way & 1) != 0 ? share[k] : 0;
+            total = saved;
+        }
+    }
     const float flat = even / (float)turns, scale = (1.0f - even) / total, part[5] = {0, scale, scale / 2, scale / 3, scale / 4};
     for (uint k = 0; k < n; k++) share[k] = part[kind[k].n] * share[k] + flat;
     // in order of their shares (those with the same one as they came): each stands behind as many as are larger. Every two are held against each other once,

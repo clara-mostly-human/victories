@@ -79,7 +79,7 @@ kernel void w_lists(TABLES, constant GAims& aim [[buffer(9)]], SEA, uint g [[thr
     uint x = g & 1, node = t.lines[t.grow[g / 2]].node, at = nodes[node].at[x], place = nodes[node].grown - 1;
     float4 z = float4(((device const packed_half4*)(rows + (size_t)(at & (cfg.ring - 1)) * OUT + 1))[way_of(m)]);
     GF f = pos[place].f[x], o = pos[place].f[1 - x];
-    uint total = listed(c, f, o, (int)x, aim, z, cfg.even, m, codes, part);
+    uint total = listed(c, pos[place], f, o, (int)x, aim, z, cfg.even, m, codes, part);
     uint from = simd_broadcast_first(m == 0 ? aadd(&count->acts, (total + ACT_STEP - 1) / ACT_STEP) : 0u);
     for (uint i = m; i < total; i += 32) new_act(acts[from * ACT_STEP + place_of(pool, total, i)], codes[i], part[i]);
     if (m == 0) lists_at(t, g / 2, x, from, total);

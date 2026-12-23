@@ -127,7 +127,7 @@ fn main() {
             let (had, was) = (q.visits(), q.waves.told());
             let file = notes.as_ref().filter(|_| t == 2);
             if file.is_some() { notes::begin(); }
-            let lead = Lead { e: &engines[m], cfg: &cfg, root: s };
+            let lead = Lead { e: &engines[m], cfg: &cfg, root: s, net: None };
             let lines = if let Some(rate) = as_if {
                 q.waves.toll = Some([costs[0], costs[1], think.as_secs_f64() * 1e3, 0.0]);
                 q.join(m, s, &cfg, None).unwrap();

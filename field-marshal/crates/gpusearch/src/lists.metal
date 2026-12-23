@@ -7,7 +7,7 @@ inline float attack_of(float4 z, int attack) { return attack <= 0 ? z.y : (attac
 // `codes` and `pool`: room for the turns of the whole list and their shares, which are there for all threads when this returns, in
 // the engine's order. Returns how many. As `turns` and `shares`.
 inline uint way_of(uint m) { return min(m, MOVES - 1u); }
-inline uint listed(thread const World& c, thread const GF& f, thread const GF& o, int x, constant GAims& aim, float4 z, float even, uint m, threadgroup uint* codes, threadgroup float* pool) {
+inline uint listed(thread const World& c, device const GPos& s, thread const GF& f, thread const GF& o, int x, constant GAims& aim, float4 z, float even, uint m, threadgroup uint* codes, threadgroup float* pool) {
     uint code[MOVE_TURNS];
     uint have = turns_of(c, f, o, x, aim, (int)way_of(m), code);
     if (m >= MOVES) have = 0;
@@ -25,7 +25,18 @@ inline uint listed(thread const World& c, thread const GF& f, thread const GF& o
     shot = guns != 0 ? exp(shot - top) : 0.0f;
     burst = (have & BY_RING) != 0 ? exp(burst - top) : 0.0f;
     thrown = ices != 0 ? exp(thrown - top) : 0.0f;
-    float scale = (1.0f - even) / max(simd_sum(alone + (float)guns * shot + burst + (float)ices * thrown), 1e-9f), flat = even / (float)total;
+    float mine = alone + (float)guns * shot + burst + (float)ices * thrown, sum = simd_sum(mine), flat = even / (float)total;
+    if ((aim.corner[x] & 16) != 0) {
+        // who sees a shot that would hit it has its shares on the ways of moving that get it out (`ways_out`: every thread looks at its own)
+        ushort at[ROUNDS];
+        bool shot_at = crossed(c, s, f, x, at), out = shot_at && m < MOVES && gets_out(c, f, o, at, (int)m);
+        float saved = simd_sum(out ? mine : 0.0f);
+        if (shot_at && saved > 1e-6f * sum) {
+            sum = saved;
+            if (!out) alone = shot = burst = thrown = 0.0f;
+        }
+    }
+    float scale = (1.0f - even) / max(sum, 1e-9f);
     EACH for (uint i = 0; i < MOVE_TURNS; i++) {
         if (((have >> i) & 1) == 0) continue;
         uint to = at + popcount(have & ((1u << i) - 1));

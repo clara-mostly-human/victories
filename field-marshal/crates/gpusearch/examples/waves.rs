@@ -157,7 +157,7 @@ fn main() {
                 let (had, was, idle) = (if kept { w.visits() } else { 0 }, if kept { w.told() } else { unsafe { std::mem::zeroed() } }, w.idle);
                 w.sea.worked();
                 let rows = w.told().rows;
-                let lines = w.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e: &engines[m], cfg: &cfg, root: s })).unwrap();
+                let lines = w.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e: &engines[m], cfg: &cfg, root: s, net: None })).unwrap();
                 read += w.told().rows.wrapping_sub(rows) as f64 / ticks as f64;
                 at_work += w.sea.worked() / ticks as f64;
                 for (s, v) in beside.iter_mut().zip(w.sea.engine_did()) { *s += v / ticks as f64; }

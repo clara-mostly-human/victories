@@ -91,7 +91,7 @@ fn main() {
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
     // The most tried turns of both fighters after `think` at `s`, the lines and how many ms late; the tree goes on from `old` if it can.
     let once = |by: &mut Side, old: Option<&State>, s: &State, begun: Instant, think: Duration, most: u32| -> Result<([Vec<(RawTurn, u32)>; 2], u32), String> {
-        let (until, lead) = (Some(begun + think), Lead { e: &e, cfg: &cfg, root: s });
+        let (until, lead) = (Some(begun + think), Lead { e: &e, cfg: &cfg, root: s, net: None });
         let lost = |_| "the GPU gave no answer".to_string();
         Ok(match by {
             Side::Waves(w) => {

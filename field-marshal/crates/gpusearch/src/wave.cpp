@@ -99,8 +99,9 @@ static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) 
     WNode& d = t.nodes[node];
     uint code[TURNS_MAX];
     float prior[TURNS_MAX];
-    int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
-    shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
+    const GPos& s = t.pos[d.grown - 1];
+    int n = turns(c, s, (int)x, aim, code);
+    shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, ways_out(c, s, (int)x, aim), n, code, prior);
     uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
     for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
     lists_at(t, g / 2, x, at, (uint)n);

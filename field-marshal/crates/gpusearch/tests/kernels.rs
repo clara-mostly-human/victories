@@ -1,8 +1,8 @@
 //! The kernels' functions as C++ against the engine: every position after a turn, every input of the
 //! network and every list of turns, over whole games of drawn turns on each map.
 
-use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, IN};
-use victris_engine::pvsearch::Rng;
+use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN};
+use victris_engine::pvsearch::{feet, ways_out, Rng};
 use victris_engine::state::Projectile;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::corenet::{half, whole};
@@ -17,7 +17,7 @@ fn as_the_engine(map: &str) {
     let (rows, first) = (t.rows(&net), &net.w[net.layout().t1..]);
     let mut rng = Rng::new(77);
     let (mut buf, mut p, mut x) = (Vec::new(), Pass::default(), Inputs::default());
-    let (mut ticks, mut shots, mut blasts, mut thrown, mut other, mut fewer) = (0, 0, 0, 0, 0, Vec::new());
+    let (mut ticks, mut shots, mut blasts, mut thrown, mut added, mut fewer, mut dodged, mut other) = (0, 0, 0, 0, 0, Vec::new(), 0, 0);
     for g in 0..60 {
         let mut s = e.new_match(g as i64);
         // whose knowledge the game is (two games in three): what it has not seen for how long goes with every position
@@ -41,9 +41,9 @@ fn as_the_engine(map: &str) {
                 s.zone_radius = victris_engine::step::zone_radius_at(&e.rules, &e.map, s.tick - 1);
             }
         }
-        // what may be aimed at out of sight, and how much of the shots past corners
+        // what may be aimed at out of sight, how much of the shots past corners, and the bits of `pvnet::REACH`, `pvnet::WHOLE` and `pvnet::DODGE`
         let blind = [[Some([rng.below(21) as i32, rng.below(21) as i32]), if g % 2 == 0 { Some(s.fighters[0].pos) } else { None }, None], [None; 3]];
-        let corner = [(g % 4) as u8, 3 - (g % 2) as u8];
+        let corner = [(g % 4) as u8 + 4 * (g / 4 % 4) as u8 + DODGE * (g % 5 > 0) as u8, 3 - (g % 2) as u8 + 4 * (g / 2 % 4) as u8 + DODGE];
         let aims = GAims::new(&blind, corner);
         let bold = rng.unit();
         while s.result.is_none() {
@@ -87,9 +87,13 @@ fn as_the_engine(map: &str) {
                 out[f * OUT] = p.g;
                 out[f * OUT + 1..][..CLASSES].copy_from_slice(&p.logits);
                 turns_full(&e, &s, f, &blind[f], corner[f], &mut buf);
-                if corner[f] > 2 {
-                    turns_full(&e, &s, f, &blind[f], 2, &mut fewer);
+                if corner[f] & 3 > 2 {
+                    turns_full(&e, &s, f, &blind[f], corner[f] - 1, &mut fewer);
                     thrown += buf.len() - fewer.len();
+                }
+                if corner[f] & (3 << 2) != 0 {
+                    turns_full(&e, &s, f, &blind[f], corner[f] & 3, &mut fewer);
+                    added += buf.iter().filter(|t| !fewer.contains(t)).count();
                 }
                 let attacks: Vec<RawTurn> = buf.iter().filter(|t| t.attack != RawTurn::IDLE.attack).copied().collect();
                 pair[f] = if !attacks.is_empty() && rng.unit() < bold { attacks[rng.below(attacks.len())] } else { buf[rng.below(buf.len())] };
@@ -113,8 +117,16 @@ fn as_the_engine(map: &str) {
                 let kinds: Vec<usize> = lists[f].iter().map(class_of).collect();
                 let raw: Vec<f32> = kinds.iter().map(|k| out[f * OUT + 1 + k] - (kinds.iter().filter(|o| *o == k).count() as f32).ln()).collect();
                 let top = raw.iter().copied().fold(f32::MIN, f32::max);
-                let sum: f32 = raw.iter().map(|v| (v - top).exp()).sum();
-                let mut want: Vec<(u32, f32)> = lists[f].iter().zip(&raw).map(|(t, v)| (t.pack().unwrap(), 0.95 * (v - top).exp() / sum + 0.05 / raw.len() as f32)).collect();
+                let mut raw: Vec<f32> = raw.iter().map(|v| (v - top).exp()).collect();
+                if let Some(out) = if corner[f] & DODGE != 0 { ways_out(&e, &s, f) } else { None } {
+                    let saved: f32 = lists[f].iter().zip(&raw).filter(|(t, _)| out[feet(t)]).map(|(_, v)| v).sum();
+                    if saved > 1e-6 * raw.iter().sum::<f32>() {
+                        raw.iter_mut().zip(&lists[f]).filter(|(_, t)| !out[feet(t)]).for_each(|(v, _)| *v = 0.0);
+                        dodged += 1;
+                    }
+                }
+                let sum: f32 = raw.iter().sum();
+                let mut want: Vec<(u32, f32)> = lists[f].iter().zip(&raw).map(|(t, v)| (t.pack().unwrap(), 0.95 * v / sum + 0.05 / raw.len() as f32)).collect();
                 want.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let have: Vec<(u32, f32)> = (0..n[f] as usize).map(|i| (codes[f * LISTS + i], priors[f * LISTS + i])).collect();
                 assert_eq!(want.len(), have.len(), "{map} game {g} tick {} fighter {f}", s.tick);
@@ -133,7 +145,9 @@ fn as_the_engine(map: &str) {
             blasts = blasts.max(s.n_areas);
         }
     }
-    println!("{map}: {ticks} ticks, up to {shots} shots and {blasts} blasts in the air; {thrown} times a throw at a fighter out of sight on offer; {other} turns in another order by their kinds");
+    println!("{map}: {ticks} ticks, up to {shots} shots and {blasts} blasts in the air; {thrown} times a throw at a fighter out of sight on offer; {added} turns by the wider lists; {dodged} times out of the way of a shot; {other} turns in another order by their kinds");
+    assert!(dodged > 60, "{map}: only {dodged} times a shot to get out of the way of");
+    assert!(added > 150, "{map}: only {added} turns by the wider lists; {dodged} times out of the way of a shot");
     assert!(thrown > 200 || map == "arena-21", "{map}: a throw at a fighter out of sight was on offer only {thrown} times");
     assert!(ticks > 2000 && shots >= 3 && blasts >= 1, "{map}: {ticks} ticks, {shots} shots, {blasts} blasts are too few to show much");
 }

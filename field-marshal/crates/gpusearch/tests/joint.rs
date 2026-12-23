@@ -138,7 +138,7 @@ fn parts_of_the_gpu(direct: bool) {
         for _ in 0..4 {
             q.plant_by(0, &s, &cfg, None).unwrap();
             let (t, was) = (clock::now(), [q.waves.sea.1.used, q.flow.chip.1.used]);
-            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s, net: None };
             q.run(u32::MAX / 2, Some(t + think), 2, &lead).unwrap();
             on += clock::since(t);
             used = [used[0] + q.waves.sea.1.used - was[0], used[1] + q.flow.chip.1.used - was[1]];
@@ -177,7 +177,7 @@ fn late_answers(early: bool) {
     let mut q = Joint::new(Flow::new(Batches(chip, Way::new(&gpu), Some(0.005), Way::new(&gpu), 0), &how), waves, JointHow { out: if early { 3 } else { 4 }, ..JointHow::default() });
     q.plant_by(0, &s, &cfg, None).unwrap();
     for t in 0..12 {
-        let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+        let lead = flow::Lead { e: &e, cfg: &cfg, root: &s, net: None };
         q.run(u32::MAX / 2, Some(clock::now() + Duration::from_millis(150)), 2, &lead).unwrap();
         println!("move {t}: {} lines, the core's half {}, and {} picks for the waves; whole: {}", q.visits(), q.did.core, q.did.abroad, q.did.whole);
         assert!(q.did.whole, "what the waves had out at the end of move {t} did not come in");
@@ -213,7 +213,7 @@ fn goes_on(threads: usize) {
         let mut q = Joint::new(Flow::new(chip, &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.008), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         for t in 0..14 {
-            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s, net: None };
             let had = q.visits();
             q.run(5000, None, 2, &lead).unwrap();
             q.agree().unwrap();
@@ -266,7 +266,7 @@ fn found_twice(direct: bool) {
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 1024, 2), &how), waves, JointHow { direct, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         q.join(0, &s, &cfg, None).unwrap();
-        q.as_if(12, [1100.0, 2000.0], 2, Some(&flow::Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+        q.as_if(12, [1100.0, 2000.0], 2, Some(&flow::Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
         q.agree().unwrap();
         let (n, twice, told) = (q.visits(), q.twice(), q.waves.told());
         let sent = told.waves * wide.width;
@@ -299,7 +299,7 @@ fn what_stays_with_the_waves_is_found_again() {
         let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.0008), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         for t in 0..12 {
-            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s, net: None };
             q.run(9000, None, 2, &lead).unwrap();
             moved[0] += q.did.moved;
             q.agree().unwrap();
@@ -340,7 +340,7 @@ fn no_move_is_late_because_the_store_was_full_at_its_end() {
         for t in 0..16 {
             // (they end at another place in the store's round each time)
             let until = clock::now() + Duration::from_millis(100 + 7 * t);
-            q.run(u32::MAX / 2, Some(until), 2, &flow::Lead { e: &e, cfg: &cfg, root: &s }).unwrap();
+            q.run(u32::MAX / 2, Some(until), 2, &flow::Lead { e: &e, cfg: &cfg, root: &s, net: None }).unwrap();
             let over = clock::since(until);
             println!("{map} move {t}: {:.1} ms over its time, the store moved together {} times, too late for it: {}, whole {}", over * 1e3, q.did.moved, q.did.rested, q.did.whole);
             (late, moved[0], rested) = (late.max(over), moved[0] + q.did.moved, rested + q.did.rested as u32);
@@ -380,7 +380,7 @@ fn halves_with_their_turns_in_another_order_fit_together() {
         let mut q = Joint::new(Flow::new(chip, &how), Waves::new(wave::Slow::new(tables(), &wide), &wide), JointHow::default());
         q.plant_by(0, &s, &cfg, None).unwrap();
         for t in 0..6 {
-            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s, net: None };
             // (slow waves beside a slow core: pairs go from one half to the other and back)
             q.waves.toll = Some([0.446, 0.000115, 60.0, 0.0]);
             q.join(0, &s, &cfg, None).unwrap();
@@ -424,7 +424,7 @@ fn both_halves_carry_how_long_ago_things_were_seen() {
         q.plant_by(0, &s, &cfg, None).unwrap();
         let (first, since) = (s.tick, s.tick - s.since.other as i32);
         for _ in 0..8 {
-            q.run(6000, None, 2, &flow::Lead { e: &e, cfg: &cfg, root: &s }).unwrap();
+            q.run(6000, None, 2, &flow::Lead { e: &e, cfg: &cfg, root: &s, net: None }).unwrap();
             q.agree().unwrap();
             // seen on the way, or not since the first position of all
             let good = |p: &GPos| {

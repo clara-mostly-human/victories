@@ -43,7 +43,7 @@ fn main() {
     let mut less = vec![(0f64, 0u32, 0u32); ways.len()];
     for (s, _) in &game[first..] {
         let free = |x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle;
-        let lead = Lead { e: &e, cfg: &cfg, root: s };
+        let lead = Lead { e: &e, cfg: &cfg, root: s, net: None };
         let (mut last, mut says) = (0, [vec![], vec![]]);
         for (k, side) in by.iter_mut().enumerate() {
             let w = &ways[k];

@@ -169,7 +169,7 @@ fn main() {
                         }
                         assert_eq!(s.tick.to_string(), v[2]);
                         for (p, q) in by.iter_mut().enumerate() {
-                            let lead = leads.then_some(Lead { e: &e, cfg: &cfg, root: &s });
+                            let lead = leads.then_some(Lead { e: &e, cfg: &cfg, root: &s, net: None });
                             let r = match q {
                                 One::Alone(q, lines) => { q.clear(); q.iterate(&s, *lines); q.root() }
                                 One::Batched(q, lines, how) => { q.clear(); q.iterate_batched(&s, *lines, 1, None, &reader, Batching { ..*how }); q.root() }
@@ -285,7 +285,7 @@ fn main() {
                                             f.plant(0, &s, &cfg).unwrap();
                                         }
                                         f.aim(&s, &cfg);
-                                        f.run(*lines, None, *out, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        f.run(*lines, None, *out, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
                                         *on = true;
                                         f.root()
                                     }
@@ -295,7 +295,7 @@ fn main() {
                                         j.waves.toll.as_mut().unwrap()[3] = 0.0;
                                         let (was, had) = (j.waves.told(), j.waves.visits());
                                         j.join(0, &s, &cfg, None).unwrap();
-                                        j.as_if(*slices, [*rate, 2.0 * *rate], 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        j.as_if(*slices, [*rate, 2.0 * *rate], 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
                                         let is = j.waves.told();
                                         for (t, x) in did[p.min(1)].iter_mut().zip([1, j.waves.visits() - had, is.waves - was.waves, is.capped - was.capped]) { *t += x as u64; }
                                         *on = true;
@@ -308,7 +308,7 @@ fn main() {
                                         w.aim(&s, &cfg);
                                         if let Some(t) = &mut w.toll { t[3] = 0.0; }
                                         let was = w.told();
-                                        let new = w.run(*lines, None, 1, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                        let new = w.run(*lines, None, 1, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
                                         let is = w.told();
                                         for (t, x) in did[p.min(1)].iter_mut().zip([1, new, is.waves - was.waves, is.capped - was.capped]) { *t += x as u64; }
                                         if *lines < u32::MAX && new < *lines / 10 * 9 { println!("FEW {} {} {new} on top of {}, {:?}", 2 * first + g, s.tick, w.visits() - new, w.told()); }
@@ -350,7 +350,7 @@ fn main() {
                             if let Some((j, lines)) = judge.as_mut().filter(|_| s.tick >= from) {
                                 let root = if only { Default::default() } else {
                                     j.plant(0, &s, &cfg).unwrap();
-                                    j.run(*lines, None, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+                                    j.run(*lines, None, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })).unwrap();
                                     j.root()
                                 };
                                 if tried {
@@ -370,7 +370,7 @@ fn main() {
                                                         Some(r) => match r.winner { Some(w) if w as usize == seat => 1.0, Some(_) => -1.0, None => 0.0 },
                                                         None => {
                                                             j.plant(0, &t, &cfg).unwrap();
-                                                            j.run(*lines, None, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &t })).unwrap();
+                                                            j.run(*lines, None, 2, leads.then_some(&Lead { e: &e, cfg: &cfg, root: &t, net: None })).unwrap();
                                                             let r = j.root();
                                                             r[seat].iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / r[seat].iter().map(|t| t.1 as f64).sum::<f64>().max(1.0)
                                                         }

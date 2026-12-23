@@ -91,7 +91,7 @@ impl Kit<'_> {
     fn once(&mut self, w: &Way, old: Option<&State>, s: &State, begun: Instant) -> Result<u32, String> {
         let (e, cfg, until) = (self.e, &self.cfg, Some(begun + w.think));
         let lost = |_| "the GPU gave no answer".to_string();
-        let lead = Lead { e, cfg, root: s };
+        let lead = Lead { e, cfg, root: s, net: None };
         match &mut self.sides[w.side].1 {
             Side::Flow(f) => {
                 if old.is_some_and(|o| f.advance_to(e, o, s, cfg)) { f.aim(s, cfg) } else { f.plant(0, s, cfg).map_err(|why| format!("{why:?}"))? }

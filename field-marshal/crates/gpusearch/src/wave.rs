@@ -9,7 +9,7 @@ use crate::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
-use victris_engine::pvsearch::{self, aims_of, earned, lead_turns, widen, Act, PvConfig, Rng};
+use victris_engine::pvsearch::{self, aims_of, earned, lead_turns, widen, Act, Onward, PvConfig, Rng};
 use victris_engine::RawTurn;
 
 /// Most lines of a wave.
@@ -354,6 +354,8 @@ pub struct Waves<C: Sea> {
     out: usize,
     lost: bool,
     led: u32,
+    // what `lead_turns` keeps from one time to the next at this root
+    onward: Onward,
     /// seconds from one wave's end to the next one's, by the last ones: other searches' waves may lie between
     pace: f64,
     /// what it may use of the chip (`share`), and the GPU's time that it has left of that
@@ -430,7 +432,7 @@ impl<C: Sea> Waves<C> {
         let k = sea.store();
         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
         *k.cfg = how.cfg();
-        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, held_then: [0; 3], taken: [0; 3], waves: 0, idle: 0.0, longer: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
+        Waves { sea, time: &Machine, how: *how, root: 0, first: None, out: 0, lost: false, led: 0, onward: Default::default(), pace: 1e-3, share: &SHARE, purse: Purse::default(), since: clock::now(), began: VecDeque::new(), ended: clock::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.02, held_then: [0; 3], taken: [0; 3], waves: 0, idle: 0.0, longer: 0.0, toll: None, bold: 1.0, more: 1.0, to: Vec::new(), kept: 0, held: false }
     }
     pub fn lost(&self) -> bool { self.lost }
     /// Most lines of a wave from now on.
@@ -673,8 +675,7 @@ impl<C: Sea> Waves<C> {
                 let n = self.visits();
                 if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
                     if !self.wait(until)? { break; }
-                    self.led = n;
-                    self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+                    self.lead_on(l, n);
                 }
             }
             // (the GPU may write there)
@@ -735,9 +736,14 @@ impl<C: Sea> Waves<C> {
         let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) else { return };
         let n = self.visits();
         if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
-            self.led = n;
-            self.edit_root(|a| lead_turns(l.e, l.cfg, l.root, a));
+            self.lead_on(l, n);
         }
+    }
+    fn lead_on(&mut self, l: &Lead, n: u32) {
+        let mut onward = if self.led == 0 { Onward::default() } else { std::mem::take(&mut self.onward) };
+        self.led = n;
+        self.edit_root(|a| lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward));
+        self.onward = onward;
     }
 
     /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come in the shares they have

@@ -7,7 +7,8 @@
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
 //! ways), `t` lines at most that go down as one (1), one for every `h` that both turns have had (128; `FlowHow::together`).
-//! As in 2,3k3,3x1w2048,3n512,2t8h64. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! `c` what is on the lists of turns out of sight and after a dash (2; `PvConfig::corner`, and 4 more for `reach`, 8 for `whole`, 16 for `dodge`: 3 without
+//! them, 15 with the first two, 31 with all). As in 2,3k3,3x1w2048,3n512,2t8h64, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! GPUSEARCH_BUSY=1: also how much of the move the GPU was at work, which costs a little time itself.
 //! GPUSEARCH_AHEAD=12: so many batches wait on the GPU ahead of time (0; `FlowHow::armed`).
 //! GPUSEARCH_FROM=1766412345: several of these at once, each a process of its own, as bots that think at the same time. Every map
@@ -38,18 +39,18 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 8])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 9])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         if w == "-" {
-            return (w.to_string(), 0, [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0]);
+            return (w.to_string(), 0, [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0]);
         }
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0];
+        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwxnthsp".find(c));
+            what = p.chars().last().and_then(|c| "kwxnthspc".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
@@ -146,6 +147,8 @@ fn main() {
         f.under_way(set[1] as u32);
         f.least = set[2];
         f.together(set[4] as u32, set[5] as u32);
+        let bits = set[8] as u8;
+        let cfg = PvConfig { corner: [bits & 3; 2], reach: bits & 4 != 0, whole: bits & 8 != 0, dodge: bits & 16 != 0, ..cfg };
         // (this also forgets the boards kept so far: the way before went through the same positions)
         f.forget();
         while !f.recover() {
@@ -182,7 +185,7 @@ fn main() {
             let file = notes.as_ref().filter(|_| t as u32 == ticks / 2);
             if file.is_some() { notes::begin(); }
             let on = clock::cpu();
-            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
+            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
             ran += (clock::cpu() - on) / ticks as f64;
             if let Some(file) = file { println!("{}, {name}: {} notes", maps[m], notes::write(file)); }
             if let Some(t) = turns {

@@ -477,7 +477,9 @@ impl Seat {
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
     /// before the first new one. With `Nothing` the search without the setting is next.
-    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
+    /// `net`: the network for the processor, for `PvConfig::odds`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>) -> Result<Found, Nothing> {
         let _spare = rank::spare(self.spare);
         if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
         let lines = self.within(lines).max(1);
@@ -512,7 +514,7 @@ impl Seat {
             tell(&if reused > 0 { std::mem::take(&mut tree.root()[me]) } else { Vec::new() });
         }
         let (before, was) = (tree.visits(), tree.did());
-        let whole = tree.run(lines, until, out, &Lead { e, cfg, root: s }).is_ok();
+        let whole = tree.run(lines, until, out, &Lead { e, cfg, root: s, net }).is_ok();
         drop(clock);
         count(5, (tree.did().0 - was.0) as u32);
         count(6, (tree.did().1 - was.1) as u32);
