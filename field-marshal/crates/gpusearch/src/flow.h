@@ -159,6 +159,8 @@ struct Flow {
     std::vector<GAsk> asks;                     // wanted, not handed over yet
     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
     FlowTold told;
+    float coarse;                               // sums of results from here on are rounded up or down by chance (`flow_add`)
+    uint chance;
     uint weigh;                                 // from so many lines on a position is weighed (`flow_weigh`), 0: none is
     std::vector<uint> weighed;                  // and how many it has when that is done the next time
     bool apart;                                 // one half of a search (`FlowAbroad`)
@@ -387,13 +389,30 @@ static inline void flow_exact(Flow& f, const FlowStep& s, double a, double b) {
     e[1 + s.x - d.acts[0]] += a;
     e[1 + ROOT_ROOM + s.y - d.acts[1]] += b;
 }
+// `v` more for a sum of results. The larger the sum, the coarser are 32 bits: by .06 at 500,000 and more. Every line changes the sums by about as much
+// as the line before it, so rounded to the nearest they would all be rounded the same way, and with a million lines a turn's average came out up to .013
+// too high or too low, where good turns are .001 apart. So a large sum goes up or down by chance, as often as is right on average: what is left of
+// a million of them is some .00003.
+static inline void flow_add(Flow& f, float& w, float v) {
+    if (fabsf(w) < f.coarse) {
+        w += v;
+        return;
+    }
+    uint b;
+    float step;
+    memcpy(&b, &w, 4);
+    b &= 0x7f800000;
+    memcpy(&step, &b, 4);
+    f.chance = f.chance * 1664525 + 1013904223;
+    w = (float)((double)w + v + ((double)f.chance * 0x1p-32 - 0.5) * (step * 0x1p-23f));
+}
 // the line counts as (a, b) at step `s` from now on (`many`: and so do as many as go with it)
 static inline void flow_as(Flow& f, FlowStep& s, float a, float b, float many = 1.0f) {
     GNode& d = f.nodes[s.at];
     GAct &x = f.acts[s.x], &y = f.acts[s.y];
-    d.w += (a - s.a) * many;
-    x.w += (a - s.a) * many;
-    y.w += (b - s.b) * many;
+    flow_add(f, d.w, (a - s.a) * many);
+    flow_add(f, x.w, (a - s.a) * many);
+    flow_add(f, y.w, (b - s.b) * many);
     flow_exact(f, s, ((double)a - s.a) * many, ((double)b - s.b) * many);
     s.a = a;
     s.b = b;
@@ -627,11 +646,11 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     l.step[len] = {node, (uint)(a - f.acts), (uint)(b - f.acts), ga, gb};
     l.len = len + 1;
     d.n = n + many;
-    d.w += ga * (float)many;
+    flow_add(f, d.w, ga * (float)many);
     a->n += many;
-    a->w += ga * (float)many;
+    flow_add(f, a->w, ga * (float)many);
     b->n += many;
-    b->w += gb * (float)many;
+    flow_add(f, b->w, gb * (float)many);
     flow_exact(f, l.step[len], (double)ga * many, (double)gb * many);
     d.hi[0] = std::max(d.hi[0], i + 1);
     d.hi[1] = std::max(d.hi[1], j + 1);
@@ -699,11 +718,11 @@ PART static void flow_end(Flow& f, uint slot, int how, float v) {
         for (uint k = 0; k < l.len && more > 0; k++) {
             const FlowStep& s = l.step[k];
             f.nodes[s.at].n += more;
-            f.nodes[s.at].w += s.a * (float)more;
+            flow_add(f, f.nodes[s.at].w, s.a * (float)more);
             f.acts[s.x].n += more;
-            f.acts[s.x].w += s.a * (float)more;
+            flow_add(f, f.acts[s.x].w, s.a * (float)more);
             f.acts[s.y].n += more;
-            f.acts[s.y].w += s.b * (float)more;
+            flow_add(f, f.acts[s.y].w, s.b * (float)more);
             flow_exact(f, s, (double)s.a * more, (double)s.b * more);
         }
         f.lent += l.many + more;

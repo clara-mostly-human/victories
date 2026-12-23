@@ -144,6 +144,7 @@ extern "C" {
     fn gs_flow_together(f: *mut c_void, many: u32, heavy: u32);
     fn gs_flow_starts(f: *mut c_void, at: *const [u32; 4], n: u32, ways: *const [u32; 2], many: u32);
     fn gs_flow_to_come(f: *const c_void) -> u32;
+    fn gs_flow_coarse(f: *mut c_void, from: f32);
     fn gs_flow_weigh(f: *mut c_void, from: u32);
     fn gs_flow_weigh_now(f: *mut c_void, node: u32);
     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
@@ -510,6 +511,14 @@ impl<C: Chip> Flow<C> {
     /// own lines brought: the lines that found no room are missing there (`flow_weigh`). 0, as it begins: none are.
     pub fn weighing(&mut self, from: u32) {
         unsafe { gs_flow_weigh(self.f, from) };
+    }
+    /// Large sums of results are rounded to the nearest, all the same way, as they were until Dec 23 2026 (`flow_add`): to measure what that did.
+    pub fn rounded_to_nearest(&mut self) {
+        self.rounded_by_chance_from(f32::INFINITY);
+    }
+    /// They are rounded by chance from this size on (1,024).
+    pub fn rounded_by_chance_from(&mut self, size: f32) {
+        unsafe { gs_flow_coarse(self.f, size) };
     }
     /// Position `node` is weighed now, however many lines it has.
     pub fn weigh_now(&mut self, node: u32) {

@@ -79,12 +79,16 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid* 
     f->part = PART_LEN(how->max_acts);
     f->left = f->least = 0.0f;
     f->weigh = 0;
+    f->coarse = 1024.0f;
+    f->chance = 1;
     f->direct = false;
     f->start = 0;
     f->in_row = 0;
     return f;
 }
 void gs_flow_close(Flow* f) { delete f; }
+// sums of results from `from` on are rounded by chance (`flow_add`), as it begins from 1024
+void gs_flow_coarse(Flow* f, float from) { f->coarse = from; }
 // positions with `from` lines and more are weighed from now on (`flow_weigh`); 0: none
 void gs_flow_weigh(Flow* f, unsigned from) {
     if (from != 0 && f->weigh == 0) f->weighed.assign(f->H.max_nodes, 0);
