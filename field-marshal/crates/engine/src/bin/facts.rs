@@ -6,6 +6,9 @@ use std::hint::black_box;
 use std::time::Instant;
 use victris_engine::movemap::facts::{Facts, Stand, AWAY_TURNS, PAD_TURNS};
 use victris_engine::movemap::position;
+use victris_engine::geom::chebyshev;
+use victris_engine::rules::AttackKind;
+use victris_engine::state::{Area, EMPTY_AREA};
 use victris_engine::Engine;
 
 fn main() {
@@ -47,6 +50,26 @@ fn main() {
             time(&|s| { let mut s = *s; s.pads[0].available = false; s.pads[0].respawn_tick = s.tick + 12; black_box(f.pad(&s, 0, 0)); }),
             time(&|s| { let mut s = *s; s.pads[0].available = false; s.pads[0].respawn_tick = s.tick + 12; black_box(f.pad_moves(&s, 0, 0)); }),
             time(&|s| { black_box(f.away(s, 0, AWAY_TURNS)); }), time(&|s| { black_box(f.away_moves(s, 0, AWAY_TURNS)); }));
+    }
+    // the two near each other, and the first in the other's frost, thrown one to six turns ago
+    let (mut frosted, burst) = (Vec::new(), e.rules.attacks.iter().position(|a| a.is_burst()).unwrap());
+    let AttackKind::Area { fuse, radius, slow, .. } = e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Area { .. })).unwrap().kind else { unreachable!() };
+    for (k, s) in states.iter().filter(|s| chebyshev(s.fighters[0].pos, s.fighters[1].pos) <= 4).take(1000).enumerate() {
+        let (mut s, ago) = (*s, 1 + k as i32 % fuse);
+        s.areas[0] = Area { owner: 1, pos: s.fighters[0].pos, launched_tick: s.tick - ago, explodes_tick: s.tick - ago + fuse, radius, slow, ..EMPTY_AREA };
+        s.n_areas = 1;
+        s.fighters[1].cd_attack[burst] = 0;
+        frosted.push(s);
+    }
+    let near: Vec<_> = frosted.iter().map(|s| { let mut s = *s; s.n_areas = 0; s }).collect();
+    for (name, states, ask) in [("in frost, near: its moves", &frosted, false), ("near, no frost: its moves", &near, false), ("near: its moves if frost is thrown now", &near, true)] {
+        let mut us: Vec<f64> = states.iter().map(|s| {
+            let t = Instant::now();
+            black_box(if ask { f.push_moves_in_frost(&e, s, 0) } else { f.push_moves(&e, s, 0) });
+            t.elapsed().as_nanos() as f64 / 1000.0
+        }).collect();
+        us.sort_by(f64::total_cmp);
+        println!("a wall push, {name}: {:.1} us on average, half below {:.1}, one in a hundred over {:.1}", us.iter().sum::<f64>() / us.len() as f64, us[us.len() / 2], us[us.len() * 99 / 100]);
     }
     let count = |ask: &dyn Fn(&victris_engine::State) -> Stand| {
         let mut n = [0usize; 3];

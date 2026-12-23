@@ -24,12 +24,14 @@ use super::{bit, flip, flip_go, kind, parallel, position, put, turn_of, wait_of,
 use crate::events::Event;
 use crate::geom::{chebyshev, P};
 use crate::observe::can_see;
+use crate::pvsearch::KeyHasher;
 use crate::rules::AttackKind;
-use crate::state::{State, NO_BUFF};
+use crate::state::{Area, FState, State, EMPTY_AREA, NO_BUFF};
 use crate::stayout::{forced, lands, stays};
 use crate::step::zone_radius_at;
 use crate::Engine;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Mutex, OnceLock};
 
 /// From how many turns before a pad fills the race for it is looked at.
@@ -258,7 +260,12 @@ struct Look<'a> {
     clock: usize,
     /// by fighter, then by turn from this one on: the tiles a step from which is slowed
     slows: [Vec<Board>; 2],
-    known: HashMap<(usize, Foot, Foot, bool), bool>,
+    /// for a fighter that is not in the zone to come yet: how many turns it takes there, by floor tile and wait, and how many
+    /// there are, this one with them
+    walk: Option<(&'a [u8], usize)>,
+    known: HashMap<u64, bool, BuildHasherDefault<KeyHasher>>,
+    /// by turn and by who is asked for: the answer that last spoilt it, tried first the next time
+    spoils: HashMap<(usize, bool), usize>,
 }
 
 impl Look<'_> {
@@ -277,22 +284,39 @@ impl Look<'_> {
         })
     }
 
-    /// Is a turn that ends so sure for us (`ours`), or lost?
-    fn end(&mut self, turn: usize, ours: bool, us: (Foot, usize), them: (Foot, usize)) -> bool {
+    /// Is a turn that ends so sure for us (`ours`), or lost? `still`: the other could do nothing in it.
+    fn end(&mut self, turn: usize, ours: bool, us: (Foot, usize), them: (Foot, usize), still: bool) -> bool {
         let f = self.f;
-        let clock = self.clock.saturating_sub(turn);
+        let mut clock = self.clock.saturating_sub(turn);
+        if still && matches!(f.kind, Kind::Push(_)) {
+            clock = clock.max(1);
+        }
         if let Some(who) = f.taken(clock, (us.0 .0, us.1), (them.0 .0, them.1)) {
             return who == if ours { Stand::Sure } else { Stand::Lost };
         }
         let (a, b) = f.m.after(us.0 .0, them.0 .0, us.1, them.1);
         let (us, them) = ((a, us.0 .1), (b, them.0 .1));
+        if let Some((turns, left)) = self.walk {
+            // (slowed or stunned it takes that much longer)
+            let w = us.1;
+            let (late, wait) = (w.held.max(w.step - 1).max(0), f.m.wait(w.step.clamp(0, 1), w.dash).unwrap_or(0));
+            let way = turns[f.m.place[a as usize] as usize * f.m.waits.len() + wait] as usize;
+            if way > 0 && way + late as usize > left.saturating_sub(turn + 1) {
+                return !ours;
+            }
+        }
         let sets = &f.then[clock.min(f.then.len() - 1)];
-        if let (Some(x), Some(y)) = (self.on_map(turn + 1, 0, us), self.on_map(turn + 1, 1, them)) {
-            return if ours { f.small.has(&f.m, sets[0], x, y) } else { f.small.has(&f.m, sets[1], y, x) };
+        let on = [self.on_map(turn + 1, 0, us), self.on_map(turn + 1, 1, them)];
+        if on != [None; 2] {
+            // one that is slowed or stunned is never better off for it: often that settles it
+            let (x, y) = (on[0].unwrap_or((us.0, near(&f.m, us.1))), on[1].unwrap_or((them.0, near(&f.m, them.1))));
+            let is = if ours { f.small.has(&f.m, sets[0], x, y) } else { f.small.has(&f.m, sets[1], y, x) };
+            if (on[0].is_some() || is != ours) && (on[1].is_some() || is == ours) {
+                return is;
+            }
         }
         // (slowed or stunned it is taken here as if it were not: these sets ask for the tiles and for a dash just made)
-        let near = |(t, w): Foot| (t, f.m.waits.iter().position(|x| *x == w).or_else(|| f.m.wait(w.step.clamp(0, 1), w.dash).filter(|i| f.m.waits[*i].held == 0)).unwrap_or(0));
-        let (x, y) = (near(us), near(them));
+        let (x, y) = ((us.0, near(&f.m, us.1)), (them.0, near(&f.m, them.1)));
         match f.kind {
             Kind::Push(sets) => {
                 let [harmless, slam] = sets[clock.min(1)];
@@ -316,20 +340,38 @@ impl Look<'_> {
 
     /// The same as a turn begins.
     fn start(&mut self, turn: usize, ours: bool, us: Foot, them: Foot) -> bool {
-        if let Some(x) = self.known.get(&(turn, us, them, ours)) {
+        let key = [us, them].iter().fold((turn * 2 + ours as usize) as u64, |k, (t, w)| [w.step, w.dash, w.held].iter().fold(k << 9 | *t as u64, |k, x| k << 5 | *x as u64));
+        if let Some(x) = self.known.get(&key) {
             return *x;
         }
         let a: Vec<_> = self.goes(turn, 0, us).collect();
         let b: Vec<_> = self.goes(turn, 1, them).collect();
-        let mut end = |(ga, wa): (usize, Wait), (gb, wb): (usize, Wait)| self.end(turn, ours, ((us.0, wa), ga), ((them.0, wb), gb));
-        let x = if ours { a.iter().any(|a| b.iter().all(|b| end(*a, *b))) } else { b.iter().any(|b| a.iter().all(|a| end(*a, *b))) };
-        self.known.insert((turn, us, them, ours), x);
+        let (mine, answers) = if ours { (&a, &b) } else { (&b, &a) };
+        let mut first = self.spoils.get(&(turn, ours)).copied().unwrap_or(0);
+        let mut x = false;
+        for m in mine {
+            let mut spoilt = false;
+            let then = |g: usize| answers.iter().filter(move |r| r.0 == g).chain(answers.iter().filter(move |r| r.0 != g));
+            for r in then(first) {
+                let ((ga, wa), (gb, wb)) = if ours { (*m, *r) } else { (*r, *m) };
+                if !self.end(turn, ours, ((us.0, wa), ga), ((them.0, wb), gb), them.1.held > 0) {
+                    (first, spoilt) = (r.0, true);
+                    break;
+                }
+            }
+            if !spoilt {
+                x = true;
+                break;
+            }
+        }
+        self.spoils.insert((turn, ours), first);
+        self.known.insert(key, x);
         x
     }
 
     fn stand(&mut self, us: Foot, them: Foot) -> Stand {
         // (a blast near by: a turn is looked ahead at least)
-        if let (Some(a), Some(b), true) = (self.on_map(0, 0, us), self.on_map(0, 1, them), self.slows.iter().all(Vec::is_empty)) {
+        if let (Some(a), Some(b), true) = (self.on_map(0, 0, us), self.on_map(0, 1, them), self.slows.iter().all(Vec::is_empty) && self.walk.is_none()) {
             return self.f.stand(self.clock, a, b);
         }
         if self.start(0, true, us, them) {
@@ -348,9 +390,9 @@ impl Look<'_> {
             let mut n = Replies { all: theirs.len() as u8, ..Replies::default() };
             for (gb, wb) in &theirs {
                 let (a, b) = (((us.0, wa), ga), ((them.0, *wb), *gb));
-                if self.end(0, true, a, b) {
+                if self.end(0, true, a, b, them.1.held > 0) {
                     n.sure += 1;
-                } else if self.end(0, false, a, b) {
+                } else if self.end(0, false, a, b, them.1.held > 0) {
                     n.lost += 1;
                 }
             }
@@ -358,6 +400,12 @@ impl Look<'_> {
         }
         out
     }
+}
+
+/// The wait on the map that comes nearest to one that need not be on it: a slowed step counts as a step just made.
+fn near(m: &MoveMap, w: Wait) -> usize {
+    let same = m.waits.iter().position(|x| *x == w);
+    same.or_else(|| m.wait(w.step.clamp(0, 1), w.dash)).or_else(|| m.wait(0, w.dash)).unwrap_or(0)
 }
 
 /// A shot or blast in the air, and what our moves make of it.
@@ -374,6 +422,8 @@ pub struct Facts {
     dodge: Dodge<'static>,
     /// which attack the push is, and by how far the zone reaches, the widest first, who stays out of it
     push: Option<(usize, Vec<(i32, Family)>)>,
+    /// by the same zones, how many turns it takes into each, by floor tile and wait
+    walks: Vec<Vec<u8>>,
     /// the races, and by pad: which one, and the mirror that takes the pad there
     races: Vec<Family>,
     pads: Vec<(usize, Mirror)>,
@@ -400,7 +450,11 @@ impl Facts {
         let hit_from = turned(m, &hit_to);
         let (races, pads) = races(e, m);
         let (reach, turns) = reach(m);
-        Facts { m, push: push(e, m), races, pads, away: away(e, m, &hit_from), dodge, hit_from, hit_to, sees, reach, turns }
+        let push = push(e, m);
+        let inside = |r: i32| -> Vec<usize> { (0..m.tiles.len()).filter(|t| chebyshev(m.tile(m.tiles[*t]), e.map.center) <= r).collect() };
+        let walk = |r: i32| -> Vec<u8> { turns.chunks(m.tiles.len()).map(|to| inside(r).iter().map(|t| to[*t]).min().unwrap_or(u8::MAX)).collect() };
+        let walks = push.iter().flat_map(|p| &p.1).map(|z| walk(z.0)).collect();
+        Facts { m, push, walks, races, pads, away: away(e, m, &hit_from), dodge, hit_from, hit_to, sees, reach, turns }
     }
 
     /// The ones for this engine's map and rules, worked out once (some seconds) and kept.
@@ -430,7 +484,7 @@ impl Facts {
         let m = self.m;
         let foot = |x: usize| -> Foot { (flip(m.w, m.h, m.tile_at(s.fighters[x].pos) as usize, mi) as u16, wait_of(s, x)) };
         let slows = |x: usize| self.dodge.slowing(s, x).slows.iter().map(|b| m.flipped(b, mi)).collect();
-        (Look { f, d: &self.dodge, clock, slows: [slows(i), slows(1 - i)], known: HashMap::new() }, foot(i), foot(1 - i))
+        (Look { f, d: &self.dodge, clock, slows: [slows(i), slows(1 - i)], walk: None, known: HashMap::default(), spoils: HashMap::new() }, foot(i), foot(1 - i))
     }
 
     // ---------------------------------------------------------------- pads
@@ -469,9 +523,10 @@ impl Facts {
 
     // ---------------------------------------------------------------- the other's push
 
-    /// Does fighter `i` of `s` surely stay out of the other's wall pushes for good, and in the zone? Lost: the other can
-    /// force it into one or out of the zone. The zone is the one there will be in `ZONE_AHEAD` turns for a fighter
-    /// that is in that, else the one there is; outside that one it is not looked at. None: there is no push.
+    /// Does fighter `i` of `s` surely stay out of the other's wall pushes, and in the zone, for as long as the zone is as it is
+    /// looked at? Lost: the other can force it into a wall or out of the zone. The zone looked at is the one there will be in
+    /// `ZONE_AHEAD` turns for a fighter that is in that; else the one there is, with time left to walk into the
+    /// next, the other standing in the way not reckoned with (and what was sure in the one may not be in the next); outside that too it is left out. None: there is no push.
     pub fn push(&self, e: &Engine, s: &State, i: usize) -> Option<Stand> {
         let (mut l, us, them) = self.push_look(e, s, i)?;
         Some(l.stand(us, them))
@@ -483,12 +538,65 @@ impl Facts {
         Some(l.moves(us, them))
     }
 
+    /// The same if the other may also throw its frost in this turn, on the tile the move leads to: sure or lost whichever of
+    /// push, frost and nothing it chooses. As `push_moves` while its frost is not ready. (Some thousandths of a second
+    /// where the two are near each other: once a turn, not for every place of a search.)
+    pub fn push_moves_in_frost(&self, e: &Engine, s: &State, i: usize) -> Option<Moves> {
+        let (m, o) = (self.m, &s.fighters[1 - i]);
+        let frost = e.rules.attacks.iter().zip(&o.cd_attack).find_map(|(a, cd)| match a.kind {
+            AttackKind::Area { range, fuse, radius, .. } if *cd <= 0 && o.state == FState::Idle => Some((range, fuse, radius)),
+            _ => None,
+        });
+        let Some((range, fuse, radius)) = frost else { return self.push_moves(e, s, i) };
+        let (mut plain, us, them) = self.push_look(e, s, i)?;
+        let theirs: Vec<_> = plain.goes(0, 1, them).collect();
+        let mut thrown: HashMap<u16, Look> = HashMap::new();
+        let mut out = [None; GOS];
+        for (ga, wa) in plain.goes(0, 0, us).collect::<Vec<_>>() {
+            let mut n = Replies { all: theirs.len() as u8, ..Replies::default() };
+            for (gb, wb) in &theirs {
+                let (at, from) = m.after(us.0, them.0, ga, *gb);
+                let (a, b) = (((us.0, wa), ga), ((them.0, *wb), *gb));
+                let mut sure = plain.end(0, true, a, b, them.1.held > 0);
+                let mut lost = !sure && plain.end(0, false, a, b, them.1.held > 0);
+                let (p, q) = (m.tile(from), m.tile(at));
+                if p != q && chebyshev(p, q) <= range.min(e.rules.sight_radius) && e.map.has_line_of_sight(p, q) {
+                    let l = thrown.entry(at).or_insert_with(|| {
+                        let mut l = self.push_look(e, s, i).unwrap().0;
+                        // (it slows from the next turn on)
+                        let blast = Area { pos: q, launched_tick: s.tick, explodes_tick: s.tick + fuse, radius, ..EMPTY_AREA };
+                        let slows = &mut l.slows[0];
+                        for (k, b) in self.dodge.blast(&blast, s.tick + 1).slows.iter().enumerate() {
+                            slows.resize(slows.len().max(k + 2), EMPTY);
+                            slows[k + 1] = std::array::from_fn(|x| slows[k + 1][x] | b[x]);
+                        }
+                        l
+                    });
+                    // (it throws in place of the push)
+                    let still = l.end(0, true, a, b, true);
+                    lost |= !still && l.end(0, false, a, b, true);
+                    sure &= still;
+                }
+                (n.sure, n.lost) = (n.sure + sure as u8, n.lost + lost as u8);
+            }
+            out[ga] = Some(n);
+        }
+        Some(out)
+    }
+
     fn push_look(&self, e: &Engine, s: &State, i: usize) -> Option<(Look<'_>, Foot, Foot)> {
         let (burst, zones) = self.push.as_ref()?;
         let out = chebyshev(s.fighters[i].pos, e.map.center);
         let to_come = zone_radius_at(&e.rules, &e.map, s.tick + ZONE_AHEAD);
-        let f = [to_come, s.zone_radius].iter().filter(|r| out <= **r).find_map(|r| zones.iter().find(|z| z.0 <= *r)).unwrap_or(&zones[0]);
-        Some(self.look(&f.1, s.fighters[1 - i].cd_attack[*burst].max(0) as usize, s, i, self.m.mirrors[0]))
+        let of = |r: i32| zones.iter().position(|z| z.0 <= r).unwrap_or(zones.len() - 1);
+        let k = [to_come, s.zone_radius].iter().find(|r| out <= **r).map_or(0, |r| of(*r));
+        let mut look = self.look(&zones[k].1, s.fighters[1 - i].cd_attack[*burst].max(0) as usize, s, i, self.m.mirrors[0]);
+        if to_come < out && out <= s.zone_radius {
+            // (in it as the turn ends in which it closes)
+            let next = (s.tick..).find(|t| zone_radius_at(&e.rules, &e.map, *t) < s.zone_radius).unwrap();
+            look.0.walk = Some((&self.walks[of(zone_radius_at(&e.rules, &e.map, next))], (next + 1 - s.tick) as usize));
+        }
+        Some(look)
     }
 
     // ---------------------------------------------------------------- out of sight
@@ -894,6 +1002,93 @@ mod tests {
         assert!(seen[0] > 500 && seen[1] > 50 && seen[2] > 20 && thrown > 100, "{seen:?} {thrown}");
     }
 
+    /// With the push ready: where it is said to be lost the other has a reply after which we are in a wall, or it is
+    /// said to be lost still, whatever we do. And a move that is sure in frost is sure after the frost is thrown.
+    #[test]
+    fn lost_stays_lost_and_frost_is_foreseen() {
+        let (f, e) = facts();
+        let burst = f.push.as_ref().unwrap().0;
+        let frost = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Area { .. })).unwrap();
+        let (mut dice, mut lost, mut held, mut slowed, mut thrown, mut worse) = (Dice(11), 0, 0, 0, 0, 0);
+        for k in 0..1500 {
+            let mut s = some(f, &e, &mut dice, 4, k % 2 == 0);
+            let i = k % 2;
+            (s.fighters[1 - i].cd_attack[burst], s.fighters[1 - i].cd_attack[frost]) = (0, 0);
+            let still = s.fighters[1 - i].state != FState::Idle;
+            let (ours, theirs) = (may(f, &s, i), may(f, &s, 1 - i));
+            let play = |ga: usize, gb: usize, attack: AttackIn| {
+                let (mut n, mut t) = (s, [RawTurn::IDLE; 2]);
+                (t[i], t[1 - i]) = (turn_of(ga), RawTurn { attack, ..turn_of(gb) });
+                (e.step(&mut n, &t).slammed[i], n)
+            };
+            let push = AttackIn::Named { attack: burst as u8, target: TargetIn::Missing };
+            if f.push(&e, &s, i) == Some(Stand::Lost) {
+                lost += 1;
+                held += still as i32;
+                slowed += s.fighters.iter().any(|x| x.cd_move > 1) as i32;
+                let gone = |ga: usize, gb: usize| play(ga, gb, push).0 || f.push(&e, &play(ga, gb, AttackIn::None).1, i) == Some(Stand::Lost);
+                assert!(theirs.iter().any(|gb| ours.iter().all(|ga| gone(*ga, *gb))), "{:?} {:?}", s.fighters.map(|f| (f.pos, f.cd_move, f.cd_dash, f.state, f.state_end)), s.areas());
+            }
+            let (plain, moves) = (f.push_moves(&e, &s, i).unwrap(), f.push_moves_in_frost(&e, &s, i).unwrap());
+            for ga in 0..GOS {
+                let (Some(p), Some(r)) = (plain[ga], moves[ga]) else { assert!(plain[ga].is_none() && moves[ga].is_none()); continue };
+                assert!(r.sure <= p.sure && r.lost >= p.lost && r.all == p.all);
+                worse += (p.stand() == Stand::Sure && r.stand() != Stand::Sure) as i32;
+                if r.stand() == Stand::Sure {
+                    for gb in &theirs {
+                        let at = play(ga, *gb, AttackIn::None).1.fighters[i].pos;
+                        let (hit, n) = play(ga, *gb, AttackIn::Named { attack: frost as u8, target: TargetIn::Tile(at) });
+                        thrown += (n.n_areas > s.n_areas) as i32;
+                        assert!(!hit && f.push(&e, &n, i) == Some(Stand::Sure), "{ga} {gb} {:?} {:?}", s.fighters.map(|f| (f.pos, f.cd_move, f.cd_dash, f.state, f.state_end)), s.areas());
+                    }
+                }
+            }
+        }
+        assert!(lost > 40 && held > 2 && slowed > 2 && thrown > 1000 && worse > 50, "{lost} {held} {slowed} {thrown} {worse}");
+    }
+
+    /// A fighter that is not in the next zone yet and makes only sure moves is in it when it closes, and never out before;
+    /// now and then the other stands in its way (not one time in 200).
+    #[test]
+    fn who_stays_sure_walks_with_the_zone() {
+        let (f, e) = facts();
+        let (mut dice, mut walks, mut stuck, mut late) = (Dice(9), 0, 0, 0);
+        let z = &e.rules.zone;
+        for k in 0..6000 {
+            let mut s = some(f, &e, &mut dice, 20, false);
+            let i = k % 2;
+            let first = z.start_tick + z.interval * (1 + dice.below(3) as i32) - 1 - dice.below(20) as i32;
+            s.fighters.iter_mut().for_each(|x| x.state_end += first - s.tick);
+            (s.tick, s.zone_radius) = (first, zone_radius_at(&e.rules, &e.map, first - 1));
+            (0..e.map.pads.len()).for_each(|p| s.pads[p].respawn_tick = 9999);
+            let next = zone_radius_at(&e.rules, &e.map, first + 24);
+            let out = |s: &State| chebyshev(s.fighters[i].pos, e.map.center);
+            if next == s.zone_radius || out(&s) > s.zone_radius || out(&s) <= next || f.push(&e, &s, i) != Some(Stand::Sure) {
+                continue;
+            }
+            walks += 1;
+            for _ in 0..30 {
+                // (once in the next zone the map says it for that one, and it may not be sure there)
+                if out(&s) <= next {
+                    break;
+                }
+                let moves = f.push_moves(&e, &s, i).unwrap();
+                let sure: Vec<usize> = (0..GOS).filter(|g| moves[*g].is_some_and(|r| r.stand() == Stand::Sure)).collect();
+                if sure.is_empty() {
+                    stuck += 1;
+                    break;
+                }
+                let theirs = may(f, &s, 1 - i);
+                let mut t = [RawTurn::IDLE; 2];
+                (t[i], t[1 - i]) = (turn_of(sure[dice.below(sure.len())]), turn_of(theirs[dice.below(theirs.len())]));
+                e.step(&mut s, &t);
+                assert_eq!(s.fighters[i].ticks_outside, 0);
+            }
+            late += (out(&s) > next) as i32;
+        }
+        assert!(walks > 1000 && late == stuck && stuck * 200 < walks, "{walks} {stuck} {late}");
+    }
+
     #[test]
     fn getting_away_is_said_as_the_engine_plays_it() {
         let (f, e) = facts();
@@ -903,10 +1098,8 @@ mod tests {
             let (i, turns) = (k % 2, 1 + k % AWAY_TURNS);
             seen[f.away(&s, i, turns) as usize] += 1;
             agrees(f, &e, &s, i, f.away(&s, i, turns), f.away_moves(&s, i, turns), |n, _| {
-                let near = |x: usize| f.at(n, x).unwrap_or((f.m.tile_at(n.fighters[x].pos), 0));
-                let (us, them) = (near(i), near(1 - i));
                 // (slowed or stunned: how it stands to shots is not on the map, the fact takes it as not slowed)
-                let us = if f.at(n, i).is_some() { us } else { (us.0, f.m.wait(wait_of(n, i).step.clamp(0, 1), n.fighters[i].cd_dash).unwrap_or(0)) };
+                let [us, them] = [i, 1 - i].map(|x| (f.m.tile_at(n.fighters[x].pos), near(f.m, wait_of(n, x))));
                 let gone = !can_see(&e.rules, &e.map, n.fighters[0].pos, n.fighters[1].pos) && !bit(f.hit_from(us), them.0 as usize);
                 if gone { Stand::Sure } else if turns == 1 { Stand::Lost } else { f.away(n, i, turns - 1) }
             });
