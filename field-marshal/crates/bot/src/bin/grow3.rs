@@ -9059,14 +9059,15 @@ fn main() {
             // no more than that share of a batch is left, or the room is used up; --wave-keep: how much of the room what is known may take)
             let stream = num("--wave-stream", 0.0) as f32;
             let mut on = (stream > 0.0).then(|| marshal::mill::wave::Stream { share: num("--wave-keep", 0.5) as f32, ..Default::default() });
-            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, (0, 0.02f32))).collect();
+            let mut left: std::collections::VecDeque<_> = all.into_iter().map(|g| (g, (0, 0.0f32))).collect();
             let mut size = size;
             // (in a stream: beside how often each has been tried there is how much of the room it seems to take. Hard ones rest on so much that few
             // of them fill it)
-            const FILL: f32 = 0.4;
+            let fill = num("--wave-fill", 0.4) as f32;
+            let least = fill / size as f32;
             while !left.is_empty() {
                 // (those that go on last)
-                let (mut part, old): (Vec<_>, Vec<_>) = left.drain(..if on.is_some() { left.iter().scan(0.0, |w, g| { *w += g.1.1; Some(*w) }).take_while(|w| *w <= FILL).count().clamp(1, size) } else { size }.min(left.len())).partition(|g| on.is_none() || g.1.0 == 0);
+                let (mut part, old): (Vec<_>, Vec<_>) = left.drain(..if on.is_some() { left.iter().scan(0.0, |w, g| { *w += g.1.1.max(least); Some(*w) }).take_while(|w| *w <= fill * 1.001).count().clamp(1, size) } else { size }.min(left.len())).partition(|g| on.is_none() || g.1.0 == 0);
                 let fresh = part.len();
                 part.extend(old);
                 let (part, seen): (Vec<_>, Vec<(u32, f32)>) = part.into_iter().unzip();
@@ -9112,7 +9113,7 @@ fn main() {
                         continue;
                     }
                     if let Some(on) = on.take_if(|_| d == max) {
-                        hints.stream = Some(marshal::mill::wave::Stream { enough: if left.is_empty() { 0 } else { (stream * part.len() as f32) as usize }, ..on });
+                        hints.stream = Some(marshal::mill::wave::Stream { enough: if left.is_empty() { 0 } else { (stream * part.len() as f32) as usize }, thin: if left.is_empty() { 0.0 } else { num("--wave-thin", 0.0) as f32 }, ..on });
                     }
                     let solved = marshal::mill::wave::solve(given, d, num("--wave-eps", 0.004) as f32, num("--wave-most", 60.0) as u32, num("--wave-tries", 4.0) as u32, room, &by, &mut hints, shelf.as_mut());
                     let sound = hints.stream.as_ref().map(|s| s.sound);
@@ -9142,7 +9143,9 @@ fn main() {
                                     continue;
                                 }
                                 if again && !asked.settled(&v, near) && tried < goes {
-                                    rest.push((g.clone(), (tried + 1, seems)));
+                                    // (a short solve, ended so that others come in, is no try)
+                                    let short = sound == Some(true) && went.waves < 300 && !left.is_empty() && num("--wave-thin", 0.0) > 0.0;
+                                    rest.push((g.clone(), (tried + !short as u32, seems)));
                                     continue;
                                 }
                                 if tried > 0 && d < max && on.is_none() {
@@ -9156,7 +9159,7 @@ fn main() {
                             if sound == Some(true) {
                                 // (those that are set aside need as much each as those that are not, or more)
                                 let each = full / rest.len().max(1) as f32;
-                                rest.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each.max(0.02));
+                                rest.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each);
                                 aside.iter_mut().for_each(|g: &mut (_, (u32, f32))| g.1.1 = each.max(g.1.1));
                                 if !aside.is_empty() {
                                     eprintln!("{} set aside, {:.3} of the room each", aside.len(), each);

@@ -139,6 +139,9 @@ pub struct Hints {
 #[derive(Default)]
 pub struct Stream {
     pub enough: usize,
+    /// It also ends as soon as fewer positions than this are worked on in a wave (0: never), once it was twice as many or 100 waves have gone: a
+    /// wave has its price with nothing in it (2.4 ms on the M5 Air), so others are to come in then.
+    pub thin: f32,
     /// of the room: what the positions that are kept may take up
     pub share: f32,
     pub left: victris_gpu::wave::Carry,
@@ -753,6 +756,8 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     let at_once: u32 = std::env::var("WAVE_AT_ONCE").map_or(8, |v| v.parse().unwrap());
     // (of each kind of room: what was used before the last waves, and how many those were)
     let (mut used, mut ran) = (gpu.wave_used(&room), 1u32);
+    // (how many positions the last waves worked on, each, and the most so far)
+    let (mut before, mut most_each) = ((0u32, 0u64), 0f32);
     went.ms[0] = t0.elapsed().as_secs_f64() * 1e3;
     let l = gpu.wave_first();
     went.run(gpu, &l)?;
@@ -838,6 +843,18 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
             }
             if hints.stream.as_ref().is_some_and(|on| all.len() - solved as usize <= on.enough) {
                 break;
+            }
+            if let Some(on) = hints.stream.as_ref().filter(|on| on.thin > 0.0) {
+                let (sums, waves, _) = gpu.wave_sums();
+                let worked: u64 = sums.iter().map(|s| s[0] as u64).sum();
+                if waves >= before.0 + 16 {
+                    let each = (worked - before.1) as f32 / (waves - before.0) as f32;
+                    most_each = most_each.max(each);
+                    before = (waves, worked);
+                    if each < on.thin && (most_each >= 2.0 * on.thin || waves >= 100) {
+                        break;
+                    }
+                }
             }
             if stuck {
                 gpu.wave_give_up();
