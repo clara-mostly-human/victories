@@ -219,3 +219,36 @@ pub fn score(e: &Engine, s: &State, x: usize, m: Mode, cap: f64) -> f64 {
     };
     v.clamp(-cap, cap)
 }
+
+/// What each move of fighter `x` (`movemap::GOS`) gives up of the plan, in the points of `score`: how far
+/// the place it leads to serves the mode of this position less than the best place does. The other is
+/// taken to stand still.
+pub fn plan_costs(e: &Engine, s: &State, x: usize, cap: f64) -> [f32; crate::movemap::GOS] {
+    use crate::movemap::{turn_of, GOS};
+    let f = &s.fighters[x];
+    let mut out = [0.0; GOS];
+    if f.state != crate::state::FState::Idle || s.result.is_some() || !f.alive || !s.fighters[1 - x].alive {
+        return out;
+    }
+    let mode = choose(e, s, x);
+    let may = |g: usize| match g {
+        0 => true,
+        1..=8 => f.cd_move == 0 && !e.map.step_blocked(f.pos, g as u8 - 1),
+        _ => f.cd_dash == 0,
+    };
+    let serves: Vec<(usize, f64)> = (0..GOS)
+        .filter(|g| may(*g))
+        .map(|g| {
+            let mut n = *s;
+            let mut both = [crate::RawTurn::IDLE; 2];
+            both[x] = turn_of(g);
+            e.step(&mut n, &both);
+            // (a pad taken by the move is the plan done)
+            let taken = matches!(mode, Mode::Pad(_)) && buff_left(&n, x) > buff_left(s, x);
+            (g, if taken { cap } else { score(e, &n, x, mode, cap) })
+        })
+        .collect();
+    let best = serves.iter().map(|v| v.1).fold(f64::MIN, f64::max);
+    serves.iter().for_each(|(g, v)| out[*g] = (best - v) as f32);
+    out
+}

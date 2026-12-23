@@ -1,0 +1,154 @@
+//! What a position in real games led to, for pricing what a move leaves behind.
+//!
+//! leave LIST DIR OUT [--every 4] [--net NET.json] [--setups FILE]
+//!
+//! LIST has one game a line: id, a number, the names of fighter 0 and 1 with a | between. Writes rows of
+//! [`WIDTH`] f32 to OUT.turns (every Nth turn with the other in sight, both seats) and to OUT.sure (every
+//! turn in which a wall push would land whatever the other does with its feet), and the names to OUT.names.
+//! Columns: `COLUMNS`. `value` is the network's, -1 to 1, `gain` and `ogain` what the best setup that is on wins
+//! us and them, `caught` what the move played costs in wall pushes to come (`StayOut::price`) and `cleared`
+//! what the cheapest move would have; all 0 without the two files. A lead is our hp less theirs; `d10` is the lead 10 turns on (or at the end) less now's.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use victris_engine::geom::chebyshev;
+use victris_engine::movemap::{wait_of, MoveMap, GOS};
+use victris_engine::observe::can_see;
+use victris_engine::pvnet::PvNet;
+use victris_engine::replay::parse_replay;
+use victris_engine::searcher::{Pushes, Spot};
+use victris_engine::setupbook::Book;
+use victris_engine::state::{FState, State, NO_BUFF};
+use victris_engine::stayout::{go_of, StayOut};
+use victris_engine::turn::AttackIn;
+use victris_engine::Engine;
+
+const COLUMNS: &str = "game seat tick me them hp ohp step dash gun push frost ostep odash ogun opush ofrost power opower dist out oout \
+shots oshots areas oareas go attack d1 d3 d5 d10 d20 d40 result left sees sure_step sure_dash slammed ogo oattack value gain ogain caught cleared";
+const WIDTH: usize = 47;
+
+fn main() {
+    assert_eq!(COLUMNS.split_whitespace().count(), WIDTH);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (list, dir, out) = (std::fs::read_to_string(&args[0]).unwrap(), &args[1], &args[2]);
+    let every: usize = args.iter().position(|a| a == "--every").map_or(4, |i| args[i + 1].parse().unwrap());
+    let e = Engine::shipped("columns-21");
+    let m = MoveMap::new(&e, |_| true);
+    let p = Pushes::new(&e, &m, 1);
+    let opt = |n: &str| args.iter().position(|a| a == n).map(|i| &args[i + 1]);
+    let net = opt("--net").map(|p| PvNet::load(std::path::Path::new(p)).expect("a network"));
+    let book = opt("--setups").map(|p| {
+        let (b, refused) = Book::read(&e, &std::fs::read_to_string(p).expect("the setups"));
+        eprintln!("{} setups, {} lines not used {:?}", b.lines, refused.len(), refused.first());
+        b
+    });
+    let stay = net.as_ref().and_then(|_| StayOut::of(&e));
+    let games: Vec<&str> = list.lines().collect();
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut listed = String::new();
+    for n in games.iter().flat_map(|l| l.split('\t').nth(2).unwrap().split('|')) {
+        let next = names.len();
+        names.entry(n).or_insert_with(|| {
+            listed += &format!("{n}\n");
+            next
+        });
+    }
+    std::fs::write(format!("{out}.names"), listed).unwrap();
+    std::fs::write(format!("{out}.columns"), COLUMNS).unwrap();
+    let file = |end: &str| Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{out}.{end}")).unwrap()));
+    let (turns, sure) = (file("turns"), file("sure"));
+    let (next, odd) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|sc| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |x| x.get()) {
+            sc.spawn(|| loop {
+                let g = next.fetch_add(1, Relaxed);
+                let Some(line) = games.get(g) else { return };
+                let f: Vec<&str> = line.split('\t').collect();
+                let who: Vec<usize> = f[2].split('|').map(|n| names[n]).collect();
+                let Some(r) = std::fs::read_to_string(format!("{dir}/{}.jsonl", f[0])).ok().and_then(|t| parse_replay(&t).ok()).filter(|r| r.engine.map.w == e.map.w && r.engine.rules.hash == e.rules.hash) else {
+                    odd.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let e = &r.engine;
+                let mut s = e.new_match(r.seed);
+                let mut states: Vec<State> = vec![s];
+                let mut slams = Vec::new();
+                for t in &r.ticks {
+                    if s.result.is_some() {
+                        break;
+                    }
+                    slams.push(e.step(&mut s, &t.turns).slammed);
+                    states.push(s);
+                }
+                let n = slams.len();
+                let result = s.result.as_ref().and_then(|w| w.winner);
+                let named = |n: &str| e.rules.attacks.iter().position(|a| a.name == n).unwrap();
+                let (gun, frost) = (named("ranged"), named("frostburst"));
+                let burst = e.rules.attacks.iter().position(|a| a.is_burst()).unwrap();
+                let (mut a, mut b): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+                for k in 0..n {
+                    let s = &states[k];
+                    if !can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) {
+                        continue;
+                    }
+                    let w = [0, 1].map(|i| m.waits.iter().position(|w| *w == wait_of(s, i)));
+                    let mut value = None;
+                    for x in 0..2 {
+                        let o = 1 - x;
+                        let (me, them) = (&s.fighters[x], &s.fighters[o]);
+                        // a wall push that lands now, by what our feet have to do for it
+                        let (mut by_step, mut by_dash) = (false, false);
+                        if let (Some(wx), Some(wo), 0) = (w[x], w[o], me.cd_attack[burst]) {
+                            let spot = Spot { tiles: [m.tile_at(me.pos), m.tile_at(them.pos)], waits: [wx, wo] };
+                            for way in p.ways(&m, spot, 0).iter().filter(|w| w.escapes == 0) {
+                                *if way.go > 8 { &mut by_dash } else { &mut by_step } = true;
+                            }
+                        }
+                        let on = (k + g) % every == 0;
+                        if !on && !by_step && !by_dash {
+                            continue;
+                        }
+                        let v0 = net.as_ref().map_or(0.0, |n| *value.get_or_insert_with(|| n.eval(e, s).v0)) * if x == 0 { 1.0 } else { -1.0 };
+                        let gain = |i: usize| book.as_ref().and_then(|b| b.on(s, i)).map_or(0.0, |t| t.gain);
+                        let price = stay.map_or([0.0; GOS], |o| o.price(s, x));
+                        let may = stay.and_then(|o| o.may(s, x)).unwrap_or(0);
+                        let cheapest = (0..GOS).filter(|g| may >> g & 1 != 0).map(|g| price[g]).fold(f32::MAX, f32::min);
+                        let lead = |k: usize| (states[k.min(n)].fighters[x].hp - states[k.min(n)].fighters[o].hp) as f32;
+                        let out = |f: &victris_engine::state::Fighter| if f.state == FState::Idle { 0 } else { f.state_end - s.tick + 1 };
+                        let power = |f: &victris_engine::state::Fighter| if f.power_until == NO_BUFF { 0 } else { (f.power_until - s.tick).max(0) };
+                        let shots = |i: usize| s.projectiles[..s.n_projectiles as usize].iter().filter(|p| p.owner as usize == i).count();
+                        let areas = |i: usize| s.areas[..s.n_areas as usize].iter().filter(|p| p.owner as usize == i).count();
+                        let turn = |i: usize| {
+                            let t = &r.ticks[k].turns[i];
+                            (go_of(t) as f32, if let AttackIn::Named { attack, .. } = t.attack { attack as f32 } else { -1.0 })
+                        };
+                        let row: [f32; WIDTH] = [
+                            g as f32, x as f32, k as f32, who[x] as f32, who[o] as f32, me.hp as f32, them.hp as f32,
+                            me.cd_move as f32, me.cd_dash as f32, me.cd_attack[gun] as f32, me.cd_attack[burst] as f32, me.cd_attack[frost] as f32,
+                            them.cd_move as f32, them.cd_dash as f32, them.cd_attack[gun] as f32, them.cd_attack[burst] as f32, them.cd_attack[frost] as f32,
+                            power(me) as f32, power(them) as f32, chebyshev(me.pos, them.pos) as f32, out(me) as f32, out(them) as f32,
+                            shots(x) as f32, shots(o) as f32, areas(x) as f32, areas(o) as f32, turn(x).0, turn(x).1,
+                            lead(k + 1) - lead(k), lead(k + 3) - lead(k), lead(k + 5) - lead(k), lead(k + 10) - lead(k), lead(k + 20) - lead(k), lead(k + 40) - lead(k),
+                            result.map_or(0.0, |w| if w as usize == x + 1 { 1.0 } else { -1.0 }), (n - k) as f32,
+                            1.0, by_step as u8 as f32, by_dash as u8 as f32, slams[k][o] as u8 as f32, turn(o).0, turn(o).1,
+                            v0, gain(x), gain(o), price[turn(x).0 as usize], if may == 0 { 0.0 } else { cheapest },
+                        ];
+                        if on {
+                            a.extend(row);
+                        }
+                        if by_step || by_dash {
+                            b.extend(row);
+                        }
+                    }
+                }
+                for (f, v) in [(&turns, &a), (&sure, &b)] {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    f.lock().unwrap().write_all(&bytes).unwrap();
+                }
+            });
+        }
+    });
+    eprintln!("{} games, {} not used", games.len(), odd.into_inner());
+}

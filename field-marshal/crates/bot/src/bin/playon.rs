@@ -1,12 +1,15 @@
 //! playon: real games played on from chosen turns, by one playbook against another.
 //!
 //!   playon --at TICKS.tsv --games DIR --book A.json [--book B.json ...] --other O.json --iters N [--ticks 30]
-//!          [--again R] [--differ] [--threads T] > OUT
+//!          [--again R] [--differ] [--set WAITS ...] [--threads T] > OUT
 //!
 //! TICKS.tsv has a turn a line: game, seat, tick. Each game is replayed up to that turn, both fighters'
 //! trackers fed what each saw. From there the fighter in that seat plays with every --book in turn, the
 //! other with --other, for --ticks turns or to the end. --again R does it R times, each with one line more a
 //! move than the last (the search has no luck in it, so the same number of lines gives the same game).
+//! --set dash+push plays the turn on with our dash and push just used (any of dash, push, gun, frost, joined
+//! by +; "none" for as it was), every --book with every --set; both fighters then know each other's waits
+//! while they see each other.
 //! With --differ a turn is only played on when the books do not all begin with the same move.
 //! One line each: game, seat, tick, book, which time, hp ahead before and after 1, 2, 3... turns, the turns
 //! our fighter sent, what took hp ([turns after the start, 1 if it was ours, what, hp]), and the result if
@@ -17,7 +20,7 @@ use marshal::session::turn_json;
 use marshal::tracker::Tracker;
 use serde_json::{json, Value};
 use victris_engine::events::{visible_events, Event};
-use victris_engine::observe::View;
+use victris_engine::observe::{can_see, View};
 use victris_engine::replay::{parse_replay, Replay};
 use victris_engine::state::State;
 use victris_engine::turn::RawTurn;
@@ -40,7 +43,7 @@ struct Line {
 }
 
 /// The game from turn `at` on.
-fn play(r: &Replay, x: usize, at: usize, ours: &Playbook, theirs: &Playbook, ticks: usize) -> Line {
+fn play(r: &Replay, x: usize, at: usize, ours: &Playbook, theirs: &Playbook, ticks: usize, set: Option<&str>) -> Line {
     let e = &r.engine;
     pv_forget();
     let mut s: State = e.new_match(r.seed);
@@ -53,14 +56,34 @@ fn play(r: &Replay, x: usize, at: usize, ours: &Playbook, theirs: &Playbook, tic
             break;
         }
         let mut both = if k < at { r.ticks[k].turns } else { [RawTurn::IDLE; 2] };
+        if let Some(set) = set.filter(|_| k == at) {
+            for what in set.split('+').filter(|w| *w != "none") {
+                let attack = |n: &str| e.rules.attacks.iter().position(|a| a.name == n).unwrap();
+                let f = &mut s.fighters[x];
+                // as they stand a turn after the ability was used
+                match what {
+                    "dash" => f.cd_dash = f.cd_dash.max(e.rules.dash_cooldown - 1),
+                    "push" => f.cd_attack[attack("repulsor")] = e.rules.attacks[attack("repulsor")].cooldown - 1,
+                    "gun" => f.cd_attack[attack("ranged")] = e.rules.attacks[attack("ranged")].cooldown - 1,
+                    "frost" => f.cd_attack[attack("frostburst")] = e.rules.attacks[attack("frostburst")].cooldown - 1,
+                    _ => panic!("--set {what}"),
+                }
+            }
+            pv_forget();
+        }
         for i in 0..2 {
             let view = View::from_state(e, &s, i);
             let told: Vec<Value> = visible_events(e, &s, i, &events).iter().map(|ev| ev.to_json(e)).collect();
             trackers[i].observe(&view, &told, prev[i]);
+            if set.is_some() && k >= at && can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) {
+                if let Some(b) = trackers[i].belief.as_mut() {
+                    b.fighters = s.fighters;
+                }
+            }
             let pb = if i == x { ours } else { theirs };
             watch(&trackers[i], &view, pb);
             // (three real turns before it are decided too, so the search goes in with a tree as it would)
-            if k + 3 >= at {
+            if k + 3 >= at && (k >= at || set.is_none()) {
                 let d = decide(&trackers[i], &view, pb);
                 if k >= at {
                     both[i] = d.turn;
@@ -101,6 +124,10 @@ fn main() {
     let differ = args.iter().any(|a| a == "--differ");
     let dir = opt("--games").expect("--games DIR");
     let paths: Vec<&String> = args.iter().enumerate().filter(|(i, _)| *i > 0 && args[i - 1] == "--book").map(|(_, a)| a).collect();
+    let mut sets: Vec<Option<String>> = args.iter().enumerate().filter(|(i, _)| *i > 0 && args[i - 1] == "--set").map(|(_, a)| Some(a.clone())).collect();
+    if sets.is_empty() {
+        sets.push(None);
+    }
     let other = opt("--other").expect("--other O.json");
     let at = std::fs::read_to_string(opt("--at").expect("--at TICKS.tsv")).expect("cannot read --at");
     let rows: Vec<(String, usize, usize)> = at
@@ -113,6 +140,12 @@ fn main() {
     // every round of all the turns before the next one, so a run that is stopped has whole rounds
     let jobs: Vec<(usize, usize)> = (0..again).flat_map(|a| (0..rows.len()).map(move |i| (a, i))).collect();
     let rounds: Vec<(Vec<(String, Playbook)>, Playbook)> = (0..again as u64).map(|a| (paths.iter().map(|p| book(p, iters + a)).collect(), book(&other, iters + a).1)).collect();
+    // what a bot that has been up for a minute has ready
+    for (books, other) in rounds.first() {
+        for b in books.iter().map(|b| &b.1).chain([other]) {
+            marshal::policy::ready(b, &["columns-21".to_string()]);
+        }
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..number("--threads", 4) {
@@ -122,13 +155,14 @@ fn main() {
                 let Some(r) = std::fs::read_to_string(format!("{dir}/{id}.jsonl")).ok().and_then(|t| parse_replay(&t).ok()).filter(|r| *tick < r.ticks.len()) else { continue };
                 let (books, other) = &rounds[*a];
                 if differ {
-                    let first: Vec<Value> = books.iter().flat_map(|(_, b)| play(&r, *x, *tick, b, other, 1).sent).collect();
+                    let first: Vec<Value> = books.iter().flat_map(|(_, b)| play(&r, *x, *tick, b, other, 1, None).sent).collect();
                     if first.windows(2).all(|w| w[0] == w[1]) {
                         continue;
                     }
                 }
-                for (name, b) in books {
-                    let Line { lead, sent, hits, result } = play(&r, *x, *tick, b, other, ticks);
+                for (name, b, set) in books.iter().flat_map(|(n, b)| sets.iter().map(move |s| (n, b, s))) {
+                    let Line { lead, sent, hits, result } = play(&r, *x, *tick, b, other, ticks, set.as_deref());
+                    let name = set.as_ref().map_or(name.clone(), |s| format!("{name}/{s}"));
                     println!("{}", json!({ "g": id, "x": x, "t": tick, "book": name, "again": a, "lead": lead, "sent": sent, "hits": hits, "result": result }));
                 }
             });

@@ -423,6 +423,19 @@ pub struct Playbook {
     /// (`searcher::sure_push`) is played in place of the learned search's turn when the engine
     /// says it wins at least this many hp more in the turn, in the worst case. 0: off.
     pub sure_push: i32,
+    /// `sure_push` also with a dash of ours, which costs more than it wins.
+    pub sure_push_dash: bool,
+    /// The searcher: a file of winning setups for every map it knows, `{setups}/{map}.jsonl`
+    /// (`setupbook`). Empty: off.
+    pub setups: String,
+    /// What a move gives up in setups (`searcher::setup_costs`: those of ours it misses, those of
+    /// theirs it lets them have), this much of the network's value for each hp, is taken off its
+    /// results at the root. The network's own value holds about half of a setup's worth already
+    /// (28,000 ladder games), so half the worth of an hp (0.005) is what is missing. 0: off.
+    pub setup_price: f64,
+    /// The strategy layer: what a move gives up of the plan for the phase of the game and who is
+    /// ahead (`strategy::plan_costs`), this much of the network's value for each point. 0: off.
+    pub plan_price: f64,
     /// In place of `stay_out`'s ruling out: every move that is not sure costs what such moves cost on the
     /// ladder in wall pushes (`StayOut::price`, in hp), this much of the network's value for each hp
     /// (the isolation network: 0.01), and the search weighs that against what the move gains.
@@ -767,6 +780,10 @@ impl Default for Playbook {
             tree_pv_carry: false,
             stay_out: false,
             sure_push: 0,
+            sure_push_dash: false,
+            setups: String::new(),
+            setup_price: 0.0,
+            plan_price: 0.0,
             stay_out_price: 0.0,
             tree_pv_corner_maps: Vec::new(),
             tree_pv_known: false,
@@ -1103,6 +1120,18 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_carry").and_then(Value::as_bool) {
             p.tree_pv_carry = x;
+        }
+        if let Some(x) = v.get("sure_push_dash").and_then(Value::as_bool) {
+            p.sure_push_dash = x;
+        }
+        if let Some(x) = v.get("setups").and_then(Value::as_str) {
+            p.setups = x.to_string();
+        }
+        if let Some(x) = v.get("setup_price").and_then(Value::as_f64) {
+            p.setup_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
+            p.plan_price = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("sure_push").and_then(Value::as_i64) {
             p.sure_push = x as i32;
@@ -2265,6 +2294,9 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     let on = pb.on_map(map);
     if on.stay_out || on.stay_out_price > 0.0 {
         victris_engine::stayout::StayOut::of(&Engine::shipped(map));
+    }
+    if on.setup_price > 0.0 {
+        setup_book(&on, &Engine::shipped(map));
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
@@ -3709,7 +3741,33 @@ fn dear_gos(pb: &Playbook, e: &Engine, s: &State, me: usize) -> [[f32; victris_e
             out[me] = o.price(s, me).map(|hp| hp * pb.stay_out_price as f32);
         }
     }
+    let mut add = |hp: [f32; victris_engine::movemap::GOS], price: f64| out[me].iter_mut().zip(&hp).for_each(|(o, hp)| *o += hp * price as f32);
+    if pb.setup_price > 0.0 {
+        if let Some(book) = setup_book(pb, e) {
+            add(victris_engine::searcher::setup_costs(e, book, s, me), pb.setup_price);
+        }
+    }
+    if pb.plan_price > 0.0 {
+        add(victris_engine::strategy::plan_costs(e, s, me, 5.0), pb.plan_price);
+    }
     out
+}
+
+/// The playbook's setups for the map of `e`, read once and kept (`None` when there are none).
+fn setup_book(pb: &Playbook, e: &Engine) -> Option<&'static victris_engine::setupbook::Book> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static BOOKS: OnceLock<Mutex<HashMap<String, Option<&'static victris_engine::setupbook::Book>>>> = OnceLock::new();
+    if pb.setups.is_empty() {
+        return None;
+    }
+    let path = format!("{}/{}.jsonl", pb.setups, e.map.name);
+    let mut m = BOOKS.get_or_init(Default::default).lock().ok()?;
+    *m.entry(path.clone()).or_insert_with(|| {
+        let (book, refused) = victris_engine::setupbook::Book::read(e, &std::fs::read_to_string(&path).ok()?);
+        eprintln!("setups: {} lines of {path}, {} not used {:?}", book.lines, refused.len(), refused.first());
+        Some(Box::leak(Box::new(book)))
+    })
 }
 
 fn allowed(gos: victris_engine::stayout::Gos, t: &RawTurn) -> bool {
@@ -3742,7 +3800,7 @@ fn pv_turn(t: &Tracker, pb: &Playbook, s: &State, root: &[Vec<(RawTurn, u32, f32
         }
     }
     if pb.sure_push > 0 {
-        if let Some(push) = victris_engine::searcher::sure_push(&t.engine, s, me, &turn, pb.sure_push) {
+        if let Some(push) = victris_engine::searcher::sure_push(&t.engine, s, me, &turn, pb.sure_push, pb.sure_push_dash) {
             // (worth what the search made of it, where it looked at it at all)
             q = root[me].iter().find(|a| a.0 == push && a.1 > 0).map_or(q, |a| a.2);
             turn = push;
