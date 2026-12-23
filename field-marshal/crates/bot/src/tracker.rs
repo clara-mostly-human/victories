@@ -111,10 +111,20 @@ pub struct Tracker {
     /// its gun as fired. Playbook `track_shot_origin` (off by default), or `VICTRIS_SHOT_FIX`
     /// in the environment for the measuring tools.
     pub shot_origin: bool,
+    /// An opponent that steps into view and fires in the same tick: we are told of its attack, but its shot (or blast)
+    /// can lie on a tile we don't see, behind a pillar. Without this only what lies in view is taken over, and the hit
+    /// comes as a surprise. Playbook `track_heard_shot` (off by default).
+    pub heard_shot: bool,
     /// Works out what the opponent did out of our sight from what is shown afterwards
     /// (`work_out`): its weapons' and its step's timers, and the pads it took. For a bot that
     /// looks positions up, which has to have them right. Playbook `track_unseen` (off by default).
     pub unseen_deeds: bool,
+    /// What an opponent out of sight can have taken: a pad we see empty and did not take was its doing, and tells what
+    /// it got; every guess of the search carries its own hp and pads (`policy::pv_guess_decide`). Without it a hidden
+    /// opponent has the hp it was last seen with, whatever pad it walks onto. With `unseen_deeds`. Playbook `track_healing`.
+    pub healing: bool,
+    /// (`healing`) the damage of ours it was told to have taken this tick
+    pub told_hurt: i32,
     /// (`unseen_deeds`) the opponent's hp when last seen (full until it has been), less the damage we were told of since
     known_hp: i32,
     /// (`unseen_deeds`) it came into view this tick and nothing shows whether by a step of its own
@@ -246,7 +256,10 @@ impl Tracker {
             possible: vec![false; n],
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
+            heard_shot: false,
             unseen_deeds: false,
+            healing: false,
+            told_hurt: 0,
             known_hp: full_hp,
             maybe_stepped: false,
             stats: TrackStats::default(),
@@ -276,7 +289,10 @@ impl Tracker {
             possible: vec![false; n],
             shots_seen: Vec::new(),
             shot_origin: shot_fix(),
+            heard_shot: false,
             unseen_deeds: false,
+            healing: false,
+            told_hurt: 0,
             known_hp: full_hp,
             maybe_stepped: false,
             stats: TrackStats::default(),
@@ -585,7 +601,19 @@ impl Tracker {
             // The opponent came into view. Where it was is a guess, so take what is visible
             // from the observation and assume its step is ready.
             let mut s = prev;
-            self.engine.step(&mut s, &turns(RawTurn::IDLE));
+            let mut theirs = RawTurn::IDLE;
+            if let (true, Some(x), Some((a, _))) = (self.heard_shot, &view.enemy, attack) {
+                // it fired from the tile it is on (or was pushed off since): its shot flies on in the belief, seen or not
+                let from = events.iter().filter(|e| e.get("kind").and_then(Value::as_str) == Some("projectile_spawn"));
+                let from = from.filter(|e| e.get("owner").and_then(Value::as_i64) == Some(self.enemy_id())).find_map(|e| as_tile(e.get("pos")));
+                let o = &mut s.fighters[1 - me];
+                o.pos = from.unwrap_or(x.pos);
+                (o.alive, o.state) = (true, FState::Idle);
+                o.cd_attack[a as usize] = 0;
+                o.power_until = x.power_ticks_left.map(|l| view.tick + l - 1).unwrap_or(NO_BUFF);
+                theirs = with_attack(RawTurn::IDLE);
+            }
+            self.engine.step(&mut s, &turns(theirs));
             self.overlay(&mut s, view);
             let o = &mut s.fighters[1 - me];
             o.cd_move = 0;
@@ -646,7 +674,8 @@ impl Tracker {
         let (e, enemy_no) = (&self.engine, (2 - me) as u8);
         // Out of sight it is moved on by a guess of its turns. A pad that only the guess has taken
         // is still there: what it took shows when it is seen again (below).
-        if let (Some(was), false) = (before.0, before.1) {
+        // (`healing`: from the very tick it goes out of sight on, else the pad was gone and what it gave was too)
+        if let (Some(was), true) = (before.0, !before.1 || self.healing && view.enemy.is_none()) {
             for (i, d) in e.map.pads.iter().enumerate() {
                 if !was.pads[i].available || s.pads[i].available || d.pos == s.fighters[me].pos || view.pickups.iter().any(|p| p.id as usize == i + 1 && p.ready_in > 0) {
                     continue;
@@ -668,10 +697,39 @@ impl Tracker {
             self.known_hp = was.fighters[1 - me].hp;
         }
         self.known_hp -= hurt as i32;
+        self.told_hurt = hurt as i32;
+        // A pad that was there as far as we knew, now seen empty, and we did not take it: it did, and we see how long ago.
+        let mut powered = None;
+        if let (true, Some(was), None, Some(pr)) = (self.healing, before.0, &view.enemy, e.rules.pickups.as_ref()) {
+            for p in view.pickups.iter().filter(|p| p.ready_in > 0 && was.pads[(p.id - 1) as usize].available) {
+                let ours = events.iter().any(|v| {
+                    v.get("kind").and_then(Value::as_str) == Some("pickup") && v.get("pad").and_then(Value::as_i64) == Some(p.id as i64) && v.get("fighter").and_then(Value::as_i64) != Some(enemy_no as i64)
+                });
+                if ours {
+                    continue;
+                }
+                match p.kind {
+                    victris_engine::map::PadKind::Health => {
+                        if let Some(h) = pr.health {
+                            self.known_hp = (self.known_hp + h.amount).min(e.rules.max_hp);
+                        }
+                    }
+                    victris_engine::map::PadKind::Power => {
+                        if let Some(q) = pr.power {
+                            let left = q.duration - (q.respawn - p.ready_in as i32);
+                            powered = (left > 0).then_some(view.tick + left - 1);
+                        }
+                    }
+                }
+            }
+        }
         let known = self.known_hp;
         let o = &mut s.fighters[1 - me];
         if view.enemy.is_none() && before.0.is_some() && known > 0 {
             o.hp = known;
+        }
+        if let Some(until) = powered {
+            o.power_until = until;
         }
         // What we are told it did this tick.
         for v in events.iter().filter(|v| of(v, "fighter") || of(v, "owner")) {
@@ -729,10 +787,23 @@ impl Tracker {
                     l.sort_unstable();
                     l.first().map(|p| p.1)
                 };
+                // The pads we now see empty that were there as far as we knew, and that we did not take: it did, and what it
+                // has more is from there. Without this the same pick-up was put on a second pad, which is still full.
+                let seen_empty = |power: bool, ready_in: Option<i32>| {
+                    if !self.healing {
+                        return 0;
+                    }
+                    view.pickups.iter().filter(move |p| p.ready_in > 0 && matches!(p.kind, victris_engine::map::PadKind::Power) == power && was.pads[(p.id - 1) as usize].available)
+                        .filter(move |p| ready_in.is_none_or(|r| (p.ready_in as i32 - r).abs() <= 1))
+                        .filter(|p| !events.iter().any(|v| {
+                            v.get("kind").and_then(Value::as_str) == Some("pickup") && v.get("pad").and_then(Value::as_i64) == Some(p.id as i64) && v.get("fighter").and_then(Value::as_i64) != Some(enemy_no as i64)
+                        }))
+                        .count() as i32
+                };
                 // its power-up runs for a fixed time from the pick-up
                 if let (Some(left), Some(p)) = (x.power_ticks_left, pr.power) {
                     let ago = p.duration - left;
-                    if (0..=since).contains(&ago) {
+                    if (0..=since).contains(&ago) && seen_empty(true, Some(p.respawn - ago)) == 0 {
                         if let Some(i) = near(true, ago, &s) {
                             s.pads[i] = Pad { available: false, respawn_tick: view.tick - ago + p.respawn };
                         }
@@ -740,7 +811,7 @@ impl Tracker {
                 }
                 // more hp than it had: a health pad, some time since it was last seen
                 if let Some(h) = pr.health {
-                    for _ in 0..(x.hp - known + h.amount - 1) / h.amount {
+                    for _ in seen_empty(false, None)..(x.hp - known + h.amount - 1) / h.amount {
                         if let Some(i) = near(false, since, &s) {
                             s.pads[i] = Pad { available: false, respawn_tick: view.tick - since / 2 + h.respawn };
                         }
