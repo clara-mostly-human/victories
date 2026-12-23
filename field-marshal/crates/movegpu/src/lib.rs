@@ -112,10 +112,49 @@ pub struct Form {
     pub fine: bool,
     /// how often the other makes a move after which a setup of ours is on it, as a share of its odds (`pass`)
     pub clear: f32,
+    pub paid: Paid,
+}
+
+/// What comes of a setup that is started, counted in real games (`bin/rates3`), in hp: what it brings in its 3 ticks by the net it
+/// is sure of, what the other gets in these, and how much both get after them, as a share of what they get from any place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paid {
+    /// ours brings the less of `[0] + [1] * net` and `[2] + [3] * net`
+    pub ours: [f32; 4],
+    /// theirs `[0] + [1] * net`
+    pub theirs: [f32; 2],
+    /// what they get while ours is played, and we while theirs is
+    pub cost: [f32; 2],
+    /// what we and they get after ours, and after theirs
+    pub after: [[f32; 2]; 2],
+}
+impl Paid {
+    /// from 1,835 setups songbird's opponents started on columns and 5,448 that songbird had on (it does as well with those it
+    /// doesn't start)
+    pub const COLUMNS: Paid = Paid { ours: [-2.6, 1.65, 11.3, 0.6], theirs: [3.35, 1.05], cost: [3.15, 2.2], after: [[1.03, 1.05], [1.065, 1.07]] };
+
+    fn lines(&self, hp: f32) -> String {
+        let Paid { ours: o, theirs: t, cost: c, after: [a, b] } = self;
+        format!("#define OURS_BRING float4({:?}f, {:?}f, {:?}f, {:?}f)\n#define THEIRS_BRING float2({:?}f, {:?}f)\n#define OURS_COST {:?}f\n#define THEIRS_COST {:?}f\n#define OURS_AFTER float2({:?}f, {:?}f)\n#define THEIRS_AFTER float2({:?}f, {:?}f)\n",
+            o[0] * hp, o[1], o[2] * hp, o[3], t[0] * hp, t[1], c[0] * hp, c[1] * hp, a[0], a[1], b[0], b[1])
+    }
+
+    /// Both numbers once a setup is started: `net` what each one's is sure of (0: none is on), `mean` both numbers at a place like
+    /// any other. All in hp. The same as `played` in `pass.metal`.
+    pub fn played(&self, net: [f64; 2], mean: [f64; 2]) -> [f64; 2] {
+        let (o, t) = (self.ours.map(|x| x as f64), self.theirs.map(|x| x as f64));
+        let theirs = t[0] + t[1] * net[1];
+        let k = |i: usize, z: usize| self.after[i][z] as f64 * mean[z];
+        if net[0] > 0.0 {
+            [(o[0] + o[1] * net[0]).min(o[2] + o[3] * net[0]) + k(0, 0), if net[1] > 0.0 { theirs + k(1, 1) } else { self.cost[0] as f64 + k(0, 1) }]
+        } else {
+            [self.cost[1] as f64 + k(1, 0), theirs + k(1, 1)]
+        }
+    }
 }
 impl Default for Form {
     fn default() -> Form {
-        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: victris_engine::crossing::CLEAR }
+        Form { alone: false, fade: 1.0, hp: HP, fine: false, clear: victris_engine::crossing::CLEAR, paid: Paid::COLUMNS }
     }
 }
 
@@ -192,7 +231,7 @@ impl<'a> MoveGpu<'a> {
     }
     pub fn open_as(m: &'a MoveMap, off: bool, form: Form) -> Result<MoveGpu<'a>, String> {
         let (homes, waits, places) = (m.homes.len(), m.n_waits(), m.tiles.len());
-        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n#define CLEAR {:?}f\n#define SHOT {:?}f\n{}", form.fade, form.clear, form.hp / 6.0, if form.fine { "#define FINE\n" } else { "" });
+        let head = format!("#define WAITS {waits}u\n#define PLACES {places}u\n#define GOS {GOS}u\n#define HOMES {homes}u\n#define SETUPS {SETUPS}u\n#define FADE {:?}f\n#define CLEAR {:?}f\n#define SHOT {:?}f\n{}{}", form.fade, form.clear, form.hp / 6.0, form.paid.lines(form.hp), if form.fine { "#define FINE\n" } else { "" });
         let file = std::env::var("MOVE_METAL").ok().and_then(|f| std::fs::read_to_string(f).ok());
         let parts = m.parts();
         // the pairs of waits by what they allow

@@ -50,14 +50,17 @@ fn main() {
     let mut all = [[[[Seen::default(); 4]; KINDS]; 2]; 2];
     let mut from: [HashMap<&str, f64>; 2] = Default::default();
     let mut lit = [[[[0f64; 2]; KINDS]; 2]; 4];
+    // (--them NAME: another bot than songbird; --all: no half is kept back)
+    let them = args.iter().position(|a| a == "--them").map_or("songbird".to_string(), |i| args[i + 1].clone());
+    let whole = args.iter().any(|a| a == "--all");
     let (mut games, mut events) = (0, Vec::new());
     for f in files {
         let Ok(r) = parse_replay(&std::fs::read_to_string(&f).unwrap()) else { continue };
         if r.engine.map.name != e.map.name || r.ticks.len() < 20 {
             continue;
         }
-        let who = [0, 1].map(|i| !r.bots[i].starts_with("songbird") as usize);
-        let half = games % 2;
+        let who = [0, 1].map(|i| !r.bots[i].starts_with(&them) as usize);
+        let half = if whole { 0 } else { games % 2 };
         games += 1;
         let mut s = r.engine.new_match(r.seed);
         let mut thrown = [None; 2];

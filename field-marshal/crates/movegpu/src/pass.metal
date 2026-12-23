@@ -71,6 +71,14 @@ static inline void mix_of(thread const float* a, uint m, uint n, float low, floa
     for (uint i = 0; i < m; i++) x[i] /= all;
 }
 
+// What both numbers are once a setup is started, counted in real games (`Paid`): `net` is what each one's setup is sure of (0: none is
+// on), `mean` both numbers at a place like any other. The game goes on, and whoever used his weapons is hit back.
+static inline float2 played(float2 net, float2 mean, bool bare) {
+    const float ours = min(OURS_BRING.x + OURS_BRING.y * net.x, OURS_BRING.z + OURS_BRING.w * net.x), theirs = THEIRS_BRING.x + THEIRS_BRING.y * net.y;
+    if (net.x > 0) return float2(bare ? 0 : ours, bare ? 0 : net.y > 0 ? theirs : OURS_COST) + float2(OURS_AFTER.x, net.y > 0 ? THEIRS_AFTER.y : OURS_AFTER.y) * mean;
+    return float2(bare ? 0 : THEIRS_COST, bare ? 0 : theirs) + THEIRS_AFTER * mean;
+}
+
 template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
 [[kernel]] void pass(device const float2* then [[buffer(0)]], device float2* now [[buffer(1)]], constant uint* ours [[buffer(2)]],
                  device const ushort* theirs [[buffer(3)]], constant uchar* next [[buffer(4)]], device const uint* pairs [[buffer(5)]],
@@ -199,34 +207,26 @@ template <uint NA_MOST, uint NB_MOST, bool MIXING, bool HELD>
     const float g = mark.x, l = mark.y;
     const float s = shots[(place * PLACES + r.b) * WAITS + r.w % WAITS] * (which.pad[1] & 1 ? 18.0f : 12.0f) * SHOT;
     const float z = shots[((PLACES + r.b) * PLACES + place) * WAITS + r.w / WAITS] * (which.pad[1] & 2 ? 18.0f : 12.0f) * SHOT;
-    // What a setup brings, and what comes after it: the game goes on, from a place like any other (`Which::kind` and `from`).
-    // (4: what it brings is not counted)
-    const float2 on_after = float2(as_type<float>(which.kind), as_type<float>(which.from));
-    const float2 paid = which.pad[1] & 4 ? float2(0) : float2(g, l);
+    // (`Which::kind` and `from`: both numbers at a place like any other; 4: what a setup brings is not counted)
+    const float2 paid = played(float2(g, l), float2(as_type<float>(which.kind), as_type<float>(which.from)), which.pad[1] & 4);
     if (HELD) {
         const uint first = went[r.at];
         const bool start = first == START_IT;
-        v = start ? paid + on_after : first == ENDS_IT ? float2(0, paid.y) + on_after : v;
-        v += float2(s, z);
+        v = start || first == ENDS_IT ? paid : v + float2(s, z);
         now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
         return;
     }
+    // (the gun, push and frost beside setups count only where none is started)
+    const float2 on = v + float2(s, z);
     bool start = false, ends = false;
     if (g > 0 && l > 0) {
-        v = paid + on_after;
         start = true;
     } else if (l > 0) {
-        if (answer == 5 || l + on_after.y - on_after.x >= (answer >= 3 ? v.y - v.x : v.y)) {
-            v = float2(0, paid.y) + on_after;
-            ends = true;
-        }
+        ends = answer == 5 || paid.y - paid.x >= (answer >= 3 ? on.y - on.x : on.y);
     } else if (g > 0) {
-        if (answer == 5 || g + on_after.x - on_after.y >= v.x - v.y) {
-            v = float2(paid.x, 0) + on_after;
-            start = true;
-        }
+        start = answer == 5 || paid.x - paid.y >= on.x - on.y;
     }
-    v += float2(s, z);
+    v = start || ends ? paid : on;
     now[r.at] = float2(start ? -1 - v.x : v.x, v.y);
     went[r.at] = start ? START_IT : ends ? ENDS_IT : go;
     if (!MIXING) reply[r.at] = go | answered << 5;
