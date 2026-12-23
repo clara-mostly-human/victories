@@ -42,7 +42,7 @@ pub enum Plan {
 
 /// From this tick on it is the end.
 pub const END: i32 = 400;
-/// Ahead or behind by so much hp, half a hp for every tick of power-up counted with it.
+/// Ahead or behind by so much hp, a quarter of a hp for every tick of power-up counted with it.
 pub const LEAD: f32 = 15.0;
 
 /// What a move is good for and what it risks, each as a number of its own; a plan is a weight for each (`Plan::weights`).
@@ -84,19 +84,21 @@ impl Plan {
 
     /// What each of `NAMES` is worth in hp.
     pub fn weights(self) -> Terms {
-        // Our setups, theirs, a power-up taken and one kept from them, an hp healed and one kept from them, staying in
-        // sight and keeping them from getting away (less than nothing: getting away ourselves, and far). On columns the
-        // side that takes a power-up is 10 hp further ahead 60 turns later than if the other takes it, the one that takes
-        // a health pad 25 (28,000 games): 5 for each half, and more where the plan of the phase is to get one.
-        let (mut ours, mut theirs, mut take, mut deny, mut heal, mut starve, mut press) = (1.0, 1.0, 5.0, 5.0, 0.8, 0.8, 0.0);
+        // Our setups and theirs (feet alone get into fewer of them than shots and pushes would, and out of more: an hp of
+        // them on the list is a third of one 20 turns later), a power-up taken and one kept from them, an hp healed and
+        // one kept from them, staying in sight and keeping them from getting away (less than nothing: getting away
+        // ourselves, and far). On columns the side that takes a power-up is 10 hp further ahead 60 turns later than if
+        // the other takes it, the one that takes a health pad 25 (28,000 games): 5 for each half, and more where the plan
+        // of the phase is to get one.
+        let (mut ours, mut theirs, mut take, mut deny, mut heal, mut starve, mut press) = (0.3, 0.3, 5.0, 5.0, 0.8, 0.8, 0.0);
         match self {
             Plan::First => (take, deny) = (10.0, 10.0),
-            Plan::Second => (ours, take, deny, press) = (1.25, 7.0, 10.0, 1.0),
-            Plan::Other => (theirs, take, deny) = (1.25, 12.0, 7.0),
-            Plan::Press | Plan::Finish => (ours, starve, press) = (1.25, 1.0, 2.0),
+            Plan::Second => (ours, take, deny, press) = (0.4, 7.0, 10.0, 1.0),
+            Plan::Other => (theirs, take, deny) = (0.4, 12.0, 7.0),
+            Plan::Press | Plan::Finish => (ours, starve, press) = (0.4, 1.0, 2.0),
             Plan::Engage | Plan::EndEven => press = 1.0,
-            Plan::Disengage => (ours, theirs, heal, press) = (0.75, 1.5, 1.0, -2.0),
-            Plan::Kite => (ours, theirs, take, heal, press) = (0.75, 1.5, 8.0, 1.0, -2.0),
+            Plan::Disengage => (ours, theirs, heal, press) = (0.2, 0.5, 1.0, -2.0),
+            Plan::Kite => (ours, theirs, take, heal, press) = (0.2, 0.5, 8.0, 1.0, -2.0),
         }
         let away = f32::max(-press, 0.0);
         [ours, -theirs, take, -deny, heal, -starve, press, 0.5 * away, away, -f32::max(press, 0.0), -1.0, -1.0, 1.0]
@@ -115,9 +117,9 @@ fn power(s: &State, x: usize) -> i32 {
     if until == NO_BUFF { 0 } else { (until - s.tick + 1).max(0) }
 }
 
-/// The hp lead of fighter `x`, half a hp for every tick of power-up it has more counted with it.
+/// The hp lead of fighter `x`, a quarter of a hp for every tick of power-up it has more counted with it.
 pub fn edge(s: &State, x: usize) -> f32 {
-    (s.fighters[x].hp - s.fighters[1 - x].hp) as f32 + 0.5 * (power(s, x) - power(s, 1 - x)) as f32
+    (s.fighters[x].hp - s.fighters[1 - x].hp) as f32 + 0.25 * (power(s, x) - power(s, 1 - x)) as f32
 }
 
 /// A proposal and what it does for the plan.
@@ -194,7 +196,8 @@ pub fn rank(e: &Engine, s: &State, x: usize, w: &Terms, list: &[Proposal]) -> Ve
         .enumerate()
         .map(|(r, p)| {
             let terms: Terms = std::array::from_fn(|k| mean(&|c| all[r][c][k]));
-            let start = p.starts.map_or(0.0, |(_, hp)| (w[0] * (hp - terms[0])).max(0.0));
+            // (started, a setup is worth its hp in full)
+            let start = p.starts.map_or(0.0, |(_, hp)| (hp - w[0] * terms[0]).max(0.0));
             Ranked { proposal: p.clone(), worth: mean(&|c| worth[r][c]), start, terms }
         })
         .collect();

@@ -1,6 +1,5 @@
 //! The searcher's list: every move a fighter has in a position, each with what it is good for and what it risks, in hp
-//! or as a chance, and nothing said about which of it matters now. That is the strategy's to say (`plan::rank`). A move
-//! that loses hp in the ticks looked at, against another there is, is not on the list.
+//! or as a chance, and nothing said about which of it matters now. That is the strategy's to say (`plan::rank`).
 
 use crate::events::Event;
 use crate::geom::chebyshev;
@@ -75,26 +74,17 @@ pub struct Proposal {
     pub ends: Vec<End>,
 }
 
-/// A move is sound that is at most so many hp behind the best one in the ticks looked at.
-const SOUND: f32 = 4.0;
-
-impl Proposal {
-    /// The hp it wins or loses in the ticks looked at, both sides playing them well.
-    pub fn tactics(&self) -> f32 {
-        self.starts.map_or(self.into.hp, |s| s.1.max(self.into.hp)) - self.leaves.hp - self.air
-    }
-}
-
 impl Searcher {
     pub fn new(e: &Engine, book: &'static Book, ticks: usize) -> Searcher {
         Searcher { facts: Facts::of(e), book, ticks }
     }
 
-    /// The sound moves of fighter `x`. None when one of the two is dead or `x` has no move but to stand. While either is
-    /// slowed or stunned no ways into setups are looked for.
+    /// Every move of fighter `x`. None when one of the two is dead. While either is slowed or stunned no ways into setups
+    /// are looked for. (Whether a move is sound is for the search to say: the ways know only feet, and leaving out what
+    /// they have 4 hp behind the best lost 3 games to 29.)
     pub fn propose(&self, e: &Engine, s: &State, x: usize) -> Option<Vec<Proposal>> {
         let (o, facts) = (1 - x, self.facts);
-        if s.result.is_some() || s.fighters.iter().any(|f| !f.alive) || (1..GOS).all(|g| !may(e, s, x, g)) {
+        if s.result.is_some() || s.fighters.iter().any(|f| !f.alive) {
             return None;
         }
         let w = ways(facts.m, self.book, e, s, x, self.ticks);
@@ -125,8 +115,6 @@ impl Searcher {
             }
             out.push(p);
         }
-        let best = out.iter().map(Proposal::tactics).fold(f32::MIN, f32::max);
-        out.retain(|p| p.tactics() >= best - SOUND);
         Some(out)
     }
 

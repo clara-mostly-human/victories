@@ -118,7 +118,13 @@ pub fn starts(t: &Tracker, pb: &Playbook, s: &State, dice: f64) -> Option<RawTur
         return None;
     }
     let book = setup_book(pb, &t.engine)?;
-    let turns = book.turns(&book.on(s, t.me)?);
+    let on = book.on(s, t.me)?;
+    let turns = book.turns(&on);
+    if traced().is_some() {
+        let f = [t.me, 1 - t.me].map(|i| &s.fighters[i]);
+        eprintln!("start {} {} {} net {} gain {} power {} | {:?}", t.seed, t.me, s.tick, on.entry.net, on.entry.gain, on.entry.power, f.map(|f| (f.pos, f.hp, f.cd_move, f.cd_dash, f.cd_attack, f.power_until - s.tick)));
+        turns.iter().for_each(|t| eprintln!("   {:.2} {:?}", t.0, t.1));
+    }
     let mut left = dice as f32 * turns.iter().map(|t| t.0).sum::<f32>();
     turns.iter().find(|t| {
         left -= t.0;
@@ -126,11 +132,16 @@ pub fn starts(t: &Tracker, pb: &Playbook, s: &State, dice: f64) -> Option<RawTur
     }).map(|t| t.1)
 }
 
+fn traced() -> Option<f32> {
+    static OVER: OnceLock<Option<f32>> = OnceLock::new();
+    *OVER.get_or_init(|| std::env::var("VICTRIS_PLAN_TRACE").ok()?.parse().ok())
+}
+
 /// With VICTRIS_PLAN_TRACE=HP in the environment: a line on stderr for every move the search chose in sight that is more
 /// than HP behind the plan's best one, with both and what the search made of each.
 pub fn trace(t: &Tracker, pb: &Playbook, s: &State, turn: &RawTurn, root: &[(RawTurn, u32, f32)]) {
-    static OVER: OnceLock<Option<f32>> = OnceLock::new();
-    let Some(over) = *OVER.get_or_init(|| std::env::var("VICTRIS_PLAN_TRACE").ok()?.parse().ok()) else { return };
+    let Some(over) = traced() else { return };
+    eprintln!("hp {} {} {} {} {}", t.seed, t.me, s.tick, s.fighters[t.me].hp, s.fighters[1 - t.me].hp);
     let Some(r) = (pb.plan_within > 0.0 || pb.plan_price > 0.0).then(|| ranking(t, pb, s)).flatten() else { return };
     let (best, Some(mine)) = (&r.list[0], r.list.iter().find(|m| m.proposal.go == go_of(turn))) else { return };
     let seen = |go: usize| root.iter().filter(|a| go_of(&a.0) == go).map(|a| (a.1, a.2)).fold((0, f32::MIN), |b, a| (b.0 + a.0, b.1.max(if a.0 > 0 { a.1 } else { f32::MIN })));
