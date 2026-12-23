@@ -25,7 +25,7 @@
       "columns-21",
       "pillars-21"
     ],
-    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140",
+    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-ages",
     "tree_pv_flight": 1024,
     "tree_pv_flight_loss": 0.0,
     "tree_pv_gpu_nodes": 300000,
@@ -48,7 +48,7 @@
     "track_heard_shot": true,
     "maps": {
       "columns-21": {
-        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140",
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-ages",
         "tree_pv_open": true,
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
@@ -56,7 +56,7 @@
         "tree_pv_unseen_lanes": true
       },
       "pillars-21": {
-        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140",
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p140-ages",
         "tree_pv_open": true,
         "tree_pv_unseen_lead": true,
         "tree_pv_fog_ticks": 1000,
