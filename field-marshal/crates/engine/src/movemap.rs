@@ -294,6 +294,44 @@ impl MoveMap {
         }
     }
 
+    /// The tiles a move can end on, whoever is in its way: where it leads alone, and every tile it can be stopped on.
+    pub fn stops(&self, t: u16, go: usize) -> impl Iterator<Item = u16> + '_ {
+        let end = self.solo[self.place[t as usize] as usize][go].unwrap_or(t);
+        let (a, b) = (self.tile(t), self.tile(end));
+        let (dx, dy) = ((b[0] - a[0]).signum(), (b[1] - a[1]).signum());
+        (0..=chebyshev(a, b)).map(move |k| self.tile_at([a[0] + dx * k, a[1] + dy * k]))
+    }
+
+    /// Where a move leads with nobody in the way.
+    pub fn alone(&self, t: u16, go: usize) -> u16 {
+        self.solo[self.place[t as usize] as usize][go].unwrap_or(t)
+    }
+
+    /// The home of a floor tile, and the mirror that takes it there.
+    pub fn home_of(&self, t: u16) -> (u16, Mirror) {
+        self.home_of[self.place(t)]
+    }
+
+    /// A move in a mirror.
+    pub fn flip_go(&self, go: usize, m: Mirror) -> usize {
+        flip_go(go, m)
+    }
+
+    /// A tile in a mirror.
+    pub fn image(&self, t: u16, m: Mirror) -> u16 {
+        flip(self.w, self.h, t as usize, m) as u16
+    }
+
+    /// How far a dash goes.
+    pub fn dash(&self) -> i32 {
+        self.runs[0].len() as i32 - 1
+    }
+
+    /// The place of a floor tile in `tiles`.
+    pub fn place(&self, t: u16) -> usize {
+        self.place[t as usize] as usize
+    }
+
     // ---------------------------------------------------------------- how many
 
     /// Placements of the two fighters on two different tiles: all, mirror images once, and with
@@ -757,7 +795,7 @@ fn learn_waits(e: &Engine) -> (Vec<Wait>, Vec<[Option<u8>; 3]>) {
 }
 
 /// `f(0), f(1), ...` worked out on every core.
-fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |x| x.get()).min(n.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();

@@ -62,8 +62,19 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn on(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
-        (0..6).all(|k| me.0[k] <= self.most[k] && them.0[k] >= self.least[k]) && me.1 >= self.power as i32 && (!self.no_power || them.1 == 0)
+    /// Is it on, by what both wait for and how long their power-ups still run?
+    pub fn on(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
+        self.feet(&[me.0[0], me.0[1], me.0[2]], &[them.0[0], them.0[1], them.0[2]]) && self.armed(me, them)
+    }
+
+    /// The part of it that asks for the feet: blocked, step, dash.
+    pub fn feet(&self, me: &[u8; 3], them: &[u8; 3]) -> bool {
+        (0..3).all(|k| me[k] <= self.most[k] && them[k] >= self.least[k])
+    }
+
+    /// The part of it that asks for the weapons and the power-ups.
+    pub fn armed(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
+        (3..6).all(|k| me.0[k] <= self.most[k] && them.0[k] >= self.least[k]) && me.1 >= self.power as i32 && (!self.no_power || them.1 == 0)
     }
 }
 
@@ -124,14 +135,26 @@ impl Book {
     pub fn on(&self, s: &State, x: usize) -> Option<On<'_>> {
         let (at, to) = (s.fighters[x].pos, s.fighters[1 - x].pos);
         let mut waiting = None;
+        self.best(at, to, |t| {
+            let (me, them) = waiting.get_or_insert_with(|| (waits(s, x, &self.weapons), waits(s, 1 - x, &self.weapons)));
+            t.on(me, them)
+        })
+    }
+
+    /// The setup with the most `net` for a fighter on `at` against one on `to` that passes `on`.
+    pub fn best(&self, at: P, to: P, mut on: impl FnMut(&Entry) -> bool) -> Option<On<'_>> {
         let mut best: Option<On> = None;
         for &mirror in &self.mirrors {
             let Some(list) = self.at.get(&(flip(at, mirror, self.size), flip(to, mirror, self.size))) else { continue };
-            let (me, them) = waiting.get_or_insert_with(|| (waits(s, x, &self.weapons), waits(s, 1 - x, &self.weapons)));
-            let found = list.iter().take_while(|t| best.is_none_or(|b| t.net > b.entry.net)).find(|t| t.on(me, them));
+            let found = list.iter().take_while(|t| best.is_none_or(|b| t.net > b.entry.net)).find(|t| on(t));
             best = found.map(|entry| On { entry, mirror }).or(best);
         }
         best
+    }
+
+    /// Every setup of the file for a fighter on `at` against one on `to`, in no order.
+    pub fn all(&self, at: P, to: P) -> impl Iterator<Item = &Entry> {
+        self.mirrors.iter().filter_map(move |m| self.at.get(&(flip(at, *m, self.size), flip(to, *m, self.size)))).flatten()
     }
 
     /// The turns to play for a setup that is on, each with its share.

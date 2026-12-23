@@ -71,6 +71,16 @@ pub struct On {
     turned: u32,
 }
 
+/// A setup that will be hot from one tick on to another.
+#[derive(Clone, Copy, Debug)]
+pub struct Hot {
+    /// which pair of tiles, mirror images once, and which place in the pack
+    pub pair: u32,
+    pub place: u32,
+    pub from: u8,
+    pub to: u8,
+}
+
 pub struct Pack {
     w: i32,
     h: i32,
@@ -187,6 +197,59 @@ impl Pack {
             return None;
         }
         self.best(at(x), at(1 - x), query(&waits(s, x, &self.weapons), &waits(s, 1 - x, &self.weapons)))
+    }
+
+    /// Which setups are hot at which of the ticks to come, for a fighter that waits for `me` now against one that waits for
+    /// `them`: each that is within `ticks` with the first and the last tick. Only gun, push, frost and the power-up are
+    /// looked at, as they run down when nobody uses them; where the two stand and what their feet wait for is `feet`'s.
+    pub fn hot(&self, me: &(Waits, i32), them: &(Waits, i32), ticks: usize) -> Vec<Hot> {
+        let mut out = Vec::new();
+        for pair in 0..self.starts.len() - 1 {
+            for place in self.starts[pair] as usize..self.starts[pair + 1] as usize {
+                let ask = self.asks[place];
+                let field = |k: u32| (ask >> (4 * k) & 15) as i32;
+                let (mut from, mut to) = (0, ticks as i32);
+                for k in 3..6u32 {
+                    let (most, least) = (field(k), 15 - field(6 + k));
+                    if most < 15 {
+                        from = from.max(me.0[k as usize] as i32 - most);
+                    }
+                    if least > 0 {
+                        to = to.min(them.0[k as usize] as i32 - least);
+                    }
+                }
+                let power = 15 - field(12);
+                if power > 0 {
+                    to = to.min(me.1 - power);
+                }
+                if field(13) == 0 {
+                    from = from.max(them.1);
+                }
+                if from <= to {
+                    out.push(Hot { pair: pair as u32, place: place as u32, from: from as u8, to: to as u8 });
+                }
+            }
+        }
+        out
+    }
+
+    /// May a setup start with our feet waiting for `me` and theirs for `them` (blocked, step, dash)?
+    pub fn feet(&self, place: usize, me: [u8; 3], them: [u8; 3]) -> bool {
+        (0..3).all(|k| {
+            let (most, least) = ((self.asks[place] >> (4 * k) & 15) as u8, 15 - (self.asks[place] >> (24 + 4 * k) & 15) as u8);
+            (most == 15 || me[k] <= most) && them[k] >= least
+        })
+    }
+
+    /// Every pair of tiles there are setups for (counted row by row), and which list each has.
+    pub fn places(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let n = (self.w * self.h) as usize;
+        self.pairs.iter().enumerate().filter(|p| *p.1 != NONE).map(move |(k, p)| (k / n, k % n, (p & 0x3fff_ffff) as usize))
+    }
+
+    /// The setup at a place in the pack.
+    pub fn at(&self, place: usize) -> &Win {
+        &self.wins[place]
     }
 
     pub fn win(&self, on: On) -> &Win {
