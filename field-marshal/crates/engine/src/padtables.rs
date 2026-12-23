@@ -1,9 +1,10 @@
 //! What the power pads add to the settled tables: both coming in the same tick, or one of them alone. Once one is taken, or comes back, what is left is
 //! the table for the other alone.
 
+use crate::crossing::Crossing;
 use crate::map::PadKind;
 use crate::movemap::facts::Facts;
-use crate::movemap::MoveMap;
+use crate::movemap::{parallel, MoveMap};
 use crate::state::State;
 use crate::Engine;
 use std::borrow::Cow;
@@ -53,6 +54,35 @@ impl PadTables {
             return Err(format!("pads: {} bytes", b.len()));
         }
         Ok(PadTables { all: b, sizes, left, across, down, pads: pads.try_into().map_err(|_| "pads: not two")?, per_hp, n, w })
+    }
+
+    /// The same tables with both fighters treated alike (`Settled::both_ways`).
+    pub fn both_ways(&self, c: &Crossing) -> Vec<u8> {
+        let (n, w) = (self.n, self.w);
+        let mut places = [c.m.homes.iter().map(|h| c.m.place(*h)).collect(), vec![0; self.sizes[1] / (2 * w * w * n)]];
+        self.left.iter().enumerate().for_each(|(a, k)| if let Some(k) = k { places[1][*k as usize] = a });
+        // (by our tile and wait and theirs: where the same is seen from them)
+        let seen = |one: usize, (a, wa): (usize, usize), (b, wb): (usize, usize)| {
+            let (home, a) = match one {
+                0 => return c.number((b, wb), (a, wa)),
+                _ => self.left[b].map_or_else(|| (self.left[self.across[b] as usize].unwrap() as usize, self.across[a] as usize), |h| (h as usize, a)),
+            };
+            ((home * w + wb) * w + wa) * n + a
+        };
+        (0..2)
+            .flat_map(|one| (0..TICKS).map(move |t| (one, t)))
+            .flat_map(|(one, t)| {
+                let half = self.sizes[one] / 2;
+                let table = &self.all[one * TICKS * self.sizes[0] + t * self.sizes[one]..][..2 * half];
+                let mean = parallel(places[one].len(), |h| {
+                    let row = |k: usize| (h * w * w * n + k, seen(one, (places[one][h], k / n / w), (k % n, k / n % w)));
+                    let of = |x: u8, y: u8| ((x as i8 as i16 + y as i8 as i16) >> 1) as i8 as u8;
+                    (0..w * w * n).map(row).map(|(k, s)| [of(table[k], table[half + s]), of(table[half + k], table[s])]).collect::<Vec<_>>()
+                })
+                .concat();
+                (0..2).flat_map(|side| mean.iter().map(|x| x[side]).collect::<Vec<u8>>()).collect::<Vec<u8>>()
+            })
+            .collect()
     }
 
     /// The power pads that lie there `ahead` ticks from now, or come soon enough after that.

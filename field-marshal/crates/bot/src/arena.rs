@@ -166,8 +166,8 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let timing = std::env::var_os("ARENA_THINK").is_some();
     // ARENA_SLOW=MS (with ARENA_THINK=1): the decisions that took longer than this are printed, with their ticks
     let slow: Option<f64> = std::env::var("ARENA_SLOW").ok().and_then(|v| v.parse().ok());
-    // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
-    // timing decisions, not for scores.
+    // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved but its replay (ARENA_REPLAYS). For
+    // timing decisions, or the hp of a game's beginning, not for scores.
     let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
     while s.result.is_none() && s.tick < stop {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
@@ -359,6 +359,15 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
         }
     }
+    let ended = s.result.map_or((None, "stopped".to_string(), s.tick), |r| (r.winner, format!("{:?}", r.reason).to_lowercase(), r.final_tick));
+    if let (Some(mut text), Some(dir)) = (replay, std::env::var_os("ARENA_REPLAYS")) {
+        static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        text.push_str(&format!("{}\n", serde_json::json!({ "type": "result", "winner": ended.0, "reason": ended.1, "final_tick": ended.2 })));
+        let path = std::path::Path::new(&dir).join(format!("{}-{:04}-{}-{}.jsonl", std::process::id(), n, engine.map.name, seed));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(path, text);
+    }
     let Some(r) = s.result else {
         out.ticks = s.tick;
         return out;
@@ -389,14 +398,6 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
                 eprintln!("ARENA_AZ: map {} seed {seed}: the saved game does not replay to the same end, left out", engine.map.name);
             }
         }
-    }
-    if let (Some(mut text), Some(dir)) = (replay, std::env::var_os("ARENA_REPLAYS")) {
-        static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        text.push_str(&format!("{}\n", serde_json::json!({ "type": "result", "winner": r.winner, "reason": format!("{:?}", r.reason).to_lowercase(), "final_tick": r.final_tick })));
-        let path = std::path::Path::new(&dir).join(format!("{}-{:04}-{}-{}.jsonl", std::process::id(), n, engine.map.name, seed));
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(path, text);
     }
     out.winner = r.winner.map(|w| (w - 1) as usize);
     out.ticks = r.final_tick + 1;

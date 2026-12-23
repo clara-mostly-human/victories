@@ -3,7 +3,7 @@
 //! hold in common, with what is missing on average then (`Running::add`).
 
 use super::{OnePass, Worths, BEGIN};
-use crate::crossing::PER_HP;
+use crate::crossing::{Crossing, PER_HP};
 use crate::movemap::parallel;
 use crate::setupbook::{waits, weapons};
 use crate::state::State;
@@ -47,6 +47,12 @@ impl Running {
             }
         }
         Ok(Running { mean, add })
+    }
+
+    /// Both treated alike (`Settled::both_ways`).
+    pub fn both_ways(&self) -> Running {
+        let of = |g: &Grid| std::array::from_fn(|a| std::array::from_fn(|b| [0, 1].map(|k| (g[a][b][k] + g[b][a][1 - k]) / 2.0)));
+        Running { mean: of(&self.mean), add: of(&self.add) }
     }
 }
 
@@ -128,6 +134,25 @@ impl Settled {
             to.write_all(&part.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         }
         self.begun.chunks(1 << 16).try_for_each(|part| to.write_all(&part.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
+    }
+
+    /// The same tables with both fighters treated alike: what each gets is the mean of what the tables give it in its own seat and in the other's. Two fighters
+    /// in the same place with the same waits are then level.
+    pub fn both_ways(&self, c: &Crossing) -> Settled {
+        let (n, w) = (c.m.tiles.len(), c.m.n_waits());
+        let other = |t: usize| if t == 0 { 0 } else { (t - 1 + BLOCKS - 1) % (TABLES - 1) + 1 };
+        let hp = parallel(c.m.homes.len(), |h| {
+            let mut out = Vec::with_capacity(w * w * n * self.tables);
+            for k in 0..w * w * n {
+                let seen = c.from_there(h, (k / n / w, k / n % w), k % n);
+                let (ours, theirs) = (&self.hp[(h * w * w * n + k) * self.tables..][..self.tables], &self.hp[seen * self.tables..][..self.tables]);
+                let mean = |x: u16, y: u16| ((x as u32 + y as u32) / 2) as u16;
+                out.extend((0..self.tables).map(|t| [mean(ours[t][0], theirs[other(t)][1]), mean(ours[t][1], theirs[other(t)][0])]));
+            }
+            out
+        });
+        let running = self.running.as_ref().map(Running::both_ways);
+        Settled { tables: self.tables, hp: hp.concat().into(), begun: self.begun.clone(), running, mean: [self.mean.iter().sum::<f32>() / 2.0; 2] }
     }
 
     /// Whether the power-ups are in the tables.

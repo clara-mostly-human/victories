@@ -22,7 +22,7 @@
 use super::dangers::Dodge;
 use super::{bit, flip, flip_go, kind, parallel, position, put, turn_of, wait_of, Board, Layer, Mirror, MoveMap, Wait, EMPTY, GOS, WORDS};
 use crate::events::Event;
-use crate::geom::{chebyshev, P};
+use crate::geom::{DIR_VEC, chebyshev, P};
 use crate::observe::can_see;
 use crate::pvsearch::KeyHasher;
 use crate::rules::AttackKind;
@@ -438,6 +438,9 @@ pub struct Facts {
     reach: Vec<Vec<Board>>,
     /// by floor tile and wait, then the tile to get to
     turns: Vec<u8>,
+    /// the steps from one floor tile to another, and the turns from one step to the next
+    steps: Vec<u8>,
+    pace: i32,
 }
 
 impl Facts {
@@ -454,7 +457,7 @@ impl Facts {
         let inside = |r: i32| -> Vec<usize> { (0..m.tiles.len()).filter(|t| chebyshev(m.tile(m.tiles[*t]), e.map.center) <= r).collect() };
         let walk = |r: i32| -> Vec<u8> { turns.chunks(m.tiles.len()).map(|to| inside(r).iter().map(|t| to[*t]).min().unwrap_or(u8::MAX)).collect() };
         let walks = push.iter().flat_map(|p| &p.1).map(|z| walk(z.0)).collect();
-        Facts { m, push, walks, races, pads, away: away(e, m, &hit_from), dodge, hit_from, hit_to, sees, reach, turns }
+        Facts { m, push, walks, races, pads, away: away(e, m, &hit_from), dodge, hit_from, hit_to, sees, reach, turns, steps: steps(e, m), pace: e.rules.move_cooldown }
     }
 
     /// The ones for this engine's map and rules, worked out once (some seconds) and kept.
@@ -662,6 +665,21 @@ impl Facts {
         self.turns[from * m.tiles.len() + m.place[m.tile_at(to) as usize] as usize] as usize
     }
 
+    /// The steps from one tile to another.
+    pub fn steps(&self, from: P, to: P) -> u8 {
+        let place = |p: P| self.m.place[self.m.tile_at(p) as usize] as usize;
+        self.steps[place(from) * self.m.tiles.len() + place(to)]
+    }
+
+    /// How many turns a fighter takes to a tile by steps alone, with nobody in its way, whether its dash is ready or not.
+    pub fn steps_to(&self, at: At, to: P) -> usize {
+        let w = self.m.waits[at.1];
+        match self.steps(self.m.tile(at.0), to) {
+            0 => 0,
+            n => (w.step.max(w.held) + 1 + (n as i32 - 1) * self.pace) as usize,
+        }
+    }
+
     /// How large it all is.
     pub fn bytes(&self) -> usize {
         let boards = self.hit_from.len() + self.hit_to.len() + self.sees.len() + self.reach.iter().map(Vec::len).sum::<usize>();
@@ -796,6 +814,27 @@ fn away(e: &Engine, m: &MoveMap, hit_from: &[Board]) -> Family {
     }
     small.known = HashMap::new();
     Family { m: m.clone(), small, now, then, kind }
+}
+
+/// How many steps it takes from every floor tile to every other (u8::MAX: there is no way).
+fn steps(e: &Engine, m: &MoveMap) -> Vec<u8> {
+    let n = m.tiles.len();
+    parallel(n, |a| {
+        let mut out = vec![u8::MAX; n];
+        let mut next = std::collections::VecDeque::from([a]);
+        out[a] = 0;
+        while let Some(k) = next.pop_front() {
+            let p = m.tile(m.tiles[k]);
+            for d in (0..8).filter(|d| !e.map.step_blocked(p, *d as u8)) {
+                let to = m.place[m.tile_at([p[0] + DIR_VEC[d][0], p[1] + DIR_VEC[d][1]]) as usize] as usize;
+                if out[to] == u8::MAX {
+                    out[to] = out[k] + 1;
+                    next.push_back(to);
+                }
+            }
+        }
+        out
+    }).concat()
 }
 
 /// Where a fighter can be within so many turns, and how many it takes to every tile.

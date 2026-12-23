@@ -96,6 +96,12 @@ pub struct Turn {
     pub habit: Vec<(usize, f32)>,
 }
 
+/// The odds of fighter `i`'s moves of this very turn. `all`: the weights of `Part::All`.
+pub fn by_habit(o: &OnePass, e: &Engine, s: &State, i: usize, all: &[f32]) -> Vec<(usize, f32)> {
+    let moves = habits::marks(o.c.facts, e, s, i, s.fighters[1 - i].pos, Part::All);
+    moves.iter().map(|m| m.0).zip(habits::odds(all, &moves)).collect()
+}
+
 /// Fighter `x` of `s`, the other in sight or taken to be where `s` has it. `all`: the weights of `Part::All` for the
 /// other's move of this very turn. None: one of the two is dead.
 pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: usize) -> Option<Turn> {
@@ -103,17 +109,13 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
         return None;
     }
     let c = o.c;
-    let by_habit = |i: usize| -> Vec<(usize, f32)> {
-        let moves = habits::marks(c.facts, e, s, i, s.fighters[1 - i].pos, Part::All);
-        moves.iter().map(|m| m.0).zip(habits::odds(all, &moves)).collect()
-    };
-    let replies = by_habit(1 - x);
-    let mode = Mode::of(c.facts, e, s, x);
-    let mut nudges = mode.nudges(c.facts, e, s, x);
+    let replies = by_habit(o, e, s, 1 - x, all);
+    let mode = Mode::of(c.facts, e, s, x, o.walk);
+    let mut nudges = mode.nudges(c.facts, e, s, x, o.walk);
     if mode == Mode::Press && s.fighters[x].cd_dash > 0 {
         nudges.iter_mut().for_each(|n| *n *= o.press);
     }
-    let habit = by_habit(x);
+    let habit = by_habit(o, e, s, x, all);
     let ways = o.ways(e, s, x, &replies, &habit, threads);
     let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], tactics: 0.0 }).collect();
     // a setup of ours that is on (of its turns the likeliest)

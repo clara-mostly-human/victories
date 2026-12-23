@@ -247,8 +247,7 @@ impl Ends<'_> {
     pub fn of(&self, there: usize, (a, wa): (u16, u8), (b, wb): (u16, u8)) -> f32 {
         let (o, c) = (self.o, self.o.c);
         let (n, w, a, wa, b, wb) = (c.m.tiles.len(), c.m.n_waits(), a as usize, wa as usize, b as usize, wb as usize);
-        let (home, mirror) = c.home[a];
-        let k = ((home * w + wa) * w + wb) * n + c.mirrored[mirror][b] as usize;
+        let k = c.number((a, wa), (b, wb));
         let (g, l) = o.settled.at(k, &self.mix);
         let mut v = g - l;
         if there != 0 {
@@ -257,7 +256,7 @@ impl Ends<'_> {
             v += more[0] - more[1];
         }
         for (side, place) in [(a * n + b) * w + wb, (b * n + a) * w + wa].into_iter().enumerate() {
-            let late: f32 = (0..3).map(|i| o.late(i, o.hot.of(side, i, place), self.late[side][i])).sum();
+            let late: f32 = (0..3).map(|i| o.late(side, i, o.hot.of(side, i, place), self.late[side][i], [(a, wa), (b, wb)])).sum();
             v += self.pay[side] * if side == 0 { late } else { -late };
         }
         v
@@ -462,6 +461,15 @@ impl OnePass<'_> {
         })
     }
 
+    /// Their gun and push of this very turn, for programs that count: how often each is used by habit, the move it goes with then, what that brings by our
+    /// habit, and the most hp it can take from us by our move and theirs.
+    pub fn strikes_now(&self, e: &Engine, s: &State, x: usize, habit: &[(usize, f32)]) -> [Option<(f32, usize, f32, [[f32; GOS]; GOS])>; 2] {
+        self.strikes(e, s, x, habit).map(|x| x.map(|x| {
+            let brings = habit.iter().map(|(go, q)| q * x.habit[*go].0).sum();
+            (x.used, x.with, brings, x.hits.map(|row| row.map(|h| h.0)))
+        }))
+    }
+
     /// What our push brings in this very turn, with our move `go`, where the other moves by `replies`.
     fn pushed(&self, e: &Engine, s: &State, x: usize, go: usize, replies: &[(usize, f32)]) -> f32 {
         if chebyshev(s.fighters[x].pos, s.fighters[1 - x].pos) > STRIKE_NEAR {
@@ -496,7 +504,9 @@ impl OnePass<'_> {
             let took = self.over(&p, all, 0, 0, a, go, a2).map(|d| (0, d)).or_else(|| self.over(&p, all, 1, 0, b, *h, b2).map(|d| (1, d)));
             let first = took.map_or(first, |(_, pad)| &now[all & !p.bit(pad)]);
             let worth = took.map_or(first.hp[k], |(side, pad)| self.took(&p, side, pad, 1, k, first));
-            After { go: *h, often: p.shy(1, (b2 as u16, *wb2 as u8)) * if first.begun[k] { c.clear } else { 1.0 }, ours: FADE * ours_of(&worth), theirs: FADE * theirs_of(&worth), keeps: [0, 1].map(|k| FADE * (worth[5 + k] - self.late(k, self.hot.of(1, k, (b2 * n + a2) * c.m.n_waits() + p.feet.near[wa2]), late[k]))) }
+            let seats = [(a2, p.feet.near[wa2]), (b2, p.feet.near[*wb2])];
+            let used = |k: usize| self.late(1, k, self.hot.of(1, k, (b2 * n + a2) * c.m.n_waits() + p.feet.near[wa2]), late[k], seats);
+            After { go: *h, often: p.shy(1, (b2 as u16, *wb2 as u8)) * if first.begun[k] { c.clear } else { 1.0 }, ours: FADE * ours_of(&worth), theirs: FADE * theirs_of(&worth), keeps: [0, 1].map(|k| FADE * (worth[5 + k] - used(k))) }
         }).collect())).collect()
     }
 
@@ -757,9 +767,7 @@ impl OnePass<'_> {
 
     /// What we and they get in a position with every weapon ready: our tile and wait, theirs.
     pub fn settled(&self, mix: &Mix, a: usize, wa: usize, b: usize, wb: usize) -> (f32, f32) {
-        let (c, w) = (self.c, self.c.m.n_waits());
-        let (home, mirror) = c.home[a];
-        self.settled.at(((home * w + wa) * w + wb) * c.m.tiles.len() + c.mirrored[mirror][b] as usize, mix)
+        self.settled.at(self.c.number((a, wa), (b, wb)), mix)
     }
 
     /// The settled table at the last tick gone through, with what the power pads add that nobody has taken by then (`there`: of those in reach).
@@ -784,10 +792,11 @@ impl OnePass<'_> {
                 }
                 let mut here = [g, l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
                 if self.steady.is_none() {
+                    let seats = [(*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize])];
                     let places = [(*a as usize * n + *b as usize) * w + p.feet.near[*wb as usize], (*b as usize * n + *a as usize) * w + p.feet.near[*wa as usize]];
                     for (side, i) in (0..2).flat_map(|s| (0..3).map(move |i| (s, i))) {
                         let late = (p.with[side].0[3 + i] as usize).saturating_sub(t);
-                        here[2 + 3 * side + i] = pay[side] * self.late(i, self.hot.of(side, i, places[side]), late);
+                        here[2 + 3 * side + i] = pay[side] * self.late(side, i, self.hot.of(side, i, places[side]), late, seats);
                     }
                 }
                 out.hp.push(here);
@@ -798,8 +807,12 @@ impl OnePass<'_> {
     }
 
     /// What weapon `i` (gun, push, frost) being ready only in `late` ticks from the last tick gone through makes of what the settled table says there: the
-    /// table has its hits as they come on average, ready or not, and its setups as with every weapon ready.
-    fn late(&self, i: usize, x: Ready, late: usize) -> f32 {
+    /// table has its hits as they come on average, ready or not, and its setups as with every weapon ready. For a push there are tables of it (`Cooling`), by
+    /// the `seats`: our tile and wait, theirs.
+    fn late(&self, side: usize, i: usize, x: Ready, late: usize, seats: [(usize, usize); 2]) -> f32 {
+        if let (Some(push), 1) = (&self.cooling, i) {
+            return push.at(late, self.c.number(seats[side], seats[1 - side]));
+        }
         let share = self.hot.share(i, x.used);
         let usual = (1.0 - share) * self.hot.loads[i] as f32 / 2.0;
         x.hp * share * (usual - late as f32) - SETUPS_WITH[i] * late as f32
@@ -872,7 +885,7 @@ impl OnePass<'_> {
                     for i in (0..3).filter(|i| ready[side][*i] && (side == 0 || *i == 2 || !self.strikes_ahead || self.struck.is_none())) {
                         let (x, still) = (self.hot.of(side, i, place), &mut here[2 + 3 * side + i]);
                         let late = (t + self.hot.loads[i] as usize).saturating_sub(deep);
-                        let late = self.late(i, x, late);
+                        let late = self.late(side, i, x, late, [(a, wa), (b, wb)]);
                         let other = 1 - side;
                         let caught = if i == 2 { self.caught(side, [[a, b][side], [a, b][other]], [feet[side], feet[other]], [p.with[side].0, p.with[other].0], t as u8) } else { 0.0 };
                         let shot = x.shot().max(caught);
@@ -975,7 +988,7 @@ impl OnePass<'_> {
                 let (here, place) = (struck.of_places((a, f.can[wa] as usize), (*b as usize, f.can[*wb as usize] as usize)), (*b as usize * n + a) * w0 + f.near[wa]);
                 [0, 1].map(|k| (ready[k] && self.steady.is_none()).then(|| {
                     let x = self.hot.of(1, k, place);
-                    Arm { used: x.used, later: pay[1] * (x.shot() - here.map_or(0.0, |h| h.1[k])).max(0.0), late: pay[1] * self.late(k, x, late[k]), hits: here.map(|h| &h.0[k]) }
+                    Arm { used: x.used, later: pay[1] * (x.shot() - here.map_or(0.0, |h| h.1[k])).max(0.0), late: pay[1] * self.late(1, k, x, late[k], [(a, f.near[wa]), (*b as usize, f.near[*wb as usize])]), hits: here.map(|h| &h.0[k]) }
                 }))
             }).collect());
             let hp = &mut out.hp[i * wide..][..wide];

@@ -6,6 +6,7 @@ use crate::{Answer, Ask, Exact};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::time::Instant;
+use victris_engine::cooling::Cooling;
 use victris_engine::crossing::{onepass::{hot::Hot, icy::Icy, padtables::{self, PadTables}, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
 use victris_engine::geom::chebyshev;
 use victris_engine::mapped;
@@ -22,14 +23,14 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 19] = ["ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 21] = ["walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
     pub o: OnePass<'static>,
     exact: Exact,
     /// the weights of the other's move this very turn (`habits::Part::All`)
-    now: Vec<f32>,
+    pub now: Vec<f32>,
     /// how much each part of a way counts; `dash` 0 and 0: not looked at
     shares: Shares,
     /// an attack the solver leaves out because it can't matter within its ticks (a frost goes off after them) gives up what the move alone does
@@ -65,8 +66,8 @@ pub struct Played {
 }
 
 impl Layers {
-    /// The layers from a folder with a map's files, `map` the beginning of their names: MAP-5hp.pack, MAP.habits.json, MAP.hot, MAP.onepass, and MAP.pads and
-    /// MAP.frost.json where they are there (`new` says what each is). The first time MAP.settled is put beside them: the same as MAP.onepass, ready to be looked up in.
+    /// The layers from a folder with a map's files, `map` the beginning of their names: MAP-5hp.pack, MAP.habits.json, MAP.hot, MAP.onepass, and MAP.pads,
+    /// MAP.cooling (`Cooling`) and MAP.frost.json where they are there (`new` says what each is). The first time MAP.settled is put beside them: the same as MAP.onepass, ready to be looked up in.
     pub fn open(e: &Engine, folder: &str, map: &str, deep: usize) -> Result<Layers, String> {
         let path = |end: &str| std::path::PathBuf::from(format!("{folder}/{map}{end}"));
         let read = |end: &str| std::fs::read(path(end)).map_err(|e| format!("{}: {e}", path(end).display()));
@@ -78,7 +79,10 @@ impl Layers {
             None => Tables::Plain(read(".onepass")?),
         };
         let packed = matches!(tables, Tables::Packed(_));
-        let l = Layers::new(e, &read("-5hp.pack")?, &habits, &read(".hot")?, tables, mapped::file(&path(".pads")).ok().map(Into::into), read(".frost.json").ok().as_deref(), deep)?;
+        let mut l = Layers::new(e, &read("-5hp.pack")?, &habits, &read(".hot")?, tables, mapped::file(&path(".pads")).ok().map(Into::into), read(".frost.json").ok().as_deref(), deep)?;
+        if let Ok(b) = mapped::file(&path(".cooling")) {
+            l.o.cooling = Some(Cooling::read(b.into(), l.o.c.places())?);
+        }
         if !packed && l.o.settled.running() {
             // (a folder that can't be written to is no reason not to play)
             let new = path(&format!(".settled.{}", std::process::id()));
@@ -107,7 +111,7 @@ impl Layers {
         o.paid = habits.get("paid").map(Paid::read).transpose()?.unwrap_or_default();
         let mean = serde_json::from_value(habits["mean"].clone()).map_err(|e| format!("mean: {e}"))?;
         let running = habits.get("running").map(Running::read).transpose()?;
-        let places = c.m.homes.len() * c.m.tiles.len() * c.m.n_waits() * c.m.n_waits();
+        let places = c.places();
         o.settled = match tables {
             Tables::Plain(b) => Settled::read(&b, places, mean, running)?,
             Tables::Packed(b) => Settled::packed(b, places, mean, running.ok_or("the packed tables are those for all power-ups")?)?,
@@ -135,6 +139,7 @@ impl Layers {
         let o = &mut self.o;
         match k {
             "caught" => o.caught = [v[0], v[1]],
+            "cooling" => o.cooling = o.cooling.take().filter(|_| v[0] != 0.0),
             "icy" => o.icy = o.icy.take().filter(|_| v[0] != 0.0),
             "pads" => o.pads = o.pads.take().filter(|_| v[0] != 0.0),
             "here" => o.paid.here = v[0],
@@ -155,6 +160,7 @@ impl Layers {
             "ahead" => self.shares.ahead = v[0],
             "mark" => self.shares.mark = v[0],
             "press" => o.press = v[0],
+            "walk" => o.walk = v[0] != 0.0,
             "deep" => o.deep = v[0] as usize,
             "uses" => o.uses = [v[0], v[1], v[2], v[3]],
             _ => panic!("no switch {k}"),

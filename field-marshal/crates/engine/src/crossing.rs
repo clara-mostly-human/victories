@@ -182,6 +182,22 @@ impl<'a> Crossing<'a> {
         Crossing { facts, m, pack, habits, plain, clear: CLEAR, real: REAL, still: Vec::new(), sure: Vec::new(), images, pairs, near, to, can, next, mirrored, home }
     }
 
+    /// How many positions the settled tables have.
+    pub fn places(&self) -> usize {
+        self.m.homes.len() * self.m.tiles.len() * self.m.n_waits() * self.m.n_waits()
+    }
+
+    /// The number of a position in the settled tables: our tile and wait, theirs.
+    pub(crate) fn number(&self, (a, wa): (usize, usize), (b, wb): (usize, usize)) -> usize {
+        let (n, w, (home, mirror)) = (self.m.tiles.len(), self.m.n_waits(), self.home[a]);
+        ((home * w + wa) * w + wb) * n + self.mirrored[mirror][b] as usize
+    }
+
+    /// The number the other has a position by where we are on home `h` and it is on tile `b`, `waits`: ours and its.
+    pub(crate) fn from_there(&self, h: usize, waits: (usize, usize), b: usize) -> usize {
+        self.number((b, waits.1), (self.m.place(self.m.homes[h]), waits.0))
+    }
+
     /// The waits `s` can lead to: `who` are the fighters, the seeker first. None of either: those of the map alone.
     pub(crate) fn feet_of(&self, e: &Engine, s: &State, who: [usize; 2]) -> Feet {
         let r = &e.rules;
