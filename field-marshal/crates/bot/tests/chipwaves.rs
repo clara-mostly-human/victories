@@ -1,24 +1,72 @@
-//! Searches in waves (`gpusearch::wave`) of several bots on one made-up GPU, each with its own line to a real router: each gets the
-//! part of the GPU's time that the router gives it, whatever the others do, and one alone gets all of it.
+//! Searches in waves (`gpusearch::wave`) of several bots on one made-up GPU and by a made-up clock, with the real router: each gets
+//! the part of the GPU's time that the router gives it, whatever the others do, and one alone gets all of it.
 
-use fleet::chip::client::Client;
-use fleet::chip::serve::{listen, route, World};
-use fleet::chip::{Moved, Need};
+use fleet::chip::{Need, Router, Rules, Say};
+use marshal::chip::as_told;
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::Engine;
 use victris_gpusearch::flow::Lost;
 use victris_gpusearch::share::Share;
-use victris_gpusearch::wave::{Sea, Slow, Store, WAsk, WaveHow, Waves};
+use victris_gpusearch::wave::{Clock, Sea, Slow, Store, WAsk, WaveHow, Waves};
 use victris_gpusearch::{GAims, Tables};
 
+/// Time that goes on only when every bot waits, and then to where the first of them goes on. Those run one at a time: nothing hangs on how
+/// fast this machine is, or on what else it does.
+struct Made {
+    start: Instant,
+    now: Mutex<Now>,
+    turn: Condvar,
+}
+struct Now {
+    at: Duration,
+    /// until when each bot waits; none for the one that runs, and for those that have not begun
+    until: Vec<Option<Duration>>,
+    begun: usize,
+    runs: usize,
+}
+thread_local!(static ME: Cell<usize> = const { Cell::new(usize::MAX) });
+impl Made {
+    fn new(bots: usize) -> Made {
+        // (after all that the searches do by the machine's clock before they begin)
+        Made { start: Instant::now() + Duration::from_secs(600), now: Mutex::new(Now { at: Duration::ZERO, until: vec![None; bots], begun: 0, runs: usize::MAX }), turn: Condvar::new() }
+    }
+    fn seconds(&self) -> f64 { self.now.lock().unwrap().at.as_secs_f64() }
+    fn next(&self, now: &mut Now) {
+        let first = now.until.iter().enumerate().filter_map(|(i, t)| t.map(|t| (t, i))).min();
+        let Some((at, i)) = first else { return };
+        (now.at, now.runs, now.until[i]) = (now.at.max(at), i, None);
+        self.turn.notify_all();
+    }
+    /// The first word of bot `me`: it goes on once all are there.
+    fn begin(&self, me: usize) {
+        ME.set(me);
+        let mut now = self.now.lock().unwrap();
+        now.until[me] = Some(Duration::ZERO);
+        now.begun += 1;
+        if now.begun == now.until.len() { self.next(&mut now) }
+        drop(self.turn.wait_while(now, |n| n.runs != me).unwrap());
+    }
+    fn end(&self) { self.next(&mut self.now.lock().unwrap()) }
+}
+impl Clock for Made {
+    fn now(&self) -> Instant { self.start + self.now.lock().unwrap().at }
+    fn sleep(&self, time: Duration) {
+        let me = ME.get();
+        let mut now = self.now.lock().unwrap();
+        now.until[me] = Some(now.at + time);
+        self.next(&mut now);
+        drop(self.turn.wait_while(now, |n| n.runs != me).unwrap());
+    }
+}
+
 /// Takes the waves of all searches one after another, in the order they are handed over.
+#[derive(Default)]
 struct Gpu {
-    from: Instant,
     /// when it is done with all it has, and how long it stood still
     free: f64,
     idle: f64,
@@ -27,6 +75,7 @@ struct Gpu {
 /// A search's way to it: a wave takes time and counts its lines at the root, and nothing else.
 struct Timed<'a> {
     slow: Slow<'a>,
+    time: &'static Made,
     gpu: Arc<Mutex<Gpu>>,
     out: VecDeque<(f64, f64)>,
     told: (usize, f64),
@@ -38,20 +87,24 @@ impl Sea for Timed<'_> {
     fn tables(&mut self) -> &mut Tables { self.slow.tables() }
     fn aims(&mut self) -> &mut GAims { self.slow.aims() }
     fn go(&mut self, ask: &WAsk, plant: bool) {
-        if plant { self.slow.go(ask, true) } else { self.slow.store().nodes[ask.root as usize].n += ask.width }
-        // (each wave a little different, as they are)
-        let k = self.out.len() as f64 + self.used * 1e4;
-        let takes = (0.0003 + 0.0022 * ask.width as f64 / 4096.0) * (1.0 + 0.2 * (k * 7.0).sin());
+        if plant {
+            self.slow.go(ask, true);
+            return self.out.push_back((0.0, 0.0));
+        }
+        self.slow.store().nodes[ask.root as usize].n += ask.width;
+        // (what the live mini's takes: 0.19 ms a wave, and 0.27 microseconds for each of its lines that is new, about one in ten.
+        // Each wave a little different, as they are)
+        let takes = (190e-6 + 0.27e-6 * 0.1 * ask.width as f64) * (1.0 + 0.2 * (self.used * 7e4).sin());
+        let now = self.time.seconds();
         let mut g = self.gpu.lock().unwrap();
-        let now = g.from.elapsed().as_secs_f64();
         g.idle += (now - g.free).max(0.0);
         g.free = g.free.max(now) + takes;
         self.out.push_back((g.free, takes));
     }
     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
         let (end, takes) = self.out[0];
-        let left = end - self.gpu.lock().unwrap().from.elapsed().as_secs_f64();
-        if left > 0.0 { std::thread::sleep(Duration::from_secs_f64(left.min(wait.max(0.0)))) }
+        let left = end - self.time.seconds();
+        if left > 0.0 && wait > 0.0 { self.time.sleep(Duration::from_secs_f64(left.min(wait)) + Duration::from_nanos(1)) }
         if left > wait { return Ok(false) }
         self.out.pop_front();
         self.used += takes;
@@ -65,59 +118,50 @@ impl Sea for Timed<'_> {
 const MOVE: Duration = Duration::from_millis(450);
 
 /// Bots that see this play for `time`: of each, the GPU's time it had over the time it was on the clock, what the router gave it, and
-/// the longest move; and the part of the time the GPU stood still.
+/// the longest move; and the part of the time the GPU stood still. (How the router's word gets to a bot: `chipflow.rs`.)
 fn play(needs: &[Need], time: Duration) -> (Vec<(f64, f64, f64)>, f64) {
     let map = "columns-21";
     let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
     let engine = Engine::shipped(map);
-    let sock = std::env::temp_dir().join(format!("chipwaves-{}-{}.sock", std::process::id(), needs.len()));
-    let listener = listen(&sock).unwrap();
-    let (stop, moves) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::<Moved>::new())));
-    let (s, m) = (stop.clone(), moves.clone());
-    let router = std::thread::spawn(move || route(listener, Arc::new(Mutex::new(World::default())), |x, _| m.lock().unwrap().push(x), &|| s.load(Relaxed)));
-    let gpu = Arc::new(Mutex::new(Gpu { from: Instant::now(), free: 0.0, idle: 0.0 }));
-    let ready = std::sync::Barrier::new(needs.len());
+    let made: &'static Made = Box::leak(Box::new(Made::new(needs.len())));
+    let gpu = Arc::new(Mutex::new(Gpu::default()));
+    let mut router = Router::new(Rules::default());
+    for i in 0..needs.len() { router.hear(i as u64, Say::Hi { bot: format!("b{i}") }, 0); }
+    let router = Mutex::new(router);
+    let shares: Vec<&'static Share> = needs.iter().map(|_| &*Box::leak(Box::new(Share::whole()))).collect();
+    let say = |i: usize, what: Say| for g in router.lock().unwrap().hear(i as u64, what, (made.seconds() * 1e6) as u64) { shares[g.id as usize].set(as_told(g.part)) };
     let bots: Vec<(f64, f64, f64)> = std::thread::scope(|scope| {
         let all: Vec<_> = needs.iter().enumerate().map(|(i, need)| {
-            let (gpu, sock, engine, net, ready) = (gpu.clone(), sock.clone(), &engine, &net, &ready);
+            let (gpu, share, say, engine, net) = (gpu.clone(), shares[i], &say, &engine, &net);
             scope.spawn(move || {
                 let how = WaveHow { ring: 1 << 17, known: 1 << 14, ..WaveHow::with_room(20_000) };
                 let slow = Slow::new(vec![(net, Tables::new(engine, false).unwrap())], &how);
-                let mut w = Waves::new(Timed { slow, gpu: gpu.clone(), out: VecDeque::new(), told: (0, 0.0), used: 0.0 }, &how);
-                let share: &'static Share = Box::leak(Box::new(Share::whole()));
-                w.share = share;
+                let mut w = Waves::new(Timed { slow, time: made, gpu, out: VecDeque::new(), told: (0, 0.0), used: 0.0 }, &how);
+                (w.share, w.time) = (share, made);
                 w.plant(0, &engine.new_match(5), &PvConfig::default()).unwrap();
-                let line = Client::start(sock, &format!("b{i}"), Box::new(|p| share.set(marshal::chip::as_told(p))));
-                line.game("g", map, "o");
-                while !line.linked() { std::thread::sleep(Duration::from_millis(1)) }
-                ready.wait();
-                if i == 0 {
-                    let mut g = gpu.lock().unwrap();
-                    (g.idle, g.free) = (0.0, g.from.elapsed().as_secs_f64());
-                }
-                let (from, mut on, mut longest) = (Instant::now(), 0.0, 0f64);
-                std::thread::sleep(Duration::from_millis(83 * i as u64));
-                w.sea.used = 0.0;
-                while from.elapsed() < time {
-                    let t = Instant::now();
-                    line.think(1, None, need);
-                    let lines = w.run(u32::MAX / 2, Some(t + MOVE), 2, None).unwrap();
-                    line.rest(Some(lines as u64));
-                    on += t.elapsed().as_secs_f64();
-                    longest = longest.max(t.elapsed().as_secs_f64());
+                made.begin(i);
+                let (mut n, mut on, mut longest) = (0, 0.0, 0f64);
+                made.sleep(Duration::from_millis(83 * i as u64));
+                while made.seconds() < time.as_secs_f64() {
+                    let (t, from) = (made.seconds(), made.now());
+                    n += 1;
+                    say(i, Say::Think { n, most: 1, can: None, need: need.clone() });
+                    let lines = w.run(u32::MAX / 2, Some(from + MOVE), 2, None).unwrap();
+                    say(i, Say::Rest { n, lines: Some(lines as u64) });
+                    let took = made.seconds() - t;
+                    (on, longest) = (on + took, longest.max(took));
                     // (the others go on alone meanwhile)
-                    if needs.len() > 1 { std::thread::sleep(Duration::from_millis(60 + 17 * i as u64)) }
+                    if needs.len() > 1 { made.sleep(Duration::from_millis(60 + 17 * i as u64)) }
                 }
+                made.end();
                 (w.sea.used / on, on, longest)
             })
         }).collect();
         all.into_iter().map(|b| b.join().unwrap()).collect()
     });
     let idle = { let g = gpu.lock().unwrap(); g.idle / g.free };
-    stop.store(true, Relaxed);
-    router.join().unwrap();
-    let _ = std::fs::remove_file(&sock);
-    let moves = moves.lock().unwrap();
+    for i in 0..needs.len() { say(i, Say::Over); }
+    let moves = std::mem::take(&mut router.lock().unwrap().done);
     let given = |i: usize| moves.iter().filter(|m| m.bot == format!("b{i}")).map(|m| m.part_us).sum::<f64>() / 1e6;
     (bots.iter().enumerate().map(|(i, b)| (b.0, given(i) / b.1, b.2)).collect(), idle)
 }
