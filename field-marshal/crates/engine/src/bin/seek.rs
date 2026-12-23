@@ -16,7 +16,7 @@ use victris_engine::seek::Plan;
 use victris_engine::state::{FState, State};
 use victris_engine::stayout::go_of;
 use victris_engine::unseen::{Tables, Unseen};
-use victris_engine::Engine;
+use victris_engine::{Engine, RawTurn};
 
 /// Ticks a turn is played on for, and how many turns lie between two that are.
 const ON: usize = 20;
@@ -154,6 +154,28 @@ fn show(e: &Engine, t: &Tables, dir: &str, ask: &str) {
     let all = |g: &usize| risk[*g].unwrap() + gives[*g].unwrap();
     moves.sort_by(|a, b| all(a).total_cmp(&all(b)));
     let played = go_of(&r.ticks[tick].turns[i]);
+    // (what it really fired in this turn, had we made this move and then stood: nothing it does later counts)
+    let costs = |g: usize| {
+        let (mut s, hp) = (s, us.hp);
+        for k in 0..6 {
+            let mut both = [RawTurn::default(); 2];
+            if k == 0 {
+                (both[i], both[1 - i]) = (turn_of(g), r.ticks[tick].turns[1 - i]);
+            }
+            if s.result.is_none() {
+                e.step(&mut s, &both);
+            }
+        }
+        hp - s.fighters[i].hp
+    };
+    let mut tiles = vec![0.0f32; t.n];
+    u.places().iter().for_each(|(p, _, x)| tiles[t.m.place(t.m.tile_at(*p))] += x);
+    println!("  json {}", serde_json::json!({
+        "game": f[0], "tick": tick, "bot": r.bots[i], "us": us.pos, "hp": us.hp, "them": them.pos, "their_hp": them.hp, "seen": u.seen, "plan": format!("{plan:?}"),
+        "floor": t.m.tiles.iter().map(|x| t.m.tile(*x)).collect::<Vec<_>>(), "chance": tiles, "played": go_name(played),
+        "pads": e.map.pads.iter().zip(&u.pads).map(|(p, w)| (format!("{:?}", p.kind), p.pos, *w)).collect::<Vec<_>>(),
+        "moves": moves.iter().map(|g| (go_name(*g), t.m.tile(t.m.alone(t.m.tile_at(us.pos), *g)), risk[*g], gives[*g], costs(*g))).collect::<Vec<_>>(),
+    }));
     for g in moves {
         let shot = shots[g].map_or(String::new(), |x| format!("; best shot {:?} hits {:.0}%", x.0, 100.0 * x.1));
         println!("    {:<9} danger {:.2} hp, gives up {:.2} hp of the plan{shot}{}", go_name(g), risk[g].unwrap(), gives[g].unwrap(), if g == played { "   <- played" } else { "" });

@@ -460,7 +460,7 @@ pub struct Unseen<'a> {
     /// where we last know them to have been (by place), and when
     pub(crate) last: Option<(usize, i32)>,
     /// by pad, the ticks until something is on it
-    pub(crate) pads: Vec<i32>,
+    pub pads: Vec<i32>,
     /// where we are with which wait; our hp and the tick to which our power-up lasts
     pub(crate) me: Option<(P, usize)>,
     /// the same whatever we wait for: slowed or stunned too
