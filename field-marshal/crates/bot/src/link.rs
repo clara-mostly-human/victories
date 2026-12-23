@@ -1,6 +1,7 @@
 //! One bot, two brains: a stronger one on another Mac, and the local one for when it is late.
 //!
-//! With a `link` in the playbook file (`{"link": {"address": "host:port", "wait_ms": 620}, ..}`)
+//! With a `link` in the playbook file (`{"link": {"address": "host:port", "wait_ms": 620}, ..}`,
+//! several addresses by commas)
 //! the bot process behind the gateway decides nothing itself. It starts itself once more
 //! without the link (`--local`) as the local brain, keeps a connection to the other Mac's
 //! listener, whose brain is the same program over that connection, and hands every frame of a
@@ -190,17 +191,36 @@ enum Event {
     FarGone(u64, String),
 }
 
+/// A connection to the first of the addresses (`host:port`, by commas) that answers. The router
+/// may give the other Mac a new address any day, so its name comes first and a number after it.
+/// Only IPv4: the listener knows us by that address.
+fn connect(addresses: &str) -> Result<TcpStream, String> {
+    let mut why = "no address".to_string();
+    for one in addresses.split(',').map(str::trim) {
+        let all = match one.to_socket_addrs() {
+            Ok(a) => a,
+            Err(e) => {
+                why = format!("{one}: {e}");
+                continue;
+            }
+        };
+        for a in all.filter(|a| a.is_ipv4()) {
+            match TcpStream::connect_timeout(&a, Duration::from_secs(3)) {
+                Ok(s) => return Ok(s),
+                Err(e) => why = format!("{a}: {e}"),
+            }
+        }
+    }
+    Err(why)
+}
+
 /// Keeps a connection to the other Mac's listener, and passes on what its brain writes.
 fn far_side(address: String, tx: Sender<Event>) {
     let mut n = 0u64;
     let mut wait = Duration::from_secs(1);
     loop {
         n += 1;
-        let up = address
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())
-            .and_then(|mut a| a.next().ok_or("no address".to_string()))
-            .and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).map_err(|e| e.to_string()))
+        let up = connect(&address)
             .and_then(|s| {
                 let _ = s.set_nodelay(true);
                 let _ = s.set_write_timeout(Some(WRITE));
@@ -242,7 +262,7 @@ fn far_side(address: String, tx: Sender<Event>) {
 /// round trip over 96 ms and the worst 197 without this, 30 and 49 with it.
 fn keep_awake(address: String, on: Arc<AtomicBool>) {
     loop {
-        let Some(s) = address.to_socket_addrs().ok().and_then(|mut a| a.next()).and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()) else {
+        let Some(s) = connect(&address).ok() else {
             std::thread::sleep(Duration::from_secs(15));
             continue;
         };
