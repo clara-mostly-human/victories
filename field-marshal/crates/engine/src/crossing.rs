@@ -20,7 +20,8 @@ use crate::geom::chebyshev;
 use crate::habits::{self, Odds};
 use crate::map::PadKind;
 use crate::movemap::facts::Facts;
-use crate::movemap::{parallel, wait_of, Mirror, MoveMap, GOS};
+use crate::movemap::{parallel, wait_of, Board, Mirror, MoveMap, Wait, GOS};
+use crate::rules::AttackKind;
 use crate::setupbook::{waits, weapons, Waits};
 use crate::setuppack::{query, Hot, Pack};
 use crate::state::State;
@@ -37,6 +38,10 @@ pub const REAL: usize = 10;
 /// later than if the other does): a power-up, and every hp healed.
 pub const POWER: f32 = 10.0;
 pub const HEAL: f32 = 0.8;
+/// How often songbird makes a move that ends in a setup on it, as a share of what its habit by place says (`bin/evade`, 6,059 turns).
+pub const CLEAR: f32 = 0.59;
+/// How many ticks past those gone through the zone is looked at.
+const ZONE_AHEAD: i32 = 24;
 const NONE: u16 = u16::MAX;
 
 type Cell = [[(u16, u16); GOS]; GOS];
@@ -48,23 +53,14 @@ fn game(rows: usize, cols: usize, worth: &dyn Fn(usize, usize) -> f32) -> (f32, 
     ((0..rows).filter(|r| p[*r] > 0.0).map(|r| p[r] * of(r)).sum(), (0..rows).max_by(|x, y| p[*x].total_cmp(&p[*y])).unwrap_or(0))
 }
 
-/// How much of a move's odds is left by what it leaves to the seeker, looked up.
-pub struct Steer(Vec<f32>);
-
-impl Steer {
-    const A_HP: f32 = 64.0;
-
-    pub fn new(by: f32) -> Steer {
-        Steer((0..64 * Steer::A_HP as usize).map(|k| (-by * k as f32 / Steer::A_HP).exp()).collect())
-    }
-    pub fn of(&self, hp: f32) -> f32 {
-        self.0[((hp * Steer::A_HP + 0.5) as usize).min(self.0.len() - 1)]
-    }
-    /// The mean of what the moves leave, from the odds of each by habit and what it leaves.
-    pub fn mean(&self, moves: impl Iterator<Item = (f32, f32)>) -> f32 {
-        let (sum, all) = moves.fold((0.0, 0.0), |s, (p, hp)| (s.0 + p * self.of(hp) * hp, s.1 + p * self.of(hp)));
-        if all > 0.0 { sum / all } else { 0.0 }
-    }
+/// The mean of what the other's moves leave to the seeker: from how likely each is by habit, what it leaves, and whether a
+/// setup is on right after it, which the other makes only `clear` times as often as habit says.
+pub fn mean(clear: f32, moves: impl Iterator<Item = (f32, f32, bool)>) -> f32 {
+    let (sum, all) = moves.fold((0.0, 0.0), |s, (p, hp, on)| {
+        let p = if on { p * clear } else { p };
+        (s.0 + p * hp, s.1 + p)
+    });
+    if all > 0.0 { sum / all } else { 0.0 }
 }
 
 /// What stays the same for a map.
@@ -75,9 +71,8 @@ pub struct Crossing<'a> {
     /// the weights of `habits::Part::Map`, and what they make of every move with no pad near its time (`habits::sums`)
     habits: Vec<f32>,
     plain: Vec<f32>,
-    /// how strongly the other steers clear: a move is by its odds times exp(- this * hp it leaves to the seeker), with 0 it is
-    /// habit alone (`bin/evade` measures it on real games)
-    pub steer: f32,
+    /// how often the other makes a move after which a setup is on it, as a share of what its habit says (`CLEAR`)
+    pub clear: f32,
     /// the ticks gone through with the real waits at most (`REAL`)
     pub real: usize,
     /// with every weapon ready: nobody has the power-up, the seeker has, the other, both
@@ -91,9 +86,9 @@ pub struct Crossing<'a> {
     /// by our tile, the tiles near enough to bump into, and where both end by our move and theirs
     near: Vec<Vec<(u16, Box<Cell>)>>,
     /// by move and tile, where it leads alone (all of these by their place in `MoveMap::tiles`)
-    to: Vec<Vec<u16>>,
+    pub(crate) to: Vec<Vec<u16>>,
     /// by wait: what the fighter may do (`Odds`), and the wait after standing, a step and a dash
-    can: Vec<usize>,
+    pub(crate) can: Vec<usize>,
     next: Vec<[usize; 3]>,
     /// by mirror (its place in `MoveMap::mirrors`) and tile: the tile in it; and each tile's home and mirror
     mirrored: Vec<Vec<u16>>,
@@ -113,6 +108,30 @@ const PER_HP: f32 = 512.0;
 struct Layer {
     hp: Vec<f32>,
     go: Vec<u8>,
+}
+
+/// The waits of a real position: those of the map, and on top those a slow or a stun brings about in the ticks looked at.
+pub(crate) struct Feet {
+    pub(crate) waits: Vec<Wait>,
+    pub(crate) can: Vec<usize>,
+    /// by wait, the one after standing, a step, a dash and a step made in a frost
+    next: Vec<[usize; 4]>,
+    /// the wait of the map that comes nearest
+    near: Vec<usize>,
+    /// a wait of the map that allows the same
+    like: Vec<usize>,
+    /// by fighter (the seeker first) and turn from this one on: the tiles a step from which is slowed
+    slows: [Vec<Board>; 2],
+}
+
+impl Feet {
+    pub(crate) fn n(&self) -> usize {
+        self.waits.len()
+    }
+
+    fn icy(&self, who: usize, t: usize, tile: u16) -> bool {
+        self.slows[who].get(t).is_some_and(|b| b[tile as usize >> 6] >> (tile & 63) & 1 != 0)
+    }
 }
 
 fn kind(go: usize) -> usize {
@@ -157,7 +176,7 @@ impl<'a> Crossing<'a> {
         let nr = |x: Mirror| m.mirrors.iter().position(|y| *y == x).unwrap();
         let home = m.tiles.iter().map(|t| m.home_of(*t)).map(|(h, x)| (m.homes.binary_search(&h).unwrap(), nr(x))).collect();
         let plain = habits::sums(facts, e, &calm(e), 0, &habits);
-        Crossing { facts, m, pack, habits, plain, steer: 0.0, real: REAL, still: Vec::new(), sure: Vec::new(), images, pairs, near, to, can, next, mirrored, home }
+        Crossing { facts, m, pack, habits, plain, clear: CLEAR, real: REAL, still: Vec::new(), sure: Vec::new(), images, pairs, near, to, can, next, mirrored, home }
     }
 
     /// The odds of the moves of fighter `i` of `s` over the whole map.
@@ -165,21 +184,75 @@ impl<'a> Crossing<'a> {
         Odds::new(self.facts, e, s, i, &self.habits)
     }
 
-    fn goes(&self, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    /// The waits `s` can lead to: `who` are the fighters, the seeker first. None of either: those of the map alone.
+    pub(crate) fn feet_of(&self, e: &Engine, s: &State, who: [usize; 2]) -> Feet {
+        let r = &e.rules;
+        let slow = r.attacks.iter().find_map(|a| if let AttackKind::Area { slow, .. } = a.kind { Some(slow) } else { None }).unwrap_or(0);
+        let mut waits = self.m.waits.clone();
+        let mut nr = |w: Wait| waits.iter().position(|x| *x == w).unwrap_or_else(|| { waits.push(w); waits.len() - 1 });
+        who.iter().for_each(|i| { nr(wait_of(s, *i)); });
+        let slows = who.map(|i| self.facts.slows(s, i));
+        let ice = slows.iter().any(|x| !x.is_empty());
+        let mut f = Feet { waits: Vec::new(), can: Vec::new(), next: Vec::new(), near: Vec::new(), like: Vec::new(), slows };
+        // (what each leads to comes behind it, so all are met)
+        let mut k = 0;
+        while k < waits.len() {
+            let w = waits[k];
+            let stood = Wait { step: (w.step - 1).max(0), dash: (w.dash - 1).max(0), held: (w.held - 1).max(0) };
+            let can = (w.held == 0 && w.step == 0) as usize | ((w.held == 0 && w.dash == 0) as usize) << 1;
+            let mut nr = |w: Wait| waits.iter().position(|x| *x == w).unwrap_or_else(|| { waits.push(w); waits.len() - 1 });
+            let after = [
+                nr(stood),
+                if can & 1 != 0 { nr(Wait { step: r.move_cooldown - 1, ..stood }) } else { usize::MAX },
+                if can & 2 != 0 { nr(Wait { dash: r.dash_cooldown - 1, held: r.dash_recovery, ..stood }) } else { usize::MAX },
+                if can & 1 != 0 && ice { nr(Wait { step: r.move_cooldown + slow - 1, ..stood }) } else { usize::MAX },
+            ];
+            f.next.push(after);
+            f.can.push(can);
+            k += 1;
+        }
+        let map = |ok: &dyn Fn(&Wait) -> bool| self.m.waits.iter().position(|w| ok(w));
+        for (k, w) in waits.iter().enumerate() {
+            let same = map(&|x| x == w);
+            let near = || map(&|x| x.held == 0 && x.step == w.step.min(1) && x.dash == w.dash).or_else(|| map(&|x| x.held == 0 && x.step == 0 && x.dash == w.dash)).unwrap_or(0);
+            f.near.push(same.unwrap_or_else(near));
+            f.like.push(same.unwrap_or_else(|| self.can.iter().position(|c| *c == f.can[k]).unwrap()));
+        }
+        f.waits = waits;
+        f
+    }
+
+    /// What fighter `who` (0: the seeker) may do on tile `a` with wait `w` in turn `t` from now, and its wait after it.
+    pub(crate) fn moves<'b>(&'b self, f: &'b Feet, who: usize, t: usize, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + 'b {
+        let tile = self.m.tiles[a];
+        let step = if f.icy(who, t, tile) { 3 } else { 1 };
+        (0..GOS).filter_map(move |g| self.m.may(tile, f.like[w], g).map(|_| (g, f.next[w][if kind(g) == 1 { step } else { kind(g) }])))
+    }
+
+    pub(crate) fn goes(&self, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         (0..GOS).filter_map(move |g| Some((g, self.m.may(self.m.tiles[a], w, g)?)))
     }
 
-    /// Goes back until no position changes by more than `least` hp (or `most` ticks). Returns the ticks it took.
-    pub fn work_out(&mut self, power: [bool; 2], least: f32, most: usize) -> (Still, usize) {
+    /// Goes back until no position changes by more than `least` hp (or `most` ticks). Returns the ticks it took. `from`: a
+    /// table worked out with other odds to begin with, which saves most of the ticks.
+    pub fn work_out(&self, power: [bool; 2], from: Option<&Still>, least: f32, most: usize) -> (Still, usize) {
         let (n, w) = (self.m.tiles.len(), self.m.n_waits());
         let ready = |p: bool| ([0u8; 6], if p { 15 } else { 0 });
         let hot = self.pack.hot(&ready(power[0]), &ready(power[1]), 0);
         let odds = Odds::from_sums(n, &self.plain);
         let mut now = Layer { hp: vec![0.0; n * n * w * w], go: vec![0; n * n * w * w] };
+        if let Some(s) = from {
+            let rows: Vec<Vec<f32>> = parallel(n, |a| {
+                let (home, mirror) = self.home[a];
+                let from = &s.hp[home * w * w * n..][..w * w * n];
+                (0..w * w).flat_map(|x| (0..n).map(move |b| from[x * n + self.mirrored[mirror][b] as usize] as f32 / PER_HP)).collect()
+            });
+            now.hp = rows.concat();
+        }
         self.lay(&mut now, &hot);
         let mut ticks = 0;
         for t in 1..=most {
-            let mut next = self.back(&now.hp, &odds);
+            let mut next = self.back(&now, &odds);
             self.lay(&mut next, &hot);
             let far = next.hp.iter().zip(&now.hp).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             now = next;
@@ -202,7 +275,7 @@ impl<'a> Crossing<'a> {
         parallel(hot.len().div_ceil(4096), |k| {
             for h in hot[k * 4096..].iter().take(4096) {
                 let net = self.pack.at(h.place as usize).net;
-                let [ours, theirs] = self.feet(h.place as usize);
+                let [ours, theirs] = self.feet(h.place as usize, &self.m.waits);
                 for (a, b) in &self.images[h.pair as usize] {
                     let mut part = all[*a as usize].lock().unwrap();
                     let (hp, go) = &mut *part;
@@ -233,25 +306,24 @@ impl<'a> Crossing<'a> {
     }
 
     /// The waits of the seeker's feet and of the other's with which a setup can start, a bit each.
-    fn feet(&self, place: usize) -> [u32; 2] {
+    fn feet(&self, place: usize, waits: &[Wait]) -> [u128; 2] {
         let mut out = [0; 2];
-        for (x, w) in self.m.waits.iter().enumerate() {
+        for (x, w) in waits.iter().enumerate() {
             let feet = [w.held as u8, w.step as u8, w.dash as u8];
-            out[0] |= (self.pack.feet(place, feet, [u8::MAX; 3]) as u32) << x;
-            out[1] |= (self.pack.feet(place, [0; 3], feet) as u32) << x;
+            out[0] |= (self.pack.feet(place, feet, [u8::MAX; 3]) as u128) << x;
+            out[1] |= (self.pack.feet(place, [0; 3], feet) as u128) << x;
         }
         out
     }
 
     /// One tick back from `then` over the whole map: the seeker's best move, the other's by `odds`.
-    fn back(&self, then: &[f32], odds: &Odds) -> Layer {
+    fn back(&self, then: &Layer, odds: &Odds) -> Layer {
         let (n, w) = (self.m.tiles.len(), self.m.n_waits());
         let row = n * w * w;
         // first the other's move, by where the seeker stands and waits after its own
-        let steer = Steer::new(self.steer);
         let after: Vec<Vec<f32>> = parallel(n, |a| {
-            let (from, mut out) = (&then[a * row..][..row], vec![0.0f32; row]);
-            let clear: Vec<f32> = from.iter().map(|x| steer.of(*x)).collect();
+            let (from, mut out) = (&then.hp[a * row..][..row], vec![0.0f32; row]);
+            let clear: Vec<f32> = then.go[a * row..][..row].iter().map(|x| if *x == START { self.clear } else { 1.0 }).collect();
             let mut all = vec![0.0f32; n];
             for wa in 0..w {
                 for wb in 0..w {
@@ -293,9 +365,10 @@ impl<'a> Crossing<'a> {
                         (hp[b], best[b]) = (0.0, 0);
                         for (go, wa2) in &goes {
                             let seen = self.seen(a, b, *go);
-                            let x = steer.mean(self.goes(b, wb).map(|(gb, wb2)| {
+                            let x = mean(self.clear, self.goes(b, wb).map(|(gb, wb2)| {
                                 let (a2, b2) = cell[*go][gb];
-                                (odds.of(seen, self.can[wb], gb)[b], then[((a2 as usize * w + wa2) * w + wb2) * n + b2 as usize])
+                                let k = ((a2 as usize * w + wa2) * w + wb2) * n + b2 as usize;
+                                (odds.of(seen, self.can[wb], gb)[b], then.hp[k], then.go[k] == START)
                             }));
                             if x > hp[b] {
                                 (hp[b], best[b]) = (x, *go as u8);
@@ -318,8 +391,13 @@ impl<'a> Crossing<'a> {
 
     /// The other's tiles from which the two can get in each other's way in one turn, with these waits.
     fn bumps(&self, a: usize, wa: usize, wb: usize) -> impl Iterator<Item = (usize, &Cell)> {
-        let reach = |w: usize| [0, 1, 3, 3][self.can[w]];
-        let (far, at) = (reach(wa) + reach(wb), self.m.tile(self.m.tiles[a]));
+        self.bump(a, self.can[wa], self.can[wb])
+    }
+
+    /// The tiles near enough for one that may do `ca` on `a` and one that may do `cb` to get in each other's way.
+    fn bump(&self, a: usize, ca: usize, cb: usize) -> impl Iterator<Item = (usize, &Cell)> {
+        let reach = |can: usize| [0, 1, 3, 3][can];
+        let (far, at) = (reach(ca) + reach(cb), self.m.tile(self.m.tiles[a]));
         self.near[a].iter().filter(move |x| far > 0 && chebyshev(at, self.m.tile(self.m.tiles[x.0 as usize])) <= far).map(|x| (x.0 as usize, &*x.1))
     }
 
@@ -365,16 +443,26 @@ pub(crate) fn calm(e: &Engine) -> State {
 // ---------------------------------------------------------------- on the board
 
 /// The places (tile and wait) a fighter can be in after so many ticks, by wait and then tile.
-struct Places {
-    list: Vec<(u16, u8)>,
+pub(crate) struct Places {
+    pub(crate) list: Vec<(u16, u8)>,
     /// by tile and wait, its place in the list
-    at: Vec<u16>,
+    pub(crate) at: Vec<u16>,
+}
+
+impl Places {
+    /// Just this one, with no wait.
+    pub(crate) fn one(tile: usize, all: usize) -> Places {
+        let mut at = vec![NONE; all];
+        at[tile * (all / 411)] = 0;
+        Places { list: vec![(tile as u16, 0)], at }
+    }
 }
 
 /// The ticks from the board on for one seeker: by tick (from 1) what every pair of places is worth to it and its move,
 /// its places in rows.
 pub struct Look {
     pub seeker: usize,
+    feet: Feet,
     places: [Vec<Places>; 2],
     /// what each waits for and how long its power-up lasts, the seeker first
     with: [(Waits, i32); 2],
@@ -417,8 +505,8 @@ impl Look {
 }
 
 impl Crossing<'_> {
-    fn ahead(&self, tile: usize, wait: usize, ticks: usize) -> Vec<Places> {
-        let w = self.m.n_waits();
+    pub(crate) fn ahead(&self, f: &Feet, who: usize, tile: usize, wait: usize, ticks: usize) -> Vec<Places> {
+        let w = f.n();
         let mut out: Vec<Places> = Vec::with_capacity(ticks + 1);
         let sorted = |mut list: Vec<(u16, u8)>| {
             list.sort_unstable_by_key(|x| (x.1, x.0));
@@ -431,7 +519,7 @@ impl Crossing<'_> {
         for t in 0..ticks {
             let mut next = Vec::new();
             for (a, x) in &out[t].list {
-                for (go, x2) in self.goes(*a as usize, *x as usize) {
+                for (go, x2) in self.moves(f, who, t, *a as usize, *x as usize) {
                     next.extend(self.m.stops(self.m.tiles[*a as usize], go).map(|to| (self.m.place(to) as u16, x2 as u8)));
                 }
             }
@@ -442,7 +530,7 @@ impl Crossing<'_> {
 
     /// The odds of the moves of fighter `i` of `s` where the two can be: by the other's tile, by what it may do (1 to 3), by
     /// move, by its tile.
-    fn chances(&self, e: &Engine, s: &State, i: usize, seeker: &[Places], other: &[Places]) -> Vec<Vec<f32>> {
+    pub(crate) fn chances(&self, e: &Engine, s: &State, i: usize, f2: &Feet, seeker: &[Places], other: &[Places]) -> Vec<Vec<f32>> {
         let n = self.m.tiles.len();
         // what the pads pull, by what it may do, move and tile
         let f = &s.fighters[i];
@@ -453,29 +541,33 @@ impl Crossing<'_> {
         let pads = |k: PadKind| -> Vec<[i32; 2]> { e.map.pads.iter().enumerate().filter(|(p, d)| d.kind == k && Facts::pad_clock(s, *p) < 20).map(|x| x.1.pos).collect() };
         let pull = [(pads(PadKind::Power), 1.0), (pads(PadKind::Health), missing)];
         let feet = |can: usize| self.m.waits.iter().position(|w| w.held == 0 && w.step == (can & 1 == 0) as i32 && w.dash == 5 * (can & 2 == 0) as i32).unwrap_or(0);
+        // (`to`: where the move leads, its waits after it)
+        let pulled = |b: usize, wait: usize, to: u16, x2: usize| -> f32 {
+            let mut sum = 0.0;
+            for (k, (pads, by)) in pull.iter().enumerate() {
+                let near = |at: (u16, usize)| pads.iter().map(|p| self.facts.turns_to(at, *p) as f32).fold(f32::MAX, f32::min);
+                let was = near((self.m.tiles[b], wait));
+                if was < 99.0 {
+                    sum += self.habits[habits::FEET + k] * by * (was - 1.0 - near((to, x2))).clamp(-4.0, 4.0);
+                    let kind = [PadKind::Power, PadKind::Health][k];
+                    if e.map.pads.iter().any(|d| d.kind == kind && d.pos == self.m.tile(to)) {
+                        sum += self.habits[habits::FEET + 2 + k] * by;
+                    }
+                }
+            }
+            sum
+        };
         let mut pulls = vec![0.0f32; 4 * GOS * n];
         for can in 1..4 {
             let wait = feet(can);
             for b in (0..n).filter(|b| there[1][*b]) {
                 for (go, x2) in self.goes(b, wait) {
-                    let to = self.m.tiles[self.to[go][b] as usize];
-                    let at = &mut pulls[(can * GOS + go) * n + b];
-                    for (k, (pads, by)) in pull.iter().enumerate() {
-                        let near = |at: (u16, usize)| pads.iter().map(|p| self.facts.turns_to(at, *p) as f32).fold(f32::MAX, f32::min);
-                        let was = near((self.m.tiles[b], wait));
-                        if was < 99.0 {
-                            *at += self.habits[habits::FEET + k] * by * (was - 1.0 - near((to, x2))).clamp(-4.0, 4.0);
-                            // (a power pad's tile is in the plain sums)
-                            if k == 1 && e.map.pads.iter().any(|d| d.kind == PadKind::Health && d.pos == self.m.tile(to)) {
-                                *at += self.habits[habits::FEET + 3] * by;
-                            }
-                        }
-                    }
+                    pulls[(can * GOS + go) * n + b] = pulled(b, wait, self.m.tiles[self.to[go][b] as usize], x2);
                 }
             }
         }
         let mut cans = [false; 4];
-        other.iter().for_each(|p| p.list.iter().for_each(|x| cans[self.can[x.1 as usize]] = true));
+        other.iter().for_each(|p| p.list.iter().for_each(|x| cans[f2.can[x.1 as usize]] = true));
         (0..n)
             .map(|a| {
                 if !there[0][a] {
@@ -486,12 +578,15 @@ impl Crossing<'_> {
                 for can in (1..4).filter(|c| cans[*c]) {
                     let from = &self.plain[(a * 4 + can) * GOS * n..][..GOS * n];
                     for b in (0..n).filter(|b| there[1][*b] && *b != a) {
+                        let near = self.near[a].iter().find(|x| x.0 as usize == b).map(|x| &x.1);
                         let mut p = [0.0f32; GOS];
                         let mut most = f32::MIN;
                         for (g, p) in p.iter_mut().enumerate() {
                             *p = from[g * n + b];
                             if *p > f32::MIN {
-                                *p += pulls[(can * GOS + g) * n + b];
+                                // (the seeker in the way: the move ends before it)
+                                let (alone, met) = (self.to[g][b] as usize, near.map_or(self.to[g][b], |c| c[0][g].1) as usize);
+                                *p += if met == alone { pulls[(can * GOS + g) * n + b] } else { pulled(b, feet(can), self.m.tiles[met], self.next[feet(can)][kind(g)]) };
                                 most = most.max(*p);
                             }
                         }
@@ -514,25 +609,46 @@ impl Crossing<'_> {
         // (a power-up that ends on the way is laid on as such, one that lasts longer counts as there for good)
         let lasts = with.map(|w| w.1 > deep as i32);
         let deep = with.iter().zip(lasts).filter(|w| !w.1).fold(deep, |a, w| a.max(w.0 .1 as usize)).min(self.real);
-        let pads = self.pads(e, s, x);
+        let feet = self.feet_of(e, s, [x, 1 - x]);
+        let pads = self.pads(e, s, x, &feet);
         let deep = pads.iter().fold(deep, |a, p| a.max(p.first));
         let still = lasts[0] as usize + 2 * lasts[1] as usize;
-        let at = |i: usize| Some((self.m.place(self.m.tile_at(s.fighters[i].pos)), self.m.waits.iter().position(|w| *w == wait_of(s, i))?));
-        let ((a, wa), (b, wb)) = (at(x)?, at(1 - x)?);
-        let places = [self.ahead(a, wa, deep), self.ahead(b, wb, deep)];
-        let odds = if sure { Vec::new() } else { self.chances(e, s, 1 - x, &places[0], &places[1]) };
+        let at = |i: usize| (self.m.place(self.m.tile_at(s.fighters[i].pos)), feet.waits.iter().position(|w| *w == wait_of(s, i)).unwrap());
+        // (a slow or a stun is gone through to its end, the table for the time after does not know it)
+        let deep = [x, 1 - x].iter().map(|i| wait_of(s, *i)).fold(deep, |d, w| d.max(w.held.max(w.step - 1).max(0) as usize));
+        let ((a, wa), (b, wb)) = (at(x), at(1 - x));
+        let places = [self.ahead(&feet, 0, a, wa, deep), self.ahead(&feet, 1, b, wb, deep)];
+        let odds = if sure { Vec::new() } else { self.chances(e, s, 1 - x, &feet, &places[0], &places[1]) };
         let hot = self.pack.hot(&with[0], &with[1], deep);
         let mut from = vec![0u32; self.images.len() + 1];
         hot.iter().for_each(|h| from[h.pair as usize + 1] += 1);
         (0..self.images.len()).for_each(|k| from[k + 1] += from[k]);
-        let mut l = Look { seeker: x, places, with, odds, hp: Vec::new(), go: Vec::new(), still, pads, sure };
+        let mut l = Look { seeker: x, feet, places, with, odds, hp: Vec::new(), go: Vec::new(), still, pads, sure };
+        let zone = self.zone(e, s, x, deep);
+        // (counted on their side alone, else a hit would show in what we get and in what they get)
+        let frost = if sure { self.frosts(e, s, x, deep) } else { Vec::new() };
+        let outside = |l: &Look, t: usize, hp: &mut [f32]| {
+            let wide = l.places[1][t].list.len();
+            l.places[0][t].list.iter().zip(hp.chunks_mut(wide)).filter(|x| zone[t - 1][x.0 .0 as usize] > 0.0).for_each(|(a, hp)| hp.iter_mut().for_each(|x| *x -= zone[t - 1][a.0 as usize]));
+            for (k, tiles, worth) in frost.iter().filter(|f| f.0 == t).map(|f| (f.1, &f.2, f.3)) {
+                for (i, (a, _)) in l.places[0][t].list.iter().enumerate() {
+                    for (j, (b, _)) in l.places[1][t].list.iter().enumerate() {
+                        if tiles.contains(if k == 0 { a } else { b }) {
+                            hp[i * wide + j] += worth;
+                        }
+                    }
+                }
+            }
+        };
         let (mut hp, mut go) = self.end(&l, deep);
         self.lay_places(&l, deep, &hot, &from, &mut hp, &mut go);
+        outside(&l, deep, &mut hp);
         l.hp.push(hp);
         l.go.push(go);
         for t in (1..deep).rev() {
             let (mut hp, mut go) = self.step(&l, t, l.hp.last().unwrap());
             self.lay_places(&l, t, &hot, &from, &mut hp, &mut go);
+            outside(&l, t, &mut hp);
             l.hp.push(hp);
             l.go.push(go);
         }
@@ -545,6 +661,7 @@ impl Crossing<'_> {
                 let (mut now, mut best) = if t == deep { (hp[t - 1].clone(), go[t - 1].clone()) } else { self.step(&l, t, l.hp.last().unwrap()) };
                 if t < deep {
                     self.lay_places(&l, t, &hot, &from, &mut now, &mut best);
+                    outside(&l, t, &mut now);
                 }
                 let wide = l.places[1][t].list.len();
                 for pad in l.pads.iter().filter(|p| p.clock <= t) {
@@ -570,14 +687,43 @@ impl Crossing<'_> {
         Some(l)
     }
 
+    /// The frosts on the board that go off within `deep` ticks: when, whom they can hit (0: the seeker `x`), where, and what that
+    /// is worth to the seeker.
+    fn frosts(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<(usize, usize, Vec<u16>, f32)> {
+        let all = s.areas().iter().map(|a| {
+            let (t, hits) = ((a.explodes_tick - s.tick + 1).max(1) as usize, 1 - a.owner as usize);
+            let power = s.fighters[a.owner as usize].power_until > a.explodes_tick;
+            let more = e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| power).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
+            let near = (0..self.m.tiles.len()).filter(|b| { let p = self.m.tile(self.m.tiles[*b]); chebyshev(p, a.pos) <= a.radius && e.map.in_blast(a.pos, a.radius, p) });
+            (t, (hits != x) as usize, near.map(|b| b as u16).collect(), if hits == x { -1.0 } else { 1.0 } * a.damage as f32 * more)
+        });
+        all.filter(|f| f.0 <= deep).collect()
+    }
+
+    /// What the zone takes from fighter `x` by tile, `t` + 1 ticks from now (it moves first, then the zone bites); at the last of
+    /// the ticks also what it takes until the fighter is back in, a step in two ticks.
+    fn zone(&self, e: &Engine, s: &State, x: usize, deep: usize) -> Vec<Vec<f32>> {
+        let (z, f) = (&e.rules.zone, &s.fighters[x]);
+        let a_tick = (z.damage_base + z.damage_step * f.ticks_outside.div_euclid(z.damage_step_ticks)) as f32;
+        let radius = |t: i32| crate::step::zone_radius_at(&e.rules, &e.map, s.tick + t);
+        let far: Vec<i32> = self.m.tiles.iter().map(|t| chebyshev(self.m.tile(*t), e.map.center)).collect();
+        (0..deep as i32).map(|t| far.iter().map(|far| {
+            let now = (*far > radius(t - 1)) as i32;
+            let back = if t + 1 == deep as i32 { (0..=ZONE_AHEAD).map(|k| 2 * (far - radius(t + k)) - k).max().unwrap_or(0).max(0) } else { 0 };
+            (now + back) as f32 * a_tick
+        }).collect()).collect()
+    }
+
     /// The pads fighter `x` can be on within `REAL` ticks and have something of.
-    fn pads(&self, e: &Engine, s: &State, x: usize) -> Vec<Target> {
-        let Some(at) = self.facts.at(s, x) else { return Vec::new() };
+    fn pads(&self, e: &Engine, s: &State, x: usize, feet: &Feet) -> Vec<Target> {
+        // (slowed or stunned: as from the nearest wait of the map once that is over)
+        let w = wait_of(s, x);
+        let (at, late) = self.facts.at(s, x).map_or_else(|| ((self.m.tile_at(s.fighters[x].pos), feet.near[feet.waits.iter().position(|y| *y == w).unwrap()]), w.held.max(w.step - 1).max(0) as usize), |at| (at, 0));
         let heals = e.rules.pickups.as_ref().and_then(|p| p.health).map_or(0, |h| h.amount);
         let all = e.map.pads.iter().enumerate().map(|(k, d)| {
             let clock = Facts::pad_clock(s, k).max(1);
             let worth = if d.kind == PadKind::Power { POWER } else { HEAL * heals.min(e.rules.max_hp - s.fighters[x].hp) as f32 };
-            Target { tile: self.m.place(self.m.tile_at(d.pos)) as u16, clock, first: clock.max(self.facts.turns_to(at, d.pos)), worth }
+            Target { tile: self.m.place(self.m.tile_at(d.pos)) as u16, clock, first: clock.max(late + self.facts.turns_to(at, d.pos)), worth }
         });
         all.filter(|p| p.first <= self.real && p.worth > 0.0).collect()
     }
@@ -601,7 +747,7 @@ impl Crossing<'_> {
     fn later(&self, l: &Look, a: usize, wa: usize, b: usize, wb: usize) -> (f32, u8) {
         let (n, w) = (self.m.tiles.len(), self.m.n_waits());
         let (home, mirror) = self.home[a];
-        let k = ((home * w + wa) * w + wb) * n + self.mirrored[mirror][b] as usize;
+        let k = ((home * w + l.feet.near[wa]) * w + l.feet.near[wb]) * n + self.mirrored[mirror][b] as usize;
         let s = &(if l.sure { &self.sure } else { &self.still })[l.still];
         let go = s.go[k];
         (s.hp[k] as f32 / PER_HP, if go >= PAD { go } else { self.m.flip_go(go as usize, self.m.mirrors[mirror]) as u8 })
@@ -610,7 +756,7 @@ impl Crossing<'_> {
     /// The setups hot at tick `t` laid on the pairs of places there are then; `from`: where each pair's begin in `hot`.
     fn lay_places(&self, l: &Look, t: usize, hot: &[Hot], from: &[u32], hp: &mut [f32], go: &mut [u8]) {
         let [ours, theirs] = [&l.places[0][t], &l.places[1][t]];
-        let (n, w, wide) = (self.m.tiles.len(), self.m.n_waits(), theirs.list.len());
+        let (n, w, wide) = (self.m.tiles.len(), l.feet.n(), theirs.list.len());
         let tiles = |p: &Places| -> Vec<(usize, Vec<(usize, u16)>)> {
             let all = (0..n).map(|a| (a, (0..w).filter(|x| p.at[a * w + x] != NONE).map(|x| (x, p.at[a * w + x])).collect::<Vec<_>>()));
             all.filter(|x| !x.1.is_empty()).collect()
@@ -627,7 +773,7 @@ impl Crossing<'_> {
                         continue;
                     }
                     let net = self.pack.at(h.place as usize).net;
-                    let [us, them] = self.feet(h.place as usize);
+                    let [us, them] = self.feet(h.place as usize, &l.feet.waits);
                     for (_, i) in rows.iter().filter(|x| us >> x.0 & 1 != 0) {
                         for (_, j) in cols.iter().filter(|x| them >> x.0 & 1 != 0) {
                             let k = *i as usize * wide + *j as usize;
@@ -644,33 +790,35 @@ impl Crossing<'_> {
     /// As `step` with the other playing its best to get away: what a turn is worth when each moves without knowing the
     /// other's move.
     fn step_sure(&self, l: &Look, t: usize, then: &[f32]) -> (Vec<f32>, Vec<u8>) {
-        let w = self.m.n_waits();
+        let (w, f) = (l.feet.n(), &l.feet);
         let [ours, theirs, ours2, theirs2] = [&l.places[0][t], &l.places[1][t], &l.places[0][t + 1], &l.places[1][t + 1]];
         let (wide, wide2) = (theirs.list.len(), theirs2.list.len());
-        let theirs_to: Vec<Vec<(usize, usize)>> = theirs.list.iter().map(|(b, wb)| self.goes(*b as usize, *wb as usize).map(|(g, wb2)| (g, theirs2.at[self.to[g][*b as usize] as usize * w + wb2] as usize)).collect()).collect();
+        let theirs_to: Vec<Vec<(usize, usize)>> = theirs.list.iter().map(|(b, wb)| self.moves(f, 1, t, *b as usize, *wb as usize).map(|(g, wb2)| (g, theirs2.at[self.to[g][*b as usize] as usize * w + wb2] as usize)).collect()).collect();
         // the most and the least a move of the other's leaves, by where the seeker is then
         let ends: Vec<Vec<(f32, f32)>> = parallel(ours2.list.len(), |i| {
             let from = &then[i * wide2..][..wide2];
-            theirs_to.iter().map(|to| to.iter().filter(|x| x.1 < wide2).fold((0.0f32, f32::MAX), |s, x| (s.0.max(from[x.1]), s.1.min(from[x.1])))).collect()
+            theirs_to.iter().map(|to| to.iter().filter(|x| x.1 < wide2).fold((f32::MIN, f32::MAX), |s, x| (s.0.max(from[x.1]), s.1.min(from[x.1])))).collect()
         });
         let rows: Vec<(Vec<f32>, Vec<u8>)> = parallel(ours.list.len(), |i| {
             let (a, wa) = (ours.list[i].0 as usize, ours.list[i].1 as usize);
             let (mut hp, mut best) = (vec![0.0f32; wide], vec![0u8; wide]);
-            let goes: Vec<(usize, usize, usize)> = self.goes(a, wa).map(|(g, wa2)| (g, wa2, ours2.at[self.to[g][a] as usize * w + wa2] as usize)).collect();
+            let goes: Vec<(usize, usize, usize)> = self.moves(f, 0, t, a, wa).map(|(g, wa2)| (g, wa2, ours2.at[self.to[g][a] as usize * w + wa2] as usize)).collect();
             for (j, (b, wb)) in theirs.list.iter().enumerate().filter(|x| x.1 .0 as usize != a) {
                 let (b, wb) = (*b as usize, *wb as usize);
-                let cell = self.bumps(a, wa, wb).find(|x| x.0 == b).map(|x| x.1);
-                let (hi, lo) = goes.iter().map(|g| ends[g.2][j]).fold((0.0f32, 0.0f32), |s, x| (s.0.max(x.0), s.1.max(x.1)));
-                if cell.is_none() && (hi <= 0.0 || hi <= lo) {
+                let cell = self.bump(a, f.can[wa], f.can[wb]).find(|x| x.0 == b).map(|x| x.1);
+                let (hi, lo) = goes.iter().map(|g| ends[g.2][j]).fold((f32::MIN, f32::MIN), |s, x| (s.0.max(x.0), s.1.max(x.1)));
+                if cell.is_none() && hi <= lo {
                     (hp[j], best[j]) = (FADE * hi, goes.iter().find(|g| ends[g.2][j].1 >= hi).map_or(0, |g| g.0 as u8));
                     continue;
                 }
+                // (its wait after each of its moves: where it bumps into the other it still made that move)
+                let waits: Vec<usize> = if cell.is_some() { self.moves(f, 1, t, b, wb).map(|x| x.1).collect() } else { Vec::new() };
                 let worth = |r: usize, c: usize| {
                     let ((ga, wa2, i2), (gb, j2)) = (goes[r], theirs_to[j][c]);
                     match cell {
                         Some(cell) => {
                             let (a2, b2) = cell[ga][gb];
-                            then[ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + self.next[wb][kind(gb)]] as usize]
+                            then[ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + waits[c]] as usize]
                         }
                         None => then[i2 * wide2 + j2],
                     }
@@ -693,7 +841,7 @@ impl Crossing<'_> {
     /// against the seeker's. `Look::sure` only.
     pub fn both(&self, l: &Look) -> [[f32; GOS]; 2] {
         let ((a, wa), (b, wb)) = (l.places[0][0].list[0], l.places[1][0].list[0]);
-        let goes: [Vec<usize>; 2] = [(a, wa), (b, wb)].map(|(t, w)| self.goes(t as usize, w as usize).map(|x| x.0).collect());
+        let goes: [Vec<usize>; 2] = [(0, a, wa), (1, b, wb)].map(|(k, t, w)| self.moves(&l.feet, k, 0, t as usize, w as usize).map(|x| x.0).collect());
         let cell: Vec<Vec<f32>> = goes[0].iter().map(|x| goes[1].iter().map(|y| self.after(l, *x, *y)).collect()).collect();
         let (p, q) = crate::reach::play(goes[0].len(), goes[1].len(), &|r, c| cell[r][c], 2000);
         let mut out = [[0.0; GOS]; 2];
@@ -707,19 +855,21 @@ impl Crossing<'_> {
         if l.sure {
             return self.step_sure(l, t, then);
         }
-        let (n, w) = (self.m.tiles.len(), self.m.n_waits());
+        let (n, w, f) = (self.m.tiles.len(), l.feet.n(), &l.feet);
         let [ours, theirs, ours2, theirs2] = [&l.places[0][t], &l.places[1][t], &l.places[0][t + 1], &l.places[1][t + 1]];
         let (wide, wide2) = (theirs.list.len(), theirs2.list.len());
         // the other's move first; its places go by wait, so each run of them has the same moves
         let mut runs: Vec<(usize, usize, Vec<(usize, Vec<u16>)>)> = Vec::new();
         for run in theirs.list.chunk_by(|x, y| x.1 == y.1) {
             let (first, wb) = (runs.last().map_or(0, |r: &(usize, usize, _)| r.1), run[0].1 as usize);
-            let goes = (0..GOS).filter(|g| *g == 0 || self.can[wb] >> (kind(*g) - 1) & 1 != 0);
-            let to = goes.map(|g| (g, run.iter().map(|x| theirs2.at[self.to[g][x.0 as usize] as usize * w + self.next[wb][kind(g)]]).collect())).collect();
+            let goes = (0..GOS).filter(|g| *g == 0 || f.can[wb] >> (kind(*g) - 1) & 1 != 0);
+            // (where it cannot make the move at all its odds are 0; from a frost the step costs it more)
+            let wait = |b: u16, g: usize| f.next[wb][if kind(g) == 1 && f.icy(1, t, self.m.tiles[b as usize]) { 3 } else { kind(g) }];
+            let to = goes.map(|g| (g, run.iter().map(|x| theirs2.at[self.to[g][x.0 as usize] as usize * w + wait(x.0, g)]).collect())).collect();
             runs.push((first, first + run.len(), to));
         }
-        let steer = Steer::new(self.steer);
-        let clear: Vec<f32> = then.iter().map(|x| steer.of(*x)).collect();
+        let on = l.go.last().unwrap();
+        let clear: Vec<f32> = on.iter().map(|x| if *x == START { self.clear } else { 1.0 }).collect();
         let (mut after, mut all) = (vec![0.0f32; ours2.list.len() * wide], vec![0.0f32; wide]);
         for (i, (a, _)) in ours2.list.iter().enumerate() {
             let (from, out, odds) = (&then[i * wide2..][..wide2], &mut after[i * wide..][..wide], &l.odds[*a as usize]);
@@ -727,7 +877,7 @@ impl Crossing<'_> {
             all.fill(0.0);
             for (first, end, goes) in &runs {
                 let (run, out, all) = (&theirs.list[*first..*end], &mut out[*first..*end], &mut all[*first..*end]);
-                let can = self.can[run[0].1 as usize];
+                let can = f.can[run[0].1 as usize];
                 for (g, to) in goes {
                     let p = &odds[(can * GOS + g) * n..][..n];
                     for (((out, all), x), to) in out.iter_mut().zip(all.iter_mut()).zip(run).zip(to) {
@@ -741,11 +891,11 @@ impl Crossing<'_> {
             }
             out.iter_mut().zip(&all).filter(|x| *x.1 > 0.0).for_each(|(out, all)| *out /= all);
         }
-        let (mut hp, mut best) = (vec![0.0f32; ours.list.len() * wide], vec![0u8; ours.list.len() * wide]);
+        let (mut hp, mut best) = (vec![f32::MIN; ours.list.len() * wide], vec![0u8; ours.list.len() * wide]);
         for (i, (a, wa)) in ours.list.iter().enumerate() {
             let (a, wa) = (*a as usize, *wa as usize);
             let (hp, best) = (&mut hp[i * wide..][..wide], &mut best[i * wide..][..wide]);
-            let goes: Vec<(usize, usize)> = self.goes(a, wa).collect();
+            let goes: Vec<(usize, usize)> = self.moves(f, 0, t, a, wa).collect();
             for (go, wa2) in &goes {
                 let src = &after[ours2.at[self.to[*go][a] as usize * w + wa2] as usize * wide..][..wide];
                 for ((hp, best), x) in hp.iter_mut().zip(best.iter_mut()).zip(src) {
@@ -755,18 +905,19 @@ impl Crossing<'_> {
                 }
             }
             for wb in 0..w {
-                for (b, cell) in self.bumps(a, wa, wb) {
+                for (b, cell) in self.bump(a, f.can[wa], f.can[wb]) {
                     let j = theirs.at[b * w + wb];
                     if j == NONE {
                         continue;
                     }
                     let (hp, best) = (&mut hp[j as usize], &mut best[j as usize]);
-                    (*hp, *best) = (0.0, 0);
+                    (*hp, *best) = (f32::MIN, 0);
                     for (go, wa2) in &goes {
                         let odds = &l.odds[self.seen(a, b, *go)];
-                        let x = steer.mean(self.goes(b, wb).map(|(gb, wb2)| {
+                        let x = mean(self.clear, self.moves(f, 1, t, b, wb).map(|(gb, wb2)| {
                             let (a2, b2) = cell[*go][gb];
-                            (odds[(self.can[wb] * GOS + gb) * n + b], then[ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + wb2] as usize])
+                            let k = ours2.at[a2 as usize * w + wa2] as usize * wide2 + theirs2.at[b2 as usize * w + wb2] as usize;
+                            (odds[(f.can[wb] * GOS + gb) * n + b], then[k], on[k] == START)
                         }));
                         if x > *hp {
                             (*hp, *best) = (x, *go as u8);
@@ -782,35 +933,43 @@ impl Crossing<'_> {
 
     /// What the seeker expects after a first move of its own and one of the other's.
     pub fn after(&self, l: &Look, ours: usize, theirs: usize) -> f32 {
-        let (w, (a, wa), (b, wb)) = (self.m.n_waits(), l.places[0][0].list[0], l.places[1][0].list[0]);
+        self.after_on(l, ours, theirs).0
+    }
+
+    /// The same, and whether a setup is on then.
+    pub fn after_on(&self, l: &Look, ours: usize, theirs: usize) -> (f32, bool) {
+        let (w, (a, wa), (b, wb)) = (l.feet.n(), l.places[0][0].list[0], l.places[1][0].list[0]);
         let (a, b) = (a as usize, b as usize);
-        let end = |a: usize, wa: usize, g: usize| self.m.may(self.m.tiles[a], wa, g);
-        let (Some(wa2), Some(wb2)) = (end(a, wa as usize, ours), end(b, wb as usize, theirs)) else { return 0.0 };
+        let end = |k: usize, a: usize, w: usize, g: usize| self.moves(&l.feet, k, 0, a, w).find(|x| x.0 == g).map(|x| x.1);
+        let (Some(wa2), Some(wb2)) = (end(0, a, wa as usize, ours), end(1, b, wb as usize, theirs)) else { return (0.0, false) };
         let (a2, b2) = self.meet(a, b, ours, theirs);
         let k = l.places[0][1].at[a2 * w + wa2] as usize * l.places[1][1].list.len() + l.places[1][1].at[b2 * w + wb2] as usize;
-        FADE * l.hp[0][k]
+        (FADE * l.hp[0][k], l.go[0][k] == START)
     }
 
     /// What each first move of the seeker's is worth against the other's by its odds, in hp.
     pub fn firsts(&self, l: &Look) -> [Option<f32>; GOS] {
         let (n, (a, wa), (b, wb)) = (self.m.tiles.len(), l.places[0][0].list[0], l.places[1][0].list[0]);
-        let (a, b, can) = (a as usize, b as usize, self.can[wb as usize]);
+        let (a, b, can) = (a as usize, b as usize, l.feet.can[wb as usize]);
         std::array::from_fn(|go| {
-            self.m.may(self.m.tiles[a], wa as usize, go)?;
+            self.moves(&l.feet, 0, 0, a, wa as usize).find(|x| x.0 == go)?;
             let odds = &l.odds[self.seen(a, b, go)];
-            Some(self.goes(b, wb as usize).map(|(g, _)| if can == 0 { 1.0 } else { odds[(can * GOS + g) * n + b] } * self.after(l, go, g)).sum())
+            Some(self.moves(&l.feet, 1, 0, b, wb as usize).map(|(g, _)| if can == 0 { 1.0 } else { odds[(can * GOS + g) * n + b] } * self.after(l, go, g)).sum())
         })
     }
 
     /// The seeker's best first move by what it expects to get into, over the other's moves by their odds, and what that is.
     pub fn first(&self, l: &Look) -> (usize, f32) {
         let ((a, wa), (b, wb)) = (l.places[0][0].list[0], l.places[1][0].list[0]);
-        let (a, b, n, can) = (a as usize, b as usize, self.m.tiles.len(), self.can[wb as usize]);
+        let (a, b, n, can) = (a as usize, b as usize, self.m.tiles.len(), l.feet.can[wb as usize]);
         let worth = |go: usize| {
             let seen = self.seen(a, b, go);
-            self.goes(b, wb as usize).into_iter().map(|(g, _)| if can == 0 { 1.0 } else { l.odds[seen][(can * GOS + g) * n + b] } * self.after(l, go, g)).sum::<f32>()
+            mean(self.clear, self.moves(&l.feet, 1, 0, b, wb as usize).map(|(g, _)| {
+                let (hp, on) = self.after_on(l, go, g);
+                (if can == 0 { 1.0 } else { l.odds[seen][(can * GOS + g) * n + b] }, hp, on)
+            }))
         };
-        self.goes(a, wa as usize).into_iter().map(|(go, _)| (go, worth(go))).fold((0, f32::MIN), |x, y| if y.1 > x.1 { y } else { x })
+        self.moves(&l.feet, 0, 0, a, wa as usize).map(|(go, _)| (go, worth(go))).fold((0, f32::MIN), |x, y| if y.1 > x.1 { y } else { x })
     }
 
     fn meet(&self, a: usize, b: usize, ga: usize, gb: usize) -> (usize, usize) {
@@ -823,7 +982,7 @@ impl Crossing<'_> {
     /// Plays on from a first move of the seeker's, it by what `look` says and the other by its odds, for `ticks` ticks:
     /// what it gets into, when and how likely.
     pub fn follow(&self, l: &Look, first: usize, ticks: usize) -> Found {
-        let (n, w) = (self.m.tiles.len(), self.m.n_waits());
+        let (n, w) = (self.m.tiles.len(), l.feet.n());
         type At = (usize, usize, usize, usize);
         let ((a, wa), (b, wb)) = (l.places[0][0].list[0], l.places[1][0].list[0]);
         // (past the ticks with real waits the odds are those of a calm map)
@@ -834,15 +993,27 @@ impl Crossing<'_> {
             let all: f32 = p.iter().sum();
             p.map(|p| p / all)
         };
+        // the seeker's move, or that something is on, in a position `t` ticks on
+        let go_at = |t: usize, (a, wa, b, wb): At| {
+            if t <= l.deep() {
+                l.go[t - 1][l.places[0][t].at[a * w + wa] as usize * l.places[1][t].list.len() + l.places[1][t].at[b * w + wb] as usize]
+            } else {
+                self.later(l, a, wa, b, wb).1
+            }
+        };
         let spread = |t: usize, to: &mut Vec<(At, f32)>, (a, wa, b, wb): At, ga: usize, p: f32| {
-            let Some(wa2) = self.m.may(self.m.tiles[a], wa, ga) else { return };
-            let (seen, can) = (self.seen(a, b, ga), self.can[wb]);
+            let Some((_, wa2)) = self.moves(&l.feet, 0, t, a, wa).find(|x| x.0 == ga) else { return };
+            let (seen, can) = (self.seen(a, b, ga), l.feet.can[wb]);
             let late = if t >= l.deep() && can > 0 { Some(calm(seen, can, b)) } else { None };
-            for (gb, wb2) in self.goes(b, wb) {
+            let from = to.len();
+            for (gb, wb2) in self.moves(&l.feet, 1, t, b, wb) {
                 let (a2, b2) = self.meet(a, b, ga, gb);
                 let q = if can == 0 { 1.0 } else { late.map_or_else(|| l.odds[seen][(can * GOS + gb) * n + b], |o| o[gb]) };
-                to.push(((a2, wa2, b2, wb2), p * q));
+                let at = (a2, wa2, b2, wb2);
+                to.push((at, if go_at(t + 1, at) == START { q * self.clear } else { q }));
             }
+            let all: f32 = to[from..].iter().map(|x| x.1).sum();
+            to[from..].iter_mut().for_each(|x| x.1 *= p / all.max(1e-9));
         };
         let mut mass: Vec<(At, f32)> = Vec::new();
         spread(0, &mut mass, (a as usize, wa as usize, b as usize, wb as usize), first, 1.0);
@@ -856,11 +1027,7 @@ impl Crossing<'_> {
                 if p < 1e-5 {
                     continue;
                 }
-                let go = if t <= l.deep() {
-                    l.go[t - 1][l.places[0][t].at[a * w + wa] as usize * l.places[1][t].list.len() + l.places[1][t].at[b * w + wb] as usize]
-                } else {
-                    self.later(l, a, wa, b, wb).1
-                };
+                let go = go_at(t, (a, wa, b, wb));
                 if go < PAD {
                     spread(t, &mut next, (a, wa, b, wb), go as usize, p);
                     continue;
@@ -868,7 +1035,7 @@ impl Crossing<'_> {
                 let tiles = [self.m.tiles[a], self.m.tiles[b]];
                 let (what, hp) = {
                     let left = |k: usize| {
-                        let ((x, power), feet) = (l.with[k], self.m.waits[[wa, wb][k]]);
+                        let ((x, power), feet) = (l.with[k], l.feet.waits[[wa, wb][k]]);
                         let run = |k: usize| x[k].saturating_sub(t as u8);
                         let lasts = l.still >> k & 1 != 0;
                         ([feet.held as u8, feet.step as u8, feet.dash as u8, run(3), run(4), run(5)], if lasts { 15 } else { (power - t as i32).max(0) })
@@ -892,5 +1059,80 @@ impl Crossing<'_> {
         found.ends.sort_by(|a, b| b.2.total_cmp(&a.2));
         found.ends.truncate(5);
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movemap::turn_of;
+    use crate::setupbook::weapons;
+    use crate::turn::{AttackIn, TargetIn};
+    use crate::RawTurn;
+
+    /// Slowed, stunned and with frost on the board: every move of both leads where the engine puts them, with the wait it gives them.
+    #[test]
+    fn waits_of_slowed_and_stunned_fighters_are_the_engines() {
+        let e = Engine::shipped("columns-21");
+        let (pack, _) = Pack::new(&e, "");
+        let c = Crossing::new(&e, Facts::of(&e), &pack, vec![0.0; habits::WEIGHTS]);
+        let kinds = weapons(&e);
+        let mut r = 7u64;
+        let mut dice = |n: usize| {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            (r >> 20) as usize % n
+        };
+        let (mut slowed, mut stunned, mut icy, mut seen) = (0, 0, 0, 0);
+        for game in 0..300 {
+            let mut s = e.new_match(game);
+            // (next to each other, so that pushes and frosts land)
+            let near: Vec<_> = c.m.tiles.iter().map(|t| c.m.tile(*t)).collect();
+            s.fighters[0].pos = near[dice(near.len())];
+            let by: Vec<_> = near.iter().filter(|p| chebyshev(**p, s.fighters[0].pos) == 1).collect();
+            s.fighters[1].pos = *by[dice(by.len())];
+            for _ in 0..40 {
+                if s.result.is_some() || s.fighters.iter().any(|f| !f.alive) {
+                    break;
+                }
+                let f = c.feet_of(&e, &s, [0, 1]);
+                let at = [0, 1].map(|i| (c.m.place(c.m.tile_at(s.fighters[i].pos)), f.waits.iter().position(|w| *w == wait_of(&s, i)).unwrap()));
+                let goes = [0, 1].map(|i| c.moves(&f, i, 0, at[i].0, at[i].1).collect::<Vec<_>>());
+                for go in 0..GOS {
+                    for i in 0..2 {
+                        assert_eq!(goes[i].iter().any(|g| g.0 == go), habits::may(&e, &s, i, go), "{:?} {go}", s.fighters[i]);
+                    }
+                }
+                for (ga, wa) in &goes[0] {
+                    for (gb, wb) in &goes[1] {
+                        let mut n = s;
+                        // (frosts that go off, pads and the zone change hp only)
+                        e.step(&mut n, &[turn_of(*ga), turn_of(*gb)]);
+                        if n.fighters.iter().any(|f| !f.alive) {
+                            continue;
+                        }
+                        let (a, b) = c.meet(at[0].0, at[1].0, *ga, *gb);
+                        assert_eq!([c.m.tile(c.m.tiles[a]), c.m.tile(c.m.tiles[b])], [n.fighters[0].pos, n.fighters[1].pos]);
+                        assert_eq!([f.waits[*wa], f.waits[*wb]], [wait_of(&n, 0), wait_of(&n, 1)], "{ga} {gb} {:?}", s.fighters);
+                        seen += 1;
+                    }
+                }
+                slowed += f.waits[at[0].1].step.max(f.waits[at[1].1].step).gt(&1) as usize;
+                stunned += s.fighters.iter().any(|x| x.state == crate::state::FState::Stunned) as usize;
+                icy += f.slows.iter().any(|x| !x.is_empty()) as usize;
+                // on with any moves, a push or a frost
+                let turns: [RawTurn; 2] = [0, 1].map(|i| {
+                    let mut t = turn_of(goes[i][dice(goes[i].len())].0);
+                    let kind = kinds[1 + dice(2)];
+                    if dice(2) == 0 {
+                        t.attack = AttackIn::Named { attack: kind as u8, target: TargetIn::Tile(s.fighters[1 - i].pos) };
+                    }
+                    t
+                });
+                e.step(&mut s, &turns);
+            }
+        }
+        assert!(slowed > 200 && stunned > 200 && icy > 200 && seen > 10_000, "{slowed} {stunned} {icy} {seen}");
     }
 }

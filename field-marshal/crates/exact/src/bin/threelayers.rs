@@ -28,6 +28,14 @@ fn show(l: &Layers, s: &State, x: usize, p: &Played, ticks: usize, really: &RawT
     }
     let pads: Vec<String> = e.map.pads.iter().enumerate().map(|(k, p)| format!("{:?} {:?} {}", p.kind, p.pos, match Facts::pad_clock(s, k) { 0 => "there".into(), t => format!("in {t}") })).collect();
     println!("  pads: {}", pads.join(", "));
+    let whose = |i: u8| if i as usize == x { "ours" } else { "theirs" };
+    s.projectiles().iter().for_each(|p| println!("  in the air: {} {} at {:?} on its way to {:?}", whose(p.owner), e.rules.attacks[p.attack as usize].name, p.pos, p.target));
+    s.areas().iter().for_each(|a| println!("  about to land: {a:?}"));
+    let turns: Vec<String> = e.map.pads.iter().enumerate().map(|(k, d)| {
+        let of = |i: usize| c.facts.at(s, i).map(|at| c.facts.turns_to(at, d.pos));
+        format!("{:?}: we {:?}, they {:?}, {:?}", d.pos, of(x), of(1 - x), c.facts.pad(s, x, k))
+    }).collect();
+    println!("  ticks to the pads: {}", turns.join("; "));
     let attack = |t: &RawTurn| attack_of(t).map_or("no shot", |a| e.rules.attacks[a].name.as_str()).to_string();
     println!("  mode {:?}, {:.0} ms ahead and {:.0} ms exact{}", t.mode, p.ms[0], p.ms[1], t.looks.as_ref().map_or(String::new(), |l| format!(" ({} and {} ticks with the real waits)", l[0].deep(), l[2].deep())));
     println!("  we play {} with {}; really played: {} with {}", go_name(go_of(&p.turn)), attack(&p.turn), go_name(go_of(really)), attack(really));
@@ -40,7 +48,7 @@ fn show(l: &Layers, s: &State, x: usize, p: &Played, ticks: usize, really: &RawT
     };
     for w in t.list.iter().take(6).chain(t.list.iter().skip(6).filter(|w| w.go == go_of(really))) {
         println!("  {:<9} {:+6.1} = tactics {:+.1} (ours by their habits {:+.1}, against their best {:+.1}; theirs at their best {:+.1}, zone {:+.1}, exact gives up {}), nudge {:+.1}{}{}", go_name(w.go), w.total(), w.tactics, w.ours, w.sure, -w.theirs, -w.zone,
-            w.gives.map_or("?".into(), |g| format!("{:.1} with {}", g.0, attack(&g.1))), w.nudge, w.start.map_or(String::new(), |s| format!(", STARTS a setup of {:.0} hp", s.0)), if w.go == go_of(really) { "   <- really played" } else { "" });
+            w.gives.map_or("?".into(), |g| format!("{:.1}{} with {}", g.0, if g.2 { "" } else { " or more" }, attack(&g.1))), w.nudge, w.start.map_or(String::new(), |s| format!(", STARTS a setup of {:.0} hp", s.0)), if w.go == go_of(really) { "   <- really played" } else { "" });
         if let Some(looks) = &t.looks {
             println!("            we get to: {}", tell(&c.follow(&looks[0], w.go, ticks)));
         }

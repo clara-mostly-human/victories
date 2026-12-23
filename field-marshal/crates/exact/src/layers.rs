@@ -59,14 +59,14 @@ impl Layers {
         });
         let ((mut found, ahead), (exact, took)) = (found?, exact);
         if let Some(a) = exact {
-            found.list.iter_mut().for_each(|w| w.gives = a.goes[w.go].map(|r| (r.gives, r.turn)));
+            found.list.iter_mut().for_each(|w| w.gives = a.goes[w.go].map(|r| (r.gives, r.turn, r.exact)));
             settle(&mut found.list);
         }
         let best = found.list.first()?;
         // a setup that is on is started with its own turn; else the shot that goes with the move is the exact solver's
         let turn = match (&best.start, &best.gives) {
             (Some((hp, t)), _) if *hp >= best.ours => *t,
-            (_, Some((_, t))) => *t,
+            (_, Some((_, t, _))) => *t,
             _ => victris_engine::movemap::turn_of(best.go),
         };
         Some(Played { turn, found, ms: [ahead, took] })
@@ -77,11 +77,11 @@ impl Layers {
         let round = |v: f32| (v * 100.0).round() / 100.0;
         let side = |i: usize| {
             let f = &s.fighters[i];
-            json!({ "at": f.pos, "hp": f.hp, "step": f.cd_move, "dash": f.cd_dash, "attacks": f.cd_attack, "power": (f.power_until - s.tick + 1).max(0) })
+            json!({ "at": f.pos, "hp": f.hp, "step": f.cd_move, "dash": f.cd_dash, "attacks": f.cd_attack, "power": if f.power_until >= s.tick { f.power_until - s.tick + 1 } else { 0 } })
         };
         let moves: Vec<Value> = p.found.list.iter().map(|w| {
             json!({ "go": go_name(w.go), "total": round(w.total()), "tactics": round(w.tactics), "nudge": round(w.nudge), "ours": round(w.ours), "sure": round(w.sure), "theirs": round(w.theirs), "zone": round(w.zone),
-                "air": round(w.air), "gives": w.gives.map(|g| round(g.0)), "start": w.start.map(|s| round(s.0)) })
+                "air": round(w.air), "gives": w.gives.map(|g| round(g.0)), "gives exactly": w.gives.map(|g| g.2), "start": w.start.map(|s| round(s.0)) })
         }).collect();
         let into = |f: Found| {
             let ends: Vec<Value> = f.ends.iter().map(|(k, t, odds, at)| json!({ "setup": k, "hp": k.map(|k| round(self.c.pack.at(k as usize).net)), "tick": t, "odds": round(*odds), "at": at.map(|a| self.c.m.tile(a)) })).collect();

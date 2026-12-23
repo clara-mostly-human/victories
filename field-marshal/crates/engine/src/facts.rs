@@ -502,7 +502,7 @@ impl Facts {
 
     // ---------------------------------------------------------------- pads
 
-    /// By tick from the next one on, the tiles a step of fighter `i` from which is slowed by what is in the air.
+    /// By turn from this one on: the tiles a step from which is slowed for fighter `i`, by the other's frosts on the board.
     pub fn slows(&self, s: &State, i: usize) -> Vec<Board> {
         self.dodge.slowing(s, i).slows
     }

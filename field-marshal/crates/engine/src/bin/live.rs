@@ -104,12 +104,8 @@ fn main() {
             let l = a.look(s, i);
             let (pairs, bytes) = l.sizes();
             println!("{name} seeker {i} {:?} v {:?}: {} ticks, {ms:.2} ms, {pairs} pairs of tiles, {:.1} MB", f(i), f(1 - i), l.deep(), bytes as f64 / 1e6);
-            // (the old way knows nothing of frost)
-            let mut plain = *s;
-            plain.n_areas = 0;
-            let l = a.look(&plain, i);
             let t = Instant::now();
-            let Some(whole) = c.look(&e, &plain, i, false) else { continue };
+            let Some(whole) = c.look(&e, s, i, false) else { continue };
             let was = t.elapsed().as_secs_f64() * 1e3;
             let (is, want) = (l.firsts(), c.firsts(&whole));
             let both: Vec<(f32, f32)> = is.iter().zip(&want).filter_map(|(a, b)| Some(((*a)?, (*b)?))).collect();

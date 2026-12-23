@@ -10,7 +10,7 @@
 use crate::geom::{chebyshev, DIR_VEC, P};
 use crate::map::PadKind;
 use crate::movemap::facts::{Facts, Replies, Stand};
-use crate::movemap::{turn_of, GOS};
+use crate::movemap::{turn_of, GOS, Mirror};
 use crate::observe::can_see;
 use crate::state::{FState, State};
 use crate::step::zone_radius_at;
@@ -171,6 +171,9 @@ impl Part {
     }
 }
 
+/// Every way to mirror a board.
+const ACROSS: [Mirror; 4] = [Mirror { x: false, y: false }, Mirror { x: true, y: false }, Mirror { x: false, y: true }, Mirror { x: true, y: true }];
+
 /// The move `go` with the board turned so that `v` points into the first eighth, and which of `SPOTS` that is.
 fn turned(v: P, go: usize) -> (usize, usize) {
     let swap = v[1].abs() > v[0].abs();
@@ -207,9 +210,16 @@ pub fn marks(facts: &Facts, e: &Engine, s: &State, i: usize, other: P, part: Par
     list.into_iter()
         .map(|(go, x)| {
             let mut out: Marks = x.iter().enumerate().filter(|x| *x.1 != 0.0).map(|(k, x)| (k as u32, *x)).collect();
-            let (spot, g) = turned(v, go);
-            out.push(((AT_SPOT + ((f.cd_dash == 0) as usize * SPOTS + spot) * GOS + g) as u32, 1.0));
-            out.push(((FROM + home as usize * GOS + facts.m.flip_go(go, mirror)) as u32, 1.0));
+            // (straight ahead of the other, and on the map's middle lines, a move and its mirror image are the same choice: each has half
+            // of both weights, or the odds would hang on which side is called left)
+            let same: Vec<usize> = ACROSS.iter().filter(|m| (!m.x || v[0] == 0) && (!m.y || v[1] == 0)).map(|m| facts.m.flip_go(go, *m)).collect();
+            for go in &same {
+                let (spot, g) = turned(v, *go);
+                out.push(((AT_SPOT + ((f.cd_dash == 0) as usize * SPOTS + spot) * GOS + g) as u32, 1.0 / same.len() as f32));
+            }
+            let here = facts.m.tile_at(f.pos);
+            let same: Vec<usize> = facts.m.mirrors.iter().filter(|m| facts.m.image(here, **m) == here).map(|m| facts.m.flip_go(facts.m.flip_go(go, *m), mirror)).collect();
+            same.iter().for_each(|g| out.push(((FROM + home as usize * GOS + g) as u32, 1.0 / same.len() as f32)));
             let to = landing(e, f.pos, go);
             let (d, near) = (chebyshev(f.pos, other), chebyshev(to, other));
             let kind = (go > 0) as usize + (go > 8) as usize;

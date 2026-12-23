@@ -10,5 +10,6 @@ pub mod gpuflow;
 pub mod dark;
 pub mod policy;
 pub mod session;
+pub mod layers;
 pub mod strategy;
 pub mod tracker;

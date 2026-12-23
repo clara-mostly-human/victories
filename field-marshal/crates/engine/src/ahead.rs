@@ -480,7 +480,7 @@ impl<'a> Ahead<'a> {
         let c = self.c;
         let kinds = weapons(self.e);
         let with: [(Waits, i32); 2] = [x, 1 - x].map(|i| waits(s, i, &kinds));
-        let pads = c.pads(self.e, s, x);
+        let pads = c.pads(self.e, s, x, &c.feet_of(self.e, s, [x, 1 - x]));
         let (ticks, still) = self.deep(&with, &pads);
         let sides = [x, 1 - x].map(|i| Side::new(self, c.m.tile_at(s.fighters[i].pos), wait_of(s, i), &c.facts.slows(s, i), ticks));
         let mut l = Look { a: self, seeker: x, sides, ticks, sheets: Vec::new(), own: Vec::new(), rows: [Vec::new(), Vec::new()], wide: 0 };
@@ -595,8 +595,9 @@ impl Look<'_, '_> {
                         let was = near((c.m.tiles[b], wait));
                         if was < 99.0 {
                             sum += c.habits[habits::FEET + k2] * part * (was - 1.0 - near((to, x2))).clamp(-4.0, 4.0);
-                            if k2 == 1 && k.e.map.pads.iter().any(|d| d.kind == PadKind::Health && d.pos == c.m.tile(to)) {
-                                sum += c.habits[habits::FEET + 3] * part;
+                            // (its own tile pulls by itself)
+                            if k.e.map.pads.iter().any(|d| d.kind == [PadKind::Power, PadKind::Health][k2] && d.pos == c.m.tile(to)) {
+                                sum += c.habits[habits::FEET + 2 + k2] * part;
                             }
                         }
                     }
