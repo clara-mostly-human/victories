@@ -9,10 +9,12 @@ use victris_engine::pvsearch::{on_ground, PvConfig, Rng, Search, Tree};
 use victris_engine::state::Since;
 use victris_engine::{Engine, RawTurn, State};
 use victris_forest::forest::{alone, How};
-use victris_forest::Tables;
+use victris_forest::{open, Tables};
 
+/// FOREST_NETS: a folder with 512x256 networks as MAP.json. The trees are on this machine's GPU then, if it has one.
 fn net_of(map: &str) -> PvNet {
-    let mut n = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened();
+    let dir = std::env::var("FOREST_NETS").map_or(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv"), |d| d.into());
+    let mut n = PvNet::load(&dir.join(format!("{map}.json"))).unwrap().widened();
     n.one_ages();
     n
 }
@@ -38,7 +40,7 @@ fn as_one_by_one(map: &str) {
     let (e, net) = (Engine::shipped(map), Arc::new(net_of(map)));
     let cfg = config(map);
     let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most: 1, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
-    let f = alone(how, Tables::new(&e, true).unwrap(), &net, cfg.c, cfg.fpu, cfg.even);
+    let f = if std::env::var("FOREST_NETS").is_ok() { open(how, &e, &net, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), &net, cfg.c, cfg.fpu, cfg.even) };
     let (mut same, mut all, mut worst, mut sum, mut kept, mut yard) = (0, 0, 0f32, 0f32, 0, 0f32);
     let mut rng = Rng::new(3);
     let mut near = net.widened();

@@ -315,6 +315,16 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
 }
 /// games played since the program began
 static OVER: AtomicU64 = AtomicU64::new(0);
+/// and turns thought about
+static TURNS: AtomicU64 = AtomicU64::new(0);
+/// Seconds that processor cores worked for this program so far.
+fn cpu_seconds() -> f64 {
+    extern "C" { fn getrusage(who: i32, to: *mut i64) -> i32; }
+    // (the times spent in the program and in the system come first: seconds and, in the next 8 bytes, microseconds)
+    let mut u = [0i64; 64];
+    unsafe { getrusage(0, u.as_mut_ptr()) };
+    (u[0] + u[2]) as f64 + (u[1] as i32 as f64 + u[3] as i32 as f64) * 1e-6
+}
 /// One side's thinking, for the thread that does it: its tracker and what it sees; the book; where a search that is told the truth has it from;
 /// what was played last in place of its own turn.
 struct Ask<'a> { t: Box<Tracker>, view: View, book: &'a Playbook, oracle: Option<State>, sent: Option<RawTurn> }
@@ -327,6 +337,7 @@ fn think(a: Ask) -> Thought {
     PV_ORACLE.with(|o| *o.borrow_mut() = a.oracle);
     PV_TRUTH.with(|o| *o.borrow_mut() = None);
     let d = decide(&a.t, &a.view, a.book);
+    TURNS.fetch_add((d.sims > 0) as u64, Relaxed);
     Thought { t: a.t, d, root: LAST_ROOT.with(|l| l.borrow_mut().take()) }
 }
 type Other<'a> = (mpsc::Sender<Ask<'a>>, mpsc::Receiver<Thought>);
@@ -684,16 +695,21 @@ fn main() {
         Some(f)
     };
     // what the forests do, every 10 seconds
+    // (`--seconds N`: the program ends after so long, for measuring)
+    let seconds: f64 = opt("--seconds").map_or(f64::INFINITY, |v| v.parse().unwrap());
     let told = grounds.clone();
     let speak = move || {
         let mut last: Vec<[u64; 7]> = vec![[0; 7]; 8];
-        let (mut t, begun) = (Instant::now(), Instant::now());
+        let (mut t, mut cores, begun) = (Instant::now(), cpu_seconds(), Instant::now());
         loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
             for (f, last) in told.lock().unwrap().iter().zip(&mut last) {
-                eprintln!("forest, {:.0} s: {} games over; {}", begun.elapsed().as_secs_f64(), OVER.load(Relaxed), f.1.say(last, t.elapsed().as_secs_f64()));
+                eprintln!("forest, {:.0} s: {} games over, {} turns; {:.1} cores busy; {}", begun.elapsed().as_secs_f64(), OVER.load(Relaxed), TURNS.load(Relaxed), (cpu_seconds() - cores) / t.elapsed().as_secs_f64(), f.1.say(last, t.elapsed().as_secs_f64()));
             }
-            t = Instant::now();
+            (t, cores) = (Instant::now(), cpu_seconds());
+            if begun.elapsed().as_secs_f64() > seconds {
+                std::process::exit(0);
+            }
         }
     };
     if forest.is_some() {
