@@ -234,6 +234,10 @@ pub trait Chip {
     fn spent(&mut self) -> f64 {
         0.0
     }
+    /// For measuring, as if time passed: it is `ms` now. Returns when the oldest batch that is out will be done, if that goes by this time (`Slow::takes`).
+    fn at(&mut self, _ms: f64) -> Option<f64> {
+        None
+    }
     /// For measuring: what the Neural Engine did since the last call, if it runs the network (`open_beside`): runs, boards in them, and
     /// the seconds they took.
     fn engine_did(&mut self) -> [f64; 3] {
@@ -247,6 +251,9 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     }
     fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
         (**self).tree()
+    }
+    fn at(&mut self, ms: f64) -> Option<f64> {
+        (**self).at(ms)
     }
     fn tables(&mut self) -> &mut Tables {
         (**self).tables()
@@ -1094,6 +1101,10 @@ pub struct Slow<'a> {
     aim: GAims,
     /// a batch counts as done only when it has been asked after this many times
     pub lag: usize,
+    /// For measuring: a batch takes so many ms, and so many for each of its positions, by the time that `at` tells; when it is, and those that are out
+    pub takes: Option<[f64; 2]>,
+    pub ms: f64,
+    pub due: std::collections::VecDeque<f64>,
     asked: usize,
     /// the values come before the lists (`Chip::early`); the batches whose lists are to be made: place, positions; how many each place has
     pub early: bool,
@@ -1127,7 +1138,7 @@ impl<'a> Slow<'a> {
         let (n, views) = (how.max_nodes as usize, 2 * size);
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
-            maps, now: 0, aim: GAims::default(), lag, asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], off: 0.0, silent: None, even: how.even, size,
+            maps, now: 0, aim: GAims::default(), lag, takes: None, ms: 0.0, due: Default::default(), asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], off: 0.0, silent: None, even: how.even, size,
             nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); (how.max_acts + how.own) as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts), max_acts: how.max_acts,
             asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
             idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT * SLOTS], x: Inputs::default(), p: Pass::default(),
@@ -1160,9 +1171,14 @@ impl Chip for Slow<'_> {
     fn asks(&mut self, slot: usize) -> &mut [GAsk] {
         &mut self.asks[slot * self.size..][..self.size]
     }
+    fn at(&mut self, ms: f64) -> Option<f64> {
+        self.ms = ms;
+        self.due.front().copied()
+    }
     fn start(&mut self, slot: usize, n: usize) {
         self.flush();
         self.many[slot] = n;
+        if let Some([takes, each]) = self.takes { self.due.push_back(self.ms + takes + each * n as f64); }
         let out = &mut self.out[slot * 2 * self.size * OUT..];
         let (net, tables) = &self.maps[self.now];
         let (w, asks, got) = (tables.raw(), &self.asks[slot * self.size..][..n], &mut self.got[slot * self.size..][..n]);
@@ -1211,6 +1227,7 @@ impl Chip for Slow<'_> {
     }
     fn back(&mut self) -> bool {
         self.late.clear();
+        self.due.clear();
         !self.silent.is_some_and(|s| s.load(Relaxed))
     }
 }
@@ -1224,6 +1241,12 @@ impl Slow<'_> {
     fn ended(&mut self, wait: f64) -> Result<bool, Lost> {
         if self.silent.is_some_and(|s| s.load(Relaxed)) {
             return silence(wait, SILENCE);
+        }
+        if self.takes.is_some() {
+            // (one that is waited for comes at once: that is only at the end)
+            let there = wait > 0.0 || self.due.front().is_some_and(|d| *d <= self.ms);
+            if there { self.due.pop_front(); }
+            return Ok(there);
         }
         self.asked += 1;
         if wait > 0.0 || self.asked > self.lag {

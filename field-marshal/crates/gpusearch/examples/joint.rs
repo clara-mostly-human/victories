@@ -3,7 +3,7 @@
 //!   joint NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTH] [ROOM OF THE WAVES] [ROOM OF THE CORE] [MAPS]
 //! JOINT_SET=core=0.9,slices=60,grain=0.1,shared=24,share=0.1,out=2,waiting=2048,batches=2,together=8: other settings. JOINT_BESIDE=2 with JOINT_MODELS=FOLDER:
 //! the Neural Engine runs the network for the core's half (`flow::open_beside`), 3: for boards of the waves too (`wave::open`), 1: the core does
-//! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_AS_IF=1100: as if the time passed as on a Mac where the core does so many lines a ms (`Joint::as_if`), JOINT_COSTS=0.19,0.00027: and a wave costs that many ms, and that many for each new line, JOINT_OFF=0.01: with the network's numbers off by up to that much for the core's half. JOINT_LINES=400000: so many lines a move, and a fifth of that between two, whatever time they take. JOINT_CHECK=1: after every move
+//! that while it would only wait. JOINT_NOTES=FILE: what happened when in the third move of each map goes there (`notes.rs`). JOINT_NEW=1: every move with a new tree and no waiting. JOINT_AS_IF=1100: as if the time passed as on a Mac where the core does so many lines a ms (`Joint::as_if`), JOINT_COSTS=0.19,0.00027: and a wave costs that many ms, and that many for each new line, JOINT_TAKES=0.15,0.0004: a batch of the core's comes back after so many ms, and so many for each position; JOINT_OFF=0.01: with the network's numbers off by up to that much for the core's half. JOINT_LINES=400000: so many lines a move, and a fifth of that between two, whatever time they take. JOINT_CHECK=1: after every move
 //! the whole tree is gone through (`Waves::adds_up`), and 300 of its ways are played and read again on the core (`Waves::audit`). Without a GPU it
 //! runs on the processor, far slower.
 
@@ -66,6 +66,7 @@ fn main() {
         println!("on this processor: {why}");
         let mut chip = flow::Slow::new(parts.clone(), &one, 128, 2);
         chip.off = std::env::var("JOINT_OFF").map_or(0.0, |v| v.parse().unwrap());
+        chip.takes = std::env::var("JOINT_TAKES").ok().map(|v| { let v: Vec<f64> = v.split(',').map(|x| x.parse().unwrap()).collect(); [v[0], v[1]] });
         Box::new(chip)
     });
     let sea: Box<dyn Sea + Send> = wave::open(parts.clone(), &wide, [0, 1, 0, 2][beside], models.as_ref()).unwrap_or_else(|why| {
@@ -96,6 +97,7 @@ fn main() {
         let (mut late, mut fewest) = (0f64, u32::MAX);
         q.flow.chip.engine_did();
         let mut nine = [0f64; 3];
+        let mut stood = [0f64; 2];
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && !new && q.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
@@ -121,6 +123,7 @@ fn main() {
             let waves = (is.lines - is.lent) as f64 - if kept { (was.lines - was.lent) as f64 } else { 0.0 };
             (late, fewest) = (late.max(over), fewest.min(lines));
             for (s, v) in sum.iter_mut().zip([lines as f64, q.did.core as f64, waves, if kept { had as f64 } else { 0.0 }, 0.0, (is.waves - if kept { was.waves } else { 0 }) as f64, (is.capped - if kept { was.capped } else { 0 }) as f64, q.did.times as f64, q.did.took * 1e3, over]) { *s += v / ticks as f64; }
+            for (s, n) in stood.iter_mut().zip([q.did.stops as f64, q.did.idle * 1e3]) { *s += n / ticks as f64; }
             for (s, n) in why.iter_mut().zip(q.did.why) { *s += n as f64 / ticks as f64; }
             if check {
                 assert!(q.waves.quiet());
@@ -134,8 +137,8 @@ fn main() {
             }
             if !new { sum[4] += q.ponder(0, &pair[0], by_lines.map_or(u32::MAX, |n| n / 5), if by_lines.is_some() { None } else { Some(Instant::now() + wait) }, out).unwrap().unwrap_or(0) as f64 / ticks as f64; }
         }
-        println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0}, the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times ({:.0} by the clock, {:.0} as the tree grew, {:.0} as the waves starved, {:.0} as the core ran ahead), {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most",
-            think.as_millis(), sum[0], sum[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], why[0], why[1], why[2], why[3], sum[8], sum[9]);
+        println!("{map}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least): the core's half {:.0} ({:.0} more stopped, and it stood idle for {:.0} ms), the waves' {:.0} in {:.0} waves ({:.0} dropped); on top of {:.0} kept, {:.0} more in {} ms of waiting; the halves told each other {:.0} times ({:.0} by the clock, {:.0} as the tree grew, {:.0} as the waves starved, {:.0} as the core ran ahead), {:.2} ms in all; over time by {:.1} ms on average, {late:.1} at most",
+            think.as_millis(), sum[0], sum[1], stood[0], stood[1], sum[2], sum[5], sum[6], sum[3], sum[4], wait.as_millis(), sum[7], why[0], why[1], why[2], why[3], sum[8], sum[9]);
         if nine[0] > 0.0 { println!("{map}: the Neural Engine read {:.0} boards a move for the core's half in {:.0} runs, {:.0} ms of work", nine[1], nine[0], nine[2] * 1e3); }
     }
     if check { println!("{wrong} wrong"); }

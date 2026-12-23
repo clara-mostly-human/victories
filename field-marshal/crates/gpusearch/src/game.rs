@@ -2,6 +2,7 @@
 
 use victris_engine::pvnet::{layout, PvNet, CLASSES};
 use victris_engine::pvsearch::{PvConfig, Rng, Search};
+use victris_engine::state::Since;
 use victris_engine::{Engine, RawTurn, State};
 
 /// Ticks of a match that are played before the first one that counts: nobody shoots at once.
@@ -9,11 +10,12 @@ const EARLIER: usize = 20;
 
 /// The positions of `ticks` ticks of the network against itself at 2,000 lines a move, with the turns that were
 /// played there. (One move in eight is drawn from the lines, so that a match is not like the next.) A match that
-/// ends is followed by another one.
+/// ends is followed by another one. For a network that has learned from it they are fighter 0's knowledge (`State::since`).
 pub fn game(e: &Engine, net: &PvNet, cfg: PvConfig, ticks: usize) -> Vec<(State, [RawTurn; 2])> {
     let mut rng = Rng::new(9);
     let mut search = Search::new(e, net, cfg);
-    let (mut s, mut line) = (e.new_match(3), Vec::new());
+    let start = |seed: i64| State { since: if net.reads_since() { Since::new(0) } else { Since::NOBODY }, ..e.new_match(seed) };
+    let (mut s, mut line) = (start(3), Vec::new());
     for t in 0..EARLIER + ticks {
         search.iterate(&s, 2000);
         let pair = search.root().map(|l| {
@@ -29,7 +31,7 @@ pub fn game(e: &Engine, net: &PvNet, cfg: PvConfig, ticks: usize) -> Vec<(State,
         let old = s;
         e.step(&mut s, &pair);
         if s.result.is_some() {
-            s = e.new_match(t as i64);
+            s = start(t as i64);
             search.clear();
         } else if !search.advance_to(&old, &s) {
             search.clear();

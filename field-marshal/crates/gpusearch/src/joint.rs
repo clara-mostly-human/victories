@@ -110,6 +110,9 @@ pub struct Did { pub core: u32, pub abroad: u32, pub times: u32, pub gave: u32, 
     /// lines of the core's that the waves went on from, and of the waves' that the core did
     pub handed: u32,
     pub brought: u32,
+    /// seconds the core had nothing to do because all its lines waited for answers, and how many of them stopped
+    pub idle: f64,
+    pub stops: u32,
     /// ... and those of the core's that the waves have no such turns for: they count, but nobody goes on from there
     pub lost: u32,
     /// why they told each other: it was time, the tree had grown, the waves starved, the core ran ahead
@@ -130,7 +133,10 @@ pub struct Joint<C: Chip, S: Sea> {
     leaving: Vec<Given>,
     /// the core's lines when the halves last told each other, and those of the root
     was: u32,
+    stops: u32,
     told: u32,
+    /// for how long the core has had nothing to do since then
+    stood: f64,
     /// the waves' new lines then; what each half did lately; the core's part of all lines
     seen: u32,
     can: [f64; 2],
@@ -199,6 +205,8 @@ const MOVED_AT_ONCE: u32 = 2000;
 /// Waves that have to be back before the halves tell each other because they brought little; its place in `Did::why`.
 const FEWEST: u32 = 2;
 const STARVED: usize = 2;
+/// What a line that stops costs the core, against a new one (the mini, Dec 22: 0.08 and 0.43 microseconds).
+const STOP: f64 = 0.2;
 /// A pair where the waves did less than one line for so many that were wanted goes to the core.
 const UNMET: f64 = 2.0;
 /// Pairs that are wanted for a smaller part of the lines than this stay where they are.
@@ -224,7 +232,7 @@ fn long(len: u32, x: usize) -> usize { (len >> (16 * x) & 0xffff) as usize }
 impl<C: Chip, S: Sea> Joint<C, S> {
     pub fn new(mut flow: Flow<C>, waves: Waves<S>, how: JointHow) -> Joint<C, S> {
         flow.ahead_of(how.guess);
-        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, told: 0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, why: None, patience: FEWEST, moved: 0, base: 0, pays: false }
+        Joint { flow, waves, how, did: Did::default(), shared: Vec::new(), given: Vec::new(), leaving: Vec::new(), was: 0, stops: 0, told: 0, stood: 0.0, seen: 0, can: [0.0; 2], sent: [0; 2], next: 1.0, lately: [0.0; 2], part: how.core, wanted: HashMap::new(), may_move: 0, goes: 1.0, yields: HALF, away: 0.0, brings: f64::INFINITY, real: 0.0, first: 0, ends: 0.0, map: 0, late: false, batches: 0, here: None, went: false, why: None, patience: FEWEST, moved: 0, base: 0, pays: false }
     }
     /// The core's half starts at the waves' root, `s`: a position of map `map`. It goes on with its tree if that stands there, else it starts
     /// anew. Nothing of the waves may be out if it goes on (`goes_on`).
@@ -238,7 +246,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         self.given.clear();
         self.leaving.clear();
         self.moved = self.waves.moved.0;
-        (self.did, self.was, self.base, self.waves.held, self.patience) = (Did::default(), 0, 0, true, FEWEST);
+        (self.did, self.was, self.stops, self.base, self.waves.held, self.patience) = (Did::default(), 0, 0, 0, true, FEWEST);
         if let Err(e) = self.flow.plant_by(map, s, cfg, until) {
             self.here = None;
             return Err(e);
@@ -864,6 +872,12 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             self.real += (if self.first == told.waves.wrapping_sub(waves as u32) { 1.0 } else { 0.3 }) * (new * later / waves - self.real);
             self.brings = b / waves + sure * (self.real - b / waves);
         }
+        let stops = self.flow.told().0.stopped.wrapping_sub(self.stops) as f64;
+        self.stops = self.stops.wrapping_add(stops as u32);
+        self.did.stops += stops as u32;
+        // (More pairs for the core when it stood idle, by what it could have done, brought 4 to 8% fewer lines: today's search alone stands idle as long. Its
+        // lines stop at positions with few lines, wherever these are)
+        self.did.idle += std::mem::take(&mut self.stood);
         let a = own + self.how.less * self.flow.far() as f64;
         self.seen = now;
         // (what was before the tree had `calm` of its lines counts for little)
@@ -1198,8 +1212,12 @@ impl<C: Chip, S: Sea> Joint<C, S> {
         let (noted, mut idle) = (notes::now(), 0.0);
         // (the lines of a half are those that it brought itself: a pick for the other one counts at the root until they have told each other)
         let (own, mut told_at) = ([self.waves.own_lines(), self.flow.told().0.lines], 0.0);
+        // (since when the core has had nothing to do)
+        let mut stands = None::<Instant>;
+        self.stood = 0.0;
         loop {
             let now = Instant::now();
+            if let Some(s) = stands.take() { self.stood += now.duration_since(s).as_secs_f64(); }
             // (of a wave that is out the lines that ended at the core's pairs are taken off before its lines are counted: for a moment it may be fewer than none)
             let brought = (self.waves.own_lines().wrapping_sub(own[0]) as i32).max(0) as u32;
             let done = brought + self.flow.told().0.lines.wrapping_sub(own[1]);
@@ -1243,6 +1261,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                 self.waves.pays(self.flow.chip.spent());
             }
             let some = self.flow.turn(if may { self.how.out } else { 0 })?.is_some();
+            if !some && may { stands = Some(now); }
             if noted > 0.0 && some == (idle > 0.0) {
                 if some { notes::note(notes::IDLE, [0; 4], idle); }
                 idle = if some { 0.0 } else { notes::now() };
@@ -1338,15 +1357,27 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             let cost = time(self) - from;
             let rest = (self.rest(cost / 1e3) * 1e3).min(whole - time(self)).max(0.0);
             // (the time of the wave, and then what comes while no other goes)
-            let (mut lines, mut far, mut done) = (self.flow.told().0.lines, self.flow.far(), 0.0);
+            let (mut lines, mut far, mut done) = (self.flow.told().0, self.flow.far(), 0.0);
             left += rate[0] * cost;
             loop {
+                // (a line of the core's for each of `rate`)
+                let pace = if done > 0.0 { rate[1] } else { rate[0] };
                 while left > 0.0 {
+                    let now = time(self) - left / pace;
+                    let due = self.flow.chip.at(now);
                     let went = self.flow.turn(ahead)?;
-                    let (n, a) = (self.flow.told().0.lines, self.flow.far());
-                    left -= (n - lines) as f64 + self.how.less * (a - far) as f64;
+                    let (n, a) = (self.flow.told().0, self.flow.far());
+                    left -= (n.lines - lines.lines) as f64 + self.how.less * (a - far) as f64 + if due.is_some() { STOP * (n.stopped - lines.stopped) as f64 } else { 0.0 };
                     (lines, far) = (n, a);
-                    if went.is_none() && self.flow.told().2 == 0 { break; }
+                    if went.is_none() {
+                        if self.flow.told().2 == 0 { break; }
+                        // nothing to do until the next answers
+                        if let Some(due) = self.flow.chip.at(now) {
+                            let stands = ((due - now).max(0.0) + 1e-6).min((left.max(0.0) + 1e-6) / pace);
+                            left -= stands * pace;
+                            self.stood += stands / 1e3;
+                        }
+                    }
                 }
                 let now = time(self);
                 if self.speaks(now >= when(k), done >= rest) {
@@ -1357,7 +1388,7 @@ impl<C: Chip, S: Sea> Joint<C, S> {
                     self.exchange();
                     self.did.took += a.elapsed().as_secs_f64();
                     self.waves.toll.as_mut().unwrap()[3] += TELLS;
-                    (lines, far) = (self.flow.told().0.lines, self.flow.far());
+                    (lines, far) = (self.flow.told().0, self.flow.far());
                 }
                 if done >= rest || time(self) >= whole { break; }
                 let step = (rest - done).min(0.2);
