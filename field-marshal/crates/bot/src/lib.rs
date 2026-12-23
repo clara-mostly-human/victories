@@ -10,6 +10,7 @@ pub mod flight;
 pub mod onetick;
 pub mod policy;
 pub mod session;
+pub mod shotmask;
 pub mod situation;
 pub mod store;
 pub mod tracker;
