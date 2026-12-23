@@ -34,6 +34,8 @@ pub struct Weighed {
     /// how much worse the solver says it is where we may not dash in the ticks after it, and how much better where they may not dash at all: what a dash has to save
     pub saves: [f32; 2],
     pub nudge: f32,
+    /// what positions like those it leads to brought in real games (`patterns`), where they are looked at
+    pub like: f32,
     /// what the tactics make of all that (`settle`)
     pub tactics: f32,
 }
@@ -59,13 +61,15 @@ pub struct Shares {
     pub ahead: f32,
     /// of what the exact solver says it gives up
     pub mark: f32,
+    /// of what positions like those it leads to brought in real games
+    pub like: f32,
     /// hp at most for a dash of ours that alone can save us after it, and for one of theirs that has to save them
     pub dash: [f32; 2],
 }
 
 impl Default for Shares {
     fn default() -> Shares {
-        Shares { ahead: 1.0, mark: MARK, dash: [0.0; 2] }
+        Shares { ahead: 1.0, mark: MARK, like: 0.0, dash: [0.0; 2] }
     }
 }
 
@@ -81,7 +85,7 @@ pub fn settle(list: &mut [Weighed], shares: &Shares) {
             (g, Some(worst)) => g.map_or(worst, |g| g.0.max(worst)),
             (_, None) => 0.0,
         };
-        w.tactics = shares.ahead * w.deep() - shares.mark * gives - w.saves[0].min(shares.dash[0]) + w.saves[1].min(shares.dash[1]);
+        w.tactics = shares.ahead * w.deep() + shares.like * w.like - shares.mark * gives - w.saves[0].min(shares.dash[0]) + w.saves[1].min(shares.dash[1]);
     }
     list.sort_by(|a, b| b.total().total_cmp(&a.total()).then((a.attack, a.go).cmp(&(b.attack, b.go))));
 }
@@ -117,7 +121,7 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
     }
     let habit = by_habit(o, e, s, x, all);
     let ways = o.ways(e, s, x, &replies, &habit, threads);
-    let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], tactics: 0.0 }).collect();
+    let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], like: 0.0, tactics: 0.0 }).collect();
     let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
     // (a setup doesn't stop the zone)
     let place = c.m.place(c.m.tile_at(s.fighters[x].pos));
@@ -158,7 +162,7 @@ pub fn played(o: &OnePass, e: &Engine, s: &State, x: usize, w: &Weighed, replies
         // (it needs no aim)
         return w.gives.map_or(RawTurn { attack: AttackIn::Named { attack: attack as u8, target: TargetIn::Missing }, ..t }, |g| g.1);
     }
-    t.attack = if attack == gun {
+    t.attack = if attack == gun && w.aim.is_none() {
         let from = c.landing(w.go, s.fighters[x].pos);
         let target = c.target(e, s, 1 - x, crate::shots::FLIGHT);
         let odds = c.odds_from(e, s, 1 - x, c.m.place(c.m.tile_at(s.fighters[x].pos)), &target);

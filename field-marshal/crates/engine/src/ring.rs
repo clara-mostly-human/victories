@@ -12,6 +12,8 @@ use crate::Engine;
 const PER_HP: f32 = 256.0;
 /// The ticks a step takes.
 const STEP: i32 = 2;
+/// The ticks after the one it was slammed on that a fighter can't do anything.
+const STUN: i32 = 3;
 
 pub struct Ring {
     /// the first tick a fighter can be late at
@@ -20,7 +22,7 @@ pub struct Ring {
     takes: Vec<Vec<u16>>,
     waits: usize,
     /// the wait of one that may do anything
-    ready: usize,
+    pub(super) ready: usize,
     /// what a tick outside costs, by tick from `first` on how far the zone reaches, and how far off its middle each place is
     burns: f32,
     radius: Vec<i32>,
@@ -69,10 +71,12 @@ impl Ring {
         self.from(tick, place, wait) - self.now(tick, place)
     }
 
-    /// What it takes from one that a setup holds there for its three ticks, from its turn on `tick` on.
+    /// What it takes from one that a setup throws there with its turn on `tick`: the wall stuns it for `STUN` ticks more, then it goes.
     pub fn held(&self, tick: i32, place: usize) -> f32 {
-        let last = tick + 2;
-        if self.on(last + 1) { self.now(tick, place) + FADE * self.now(tick + 1, place) + FADE * FADE * self.from(last, place, self.ready) } else { 0.0 }
+        if !self.on(tick + STUN + 1) {
+            return 0.0;
+        }
+        (0..STUN).rev().fold(self.from(tick + STUN, place, self.ready), |later, t| self.now(tick + t, place) + FADE * later)
     }
 
     /// What it takes on the tick itself.

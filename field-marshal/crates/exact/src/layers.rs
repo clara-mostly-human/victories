@@ -13,6 +13,7 @@ use victris_engine::crossing::{onepass::{afar::Afar, hot::Hot, icy::Icy, padtabl
 use victris_engine::geom::chebyshev;
 use victris_engine::mapped;
 use victris_engine::movemap::facts::Facts;
+use victris_engine::patterns::Patterns;
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
 use victris_engine::state::{Area, State};
@@ -25,7 +26,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 33] = ["shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 38] = ["next", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -41,6 +42,10 @@ pub struct Layers {
     ends: bool,
     /// the ticks the exact solver looks ahead at most, with a frost near as many as it takes to go off: `EXACT` first, then as many more as it has time for
     solver: u32,
+    /// what positions brought in real games, looked at where it has a share (`Shares::like`)
+    patterns: Option<Patterns>,
+    /// a turn deeper
+    next: bool,
 }
 
 /// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
@@ -91,6 +96,9 @@ impl Layers {
         if let Ok(b) = mapped::file(&path(".cooling")) {
             l.o.cooling = Some(Cooling::read(b.into(), l.o.c.places())?);
         }
+        if let Ok(b) = read(".patterns") {
+            l.patterns = Some(Patterns::read(&b)?);
+        }
         if !packed && l.o.settled.running() {
             // (a folder that can't be written to is no reason not to play)
             let new = path(&format!(".settled.{}", std::process::id()));
@@ -130,7 +138,7 @@ impl Layers {
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
         o.ring = Some(Ring::of(e, c));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, next: false };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -152,6 +160,9 @@ impl Layers {
             "slams" => o.slams = v[0] != 0.0,
             "own" => o.own = v[0] as u8,
             "moved" => o.moved = v[0] != 0.0,
+            "flown" => o.flown = Some(v[0]).filter(|x| *x >= 0.0),
+            "tiles" => o.tiles = v[0] as u8,
+            "fires" => o.fires = Some(v[0]).filter(|x| *x >= 0.0),
             "shoved" => o.shoved = v[0] != 0.0,
             "blind" => o.blind = v[0] != 0.0,
             "taken" => o.taken = v[0] as u8,
@@ -183,6 +194,8 @@ impl Layers {
             "saves" => self.shares.dash = [v[0], v[1]],
             "ahead" => self.shares.ahead = v[0],
             "mark" => self.shares.mark = v[0],
+            "like" => self.shares.like = v[0],
+            "next" => self.next = v[0] != 0.0,
             "press" => o.press = v[0],
             "walk" => o.walk = v[0] != 0.0,
             "deep" => o.deep = v[0] as usize,
@@ -233,10 +246,21 @@ impl Layers {
         [self.exact.ask(s, x, &ask).map(|a| a.worth), self.exact.plainly(s, x, &ask)]
     }
 
+    /// The weights of the other's move of this very turn.
+    pub fn now(&self) -> &[f32] {
+        &self.now
+    }
+
     /// What the look many ticks ahead says, and the milliseconds it took.
     pub fn ahead(&self, s: &State, x: usize, threads: usize) -> (Option<Turn>, f64) {
         let t0 = Instant::now();
-        (turn(&self.o, self.e, s, x, &self.now, threads), t0.elapsed().as_secs_f64() * 1e3)
+        let mut found = turn(&self.o, self.e, s, x, &self.now, threads);
+        if let (Some(p), Some(t), true) = (&self.patterns, &mut found, self.shares.like != 0.0) {
+            let like = p.ways(&self.o, self.e, s, x, &t.list, &t.replies, self.next.then_some(&self.now[..]));
+            t.list.iter_mut().zip(like).for_each(|(w, l)| w.like = l);
+            settle(&mut t.list, &self.shares);
+        }
+        (found, t0.elapsed().as_secs_f64() * 1e3)
     }
 
     /// Both together.
@@ -281,7 +305,7 @@ impl Layers {
         };
         let usual = self.o.usual(self.e, s, x);
         let ways: Vec<Value> = p.found.list.iter().map(|w| {
-            json!({ "go": go_name(w.go), "attack": name(w.attack), "total": round(w.total()), "tactics": round(w.tactics), "nudge": round(w.nudge), "ours": round(w.ours), "theirs": round(w.theirs),
+            json!({ "go": go_name(w.go), "attack": name(w.attack), "aim": w.aim, "total": round(w.total()), "tactics": round(w.tactics), "nudge": round(w.nudge), "like": round(w.like), "ours": round(w.ours), "theirs": round(w.theirs),
                 "gives": w.gives.map(|g| round(g.0)), "mixed": round(w.mixed), "saves": w.saves.map(round), "gives exactly": w.gives.map(|g| g.2), "start": w.start.is_some(),
                 "usual": (usual[w.go] * 1e4).round() / 1e4, "habit": p.found.habit.iter().find(|q| q.0 == w.go).map(|q| (q.1 * 1e4).round() / 1e4) })
         }).collect();

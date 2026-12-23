@@ -121,6 +121,14 @@ pub struct OnePass<'a> {
     pub icy: Option<Icy>,
     /// the frosts that go off after the last tick gone through count as well, a dash to leave one as so many hp; none: they don't
     pub later_frosts: Option<f32>,
+    /// A shot the other can fire in this very turn takes from us what it does on its way too, however well we get out of it from the move we make now; a dash we need for that
+    /// costs so many hp. None: only what it takes in this turn.
+    pub flown: Option<f32>,
+    /// Which tiles a frost is thrown at: 0 the ones it hits likeliest at by habit, 1 where the other stands alone, 2 both, 3 every one in reach.
+    pub tiles: u8,
+    /// What our gun brings in this very turn is worked out from where the other can go (`OnePass::fires`), a dash it needs to get out of the way worth so many hp to us. None:
+    /// by the table of what shots bring on average at those two places.
+    pub fires: Option<f32>,
     /// up to how many ticks are gone through to see a frost go off that one of the two is in
     pub follow: [usize; 2],
     /// what we and they get at an average place, for `work_out` (the live turn has it in `settled`)
@@ -311,7 +319,7 @@ impl<'a> OnePass<'a> {
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, shoved: true, blind: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, shoved: true, blind: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), flown: None, fires: None, tiles: 0, follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {

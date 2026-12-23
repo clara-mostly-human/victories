@@ -82,6 +82,28 @@ impl Crossing<'_> {
         here.list.iter().map(one).collect()
     }
 
+    /// What a shot takes from fighter `who` of `f` that is on place `a` with wait `w` after tick `k` of its way `d`, if it gets out of it as well as it can with nobody in
+    /// its way: `hp`, or what the dashes cost that it needs, `dash` each.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flees(&self, f: &Feet, who: usize, d: &Danger, k: usize, a: usize, w: usize, hp: f32, dash: f32) -> f32 {
+        if d[k..].iter().all(|t| !t.contains(&(a as u16))) {
+            return 0.0;
+        }
+        let mut least = hp;
+        // (the moves that cost nothing first)
+        for (g, w2) in self.moves(f, who, k, a, w) {
+            let (to, price) = (self.to[g][a], if g >= 9 { dash } else { 0.0 });
+            // (nothing hits a fighter in the turn it dashes)
+            if price < least && (g >= 9 || !d[k].contains(&to)) {
+                least = least.min(price + if k + 1 < d.len() { self.flees(f, who, d, k + 1, to as usize, w2, hp, dash) } else { 0.0 });
+            }
+            if least == 0.0 {
+                break;
+            }
+        }
+        least
+    }
+
     /// Where the other is hit by a shot of attack `attack` from `from` along `dir`.
     pub fn flies(&self, e: &Engine, attack: usize, from: P, dir: P) -> Danger {
         let (mut out, mut tiles) = (vec![Vec::new(); FLIGHT], Vec::new());
