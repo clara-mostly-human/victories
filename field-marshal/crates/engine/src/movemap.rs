@@ -20,6 +20,9 @@
 //! Where a move leads comes from the engine itself (`step`), and [`MoveMap::check`] plays every
 //! move of every position through the engine again and compares.
 
+#[path = "dangers.rs"]
+pub mod dangers;
+
 use crate::geom::{add, chebyshev, DIR_VEC, P};
 use crate::state::{FState, State};
 use crate::{Engine, RawTurn};
