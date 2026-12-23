@@ -121,6 +121,8 @@ fn main() {
     files.sort();
     // [half][who: 0 ours, 1 theirs][weapon][what the other may do][class]
     let mut all = vec![[[[[Cell::default(); CLASSES]; 4]; 3]; 2]; 2];
+    // the same by who has a power-up [nobody, the shooter, the other, both], both halves
+    let mut by_power = vec![[[[[Cell::default(); CLASSES]; 4]; 3]; 2]; 4];
     // (the other stunned) [who][weapon][how far]
     let mut stunned = [[[Cell::default(); 6]; 3]; 2];
     let (mut inside, mut outside) = ([[0f64; 3]; 2], [[0f64; 3]; 2]);
@@ -167,10 +169,13 @@ fn main() {
                 }
                 let Some(x) = feet[1 - i] else { return Some(Where::Stunned(who[i], k, far(d))) };
                 let (a, t) = (m.place(at[i]), m.place(at[1 - i]));
-                Some(Where::At(who[i], k, can[x], class(k, aims[(a * n + t) * w + x], best_push[who[i]][(a * n + t) * 4 + can[x]], d)))
+                Some(Where::At(who[i], k, can[x], class(k, aims[(a * n + t) * w + x], best_push[who[i]][(a * n + t) * 4 + can[x]], d), (arms[i].1 > 0) as usize + 2 * (arms[1 - i].1 > 0) as usize))
             }));
             let mut on = |x: Option<Where>, f: &dyn Fn(&mut Cell)| match x {
-                Some(Where::At(q, k, c, z)) => f(&mut all[half][q][k][c][z]),
+                Some(Where::At(q, k, c, z, lit)) => {
+                    f(&mut all[half][q][k][c][z]);
+                    f(&mut by_power[lit][q][k][c][z]);
+                }
                 Some(Where::Stunned(q, k, z)) => f(&mut stunned[q][k][z]),
                 None => {}
             };
@@ -296,6 +301,33 @@ fn main() {
         }
     }
 
+    // the same by who has a power-up (theirs: started or not)
+    for q in 0..2 {
+        for (lit, name) in [((false, false), "nobody"), ((true, false), "ours"), ((false, true), "theirs"), ((true, true), "both")] {
+            let v: Vec<&Start> = started.iter().filter(|x| x.who == q && (q == 1 || x.made) && (x.cell.2, x.cell.3) == lit).collect();
+            let mean = |f: &dyn Fn(&Start) -> f64| v.iter().map(|x| f(x)).sum::<f64>() / v.len().max(1) as f64;
+            println!("  {} setup on, power-up {name}: {} times; net {:.1}; within its ticks ours {:.1}, theirs {:.1}; after them ours {:.2} and theirs {:.2} of the usual", ["our", "their"][q], v.len(), mean(&|x| x.net), mean(&|x| x.early[0]), mean(&|x| x.early[1]),
+                mean(&|x| x.took[0] - x.early[0]) / mean(&|x| x.usual[0]), mean(&|x| x.took[1] - x.early[1]) / mean(&|x| x.usual[1]));
+        }
+    }
+
+    // and gun, push and frost by who has one, the rates held against it
+    for q in 0..2 {
+        for k in 0..3 {
+            let said: Vec<String> = ["nobody", "the shooter", "the other", "both"].iter().enumerate().map(|(lit, name)| {
+                let mut s = [0f64; 5];
+                for c in 0..4 {
+                    for z in 0..CLASSES {
+                        let x = by_power[lit][q][k][c][z];
+                        s = [s[0] + x.ticks, s[1] + x.ready, s[2] + x.used, s[3] + x.hp, s[4] + x.ticks * rates[q][k][c][z][1]];
+                    }
+                }
+                format!("{name} {:.0} ticks, ready {:.2}, used in {:.2} of these, {:.0} hp, by the table {:.0}", s[0], s[1] / s[0], s[2] / s[1], s[3], s[4])
+            }).collect();
+            println!("  {} {} with a power-up on: {}", ["our", "their"][q], NAMES[k], said.join("; "));
+        }
+    }
+
     // the tables
     let fill = |q: usize, k: usize, z: usize| -> Vec<f32> {
         let mut v = Vec::with_capacity(n * n * w);
@@ -325,7 +357,8 @@ fn main() {
 
 #[derive(Clone, Copy)]
 enum Where {
-    At(usize, usize, usize, usize),
+    /// who, weapon, what the other may do, class; the shooter with a power-up, the other with one
+    At(usize, usize, usize, usize, usize),
     Stunned(usize, usize, usize),
 }
 
