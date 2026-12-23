@@ -47,6 +47,7 @@ pub mod tactics;
 pub mod tempo;
 pub mod turn;
 pub mod turnfeat;
+pub mod seek;
 pub mod unseen;
 pub mod valuefeat;
 pub mod valuenet;

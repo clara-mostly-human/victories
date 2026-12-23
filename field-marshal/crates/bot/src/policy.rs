@@ -438,6 +438,9 @@ pub struct Playbook {
     /// (`crate::dark`) On turns out of the other's sight: what every hp a move loses on average to its shots from there costs
     /// it, of the network's value. 0: off.
     pub unseen_price: f64,
+    /// (`crate::dark`) On those turns the move of least risk is played among those with at least this share of the lines of the
+    /// most searched one. 0: off.
+    pub unseen_near: f64,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
     /// A setup that is on and best for the plan is started with its own turn when it wins at least this many hp more than
@@ -804,6 +807,7 @@ impl Default for Playbook {
             plan_within: 0.0,
             plan_price: 0.0,
             unseen_price: 0.0,
+            unseen_near: 0.0,
             plan_ticks: 3,
             plan_starts: 0.0,
             plan_terms: Vec::new(),
@@ -1197,6 +1201,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("unseen_price").and_then(Value::as_f64) {
             p.unseen_price = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = v.get("unseen_near").and_then(Value::as_f64) {
+            p.unseen_near = x.clamp(0.0, 1.0);
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);
@@ -2363,7 +2370,7 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     if on.plan_within > 0.0 || on.plan_price > 0.0 {
         crate::strategy::work_out(&on, &Engine::shipped(map));
     }
-    if on.unseen_price > 0.0 {
+    if crate::dark::on(&on) {
         crate::dark::work_out(&Engine::shipped(map));
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
@@ -4019,7 +4026,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         PV_GUESS_LAST.with(|l| l.set(Some(GuessSeen { on_truth: on, off_by: chebyshev(places[0].0.pos, real), guesses: places.len() as u32, possible: open, truth_possible: inside })));
     }
     // (what their shots from out of sight cost each of our moves)
-    let dark = crate::dark::prices(t, pb);
+    let dark = crate::dark::risks(t, pb);
     let begun = started.elapsed().as_millis() as u64;
     let mut pooled: Vec<(RawTurn, f32, f32)> = Vec::new();
     let mut earned: Vec<(RawTurn, f32)> = Vec::new();
@@ -4070,7 +4077,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         let lead_at = if pb.tree_pv_unseen_lead { pb.tree_pv_lead } else { 0 };
         let mut config = PvConfig { tactics: tactics(pb, e), lead_at, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), blind_tiles, known: pb.tree_pv_known, even_root: pb.wide_root(), ..root_of(t, pb, &root) };
         if let Some(dark) = &dark {
-            config.root_price[me].iter_mut().zip(dark).for_each(|(p, d)| *p += d);
+            config.root_price[me].iter_mut().zip(dark).for_each(|(p, hp)| *p += hp * pb.unseen_price as f32);
         }
         let mut found = None;
         if let Some(f) = flow.as_mut() {
@@ -4207,6 +4214,9 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         (turn, q) = (pick.0, pick.2);
     }
     if let Some(i) = pv_wander(t, pb, s.tick, &pooled.iter().map(|a| a.1).collect::<Vec<_>>()) {
+        (turn, q) = (pooled[i].0, pooled[i].2);
+    }
+    if let Some(i) = dark.as_ref().filter(|_| pb.unseen_near > 0.0).and_then(|d| crate::dark::safer(&pooled, d, pb.unseen_near as f32)) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), false, &pooled) {

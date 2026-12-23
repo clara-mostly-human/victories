@@ -37,6 +37,8 @@ const ANY: f32 = 0.2;
 /// The turns in which a shot of theirs is reckoned with, and the ticks our own moves are planned for.
 const TURNS: usize = 3;
 const PLAN: usize = 5;
+/// Songbird's shots hit this much more often than `Unseen::risk` says (39 for 25 in 60 games).
+const REAL: f32 = 1.5;
 
 /// How likely a fighter is on each tile with each wait: by tile (its place in `MoveMap::tiles`), then wait. Adds up to 1.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +70,7 @@ type Sums = Vec<f32>;
 pub struct Tables<'a> {
     pub e: &'a Engine,
     pub m: &'a MoveMap,
+    pub(crate) facts: &'a Facts,
     /// tiles and waits
     pub n: usize,
     pub w: usize,
@@ -119,7 +122,7 @@ impl<'a> Tables<'a> {
         });
         let aims = Aims::new(n, &aims);
         let outlook = (0..n).map(|a| Outlook::new(e, facts, a)).collect();
-        Tables { e, m, n, w, weights, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen }
+        Tables { e, m, facts, n, w, weights, plain, to, can, next, sees, turns, aims, outlook, dodge, seen_from: seen }
     }
 
     /// How big it is.
@@ -206,7 +209,7 @@ impl<'a> Tables<'a> {
 
     /// How likely each move is for a fighter on each tile: by what it may do and move, then tile. `from`: the tile of the
     /// one it hides from.
-    fn odds(&self, from: usize, b: &Known) -> Vec<f32> {
+    pub(crate) fn odds(&self, from: usize, b: &Known) -> Vec<f32> {
         let (m, n, e) = (self.m, self.n, self.e);
         let (home, x) = m.home_of(m.tiles[from]);
         let rows = &self.plain[m.homes.binary_search(&home).unwrap() * 4 * GOS * n..][..4 * GOS * n];
@@ -259,7 +262,7 @@ impl<'a> Tables<'a> {
     }
 
     /// Where a fighter is a tick later.
-    fn step(&self, g: &Guess, odds: &[f32]) -> Guess {
+    pub(crate) fn step(&self, g: &Guess, odds: &[f32]) -> Guess {
         let mut out = vec![0.0; g.0.len()];
         for (t, row) in g.0.chunks(self.w).enumerate() {
             for (x, p) in row.iter().enumerate().filter(|x| *x.1 > 1e-7) {
@@ -417,7 +420,7 @@ fn aims(d: &Dodge, from: P, sees: &[Board]) -> Vec<Aim> {
 
 /// What a guess hangs on beside the tiles.
 #[derive(Clone, Debug)]
-struct Known {
+pub(crate) struct Known {
     tick: i32,
     /// by pad, the ticks until something is on it
     pads: Vec<i32>,
@@ -426,10 +429,10 @@ struct Known {
 }
 
 #[derive(Clone)]
-struct Tick {
+pub(crate) struct Tick {
     /// our tile, by place
-    at: usize,
-    known: Known,
+    pub(crate) at: usize,
+    pub(crate) known: Known,
     them: Guess,
 }
 
@@ -445,20 +448,26 @@ pub struct Unseen<'a> {
     pub seen: Option<i32>,
     /// ticks until their gun may be ready again, as far as we know
     pub gun: i32,
-    tick: i32,
-    past: VecDeque<Tick>,
+    pub(crate) tick: i32,
+    pub(crate) past: VecDeque<Tick>,
     shots: Vec<u32>,
-    hp: i32,
-    pads: Vec<i32>,
-    /// the tick their power-up lasts to, as far as we saw, and where we are with which wait
+    /// their hp and the ticks to which their power-up and the wait of their dash last, as far as we know
+    pub(crate) hp: i32,
     power: i32,
-    me: Option<(P, usize)>,
+    pub(crate) dash: i32,
+    /// where we last know them to have been (by place), and when
+    pub(crate) last: Option<(usize, i32)>,
+    /// by pad, the ticks until something is on it
+    pub(crate) pads: Vec<i32>,
+    /// where we are with which wait; our hp and the tick to which our power-up lasts
+    pub(crate) me: Option<(P, usize)>,
+    pub(crate) mine: (i32, i32),
 }
 
 impl<'a> Unseen<'a> {
     pub fn new(t: &'a Tables<'a>) -> Unseen<'a> {
         let nowhere = Guess(vec![0.0; t.n * t.w]);
-        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, pads: vec![i32::MAX; t.e.map.pads.len()], power: 0, me: None }
+        Unseen { t, them: nowhere.clone(), us: nowhere, seen: None, gun: 0, tick: i32::MIN, past: VecDeque::new(), shots: Vec::new(), hp: t.e.rules.max_hp, power: 0, dash: 0, last: None, pads: vec![i32::MAX; t.e.map.pads.len()], me: None, mine: (0, 0) }
     }
 
     /// What we are told before each turn, in sight or not.
@@ -485,6 +494,18 @@ impl<'a> Unseen<'a> {
             }
             self.pads[k] = p.ready_in;
         }
+        // (whoever took it has it)
+        for (k, turn) in &taken {
+            let r = t.e.rules.pickups.as_ref();
+            match t.e.map.pads[*k].kind {
+                PadKind::Health => self.hp = (self.hp + r.and_then(|p| p.health).map_or(0, |h| h.amount)).min(t.e.rules.max_hp),
+                PadKind::Power => self.power = turn + 1 + r.and_then(|p| p.power).map_or(0, |p| p.duration),
+            }
+            if self.last.map_or(true, |l| l.1 < *turn) {
+                self.last = Some((t.m.place(t.m.tile_at(t.e.map.pads[*k].pos)), *turn));
+            }
+        }
+        self.mine = (v.me.hp, v.tick + v.me.power_ticks_left.unwrap_or(0));
         let known = Known { tick: v.tick, pads: self.pads.clone(), missing: (t.e.rules.max_hp - self.hp) as f32 / t.e.rules.max_hp as f32 };
         let ours = Known { missing: (v.me.max_hp - v.me.hp) as f32 / v.me.max_hp as f32, ..known.clone() };
         // both a tick on
@@ -511,6 +532,8 @@ impl<'a> Unseen<'a> {
             self.us = t.at(v.me.pos, t.wait(v.me.cd_move, v.me.cd_dash, v.me.state == FState::Recovering));
             self.hp = o.hp;
             self.power = v.tick + o.power_ticks_left.unwrap_or(0);
+            self.dash = v.tick + dash;
+            self.last = Some((tile, v.tick));
             self.seen = Some(v.tick);
         } else {
             self.narrow(at);
@@ -523,6 +546,9 @@ impl<'a> Unseen<'a> {
         if v.enemy.is_none() {
             // where a shot or a pad says they were: from there on again
             for (tile, fired) in shots {
+                if self.last.map_or(true, |l| l.1 < fired) {
+                    self.last = Some((tile, fired));
+                }
                 self.again(fired + 1, |b, _| (b == tile) as u8 as f32);
             }
             for (pad, turn) in taken {
@@ -601,7 +627,7 @@ impl<'a> Unseen<'a> {
         let gun = self.t.e.rules.attacks.iter().find(|a| matches!(a.kind, AttackKind::Projectile { .. }))?;
         let more = self.t.e.rules.pickups.as_ref().and_then(|p| p.power).filter(|_| self.power > self.tick).map_or(1.0, |p| p.mul_num as f32 / p.mul_den as f32);
         let hits = self.risk(&self.next(), self.me?);
-        Some(hits.map(|h| h.map(|h| h.1 * gun.damage as f32 * more)))
+        Some(hits.map(|h| h.map(|h| h.1 * REAL * gun.damage as f32 * more)))
     }
 
     /// The danger by tick and place, and by tick the least of it that is still to come from there.
