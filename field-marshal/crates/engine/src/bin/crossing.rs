@@ -1,8 +1,10 @@
-//! crossing PACK HABITS DIR GAME:TICK:SEAT.. [--ticks N]: what the searcher finds on real turns, for both sides.
+//! crossing PACK HABITS STILL --work-out: works out `Still` for columns and writes it to STILL.
+//! crossing PACK HABITS OUT --targets DIR GAME:TICK:SEAT: the setups hot at each tick from a real turn on, as targets (see
+//! searcher/crossing/FORM.md in the shared folder).
+//! crossing PACK HABITS STILL DIR GAME:TICK:SEAT.. [--ticks N]: what the searcher finds on real turns, for both sides.
 
 use std::time::Instant;
-use victris_engine::crossing::Crossing;
-use victris_engine::habits::Odds;
+use victris_engine::crossing::{Crossing, Found};
 use victris_engine::movemap::facts::Facts;
 use victris_engine::replay::parse_replay;
 use victris_engine::searcher::go_name;
@@ -19,12 +21,44 @@ fn main() {
     let w: Vec<f32> = serde_json::from_value(habits["weights"]["map, after"].clone()).unwrap();
     let facts = Facts::of(&e);
     let t = Instant::now();
-    let c = Crossing::new(&e, facts.m, &pack);
+    let mut c = Crossing::new(&e, facts, &pack, w);
     println!("{} setups, ready in {:.1} s", pack.len(), t.elapsed().as_secs_f64());
-    for ask in args[3..].iter().filter(|a| a.contains(':')) {
+    if args[3] == "--work-out" {
+        for power in [[false, false], [true, false], [false, true], [true, true]] {
+            let t = Instant::now();
+            let (s, k) = c.work_out(power, 0.02, 120);
+            println!("power {power:?}: {k} ticks back, {:.0} s", t.elapsed().as_secs_f64());
+            c.still.push(s);
+        }
+        std::fs::write(&args[2], c.still_bytes()).unwrap();
+        return;
+    }
+    if args[3] == "--targets" {
+        let f: Vec<&str> = args[5].split(':').collect();
+        let (tick, x): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+        let r = parse_replay(&std::fs::read_to_string(format!("{}/{}.jsonl", args[4], f[0])).unwrap()).unwrap();
+        let mut s = r.engine.new_match(r.seed);
+        r.ticks[..tick].iter().for_each(|t| {
+            e.step(&mut s, &t.turns);
+        });
+        let by = [0, 1].map(|k| {
+            let i = if k == 0 { x } else { 1 - x };
+            let ticks: Vec<_> = (0..=14).map(|t| {
+                let all = c.targets(&e, &s, i, t);
+                let some = if t % 5 == 0 { all.clone() } else { Vec::new() };
+                serde_json::json!({ "tick": t, "targets": all.len(), "sum of hp": all.iter().map(|x| x.4 as f64).sum::<f64>(), "all": some })
+            }).collect();
+            let (w, power) = victris_engine::setupbook::waits(&s, i, &victris_engine::setupbook::weapons(&e));
+            serde_json::json!({ "seeker": i, "waits (blocked, step, dash, gun, push, frost)": w, "power-up lasts": power, "at": s.fighters[i].pos, "ticks": ticks })
+        });
+        std::fs::write(&args[2], serde_json::json!({ "game": f[0], "tick": tick, "tiles": "x + 21 * y", "waits": facts.m.waits.iter().map(|w| [w.held, w.step, w.dash]).collect::<Vec<_>>(), "seekers": by }).to_string()).unwrap();
+        return;
+    }
+    c.read_still(&std::fs::read(&args[2]).unwrap()).unwrap();
+    for ask in args[4..].iter().filter(|a| a.contains(':')) {
         let f: Vec<&str> = ask.split(':').collect();
         let (tick, x): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
-        let r = parse_replay(&std::fs::read_to_string(format!("{}/{}.jsonl", args[2], f[0])).unwrap()).unwrap();
+        let r = parse_replay(&std::fs::read_to_string(format!("{}/{}.jsonl", args[3], f[0])).unwrap()).unwrap();
         let mut s = r.engine.new_match(r.seed);
         r.ticks[..tick].iter().for_each(|t| {
             e.step(&mut s, &t.turns);
@@ -36,16 +70,16 @@ fn main() {
         }
         for (i, who) in [(x, "WE into setups"), (1 - x, "THEY into setups on us")] {
             let t = Instant::now();
-            let odds = Odds::new(facts, &e, &s, 1 - i, &w);
-            let t1 = t.elapsed().as_secs_f64();
-            let Some(found) = c.seek(&e, &s, i, &odds, ticks) else {
+            let Some(l) = c.look(&e, &s, i) else {
                 println!("  {who}: stunned or slowed");
                 continue;
             };
-            println!("  {who}, {ticks} ticks ahead ({t1:.1} s for the odds, {:.1} s for the search); played: {}", t.elapsed().as_secs_f64() - t1, go_name(go_of(&r.ticks[tick].turns[i])));
-            for f in found.iter() {
-                let best: Vec<String> = f.setups.iter().take(2).map(|(k, t, p, at)| { let w = pack.at(*k as usize); format!("{:.0}%: {:.0} hp in {t} ticks, {:?} v {:?}", 100.0 * p, w.net, facts.m.tile(at[0]), facts.m.tile(at[1])) }).collect();
-                println!("    {:<12} worth {:5.2}: a setup in {:4.1}%, after {:4.1} ticks, {:4.1} hp ({})", go_name(f.go), f.worth, 100.0 * f.odds, f.ticks, f.hp, best.join("; "));
+            println!("  {who}: {} ticks with the real waits, {:.0} ms; played: {}", l.deep(), t.elapsed().as_secs_f64() * 1e3, go_name(go_of(&r.ticks[tick].turns[i])));
+            let mut found: Vec<Found> = (0..17).filter(|g| victris_engine::habits::may(&e, &s, i, *g)).map(|g| c.follow(&l, g, ticks)).collect();
+            found.sort_by(|a, b| (b.odds * b.hp).total_cmp(&(a.odds * a.hp)));
+            for f in &found {
+                let best: Vec<String> = f.ends.iter().take(2).map(|(k, t, p, at)| format!("{:.0}%: {:.0} hp in {t} ticks, {:?} v {:?}", 100.0 * p, k.map_or(0.0, |k| pack.at(k as usize).net), facts.m.tile(at[0]), facts.m.tile(at[1]))).collect();
+                println!("    {:<12} a setup in {:4.1}%, after {:4.1} ticks, {:4.1} hp ({})", go_name(f.go), 100.0 * f.odds, f.ticks, f.hp, best.join("; "));
             }
         }
     }

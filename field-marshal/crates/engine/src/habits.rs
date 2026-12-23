@@ -250,29 +250,47 @@ pub struct Odds {
     p: Vec<f32>,
 }
 
+/// What the weights make of every move over the whole map, before it is turned into odds, as `Odds` has them; `f32::MIN`
+/// for a move there is not.
+pub fn sums(facts: &Facts, e: &Engine, s: &State, i: usize, w: &[f32]) -> Vec<f32> {
+    let m = facts.m;
+    let n = m.tiles.len();
+    let rows = crate::movemap::parallel(n, |a| {
+        let other = m.tile(m.tiles[a]);
+        let mut out = vec![f32::MIN; 4 * GOS * n];
+        for (b, tile) in m.tiles.iter().enumerate().filter(|b| b.0 != a) {
+            for can in 0..4 {
+                let mut s = *s;
+                let f = &mut s.fighters[i];
+                (f.pos, f.state, f.cd_move, f.cd_dash) = (m.tile(*tile), FState::Idle, (can & 1 == 0) as i32, 5 * (can & 2 == 0) as i32);
+                s.fighters[1 - i].pos = other;
+                for (go, x) in marks(facts, e, &s, i, other, Part::Map) {
+                    out[(can * GOS + go) * n + b] = x.iter().map(|(k, x)| w[*k as usize] * x).sum();
+                }
+            }
+        }
+        out
+    });
+    rows.concat()
+}
+
 impl Odds {
     /// For fighter `i` of `s`; `w` the weights of `Part::Map`.
     pub fn new(facts: &Facts, e: &Engine, s: &State, i: usize, w: &[f32]) -> Odds {
-        let m = facts.m;
-        let n = m.tiles.len();
-        let rows = crate::movemap::parallel(n, |a| {
-            let other = m.tile(m.tiles[a]);
-            let mut out = vec![0.0f32; 4 * GOS * n];
-            for (b, tile) in m.tiles.iter().enumerate().filter(|b| b.0 != a) {
-                for can in 0..4 {
-                    let mut s = *s;
-                    let f = &mut s.fighters[i];
-                    (f.pos, f.state, f.cd_move, f.cd_dash) = (m.tile(*tile), FState::Idle, (can & 1 == 0) as i32, 5 * (can & 2 == 0) as i32);
-                    s.fighters[1 - i].pos = other;
-                    let moves = marks(facts, e, &s, i, other, Part::Map);
-                    for ((go, _), p) in moves.iter().zip(odds(w, &moves)) {
-                        out[(can * GOS + go) * n + b] = p;
-                    }
-                }
+        Odds::from_sums(facts.m.tiles.len(), &sums(facts, e, s, i, w))
+    }
+
+    pub fn from_sums(tiles: usize, sums: &[f32]) -> Odds {
+        let mut p = vec![0.0; sums.len()];
+        for (from, to) in sums.chunks(GOS * tiles).zip(p.chunks_mut(GOS * tiles)) {
+            for b in 0..tiles {
+                let of = (0..GOS).map(|g| from[g * tiles + b]);
+                let most = of.clone().fold(f32::MIN, f32::max);
+                let all: f32 = of.clone().filter(|x| *x > f32::MIN).map(|x| (x - most).exp()).sum();
+                (0..GOS).filter(|g| from[g * tiles + b] > f32::MIN).for_each(|g| to[g * tiles + b] = (from[g * tiles + b] - most).exp() / all);
             }
-            out
-        });
-        Odds { tiles: n, p: rows.concat() }
+        }
+        Odds { tiles, p }
     }
 
     /// By the tile of the fighter that moves (its place in `MoveMap::tiles`).
