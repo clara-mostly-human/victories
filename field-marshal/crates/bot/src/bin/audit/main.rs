@@ -66,6 +66,11 @@
 //!       what comes with an answer (`grow3 --next 1`): what each side is sure of in the positions the
 //!       first turns lead to, and by which turns; and a shot more that crosses none of the tiles an
 //!       answer stands on leaves the worth as it is
+//!   audit gives --list FILES.txt --ats FILE --r 3 [--off t1,m2]
+//!       lines GAME:TICK SEAT: what every move of that seat really gives up, a line each (seat, worth, then
+//!       move:hp:its best turn); --off: without the other's (t) or its own (m) attack of that number
+//!   audit sent --list FILES.txt --ats FILE --r 3
+//!       lines GAME:TICK SEAT TURN ..: what each of these turns (packed) makes sure of against every reply
 //!   audit turns --list FILES.txt --r 5
 //!       a line for each list of turns the solver tries, to compare two builds on one seed
 //!   audit kept --list FILES.txt --r 8
@@ -1280,6 +1285,43 @@ fn main() {
                             println!("{}", serde_json::json!({ "at": q.at, "map": e.map.name, "x": x, "r": r, "worth": v, "secs": secs, "moves": all, "shots": q.s.n_projectiles }));
                         }
                     }
+                    "gives" => {
+                        // --ats lines GAME:TICK X: what each of our moves really gives up (its best shot, against the mix that punishes it most)
+                        static TEXT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                        let lines = TEXT.get_or_init(|| std::fs::read_to_string(opt("--ats").unwrap()).unwrap().lines().map(str::to_string).collect());
+                        let f: Vec<&str> = lines[j].split_whitespace().collect();
+                        let (x, d) = (f[1].parse::<usize>().unwrap(), r);
+                        // --off t0,m2: their attack 0 and our attack 2 are not to be had
+                        let mut s = q.s.clone();
+                        for o in opt("--off").unwrap_or_default().split(',').filter(|o| !o.is_empty()) {
+                            let who = if o.starts_with('t') { 1 - x } else { x };
+                            s.fighters[who].cd_attack[o[1..].parse::<usize>().unwrap()] = 40;
+                        }
+                        let Some((v, all)) = solver::audit_moves(&desk, &solver::audit_shelves(18), &s, x, d, 1000.0, 1000.0, budget) else { count("too big", 1); continue };
+                        count("graded", 1);
+                        println!("GIVES {} {x} {v:.3}{}", f[0], all.iter().map(|a| format!(" {}:{:.3}:{}", a.0, a.4, a.2.pack().unwrap_or(0))).collect::<String>());
+                    }
+                    "sent" => {
+                        // --ats lines GAME:TICK X TURN TURN ..: what each of these turns (packed) makes sure of against every reply
+                        static TEXT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                        let lines = TEXT.get_or_init(|| std::fs::read_to_string(opt("--ats").unwrap()).unwrap().lines().map(str::to_string).collect());
+                        let f: Vec<&str> = lines[j].split_whitespace().collect();
+                        let (x, d, s) = (f[1].parse::<usize>().unwrap(), r, q.s.clone());
+                        let Some((v, _)) = solver::audit_moves(&desk, &solver::audit_shelves(18), &s, x, d, 1000.0, 1000.0, budget) else { count("too big", 1); continue };
+                        let sign = if x == 0 { 1.0 } else { -1.0 };
+                        let mut said = format!("SENT {} {x} {v:.3}", f[0]);
+                        for t in &f[2..] {
+                            let m = RawTurn::unpack(t.parse().unwrap());
+                            let mut worst = f64::INFINITY;
+                            for o in p.turns(&s, 1 - x, d) {
+                                let st = if x == 0 { p.step(&s, m, o) } else { p.step(&s, o, m) };
+                                worst = worst.min(sign * (lead(&st) - lead(&s)) as f64 + if st.result.is_some() || d == 1 { 0.0 } else { solver::audit_value(&desk, &shelves, &st, x, d - 1).0 });
+                            }
+                            said += &format!(" {t}:{worst:.3}");
+                        }
+                        count("graded", 1);
+                        println!("{said}");
+                    }
                     "known" => {
                         // what `marshal::laidon::known` says for sure (the lines of --state have it: `known`, a list of
                         // x, r, `out` [move, hp at least], `mix` [turn, odds], `at_most`, `worth` [least, most]), against
@@ -1289,7 +1331,11 @@ fn main() {
                         for k in line["known"].as_array().unwrap() {
                             let (x, d) = (k["x"].as_u64().unwrap() as usize, k["r"].as_u64().unwrap() as u32);
                             let list = |n: &str| -> Vec<(u32, f64)> { k[n].as_array().map_or(Vec::new(), |l| l.iter().map(|m| (m[0].as_u64().unwrap() as u32, m[1].as_f64().unwrap())).collect()) };
-                            let (outs, mix) = (list("out"), list("mix"));
+                            let (outs, mut mix) = (list("out"), list("mix"));
+                            // (or `turns`, [odds, turn] as a turn is sent: the form of the setups file)
+                            for m in k["turns"].as_array().unwrap_or(&Vec::new()) {
+                                mix.push((RawTurn::from_json(m.get(1), &e.rules).pack().unwrap(), m[0].as_f64().unwrap()));
+                            }
                             let Some((v, all)) = solver::audit_moves(&desk, &solver::audit_shelves(18), &q.s, x, d, 1000.0, 1000.0, budget) else {
                                 count("too big", 1);
                                 continue;
