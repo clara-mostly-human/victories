@@ -112,7 +112,8 @@ fn places(k: &Store) -> HashMap<u64, Place> {
 /// The GPU, with all that its network ever said and its tree after each wave since these were last taken.
 struct Heard<S>(S, HashMap<[u32; 2], Vec<f32>>, Vec<HashMap<u64, Place>>);
 /// The processor beside it: after each wave its tree is held against the GPU's, up to the first wave after which they differ, and where they do.
-struct Beside<'a> { slow: Slow<'a>, gpu: Vec<HashMap<u64, Place>>, waves: usize, before: HashMap<u64, Place>, parted: Option<String> }
+/// `rounded`: how many sums were off by their rounding, and by how many of their last steps at most.
+struct Beside<'a> { slow: Slow<'a>, gpu: Vec<HashMap<u64, Place>>, waves: usize, before: HashMap<u64, Place>, parted: Option<String>, rounded: (u32, f32) }
 trait Says { fn says(&self) -> Vec<([u32; 2], Vec<f32>)>; }
 impl Says for Ocean { fn says(&self) -> Vec<([u32; 2], Vec<f32>)> { self.said() } }
 impl<S: Sea + Says> Sea for Heard<S> {
@@ -142,6 +143,7 @@ impl Sea for Beside<'_> {
     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
         let r = self.slow.done(wait)?;
         if r && self.parted.is_none() {
+            if let Some(gpu) = self.gpu.get(self.waves) { round_alike(&mut self.slow.store(), gpu, &mut self.rounded); }
             let (own, lines) = (places(&self.slow.store()), self.slow.store().nodes[0].n);
             match self.gpu.get(self.waves) {
                 Some(gpu) if *gpu == own => {}
@@ -153,6 +155,27 @@ impl Sea for Beside<'_> {
         Ok(r)
     }
     fn back(&mut self) -> bool { self.slow.back() }
+}
+/// A sum of results counts in 4096ths. A number of 32 bits has them exactly up to 4096. A larger sum is rounded each time that something is added, so it hangs on the order
+/// of the threads, which is another one each time on a GPU. Such a sum, and no other, may be some last steps off what it is on the processor. The processor's tree then goes
+/// on with the GPU's.
+fn round_alike(k: &mut Store, gpu: &HashMap<u64, Place>, rounded: &mut (u32, f32)) {
+    let mut near = |own: &mut f32, gpu: f32| {
+        let last = f32::from_bits(gpu.abs().to_bits() + 1) - gpu.abs();
+        // (some lines are counted before they are back, so a sum of a little less has been above it)
+        if *own == gpu || gpu.abs() < 4000.0 || (*own - gpu).abs() > 16.0 * last { return; }
+        *rounded = (rounded.0 + 1, rounded.1.max((*own - gpu).abs() / last));
+        *own = gpu;
+    };
+    for i in 0..k.count.nodes as usize {
+        let Some(g) = gpu.get(&name_of(k, i)) else { continue };
+        near(&mut k.nodes[i].w, g.w);
+        let d = k.nodes[i];
+        if d.len == 0 { continue; }
+        for (l, turns) in lists(&d).into_iter().zip(&g.turns) {
+            for (a, b) in k.acts[l].iter_mut().zip(turns) { near(&mut a.w, b.3); }
+        }
+    }
 }
 /// The position nearest to the root that the two have otherwise. The lines of a wave come from there, so that is where it began.
 fn difference(before: &HashMap<u64, Place>, gpu: &HashMap<u64, Place>, own: &HashMap<u64, Place>) -> String {
@@ -179,7 +202,7 @@ fn difference(before: &HashMap<u64, Place>, gpu: &HashMap<u64, Place>, own: &Has
 /// The two round exp, log, tanh and a sum of many otherwise, and where two turns are worth the same but for that, or the network's value of a position lies between
 /// two 4096ths, they would take another one and the trees would part, with nothing wrong. So here both have the same numbers to go by: what the GPU's network said,
 /// tanh worked out in the same steps (`worth_of`), and the shares as the GPU has them, which may be off this processor's by no more than such rounding. All that is
-/// left are sums, products, quotients and square roots, and those are the same on both. (Before that a parting was a "tie" when a change of the rule's constant by a few
+/// left are sums, products, quotients and square roots, and those are the same on both, but for the largest sums of results (`round_alike`). (Before that a parting was a "tie" when a change of the rule's constant by a few
 /// last bits explained it. With the shares off by 4 last bits at most the processor's own trees parted without such a tie in 4 of 36 games, as early as after 513 lines.)
 #[test]
 fn it_is_the_processors_tree() {
@@ -223,7 +246,7 @@ fn it_is_the_processors_tree() {
             }));
             *last.lock().unwrap() = places(&w.sea.store());
             slow.told = Some(std::mem::take(&mut w.sea.1));
-            let mut p = Waves::new(Beside { slow, gpu: vec![], waves: 0, before: HashMap::new(), parted: None }, &how);
+            let mut p = Waves::new(Beside { slow, gpu: vec![], waves: 0, before: HashMap::new(), parted: None, rounded: (0, 0.0) }, &how);
             // (how two fighters' lines are put together goes by the number of the wave)
             p.sea.store().count.now = now;
             p.plant(m, &s, &PvConfig::default()).unwrap();
@@ -250,7 +273,7 @@ fn it_is_the_processors_tree() {
                 assert!(a.iter().zip(&b).all(|(a, b)| a.0 == b.0), "{map}, start {seed}: a list of other turns");
                 most = a.iter().zip(&b).fold(most, |m, (a, b)| m.max((a.1 - b.1).abs() / b.1));
             }
-            println!("{map}, start {seed}: {} lines, {} lists with shares off by up to {most:.1e} of them; {}", p.visits(), own.len(), p.sea.parted.as_deref().unwrap_or("the same tree"));
+            println!("{map}, start {seed}: {} lines, {} lists with shares off by up to {most:.1e} of them, {} sums above 4000 rounded otherwise by up to {:.0} last steps; {}", p.visits(), own.len(), p.sea.rounded.0, p.sea.rounded.1, p.sea.parted.as_deref().unwrap_or("the same tree"));
             assert!(most < 1e-5, "more than rounding");
             parted += p.sea.parted.is_some() as u32;
         }
